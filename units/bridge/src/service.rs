@@ -773,7 +773,7 @@ impl Bridge {
         let names: Vec<_> = self.seats.keys().cloned().collect();
         for name in names {
             // Read for each seat: one before it can have taken a tree.
-            let trees = self.trees();
+            let trees = self.trees().await;
             let seat = self.seats.get_mut(&name).unwrap();
             if seat.held.is_some() {
                 continue;

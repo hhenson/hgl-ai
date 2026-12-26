@@ -413,6 +413,13 @@ async fn a_hold_of_newer_rules_is_not_answered_from_older_ones() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_turn_is_taken_back_where_the_other_bridges_desk_waits_on_its_tree_meanwhile() {
+    for legacy in [false, true] {
+        desk_wait_during_admission(legacy).await;
+    }
+}
+
+#[cfg(feature = "integration")]
+async fn desk_wait_during_admission(legacy: bool) {
     let mut w = W::new().await;
     let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
     let desk = json!({"seat":{"kind":"control","name":"desk"},"serving":PLAYED_HOST,"asks":[]});
@@ -426,8 +433,11 @@ async fn a_turn_is_taken_back_where_the_other_bridges_desk_waits_on_its_tree_mea
     let place = w.assign("raced").await;
     start.reached().await;
     let mut waits = desk.clone();
-    waits["asks"] = json!([{"id":"req-0104-7c1e","kind":"build",
-        "task":{"repo":"demo","issue":12}}]);
+    waits["asks"] = if legacy {
+        json!([legacy_build(&w.h.p, &desk["seat"]).await])
+    } else {
+        json!([{"id":"req-0104-7c1e","kind":"build","task":{"repo":"demo","issue":12}}])
+    };
     let at = bridge.doc_update(SEAT, waits, at).await.unwrap();
     start.open();
     w.h.p

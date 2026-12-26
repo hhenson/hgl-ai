@@ -31,6 +31,7 @@ pub(super) const SEAT_RENEW: &str = "seat-renew";
 /// What the turn of a `ready` makes.
 pub(super) const MADE: &str = "evt.roles.ready";
 const ASIDE: &str = "doc.bridge.aside.";
+const MOVE_REPLY: &str = "doc.bridge.move-reply.";
 /// A note's or a seat's document as it was before the write of an override, by its request.
 const BEFORE: &str = "doc.bridge.before.";
 pub(super) const WAYS: [&str; 8] = [
@@ -538,10 +539,31 @@ impl Ways {
         let id = ov.item.id.as_deref().context("no note")?;
         let request = req.env.id.as_str();
         loop {
-            let found = self.find(id).await?;
+            let mut found = self.find(id).await?;
             if let Some(doc) = found.read()
                 && row(&doc.value, request).is_some()
             {
+                if ov.way == MOVE
+                    && found.msg.is_none()
+                    && list(&doc.value, "moves")
+                        .iter()
+                        .any(|m| m["request"] == request && m["reply"] == true)
+                {
+                    let key = format!("{MOVE_REPLY}{request}");
+                    let kept = self
+                        .bus
+                        .hub
+                        .doc_get(&key)
+                        .await?
+                        .context("missing moved reply")?;
+                    let aside: Aside = serde_json::from_value(kept.value)?;
+                    let msg = aside.message().map_err(anyhow::Error::msg)?;
+                    ensure!(
+                        msg.env.id == id && msg.env.about.as_ref().is_some_and(|a| a.ask.is_some()),
+                        "wrong moved reply"
+                    );
+                    found.msg = Some(msg);
+                }
                 return self.written(req, ov, &found).await;
             }
             if ov.way == DROP
@@ -780,6 +802,24 @@ impl Ways {
                 "the request's id {request} is another message's: ask with a new --id"
             )));
         }
+        // Preserve a reply before committing the move. A live source can
+        // lose its lease before it clears the wait, even before the mark.
+        let reply = msg.env.about.as_ref().is_some_and(|a| a.ask.is_some());
+        if reply {
+            let kept = Aside {
+                message: msg.to_json(),
+                place: msg.place.clone(),
+                accepted_at: msg.accepted_at(),
+                skip: None,
+                unskip: None,
+                extra: Default::default(),
+            };
+            self.keep(
+                &format!("{MOVE_REPLY}{request}"),
+                serde_json::to_value(kept)?,
+            )
+            .await?;
+        }
         let mut next = found.value()?;
         settle(&mut next, "refused");
         next["seat"] = json!(to);
@@ -787,7 +827,7 @@ impl Ways {
         push(
             &mut next,
             "moves",
-            json!({"from":from,"to":to,"request":request,"at":at}),
+            json!({"from":from,"to":to,"request":request,"at":at,"reply":reply}),
         )?;
         push(
             &mut next,
@@ -955,7 +995,12 @@ impl Ways {
     ) -> Result<Option<Option<String>>> {
         let mark = format!("doc.bridge.move-way.{request}");
         let Some(msg) = &found.msg else {
-            return self.released_wait(&mark).await;
+            // A legacy move with neither proof nor an explicit no-ask
+            // decision cannot establish that a release finished.
+            if row["reply"] == false {
+                return Ok(Some(None));
+            }
+            return Ok(self.released_wait(&mark).await?.filter(Option::is_some));
         };
         if msg.env.about.as_ref().is_none_or(|a| a.ask.is_none()) {
             return Ok(Some(None));
@@ -1746,6 +1791,58 @@ mod tests {
             assert_eq!(doc["asks"], json!([]));
             assert_eq!(doc["handoff"], *handoff);
             assert_eq!(self.since().await, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_reply_resumes_release_before_or_after_the_mark() {
+        for cut in [true, false] {
+            let m = Moves::of(TOPIC, 0, 1).await;
+            let ways = &m.ways[0];
+            let key = seat::document("desk");
+            let mut desk = m.bridge.doc_get(&key).await.unwrap().unwrap();
+            desk.value["serving"] = json!("first");
+            let at = m
+                .bridge
+                .doc_update(&key, desk.value.clone(), desk.revision)
+                .await
+                .unwrap();
+            let body = json!({"way":"move","reason":"stuck","item":{"id":"built-0","at":"none"},
+                "value":{"kind":"worker","role":"impl","repo":"demo","issue":12}});
+            let ov: Override = serde_json::from_value(body.clone()).unwrap();
+            let (env, body) = Draft::new("req.bridge.override", body)
+                .id("r1")
+                .stamp("operator", m.bridge.clock().as_ref());
+            let req = Message {
+                env,
+                body,
+                place: kit::Place::new("requests", 1),
+            };
+            let mark = "doc.bridge.move-way.r1";
+            if cut {
+                m.hub.cut(mark, 0);
+            }
+            assert!(ways.go(&req, &ov).await.is_none());
+            assert_eq!(m.bridge.doc_get(mark).await.unwrap().is_none(), cut);
+            m.hub.remove(&m.replies[0].place);
+            assert!(ways.go(&req, &ov).await.is_none());
+            assert_eq!(
+                m.bridge.doc_get(mark).await.unwrap().unwrap().value["ask"],
+                "ask-0"
+            );
+            assert_eq!(m.bridge.doc_get(&key).await.unwrap().unwrap().revision, at);
+            desk.value.as_object_mut().unwrap().remove("serving");
+            m.bridge.doc_update(&key, desk.value, at).await.unwrap();
+            for _ in 0..2 {
+                let Some(WayOutcome::Done(change)) = ways.go(&req, &ov).await else {
+                    panic!("unfinished move");
+                };
+                assert_eq!(change.set_aside, ["the wait of desk for ask-0"]);
+                assert_eq!(
+                    m.bridge.doc_get(&key).await.unwrap().unwrap().value["asks"],
+                    json!([])
+                );
+            }
         }
     }
 

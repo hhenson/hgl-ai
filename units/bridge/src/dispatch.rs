@@ -875,20 +875,21 @@ impl SeatRt {
                     Err(_) => (true, state.logins.account(&self.cfg)),
                 }
             };
+            // A closure uses the task established by the request. Replies
+            // still match the original selectors, which can omit the task.
+            let selectors = if work::closes(msg) { &scoped } else { own };
             if (deputy && offer.cfg.is_none())
                 || self.owed.holds(msg, bus.hub.clock().now())
                 || self.known.stays(msg)
                 || (kept && !self.known.delivers(msg))
-                || publishing(&bus.senders, own, &seat_journal, msg)
+                || publishing(&bus.senders, selectors, &seat_journal, msg)
             {
                 // One that was moved is another seat's.
                 behind |= !self.known.away(msg);
                 i += 1;
                 continue;
             }
-            // Judge replies against the original selectors. Only the
-            // blocking decision uses the task recovered from the request.
-            if !releases(&bus.senders, own, msg) && blocks(&scoped, msg) {
+            if !releases(&bus.senders, selectors, msg) && blocks(&scoped, msg) {
                 // A topic that cannot be read is held. Whether the note is its reply is
                 // asked again once a beat has opened it.
                 let passes = match for_topic(bus, &self.cfg.name, msg).await {
@@ -1029,7 +1030,7 @@ impl SeatRt {
             }
         }
         next["turn"] = job.turn.clone();
-        next["turn"]["answers"] = replies::ends(&doc.name, &before, msg, found.as_ref());
+        next["turn"]["answers"] = replies::ends(&doc.name, &scoped, msg, found.as_ref());
         if let Some(found) = &found {
             replies::claim(&mut next["turn"], &msg.env.id, old, found);
         }

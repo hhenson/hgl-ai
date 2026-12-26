@@ -277,8 +277,9 @@ impl View {
     /// Find what the notes `open` answer, each only at a seat that takes it from where it
     /// waits, with the proof that its admission there needs.
     async fn answer(&mut self, bus: &Bus, open: &[Open]) -> Result<()> {
-        for (name, (value, _)) in &self.seats {
-            for ask in asks(value) {
+        for (name, (value, _)) in &mut self.seats {
+            let scoped = replies::scoped(bus, value).await?;
+            for (ask, of) in asks(value).zip(asks(&scoped)) {
                 let Some(id) = ask["id"].as_str() else {
                     continue;
                 };
@@ -290,7 +291,8 @@ impl View {
                     if !ways::ours(name, &json!(note.seat)) {
                         continue;
                     }
-                    if let Some(means) = answers(bus, value, ask, msg).await? {
+                    let selector = if work::closes(msg) { of } else { ask };
+                    if let Some(means) = answers(bus, value, selector, msg).await? {
                         found.push(Answer {
                             note: note.note.id.clone(),
                             at: note.at(),
@@ -305,6 +307,9 @@ impl View {
                 if !found.is_empty() {
                     self.answers.insert((name.clone(), id.into()), found);
                 }
+            }
+            if let std::borrow::Cow::Owned(scoped) = scoped {
+                *value = scoped;
             }
         }
         self.order_assigns();
@@ -1088,9 +1093,6 @@ pub(super) async fn look(
         open.extend(Open::read(&bus, note).await?);
     }
     view.answer(&bus, &open).await?;
-    for (value, _) in view.seats.values_mut() {
-        replies::scope_waits(&bus, value).await?;
-    }
     let rows = open.into_iter().map(|open| note_row(&view, open));
     let notes = rows.collect::<Result<Vec<_>>>()?;
     let (hosts, notes) = filter_results(&view, filter, hosts, notes);

@@ -916,7 +916,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn inherited_turns_keep_the_original_admission_and_reply() {
-        for role in ["architect", "designer", "deputy"] {
+        for (role, conflict) in [
+            ("architect", ""),
+            ("designer", ""),
+            ("deputy", ""),
+            ("designer", "start"),
+            ("designer", "ended"),
+            ("designer", "note"),
+        ] {
             let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
             let bus = Bus {
                 hub: p.connect("bridge.first"),
@@ -974,6 +981,63 @@ mod tests {
                         .is_err()
                 );
             }
+            if !conflict.is_empty() {
+                turn["task"] = taken["task"].clone();
+                turn["about"] = json!({"repo":"demo","issue":12,"pr":41});
+                let value = json!({"seat":seat,"turn":turn});
+                let mut plan = MissingStart::read(&bus, &value, &admission).await.unwrap();
+                let wrong = kit::About {
+                    ask: Some("ask-b".into()),
+                    ..Default::default()
+                };
+                match conflict {
+                    "start" => {
+                        let about = kit::About {
+                            repo: Some("demo".into()),
+                            issue: Some(13),
+                            pr: Some(40),
+                            ..Default::default()
+                        };
+                        bus.hub
+                            .publish(
+                                Draft::new("evt.bridge.turn", start)
+                                    .v(3)
+                                    .id(id)
+                                    .about(about),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    "ended" => {
+                        let draft = Draft::new("evt.bridge.note", by_turn(&taken, id))
+                            .id(notice_id(id))
+                            .about(wrong);
+                        bus.hub.publish(draft).await.unwrap();
+                    }
+                    _ => {
+                        let draft =
+                            Draft::new("note.test", json!({}))
+                                .id("one")
+                                .about(kit::About {
+                                    repo: Some("demo".into()),
+                                    issue: Some(12),
+                                    ..wrong
+                                });
+                        p.hub
+                            .connect("tester")
+                            .send_note("desk", draft)
+                            .await
+                            .unwrap();
+                    }
+                }
+                if conflict != "note" {
+                    // The competing event appeared after the first read.
+                    assert!(plan.publish(&bus, &mut turn, None).await.is_err());
+                }
+                // The same evidence is retained on the next takeover.
+                assert!(MissingStart::read(&bus, &value, &admission).await.is_err());
+                continue;
+            }
             bus.hub
                 .publish(Draft::new("evt.bridge.turn", start).v(3).id(id))
                 .await
@@ -999,6 +1063,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_suspended_publisher_cannot_repeat_an_end_after_takeover() {
+        for at_send in [false, true] {
+            suspended_publisher(at_send).await;
+        }
+    }
+
+    async fn suspended_publisher(at_send: bool) {
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let first = Bus {
             hub: p.connect("bridge.first"),
@@ -1034,8 +1104,12 @@ mod tests {
             value: value.clone(),
             writing: None,
         };
-        // The event lookup and the seat read have both observed the old state.
-        let gate = p.hub.gate(&format!("get:{name}"));
+        let gate = if at_send {
+            // Suspend the actual send after all bridge-side checks.
+            p.hub.gate("publish:evt.bridge.turn")
+        } else {
+            p.hub.gate(&format!("get:{name}"))
+        };
         let pending = tokio::spawn(async move { publish_owed(&first, &mut old).await });
         gate.reached().await;
         p.clock.advance(chrono::Duration::minutes(2));

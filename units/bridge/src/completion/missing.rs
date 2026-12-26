@@ -80,6 +80,12 @@ impl MissingStart {
                 msg.env.kind.starts_with("note.") && seq.is_none_or(|s| s == msg.place.seq),
                 "wrong admitted note"
             );
+            if let Some(expected) = notice_about(turn) {
+                ensure!(
+                    msg.env.about.as_ref().and_then(|a| a.ask.as_ref()) == expected.ask.as_ref(),
+                    "wrong admitted ask"
+                );
+            }
             seq = Some(msg.place.seq);
             merge(&mut ended, &notice(seat, msg), "task")?;
             ended["kind"] = json!(msg.env.kind);
@@ -109,7 +115,7 @@ impl MissingStart {
         };
         plan.check_note_task()?;
         if let Some(event) = published {
-            plan.accept_notice(&event.body)?;
+            plan.accept_notice(turn, &event)?;
         }
         bus.check("evt.bridge.note.v1", &plan.ended)?;
         plan.about(turn, plan.start.as_ref())?;
@@ -128,7 +134,14 @@ impl MissingStart {
         Ok(())
     }
 
-    fn accept_notice(&mut self, body: &Value) -> Result<()> {
+    fn accept_notice(&mut self, turn: &Value, event: &Message) -> Result<()> {
+        if let Some(expected) = notice_about(turn) {
+            ensure!(
+                event.env.about.as_ref() == Some(&expected),
+                "wrong ended ask"
+            );
+        }
+        let body = &event.body;
         ensure!(
             body["state"] == "ended"
                 && body["end"] == "turn"
@@ -151,7 +164,8 @@ impl MissingStart {
             facts = json!(saved);
         }
         for msg in [self.msg.as_ref(), start].into_iter().flatten() {
-            if let Some(about) = turn_about(msg, &self.ended["task"]) {
+            // Check stated facts before any attribution filter can discard them.
+            if let Some(about) = &msg.env.about {
                 let source = json!(about);
                 for field in ["repo", "issue", "pr"] {
                     merge(&mut facts, &source, field)?;
@@ -231,7 +245,7 @@ impl MissingStart {
                 let winner = retained(bus, "evt.bridge.note", &[1], &key)
                     .await?
                     .context("missing duplicate notice")?;
-                self.accept_notice(&winner.body)?;
+                self.accept_notice(turn, &winner)?;
                 if let Some(start) = &self.start {
                     self.check_start(turn, &start.body)?;
                 }

@@ -271,7 +271,8 @@ impl Admission {
                 tracing::warn!("{} is not read for an admission: {error:#}", record.name);
                 return None;
             }
-            if list(&record.value, "asks")
+            let scoped = replies::scoped(bus, &record.value).await.ok()?;
+            if list(&scoped, "asks")
                 .iter()
                 .any(|a| dispatch::waiting(a) && (all || task(a)))
             {
@@ -335,11 +336,13 @@ impl Admission {
         if serving.is_some_and(|host| host != self.host) {
             return Ok(false);
         }
-        let mut asks = list(&doc.value, "asks").iter();
+        let mut scoped = doc.value;
+        replies::scope_waits(bus, &mut scoped).await?;
+        let mut asks = list(&scoped, "asks").iter();
         if asks.any(|a| dispatch::waiting(a) && of(&a["task"])) {
             return Ok(true);
         }
-        for topic in list(&doc.value, "topics") {
+        for topic in list(&scoped, "topics") {
             let Ok(topic) = serde_json::from_value::<Seat>(topic.clone()) else {
                 continue;
             };
@@ -1897,7 +1900,7 @@ impl Bridge {
     }
 
     /// The tree of each worker here and what the others do to it, in one pass.
-    pub(super) fn trees(&self) -> Trees {
+    pub(super) async fn trees(&mut self) -> Trees {
         let host = self.opts.host.as_str();
         let seats = self.seats.iter();
         let topics = self.topics();
@@ -1944,9 +1947,20 @@ impl Bridge {
             for tree in runs.filter_map(|run| run.claims.clone()) {
                 trees.add(tree, name, Tree::Busy);
             }
-            match seat.doc.try_lock() {
+        }
+        for (name, record) in trees.seats.clone() {
+            let name = name.as_str();
+            match record.try_lock() {
                 Ok(doc) => {
-                    for ask in list(&doc.value, "asks")
+                    let scoped = match replies::scoped(&self.bus, &doc.value).await {
+                        Ok(value) => value,
+                        Err(error) => {
+                            tracing::warn!("cannot read waits of {name}: {error:#}");
+                            trees.add(format!("{host}={ANY_TREE}=0"), name, Tree::Busy);
+                            continue;
+                        }
+                    };
+                    for ask in list(&scoped, "asks")
                         .iter()
                         .filter(|a| dispatch::waiting(a))
                     {
@@ -1994,7 +2008,7 @@ impl Bridge {
         }
         self.bound
             .retain(|name, b| b.kept(&host) || listed.contains(name));
-        let mut trees = self.trees();
+        let mut trees = self.trees().await;
         let names: Vec<_> = self.bound.keys().cloned().collect();
         for name in names {
             let (bus, opts, state) = (&self.bus, &self.opts, &self.state);
@@ -2321,6 +2335,48 @@ mod tests {
             bound: Default::default(),
             senders: Default::default(),
             link: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_wait_reserves_only_the_proven_tree_on_either_bridge() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let build: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/doc.builder.build.v2.examples/ok/v2-protocol-summary.json"
+        ))
+        .unwrap();
+        let request = &build["asked"]["request"]["env"];
+        let wait = json!({"kind":"build","id":request["id"],"ref":build["id"]});
+        let task = request["about"].clone();
+        let name = "seat-a";
+        let value = json!({"seat":{"kind":"control","name":name},"serving":"one","asks":[wait]});
+        let key = format!("doc.builder.build.{}", build["id"].as_str().unwrap());
+        p.hub
+            .connect("builder.lab1")
+            .doc_create(&key, build)
+            .await
+            .unwrap();
+        let bus = bus_of(p);
+        let doc = bus.bound.open(name);
+        bus.hub
+            .doc_create(&seat::document(name), value.clone())
+            .await
+            .unwrap();
+        seat::read(&bus, &mut *doc.lock().await).await.unwrap();
+        for local in [true, false] {
+            let mut trees = Trees {
+                host: "one".into(),
+                ..Default::default()
+            };
+            if local {
+                trees.seats.push((name.into(), doc.clone()));
+            } else {
+                trees.elsewhere.push(name.into());
+            }
+            assert!(trees.admission(&task, &[]).hold(&bus).await.is_none());
+            let other = json!({"repo":task["repo"],"issue":13});
+            assert!(trees.admission(&other, &[]).hold(&bus).await.is_some());
+            assert_eq!(doc.lock().await.value, value);
         }
     }
 

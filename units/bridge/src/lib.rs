@@ -219,34 +219,49 @@ impl Bus {
         if let Some(about) = about {
             about.check().map_err(anyhow::Error::msg)?;
         }
-        let checking = self.hub.clock().now();
-        if let Some(stored) = self.hub.fetch(id).await? {
-            let kept = stored.env.about.as_ref().filter(|a| **a != empty);
-            ensure!(
-                stored.env.kind == kind
-                    && same_version(kind, stored.env.v, v)
-                    && stored.body == *body
-                    && kept == about,
-                "event id already used"
-            );
-        } else {
-            if let Some(seat) = seat {
-                // Startup has no beat deadline. An absent event can be a day
-                // out of date by the time this host resumes after takeover.
-                let live = self.hub.doc_get(&seat.name).await?;
+        // Read the tail before checking absence. Even a send suspended
+        // past the duplicate window must lose if another host stored the end.
+        loop {
+            let tail = if seat.is_some() {
+                Some(self.hub.events_tail().await?.seq)
+            } else {
+                None
+            };
+            let checking = self.hub.clock().now();
+            if let Some(stored) = self.hub.fetch(id).await? {
+                let kept = stored.env.about.as_ref().filter(|a| **a != empty);
                 ensure!(
-                    live.is_some_and(|d| Some(d.revision) == seat.revision)
-                        && self.hub.clock().now() - checking < chrono::Duration::minutes(1),
-                    "stale seat publication"
+                    stored.env.kind == kind
+                        && same_version(kind, stored.env.v, v)
+                        && stored.body == *body
+                        && kept == about,
+                    "event id already used"
                 );
+            } else {
+                if let Some(seat) = seat {
+                    // Startup has no beat deadline. An absent event can be a day
+                    // out of date by the time this host resumes after takeover.
+                    let live = self.hub.doc_get(&seat.name).await?;
+                    ensure!(
+                        live.is_some_and(|d| Some(d.revision) == seat.revision)
+                            && self.hub.clock().now() - checking < chrono::Duration::minutes(1),
+                        "stale seat publication"
+                    );
+                }
+                let mut draft = Draft::new(kind, body.clone()).v(v).id(id);
+                if let Some(about) = about {
+                    draft = draft.about(about.clone());
+                }
+                draft.expected_events_tail = tail;
+                match self.hub.publish(draft).await {
+                    Err(kit::HubError::Conflict { .. }) if tail.is_some() => continue,
+                    result => {
+                        result?;
+                    }
+                }
             }
-            let mut draft = Draft::new(kind, body.clone()).v(v).id(id);
-            if let Some(about) = about {
-                draft = draft.about(about.clone());
-            }
-            self.hub.publish(draft).await?;
+            return Ok(());
         }
-        Ok(())
     }
     // The kit's schema reader also checks referenced parts. Keep errors
     // independent of the contents of a role's message or a rules document.

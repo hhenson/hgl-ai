@@ -1452,7 +1452,22 @@ async fn took_over(bus: &Bus, run: &Value) -> Result<bool> {
     }))
 }
 
-/// Fill a temporary view for queueing, status and explicit end-wait.
+/// Most admission checks can borrow the document, including every
+/// worker and topic. Copy only a desk with an unresolved wait.
+pub(super) async fn scoped<'a>(bus: &Bus, value: &'a Value) -> Result<std::borrow::Cow<'a, Value>> {
+    if value["seat"]["kind"] == "control"
+        && list(value, "asks")
+            .iter()
+            .any(|a| dispatch::waiting(a) && a["task"].is_null() && a["ref"].is_string())
+    {
+        let mut owned = value.clone();
+        scope_waits(bus, &mut owned).await?;
+        return Ok(std::borrow::Cow::Owned(owned));
+    }
+    Ok(std::borrow::Cow::Borrowed(value))
+}
+
+/// Fill a temporary view for queueing, closures, tree admission and status.
 /// Never persist this copy or use it to match a reply. An older ask and
 /// its reply can both omit the task that the immutable request proves.
 pub(super) async fn scope_waits(bus: &Bus, value: &mut Value) -> Result<()> {
