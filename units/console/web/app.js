@@ -509,7 +509,7 @@ function goneCard({ id, masked, out, earlier }, full) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, null) },
     h("p", null, h("small", null, out === null ? "Taken out" : `Taken out ${clock(out)}`)),
-    versions(id, earlier, busy, full, masked),
+    earlier.length ? versions(id, earlier, busy, full, masked) : null,
     masked ? (signedIn() ? h("p", { class: "quiet" }, MASKED_WAY) : null) : wayEnd(id));
 }
 
@@ -518,7 +518,9 @@ function waysView() {
   const { status, past } = state;
   const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
   if (wrong) return [h("section", { class: "cards" }, h("h2", null, "How you work"), h("p", { class: "empty card" }, `The lines cannot be shown: ${wrong}`))];
-  const { lines, gone, full } = model.ways(state.docs, past?.lines);
+  const keep = [...(signedIn() ? Object.keys(drafts) : []), ...tries.keys()]
+    .filter((k) => k.startsWith("way-") && k.length > 4).map((k) => k.slice(4));
+  const { lines, gone, full } = model.ways(state.docs, past?.lines, keep);
   const cap = full ? `All ${model.MOST_WAYS} lines are in use. Take one out before you add another or put one back.` : `${lines.length} of at most ${model.MOST_WAYS} lines are in use.`;
   // A line moves between the two lists with its form, so neither changes while a row is held.
   return [

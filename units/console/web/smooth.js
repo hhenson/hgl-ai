@@ -52,7 +52,8 @@ export function released(held, now) {
 /** Whether the children of `parent` keep their places. In `data-still` all that is in it does. */
 function still(parent, children, hold) {
   if (!hold) return false;
-  if (hold.range?.intersectsNode(parent)) return true;
+  const scope = parent.closest?.("[data-still]");
+  if (hold.range && (hold.range.intersectsNode(parent) || (scope && hold.range.intersectsNode(scope)))) return true;
   return hold.at.some((at) => listOf(at) === parent || at.closest("[data-still]")?.contains(parent)
     || children.some((c) => c.dataset?.row !== undefined && c.contains(at)));
 }
