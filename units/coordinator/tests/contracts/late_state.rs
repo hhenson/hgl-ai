@@ -195,6 +195,7 @@ async fn a_wake_whose_bind_is_refused_leaves_no_wait_and_the_task_to_the_next_ro
 enum Cut {
     None,
     OperatorSave,
+    OperatorWake,
     TimerSave,
     TimerWake,
 }
@@ -205,6 +206,11 @@ async fn a_wake_during_an_operators_step_comes_again_when_the_step_is_refused() 
     for cut in [Cut::None, Cut::OperatorSave, Cut::TimerSave, Cut::TimerWake] {
         refused_step(cut).await;
     }
+}
+
+#[tokio::test]
+async fn a_failed_wake_does_not_reopen_the_same_refused_request() {
+    refused_step(Cut::OperatorWake).await;
 }
 
 async fn refused_step(cut: Cut) {
@@ -233,7 +239,7 @@ async fn refused_step(cut: Cut) {
     assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
     assert_eq!(assigned(&p), Vec::<u64>::new());
 
-    // The bridge voided the open bind, and refuses the next request's too.
+    // The bridge voided the open bind and refuses the retry.
     let worker = &bind["worker"];
     let seat = json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],
         "bindings":[],"voided":[bind["number"]]});
@@ -242,10 +248,11 @@ async fn refused_step(cut: Cut) {
     let refused = Reply::refused("tree in use");
     p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
     let answering = p.answer_requests(&unit).await;
-    let ask = request("ov-2", 2385, assign());
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
     match cut {
         Cut::None => (),
         Cut::OperatorSave => p.hub.cut("doc.coordinator.pool", 0),
+        Cut::OperatorWake => p.hub.cut("evt.coordinator.decision", 0),
         Cut::TimerSave | Cut::TimerWake => {
             p.clock.advance(RETRY);
             let timer = watched(&p, &ctx, 1).await.remove(0);
@@ -260,18 +267,37 @@ async fn refused_step(cut: Cut) {
             assert_eq!(wakes(&p).len(), 1, "{cut:?}");
         }
     }
-    // Before the next timer, ov-2 recovers ov-1 or its missing wake.
-    assert_eq!(refusal(take(&ctx, &ask).await), "tree in use");
+    let ready = if matches!(cut, Cut::OperatorWake) {
+        // Resume ov-1 itself. From the moment its refusal is saved, the
+        // bridge would accept a fresh bind, including on the internal retry.
+        let saved = p.hub.gate("wrote:doc.coordinator.pool");
+        let (result, ready) = tokio::join!(take(&ctx, &ask), async {
+            saved.reached().await;
+            drop(answering);
+            let ready = p.answer_requests(&unit).await;
+            saved.open();
+            ready
+        });
+        assert_eq!(refusal(result), "tree in use");
+        assert_eq!(refusal(take(&ctx, &ask).await), "tree in use");
+        assert_eq!(binds().len(), 4);
+        assert!(binds().iter().all(|m| m.body["number"] == bind["number"]));
+        ready
+    } else {
+        // A distinct request recovers ov-1 or its missing wake, then tries
+        // its own bind before the next timer.
+        let next = request("ov-2", 2385, assign());
+        assert_eq!(refusal(take(&ctx, &next).await), "tree in use");
+        assert_ne!(binds().last().unwrap().body["step"], bind["step"]);
+        drop(answering);
+        p.answer_requests(&unit).await
+    };
     let original = binds()
         .into_iter()
         .filter(|m| m.body["step"] == bind["step"]);
     let retried = matches!(cut, Cut::OperatorSave | Cut::TimerSave);
     assert_eq!(original.count(), 4 + usize::from(retried), "{cut:?}");
     assert_eq!(assigned(&p), Vec::<u64>::new());
-    drop(answering);
-
-    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
-    let _answering = p.answer_requests(&unit).await;
     let found = wakes(&p);
     assert_eq!(found.len(), 2, "{cut:?}");
     for _ in 0..2 {
@@ -279,6 +305,8 @@ async fn refused_step(cut: Cut) {
         assert_eq!(assigned(&p), [2385], "{cut:?}");
     }
     assert_eq!(wakes(&p).len(), 2);
+    assert_ne!(binds().last().unwrap().body["step"], bind["step"]);
+    assert!(ready.findings().is_empty());
     assert_eq!(waits(&ctx).await, json!([]));
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }

@@ -1556,7 +1556,8 @@ the note waits until the hold ends, also for a worker that is bound already.
 An `assign` is refused, with what stands in the way, while a turn of the worker
 runs, while its last note is not over (`doc.bridge.note.*` has no end), and
 once the task is over. A bind that the bridge refuses refuses the step too, and
-the task waits on as before.
+the task waits on as before. The row keeps the refused request and reason so
+that recovering its wake gives the same answer without another bind.
 
 The step is saved in the task's row before anything goes out, and its IDs come
 from the request. A restart finishes it once. Its decision has the rule

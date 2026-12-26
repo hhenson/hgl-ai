@@ -216,6 +216,9 @@ struct Row {
     // The operator's last step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stepped: Option<step::Stepped>,
+    // A definite refusal survives clearing the open step and publishing its wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_bind: Option<Box<step::RefusedBind>>,
     // The last open bind that a step's `--over` made void (#4435).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voided: Option<Box<step::Voided>>,
@@ -341,6 +344,7 @@ impl Row {
             parked: None,
             last_note: None,
             stepped: None,
+            refused_bind: None,
             voided: None,
             one_more: Default::default(),
             unserved: Vec::new(),
@@ -1518,7 +1522,13 @@ impl Handling<'_> {
                         // Nothing of its own tries this task again. After an
                         // operator's step it waits as it did before, and a
                         // worker that is bound has its place.
-                        if step.asked.is_none() && step.resent.is_none() {
+                        if let Some(asked) = &step.asked {
+                            journal.row.refused_bind = Some(Box::new(step::RefusedBind::new(
+                                &asked.request,
+                                &reason,
+                                self.tuning.get().escalation_bytes,
+                            )));
+                        } else if step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
                         }
                         journal.row.pending = None;

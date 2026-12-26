@@ -39,6 +39,24 @@ pub(super) struct Voided {
     what: String,
 }
 
+/// The bridge's last refusal of an operator bind. The reply to the operator
+/// can still be outstanding after the bind is closed.
+#[derive(Serialize, Deserialize)]
+pub(super) struct RefusedBind {
+    request: String,
+    why: String,
+}
+
+impl RefusedBind {
+    pub(super) fn new(request: &str, why: &str, limit: usize) -> Self {
+        Self {
+            request: request.into(),
+            // take_step escapes the answer, including on replay.
+            why: crate::redact::bound(hgl_ai_kit::redact::redact(why), limit),
+        }
+    }
+}
+
 impl Stepped {
     /// The repeated review request that is not on record yet.
     pub(super) fn open_review(&self) -> Option<&routing::Order> {
@@ -503,6 +521,13 @@ impl Handling<'_> {
         }
         if let Some(v) = j.row.voided.as_ref().filter(|v| v.request == request) {
             *voided = Some(v.what.clone());
+        }
+        if let Some(b) = j.row.refused_bind.as_ref().filter(|b| b.request == request) {
+            // Loading recovered any missing wake. A later step owns its own timer.
+            if j.row.stepped.is_none() {
+                again::set(&STEP, hub, task, 0, None).await?;
+            }
+            return refused(b.why.clone());
         }
         if ask.over && mine.is_none() {
             let done = self.void_elsewhere(hub, &mut j, &mut rev, (request, ask), voided);
