@@ -6,7 +6,7 @@
     "life": {
       "type": "integer",
       "minimum": 1,
-      "description": "Added (hgl-ai#5246). The life of the task in `env.about.issue`, by the place in EVT of the event that opened its issue again, as in `req.bridge.bind.v1`. Absent for the first life or when the asker states none. Retry a saved step with its original request id and body, including an old `{}` without `life` (#5250). For joined asks the lander keeps the greatest stated life across restarts (#5194)."
+      "description": "Added (hgl-ai#5246). The life of the task in `env.about.issue`, by the place in EVT of the event that opened its issue again, as in `req.bridge.bind.v1`. Absent for the first life or when the asker states none. Keep the step's saved body unchanged on every attempt, including a legacy `{}` without `life` (#5250). After silence or the kit's late refusal, reuse the current attempt's saved request id. After a lander refusal with `value.again` true, persist a fresh request id for the same step before retrying, since the hub keeps the refusal under the previous id (#3407). For joined asks the lander keeps the greatest stated life across restarts (#5194)."
     },
     "builds": {
       "type": "array",
