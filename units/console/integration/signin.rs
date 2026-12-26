@@ -1,7 +1,7 @@
 //! Sign-in (OWN-6) end to end: mock GitHub and Apple, a software passkey, the console's
 //! router on loopback. No hub and no real OAuth call. v2's `crates/console/tests/signin.rs`.
 
-#[path = "support/signin.rs"]
+#[path = "../tests/support/signin.rs"]
 mod common;
 
 use std::sync::{Arc, Mutex};

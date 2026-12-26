@@ -21,12 +21,12 @@ use hgl_ai_kit::{
 };
 use serde_json::{Map, Value, json};
 
-#[path = "support/inputs.rs"]
+#[path = "../tests/support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
-#[path = "integration/answer.rs"]
+#[path = "live/answer.rs"]
 mod answer;
-#[path = "integration/signin.rs"]
+#[path = "live/signin.rs"]
 mod signin;
 
 const GUARD: Duration = Duration::from_secs(60);
@@ -401,15 +401,15 @@ fn the_pages_own_tests() {
     let dir = OwnedDir::new("console-web").unwrap();
     for (name, text) in [
         ("chat.js", include_str!("../web/chat.js")),
-        ("chat.test.mjs", include_str!("chat.test.mjs")),
+        ("chat.test.mjs", include_str!("../tests/chat.test.mjs")),
         ("drafts.js", include_str!("../web/drafts.js")),
-        ("drafts.test.mjs", include_str!("drafts.test.mjs")),
+        ("drafts.test.mjs", include_str!("../tests/drafts.test.mjs")),
         ("find.js", include_str!("../web/find.js")),
-        ("find.test.mjs", include_str!("find.test.mjs")),
+        ("find.test.mjs", include_str!("../tests/find.test.mjs")),
         ("model.js", include_str!("../web/model.js")),
-        ("model.test.mjs", include_str!("model.test.mjs")),
+        ("model.test.mjs", include_str!("../tests/model.test.mjs")),
         ("tap.js", include_str!("../web/tap.js")),
-        ("tap.test.mjs", include_str!("tap.test.mjs")),
+        ("tap.test.mjs", include_str!("../tests/tap.test.mjs")),
         ("package.json", r#"{ "type": "module" }"#),
     ] {
         fs::write(dir.path().join(name), text).unwrap();
@@ -435,8 +435,11 @@ fn the_pages_own_tests() {
 fn a_browser_that_stops_is_reported() {
     let dir = OwnedDir::new("console-browser").unwrap();
     for (name, text) in [
-        ("browser.mjs", include_str!("browser.mjs")),
-        ("browser.test.mjs", include_str!("browser.test.mjs")),
+        ("browser.mjs", include_str!("../tests/browser.mjs")),
+        (
+            "browser.test.mjs",
+            include_str!("../tests/browser.test.mjs"),
+        ),
         ("package.json", r#"{ "type": "module" }"#),
     ] {
         fs::write(dir.path().join(name), text).unwrap();
@@ -471,12 +474,15 @@ fn a_change_moves_the_page_smoothly() {
         ("web/session.js", include_str!("../web/session.js")),
         ("web/smooth.js", include_str!("../web/smooth.js")),
         ("web/tap.js", include_str!("../web/tap.js")),
-        ("browser.mjs", include_str!("browser.mjs")),
-        ("burst.mjs", include_str!("burst.mjs")),
-        ("smooth.test.mjs", include_str!("smooth.test.mjs")),
-        ("talk.test.mjs", include_str!("talk.test.mjs")),
-        ("threads.mjs", include_str!("threads.mjs")),
-        ("threads.test.mjs", include_str!("threads.test.mjs")),
+        ("browser.mjs", include_str!("../tests/browser.mjs")),
+        ("burst.mjs", include_str!("../tests/burst.mjs")),
+        ("smooth.test.mjs", include_str!("../tests/smooth.test.mjs")),
+        ("talk.test.mjs", include_str!("../tests/talk.test.mjs")),
+        ("threads.mjs", include_str!("../tests/threads.mjs")),
+        (
+            "threads.test.mjs",
+            include_str!("../tests/threads.test.mjs"),
+        ),
         ("package.json", r#"{ "type": "module" }"#),
     ] {
         fs::write(dir.path().join(name), text).unwrap();
