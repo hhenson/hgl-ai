@@ -412,10 +412,9 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
         Ok(record) => Ok(serde_json::to_value(record)?),
         Err(why) => Err(refuse(None, why)),
     };
-    let refreshed = result.is_ok()
-        && auth::read(&login.join(auth::FILE))
-            .ok()
-            .is_some_and(|after| before.as_deref() != Some(after.as_slice()));
+    let refreshed = auth::read(&login.join(auth::FILE))
+        .ok()
+        .is_some_and(|a| auth::has_token(&a) && before.as_deref() != Some(a.as_slice()));
     if refreshed {
         if let Err(e) = auth::sync_refreshed(&login) {
             tracing::warn!("syncing refreshed binding credentials: {e}");

@@ -12,22 +12,34 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
+use hgl_ai_kit::adaptor::binding::Binding;
 use hgl_ai_kit::adaptor::stamp::sha256_hex;
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, flock, fstat, openat,
     readlinkat, renameat, statat, unlinkat,
 };
 use rustix::io::{Errno, retry_on_intr};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 /// The CLI's saved login file inside a login or binding directory.
 pub(crate) const FILE: &str = "auth.json";
 /// Per-login lock serializing writes to `<login>/auth.json` and binding copies.
 const LOCK: &str = ".auth.lock";
-/// Marker recording the SHA-256 digest of a login renewal whose binding propagation
-/// was incomplete and must be retried on the next `where`, `usage`, `forget`, or `login`.
+/// Marker recording unfinished binding credential propagation (SHA-256 digest and
+/// unfinished binding keys only — never credential bytes) for retry on the next
+/// `where`, `usage`, or `forget`.
 const PENDING: &str = ".auth.pending";
+const MAX_PENDING: u64 = 256 * 1024;
 const TMP_PREFIX: &str = ".auth.json.";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Pending {
+    digest: String,
+    scan_all: bool,
+    bindings: Vec<String>,
+    force: bool,
+}
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -161,25 +173,29 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
     }
     let login_fd = held.login.as_fd();
     write_file_atomic_at(login_fd, FILE, bytes)?;
-    match sync_bindings_locked(login_fd, login, bytes, false) {
-        Ok(()) => {
-            clear_pending_at(login_fd);
-            Ok(())
-        }
-        Err(e) => {
-            let digest = sha256_hex(bytes);
-            if let Err(pe) = write_file_atomic_at(login_fd, PENDING, digest.as_bytes()) {
-                tracing::warn!("recording pending binding update: {pe}");
-            }
-            Err(io::Error::other(format!(
-                "saved login auth.json, but incomplete binding update: {e}"
-            )))
-        }
+    let report = sync_bindings(login_fd, login, bytes, None, false, &[]);
+    if report.failures == 0 {
+        clear_pending_at(login_fd);
+        Ok(())
+    } else {
+        let pending = Pending {
+            digest: sha256_hex(bytes),
+            scan_all: report.scan_failed,
+            bindings: report.failed_bindings,
+            force: true,
+        };
+        write_pending_at(login_fd, &pending);
+        let summary = report.summary();
+        Err(io::Error::other(format!(
+            "saved login auth.json, but incomplete binding update: {summary}"
+        )))
     }
 }
 
 /// Propagate a `<login>/auth.json` refreshed outside `login` (e.g., by `codex app-server`),
 /// preserving any binding whose CLI already wrote a strictly newer `last_refresh`.
+/// If any binding fails to update, `<login>/.auth.pending` records the unfinished work
+/// for retry on subsequent `where`, `usage`, or `forget` calls.
 pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     let held = lock(login)?;
     let login_fd = held.login.as_fd();
@@ -187,19 +203,42 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
         clear_pending_at(login_fd);
         return Ok(());
     };
-    let pending = read_pending_at(login_fd)?;
-    let force = pending
-        .as_deref()
-        .is_some_and(|d| d == sha256_hex(&bytes).as_bytes());
-    sync_bindings_locked(login_fd, login, &bytes, !force)?;
-    if pending.is_some() {
-        clear_pending_at(login_fd);
+    if !has_token(&bytes) {
+        return Ok(());
     }
-    Ok(())
+    let existing = read_pending_at(login_fd)?;
+    let forced_all = existing.as_ref().is_some_and(|p| p.force && p.scan_all);
+    let forced_bindings: Vec<String> = existing
+        .as_ref()
+        .filter(|p| p.force && !p.scan_all)
+        .map(|p| p.bindings.clone())
+        .unwrap_or_default();
+    let report = sync_bindings(
+        login_fd,
+        login,
+        &bytes,
+        None,
+        !forced_all,
+        &forced_bindings,
+    );
+    if report.failures == 0 {
+        clear_pending_at(login_fd);
+        Ok(())
+    } else {
+        let pending = Pending {
+            digest: sha256_hex(&bytes),
+            scan_all: report.scan_failed,
+            bindings: report.failed_bindings,
+            force: forced_all,
+        };
+        write_pending_at(login_fd, &pending);
+        Err(io::Error::other(report.summary()))
+    }
 }
 
-/// Retry binding credential propagation if a prior `install` left `<login>/.auth.pending`.
-/// No-op when no retry is pending.
+/// Retry unfinished binding credential propagation recorded in `<login>/.auth.pending`.
+/// Targets only bindings that failed (unless scanning `sessions/` itself failed) so
+/// bindings that already received the update keep any later CLI-side refreshes.
 pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
     let held = lock(login)?;
     let login_fd = held.login.as_fd();
@@ -210,10 +249,30 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
         clear_pending_at(login_fd);
         return Ok(());
     };
-    let preserve = pending.as_slice() != sha256_hex(&bytes).as_bytes();
-    sync_bindings_locked(login_fd, login, &bytes, preserve)?;
-    clear_pending_at(login_fd);
-    Ok(())
+    if !has_token(&bytes) {
+        return Ok(());
+    }
+    let digest = sha256_hex(&bytes);
+    let only = if pending.scan_all {
+        None
+    } else {
+        Some(pending.bindings.as_slice())
+    };
+    let preserve = !(pending.force && pending.digest == digest);
+    let report = sync_bindings(login_fd, login, &bytes, only, preserve, &[]);
+    if report.failures == 0 {
+        clear_pending_at(login_fd);
+        Ok(())
+    } else {
+        let updated = Pending {
+            digest,
+            scan_all: report.scan_failed,
+            bindings: report.failed_bindings,
+            force: !preserve,
+        };
+        write_pending_at(login_fd, &updated);
+        Err(io::Error::other(report.summary()))
+    }
 }
 
 /// Read-only inspection of `<login>/.auth.pending` for `health`.
@@ -232,8 +291,9 @@ pub(crate) fn sync_binding(login: &Path, dir: &Path) -> io::Result<()> {
     // Reject redirected symlinks and non-regular files before touching `<login>`.
     let _ = binding_auth_state(dir_fd.as_fd(), login)?;
     let held = lock(login)?;
+    let login_fd = held.login.as_fd();
     let state = binding_auth_state(dir_fd.as_fd(), login)?;
-    let Some(bytes) = read_login_at(held.login.as_fd())? else {
+    let Some(bytes) = read_login_at(login_fd)? else {
         if state != BindingAuth::Missing {
             match unlinkat(&dir_fd, FILE, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => {}
@@ -242,16 +302,34 @@ pub(crate) fn sync_binding(login: &Path, dir: &Path) -> io::Result<()> {
         }
         return Ok(());
     };
-    let force_pending = read_pending_at(held.login.as_fd())?
-        .as_deref()
-        .is_some_and(|d| d == sha256_hex(&bytes).as_bytes());
-    if state == BindingAuth::Regular
-        && let Some(existing) = read_private_copy(dir_fd.as_fd())
-        && (existing == bytes || (!force_pending && binding_is_newer(&existing, &bytes)))
-    {
-        return Ok(());
+    let key = dir.file_name().and_then(|n| n.to_str());
+    let pending = read_pending_at(login_fd)?;
+    let digest = sha256_hex(&bytes);
+    let is_pending_target = pending
+        .as_ref()
+        .is_some_and(|p| p.scan_all || key.is_some_and(|k| p.bindings.iter().any(|b| b == k)));
+    let force_this = is_pending_target
+        && pending
+            .as_ref()
+            .is_some_and(|p| p.force && p.digest == digest);
+    let unchanged = state == BindingAuth::Regular
+        && read_private_copy(dir_fd.as_fd())
+            .is_some_and(|ex| ex == bytes || (!force_this && binding_is_newer(&ex, &bytes)));
+    if !unchanged {
+        write_file_atomic_at(dir_fd.as_fd(), FILE, &bytes)?;
     }
-    write_file_atomic_at(dir_fd.as_fd(), FILE, &bytes)
+    if let (Some(mut p), Some(k)) = (pending, key)
+        && !p.scan_all
+        && p.bindings.iter().any(|b| b == k)
+    {
+        p.bindings.retain(|b| b != k);
+        if p.bindings.is_empty() {
+            clear_pending_at(login_fd);
+        } else {
+            write_pending_at(login_fd, &p);
+        }
+    }
+    Ok(())
 }
 
 /// Verify that a confined run's binding directory already holds a regular `auth.json`
@@ -322,7 +400,7 @@ fn read_login_at(login: BorrowedFd<'_>) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn read_pending_at(login: BorrowedFd<'_>) -> io::Result<Option<Vec<u8>>> {
+fn read_pending_at(login: BorrowedFd<'_>) -> io::Result<Option<Pending>> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match openat(login, PENDING, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
@@ -331,15 +409,31 @@ fn read_pending_at(login: BorrowedFd<'_>) -> io::Result<Option<Vec<u8>>> {
         Err(e) => return Err(e.into()),
     };
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > 256 {
+    if !meta.is_file() || meta.len() > MAX_PENDING {
         return Err(io::Error::other("invalid pending marker"));
     }
     let mut bytes = Vec::new();
-    file.take(257).read_to_end(&mut bytes)?;
-    if bytes.len() > 256 {
+    file.take(MAX_PENDING + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PENDING {
         return Err(io::Error::other("invalid pending marker"));
     }
-    Ok(Some(bytes.trim_ascii().to_vec()))
+    Ok(Some(serde_json::from_slice(&bytes).unwrap_or(Pending {
+        digest: String::new(),
+        scan_all: true,
+        bindings: Vec::new(),
+        force: false,
+    })))
+}
+
+fn write_pending_at(login: BorrowedFd<'_>, pending: &Pending) {
+    match serde_json::to_vec(pending) {
+        Ok(bytes) => {
+            if let Err(e) = write_file_atomic_at(login, PENDING, &bytes) {
+                tracing::warn!("recording pending binding update: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("encoding pending binding update: {e}"),
+    }
 }
 
 fn clear_pending_at(login: BorrowedFd<'_>) {
@@ -421,153 +515,186 @@ fn write_file_atomic_at(dir: BorrowedFd<'_>, target: &str, bytes: &[u8]) -> io::
     saved
 }
 
-/// Whether `name` has the shape of a binding directory key (`Binding::key` in `kit`):
+/// Whether `name` is an exact binding directory key emitted by `Binding::key` in `kit`:
 /// `control.<name>.<n>` or `{worker,topic}.<role_or_name>.<repo>.<issue>.<n>[~<hex>]`.
-/// Dated rollout directories (`2026`) and dot-directories (`.forgotten`, `.ended`, `.ending`)
-/// are excluded so credentials are never written outside a real binding.
+/// Validates the exact encoded key by reconstructing the `Binding` and checking
+/// `binding.key() == name`, excluding dated rollout directories (`2026`), dot-directories,
+/// unencoded uppercase repo names, and out-of-range case masks.
 fn is_binding_key(name: &str) -> bool {
-    let pos_u64 = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('0')
-            && s.bytes().all(|b| b.is_ascii_digit())
-            && s.parse::<u64>().is_ok_and(|n| n >= 1)
-    };
-    let name_ok = |s: &str| {
-        let mut chars = s.chars();
-        chars
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && s.len() <= 32
-            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-    };
-    let role_ok = |s: &str| {
-        matches!(s, "impl" | "review" | "debug" | "test" | "pin")
-            || s.strip_prefix("review-").is_some_and(|stage| {
-                let mut chars = stage.chars();
-                chars.next().is_some_and(|c| c.is_ascii_lowercase())
-                    && stage.len() <= 31
-                    && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-            })
-    };
-    let repo_ok = |s: &str| {
-        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-        let mut chars = s.chars();
-        chars.next().is_some_and(word) && s.len() <= 100 && chars.all(|c| word(c) || c == '.')
-    };
-
-    if let Some(rest) = name.strip_prefix("control.") {
+    let candidate = if let Some(rest) = name.strip_prefix("control.") {
         let Some((seat, number)) = rest.split_once('.') else {
             return false;
         };
-        return name_ok(seat) && pos_u64(number);
-    }
-    let (base, has_case_suffix) = match name.split_once('~') {
-        Some((base, hex)) => {
-            if hex.is_empty()
-                || hex.starts_with('0')
-                || !hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                || u128::from_str_radix(hex, 16)
-                    .ok()
-                    .is_none_or(|mask| mask == 0)
-            {
-                return false;
-            }
-            (base, true)
-        }
-        None => (name, false),
-    };
-    let (is_worker, rest) = if let Some(r) = base.strip_prefix("worker.") {
-        (true, r)
-    } else if let Some(r) = base.strip_prefix("topic.") {
-        (false, r)
+        let Ok(number) = number.parse::<u64>() else {
+            return false;
+        };
+        json!({ "seat": { "kind": "control", "name": seat }, "number": number })
     } else {
-        return false;
-    };
-    let Some((first, tail)) = rest.split_once('.') else {
-        return false;
-    };
-    if is_worker {
-        if !role_ok(first) {
+        let (base, mask) = match name.split_once('~') {
+            Some((base, hex)) => {
+                let Ok(mask) = u128::from_str_radix(hex, 16) else {
+                    return false;
+                };
+                (base, mask)
+            }
+            None => (name, 0),
+        };
+        let (kind, rest) = if let Some(r) = base.strip_prefix("worker.") {
+            ("worker", r)
+        } else if let Some(r) = base.strip_prefix("topic.") {
+            ("topic", r)
+        } else {
+            return false;
+        };
+        let Some((first, tail)) = rest.split_once('.') else {
+            return false;
+        };
+        let Some((before_num, number)) = tail.rsplit_once('.') else {
+            return false;
+        };
+        let Some((repo_lower, issue)) = before_num.rsplit_once('.') else {
+            return false;
+        };
+        let (Ok(issue), Ok(number)) = (issue.parse::<u64>(), number.parse::<u64>()) else {
+            return false;
+        };
+        if repo_lower.len() > 100 || (mask >> repo_lower.len()) != 0 {
             return false;
         }
-    } else if !name_ok(first) {
-        return false;
-    }
-    let Some((before_num, number)) = tail.rsplit_once('.') else {
-        return false;
+        let mut repo_bytes = repo_lower.as_bytes().to_vec();
+        let len = repo_bytes.len();
+        for (i, b) in repo_bytes.iter_mut().enumerate() {
+            if ((mask >> (len - 1 - i)) & 1) == 1 {
+                if !b.is_ascii_lowercase() {
+                    return false;
+                }
+                *b = b.to_ascii_uppercase();
+            }
+        }
+        let Ok(repo) = String::from_utf8(repo_bytes) else {
+            return false;
+        };
+        if kind == "worker" {
+            json!({
+                "seat": { "kind": "worker", "role": first, "repo": repo, "issue": issue },
+                "number": number,
+            })
+        } else {
+            json!({
+                "seat": { "kind": "topic", "name": first, "repo": repo, "issue": issue },
+                "number": number,
+            })
+        }
     };
-    let Some((repo, issue)) = before_num.rsplit_once('.') else {
-        return false;
-    };
-    if has_case_suffix && repo.bytes().any(|b| b.is_ascii_uppercase()) {
-        return false;
-    }
-    repo_ok(repo) && pos_u64(issue) && pos_u64(number)
+    Binding::from_value(&candidate).is_ok_and(|b| b.key() == name)
 }
 
-fn sync_bindings_locked(
+#[derive(Default)]
+struct SyncReport {
+    scan_failed: bool,
+    failed_bindings: Vec<String>,
+    failures: usize,
+    first_error: Option<String>,
+}
+
+impl SyncReport {
+    fn record(&mut self, binding: Option<&str>, why: String) {
+        tracing::warn!("{why}");
+        self.failures += 1;
+        if self.first_error.is_none() {
+            self.first_error = Some(why);
+        }
+        if let Some(name) = binding
+            && !self.failed_bindings.iter().any(|b| b == name)
+        {
+            self.failed_bindings.push(name.to_owned());
+        }
+    }
+
+    fn summary(&self) -> String {
+        let first = self.first_error.as_deref().unwrap_or("unknown error");
+        format!("{} binding update(s) failed (first: {first})", self.failures)
+    }
+}
+
+fn sync_bindings(
     login_fd: BorrowedFd<'_>,
     login: &Path,
     bytes: &[u8],
+    only_bindings: Option<&[String]>,
     preserve_newer: bool,
-) -> io::Result<()> {
+    forced_bindings: &[String],
+) -> SyncReport {
+    let mut report = SyncReport::default();
     let sessions = match openat(login_fd, "sessions", DIR, Mode::empty()) {
         Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(()),
-        Err(e) => return Err(io::Error::other(format!("opening sessions: {e}"))),
-    };
-    let mut names = Vec::new();
-    let mut failures = 0usize;
-    let mut first_error: Option<String> = None;
-    let mut record = |why: String| {
-        tracing::warn!("{why}");
-        failures += 1;
-        if first_error.is_none() {
-            first_error = Some(why);
+        Err(Errno::NOENT) => return report,
+        Err(e) => {
+            report.scan_failed = true;
+            report.record(None, format!("opening sessions: {e}"));
+            return report;
         }
     };
-    match Dir::read_from(&sessions) {
-        Ok(entries) => {
-            for entry in entries {
-                match entry {
-                    Ok(entry) => {
-                        let name = entry.file_name();
-                        if name.to_str().is_ok_and(is_binding_key) {
-                            names.push(name.to_owned());
+    let names: Vec<String> = match only_bindings {
+        Some(list) => list.iter().filter(|n| is_binding_key(n)).cloned().collect(),
+        None => {
+            let mut found = Vec::new();
+            match Dir::read_from(&sessions) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => {
+                                if let Ok(name) = entry.file_name().to_str()
+                                    && is_binding_key(name)
+                                {
+                                    found.push(name.to_owned());
+                                }
+                            }
+                            Err(e) => {
+                                report.scan_failed = true;
+                                report.record(None, format!("reading sessions dir: {e}"));
+                            }
                         }
                     }
-                    Err(e) => record(format!("reading sessions directory: {e}")),
+                }
+                Err(e) => {
+                    report.scan_failed = true;
+                    report.record(None, format!("reading sessions: {e}"));
+                    return report;
                 }
             }
+            found.sort();
+            found
         }
-        Err(e) => return Err(io::Error::other(format!("reading sessions: {e}"))),
-    }
+    };
     for name in names {
-        let dir = match openat(&sessions, name.as_c_str(), DIR, Mode::empty()) {
+        let dir = match openat(&sessions, name.as_str(), DIR, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT | Errno::NOTDIR) => continue,
             Err(Errno::LOOP) => {
-                record("unexpected symlink in sessions directory".into());
+                report.record(
+                    Some(&name),
+                    "unexpected symlink in sessions directory".into(),
+                );
                 continue;
             }
             Err(e) => {
-                record(format!("opening binding for credential update: {e}"));
+                report.record(
+                    Some(&name),
+                    format!("opening binding for credential update: {e}"),
+                );
                 continue;
             }
         };
-        if let Err(e) = update_binding_at(dir.as_fd(), login, bytes, preserve_newer) {
-            record(format!("updating binding credentials: {e}"));
+        let preserve = preserve_newer && !forced_bindings.iter().any(|b| b == &name);
+        if let Err(e) = update_binding_at(dir.as_fd(), login, bytes, preserve) {
+            report.record(
+                Some(&name),
+                format!("updating binding credentials: {e}"),
+            );
         }
     }
-    if let Some(first) = first_error {
-        Err(io::Error::other(format!(
-            "{failures} binding update(s) failed (first: {first})"
-        )))
-    } else {
-        Ok(())
-    }
+    report
 }
 
 fn update_binding_at(
@@ -767,6 +894,10 @@ mod tests {
             ".ended",
             ".ending",
             "other",
+            "worker.impl.Demo.12.1",
+            "worker.impl.demo.12.1~10",
+            "worker.impl.a-b.12.1~2",
+            "worker.impl.demo.12.01",
             "worker.impl.demo.12.0",
             "worker.impl.demo.0.1",
             "worker.impl.Demo.12.1~8",
@@ -790,13 +921,30 @@ mod tests {
         let b3 = sessions.join("worker.impl.demo.12.3");
         let b4 = sessions.join("worker.impl.demo.12.4");
         let dated = sessions.join("2026/11/27");
+        let bad_case = sessions.join("worker.impl.Demo.12.1");
+        let bad_mask = sessions.join("worker.impl.demo.12.1~10");
         let forgotten = sessions.join(".forgotten");
         let outside = d.path().join("outside");
-        for dir in [&b1, &b2, &b3, &b4, &dated, &forgotten, &outside] {
+        for dir in [
+            &b1, &b2, &b3, &b4, &dated, &bad_case, &bad_mask, &forgotten, &outside,
+        ] {
             fs::create_dir_all(dir).unwrap();
         }
-        let old = br#"{"tokens":{"access_token":"old"}}"#;
-        let new = br#"{"tokens":{"access_token":"new"}}"#;
+        let old = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"old"},"#,
+            r#""last_refresh":"2026-11-27T17:00:00Z"}"#,
+        )
+        .as_bytes();
+        let new = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"new"},"#,
+            r#""last_refresh":"2026-11-27T18:00:00Z"}"#,
+        )
+        .as_bytes();
+        let post_install = concat!(
+            r#"{"tokens":{"account_id":"acct-1","access_token":"post"},"#,
+            r#""last_refresh":"2026-11-27T19:00:00Z"}"#,
+        )
+        .as_bytes();
         fs::write(login.join(FILE), old).unwrap();
         fs::write(b1.join(FILE), old).unwrap();
         symlink(login.join(FILE), b2.join(FILE)).unwrap();
@@ -833,9 +981,22 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
         assert!(!sessions.join("2026").join(FILE).exists());
+        assert!(!bad_case.join(FILE).exists());
+        assert!(!bad_mask.join(FILE).exists());
         assert!(!forgotten.join(FILE).exists());
 
-        // Fix the broken bindings and retry pending propagation.
+        // Binding `b1` (which already succeeded) refreshes its copy to a later timestamp.
+        // Retrying pending work or calling `sync_binding` on `b1` must preserve it even
+        // while `b3`/`b4` are still failing.
+        let b1_auth = b1.join(FILE);
+        fs::write(&b1_auth, post_install).unwrap();
+        fs::set_permissions(&b1_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(retry_pending(&login).is_err());
+        assert_eq!(fs::read(&b1_auth).unwrap(), post_install);
+        sync_binding(&login, &b1).unwrap();
+        assert_eq!(fs::read(&b1_auth).unwrap(), post_install);
+
+        // Fix the broken bindings and retry pending propagation; `b1` stays preserved.
         fs::remove_file(b3.join(FILE)).unwrap();
         if non_root {
             assert_eq!(fs::read(b4.join(FILE)).unwrap(), old);
@@ -843,6 +1004,7 @@ mod tests {
         }
         retry_pending(&login).unwrap();
         assert!(!login.join(PENDING).exists());
+        assert_eq!(fs::read(&b1_auth).unwrap(), post_install);
         assert_eq!(fs::read(b3.join(FILE)).unwrap(), new);
         assert_eq!(fs::read(b4.join(FILE)).unwrap(), new);
         assert!(!sessions.join("2026").join(FILE).exists());
@@ -865,38 +1027,39 @@ mod tests {
         let first = br#"{"tokens":{"access_token":"first"}}"#;
         let second = br#"{"tokens":{"access_token":"second"}}"#;
 
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (second_tx, second_rx) = mpsc::channel();
-
+        let mut contended_lock = None;
+        let mut blocked_second = false;
         let login = login.as_path();
         std::thread::scope(|s| {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (second_tx, second_rx) = mpsc::channel();
             let t1 = s.spawn(move || {
                 install_with(login, first, || {
-                    entered_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
                 })
                 .unwrap();
             });
             // Wait until `t1` has acquired `.auth.lock` inside `install_with`.
             entered_rx.recv().unwrap();
-            assert_eq!(
-                try_lock(login).err().map(|e| e.kind()),
-                Some(io::ErrorKind::WouldBlock)
-            );
+            contended_lock = try_lock(login).err().map(|e| e.kind());
             let t2 = s.spawn(move || {
                 install_with(login, second, || {
-                    second_tx.send(()).unwrap();
+                    let _ = second_tx.send(());
                 })
                 .unwrap();
             });
             // While `t1` holds `.auth.lock`, `t2` cannot enter its locked section.
-            assert!(second_rx.try_recv().is_err());
-            release_tx.send(()).unwrap();
-            second_rx.recv().unwrap();
+            blocked_second = second_rx.try_recv().is_err();
+            // Always release `t1` before asserting so a regression never hangs `scope`.
+            let _ = release_tx.send(());
+            let _ = second_rx.recv();
             t1.join().unwrap();
             t2.join().unwrap();
         });
+        assert_eq!(contended_lock, Some(io::ErrorKind::WouldBlock));
+        assert!(blocked_second);
         assert_eq!(fs::read(login.join(FILE)).unwrap(), second);
         assert_eq!(fs::read(binding.join(FILE)).unwrap(), second);
     }

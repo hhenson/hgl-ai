@@ -1553,9 +1553,17 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
         };
 
         // Incomplete propagation on a read-only binding fails `login`, warns in `health`,
-        // and recovers via retry on `usage` once permissions are restored.
+        // preserves post-install CLI refreshes on bindings that already succeeded, and
+        // recovers via retry on `usage` once permissions are restored.
         let newer = concat!(
-            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"third-token"}}"#,
+            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"third-token"},"#,
+            r#""last_refresh":"2026-11-27T19:00:00Z"}"#,
+            "\n",
+        )
+        .as_bytes();
+        let b1_post = concat!(
+            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"b1-post"},"#,
+            r#""last_refresh":"2026-11-27T20:00:00Z"}"#,
             "\n",
         )
         .as_bytes();
@@ -1572,11 +1580,48 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
             "{}",
             warned.stdout
         );
+
+        // `b1` refreshes itself after the renewal; unchanged `usage` and `where` on `b1`
+        // must keep `b1`'s newer copy even while `b2` is still pending.
+        let b1_auth = b1.join("auth.json");
+        std::fs::write(&b1_auth, b1_post).unwrap();
+        mode(&b1_auth, 0o600);
+        let still_pending = h.call(&["usage", "--account", "codex-a", "--json"], b"");
+        assert_eq!(still_pending.code, 0, "{}", still_pending.stdout);
+        assert_eq!(std::fs::read(&b1_auth).unwrap(), b1_post);
+        assert_eq!(h.where_("codex-a", 1), b1);
+        assert_eq!(std::fs::read(&b1_auth).unwrap(), b1_post);
+
         mode(&b2, 0o700);
         let retried = h.call(&["usage", "--account", "codex-a", "--json"], b"");
         assert_eq!(retried.code, 0, "{}{}", retried.stdout, retried.stderr);
+        assert_eq!(std::fs::read(&b1_auth).unwrap(), b1_post);
         assert_private_copy(&b2, newer);
         assert!(!login.join(".auth.pending").exists());
+
+        // An `app-server` auth refresh propagates even when limits collection fails, and
+        // retains failed bindings in `.auth.pending` for retry on a later unchanged poll.
+        let u_login = h.signed_in("codex-u");
+        std::fs::remove_dir_all(u_login.join("sessions")).unwrap();
+        let ub1 = h.where_("codex-u", 1);
+        let ub2 = h.where_("codex-u", 2);
+        let app_refreshed = concat!(
+            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"app-srv-tok"},"#,
+            r#""last_refresh":"2026-11-27T21:00:00Z"}"#,
+            "\n",
+        )
+        .as_bytes();
+        std::fs::write(u_login.join("app-server-refresh.json"), app_refreshed).unwrap();
+        mode(&ub2, 0o500);
+        let failed_usage = h.call(&["usage", "--account", "codex-u", "--json"], b"");
+        assert_eq!(failed_usage.code, 1, "{}", failed_usage.stdout);
+        assert_eq!(std::fs::read(ub1.join("auth.json")).unwrap(), app_refreshed);
+        assert!(u_login.join(".auth.pending").is_file());
+        mode(&ub2, 0o700);
+        let retry_usage = h.call(&["usage", "--account", "codex-u", "--json"], b"");
+        assert_eq!(retry_usage.code, 1, "{}", retry_usage.stdout);
+        assert_eq!(std::fs::read(ub2.join("auth.json")).unwrap(), app_refreshed);
+        assert!(!u_login.join(".auth.pending").exists());
 
         // Ordinary mode-000 permission errors outside confinement must fail closed.
         let login_auth = login.join("auth.json");
@@ -1600,7 +1645,7 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
     // renewing the login while a turn runs succeeds and the confined turn reads the update.
     #[cfg(target_os = "linux")]
     if landlock_supported() {
-        let before_ll = std::fs::read(login.join("auth.json")).unwrap();
+        let before_ll = std::fs::read(b1.join("auth.json")).unwrap();
         let after_ll = concat!(
             r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"landlock-renewed"}}"#,
             "\n",

@@ -25,13 +25,14 @@ older value never replaces a newer one.
 Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
 Only a successful challenge with a new valid file replaces the account's
 `auth.json`, under a per-login lock (`.auth.lock`), and updates every existing
-binding's copy. If any binding cannot be updated, `.auth.pending` is recorded
-for retry on the next `where`, `usage`, `forget`, or `login`, `health` warns,
-and `login` reports the incomplete propagation. Login, exec and resume select
-file storage. For a run, `CODEX_HOME` is the binding directory returned by
-`where`, under that login's `sessions/`. Each binding holds its own private
-(`0600`) regular copy of `auth.json` (no symlink to `<login>/auth.json`), so
-renewing a login never invalidates a running turn's Landlock grant (#5692).
+binding's copy. If any binding cannot be updated, `.auth.pending` records the
+unfinished bindings for retry on the next `where`, `usage`, or `forget` (or
+replacement on a subsequent successful `login`), `health` warns, and `login`
+reports the incomplete propagation. Login, exec and resume select file storage.
+For a run, `CODEX_HOME` is the binding directory returned by `where`, under
+that login's `sessions/`. Each binding holds its own private (`0600`) regular
+copy of `auth.json` (no symlink to `<login>/auth.json`), so renewing a login
+never invalidates a running turn's Landlock grant (#5692).
 
 cap alone confines a run, on Linux and macOS. The adaptor passes
 `--dangerously-bypass-approvals-and-sandbox`, fresh and resumed, because Codex's own
