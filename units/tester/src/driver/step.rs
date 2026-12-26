@@ -1,4 +1,6 @@
 //! Preparation, execution and parsing of an individual recipe step.
+#[cfg(all(test, feature = "integration"))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -34,8 +36,8 @@ pub(super) struct Completion {
     pub unreachable: bool,
     /// The host ran out of memory in some attempt, whatever the row says.
     pub host_oom: bool,
-    /// Byte ranges in `STEP.log` holding child output (excluding supervisor
-    /// stop/limit diagnostics appended to the log).
+    /// One range per invocation with saved child output in `STEP.log`.
+    /// Adjacent ranges stay separate so parsing ends at each invocation boundary.
     pub child_ranges: Vec<std::ops::Range<u64>>,
 }
 
@@ -180,19 +182,6 @@ impl Completion {
             if f.source.is_none() {
                 (f.start, f.end) = (0, 0);
             }
-        }
-    }
-
-    fn push_child_range(&mut self, range: std::ops::Range<u64>) {
-        if range.is_empty() {
-            return;
-        }
-        if let Some(last) = self.child_ranges.last_mut()
-            && last.end == range.start
-        {
-            last.end = range.end;
-        } else {
-            self.child_ranges.push(range);
         }
     }
 
@@ -533,26 +522,12 @@ impl StepContext<'_> {
                         }
                         most = most.max(wrote);
                         let offset = first.summary.log_bytes;
-                        for range in next.child_ranges {
-                            first.push_child_range(range.start + offset..range.end + offset);
-                        }
-                        for test in &mut next.parsed.tests {
-                            if test.source.is_none() {
-                                test.start += offset;
-                                test.end += offset
-                            }
-                        }
-                        for f in next
-                            .parsed
-                            .errors
-                            .iter_mut()
-                            .chain(&mut next.parsed.warnings)
-                        {
-                            if f.source.is_none() {
-                                f.start += offset;
-                                f.end += offset
-                            }
-                        }
+                        first.child_ranges.extend(
+                            next.child_ranges
+                                .into_iter()
+                                .map(|range| range.start + offset..range.end + offset),
+                        );
+                        parse::shift_offsets(&mut next.parsed, offset);
                         first.parsed.tests.extend(next.parsed.tests);
                         first.parsed.errors.extend(next.parsed.errors);
                         first.parsed.warnings.extend(next.parsed.warnings);
@@ -1028,25 +1003,6 @@ fn failed_rotation_preserves_observed_attempt_costs() {
 }
 
 #[test]
-fn child_ranges_coalesce_adjacent_and_omit_empty() {
-    let mut done = Completion {
-        summary: StepSummary::new("suite", StepStatus::Pass),
-        parsed: Parsed::default(),
-        unreachable: false,
-        host_oom: false,
-        child_ranges: Vec::new(),
-    };
-    done.push_child_range(0..0);
-    done.push_child_range(0..10);
-    done.push_child_range(10..10);
-    done.push_child_range(10..25);
-    done.push_child_range(25..30);
-    done.push_child_range(90..110);
-    done.push_child_range(110..110);
-    assert_eq!(done.child_ranges, [0..30, 90..110]);
-}
-
-#[test]
 fn unreadable_or_short_report_is_incomplete() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("report.xml");
@@ -1077,19 +1033,14 @@ fn packed_completion(
     packed_selected(root, recipe, script, times, budget, None)
 }
 
-/// [`packed_completion`] of a run that selects steps, as `only` names them.
 #[cfg(all(test, feature = "integration"))]
-fn packed_selected(
-    root: PathBuf,
-    recipe: &Recipe,
+fn packed_fixture(
+    root: &Path,
     script: &str,
-    times: u32,
-    budget: u64,
-    only: Option<Vec<String>>,
-) -> Completion {
+    marks: &Path,
+) -> (Workspace, crate::exec::local::Local) {
     use crate::exec::{launch::Launcher, local::Local};
     use std::os::unix::fs::PermissionsExt;
-    let step = &recipe.steps[0];
     let path = |name: &str| {
         let p = root.join(name);
         std::fs::create_dir_all(&p).unwrap();
@@ -1102,22 +1053,38 @@ fn packed_selected(
     };
     path("pack/tests");
     let program = root.join("pack/tests/check");
-    let marks = PathBuf::from(path("marks"));
-    let mark = marks.join("mark").display().to_string();
 
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut launcher = Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit);
-    launcher.marks.push(marks);
+    launcher.marks.push(marks.to_path_buf());
     let exec = Local {
         launcher,
-        input_root: root.clone(),
+        input_root: root.to_path_buf(),
         inputs: Default::default(),
         place: None,
         sdk: Default::default(),
         rustup_home: None,
         states: Default::default(),
     };
+    (ws, exec)
+}
+
+/// [`packed_completion`] of a run that selects steps, as `only` names them.
+#[cfg(all(test, feature = "integration"))]
+fn packed_selected(
+    root: PathBuf,
+    recipe: &Recipe,
+    script: &str,
+    times: u32,
+    budget: u64,
+    only: Option<Vec<String>>,
+) -> Completion {
+    let step = &recipe.steps[0];
+    let marks = root.join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    let mark = marks.join("mark").display().to_string();
+    let (ws, exec) = packed_fixture(&root, script, &marks);
     let opts = Options {
         release: true,
         times,
@@ -2006,22 +1973,8 @@ fn a_failed_setup_reports_nothing_from_the_shared_pack() {
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn packed_steps_and_retries_share_only_declared_state() {
-    use crate::exec::{launch::Launcher, local::Local};
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let path = |name: &str| {
-        let p = root.join(name);
-        std::fs::create_dir_all(&p).unwrap();
-        p.display().to_string()
-    };
-    let ws = Workspace {
-        src: path("pack"),
-        build: path("out"),
-        tmp: path("scratch"),
-    };
-    path("pack/tests");
-    let program = root.join("pack/tests/check");
     let script = r#"#!/bin/sh
 set -eu
 meet() { # Both sides pass only once both have written.
@@ -2053,10 +2006,10 @@ flaky)
   ! mkdir "$MARK/flaky" 2>/dev/null ;;
 esac
 "#;
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mark = root.join("mark");
+    std::fs::create_dir(&mark).unwrap();
+    let (ws, exec) = packed_fixture(&root, script, &mark);
     std::fs::write(root.join("pack/input"), "packed\n").unwrap();
-    let mark = path("mark");
     // Held open here, so that neither side waits for the other to open it.
     let mut pipes = ["one", "two"].map(|name| {
         let pipe = root.join("mark").join(name);
@@ -2081,24 +2034,13 @@ esac
             "[[step]]\nname='{name}'\nrun='tests/check {name}'\nneeds=[{needs}]\n"
         ));
     }
-    let mut launcher = Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit);
-    launcher.marks.push(root.join("mark"));
-    let exec = Local {
-        launcher,
-        input_root: root.clone(),
-        inputs: Default::default(),
-        place: None,
-        sdk: Default::default(),
-        rustup_home: None,
-        states: Default::default(),
-    };
     let opts = Options {
         release: true,
         times: 1,
         keep_going: true,
         log_dir: root.clone(),
         env: vec![
-            ("MARK".into(), mark),
+            ("MARK".into(), mark.display().to_string()),
             ("HGL_AI_BUILD_DIR".into(), ws.build.clone()),
         ],
         ..Default::default()
