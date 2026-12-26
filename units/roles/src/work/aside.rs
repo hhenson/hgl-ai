@@ -49,6 +49,29 @@ fn sub_dir(at: impl AsFd, name: impl rustix::path::Arg) -> rustix::io::Result<Ow
     openat(at, name, dir_flags(), Mode::empty())
 }
 
+/// Stream-hash an open regular file with its exact executable mask (`st_mode & 0o111`).
+pub(super) fn stream_print_file(
+    file: &mut std::fs::File,
+    exec_mask: u32,
+) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let hash = hasher.finalize();
+    if exec_mask == 0 {
+        Ok(format!("file {hash:x}"))
+    } else {
+        Ok(format!("program:{exec_mask:03o} {hash:x}"))
+    }
+}
+
 /// What `name` in the directory `at` holds, byte for byte, with its kind; `None` where
 /// nothing is.
 fn print_of(at: impl AsFd, name: &OsStr) -> std::io::Result<Option<String>> {
@@ -66,11 +89,8 @@ fn print_of(at: impl AsFd, name: &OsStr) -> std::io::Result<Option<String>> {
         FileType::RegularFile => {
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let mut file = std::fs::File::from(openat(&at, name, flags, Mode::empty())?);
-            let mut bytes = vec![];
-            file.read_to_end(&mut bytes)?;
-            let runs = stat.st_mode & 0o111 != 0;
-            let kind = if runs { "program" } else { "file" };
-            format!("{kind} {:x}", Sha256::digest(&bytes))
+            let exec = u32::from(stat.st_mode & 0o111);
+            stream_print_file(&mut file, exec)?
         }
         _ => "other".into(),
     }))
@@ -214,9 +234,14 @@ impl<'a> Aside<'a> {
         Ok(taken)
     }
 
-    /// Put what is here of `paths` back where nothing took its place. Else it goes if it is
-    /// as its print says, and stays here if not.
-    pub(super) fn give_back(&self, paths: &BTreeSet<Vec<u8>>) -> Result<()> {
+    /// Put what is here of `paths` back where nothing took its place. Any restored path whose
+    /// bytes or executable mask differed from its recorded print is added to `mismatched`.
+    /// Else it goes if it is as its print says, and stays here if not.
+    pub(super) fn give_back(
+        &self,
+        paths: &BTreeSet<Vec<u8>>,
+        mismatched: &mut BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
         let Some(held) = &self.held else {
             return Ok(());
         };
@@ -236,7 +261,12 @@ impl<'a> Aside<'a> {
                 unlinkat(held, &name, AtFlags::empty())
             });
             match put.map_err(std::io::Error::from) {
-                Ok(()) => continue,
+                Ok(()) => {
+                    if self.print(p) != Some(&found) {
+                        mismatched.insert(p.clone());
+                    }
+                    continue;
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -330,7 +360,7 @@ mod tests {
             // The role died, and the next one goes on.
             let begun = Some(aside.prints.clone());
             let aside = Aside::new(&src, tree.path(), begun).unwrap();
-            let back = aside.give_back(&paths);
+            let back = aside.give_back(&paths, &mut BTreeSet::new());
             let outside = fs::read_dir(tree.path().join("outside")).unwrap();
             assert_eq!(outside.count(), 0);
             assert!(src.join("dir").is_symlink());
@@ -380,7 +410,7 @@ mod tests {
         assert_eq!(aside.take(&paths).unwrap(), paths);
         aside.remove_empty(Path::new("dir/empty"));
         aside.make_dir(Path::new("dir/new")).unwrap_err();
-        aside.give_back(&paths).unwrap();
+        aside.give_back(&paths, &mut BTreeSet::new()).unwrap();
         let text = fs::read_to_string(outside.join("item")).unwrap();
         assert_eq!(text, "merged\n");
         assert!(outside.join("empty").is_dir() && !outside.join("new").exists());
