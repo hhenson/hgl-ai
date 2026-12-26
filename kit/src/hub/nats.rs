@@ -717,13 +717,16 @@ impl NatsHub {
             .guarded(subject, async {
                 let ack = conn.js.send_publish(subject.to_owned(), publish).await;
                 let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
+                if let Some(expected) = expected_events_tail
+                    && matches!(&ack, Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence)
+                {
+                    return self.duplicate_event_ack(subject, msg_id, expected).await;
+                }
                 ack.map_err(|e| match e.kind() {
-                    jetstream::context::PublishErrorKind::WrongLastSequence
-                        if first || expected_events_tail.is_some() =>
-                    {
+                    jetstream::context::PublishErrorKind::WrongLastSequence if first => {
                         HubError::Conflict {
                             key: subject.to_owned(),
-                            expected: expected_events_tail.unwrap_or_default(),
+                            expected: 0,
                         }
                     }
                     _ => conn.failed(&what, e),
@@ -739,6 +742,47 @@ impl NatsHub {
             place: Place::new(&ack.stream, ack.sequence),
             duplicate: ack.duplicate,
         }))
+    }
+
+    /// Some JetStream versions check the expected sequence before looking up the id.
+    /// An invalid rollup is rejected after that lookup, so this publish can recover
+    /// a live duplicate receipt without storing an event if the id has expired.
+    async fn duplicate_event_ack(
+        &self,
+        subject: &str,
+        id: &str,
+        expected: u64,
+    ) -> Result<jetstream::publish::PublishAck> {
+        use std::error::Error as _;
+
+        let probe = Publish::build()
+            .message_id(id)
+            .header("Nats-Rollup", "invalid");
+        let conn = &self.conn;
+        let what = format!("checking the duplicate receipt for {subject}");
+        let ack = conn
+            .js
+            .send_publish(subject.to_owned(), probe)
+            .await
+            .map_err(|e| conn.failed(&what, e))?
+            .await;
+        match ack {
+            Ok(ack) if ack.duplicate => Ok(ack),
+            Err(e)
+                if e.source()
+                    .and_then(|source| source.downcast_ref::<jetstream::Error>())
+                    .is_some_and(|error| error.error_code() == ErrorCode::STREAM_ROLLUP_FAILED) =>
+            {
+                Err(HubError::Conflict {
+                    key: subject.to_owned(),
+                    expected,
+                })
+            }
+            Err(e) => Err(conn.failed(&what, e)),
+            Ok(_) => Err(HubError::Invalid(format!(
+                "{what}: the hub stored the probe"
+            ))),
+        }
     }
 
     /// [`Hub::answer`].
