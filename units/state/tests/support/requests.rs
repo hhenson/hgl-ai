@@ -1154,6 +1154,81 @@ fn gate_results(push: &Value) -> [Value; 2] {
 }
 
 #[tokio::test]
+async fn a_cancelled_visits_late_handoff_does_not_mark_the_return_gate_not_run() {
+    let (head, away) = ("a".repeat(40), "b".repeat(40));
+    let mut push = forge_pr_at("synchronized", &head);
+    push["body"]["push"] = json!(78);
+    let [mut late, mut verdict] = gate_results(&push);
+    for event in [&mut late, &mut verdict] {
+        let body = event["body"].as_object_mut().unwrap();
+        body.remove("replaces");
+        body.remove("retry_of");
+    }
+    late["body"]["status"] = json!("not-run");
+    late["body"]["reason"] = json!(format!("ended: replaced by {away}"));
+    verdict["body"]["build"] = json!("20261220-110200-cd0009");
+
+    let mut status = example("evt.lander.status.v1", "missing-gate");
+    status["env"]["about"] = push["env"]["about"].clone();
+    status["body"]["repo"] = json!("demo");
+    status["body"]["pr"] = json!(18);
+    status["body"]["head"] = json!(head);
+    status["body"]["main"] = late["body"]["base_sha"].clone();
+    status["body"]["summary"] = json!("missing: gate");
+    status["body"]["lines"][4]["record"] = json!("linux-x86_64: test pending");
+    let mut next = status.clone();
+    next["body"]["lines"][4]["record"] = json!("macos-arm64: build pending");
+
+    let (_, c) = context();
+    let (_, replay) = context();
+    let p = Projector::default();
+    for (seq, event) in (1..).zip([
+        forge_pr_at("opened", &head),
+        ready_for(17, &head),
+        status.clone(),
+        forge_pr_at("synchronized", &away),
+        push,
+        status,
+    ]) {
+        apply(&p, &c, event.clone(), seq).await;
+        apply(&Projector::default(), &replay, event, seq).await;
+    }
+    for (seq, event, detail) in [
+        (7, &late, "linux-x86_64: test pending"),
+        (8, &next, "macos-arm64: build pending"),
+        (9, &verdict, "macos-arm64: build pending"),
+    ] {
+        apply(&p, &c, event.clone(), seq).await;
+        let waits = &get(&c, "pr.demo.18").await["waits"];
+        assert_eq!(waits["on"], "gate");
+        assert_eq!(waits["detail"], detail);
+        assert!(waits.get("platforms").is_none());
+        apply(&Projector::default(), &replay, event.clone(), seq).await;
+        assert_eq!(picture(&c).await, picture(&replay).await);
+    }
+    let timeline = get(&c, "timeline.demo.17").await;
+    assert!(
+        timeline["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["place"] == 7 && row["kind"] == "evt.tester.not_run" })
+    );
+
+    let mut stopped = late;
+    stopped["body"]["id"] = json!("20261220-110300-cd0010");
+    stopped["body"]["build"] = verdict["body"]["build"].clone();
+    stopped["body"]["reason"] = json!("ended by operator");
+    apply(&p, &c, stopped.clone(), 10).await;
+    let waits = &get(&c, "pr.demo.18").await["waits"];
+    assert_eq!(waits["result"], "not-run");
+    assert_eq!(waits["platforms"][0]["id"], stopped["body"]["id"]);
+    assert_eq!(waits["platforms"][0]["reason"], stopped["body"]["reason"]);
+    apply(&Projector::default(), &replay, stopped, 10).await;
+    assert_eq!(picture(&c).await, picture(&replay).await);
+}
+
+#[tokio::test]
 async fn a_late_stop_cannot_reopen_the_gate_that_its_retry_settled() {
     let push = forge_pr_at("synchronized", &"b".repeat(40));
     let [stopped, passed] = gate_results(&push);
