@@ -123,10 +123,13 @@ sed "/^prompt=/r $b/work" units/seat-codex/tests/stand-in/codex >"$b/codex"
 refuses mac put codex <units/seat-agy/tests/stand-in/agy
 account codex codex-h-hn-mac192 put <"$b/codex"
 mac check "$first"
-mac add "$first" codex >"$b/add-codex"
+account codex codex-h-hn-mac192 add "$first" >"$b/add-codex"
 grep -q "install login codex-h-hn-mac192 --runtime codex --user $(id -un)$" "$b/add-codex"
 grep -q 'bridge unchanged' "$b/add-codex"
 sign codex-h-hn-mac192 codex
+account codex codex-another add "$first" >"$b/add-another"
+grep -q "install login codex-another --runtime codex --user $(id -un)$" "$b/add-another"
+sign codex-another codex
 jq -c . >"$seat/logins/codex-h-hn-mac192/limits.json" <<'EOF'
 {"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300},
                "secondary":{"usedPercent":34,"windowDurationMins":10080}}}
@@ -144,9 +147,9 @@ mac put set next <"$b/next.tar"
 account codex codex-h-hn-mac192 add "$kit/sets/next" >"$b/roll"
 cmp "$seat/bin/seat-codex" "$CARGO_TARGET_DIR/debug/seat-codex"
 grep -q 'already registered' "$b/roll"
-for account in agy-mac192 codex-h-hn-mac192; do
-    grep -qxF "[bridge.logins.$account]" "$seat/host.toml"
-    grep -qxF "[install.logins.$account]" "$seat/host.toml"
+for name in agy-mac192 codex-h-hn-mac192 codex-another; do
+    grep -qxF "[bridge.logins.$name]" "$seat/host.toml"
+    grep -qxF "[install.logins.$name]" "$seat/host.toml"
 done
 diff -qr "$b/agy-before" "$seat/.gemini"
 cmp "$seat/.local/bin/agy" "$b/agy-cli"
@@ -154,7 +157,7 @@ touch "$seat/turn"
 refuses mac stop
 [ -f "$seat/queue-bridge/ready" ]
 rm "$seat/turn"
-echo "PASS Mac build, pack, put, check, stage, both sign-ins and roll"
+echo "PASS Mac build, pack, put, check, stage, Agy and two Codex sign-ins and roll"
 
 # cap cannot apply a second Seatbelt profile inside an existing seat. Only
 # accept inherited confinement when explicitly requested and proven by cap.
@@ -207,6 +210,7 @@ chmod 700 "$hub/uname"
 cat >"$hub/golive/lib.sh" <<'EOF'
 v3=$HOME
 RELEASE=$HOME
+HOST=linux
 operator() {
     case "$1 $2" in
     'rules show') jq --argjson rev "$(cat "$HOME/rev")" '{revision:$rev,document:.}' "$HOME/doc" ;;
@@ -247,6 +251,7 @@ cat >"$hub/doc" <<'EOF'
     {"role":"impl","class":"standard","models":[{"model":"c","accounts":["codex-h-hn"]}]}]}
 EOF
 linux() { HOME=$hub MAC_HOST=bench WAIT_SECONDS=0 PATH="$hub:/usr/bin:/bin" sh "$hub/golive/macbridge.sh" "$@"; }
+remote() { HOME=$hub ACCOUNT_HOST=bench WAIT_SECONDS=0 PATH="$hub:/usr/bin:/bin" sh "$hub/golive/account.sh" "$@"; }
 jq -S . "$hub/doc" >"$b/before"
 linux check >/dev/null
 linux hold
@@ -271,6 +276,17 @@ jq -e '
     ([.usage_dispatch.guards[]|select(.profile=="codex-h-hn-mac192" and .account=="ed531c3480fa"
       and .limits==[{scope:"all",window:"week",stop_at_pct:98}])|.model]|sort == ["b","c"])' "$hub/doc" >/dev/null
 refuses linux away codex
+# A later offer that sorts first must not inherit a prior guard's waiver.
+cp "$hub/doc" "$b/previous"
+jq '.models.aa={family:"gpt"} |
+    .mix[0].models += [{model:"aa",accounts:["codex-h-hn"]}] |
+    .usage_dispatch.guards["codex-h-hn-mac192"].waivers=[{owner_comment:1}]' "$b/previous" >"$hub/doc"
+remote codex codex-h-hn-mac192 rules >/dev/null
+remote codex codex-h-hn-mac192 set
+jq -e '.usage_dispatch.guards as $g |
+    $g["codex-h-hn-mac192"].model=="b" and $g["codex-h-hn-mac192"].waivers[0].owner_comment==1 and
+    any($g[]; .model=="aa" and .waivers==null)' "$hub/doc" >/dev/null
+mv "$b/previous" "$hub/doc"
 for gone in codex agy; do
     if [ "$gone" = codex ]; then other=agy-mac192; else other=codex-h-hn-mac192; fi
     linux back "$gone"
@@ -279,6 +295,7 @@ for gone in codex agy; do
         any(.mix[].models[]; .accounts|index($o))' "$hub/doc" >/dev/null
     mac away "$gone"
     grep -qxF "[bridge.logins.$other]" "$seat/host.toml"
+    grep -qxF '[bridge.logins.codex-another]' "$seat/host.toml"
     [ -f "$seat/queue-bridge/ready" ]
     if [ "$gone" = codex ]; then
         mac add "$first" codex >/dev/null
@@ -296,7 +313,6 @@ echo "PASS rules, stale set refusal, independent back/away, registration and re-
 # Linux commands in another private home. A stand-in supplies the missing
 # seat-kimi unit and synthetic native sign-in, never an account key.
 cat >>"$hub/golive/lib.sh" <<'EOF'
-HOST=linux
 MACHINE=played
 ACCOUNT=$(id -un)
 ENDPOINT=nats://127.0.0.1:1
@@ -313,7 +329,7 @@ EOF
 chmod 700 "$hub/bin/install"
 login_cli() { HOME=$hub WAIT_SECONDS=0 PATH="$hub:/usr/bin:/bin" sh "$hub/golive/account.sh" "$@"; }
 echo >"$hub/service/bridge/host.toml"
-for runtime in kimi claude codex; do
+for runtime in kimi claude codex agy; do
     name=$runtime-other
     mkdir -p "$hub/manifests/seat-$runtime"
     echo "name='seat-$runtime'" >"$hub/manifests/seat-$runtime/unit.toml"
@@ -324,8 +340,13 @@ for runtime in kimi claude codex; do
     login_cli "$runtime" "$name" check >/dev/null
     login_cli "$runtime" "$name" add >"$b/owner"
     grep -qxF "[program.\"seat-$runtime\"]" "$hub/staged"
+    login_cli "$runtime" "$name" table "$hub" >"$b/roll-table"
+    grep -qxF "[program.\"seat-$runtime\"]" "$b/roll-table"
+    if grep -q 'settings' "$b/roll-table"; then exit 1; fi
     case $runtime in
         kimi) grep -q 'key file' "$b/owner" ;;
+        agy) grep -q "account = '$name'" "$hub/staged"
+             grep -q 'login agy-other --runtime agy .* --pasted$' "$b/owner" ;;
         claude) grep -q 'login claude-other --runtime claude .* --pasted$' "$b/owner" ;;
         codex) grep -q "login codex-other --runtime codex --user $(id -un)$" "$b/owner" ;;
     esac
@@ -335,18 +356,29 @@ for runtime in kimi claude codex; do
     shasum -a 256 "$hub/service/bridge/host.toml" | cut -d' ' -f1 >"$hub/service/.host-generation"
     family=$runtime
     [ "$runtime" != codex ] || family=gpt
+    [ "$runtime" != agy ] || family=gemini
     jq -n --arg k "$runtime" --arg f "$family" '
         {models:{future:{family:$f}},accounts:{peer:{runtime:$k}},usage_dispatch:{guards:{}},
          mix:[{role:"review",class:"standard",models:[{model:"future",accounts:["peer"]}]}]}' >"$hub/doc"
     jq -n --arg l "$name" --arg k "$runtime" '
         [{login:$l,user:"worker",host:"linux",runtime:$k,account:"000000000001",
-          buckets:[{scope:"all",window:"week"}]}]' >"$hub/usage"
-    ( ACCOUNT_PEER=peer ACCOUNT_PRINT=000000000001 ACCOUNT_WORKERS=3 login_cli "$runtime" "$name" rules ) >/dev/null
+          buckets:(if $k=="agy" then [{scope:"gemini",window:"week"},{scope:"gemini",window:"5h"}]
+                   else [{scope:"all",window:"week"}] end)}]' >"$hub/usage"
+    peer=peer
+    if [ "$runtime" = kimi ]; then
+        # First login of this kind. Only the model definition exists so far.
+        peer=
+        jq '.accounts.peer.runtime="claude" | .models.other={family:"claude"} |
+            .mix[0].models[0].model="other"' "$hub/doc" >"$hub/new"
+        mv "$hub/new" "$hub/doc"
+    fi
+    ( ACCOUNT_PEER=$peer ACCOUNT_PRINT=000000000001 ACCOUNT_WORKERS=3 login_cli "$runtime" "$name" rules ) >/dev/null
     login_cli "$runtime" "$name" set
-    jq -e --arg l "$name" '.accounts[$l].workers==3 and .mix[0].models[0].accounts==["peer",$l]' "$hub/doc" >/dev/null
+    jq -e --arg l "$name" --arg p "$peer" '.accounts[$l].workers==3 and .usage_dispatch.guards[$l].model=="future"
+        and .mix[0].models[0].accounts==(if $p=="" then ["peer"] else ["peer",$l] end)' "$hub/doc" >/dev/null
     login_cli "$runtime" "$name" back
     login_cli "$runtime" "$name" away
     ! grep -qF "$name" "$hub/service/bridge/host.toml" || exit 1
     jq -e 'length==0' "$hub/holds" >/dev/null
 done
-echo "PASS Linux simulation including Kimi, Claude and a second Codex login"
+echo "PASS Linux simulation for all four kinds, including first Kimi without a peer and roll tables"
