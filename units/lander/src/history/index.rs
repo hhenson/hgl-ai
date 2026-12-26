@@ -298,6 +298,13 @@ impl Index {
 }
 
 #[cfg(test)]
+pub(super) fn assert_node_size(value: &Value, most: usize) {
+    let rows = value["rows"].as_object().map(|r| r.len());
+    let parts = value["parts"].as_array().map(Vec::len);
+    assert!(rows.or(parts).is_some_and(|n| (1..=most).contains(&n)));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use hgl_ai_kit::hub::memory::MemoryHub;
@@ -338,9 +345,7 @@ mod tests {
             }
         }
         for w in hub.writes() {
-            let rows = w.value["rows"].as_object().map(|r| r.len());
-            let parts = w.value["parts"].as_array().map(Vec::len);
-            assert!(rows.or(parts).is_some_and(|n| (1..=4).contains(&n)));
+            assert_node_size(&w.value, 4);
         }
         // Only the documents under the root are left.
         let mut under = 0;
@@ -402,9 +407,7 @@ mod tests {
         let (root, _) = index.update(None, rows).await?;
         assert!(index.read.len() <= 2);
         for w in hub.writes() {
-            let rows = w.value["rows"].as_object().map(|r| r.len());
-            let parts = w.value["parts"].as_array().map(Vec::len);
-            assert!(rows.or(parts).is_some_and(|n| (1..=3).contains(&n)));
+            assert_node_size(&w.value, 3);
         }
         // Shrinking the cache evicts older nodes, and 0 disables caching.
         index.configure(2, 1);
@@ -422,9 +425,7 @@ mod tests {
         let more: Changes = (10..16).map(|n| (key(n), Some(json!(n)))).collect();
         let (root, _) = index.update(root.as_ref(), more).await?;
         for w in hub.writes().into_iter().skip(before) {
-            let rows = w.value["rows"].as_object().map(|r| r.len());
-            let parts = w.value["parts"].as_array().map(Vec::len);
-            assert!(rows.or(parts).is_some_and(|n| (1..=2).contains(&n)));
+            assert_node_size(&w.value, 2);
         }
         assert_eq!(index.under(root.as_ref(), "").await?.len(), 16);
         Ok(())

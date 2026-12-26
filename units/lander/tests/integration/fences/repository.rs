@@ -76,15 +76,7 @@ async fn wrong_primary_cannot_erase_a_lost_success_or_publish_the_owed_event() -
     let (hub, clock) = MemoryHub::scripted();
     let (a, b) = twins().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
-    journal
-        .attempt(
-            &a.remote,
-            a.staged.clone(),
-            a.mark.clone(),
-            &peers.gate(),
-            async || Ok(peers.events.len() as u64),
-        )
-        .await?;
+    dispatch(&mut journal, &a, &peers, peers.events.len() as u64).await?;
     // The success reply is lost. The record still says dispatched.
     let id = journal.record().unwrap().landed_id();
     let accepted = a.primary.resolve_commit(MARK).await?;
@@ -152,14 +144,7 @@ async fn a_merge_on_another_primary_cannot_turn_a_miss_into_a_landing() -> Resul
     let (mut journal, peers) = ready(&hub, &a).await?;
     hub.cut(KEY, 3);
     assert!(
-        journal
-            .attempt(
-                &a.remote,
-                a.staged.clone(),
-                a.mark.clone(),
-                &peers.gate(),
-                async || Ok(peers.events.len() as u64),
-            )
+        dispatch(&mut journal, &a, &peers, peers.events.len() as u64)
             .await
             .is_err()
     );
@@ -234,15 +219,7 @@ async fn a_stale_copy_sharing_the_mark_cannot_settle_a_lost_success() -> Result<
     let a = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
     let (_copy, stale) = stale_copy(&a).await?;
-    journal
-        .attempt(
-            &a.remote,
-            a.staged.clone(),
-            a.mark.clone(),
-            &peers.gate(),
-            async || Ok(peers.events.len() as u64),
-        )
-        .await?;
+    dispatch(&mut journal, &a, &peers, peers.events.len() as u64).await?;
     // A accepted and the reply was lost. The copy still shows the saved
     // mark and the old main, which would otherwise read as a miss.
     let shown = copy_refs(&stale).await?;
@@ -326,15 +303,7 @@ async fn a_workspace_redirected_to_a_copy_cannot_settle_a_lost_success() -> Resu
     let a = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
     let (_copy, stale) = stale_copy(&a).await?;
-    journal
-        .attempt(
-            &a.remote,
-            a.staged.clone(),
-            a.mark.clone(),
-            &peers.gate(),
-            async || Ok(peers.events.len() as u64),
-        )
-        .await?;
+    dispatch(&mut journal, &a, &peers, peers.events.len() as u64).await?;
     let id = journal.record().unwrap().landed_id();
     let redirected = redirect(&a, &stale).await?;
     let shown = copy_refs(&stale).await?;
