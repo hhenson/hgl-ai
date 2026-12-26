@@ -8,7 +8,11 @@
 //! `required-features` are not enabled by default) is excluded. An approved exception is
 //! marked `// test-time: exception: <why>` on its line or above it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use anyhow::Result;
 
@@ -17,7 +21,7 @@ use crate::{
     finding::Finding,
     rust_source::{line_comments, re, strip_comments},
     source::Source,
-    test_code::{rust_target, unit_test_code},
+    test_code::{UnitTestView, rust_target, unit_test_code},
 };
 
 const RULE: &str = "test-time";
@@ -137,6 +141,20 @@ struct Block {
 struct Imports {
     blocks: Vec<Block>,
     by_scope: BTreeMap<Option<usize>, Vec<(String, String)>>,
+    parent: Option<(Rc<Self>, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    imports: &'a Imports,
+    block: Option<usize>,
+}
+
+impl Scope<'_> {
+    fn is_module(self) -> bool {
+        self.block
+            .is_none_or(|index| self.imports.blocks[index].is_mod)
+    }
 }
 
 impl Imports {
@@ -164,6 +182,7 @@ impl Imports {
         let mut imports = Self {
             blocks,
             by_scope: BTreeMap::new(),
+            parent: None,
         };
         for cap in re!(r"\buse\s+([^;]+);").captures_iter(full_code) {
             let Some(whole) = cap.get(0) else {
@@ -223,17 +242,26 @@ impl Imports {
         if trimmed.starts_with("::") || cleaned.is_empty() {
             return cleaned;
         }
-        let scopes = self.enclosing_scopes(offset);
-        self.resolve_in(&scopes, 0, &cleaned, 0)
+        let mut scopes = Vec::new();
+        let mut imports = self;
+        let mut at = offset;
+        loop {
+            scopes.extend(
+                imports
+                    .enclosing_scopes(at)
+                    .into_iter()
+                    .map(|block| Scope { imports, block }),
+            );
+            let Some((parent, declaration)) = &imports.parent else {
+                break;
+            };
+            imports = parent;
+            at = *declaration;
+        }
+        Self::resolve_in(&scopes, 0, &cleaned, 0)
     }
 
-    fn resolve_in(
-        &self,
-        scopes: &[Option<usize>],
-        start: usize,
-        path: &str,
-        depth: usize,
-    ) -> String {
+    fn resolve_in(scopes: &[Scope<'_>], start: usize, path: &str, depth: usize) -> String {
         if depth >= 8 {
             return path.to_owned();
         }
@@ -248,20 +276,20 @@ impl Imports {
             let Some(rest) = rest else {
                 return path.to_owned();
             };
-            let parent = self.parent_mod_scope(scopes, start);
-            return self.resolve_in(scopes, parent, rest, depth + 1);
+            let parent = Self::parent_mod_scope(scopes, start);
+            return Self::resolve_in(scopes, parent, rest, depth + 1);
         }
         let mut tokio_time_glob = false;
         let mut std_time_glob = false;
         for (i, &scope) in scopes.iter().enumerate().skip(start) {
-            if let Some(items) = self.by_scope.get(&scope) {
+            if let Some(items) = scope.imports.by_scope.get(&scope.block) {
                 let bound = items.iter().rev().find(|(_, local)| local == first);
                 if let Some((canonical, _)) = bound {
                     let resolved = if let Some(after_super) = canonical.strip_prefix("super::") {
-                        let parent = self.parent_mod_scope(scopes, i);
-                        self.resolve_in(scopes, parent, after_super, depth + 1)
+                        let parent = Self::parent_mod_scope(scopes, i);
+                        Self::resolve_in(scopes, parent, after_super, depth + 1)
                     } else if canonical.split("::").next() != Some(first) {
-                        self.resolve_in(scopes, i, canonical, depth + 1)
+                        Self::resolve_in(scopes, i, canonical, depth + 1)
                     } else {
                         canonical.clone()
                     };
@@ -280,10 +308,7 @@ impl Imports {
                     }
                 }
             }
-            if let Some(block_idx) = scope
-                && self.blocks[block_idx].is_mod
-                && !self.scope_has_super_glob(scope)
-            {
+            if scope.is_module() && !scope.imports.scope_has_super_glob(scope.block) {
                 break;
             }
         }
@@ -298,15 +323,11 @@ impl Imports {
         path.to_owned()
     }
 
-    fn parent_mod_scope(&self, scopes: &[Option<usize>], from: usize) -> usize {
-        for (i, &scope) in scopes.iter().enumerate().skip(from) {
-            if let Some(block_idx) = scope
-                && self.blocks[block_idx].is_mod
-            {
-                return (i + 1).min(scopes.len());
-            }
-        }
-        scopes.len()
+    fn parent_mod_scope(scopes: &[Scope<'_>], from: usize) -> usize {
+        scopes[from..]
+            .iter()
+            .position(|scope| scope.is_module())
+            .map_or(scopes.len(), |index| from + index + 1)
     }
 }
 
@@ -924,18 +945,34 @@ fn excepted(raw: &str) -> BTreeSet<usize> {
 type Sites = BTreeMap<String, [Vec<usize>; KINDS.len()]>;
 type Tree = BTreeMap<String, String>;
 
-fn sites(files: &Tree, manifests: &Tree) -> Sites {
-    let mut found = Sites::new();
-    for (path, views) in unit_test_code(files, manifests) {
-        let raw = &files[&path];
-        let mut clock_offsets = BTreeSet::new();
-        let mut process_offsets = BTreeSet::new();
-        let mut hub_offsets = BTreeSet::new();
+fn view_imports<'a>(
+    views: &[UnitTestView],
+    cache: &'a [OnceCell<Rc<Imports>>],
+    index: usize,
+) -> &'a Rc<Imports> {
+    cache[index].get_or_init(|| {
+        let view = &views[index];
+        let (_, full_code) = strip_comments(&view.active_full);
+        let mut imports = Imports::parse(&full_code);
+        imports.parent = view
+            .parent
+            .map(|(parent, offset)| (Rc::clone(view_imports(views, cache, parent)), offset));
+        Rc::new(imports)
+    })
+}
 
-        for (test, active_full) in views {
-            let (_, full_code) = strip_comments(&active_full);
-            let (_, code) = strip_comments(&test);
-            let imports = Imports::parse(&full_code);
+fn sites(files: &Tree, manifests: &Tree) -> Sites {
+    let mut offsets = BTreeMap::<String, [BTreeSet<usize>; KINDS.len()]>::new();
+    for views in unit_test_code(files, manifests) {
+        let cache = vec![OnceCell::new(); views.len()];
+        for (index, view) in views.iter().enumerate() {
+            if view.test.trim().is_empty() {
+                continue;
+            }
+            let [clock_offsets, process_offsets, hub_offsets] =
+                offsets.entry(view.path.clone()).or_default();
+            let (_, code) = strip_comments(&view.test);
+            let imports = view_imports(&views, &cache, index);
 
             for m in re!(r"::\s*now\s*\(").find_iter(&code) {
                 if let Some((start, raw_path)) = extract_path_before(&code, m.start())
@@ -964,7 +1001,7 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
                 let is_hub = match extract_receiver(&code, m.start()) {
                     Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
                     Some(Receiver::Var(pos, var)) => {
-                        is_hub_options_var(&code, pos, var, &imports, 0)
+                        is_hub_options_var(&code, pos, var, imports, 0)
                     }
                     None => false,
                 };
@@ -973,15 +1010,15 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
                 }
             }
         }
+    }
 
+    let mut found = Sites::new();
+    for (path, offsets) in offsets {
+        let raw = &files[&path];
         let lines = |offsets: BTreeSet<usize>| -> Vec<usize> {
             offsets.into_iter().map(|at| line_of(raw, at)).collect()
         };
-        let mut at = [
-            lines(clock_offsets),
-            lines(process_offsets),
-            lines(hub_offsets),
-        ];
+        let mut at = offsets.map(lines);
         let excepted = excepted(raw);
         for lines in &mut at {
             lines.retain(|line| !excepted.contains(line));
@@ -1180,6 +1217,62 @@ mod tests {
             found[0]
                 .2
                 .starts_with("clock: 1 in this file, 0 at the base")
+        );
+    }
+
+    #[test]
+    fn out_of_line_tests_resolve_imports_through_their_declaring_modules() {
+        let lib = "units/demo/src/lib.rs";
+        let child = "units/demo/src/tests/timing.rs";
+        let before = "use super::Wall;\n#[tokio::test(start_paused = true)]\nasync fn check() {}\n";
+        let after = "use super::Wall;\n#[tokio::test(start_paused = true)]\nasync fn check() {\n    Wall::now();\n}\n";
+        for (clock, count) in [("std", 1), ("tokio", 0)] {
+            let parent = format!(
+                "#[cfg(test)] mod tests {{ use {clock}::time::Instant as Wall; mod timing; }}"
+            );
+            let found = judged(
+                &[(lib, &parent), (child, before)],
+                &[(lib, &parent), (child, after)],
+            );
+            assert_eq!(found.len(), count, "{clock}: {found:?}");
+            if let [finding] = found.as_slice() {
+                assert_eq!((finding.0.as_str(), finding.1), (child, 4));
+                assert!(
+                    finding
+                        .2
+                        .starts_with("clock: 1 in this file, 0 at the base")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_shared_module_uses_each_parent_scope_and_counts_a_site_once() {
+        let lib = r#"
+#[cfg(test)]
+mod cases {
+    use std::time::Instant as Wall;
+    mod wall {
+        #[path = "../../shared.rs"]
+        mod timing;
+    }
+}
+#[cfg(test)]
+mod other {
+    use tokio::time::Instant as Wall;
+    mod paused {
+        #[path = "../../shared.rs"]
+        mod timing;
+    }
+}
+"#;
+        let shared = "use super::super::Wall;\nfn helper() { Wall::now(); }\n";
+        assert_eq!(
+            counted(&[
+                ("units/demo/src/lib.rs", lib),
+                ("units/demo/src/shared.rs", shared),
+            ]),
+            ["clock units/demo/src/shared.rs 1"]
         );
     }
 

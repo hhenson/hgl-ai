@@ -297,8 +297,8 @@ fn inline_modules(raw_text: &str, raw_code: &str) -> Vec<(usize, usize, String)>
         .collect()
 }
 
-/// The files that `text` declares as modules, resolved from `path`.
-fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<String> {
+/// The files that `text` declares as modules, with each declaration's byte offset.
+fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<(String, usize)> {
     let base = if is_root {
         parent(path)
     } else {
@@ -326,12 +326,12 @@ fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<String> {
             } else {
                 &mod_base
             };
-            candidates.push(normalize_join(directory, attr));
+            candidates.push((normalize_join(directory, attr), offset));
         } else {
             let name = &m[1];
             candidates.extend([
-                normalize_join(&mod_base, &format!("{name}.rs")),
-                normalize_join(&mod_base, &format!("{name}/mod.rs")),
+                (normalize_join(&mod_base, &format!("{name}.rs")), offset),
+                (normalize_join(&mod_base, &format!("{name}/mod.rs")), offset),
             ]);
         }
     }
@@ -339,9 +339,11 @@ fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<String> {
 }
 
 /// The files that `text`, a file's test code, declares as modules.
-fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
+fn test_modules(path: &str, text: &str, raw: &str) -> impl Iterator<Item = String> {
     let binary = re!(r"^(?:units/[^/]+|kit)/tests/[^/]+\.rs$").is_match(path);
     modules(path, text, raw, binary)
+        .into_iter()
+        .map(|(file, _)| file)
 }
 
 /// Each file with test code, cut to that code; its lines stay where they were. Test
@@ -578,9 +580,28 @@ fn target_config(
     }
 }
 
-/// A file's `(test_slice, active_full_file)` view for one supported `(target_os, target_arch)`
-/// target, with byte offsets and lines preserved.
-pub type UnitTestView = (String, String);
+/// A module instance in a unit test build, with byte offsets and lines preserved.
+#[derive(PartialEq, Eq)]
+pub(crate) struct UnitTestView {
+    pub(crate) path: String,
+    pub(crate) test: String,
+    pub(crate) active_full: String,
+    /// The declaring module's view index and the declaration's byte offset in it.
+    pub(crate) parent: Option<(usize, usize)>,
+}
+
+impl UnitTestView {
+    fn has_ancestor(views: &[Self], mut parent: Option<(usize, usize)>, path: &str) -> bool {
+        while let Some((index, _)) = parent {
+            let view = &views[index];
+            if view.path == path {
+                return true;
+            }
+            parent = view.parent;
+        }
+        false
+    }
+}
 
 fn unit_test_code_for_target_platform(
     cfg: &TargetConfig,
@@ -588,20 +609,25 @@ fn unit_test_code_for_target_platform(
     files: &BTreeMap<String, String>,
     os: &str,
     arch: &str,
-) -> BTreeMap<String, UnitTestView> {
+) -> Vec<UnitTestView> {
     let mut pending: Vec<_> = cfg
         .prod_roots
         .iter()
-        .map(|path| (path.clone(), false))
+        .map(|path| (path.clone(), false, None))
         .collect();
-    pending.extend(cfg.enabled_tests.iter().map(|path| (path.clone(), true)));
-    let mut found = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    while let Some((path, whole)) = pending.pop() {
+    pending.extend(
+        cfg.enabled_tests
+            .iter()
+            .map(|path| (path.clone(), true, None)),
+    );
+    let mut views = Vec::new();
+    while let Some((path, whole, parent)) = pending.pop() {
         let Some(raw) = files.get(&path) else {
             continue;
         };
-        if !seen.insert((path.clone(), whole)) || (!whole && seen.contains(&(path.clone(), true))) {
+        // A source can be mounted by multiple declarations. Keep each scope,
+        // and stop following a path only when an invalid declaration cycles.
+        if UnitTestView::has_ancestor(&views, parent, &path) {
             continue;
         }
         let (text, code) = strip_comments(raw);
@@ -622,48 +648,52 @@ fn unit_test_code_for_target_platform(
             spans.extend(test_fn_spans(&code));
             mask(&retain_spans(raw, spans), &excluded)
         };
-        let is_root = cfg.enabled_tests.contains(&path) || cfg.prod_roots.contains(&path);
-        let test_children: BTreeSet<_> = modules(&path, &test, raw, is_root).into_iter().collect();
+        let is_root = parent.is_none();
+        let test_children: BTreeSet<_> = modules(&path, &test, raw, is_root)
+            .into_iter()
+            .map(|(_, offset)| offset)
+            .collect();
         // Walk only declarations active for this unit build. A file declared in
         // test code inherits that designation from its parent.
-        for child in modules(&path, &active_full, raw, is_root) {
-            let whole = test_children.contains(&child);
-            pending.push((child, whole));
+        for (child, offset) in modules(&path, &active_full, raw, is_root) {
+            let whole = test_children.contains(&offset);
+            pending.push((child, whole, Some((views.len(), offset))));
         }
-        if !test.trim().is_empty() {
-            found.insert(path, (test, active_full));
-        }
+        views.push(UnitTestView {
+            path,
+            test,
+            active_full,
+            parent,
+        });
     }
-    found
+    views
 }
 
 fn unit_test_code_for_target(
     target: &str,
     files: &BTreeMap<String, String>,
     manifest: Option<&str>,
-) -> BTreeMap<String, Vec<UnitTestView>> {
+) -> Vec<Vec<UnitTestView>> {
     let cfg = target_config(target, manifest, files);
     let defaults: Vec<&str> = cfg.default_features.iter().map(String::as_str).collect();
-    let mut found: BTreeMap<String, Vec<UnitTestView>> = BTreeMap::new();
+    let mut found = Vec::new();
     for &(os, arch) in TARGETS {
-        for (path, view) in unit_test_code_for_target_platform(&cfg, &defaults, files, os, arch) {
-            let entry = found.entry(path).or_default();
-            if !entry.contains(&view) {
-                entry.push(view);
-            }
+        let views = unit_test_code_for_target_platform(&cfg, &defaults, files, os, arch);
+        if !found.contains(&views) {
+            found.push(views);
         }
     }
     found
 }
 
-/// Each file with unit-tier test code, returning distinct `(test, active_full)` views across
-/// supported `(target_os, target_arch)` targets with byte offsets and lines preserved.
+/// The distinct module trees of supported unit builds, including the parent scopes
+/// of files with unit-tier test code.
 /// Inactive `#[cfg(...)]` / `#![cfg(...)]` gates under default features and `Cargo.toml`
 /// `[[test]]` entries gated by `required-features` are excluded.
-pub fn unit_test_code(
-    files: &BTreeMap<String, String>,
-    manifests: &BTreeMap<String, String>,
-) -> BTreeMap<String, Vec<UnitTestView>> {
+pub(crate) fn unit_test_code<'a>(
+    files: &'a BTreeMap<String, String>,
+    manifests: &'a BTreeMap<String, String>,
+) -> impl Iterator<Item = Vec<UnitTestView>> + 'a {
     let mut by_target: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
     for (path, text) in files {
         if let Some(target) = rust_target(path) {
@@ -673,12 +703,12 @@ pub fn unit_test_code(
                 .insert(path.clone(), text.clone());
         }
     }
-    let mut found = BTreeMap::new();
-    for (target, target_files) in by_target {
-        let manifest = manifests.get(target).map(String::as_str);
-        found.extend(unit_test_code_for_target(target, &target_files, manifest));
-    }
-    found
+    by_target
+        .into_iter()
+        .flat_map(move |(target, target_files)| {
+            let manifest = manifests.get(target).map(String::as_str);
+            unit_test_code_for_target(target, &target_files, manifest)
+        })
 }
 
 #[cfg(test)]
