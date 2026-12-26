@@ -75,6 +75,8 @@ pub struct Lane {
     /// The root as set and as the system names it.
     roots: Vec<PathBuf>,
     scratch: Option<scratch::Scratch>,
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) before_startup_clear: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -403,6 +405,8 @@ impl Lane {
             followed,
             roots,
             scratch,
+            #[cfg(all(test, feature = "integration"))]
+            before_startup_clear: Mutex::default(),
             cfg,
             admission,
             contracts: Mutex::new(build_contracts()?),
@@ -426,6 +430,12 @@ impl Lane {
         if let Some(scratch) = &self.scratch
             && !self.launcher.fenced()
         {
+            #[cfg(all(test, feature = "integration"))]
+            if id.is_none()
+                && let Some(before_clear) = self.before_startup_clear.lock().unwrap().take()
+            {
+                before_clear();
+            }
             scratch.clear(id);
         }
     }
