@@ -21,6 +21,9 @@ is read [below](#the-fleet-seen-by-task).
 **Agreed by the owner, 2026-12-23:** a chat with the system, on [page 9](9-chat.md)
 (hgl-ai#3857). Pages 2, 3, 4 and 7 have it.
 
+**Agreed by the owner, 2026-12-25:** unit **integration**, which runs the integration tier
+each night and before a release (hgl-ai#3932, q-d223602b). Pages 2 and 3 have it.
+
 **v3 starts from [`design/`](../README.md).** `design/` is the reference: a good starting
 point that is itself not yet agreed. The code is not the design. It is where `design/` has
 not yet been reached. So v3 keeps what holds in `design/`, draws again what does not, and
@@ -43,7 +46,7 @@ The owner asked for this on 2026-12-18:
 2. **Most of a gate is integration and fixture steps:** 84% to 87% of its step time, against
    11% to 13% for the workspace's own test, lint and format steps. How much of either is
    compiling is not measured.
-3. **v3 keeps the thirteen parts that `design/` draws and adds thirteen.** 26 units, each
+3. **v3 keeps the thirteen parts that `design/` draws and adds fourteen.** 27 units, each
    with one job, its own build, its own version and its own artifact. Each fact has one
    writer.
 4. **Units meet only at contracts:** messages, documents and commands with a schema and
@@ -77,7 +80,7 @@ From hgl-ai#2356, 2026-12-18.
 | Priority | How v3 answers | What it costs |
 | --- | --- | --- |
 | The operator only interacts; everything else is automated. | The operator's whole surface is the `hgl-ai` command: ask, answer, adjust a rule, look. Dispatch, review, gate, landing, deploy, recovery and unblocking are workflows with no person in them. | One owner step is left in the flow: the root-owned landing settings, by the owner's ruling. With it goes the owner's approval of a record that leaves out a platform no builder can build. A host's set-up is the owner's as well: [where a way out stops](3-contracts.md#where-a-way-out-stops) lists what is. |
-| Pragmatic, never so complicated that the system is hard to use. | One command. One status table. One rules document. Every unit is started, stopped and checked the same way. Each unit is small enough to read. | More services: 14 on the hub host, against seven running today and three more built and switched off. A tester beside the builders. More, smaller changes for one feature. |
+| Pragmatic, never so complicated that the system is hard to use. | One command. One status table. One rules document. Every unit is started, stopped and checked the same way. Each unit is small enough to read. | More services: 15 on the hub host, against seven running today and three more built and switched off. A tester beside the builders. More, smaller changes for one feature. |
 | Flexible, so an adjustment is one easy step. | Every fleet rule is data in one document. One command changes it, with the reason. No code change, host file, restart or deploy. An exception is one step as well: a way out gets one named item past a stall that no rule foresaw, on the record. The landing override is the first of them. | A new kind of typed rule needs a contract change first. A text rule needs nothing. A way out sets a rule aside for one item, so each one is marked, reaches the owner and can be looked at again. |
 
 ## v3 and `design/`
@@ -90,8 +93,9 @@ From hgl-ai#2356, 2026-12-18.
   features and requirements, 101 hold in v3 as `design/` writes them.
 - **Added.** What `design/` does not have: a unit is also the unit of build, test and
   deploy; contracts are schemas with examples; one change touches one unit; the whole is
-  proven at a rehearsal. Thirteen units are added. Eleven of them are work that `design/`
-  describes inside a component page, and two are new: **kit** and **checks**.
+  proven at a rehearsal. Fourteen units are added. Eleven of them are work that `design/`
+  describes inside a component page, and three are new: **kit**, **checks** and
+  **integration**.
 - **Drawn again.** Thirty-two features, which are these ten matters:
 
 | `design/` | v3 | Why |
