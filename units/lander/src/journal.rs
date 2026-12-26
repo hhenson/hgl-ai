@@ -1375,7 +1375,11 @@ impl Journal {
             return Kept::empty(repo);
         }
         let queue = Queue::restore(repo, value)?;
-        let attempt = in_part("attempt", Self::saved_attempt(repo, value, &queue))?;
+        let train_gate = TrainGate::read(value)?;
+        let attempt = in_part(
+            "attempt",
+            Self::saved_attempt(repo, value, &queue, train_gate.as_ref()),
+        )?;
         let refusal = part::<Option<Refusal>>(value, "refusal")?.flatten();
         if let Some(r) = &refusal {
             in_part("refusal", queue.refusable(&r.ask))?;
@@ -1405,7 +1409,7 @@ impl Journal {
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
             train: part(value, "train")?.unwrap_or_default(),
-            train_gate: TrainGate::read(value)?,
+            train_gate,
             train_jobs: part(value, "train_jobs")?.unwrap_or_default(),
             train_answers: part(value, "train_answers")?.unwrap_or_default(),
             renewed: part(value, "renewed")?.unwrap_or_default(),
@@ -1413,7 +1417,12 @@ impl Journal {
         })
     }
 
-    fn saved_attempt(repo: &str, value: &Value, queue: &Queue) -> Result<Option<Record>> {
+    fn saved_attempt(
+        repo: &str,
+        value: &Value,
+        queue: &Queue,
+        gate: Option<&TrainGate>,
+    ) -> Result<Option<Record>> {
         let raw = value.get("attempt").context("missing dispatch state")?;
         let attempt: Option<Record> = serde_json::from_value(raw.clone())?;
         ensure!(
@@ -1422,6 +1431,7 @@ impl Journal {
         );
         if let Some(record) = &attempt {
             record.validate(repo)?;
+            record.check_train_gate(gate)?;
         }
         Self::check_front(queue, attempt.as_ref())?;
         Ok(attempt)
@@ -1840,6 +1850,9 @@ impl Journal {
     /// What a save of `kept` writes. What is moved out of it before that holds already.
     async fn document(&self, kept: &mut Kept) -> Result<Value> {
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
+        if let Some(record) = &kept.attempt {
+            record.check_train_gate(kept.train_gate.as_ref())?;
+        }
         let batch = self.compact_batch;
         let spent = kept.queue.compact(&self.kept.queue, batch);
         self.archive(&spent).await?;

@@ -1088,6 +1088,9 @@ impl Sorter<'_> {
 
         let attempt = &raw["attempt"];
         let record = self.attempt(attempt).and_then(|record| {
+            // Do not salvage a singleton from a damaged train. Resolve
+            // the entire fenced mark below before releasing any entry.
+            record.check_train_gate(kept.train_gate.as_ref())?;
             let own = !record.outstanding()
                 || record.over.is_some()
                 || record.asks().all(|a| read.asks.contains(a) && stays(a));

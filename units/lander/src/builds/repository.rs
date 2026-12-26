@@ -52,21 +52,57 @@ fn covers(listed: &str, path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+impl Tests {
+    fn parse(text: &str) -> Result<Self> {
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("tests.toml of the merge cannot be read"))
+    }
+}
+
+impl Release {
+    fn cut(&self, paths: &BTreeSet<String>) -> bool {
+        paths
+            .iter()
+            .any(|path| self.paths.iter().any(|p| covers(p, path)))
+    }
+}
+
+fn changes_recipe(paths: &BTreeSet<String>) -> bool {
+    paths.contains("recipe.toml") || paths.contains("tests.toml")
+}
+
 impl Change {
     /// A single comparison can cover a union only while all its paths
     /// remain visible. Park the member that would hide one from the builder.
     pub(crate) fn union(
         tests: &str,
-        union: &BTreeSet<String>,
+        earlier: &[BTreeSet<String>],
+        next: &BTreeSet<String>,
         compared: &BTreeSet<String>,
     ) -> Result<Self> {
-        if let Some(path) = union.difference(compared).next() {
+        let members = || earlier.iter().chain([next]);
+        if let Some(path) = members().flatten().find(|path| !compared.contains(*path)) {
             return Err(crate::standing::on(
                 5,
                 format!("the train's comparison with published main omits {path}"),
             ));
         }
-        Self::of(tests, compared)
+        // The builder selects one trigger for both recipes at the tip.
+        // A nightly plan can skip PR-only steps even with every path
+        // visible. A recipe edit can change those steps or their selectors.
+        if !earlier.is_empty() && changes_recipe(compared) {
+            return Err(crate::standing::on(5, "a recipe change needs its own gate"));
+        }
+        let tests = Tests::parse(tests)?;
+        if let Some(release) = &tests.release {
+            let nightly = release.cut(compared);
+            if members().any(|paths| release.cut(paths) != nightly) {
+                return Err(crate::standing::on(
+                    5,
+                    "release and pull-request triggers need separate gates",
+                ));
+            }
+        }
+        Self::from_tests(tests, compared)
     }
 
     pub(crate) fn is_train(&self) -> bool {
@@ -92,27 +128,27 @@ impl Change {
     }
 
     pub(super) fn of(tests: &str, paths: &BTreeSet<String>) -> Result<Self> {
-        let tests: Tests = toml::from_str(tests)
-            .map_err(|_| anyhow::anyhow!("tests.toml of the merge cannot be read"))?;
+        Self::from_tests(Tests::parse(tests)?, paths)
+    }
+
+    fn from_tests(tests: Tests, paths: &BTreeSet<String>) -> Result<Self> {
         let mut release = None;
-        if let Some(Release { paths: cut, steps }) = tests.release {
+        if let Some(rule) = tests.release {
             ensure!(
-                !cut.is_empty()
-                    && cut.iter().all(|p| plain(p))
-                    && !steps.is_empty()
-                    && steps
+                !rule.paths.is_empty()
+                    && rule.paths.iter().all(|p| plain(p))
+                    && !rule.steps.is_empty()
+                    && rule
+                        .steps
                         .iter()
                         .all(|s| tests.step.iter().any(|t| t.name == *s)),
                 "[release] of tests.toml in the merge cannot be read"
             );
-            let hit = |path: &String| cut.iter().any(|p| covers(p, path));
-            release = paths.iter().any(hit).then_some(steps);
+            release = rule.cut(paths).then_some(rule.steps);
         }
         Ok(Self {
             train_tag: None,
-            recipes: ["recipe.toml", "tests.toml"]
-                .iter()
-                .any(|f| paths.contains(*f)),
+            recipes: changes_recipe(paths),
             release,
         })
     }

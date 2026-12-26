@@ -80,6 +80,40 @@ impl SavedTrain {
 }
 
 impl Record {
+    /// A singleton releases its gate before dispatch. A multi-member
+    /// dispatch keeps it through publication, even after the push is
+    /// known to have landed. Losing either half requires repair from Git.
+    pub(super) fn check_train_gate(&self, gate: Option<&TrainGate>) -> Result<()> {
+        if !self.outstanding() {
+            // A later gate can coexist with the previous settled record.
+            return Ok(());
+        }
+        let (saved, gate) = match (&self.train, gate) {
+            (None, None) => return Ok(()),
+            (Some(saved), Some(gate)) => (saved, gate),
+            _ => anyhow::bail!("outstanding attempt and train gate disagree"),
+        };
+        let stages = self
+            .prefix()
+            .map(|m| (&m.ask, &m.staged))
+            .chain([(&self.ask, &self.staged)]);
+        let members = &saved.attempt.land.members;
+        ensure!(
+            gate.search.is_none()
+                && gate.platforms == self.unit.platforms
+                && gate.members.len() == members.len()
+                && gate.members.iter().zip(stages).zip(members).all(
+                    |((pin, (ask, staged)), member)| {
+                        pin.request == ask.request
+                            && pin.staged == *staged
+                            && pin.visit == member.visit
+                    }
+                ),
+            "saved train does not match its train gate"
+        );
+        Ok(())
+    }
+
     pub(super) fn prefix(&self) -> impl Iterator<Item = &Reviewed> {
         self.train.iter().flat_map(|t| &t.prefix)
     }

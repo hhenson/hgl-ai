@@ -702,8 +702,10 @@ while line 2 reports the standalone review.
 
 For a single repository target the gate preview keeps the tip under
 `refs/landing/ahead/`. It checks that the comparison from published main
-covers every member path, then asks once per platform. Later arrivals wait
-in the next train. The journal saves each request before sending and
+covers every member path, then asks once per platform. Members that need
+different triggers (pull request or nightly) use separate gates. A change
+to `recipe.toml` or `tests.toml` lands alone. Later arrivals wait in the
+next train. The journal saves each request before sending and
 the reply separately. A main move waits for the old builds and release
 tests, including automatic retries, before gating the restacked tip.
 A withdrawal can stop that work. Later arrivals stay behind the survivors.
@@ -728,6 +730,8 @@ No live setting selects this path.
 
 Recovery reads both mark versions. A saved train uses the final PR as
 its active queue entry and pins the earlier asks with their reviews.
+Until publication finishes, the dispatch must match the pinned gate.
+If either half is lost, queue renewal checks the whole mark in Git.
 After a lost reply the lander checks the primary, fences late pushes and
 compares the accepted mark and the entire merge chain with the decision.
 An incomplete chain stays pending. Publication resumes in member order

@@ -94,7 +94,7 @@ async fn the_train_proves_the_comparison_of_the_actual_work_even_with_no_skips()
     let mut g = Gate::planned(json!([{"name":"unit"}]));
     let paths = BTreeSet::from(["layers.toml".into(), "docs/b".into()]);
     g.change = Some(
-        Change::union("", &paths, &paths)
+        Change::union("", &[], &paths, &paths)
             .unwrap()
             .for_train("this".into()),
     );
@@ -112,10 +112,12 @@ async fn the_train_proves_the_comparison_of_the_actual_work_even_with_no_skips()
 #[tokio::test]
 async fn a_release_in_the_first_member_still_needs_its_steps_at_the_tip() {
     let mut g = Gate::planned(json!([{"name":"unit"}, by_on("full")]));
-    let paths = BTreeSet::from(["docs/releases/a".into(), "src/b".into()]);
+    let a = BTreeSet::from(["docs/releases/a".into()]);
+    let b = BTreeSet::from(["docs/releases/b".into(), "src/b".into()]);
+    let paths = &a | &b;
     g.build["asked"]["request"]["env"]["id"] = json!("gate-this-id");
     g.change = Some(
-        Change::union(RELEASE, &paths, &paths)
+        Change::union(RELEASE, &[a], &b, &paths)
             .unwrap()
             .for_train("this".into()),
     );
@@ -123,12 +125,26 @@ async fn a_release_in_the_first_member_still_needs_its_steps_at_the_tip() {
 }
 
 #[test]
+fn ordinary_changes_can_share_a_gate_unless_a_member_edits_the_recipe() {
+    let src = BTreeSet::from(["src/a".into()]);
+    let earlier = std::slice::from_ref(&src);
+    let docs = BTreeSet::from(["docs/b".into()]);
+    Change::union(RELEASE, earlier, &docs, &(&src | &docs)).unwrap();
+    for file in ["recipe.toml", "tests.toml"] {
+        let edit = BTreeSet::from([file.into()]);
+        let both = &src | &edit;
+        Change::union(RELEASE, &[], &edit, &edit).unwrap();
+        assert!(Change::union(RELEASE, earlier, &edit, &both).is_err());
+        assert!(Change::union(RELEASE, &[edit], &src, &both).is_err());
+    }
+}
+
+#[test]
 fn the_last_members_paths_cannot_hide_an_earlier_member() {
     let docs = BTreeSet::from(["docs/b".into()]);
     for path in ["native/a", "docs/releases/a", "tests.toml"] {
-        let mut paths = docs.clone();
-        paths.insert(path.into());
-        let err = Change::union(RELEASE, &paths, &docs).unwrap_err();
+        let earlier = BTreeSet::from([path.into()]);
+        let err = Change::union(RELEASE, &[earlier], &docs, &docs).unwrap_err();
         assert!(err.to_string().contains(path), "{err}");
     }
 }

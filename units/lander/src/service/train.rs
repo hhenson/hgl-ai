@@ -417,13 +417,6 @@ impl Train {
             .as_ref()
             .context("missing member paths")?
             .paths;
-        let union = self
-            .paths
-            .iter()
-            .chain([paths])
-            .flatten()
-            .cloned()
-            .collect();
         let mut staged = judged.staged.clone().context("missing train merge")?;
         staged.main = judged.main.clone().context("missing published main")?;
         staged.head = staged.merge.clone();
@@ -436,7 +429,7 @@ impl Train {
             .pop()
             .flatten()
             .context("missing tests.toml at train tip")?;
-        let change = Change::union(&tests, &union, &compared)?;
+        let change = Change::union(&tests, &self.paths, paths, &compared)?;
         Ok(Tip {
             ask: ask.clone(),
             staged,

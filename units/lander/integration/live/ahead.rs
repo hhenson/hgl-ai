@@ -797,13 +797,112 @@ mod train {
     }
 
     async fn repository(files: &[&str], first: usize) -> Result<(Run, Vec<Draft>)> {
-        let rig = super::super::repository::change("", None, &[files[0]]).await?;
+        repository_with(TESTS, files, first).await
+    }
+
+    async fn repository_with(
+        tests: &str,
+        files: &[&str],
+        first: usize,
+    ) -> Result<(Run, Vec<Draft>)> {
+        let rig = super::super::repository::change_with(tests, "", None, &[files[0]]).await?;
         let set = set_up(rig, Work::Slow("repository"), 6).await?;
         let rows = "tiers.2.review_receipt=false\n[github.gate.demo.units.repository]\nverdicts=['linux-x86_64','macos-arm64']\n";
         Fleet::rows(set.0.dir.path(), rows)?;
         let (run, later) = split_asks(set, files, "", first).await?;
         caught_up(&run).await?;
         Ok((run, later))
+    }
+
+    #[tokio::test]
+    async fn mixed_release_and_pr_triggers_split_before_dispatch_in_either_order() -> Result<()> {
+        const PLAN: &str = "repo='demo'\n[release]\npaths=['docs/releases']\nsteps=['night']\n\
+            [[step]]\nname='pr'\non=['pull-request']\nrun='check-pr'\n\
+            [[step]]\nname='night'\non=['nightly']\nrun='check-night'\n";
+        const NIGHT: Work = Work::Planned(PLAN, &[("pr", true), ("night", false)]);
+        const PR: Work = Work::Planned(PLAN, &[("pr", false), ("night", true)]);
+        let (code, cut) = ("src/change", "docs/releases/cut");
+        for (files, plans) in [([code, cut], [PR, NIGHT]), ([cut, code], [NIGHT, PR])] {
+            let (run, _) = repository_with(PLAN, &files, 2).await?;
+            for (i, work) in plans.into_iter().enumerate() {
+                let (members, passed) = run.lander.preview_train_gate("demo").await?;
+                assert!(!passed);
+                assert_eq!(members.len(), 1, "{files:?}");
+                let tip = &members[0];
+                assert_eq!(tip.pr, 34 + i as u64);
+                let requests = stated(&run.hub, GATE);
+                assert_eq!(requests.len(), 2 * (i + 1));
+                for m in &requests[2 * i..] {
+                    assert_eq!(m.body["head"], tip.merge);
+                    answer_gate(
+                        run.fleet.hub("builder").as_ref(),
+                        run.fleet.hub("tester").as_ref(),
+                        work,
+                        m,
+                        m.body["id"].as_str().unwrap(),
+                        &tip.tree,
+                    )
+                    .await?;
+                }
+                caught_up(&run).await?;
+                assert!(run.lander.exercise_train("demo").await?);
+                assert_eq!(run.fleet.on(MAIN).await?, tip.merge);
+            }
+            assert_eq!(landings(&run.hub), [34, 35]);
+            run.running.stop().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_saved_train_requires_whole_mark_repair_before_publication() -> Result<()> {
+        use super::super::queue_renew::{done, edit, renewal};
+        for landed in [false, true] {
+            let (run, members) = dispatched(true).await?;
+            let hub = run.fleet.hub("lander");
+            if landed {
+                let mut journal = Journal::acquire(hub.clone(), "demo", "first", TTL).await?;
+                assert!(
+                    journal
+                        .recover(&run.fleet.rig.restart().await?)
+                        .await?
+                        .is_some()
+                );
+                run.fleet.clock.advance(TTL);
+            }
+            let (at, _) = edit(&run.fleet, |raw| {
+                assert_eq!(
+                    raw["attempt"]["state"],
+                    if landed { "Landed" } else { "Dispatched" }
+                );
+                assert!(
+                    raw["attempt"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("train")
+                        .is_some()
+                );
+                assert_eq!(raw["train_gate"]["members"].as_array().unwrap().len(), 3);
+            })
+            .await?;
+            let error = Journal::acquire(hub, "demo", "again", TTL)
+                .await
+                .err()
+                .expect("a damaged train must not resume as a singleton");
+            assert!(error.to_string().contains("train gate"), "{error:#}");
+            assert!(landings(&run.hub).is_empty());
+            let run = run.restarted().await?;
+            done(renewal(&run.fleet, at).await?);
+            assert_eq!(landings(&run.hub), [34, 35, 36]);
+            for (event, member) in stated(&run.hub, LANDED).iter().zip(&members) {
+                assert_eq!(event.body["merge"]["merge_commit"], member.merge);
+                assert_eq!(event.body["merge"]["resulting_main"], members[2].merge);
+            }
+            assert_eq!(run.fleet.asks().await?, json!([]));
+            assert!(attempts(&run.fleet.rig.primary).is_empty());
+            run.running.stop().await?;
+        }
+        Ok(())
     }
 
     async fn pass_tip(run: &Run, tip: &Staged) -> Result<()> {
@@ -1488,13 +1587,26 @@ mod train {
         assert!(journal.finish(&remote).await.is_err());
         assert_eq!(landings(&run.hub), [34]);
         assert_eq!(journal.queue().asks().len(), 3);
+        // A Rules change may reach Coordinator between members (#6040).
+        let changed: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/rules/evt.rules.changed.v1.examples/ok/repo-cap.json"
+        ))?;
+        let between = run
+            .fleet
+            .hub("rules")
+            .publish(Draft::new("evt.rules.changed", changed["body"].clone()))
+            .await?
+            .place
+            .seq;
         run.fleet.clock.advance(TTL);
         let mut again = Journal::acquire(h, "demo", "again", TTL).await?;
         again.finish(&run.fleet.rig.restart().await?).await?;
         assert!(again.queue().asks().is_empty());
         assert!(again.recover(&remote).await?.is_none());
         assert_eq!(landings(&run.hub), [34, 35, 36]);
-        for (m, event) in members.iter().zip(stated(&run.hub, LANDED)) {
+        let events = stated(&run.hub, LANDED);
+        assert!(events[0].place.seq < between && between < events[1].place.seq);
+        for (m, event) in members.iter().zip(events) {
             assert_eq!(event.body["merge"]["merge_commit"], m.merge);
             assert_eq!(event.body["merge"]["previous_main"], m.main);
             assert_eq!(event.body["merge"]["resulting_main"], members[2].merge);
