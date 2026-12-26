@@ -108,6 +108,39 @@ async fn invalid_repository_cleanups_are_reported_once_and_forgotten() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn invalid_cleanup_reports_distinguish_reused_end_sequences() {
+    let h = harness();
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, r#"[{"repo":"owner/demo","issue":7,"review":false,"end":40,"end_stream":10,"error":"invalid repo","tries":1}]"#).unwrap();
+    let mut end = note(Kind::Closed, "w1", 8, "closed");
+    end.repo = Some("owner/demo".into());
+    h.bus.deliver_in_stream("w1", 20, 40, 1, end.clone());
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("startup drain settled", || h.bus.events(40) == [Ev::Ack])
+        .await;
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("owner/demo#7").is_empty())
+        .await;
+    stop_after_fetch(tx, j).await;
+    h.bus.expire_dup_window();
+    h.bus.deliver_in_stream("w1", 20, 40, 2, end);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("replay settled", || h.bus.events(40) == [Ev::Ack, Ev::Ack])
+        .await;
+    stop_after_fetch(tx, j).await;
+    for issue in [7, 8] {
+        assert_eq!(
+            h.bus.sent_containing(&format!("owner/demo#{issue}")).len(),
+            1
+        );
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+}
+
+#[tokio::test(start_paused = true)]
 async fn invalid_repository_closed_preserves_legacy_end_suppression() {
     let h = harness();
     let mut older = note(Kind::Note, "w1", 7, "an older note");
@@ -903,6 +936,124 @@ async fn duplicate_assign_while_active_or_queued_and_midturn_restart_with_closed
     stop(tx, j).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discarded_assign_replayed_first_cannot_displace_the_queued_winner() {
+    let mut h = harness();
+    // Replay the two deliveries explicitly in reverse order after shutdown.
+    h.opts.nak_delay = Duration::from_secs(3600);
+    let (started, _gate) = h.gate_first_turn();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.push("w1", note(Kind::Assign, "w1", 469, "busy"));
+    assert_eq!(started.next().await, "ready");
+    let a = note(Kind::Assign, "w1", 470, "winning instructions");
+    let mut b = note(Kind::Assign, "w1", 470, "discarded instructions");
+    b.sender = seat("triage");
+    h.bus.fail_ack(40, 1);
+    h.bus.deliver_in_stream("w1", 10, 39, 1, a.clone());
+    h.bus.deliver_in_stream("w1", 10, 40, 1, b.clone());
+    h.bus
+        .wait_until(|| h.bus.last_ack_attempt(40) == Some(1))
+        .await;
+    assert!(h.bus.events(40).is_empty());
+    assert!(h.bus.admitted(39));
+    stop(tx, j).await;
+
+    h.bus.deliver_in_stream("w1", 10, 40, 2, b);
+    h.bus.deliver_in_stream("w1", 10, 39, 2, a);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("both settled", || {
+            [39, 40]
+                .iter()
+                .all(|seq| h.bus.events(*seq).contains(&Ev::Ack))
+        })
+        .await;
+    stop(tx, j).await;
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].stdin.contains("winning instructions"));
+    assert!(!calls[1].stdin.contains("discarded instructions"));
+    let reports = h.bus.sent_containing("dropped duplicate");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].recipient, seat("triage"));
+    assert!(reports[0].body.contains("seq 40"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_stream_reuses_a_discard_sequence_for_a_different_sender() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    for (stream, issue, sender, count) in [(10, 470, "claude", 1), (20, 471, "triage", 2)] {
+        let mut dup = note(Kind::Assign, "w1", issue, "duplicate");
+        dup.sender = seat(sender);
+        h.bus.deliver_in_stream(
+            "w1",
+            stream,
+            39,
+            1,
+            note(Kind::Assign, "w1", issue, "winner"),
+        );
+        h.bus.deliver_in_stream("w1", stream, 40, 1, dup.clone());
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .until("winner and duplicate settled", || {
+                [39, 40].iter().all(|s| h.bus.events(*s).len() == count)
+            })
+            .await;
+        if stream == 20 {
+            h.bus.expire_dup_window();
+            h.bus.deliver_in_stream("w1", stream, 40, 2, dup);
+            h.bus
+                .until("replay settled", || h.bus.events(40).len() == 3)
+                .await;
+        }
+        stop(tx, j).await;
+    }
+    let reports = h.bus.sent_containing("dropped duplicate");
+    assert_eq!(
+        reports
+            .iter()
+            .map(|n| (n.issue, n.recipient.as_str()))
+            .collect::<Vec<_>>(),
+        [(470, "claude"), (471, "triage")]
+    );
+    assert_eq!(h.calls("codex").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retained_discard_survives_handover_or_an_unwritable_local_log() {
+    for moved in [true, false] {
+        let h = harness();
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let (tx, j) = h.start(&["w1"]);
+        let assign = note(Kind::Assign, "w1", 472, "first");
+        let a = h.bus.push("w1", assign.clone());
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert!(h.bus.trees().contains_key("build-1.w1.demo-472"));
+        if !moved {
+            std::fs::create_dir_all(h.root.join("data/bridge/assign-drops/w1.json.tmp")).unwrap();
+        }
+        h.bus.fail_ack(40, 1);
+        h.bus.deliver_in_stream("w1", 10, 40, 1, assign.clone());
+        h.bus
+            .wait_until(|| h.bus.last_ack_attempt(40) == Some(1))
+            .await;
+        stop(tx, j).await;
+        h.bus.expire_dup_window();
+        let cfg = if moved {
+            h.other_host("build-2")
+        } else {
+            h.cfg.clone()
+        };
+        h.bus.deliver_in_stream("w1", 10, 40, 2, assign);
+        let (tx, j) = h.start_with(&cfg, &["w1"]);
+        assert_eq!(h.bus.wait_settled(40).await, [Ev::Ack]);
+        stop(tx, j).await;
+        assert_eq!(h.bus.sent_containing("dropped duplicate").len(), 1);
+        assert_eq!(h.calls("codex").len(), 1);
+    }
+}
+
 /// hgl-ai#467: a seat moved to another host sees its live tree in `HGL_TREES` and drops a
 /// duplicate `assign` without creating a second tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -940,7 +1091,12 @@ async fn duplicate_assign_on_another_host_is_dropped_via_tree_registry() {
 fn owed(h: &H, issue: u64) -> Option<serde_json::Value> {
     let p = h.root.join("data/bridge/cleanup/w1.json");
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
-    v.as_array()?.iter().find(|o| o["issue"] == issue).cloned()
+    v.get("owed")
+        .unwrap_or(&v)
+        .as_array()?
+        .iter()
+        .find(|o| o["issue"] == issue)
+        .cloned()
 }
 
 fn push(h: &H, src: &std::path::Path, branch: &str) {
@@ -1207,6 +1363,137 @@ fn legacy_checkout(h: &H) -> PathBuf {
     file.assign_seq = Some(40);
     hgl_ai_tree::write_task(&created.dir, &file).unwrap();
     created.dir
+}
+
+fn obstruct_landing(h: &H) -> PathBuf {
+    let dir = legacy_checkout(h);
+    std::fs::create_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE).join("x")).unwrap();
+    h.bus
+        .deliver_in_stream("w1", 10, 42, 1, landed_for(h, "w1", 90, false));
+    dir
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unwritable_cleanup_journal_leaves_the_end_for_redelivery() {
+    let h = harness();
+    let dir = obstruct_landing(&h);
+    let tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("held or acknowledged", || {
+            h.bus.progressed(42) || !h.bus.events(42).is_empty()
+        })
+        .await;
+    assert!(h.bus.events(42).is_empty());
+    assert_eq!(h.bus.ended("w1", "demo", 90), None);
+    assert!(h.bus.sent_containing("Cleanup: demo#90").is_empty());
+    stop_after_fetch(tx, j).await;
+
+    std::fs::remove_dir(&tmp).unwrap();
+    std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
+    // Shutdown returned the original delivery to the scripted broker.
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .until("original end settled", || {
+            h.bus.events(42).contains(&Ev::Ack)
+        })
+        .await;
+    stop_after_fetch(tx, j).await;
+    assert!(!dir.exists());
+    assert_eq!(h.bus.ended("w1", "demo", 90), Some(42));
+    assert_eq!(h.bus.sent_containing("removed demo-90").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_cleanup_results_survive_restart_in_order() {
+    for reject_initial in [true, false] {
+        let h = harness();
+        let dir = obstruct_landing(&h);
+        if reject_initial {
+            h.bus.fail_sends(Kind::Done, 1);
+        }
+        let (tx, j) = h.start(&["w1"]);
+        assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+        stop_after_fetch(tx, j).await;
+        assert!(owed(&h, 90).is_some());
+        std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
+        if !reject_initial {
+            h.bus.fail_sends(Kind::Done, 1);
+            let (tx, j) = h.start(&["w1"]);
+            h.bus
+                .wait_until(|| {
+                    h.bus
+                        .sent_id_calls()
+                        .iter()
+                        .any(|(_, n)| n.body.contains("Cleanup: demo#90: removed"))
+                })
+                .await;
+            stop_after_fetch(tx, j).await;
+            assert!(!dir.exists());
+            assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 1);
+        }
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .wait_until(|| h.bus.sent_containing("Cleanup: demo#90").len() >= 2)
+            .await;
+        stop_after_fetch(tx, j).await;
+        let reports = h.bus.sent_containing("Cleanup: demo#90");
+        assert_eq!(reports.len(), 2);
+        assert!(reports[0].body.contains("tried again"));
+        assert!(reports[1].body.contains("removed demo-90"));
+        assert!(!dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(h.root.join("data/bridge/cleanup/w1.json")).unwrap(),
+            "[]"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_landing_marker_waits_for_proof_of_the_checkout() {
+    for replacement in [false, true] {
+        let h = harness();
+        let dir = obstruct_landing(&h);
+        let (tx, j) = h.start(&["w1"]);
+        assert_eq!(h.bus.wait_settled(42).await, [Ev::Ack]);
+        stop_after_fetch(tx, j).await;
+        std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
+        let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+        std::fs::write(dir.join("task.json"), "unreadable").unwrap();
+        let path = h.root.join("data/bridge/cleanup/w1.json");
+        // A later absent tree's receipt marks the end of each journal pass.
+        let mark_pass = |issue| {
+            let mut entries: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            entries.push(serde_json::json!({"repo":"demo","issue":issue,"review":false,"end":issue,"error":"retry","tries":1}));
+            std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+        };
+        mark_pass(91);
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .wait_until(|| !h.bus.sent_containing("Cleanup: demo#91").is_empty())
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert!(owed(&h, 90).is_some());
+        assert!(dir.exists());
+        if replacement {
+            file.branch = Some("codex/q90-other".into());
+        }
+        hgl_ai_tree::write_task(&dir, &file).unwrap();
+        mark_pass(92);
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .wait_until(|| !h.bus.sent_containing("Cleanup: demo#92").is_empty())
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert_eq!(dir.exists(), replacement);
+        assert!(owed(&h, 90).is_none());
+        assert_eq!(
+            h.bus.sent_containing("Cleanup: demo#90: removed").len(),
+            usize::from(!replacement)
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

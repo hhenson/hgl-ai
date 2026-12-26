@@ -10,11 +10,11 @@ use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use hgl_ai_bus::power::DisplacedTree;
+use hgl_ai_bus::{DeliveryStamp, power::DisplacedTree};
 use hgl_ai_proto::{TaskKey, check_task_repo};
 use serde::{Deserialize, Serialize};
 
-/// Largest file read back; a larger one is ignored.
+/// No successful save may exceed the read limit.
 const MAX_FILE: u64 = 16 << 20;
 
 /// One removal owed.
@@ -61,27 +61,67 @@ impl Owed {
     }
 }
 
-#[derive(Debug, Default)]
+/// A pending publication is independent of the checkout. In particular, taking
+/// the tree over for a new turn must not discard an earlier cleanup result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    pub task: TaskKey,
+    pub id: String,
+    pub body: String,
+    /// On the original stream the receipt must follow its end. After
+    /// restart a different stream can hold it at a lower sequence.
+    #[serde(skip)]
+    pub search_after: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Cleanup {
+    #[serde(skip)]
     path: Option<PathBuf>,
     owed: Vec<Owed>,
+    receipts: Vec<Receipt>,
+    #[serde(skip)]
+    dirty: bool,
 }
 
 impl Cleanup {
-    /// The removals recorded at `path`; none when the file is missing or unreadable (logged).
-    pub fn load(path: PathBuf) -> Cleanup {
-        let owed = match read(&path) {
-            Ok(o) => o,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                tracing::warn!(path = %path.display(), "ignoring the removals owed: {e}");
-                Vec::new()
-            }
+    pub fn load(path: PathBuf) -> std::io::Result<Cleanup> {
+        let mut cleanup = match read(&path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Cleanup::default(),
+            Err(e) => return Err(e),
         };
-        Cleanup {
-            path: Some(path),
-            owed,
+        cleanup.path = Some(path);
+        Ok(cleanup)
+    }
+
+    pub fn pending(&self, task: &TaskKey, review: bool, stamp: DeliveryStamp) -> bool {
+        self.owed.iter().any(|o| {
+            o.audit.is_none() && o.task() == *task && o.review == review && o.stamp() == stamp
+        })
+    }
+
+    pub fn receipts(&self) -> Vec<Receipt> {
+        self.receipts.clone()
+    }
+
+    pub fn record(&mut self, receipt: Receipt) -> std::io::Result<()> {
+        if !self.receipts.iter().any(|r| r.id == receipt.id) {
+            self.receipts.push(receipt);
         }
+        self.save()
+    }
+
+    pub fn reported(&mut self, id: &str) {
+        self.receipts.retain(|r| r.id != id);
+        self.save_logged();
+    }
+
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        if self.dirty {
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub fn list(&self) -> Vec<Owed> {
@@ -89,21 +129,21 @@ impl Cleanup {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.owed.is_empty()
+        self.owed.is_empty() && self.receipts.is_empty() && !self.dirty
     }
 
     /// Invalid removals owe only a report. Both tree types for an ending note share one.
-    pub fn invalid_reports(&self) -> BTreeSet<(TaskKey, u64)> {
+    pub fn invalid_reports(&self) -> BTreeSet<(TaskKey, DeliveryStamp)> {
         self.owed
             .iter()
             .filter(|o| o.is_invalid_removal())
-            .map(|o| (o.task(), o.end))
+            .map(|o| (o.task(), o.stamp()))
             .collect()
     }
 
-    pub fn settle_invalid_report(&mut self, task: &TaskKey, end: u64) {
+    pub fn settle_invalid_report(&mut self, task: &TaskKey, end: DeliveryStamp) {
         self.owed
-            .retain(|o| !(o.is_invalid_removal() && o.end == end && o.task() == *task));
+            .retain(|o| !(o.is_invalid_removal() && o.stamp() == end && o.task() == *task));
         self.save_logged();
     }
 
@@ -153,8 +193,10 @@ impl Cleanup {
         error: &str,
     ) {
         self.owe_scoped(task, review, end, error, None);
+        self.save_logged();
     }
 
+    /// Stage the failure for the same commit as the initial receipt.
     pub fn owe_scoped(
         &mut self,
         task: &TaskKey,
@@ -196,35 +238,67 @@ impl Cleanup {
                 tries: 1,
             }),
         }
-        self.save_logged();
+        self.dirty = true;
     }
 
     /// The removal of `task`'s tree is done, or no longer owed.
     pub fn settle(&mut self, task: &TaskKey, review: bool) {
-        let before = self.owed.len();
-        self.owed
-            .retain(|o| o.audit.is_some() || o.task() != *task || o.review != review);
-        if self.owed.len() != before {
+        if self.forget(task, review) {
             self.save_logged();
         }
     }
 
-    fn save_logged(&self) {
+    /// Stage a completed removal for the same commit as its recovery receipt.
+    pub fn forget(&mut self, task: &TaskKey, review: bool) -> bool {
+        let before = self.owed.len();
+        self.owed
+            .retain(|o| o.audit.is_some() || o.task() != *task || o.review != review);
+        self.owed.len() != before
+    }
+
+    fn save_logged(&mut self) {
         if let Err(e) = self.save() {
             tracing::warn!("saving the removals owed: {e}");
         }
     }
 
-    fn save(&self) -> std::io::Result<()> {
+    fn save(&mut self) -> std::io::Result<()> {
+        let result = self.write();
+        self.dirty = result.is_err();
+        // Retrying the same oversized snapshot can never make room. The
+        // new end stays unacknowledged while older entries drain.
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::FileTooLarge)
+            && let Some(path) = &self.path
+        {
+            *self = Self::load(path.clone())?;
+        }
+        result
+    }
+
+    fn write(&self) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        // Preserve the original array format when no publications are pending.
+        let bytes = if self.receipts.is_empty() {
+            serde_json::to_vec(&self.owed)?
+        } else {
+            serde_json::to_vec(self)?
+        };
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "cleanup journal over the size limit",
+            ));
+        }
         let dir = path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         let tmp = path.with_extension("json.tmp");
         {
             let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(&self.owed)?)?;
+            f.write_all(&bytes)?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, path)?;
@@ -232,7 +306,7 @@ impl Cleanup {
     }
 }
 
-fn read(path: &Path) -> std::io::Result<Vec<Owed>> {
+fn read(path: &Path) -> std::io::Result<Cleanup> {
     use std::io::Read as _;
     let mut buf = Vec::new();
     std::fs::File::open(path)?
@@ -241,7 +315,14 @@ fn read(path: &Path) -> std::io::Result<Vec<Owed>> {
     if buf.len() as u64 > MAX_FILE {
         return Err(std::io::Error::other("over the size limit"));
     }
-    serde_json::from_slice(&buf).map_err(std::io::Error::other)
+    if buf.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+        Ok(Cleanup {
+            owed: serde_json::from_slice(&buf)?,
+            ..Cleanup::default()
+        })
+    } else {
+        Ok(serde_json::from_slice(&buf)?)
+    }
 }
 
 #[cfg(test)]
@@ -264,7 +345,7 @@ mod tests {
             seq: Some(11),
             handoff_seq: None,
         };
-        let mut cleanup = Cleanup::load(path.clone());
+        let mut cleanup = Cleanup::load(path.clone()).unwrap();
         cleanup.begin_audit(&tree, 12).unwrap();
         assert!(cleanup.invalid_reports().is_empty());
         cleanup.owe(
@@ -276,12 +357,58 @@ mod tests {
             },
             "invalid repo",
         );
-        assert_eq!(cleanup.invalid_reports(), [(task.clone(), 12)].into());
-        cleanup.settle_invalid_report(&task, 12);
+        let stamp = DeliveryStamp {
+            stream_created: 0,
+            seq: 12,
+        };
+        assert_eq!(cleanup.invalid_reports(), [(task.clone(), stamp)].into());
+        cleanup.settle_invalid_report(&task, stamp);
 
-        let saved = Cleanup::load(path);
+        let saved = Cleanup::load(path).unwrap();
         assert!(saved.invalid_reports().is_empty());
         assert_eq!(saved.audit(&task, 12), Some(tree));
+    }
+
+    #[test]
+    fn a_failed_read_or_oversize_save_preserves_the_previous_journal() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("w1.json");
+        let stamp = DeliveryStamp {
+            stream_created: 10,
+            seq: 40,
+        };
+        let task = |issue| TaskKey {
+            repo: "demo".into(),
+            issue,
+        };
+        let mut c = Cleanup::load(p.clone()).unwrap();
+        c.owe(&task(1), false, stamp, "first");
+        let old = d.path().join("saved");
+        std::fs::rename(&p, &old).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert!(Cleanup::load(p.clone()).is_err());
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::rename(old, &p).unwrap();
+        let mut c = Cleanup::load(p.clone()).unwrap();
+        c.owe(&task(2), false, stamp, "second");
+        let mut c = Cleanup::load(p.clone()).unwrap();
+        assert_eq!(
+            c.list().iter().map(Owed::task).collect::<Vec<_>>(),
+            [task(1), task(2)]
+        );
+        let length = std::fs::metadata(&p).unwrap().len();
+        c.owed[0]
+            .error
+            .push_str(&"x".repeat((MAX_FILE - length) as usize));
+        c.save().unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), MAX_FILE);
+        c.owe_scoped(&task(3), false, stamp, "third", None);
+        assert!(c.flush().is_err());
+        assert_eq!(Cleanup::load(p.clone()).unwrap().owed.len(), 2);
+        assert_eq!(c.owed.len(), 2);
+        c.settle(&task(1), false);
+        c.owe(&task(3), false, stamp, "third");
+        assert_eq!(Cleanup::load(p).unwrap().owed.len(), 2);
     }
 
     #[test]
@@ -292,7 +419,7 @@ mod tests {
             repo: "demo".into(),
             issue: 7,
         };
-        let mut c = Cleanup::load(p.clone());
+        let mut c = Cleanup::load(p.clone()).unwrap();
         let stamp = hgl_ai_bus::DeliveryStamp {
             stream_created: 20,
             seq: 12,
@@ -313,7 +440,7 @@ mod tests {
             },
             "again",
         );
-        let again = Cleanup::load(p.clone());
+        let again = Cleanup::load(p.clone()).unwrap();
         let owed = again.list();
         assert_eq!(owed.len(), 1);
         assert_eq!(owed[0].stamp(), stamp);
@@ -321,6 +448,6 @@ mod tests {
         assert_eq!(owed[0].expected.as_deref(), Some("codex/q7-first"));
         let mut c = again;
         c.settle(&t, false);
-        assert!(Cleanup::load(p).is_empty());
+        assert!(Cleanup::load(p).unwrap().is_empty());
     }
 }

@@ -766,6 +766,8 @@ impl FakeBus {
     }
 
     pub fn deliver_in_stream(&self, to: &str, stream: i128, seq: u64, delivered: u64, note: Note) {
+        // A reply published in response to an injected delivery must follow it.
+        self.0.seq.fetch_max(seq, Ordering::SeqCst);
         let mut current = g(&self.0.inbox_stream);
         *current = (*current).max(stream);
         drop(current);
@@ -1541,6 +1543,7 @@ impl InboxBus for FakeBus {
     async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
         g(&self.0.sent_id_calls).push((id.to_string(), note.clone()));
+        self.0.watch.bump();
         if let Some(n) = g(&self.0.send_failures)
             .get_mut(&note.kind)
             .filter(|n| **n > 0)

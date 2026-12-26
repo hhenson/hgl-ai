@@ -8,7 +8,6 @@
 //! the seat leases' refresh) and a daily report of stale trees and disk use.
 
 mod activity;
-mod assign_drops;
 pub mod bus;
 pub mod children;
 mod cleanup;
@@ -53,7 +52,6 @@ pub use seat_lease::take_seat_lease;
 use seats::usage;
 pub use seats::{adapter, proc};
 
-use crate::assign_drops::AssignDrops;
 use crate::cleanup::Cleanup;
 use crate::ended::EndedTasks;
 use crate::lock::FileLock;
@@ -282,7 +280,6 @@ pub struct SeatRt {
     lost: watch::Sender<bool>,
     lost_why: Mutex<String>,
     ended: Mutex<EndedTasks>,
-    assign_drops: Mutex<AssignDrops>,
     /// Tree removals that failed, tried again until they work.
     cleanup: Mutex<Cleanup>,
     /// No turn starts before this: a quota refusal with no binding left (PROTO-17).
@@ -373,7 +370,6 @@ impl SeatRt {
             blocked_told: Mutex::default(),
             lost: watch::Sender::new(false),
             ended: Mutex::default(),
-            assign_drops: Mutex::default(),
             quota_until: Mutex::new(None),
             failed_over_at: Mutex::new(None),
             turn: Mutex::new(None),
@@ -386,16 +382,15 @@ impl SeatRt {
         let bridge = data.join("bridge");
         let file = format!("{}.json", self.name());
         *lock(&self.ended) = EndedTasks::load(bridge.join("ended").join(&file));
-        *lock(&self.assign_drops) = AssignDrops::load(bridge.join("assign-drops").join(&file));
-        self.load_cleanup(data);
         *lock(&self.activity) =
             activity::Activity::load(bridge.join("activity").join(&file), chrono::Utc::now());
     }
-    fn load_cleanup(&self, data: &std::path::Path) {
+    fn load_cleanup(&self, data: &std::path::Path) -> std::io::Result<()> {
         let path = data
             .join("bridge/cleanup")
             .join(format!("{}.json", self.name()));
-        *lock(&self.cleanup) = Cleanup::load(path);
+        *lock(&self.cleanup) = Cleanup::load(path)?;
+        Ok(())
     }
     pub fn name(&self) -> &Seat {
         &self.cfg.name
