@@ -48,7 +48,7 @@ fn unaliased(code: String, full: &str) -> (String, Vec<AliasEdit>) {
     let mut normalized = String::with_capacity(code.len());
     let mut edits = Vec::new();
     let mut start = 0;
-    for matched in re!(r"\b([A-Za-z_]\w*)\s*(\(|::\s*now\s*\()").captures_iter(&code) {
+    for matched in re!(r"\b([A-Za-z_]\w*)\s*\(").captures_iter(&code) {
         let alias = matched.get(1).unwrap();
         let Some((path_at, path)) = extract_path_before(&code, alias.end()) else {
             continue;
@@ -56,21 +56,34 @@ fn unaliased(code: String, full: &str) -> (String, Vec<AliasEdit>) {
         if code[..path_at].trim_end().ends_with('.') || defines(&code, path_at) {
             continue;
         }
-        let resolved = imports.resolve(path_at, path);
-        let name = resolved.rsplit("::").next().unwrap_or(&resolved);
-        if name == alias.as_str() || !WAIT_NAMES.contains(&name) || resolved.starts_with("local::")
+        let resolved = imports.resolve_value(path_at, path);
+        let (range, name) = if resolved
+            .strip_suffix("::now")
+            .is_some_and(|ty| ty.rsplit("::").next() == Some("SystemTime"))
+            && let Some(separator) = code[..alias.start()].trim_end().strip_suffix("::")
+            && let Some((type_at, ty)) = extract_path_before(&code, separator.len())
         {
+            let end = type_at + ty.len();
+            let last = ty.rsplit("::").next().unwrap_or(ty).trim();
+            (end - last.len()..end, "SystemTime")
+        } else {
+            (
+                alias.range(),
+                resolved.rsplit("::").next().unwrap_or(&resolved),
+            )
+        };
+        if name == &code[range.clone()] || !WAIT_NAMES.contains(&name) {
             continue;
         }
-        normalized.push_str(&code[start..alias.start()]);
+        normalized.push_str(&code[start..range.start]);
         let begin = normalized.len();
         normalized.push_str(name);
+        start = range.end;
         edits.push(AliasEdit {
             begin,
             end: normalized.len(),
-            original: alias.range(),
+            original: range,
         });
-        start = alias.end();
     }
     normalized.push_str(&code[start..]);
     (normalized, edits)
@@ -1049,6 +1062,60 @@ mod child {
             );
             assert_eq!(counted(&[(path, &text)]), ["sleep units/demo/src/lib.rs 1"]);
         }
+    }
+
+    #[test]
+    fn kit_support_counts_wait_aliases_in_the_library_build() {
+        let at = "kit/src/testing.rs";
+        let direct = "#[cfg(not(test))]\npub fn helper() { std::thread::SLEEP(tick); }";
+        let renamed = r#"
+#[cfg(not(test))] use std::thread::SLEEP as wait;
+#[cfg(not(test))] pub fn helper() { wait(tick); }
+"#;
+        for source in [direct, renamed] {
+            assert_eq!(counted(&[(at, source)]), ["sleep kit/src/testing.rs 1"]);
+        }
+    }
+
+    #[test]
+    fn non_test_feature_views_scan_helpers_but_exclude_test_functions() {
+        let at = "units/demo/src/lib.rs";
+        let imports = r#"
+#[cfg(not(test))] use std::thread::SLEEP as wait;
+#[cfg(test)] use std::mem::drop as wait;
+"#;
+        let test = format!(
+            "{imports}#[cfg(feature = \"integration\")]\n#[test]\nfn check() {{ wait(tick); }}"
+        );
+        let helper = format!(
+            "{imports}#[cfg(feature = \"integration\")]\npub fn helper() {{ wait(tick); }}"
+        );
+        assert_eq!(counted(&[(at, &test)]), [] as [&str; 0]);
+        assert_eq!(counted(&[(at, &helper)]), ["sleep units/demo/src/lib.rs 1"]);
+    }
+
+    #[test]
+    fn local_is_a_valid_wait_alias() {
+        let at = "units/demo/src/lib.rs";
+        let source = "use std::thread::SLEEP as local;\n#[test]\nfn check() { local(tick); }";
+        assert_eq!(counted(&[(at, source)]), ["sleep units/demo/src/lib.rs 1"]);
+    }
+
+    #[test]
+    fn now_as_a_wait_alias_counts_with_or_without_a_crate_qualifier() {
+        let at = "units/demo/src/lib.rs";
+        for callee in ["now", "crate::now"] {
+            let source = format!(
+                "use std::thread::SLEEP as now;\n#[test]\nfn check() {{ {callee}(tick); }}"
+            );
+            assert_eq!(
+                counted(&[(at, &source)]),
+                ["sleep units/demo/src/lib.rs 1"],
+                "{callee}"
+            );
+        }
+        let clock = "use std::time::SystemTime as Wall;\n#[test]\nfn check() { Wall::now(); SystemTime::now(); }";
+        assert!(counted(&[(at, clock)]).is_empty());
     }
 
     fn calls(n: usize) -> String {

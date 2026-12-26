@@ -19,7 +19,10 @@ use crate::rust_source::{
 
 pub(crate) mod imports {
     use crate::rust_source::re;
-    use std::{collections::BTreeMap, rc::Rc};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        rc::Rc,
+    };
     pub(crate) fn is_ident_continue(byte: u8) -> bool {
         byte.is_ascii_alphanumeric() || byte == b'_'
     }
@@ -171,8 +174,29 @@ pub(crate) mod imports {
     pub struct Imports {
         pub(crate) blocks: Vec<Block>,
         pub(crate) bindings: BTreeMap<Option<usize>, Vec<(String, String)>>,
+        items: BTreeMap<Option<usize>, LocalItems>,
         modules: BTreeMap<Option<usize>, BTreeMap<String, usize>>,
         pub(crate) parent: Option<(Rc<Self>, usize)>,
+    }
+
+    #[derive(Default)]
+    struct LocalItems {
+        /// A type alias has a target. A nominal type shadows imports on its own.
+        types: BTreeMap<String, Option<String>>,
+        values: BTreeSet<String>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Namespace {
+        Type,
+        Value,
+        Macro,
+    }
+
+    enum Resolution<T> {
+        Path(String),
+        Local,
+        Tracked(String, T),
     }
 
     #[derive(Clone, Copy)]
@@ -217,8 +241,9 @@ pub(crate) mod imports {
             mut self,
             mut path: &str,
             depth: usize,
+            namespace: Namespace,
             local: &impl Fn(Self, &str) -> Option<T>,
-        ) -> Option<(String, Option<T>)> {
+        ) -> Option<Resolution<T>> {
             if depth >= 16 {
                 return None;
             }
@@ -232,32 +257,59 @@ pub(crate) mod imports {
                 .map_or((path, None), |(first, rest)| (first, Some(rest)));
             let depth = depth + 1;
             match first {
-                "std" | "tokio" | "core" | "local" => return Some((path.to_owned(), None)),
-                "self" => return self.module().resolve(rest?, depth, local),
+                "std" | "tokio" | "core" => return Some(Resolution::Path(path.to_owned())),
+                "self" => return self.module().resolve(rest?, depth, namespace, local),
                 "crate" => {
                     let root =
                         std::iter::successors(Some(self.module()), |scope| scope.parent_module())
                             .last()?;
-                    return root.resolve(rest?, depth, local);
+                    return root.resolve(rest?, depth, namespace, local);
                 }
                 _ => {}
             }
 
+            // The qualifier of a value or macro path is looked up as a type.
+            let first_namespace = if rest.is_some() {
+                Namespace::Type
+            } else {
+                namespace
+            };
             for scope in std::iter::successors(Some(self), |scope| scope.enclosing()) {
                 if let Some(item) = local(scope, path) {
-                    return Some((path.to_owned(), Some(item)));
+                    return Some(Resolution::Tracked(path.to_owned(), item));
                 }
                 let items = scope
                     .imports
                     .bindings
                     .get(&scope.block)
                     .map_or(&[][..], Vec::as_slice);
-                if let Some((bound, _)) = items.iter().rev().find(|(_, local)| local == first) {
-                    let path = rest.map_or_else(|| bound.clone(), |tail| join_path(bound, tail));
+                let declared = scope.imports.items.get(&scope.block);
+                let alias = match first_namespace {
+                    Namespace::Type => match declared.and_then(|items| items.types.get(first)) {
+                        Some(Some(target)) => Some(target.as_str()),
+                        Some(None) => return Some(Resolution::Local),
+                        None => None,
+                    },
+                    Namespace::Value
+                        if declared.is_some_and(|items| items.values.contains(first)) =>
+                    {
+                        return Some(Resolution::Local);
+                    }
+                    _ => None,
+                };
+                let bound = alias.or_else(|| {
+                    items
+                        .iter()
+                        .rev()
+                        .find(|(_, local)| local == first)
+                        .map(|(bound, _)| bound.as_str())
+                });
+                if let Some(bound) = bound {
+                    let path = rest.map_or_else(|| bound.to_owned(), |tail| join_path(bound, tail));
                     let resolved = (bound != first)
-                        .then(|| scope.resolve(&path, depth, local))
+                        .then(|| scope.resolve(&path, depth, namespace, local))
                         .flatten();
-                    return Some(resolved.unwrap_or((path, None)));
+                    return Some(resolved.unwrap_or(Resolution::Path(path)));
                 }
                 if let Some(&block) = scope
                     .imports
@@ -269,22 +321,25 @@ pub(crate) mod imports {
                         block: Some(block),
                         ..scope
                     };
-                    return module.resolve(rest?, depth, local);
+                    return module.resolve(rest?, depth, namespace, local);
                 }
                 if items.iter().any(|(bound, _)| bound == "super::*")
                     && let Some(parent) = scope.parent_module()
-                    && let Some(resolved) = parent.resolve(path, depth, local)
+                    && let Some(resolved) = parent.resolve(path, depth, namespace, local)
                 {
                     return Some(resolved);
                 }
-                if path == "Instant" {
-                    for glob in ["std::time", "tokio::time"] {
-                        if items
-                            .iter()
-                            .any(|(bound, _)| bound.strip_suffix("::*") == Some(glob))
-                        {
-                            return Some((join_path(glob, path), None));
-                        }
+                let globs: &[&str] = match (first_namespace, first) {
+                    (Namespace::Type, "Instant") => &["std::time", "tokio::time"],
+                    (Namespace::Type, "Command") => &["std::process", "tokio::process"],
+                    _ => &[],
+                };
+                for &glob in globs {
+                    if items
+                        .iter()
+                        .any(|(bound, _)| bound.strip_suffix("::*") == Some(glob))
+                    {
+                        return Some(Resolution::Path(join_path(glob, path)));
                     }
                 }
                 if scope.is_module() {
@@ -301,6 +356,7 @@ pub(crate) mod imports {
             let mut imports = Self {
                 blocks: Vec::new(),
                 bindings: BTreeMap::new(),
+                items: BTreeMap::new(),
                 modules: BTreeMap::new(),
                 parent: None,
             };
@@ -349,24 +405,28 @@ pub(crate) mod imports {
                 expand_use_tree("", &cap[1], imports.bindings.entry(scope).or_default());
             }
             for cap in
-                re!(r"\b(?:type|struct|enum|union|fn)\s+([A-Za-z_]\w*)\b").captures_iter(full_code)
+                re!(r"\b(type|struct|enum|union|fn)\s+([A-Za-z_]\w*)\b").captures_iter(full_code)
             {
                 let item = cap.get(0).unwrap();
-                let name = &cap[1];
-                let path = item
-                    .as_str()
-                    .starts_with("type")
+                let name = &cap[2];
+                let tail = &full_code[item.end()..];
+                let scope = imports.immediate_scope(item.start());
+                let items = imports.items.entry(scope).or_default();
+                if &cap[1] == "fn" {
+                    items.values.insert(name.to_owned());
+                    continue;
+                }
+                let path = (&cap[1] == "type")
                     .then(|| {
                         re!(r"^\s*=\s*((?:::)?[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*;")
-                            .captures(&full_code[item.end()..])
+                            .captures(tail)
                             .map(|alias| clean_path(&alias[1]))
                     })
                     .flatten();
-                let scope = imports.immediate_scope(item.start());
-                imports.bindings.entry(scope).or_default().push((
-                    path.unwrap_or_else(|| format!("local::{name}")),
-                    name.to_owned(),
-                ));
+                items.types.insert(name.to_owned(), path);
+                if &cap[1] == "struct" && tail.trim_start().starts_with(['(', ';']) {
+                    items.values.insert(name.to_owned());
+                }
             }
             imports
         }
@@ -386,9 +446,19 @@ pub(crate) mod imports {
                 .rposition(|block| block.open < offset && offset < block.close)
         }
 
-        /// Resolve a path in the lexical scope enclosing `offset`.
+        /// Resolve a type path in the lexical scope enclosing `offset`.
         pub fn resolve(&self, offset: usize, raw_path: &str) -> String {
-            self.resolve_with_locals(offset, raw_path, |_, _| None::<()>)
+            self.resolve_in(offset, raw_path, Namespace::Type, |_, _| None::<()>)
+                .0
+        }
+
+        pub(crate) fn resolve_value(&self, offset: usize, raw_path: &str) -> String {
+            self.resolve_in(offset, raw_path, Namespace::Value, |_, _| None::<()>)
+                .0
+        }
+
+        pub(crate) fn resolve_macro(&self, offset: usize, raw_path: &str) -> String {
+            self.resolve_in(offset, raw_path, Namespace::Macro, |_, _| None::<()>)
                 .0
         }
 
@@ -397,6 +467,16 @@ pub(crate) mod imports {
             &self,
             offset: usize,
             raw_path: &str,
+            local: impl Fn(Option<usize>, &str) -> Option<T>,
+        ) -> (String, Option<T>) {
+            self.resolve_in(offset, raw_path, Namespace::Type, local)
+        }
+
+        fn resolve_in<T>(
+            &self,
+            offset: usize,
+            raw_path: &str,
+            namespace: Namespace,
             local: impl Fn(Option<usize>, &str) -> Option<T>,
         ) -> (String, Option<T>) {
             let cleaned = clean_path(raw_path);
@@ -408,13 +488,16 @@ pub(crate) mod imports {
                 block: self.immediate_scope(offset),
             };
             // The caller's scope indexes belong only to this file.
-            scope
-                .resolve(&cleaned, 0, &|scope, path| {
-                    std::ptr::eq(scope.imports, self)
-                        .then(|| local(scope.block, path))
-                        .flatten()
-                })
-                .unwrap_or((cleaned, None))
+            match scope.resolve(&cleaned, 0, namespace, &|scope, path| {
+                std::ptr::eq(scope.imports, self)
+                    .then(|| local(scope.block, path))
+                    .flatten()
+            }) {
+                Some(Resolution::Path(path)) => (path, None),
+                Some(Resolution::Local) => (String::new(), None),
+                Some(Resolution::Tracked(path, item)) => (path, Some(item)),
+                None => (cleaned, None),
+            }
         }
     }
 }
@@ -628,8 +711,12 @@ fn test_spans(code: &str, text: &str) -> Vec<Span> {
 
 /// Test programs in both tiers, benches and the kit's shared test support.
 fn test_directory(path: &str) -> bool {
-    re!(r"^(?:units/[^/]+|kit)/(?:tests|integration|benches)/|^kit/src/testing(?:/|\.rs$)")
-        .is_match(path)
+    re!(r"^(?:units/[^/]+|kit)/(?:tests|integration|benches)/").is_match(path)
+        || kit_test_support(path)
+}
+
+fn kit_test_support(path: &str) -> bool {
+    path == "kit/src/testing.rs" || path.starts_with("kit/src/testing/")
 }
 
 /// Active source and test code under the configurations relevant to a file's
@@ -652,6 +739,8 @@ pub(crate) fn sleep_cfg_views(
         .into_iter()
         .filter(|feature| text.contains(feature))
         .collect();
+    let library_support = kit_test_support(path);
+    let test_functions = test_fn_spans(code);
     let mut views = Vec::new();
     for &(os, arch) in targets {
         for enabled in 0..(1 << features.len()) {
@@ -664,11 +753,17 @@ pub(crate) fn sleep_cfg_views(
                 })
             };
             for is_test in [true, false] {
+                if !is_test && !library_support && (enabled == 0 || test_directory(path)) {
+                    continue;
+                }
                 let eval = |expr: &str| eval_cfg_with(expr, is_test, &feature_enabled, os, arch);
-                let excluded = excluded_cfg_spans(code, text, |expr| eval(expr) == Some(false));
-                let selected = if is_test {
+                let mut excluded = excluded_cfg_spans(code, text, |expr| eval(expr) == Some(false));
+                if !is_test {
+                    excluded.extend(&test_functions);
+                }
+                let selected = if is_test || library_support {
                     mask(test, &excluded)
-                } else if enabled != 0 && !test_directory(path) {
+                } else {
                     let support = |expr: &str| {
                         eval(expr) == Some(true)
                             && eval_cfg(expr, false, &[], os, arch) == Some(false)
@@ -681,8 +776,6 @@ pub(crate) fn sleep_cfg_views(
                             &excluded,
                         )
                     }
-                } else {
-                    continue;
                 };
                 if !selected.trim().is_empty() {
                     let view = (selected, mask(code, &excluded));
@@ -891,11 +984,7 @@ pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
             continue;
         };
         if seen.insert(path.clone()) {
-            whole.extend(
-                test_modules(&path, raw, raw)
-                    .into_iter()
-                    .filter(|child| !production.contains(child)),
-            );
+            whole.extend(test_modules(&path, raw, raw).filter(|child| !production.contains(child)));
             found.insert(path, raw.clone());
         }
     }

@@ -690,7 +690,7 @@ fn http_sites(code: &str, imports: &Imports, offsets: &mut BTreeSet<usize>) {
             && let Some((start, path)) = extract_path_before(code, call.get(0).unwrap().end() - 1)
             && !code[..start].trim_end().ends_with('.')
             && matches!(
-                imports.resolve(start, path).as_str(),
+                imports.resolve_value(start, path).as_str(),
                 "reqwest::get" | "reqwest::blocking::get" | "ureq::get"
             )
         {
@@ -997,12 +997,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn out_of_line_tests_resolve_imports_through_their_declaring_modules() {
+    fn assert_out_of_line_clock_alias(before: &str, after: &str) {
         let lib = "units/demo/src/lib.rs";
         let child = "units/demo/src/tests/timing.rs";
-        let before = "use super::Wall;\n#[tokio::test(start_paused = true)]\nasync fn check() {}\n";
-        let after = "use super::Wall;\n#[tokio::test(start_paused = true)]\nasync fn check() {\n    Wall::now();\n}\n";
         for (clock, count) in [("std", 1), ("tokio", 0)] {
             let parent = format!(
                 "#[cfg(test)] mod tests {{ use {clock}::time::Instant as Wall; mod timing; }}"
@@ -1021,6 +1018,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn out_of_line_tests_resolve_imports_through_their_declaring_modules() {
+        assert_out_of_line_clock_alias(
+            "use super::Wall;\n#[tokio::test(start_paused = true)]\nasync fn check() {}\n",
+            "use super::Wall;\n#[tokio::test(start_paused = true)]\nasync fn check() {\n    Wall::now();\n}\n",
+        );
     }
 
     #[test]
@@ -1055,28 +1060,10 @@ mod other {
 
     #[test]
     fn function_local_parent_globs_resolve_imports_in_another_file() {
-        let lib = "units/demo/src/lib.rs";
-        let child = "units/demo/src/tests/timing.rs";
-        let before = "#[test]\nfn check() { use super::*; }\n";
-        let after = "#[test]\nfn check() {\n    use super::*;\n    Wall::now();\n}\n";
-        for (clock, count) in [("std", 1), ("tokio", 0)] {
-            let parent = format!(
-                "#[cfg(test)] mod tests {{ use {clock}::time::Instant as Wall; mod timing; }}"
-            );
-            let found = judged(
-                &[(lib, &parent), (child, before)],
-                &[(lib, &parent), (child, after)],
-            );
-            assert_eq!(found.len(), count, "{clock}: {found:?}");
-            if let [finding] = found.as_slice() {
-                assert_eq!((finding.0.as_str(), finding.1), (child, 4));
-                assert!(
-                    finding
-                        .2
-                        .starts_with("clock: 1 in this file, 0 at the base")
-                );
-            }
-        }
+        assert_out_of_line_clock_alias(
+            "#[test]\nfn check() { use super::*; }\n",
+            "#[test]\nfn check() {\n    use super::*;\n    Wall::now();\n}\n",
+        );
     }
 
     #[test]
@@ -1100,6 +1087,69 @@ mod other {
                         .starts_with("clock: 1 in this file, 0 at the base")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn local_is_a_valid_clock_module_alias() {
+        let at = "units/demo/src/lib.rs";
+        for (module, wanted) in [
+            ("tokio", None),
+            ("std", Some("clock units/demo/src/lib.rs 1")),
+        ] {
+            let source = format!(
+                "use {module}::time as local;\n#[test]\nfn check() {{ local::Instant::now(); }}"
+            );
+            assert_eq!(
+                counted(&[(at, &source)]),
+                wanted.into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn clock_module_alias_survives_a_same_named_function() {
+        let at = "units/demo/src/lib.rs";
+        for name in ["different", "clock"] {
+            let source = format!(
+                "use std::time as clock;\n#[test]\nfn {name}() {{ clock::Instant::now(); }}"
+            );
+            assert_eq!(
+                counted(&[(at, &source)]),
+                ["clock units/demo/src/lib.rs 1"],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_process_globs_keep_the_process_type_in_unit_checks() {
+        let at = "units/demo/src/lib.rs";
+        for (parent, expected) in [
+            (
+                "use std::process::Command;",
+                Some("process units/demo/src/lib.rs 1"),
+            ),
+            (
+                "use std::process::*;",
+                Some("process units/demo/src/lib.rs 1"),
+            ),
+            ("struct Command;", None),
+        ] {
+            let source = format!(
+                "{parent}\n#[cfg(test)] mod cases {{\nuse super::Command;\n#[test]\nfn check() {{ Command::new(tool).status(); }}\n}}"
+            );
+            let input = [(at, source.as_str())];
+            assert_eq!(
+                counted(&input),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{parent}"
+            );
+            let (files, manifests) = tree(&input);
+            assert_eq!(
+                integration_sites(&files, &manifests).contains_key(at),
+                expected.is_some()
+            );
         }
     }
 

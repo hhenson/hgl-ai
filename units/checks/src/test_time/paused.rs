@@ -216,7 +216,7 @@ fn pauses_clock(code: &str, range: std::ops::Range<usize>, imports: &Imports) ->
     if call.captures_iter(body).any(|cap| {
         let path = cap.get(1).unwrap();
         !body[..path.start()].trim_end().ends_with('.')
-            && imports.resolve(base + path.start(), path.as_str()) == "tokio::time::pause"
+            && imports.resolve_value(base + path.start(), path.as_str()) == "tokio::time::pause"
     }) {
         return true;
     }
@@ -245,7 +245,7 @@ fn violation(text: &str) -> Option<usize> {
     for attr in test.captures_iter(&code) {
         let path = attr.get(1).unwrap();
         let bare_test = path.as_str() == "test" && attr[2].trim().is_empty();
-        if !bare_test && imports.resolve(path.start(), path.as_str()) != "tokio::test" {
+        if !bare_test && imports.resolve_macro(path.start(), path.as_str()) != "tokio::test" {
             continue;
         }
         let start = attr.get(0).unwrap().end();
@@ -679,6 +679,30 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn parent_process_globs_keep_the_process_type_in_paused_checks() {
+        for (parent, expected) in [
+            ("use std::process::Command;", Some(4)),
+            ("use std::process::*;", Some(4)),
+            ("struct Command;", None),
+        ] {
+            let source = format!(
+                "{parent}\n#[cfg(test)] mod cases {{\nuse super::Command;\n#[tokio::test(start_paused = true)]\nasync fn runs() {{ Command::new(tool).status(); }}\n}}"
+            );
+            assert_eq!(violation(&source), expected, "{parent}");
+        }
+    }
+
+    #[test]
+    fn renamed_paused_attribute_survives_a_same_named_function() {
+        for name in ["different", "check"] {
+            let source = format!(
+                "use tokio::test as check;\n#[check(start_paused = true)]\nasync fn {name}() {{ std::process::Command::new(tool).status(); }}"
+            );
+            assert_eq!(violation(&source), Some(2), "{name}");
+        }
     }
 
     #[test]
