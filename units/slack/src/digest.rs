@@ -102,6 +102,8 @@ impl Adapter {
 
     pub(crate) async fn drain_status(&self, channel: &str) {
         self.drive_deliveries(
+            REPORT_DOC,
+            REPORT_DOC,
             || self.hub.doc_watch(REPORT_DOC),
             async |doc| self.deliver_digest(channel, &doc.value).await,
         )

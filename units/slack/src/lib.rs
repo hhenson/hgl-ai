@@ -774,73 +774,118 @@ impl Adapter {
 
     pub(crate) async fn threads_loop(&self) {
         self.drive_deliveries(
+            "doc.owner.thread.>",
+            THREAD_PREFIX,
             || self.hub.doc_watch_all(THREAD_PREFIX),
             async |doc| self.deliver_thread(&doc.name, &doc.value).await,
         )
         .await;
     }
 
-    async fn drive_deliveries<Open, Watch, Deliver>(&self, open: Open, deliver: Deliver)
-    where
+    async fn drive_deliveries<Open, Watch, Deliver>(
+        &self,
+        filter: &str,
+        watched: &str,
+        open: Open,
+        deliver: Deliver,
+    ) where
         Open: Fn() -> Watch,
         Watch: Future<Output = hgl_ai_kit::hub::Result<Revisions>>,
         Deliver: AsyncFn(&Doc) -> Result<()>,
     {
-        // The reader can reconnect while deliveries already handed to the worker
-        // keep retrying. Each document name has its own ordered queue.
+        enum Update {
+            Document(Doc),
+            Reset,
+        }
+
+        // Stop reading when full. Keep every received revision in order for its
+        // document, including successive reports on the singleton status subject.
+        const BACKLOG: usize = 32;
         let (send, mut receive) = tokio::sync::mpsc::channel(1);
         let watch = async {
             let mut retries = Backoff::default();
+            let mut bucket = None;
+            let mut last = 0;
+            let reset_error = format!("the watch of {watched} ended: its bucket was made again");
             loop {
                 let started = Instant::now();
-                let result = match open().await {
-                    Ok(mut revisions) => loop {
-                        match revisions.next().await {
-                            Some(Ok(doc)) => {
-                                if send.send(doc).await.is_err() {
-                                    return;
-                                }
-                            }
-                            Some(Err(error)) => break Some(error.into()),
-                            None => break None,
+                let result: hgl_ai_kit::hub::Result<()> = async {
+                    let state = self.hub.stream_state(filter).await?;
+                    if bucket.is_some_and(|created| state.created != created || state.last < last) {
+                        let _ = send.send(Update::Reset).await;
+                        last = 0;
+                    }
+                    bucket = Some(state.created);
+                    let mut revisions = open().await?;
+                    let opened = self.hub.stream_state(filter).await?;
+                    if opened.created != state.created || opened.last < state.last {
+                        return Err(HubError::Invalid(reset_error.clone()));
+                    }
+                    while let Some(revision) = revisions.next().await {
+                        let doc = revision?;
+                        last = last.max(doc.revision.0);
+                        if send.send(Update::Document(doc)).await.is_err() {
+                            break;
                         }
-                    },
-                    Err(error) => Some(error.into()),
-                };
+                    }
+                    Ok(())
+                }
+                .await;
+                if matches!(&result, Err(HubError::Invalid(message)) if message == &reset_error) {
+                    let _ = send.send(Update::Reset).await;
+                    bucket = None;
+                    last = 0;
+                }
                 if started.elapsed() >= HEALTHY {
                     retries = Backoff::default();
                 }
-                pause(&mut retries, result, "Slack document watch").await;
+                pause(
+                    &mut retries,
+                    result.err().map(Into::into),
+                    "Slack document watch",
+                )
+                .await;
             }
         };
         let work = async {
+            let (epoch, _) = tokio::sync::watch::channel(());
             let mut active = FuturesUnordered::new();
             let mut pending: HashMap<String, VecDeque<Doc>> = HashMap::new();
-            let mut seen = HashMap::new();
+            let mut retained = 0;
+            let mut seen = 0;
             loop {
                 tokio::select! {
-                    Some(doc) = receive.recv() => {
-                        if doc.is_deleted() || doc.value.is_null() {
+                    Some(update) = receive.recv(), if retained < BACKLOG => {
+                        let doc = match update {
+                            Update::Document(doc) => doc,
+                            Update::Reset => {
+                                epoch.send_replace(());
+                                pending.values_mut().for_each(VecDeque::clear);
+                                retained = active.len();
+                                seen = 0;
+                                continue;
+                            }
+                        };
+                        if doc.is_deleted() || doc.value.is_null() || doc.revision.0 <= seen {
                             continue;
                         }
-                        let revision = seen.entry(doc.name.clone()).or_insert(0);
-                        if doc.revision.0 <= *revision {
-                            continue;
-                        }
-                        *revision = doc.revision.0;
+                        // Both hub watches emit revisions in bucket sequence order.
+                        seen = doc.revision.0;
+                        retained += 1;
                         match pending.entry(doc.name.clone()) {
                             Entry::Occupied(mut entry) => {
                                 entry.get_mut().push_back(doc);
                             }
                             Entry::Vacant(entry) => {
                                 entry.insert(VecDeque::new());
-                                active.push(self.retry_delivery(doc, &deliver));
+                                active.push(self.retry_delivery(doc, &deliver, epoch.subscribe()));
                             }
                         }
                     }
                     Some(name) = active.next() => {
+                        retained -= 1;
                         if let Some(doc) = pending.get_mut(&name).and_then(VecDeque::pop_front) {
-                            active.push(self.retry_delivery(doc, &deliver));
+                            active.push(self.retry_delivery(doc, &deliver, epoch.subscribe()));
                         } else {
                             pending.remove(&name);
                         }
@@ -852,11 +897,20 @@ impl Adapter {
         tokio::join!(watch, work);
     }
 
-    async fn retry_delivery(&self, doc: Doc, deliver: &impl AsyncFn(&Doc) -> Result<()>) -> String {
+    async fn retry_delivery(
+        &self,
+        doc: Doc,
+        deliver: &impl AsyncFn(&Doc) -> Result<()>,
+        mut epoch: tokio::sync::watch::Receiver<()>,
+    ) -> String {
         let mut retries = Backoff::default();
         loop {
             let result = {
                 let _unit = self.quiesce.unit().await;
+                // Finish any attempt already in progress before switching buckets.
+                if epoch.has_changed().unwrap_or(true) {
+                    break;
+                }
                 timeout(DELIVERY_TIMEOUT, deliver(&doc))
                     .await
                     .context("Slack delivery timed out")
@@ -871,7 +925,10 @@ impl Adapter {
                     );
                     break;
                 }
-                Err(error) => pause(&mut retries, Some(error), &doc.name).await,
+                Err(error) => tokio::select! {
+                    () = pause(&mut retries, Some(error), &doc.name) => {}
+                    _ = epoch.changed() => break,
+                },
             }
         }
         doc.name

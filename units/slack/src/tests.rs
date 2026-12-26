@@ -1780,6 +1780,47 @@ async fn socket_mode_retries_quick_disconnects_with_growing_delays() {
 }
 
 #[tokio::test]
+async fn delivery_accepts_lower_revisions_from_a_recreated_bucket() {
+    let (mem, _) = memory_hub();
+    let slack = Arc::new(mem.connect("slack"));
+    let owner = mem.connect("owner");
+    let fake = FakeSlack::start().await;
+    let adapter = fake.adapter(slack.clone()).await;
+    let filter = "doc.owner.thread.>";
+    let name = "doc.owner.thread.q-00000001";
+    let original = owner.doc_create(name, json!("before")).await.unwrap();
+    owner
+        .doc_update(name, json!("old"), original)
+        .await
+        .unwrap();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let drive = adapter.drive_deliveries(
+        filter,
+        THREAD_PREFIX,
+        || slack.doc_watch_all(THREAD_PREFIX),
+        async |doc| {
+            sent.send(doc.clone()).unwrap();
+            Ok(())
+        },
+    );
+    tokio::time::pause();
+    let replace_bucket = async {
+        let old = received.recv().await.unwrap();
+        assert_eq!(old.value, "old");
+        mem.remake_stream("KV_doc_owner");
+        owner.doc_create(name, json!("new")).await.unwrap();
+        let new = received.recv().await.unwrap();
+        assert_eq!(new.value, "new");
+        assert!(new.revision.0 < old.revision.0);
+    };
+    tokio::select! {
+        // test-sleeps: exception: hang guard around deliveries before and after bucket replacement
+        result = timeout(GUARD, replace_bucket) => result.unwrap(),
+        () = drive => panic!("the delivery driver stopped"),
+    }
+}
+
+#[tokio::test]
 async fn status_feed_recovers_a_post_without_blocking_qa() {
     let (mem, clock) = memory_hub();
     let owner = FakeOwner::start(&mem);
