@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::redact::single_line;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
-use crate::review_policy::{Exclusion, MainNeed, Path, Policy, PolicyDoc, Rule, Stage, When, glob};
+use crate::review_policy::{
+    Exclusion, Path, Policy, PolicyDoc, Rule, Stage, TrainMain, When, glob,
+};
 
 /// The judge's figures (`figures.review_*` and `figures.policy_*`). The search limit can
 /// leave a review unproven; the others only bound the text that is shown.
@@ -874,13 +876,14 @@ impl<'a> Search<'a> {
                 }
             }
         }
-        match (&stage.main, &r.main) {
-            (MainNeed::Any, _) | (MainNeed::Current | MainNeed::Disjoint, MainFact::Current) => {}
-            (MainNeed::Stacked, MainFact::Current) => {
+        match (self.policy.main_for(stage), &r.main) {
+            (TrainMain::Any, _) | (TrainMain::Current | TrainMain::Disjoint, MainFact::Current) => {
+            }
+            (TrainMain::Stacked, MainFact::Current) => {
                 return Some("main: needs an exact receipt on published main".into());
             }
-            (MainNeed::Disjoint, main) if main.carries() => {}
-            (MainNeed::Stacked, MainFact::Published { .. }) if r.carry == Carry::Exact => {}
+            (TrainMain::Disjoint, main) if main.carries() => {}
+            (TrainMain::Stacked, MainFact::Published { .. }) if r.carry == Carry::Exact => {}
             (need, MainFact::Disjoint | MainFact::Published { not_disjoint: None }) => {
                 return Some(format!(
                     "main: reviewed an earlier main, needs {}",

@@ -27,8 +27,6 @@ pub const MAX_GLOB: usize = 128;
 pub enum MainNeed {
     /// Whatever main it reviewed, carried or not.
     Any,
-    /// An exact review on published main may stand above clean train members.
-    Stacked,
     /// Current main, or an earlier one whose changes since git proves disjoint.
     Disjoint,
     /// Current main only.
@@ -37,6 +35,32 @@ pub enum MainNeed {
 
 impl MainNeed {
     pub fn as_str(self) -> &'static str {
+        TrainMain::from(self).as_str()
+    }
+}
+
+/// Only the optional train selector admits an exact receipt on published main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrainMain {
+    Any,
+    Stacked,
+    Disjoint,
+    Current,
+}
+
+impl From<MainNeed> for TrainMain {
+    fn from(need: MainNeed) -> Self {
+        match need {
+            MainNeed::Any => Self::Any,
+            MainNeed::Disjoint => Self::Disjoint,
+            MainNeed::Current => Self::Current,
+        }
+    }
+}
+
+impl TrainMain {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Any => "any",
             Self::Stacked => "stacked",
@@ -187,7 +211,7 @@ pub struct Stage {
     pub main: MainNeed,
     /// Used only above a preceding member of the same train (#6020).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub train_main: Option<MainNeed>,
+    pub train_main: Option<TrainMain>,
     /// The carry kinds that count besides `exact`.
     #[serde(default)]
     pub carry: Vec<Carry>,
@@ -242,6 +266,8 @@ pub struct Rule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    #[serde(skip)]
+    above_predecessor: bool,
     #[serde(default)]
     pub reviewers: BTreeMap<String, Reviewer>,
     #[serde(default)]
@@ -283,6 +309,15 @@ fn check_globs(at: &str, key: &str, globs: &[String]) -> Result<(), String> {
 }
 
 impl Policy {
+    pub(crate) fn main_for(&self, stage: &Stage) -> TrainMain {
+        if self.above_predecessor
+            && let Some(need) = stage.train_main
+        {
+            return need;
+        }
+        stage.main.into()
+    }
+
     /// Parse `text` and validate it: refuses TOML that does not parse, an unknown key, a
     /// reference to an unknown reviewer group or a stage that is not earlier in its path,
     /// a rule with no path and a path with no stage. So no document says "no review".
@@ -485,9 +520,6 @@ fn check_shape(top: &Value, limits: &Limits) -> Result<(), String> {
                 continue;
             };
             for stage in tables(stages, "rule.path.stage")? {
-                if stage["main"] == "stacked" {
-                    return Err("stacked requires train_main".into());
-                }
                 if let Some(r) = stage.get("reviewer") {
                     if !r.is_object() && !r.is_string() {
                         return Err("a stage's reviewer is neither a group name nor a table".into());
@@ -612,7 +644,7 @@ mod tests {
             ("rule = [".into(), "review policy:"),
             (stage("colour = \"red\""), "unknown field"),
             (stage("train_main = \"unknown\""), "unknown variant"),
-            (stage("").replace("main = \"any\"", "main = \"stacked\""), "stacked requires train_main"),
+            (stage("").replace("main = \"any\"", "main = \"stacked\""), "unknown variant"),
             (stage("writer_family_counts = \"yes\""), "expected a boolean"),
             (format!("bogus = 1\n{}", stage("")), "unknown field"),
             (
@@ -894,15 +926,7 @@ impl PolicyDoc {
     /// The retained document itself is never changed.
     pub(crate) fn above_predecessor(mut self) -> Self {
         if let Ok(policy) = &mut self.rows {
-            for rule in &mut policy.rule {
-                for path in &mut rule.path {
-                    for stage in &mut path.stage {
-                        if let Some(need) = stage.train_main {
-                            stage.main = need;
-                        }
-                    }
-                }
-            }
+            policy.above_predecessor = true;
         }
         self
     }

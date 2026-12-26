@@ -614,6 +614,50 @@ train_main = "{need}"
 }
 
 #[test]
+fn stacked_does_not_relax_other_stages_in_the_same_path() {
+    let text = r#"
+[[rule]]
+id = "r"
+[[rule.path]]
+id = "p"
+[[rule.path.stage]]
+id = "first"
+proof = ["bridge"]
+main = "current"
+train_main = "stacked"
+[[rule.path.stage]]
+id = "final"
+after = ["first"]
+proof = ["bridge"]
+main = "current"
+"#;
+    let overlap = MainFact::NotCarried("shared path".into()).published();
+    for (other, expected) in [
+        ("", [false, false, true]),
+        ("train_main = \"disjoint\"", [false, true, true]),
+    ] {
+        let policy = doc(&format!("{text}{other}"), 1).above_predecessor();
+        let actual = [
+            overlap.clone(),
+            MainFact::Disjoint.published(),
+            MainFact::Current,
+        ]
+        .map(|main| {
+            let first = Receipt {
+                main: overlap.clone(),
+                ..neon(1, "r7")
+            };
+            let last = Receipt {
+                main,
+                ..carbon(2, "r9")
+            };
+            judge(Ok(&policy), &gpt_change(), &[first, last]).holds()
+        });
+        assert_eq!(actual, expected, "{other}");
+    }
+}
+
+#[test]
 fn findings_at_the_head_need_a_later_receipt() {
     let after = Change {
         last_finding: Fact::Known(Some(150)),
