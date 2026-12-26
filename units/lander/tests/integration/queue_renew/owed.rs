@@ -337,13 +337,21 @@ async fn a_refusal_that_is_owed_does_not_say_what_landed() -> Result<()> {
     Ok(())
 }
 
-/// A saved drop that is no JSON, or that names the ask of 34 and no more, or another override, is
+/// A saved drop that is no JSON, as itself or as an old copy, or that names the ask of 34 and no more, or another override, is
 /// no drop of it. The renewal goes on and names the document, and 34 is told: at once, or once
 /// its attempt has missed.
 #[tokio::test]
 async fn a_saved_drop_that_does_not_read_is_no_drop_of_an_ask() -> Result<()> {
     const OLD: &str = "doc.lander.dropped.demo.old";
-    for (n, stays) in [(0, true), (0, false), (1, true), (1, false), (2, false)] {
+    const COPY: &str = "doc.lander.unread.dropped.demo.old.0123456789abcdef";
+    for (n, stays) in [
+        (0, true),
+        (0, false),
+        (1, true),
+        (1, false),
+        (2, false),
+        (3, false),
+    ] {
         let (mut fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
         left_open(&fleet, &hub, false).await?;
         let (at, raw) = edit(&fleet, |value| {
@@ -361,6 +369,7 @@ async fn a_saved_drop_that_does_not_read_is_no_drop_of_an_ask() -> Result<()> {
                     .doc_create(OLD, json!({"ask":{"request":"land-34"}}))
                     .await?
             }
+            3 => garble(&mut fleet, COPY).await?,
             _ => {
                 let drop = json!({"by":"another","ask":raw["asks"][0]});
                 own.doc_create(OLD, drop).await?;
@@ -368,7 +377,8 @@ async fn a_saved_drop_that_does_not_read_is_no_drop_of_an_ask() -> Result<()> {
         }
         let (lander, running) = fleet.start(fleet.site()).await?;
         done(renewal(&fleet, at).await?);
-        assert!(set_aside(&hub).contains(OLD), "{n} {stays}");
+        let name = if n == 3 { COPY } else { OLD };
+        assert!(set_aside(&hub).contains(name), "{n} {stays}");
         let told = |hub: &MemoryHub| emptied(hub) && !refused(hub).is_empty();
         retried(&fleet, &lander, &hub, &idle, told).await;
         assert_eq!(refused(&hub), ["land-34"], "{n} {stays}");
@@ -396,6 +406,8 @@ async fn an_outcome_that_does_not_read_hides_no_landing() -> Result<()> {
         (json!("missed"), "Dispatched", "no by", 1),
         (json!("missed"), "Dispatched", "by 7", 1),
         (json!("missed"), "Dispatched", "bad.id", 1),
+        (json!("missed"), "Dispatched", "copy", 0),
+        (json!("missed"), "Dispatched", "bad copy", 1),
     ] {
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_open(&fleet, &hub, true).await?;
@@ -427,7 +439,16 @@ async fn an_outcome_that_does_not_read_hides_no_landing() -> Result<()> {
         if let Some(archived) = archived {
             let own = fleet.hub("lander");
             let by = if other == "bad.id" { other } else { "aside" };
-            let key = format!("doc.lander.dropped.demo.{by}");
+            let digest = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(archived.to_string()))
+            };
+            let key = match other {
+                "copy" => format!("doc.lander.unread.dropped.demo.{by}.{}", &digest[..16]),
+                // Its value is not the one that was kept there.
+                "bad copy" => format!("doc.lander.unread.dropped.demo.{by}.{}", "0".repeat(16)),
+                _ => format!("doc.lander.dropped.demo.{by}"),
+            };
             own.doc_create(&key, archived).await?;
         }
         let (_lander, running) = fleet.start(fleet.site()).await?;

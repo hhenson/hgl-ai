@@ -914,14 +914,15 @@ async fn a_saved_drop_is_not_refused_while_the_queue_cannot_be_read() -> Result<
 /// of 35 is lost, which did not land. What tells the two apart is the attempt, or any one part
 /// of it, or where none of it reads the record of the `set-aside`, also where the ask in that
 /// is damaged: in its own document, or in its row in dispatch, beside a document that has lost
-/// the decision ("thin": with the ask damaged too, "bare": with a sound ask).
+/// the decision ("thin": with the ask damaged too, "bare": with a sound ask, "undone": with one
+/// and the state of a push that landed).
 #[tokio::test]
 async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> Result<()> {
     for left in [
         "attempt", "stale", "pair", "whole", "quiet", "ask", "staged", "aside", "revision", "row",
-        "thin", "bare",
+        "thin", "bare", "undone",
     ] {
-        let by_record = ["aside", "revision", "row", "thin", "bare"].contains(&left);
+        let by_record = ["aside", "revision", "row", "thin", "bare", "undone"].contains(&left);
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_open(&fleet, &hub, true).await?;
         let main = fleet.on(MAIN).await?;
@@ -936,11 +937,15 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         let own = fleet.hub("lander");
         let archive = "doc.lander.dropped.demo.aside";
         let saved = own.doc_get(archive).await?.unwrap();
-        let mut damaged = saved.value.clone();
-        assert_eq!(damaged["aside"]["outcome"], "missed");
+        let mut sound = saved.value.clone();
+        assert_eq!(sound["aside"]["outcome"], "missed");
+        if left == "undone" {
+            sound["aside"]["state"] = json!("Landed");
+        }
+        let mut damaged = sound.clone();
         damaged["ask"]["revision"] = json!("text");
         let mut archived = match left {
-            "bare" => saved.value.clone(),
+            "bare" | "undone" => sound.clone(),
             _ => damaged.clone(),
         };
         if left == "thin" {
@@ -949,14 +954,16 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
             aside.remove("outcome");
         } else if left == "bare" {
             archived.as_object_mut().unwrap().remove("aside");
+        } else if left == "undone" {
+            archived["aside"].as_object_mut().unwrap().remove("outcome");
         }
-        if ["revision", "thin", "bare"].contains(&left) {
+        if ["revision", "thin", "bare", "undone"].contains(&left) {
             own.doc_update(archive, archived, saved.revision).await?;
         }
         let (at, _) = edit(&fleet, |value| {
             if by_record {
                 value["attempt"] = json!(7);
-                if ["row", "thin", "bare"].contains(&left) {
+                if ["row", "thin", "bare", "undone"].contains(&left) {
                     value["drops"] = json!([damaged]);
                 }
                 return;
@@ -1021,8 +1028,8 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         if !by_record {
             continue;
         }
-        if left == "bare" {
-            assert_eq!(own.doc_get(archive).await?.unwrap().value, saved.value);
+        if left == "bare" || left == "undone" {
+            assert_eq!(own.doc_get(archive).await?.unwrap().value, sound);
         }
         // The decision outlives the renewal.
         fleet.clock.advance(seconds(600));
@@ -1579,45 +1586,60 @@ async fn an_override_that_acted_is_not_refused_for_want_of_a_workspace() -> Resu
 }
 
 /// The `set-aside` acted and was not answered, and then the ask in its saved row is damaged. The
-/// row outlives the renewal: the override waits, and has its answer once the row is mended.
+/// row outlives the renewal: the override waits, and has its answer once the row is mended. A
+/// document with a sound ask that lacks the outcome gets the row's, and answers at once.
 #[tokio::test]
 async fn a_set_aside_whose_saved_row_is_damaged_is_not_refused_after_a_renewal() -> Result<()> {
     const ARCHIVE: &str = "doc.lander.dropped.demo.aside";
-    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
-    left_open(&fleet, &hub, false).await?;
-    let (lander, mut running) = fleet.start(fleet.site()).await?;
-    hub.cut(QUEUE, 1);
-    let open = attempt_of(&hub);
-    let ask = aside(&fleet, "aside", &open, &[("outcome", "missed")]);
-    tokio::pin!(ask);
-    put_off(ask.as_mut(), &mut running, 1).await;
-    running.stop().await?;
-    drop(lander);
-    let mut good = Value::Null;
-    let (at, raw) = edit(&fleet, |value| {
-        good = value["drops"][0].clone();
-        value["drops"][0]["ask"]["revision"] = json!("text");
-    })
-    .await?;
-    assert_eq!(good["by"], "aside");
+    for state in ["Dispatched", "Landed"] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        left_open(&fleet, &hub, false).await?;
+        let (lander, mut running) = fleet.start(fleet.site()).await?;
+        hub.cut(QUEUE, 1);
+        let open = attempt_of(&hub);
+        let ask = aside(&fleet, "aside", &open, &[("outcome", "missed")]);
+        tokio::pin!(ask);
+        put_off(ask.as_mut(), &mut running, 1).await;
+        running.stop().await?;
+        drop(lander);
+        let mut good = Value::Null;
+        let (at, raw) = edit(&fleet, |value| {
+            value["drops"][0]["aside"]["state"] = json!(state);
+            good = value["drops"][0].clone();
+            value["drops"][0]["ask"]["revision"] = json!("text");
+        })
+        .await?;
+        assert_eq!(good["by"], "aside");
+        let own = fleet.hub("lander");
+        let archived = state == "Landed";
+        if archived {
+            let mut less = good.clone();
+            less["aside"].as_object_mut().unwrap().remove("outcome");
+            own.doc_create(ARCHIVE, less).await?;
+        }
 
-    let (_lander, mut running) = fleet.start(fleet.site()).await?;
-    done(renewal(&fleet, at).await?);
-    let times = running.status().deferred.len() + 1;
-    fleet.clock.advance(seconds(RETRY));
-    put_off(ask.as_mut(), &mut running, times).await;
-    let own = fleet.hub("lander");
-    let kept = own.doc_get(ARCHIVE).await?.unwrap();
-    assert_eq!(kept.value, raw["drops"][0]);
-    let answers = stated(&hub, "evt.lander.override");
-    assert!(answers.iter().all(|m| m.body["request"] != "aside"));
-
-    own.doc_update(ARCHIVE, good, kept.revision).await?;
-    let (reply, _) = reply_of(&fleet, &mut running, ask.as_mut()).await?;
-    done(reply);
-    assert_eq!(record(&hub, "aside")["outcome"], "done");
-    assert!(stated(&hub, LANDED).is_empty());
-    running.stop().await?;
+        let (_lander, mut running) = fleet.start(fleet.site()).await?;
+        done(renewal(&fleet, at).await?);
+        let kept = own.doc_get(ARCHIVE).await?.unwrap();
+        if archived {
+            assert_eq!(kept.value, good);
+        } else {
+            let times = running.status().deferred.len() + 1;
+            fleet.clock.advance(seconds(RETRY));
+            put_off(ask.as_mut(), &mut running, times).await;
+            assert_eq!(kept.value, raw["drops"][0]);
+            let answers = stated(&hub, "evt.lander.override");
+            assert!(answers.iter().all(|m| m.body["request"] != "aside"));
+            own.doc_update(ARCHIVE, good.clone(), kept.revision).await?;
+        }
+        let (reply, _) = reply_of(&fleet, &mut running, ask.as_mut()).await?;
+        done(reply);
+        let said = record(&hub, "aside");
+        assert_eq!(said["outcome"], "done");
+        assert_eq!(said["after"], good["aside"], "{state}");
+        assert!(stated(&hub, LANDED).is_empty());
+        running.stop().await?;
+    }
     Ok(())
 }
 

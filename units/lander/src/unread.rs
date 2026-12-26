@@ -23,11 +23,16 @@ pub(crate) async fn keep(hub: &dyn Hub, doc: &Doc) -> Result<String> {
     keep_value(hub, &doc.name, &doc.value).await
 }
 
-/// [keep] of a value that was to be in the own document of this name.
-pub(crate) async fn keep_value(hub: &dyn Hub, name: &str, value: &Value) -> Result<String> {
+/// Where [keep] has this value of the own document `name`.
+pub(crate) fn kept_name(name: &str, value: &Value) -> Result<String> {
     let of = name.strip_prefix(OWN).context("not an own document")?;
     let digest = format!("{:x}", Sha256::digest(value.to_string()));
-    let name = format!("{KEPT}{of}.{}", &digest[..16]);
+    Ok(format!("{KEPT}{of}.{}", &digest[..16]))
+}
+
+/// [keep] of a value that was to be in the own document of this name.
+pub(crate) async fn keep_value(hub: &dyn Hub, name: &str, value: &Value) -> Result<String> {
+    let name = kept_name(name, value)?;
     match hub.doc_create(&name, value.clone()).await {
         Err(HubError::Conflict { .. }) => {
             let kept = hub.doc_get(&name).await?.context("lost kept value")?;

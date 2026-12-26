@@ -784,8 +784,9 @@ fn decides(aside: &Value) -> bool {
     let outcome = &aside["outcome"];
     aside["attempt"].as_str().is_some_and(hub::is_id)
         && match outcome.is_null() {
-            // Only an attempt that was over needs no outcome.
-            true => State::deserialize(&aside["state"]).is_ok_and(|s| s != State::Dispatched),
+            // Only an attempt that was over needs no outcome ([Record::outstanding]).
+            true => State::deserialize(&aside["state"])
+                .is_ok_and(|state| matches!(state, State::Missed | State::Finished)),
             false => [Said::Landed, Said::Missed]
                 .iter()
                 .any(|said| *outcome == said.word()),
@@ -958,7 +959,14 @@ impl Sorter<'_> {
                 unread::mend(hub, self.r.mended, &old, Some(new), how).await?;
             }
             // Whatever that document says, a later renewal finds the row too.
-            unread::keep_value(hub, &key, row).await?;
+            match unread::keep_value(hub, &key, row).await {
+                // Its own copy is damaged too. The renewal's copy still has the row.
+                Err(e) if !lost_hub(&e) => {
+                    let why = redact(&format!("{e:#}"));
+                    tracing::warn!(repo = self.repo, document = key, %why, "damaged drop not kept");
+                }
+                kept => _ = kept?,
+            }
         }
         Ok(())
     }
@@ -1480,11 +1488,24 @@ impl Sorter<'_> {
         for key in self.hub.doc_keys(&under).await? {
             let name = key.strip_prefix(&under).unwrap_or_default();
             let by = name.rsplit_once('.').map_or("", |(by, _)| by);
-            let Some(doc) = self.hub.doc_get(&key).await? else {
-                continue;
+            let why = match self.hub.doc_get(&key).await {
+                Ok(None) => continue,
+                Ok(Some(doc)) => {
+                    // The name shows that the value is still the one that was kept.
+                    let of = Dropped::key(self.repo, by);
+                    let name = of.and_then(|of| unread::kept_name(&of, &doc.value));
+                    if name.is_ok_and(|name| name == key) {
+                        let own = doc.value["by"] == by;
+                        asides.extend(own.then(|| doc.value["aside"].clone()));
+                        continue;
+                    }
+                    "its name is not that of its value".to_owned()
+                }
+                Err(HubError::Invalid(why)) => redact(&why),
+                Err(e) => return Err(e.into()),
             };
-            let own = hub::is_id(by) && doc.value["by"] == by;
-            asides.extend(own.then(|| doc.value["aside"].clone()));
+            tracing::warn!(repo = self.repo, document = key, %why, "old copy not read");
+            unread.push(format!("{key}, an old copy which shows no decision: {why}"));
         }
         Ok((drops, asides))
     }
