@@ -315,17 +315,29 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let idx = best?.0;
-        // Cleanup can have finished since this group was queued. Its
-        // receipt must survive a restart before any tree is taken over.
-        if matches!(plans[idx].target, Target::Tree { .. })
-            && let Err(error) = lock(&seat.cleanup).flush()
-        {
-            tracing::warn!(seat = %seat.name(), "saving cleanup before takeover: {error}");
-            st.busy.insert(
-                plans[idx].target.clone(),
-                Instant::now() + self.opts.hub_retry,
-            );
-            return None;
+        let mut target = plans[idx].target.clone();
+        // A set's turn runs in the tree of its first listed member here; the others' notes
+        // join it, each making its own review tree beside it.
+        let set = (0..plans.len())
+            .filter(|j| !held[*j] && plans[*j].target == target)
+            .find_map(|j| review_set(st.pending[j].note()).map(|(key, _)| key));
+        // An end can remove a tree after this group was queued, then
+        // defer before recording its result. Reconcile every takeover
+        // before settle can retire the only durable evidence.
+        let targets = set
+            .as_ref()
+            .map_or(std::slice::from_ref(&idx), |key| sets[key].1.as_slice());
+        for &j in targets {
+            if let Target::Tree { task, .. } = &plans[j].target
+                && let Err(error) = self.recover_missing(seat, st, task).await
+            {
+                tracing::warn!(seat = %seat.name(), %task, "recovering cleanup before takeover: {error}");
+                st.busy.insert(
+                    plans[j].target.clone(),
+                    Instant::now() + self.opts.hub_retry,
+                );
+                return None;
+            }
         }
         if self.hold_check(seat, st, true).await {
             return None;
@@ -347,12 +359,6 @@ impl<B: BusApi> Bridge<B> {
         if *state != RunState::Serving || *lost {
             return None;
         }
-        let mut target = plans[idx].target.clone();
-        // A set's turn runs in the tree of its first listed member here; the others' notes
-        // join it, each making its own review tree beside it.
-        let set = (0..plans.len())
-            .filter(|j| !held[*j] && plans[*j].target == target)
-            .find_map(|j| review_set(st.pending[j].note()).map(|(key, _)| key));
         let members: Vec<usize> = match &set {
             Some(key) => {
                 let (listed, present) = &sets[key];

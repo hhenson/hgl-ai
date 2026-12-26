@@ -353,13 +353,6 @@ impl<B: BusApi> Bridge<B> {
                     }
                 }
             }
-            // A failed result write can leave only an in-memory receipt.
-            // Commit it before admission, including on deferred redelivery.
-            if let Err(e) = lock(&seat.cleanup).flush() {
-                tracing::warn!(seat = %seat.name(), seq, %task, "saving cleanup journal: {e}");
-                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
-                return;
-            }
             if let Err(e) = self.recover_missing(seat, st, &task).await {
                 tracing::warn!(seat = %seat.name(), %task, "recovering cleanup result: {e}");
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
@@ -1491,13 +1484,19 @@ impl<B: BusApi> Bridge<B> {
     /// A crash can leave either an initial removal or a successful retry
     /// between directory deletion and registry CAS. Finish both before
     /// admission can discard a real reassignment against stale evidence.
-    async fn recover_missing(
+    pub(super) async fn recover_missing(
         &self,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
         task: &TaskKey,
     ) -> std::result::Result<(), String> {
-        let items = lock(&seat.cleanup).for_task(task);
+        // A failed result write can leave only an in-memory receipt.
+        // Commit it before admission, redelivery or queued takeover.
+        let items = {
+            let mut journal = lock(&seat.cleanup);
+            journal.flush().map_err(|e| e.to_string())?;
+            journal.for_task(task)
+        };
         let mut recovered = false;
         for item in items {
             let Some(dir) = self.roles.task_dir(seat.name(), task, item.review) else {
@@ -1823,22 +1822,31 @@ impl<B: BusApi> Bridge<B> {
         // A debt carried into a replacement stream can have been
         // reported before this stream reached the original sequence.
         // For a live end, `from` still requires a later publication.
-        if let Some((old_id, suffix)) = legacy
-            && let Some(old) = self.bus.retained_note_on(&subject, from, old_id).await?
-            && old.note.kind == Kind::Done
-            && old.note.task().is_none()
-            && old.note.sender == *seat
-            && old.note.recipient == to
-            && let Some((host, text)) = old
-                .note
-                .body
-                .trim_end()
-                .strip_prefix("[bridge] ")
-                .and_then(|s| s.split_once('/'))
-            && hgl_ai_proto::dispatch_hold::check_host(host).is_ok()
-            && text == suffix
-        {
-            return Ok(());
+        if let Some((old_id, suffix)) = legacy {
+            // The deduplication window can expire between two different
+            // tasks' reports under this ID. Examine every retained match.
+            let mut next = from;
+            while let Some(old) = self.bus.retained_note_on(&subject, next, old_id).await? {
+                if old.note.kind == Kind::Done
+                    && old.note.task().is_none()
+                    && old.note.sender == *seat
+                    && old.note.recipient == to
+                    && let Some((host, text)) = old
+                        .note
+                        .body
+                        .trim_end()
+                        .strip_prefix("[bridge] ")
+                        .and_then(|s| s.split_once('/'))
+                    && hgl_ai_proto::dispatch_hold::check_host(host).is_ok()
+                    && text == suffix
+                {
+                    return Ok(());
+                }
+                let Some(after) = old.seq.checked_add(1) else {
+                    break;
+                };
+                next = after;
+            }
         }
         let note = cleanup_note(seat, to, task, body)?;
         self.bus.send_with_id(&note, id).await?;

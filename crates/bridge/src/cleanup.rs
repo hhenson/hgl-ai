@@ -14,8 +14,13 @@ use hgl_ai_bus::{DeliveryStamp, power::DisplacedTree};
 use hgl_ai_proto::{Seat, TaskKey, TreeRecord, check_task_repo};
 use serde::{Deserialize, Serialize};
 
-/// No successful save may exceed the read limit.
+/// Ordinary entries and receipts share 16 MiB. Allow a bounded proof
+/// per entry in addition, so even a full legacy snapshot can be upgraded
+/// in place. Keep both in the same atomic rename. Even the shortest
+/// entry needs at least 40 bytes for repo, issue, review and end.
 const MAX_FILE: u64 = 16 << 20;
+const MAX_PROOF: u64 = 512;
+const READ_LIMIT: u64 = MAX_FILE + (MAX_FILE / 40) * MAX_PROOF;
 
 /// Identity retained across local removal and the registry CAS. A notes
 /// stream replacement can reuse both creation and handoff sequences.
@@ -27,6 +32,12 @@ pub struct CheckoutGeneration {
     notes_stream: Option<i128>,
     handoff_seq: Option<u64>,
     assign_seq: Option<u64>,
+    // Sendback can clear assign_seq and advance notes_stream without
+    // changing the completed assignment (including a legacy one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assign_done_stream: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assign_done_seq: Option<u64>,
 }
 
 impl From<&hgl_ai_proto::task_tree::TaskFile> for CheckoutGeneration {
@@ -38,6 +49,8 @@ impl From<&hgl_ai_proto::task_tree::TaskFile> for CheckoutGeneration {
             notes_stream: file.notes_stream,
             handoff_seq: file.handoff_seq,
             assign_seq: file.assign_seq,
+            assign_done_stream: file.assign_done_stream,
+            assign_done_seq: file.assign_done_seq,
         }
     }
 }
@@ -50,6 +63,8 @@ impl CheckoutGeneration {
         if self.created_at != record.created_at
             || self.seq != record.seq
             || self.created_stream != record.created_stream
+            || (record.assign_done_stream, record.assign_done_seq)
+                > (self.assign_done_stream, self.assign_done_seq)
         {
             return false;
         }
@@ -59,12 +74,14 @@ impl CheckoutGeneration {
             (Some(a), Some(b)) if a != b => a < b,
             (Some(_), None) => false,
             _ => {
-                held <= local
-                    && record.assign_seq <= self.assign_seq
-                    && record.assign_done_seq.is_none_or(|seq| {
-                        (record.assign_done_stream.or(stream), Some(seq))
-                            <= (self.notes_stream, local)
-                    })
+                // On the first stamped handoff unfinished_assign retains
+                // only unfinished work. An older registry can still name
+                // the completed legacy assignment cleared from the file.
+                let cleared = stream.is_none()
+                    && self.notes_stream.is_some()
+                    && record.assign_done_stream.is_none()
+                    && record.assign_seq <= record.assign_done_seq;
+                held <= local && (record.assign_seq <= self.assign_seq || cleared)
             }
         }
     }
@@ -627,11 +644,31 @@ impl Cleanup {
         })
     }
 
+    /// Only the bytes occupied by actual proofs qualify for the reserve.
+    /// Their allowance disappears with them, never funding new receipts.
+    fn fits(&self, bytes: u64) -> std::io::Result<bool> {
+        if bytes <= MAX_FILE {
+            return Ok(true);
+        }
+        if bytes > READ_LIMIT {
+            return Ok(false);
+        }
+        let mut excess = bytes - MAX_FILE;
+        for proof in self.owed.iter().filter_map(|o| o.generation.as_ref()) {
+            let size = br#","generation":"#.len() + serde_json::to_vec(proof)?.len();
+            excess = excess.saturating_sub(MAX_PROOF.min(size as u64));
+            if excess == 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if bytes.len() as u64 > MAX_FILE {
+        if !self.fits(bytes.len() as u64)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::FileTooLarge,
                 "cleanup journal over the size limit",
@@ -653,20 +690,23 @@ impl Cleanup {
 fn read(path: &Path) -> std::io::Result<Cleanup> {
     use std::io::Read as _;
     let mut buf = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_FILE + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_FILE {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > READ_LIMIT {
         return Err(std::io::Error::other("over the size limit"));
     }
-    if buf.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
-        Ok(Cleanup {
+    file.take(READ_LIMIT + 1).read_to_end(&mut buf)?;
+    let cleanup = if buf.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+        Cleanup {
             owed: serde_json::from_slice(&buf)?,
             ..Cleanup::default()
-        })
+        }
     } else {
-        Ok(serde_json::from_slice(&buf)?)
+        serde_json::from_slice(&buf)?
+    };
+    if !cleanup.fits(buf.len() as u64)? {
+        return Err(std::io::Error::other("over the size limit"));
     }
+    Ok(cleanup)
 }
 
 #[cfg(test)]
@@ -814,6 +854,28 @@ mod tests {
         let seat = Seat::new("w1").unwrap();
         journal.reported(&seat, &journal.failures()[0].failure_id(&seat));
         assert!(journal.is_empty());
+    }
+
+    #[test]
+    fn proof_space_cannot_be_spent_on_other_entries() {
+        let (_dir, _, _, mut c) = scoped_intent();
+        let base = c.encode().unwrap().len();
+        let proof = CheckoutGeneration {
+            created_at: "20261215T000000Z".into(),
+            created_stream: Some(i128::MAX),
+            seq: Some(u64::MAX),
+            notes_stream: Some(i128::MAX),
+            handoff_seq: Some(u64::MAX),
+            assign_seq: Some(u64::MAX),
+            assign_done_stream: Some(i128::MAX),
+            assign_done_seq: Some(u64::MAX),
+        };
+        c.owed[0].generation = Some(proof);
+        let size = MAX_FILE + (c.encode().unwrap().len() - base) as u64;
+        assert!(c.fits(size).unwrap());
+        assert!(!c.fits(size + 1).unwrap());
+        c.owed[0].mark_done();
+        assert!(!c.fits(MAX_FILE + 1).unwrap());
     }
 
     #[test]
