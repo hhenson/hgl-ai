@@ -344,7 +344,7 @@ impl StepContext<'_> {
             env.push((k.clone(), v));
         }
         if self.opts.admission.is_none() {
-            super::capacity::unpooled(step, exec.kind() == "local", &mut env);
+            super::capacity::unpooled(step, &mut env);
         }
         let script = step
             .run_for(exec.platform())

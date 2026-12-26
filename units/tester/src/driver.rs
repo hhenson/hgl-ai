@@ -110,6 +110,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         wall_ms: 0,
         log_dir: log_dir.display().to_string(),
         waiting_jobs: Default::default(),
+        held_jobs: Default::default(),
         steps: Vec::new(),
         total_steps: None,
         errors: Vec::new(),
@@ -199,18 +200,24 @@ fn drive_at_width<const WIDTH: usize>(
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
-    if let Some(policy) = &opts.admission
-        && let Err(why) = policy.host.check_jobs(recipe, exec.platform())
-    {
-        return Driven {
-            summary: not_run(s, why),
-            unreachable: false,
-        };
-    }
-    if opts.admission.is_none()
-        && exec.kind() == "local"
-        && let Err(why) = admission::check_local_jobs(recipe, exec.platform())
-    {
+    let mut serial;
+    let mut recipe = recipe;
+    let checked = match &opts.admission {
+        Some(policy) => policy.host.check_jobs(recipe, exec.platform()),
+        None if exec.kind() == "local" => {
+            serial = recipe.clone();
+            let result = figures::Rules::of(0).set_jobs(
+                &mut serial,
+                exec.platform(),
+                std::env::consts::ARCH,
+                std::thread::available_parallelism().map_or(1, usize::from),
+            );
+            recipe = &serial;
+            result
+        }
+        None => Ok(()),
+    };
+    if let Err(why) = checked {
         return Driven {
             summary: not_run(s, why),
             unreachable: false,

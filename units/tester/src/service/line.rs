@@ -96,6 +96,7 @@ pub(super) async fn beside<T>(work: impl Future<Output = T>, aside: impl Future<
 pub(super) fn clear(r: &mut Value) {
     if let Some(r) = r.as_object_mut() {
         r.remove("waiting_jobs");
+        r.remove("held_jobs");
         r.remove("queue_position");
         r.remove("reason");
     }

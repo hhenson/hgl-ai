@@ -418,8 +418,13 @@ To replace a host's overrides while it runs, use
 
     hgl-ai rules set tester.jobs_by_step.HOST '{"test":12,"lint":1}' --reason TEXT
 
-Waiting steps pick up the change. Running steps keep their count through
-completion. `test status` shows waiting requests and running grants.
+Host settings accept 1 to 1024. With `memory_per_job_mib`, the count times
+that estimate must fit `job_budget_mib` or, if absent, the step's memory cap.
+`test resources` shows the active default and overrides. Waiting steps pick
+up the change. Running steps keep their count through completion. Without
+a pool, the tester resolves counts when it prepares the recipe.
+`test status` shows waiting requests and the jobs held by each run and step
+at the last admission check, including other runs in the pool.
 
 ## The memory that a step reserves
 
@@ -494,7 +499,8 @@ the pool therefore waits for no more than comes free (hgl-ai#4604):
   of the reserve begins this anew.
 - The step waits for its measured peak if that comes free, and else for seven eighths of
   what does, but at least half of the pool. If it asked for more than is free, it gets
-  what is free, with its full job count, and no other step starts beside it, also when the
+  what is free only if it can cover the requested jobs. It keeps its full count.
+  No other step starts beside it, also when the
   pool is made larger meanwhile.
 - If less than half of the pool was free in those 30 minutes, and never enough for the
   step, it does not run, and its reason says so. The steps behind it go on.

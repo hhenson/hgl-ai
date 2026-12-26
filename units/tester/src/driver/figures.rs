@@ -148,6 +148,24 @@ impl Rules {
         }
     }
 
+    /// Reject impossible live settings before replacing the last good set.
+    pub(crate) fn check_processors(&self, processors: usize) -> Result<(), String> {
+        if self.configured_jobs && self.jobs > processors {
+            return Err(format!(
+                "step_jobs requests {} jobs, host has {processors} processors",
+                self.jobs
+            ));
+        }
+        for (name, &jobs) in self.jobs_by_step.iter() {
+            if jobs as usize > processors {
+                return Err(format!(
+                    "jobs_by_step.{name} requests {jobs} jobs, host has {processors} processors"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// A measured `peak` with its margin.
     pub fn above(&self, peak: u64) -> u64 {
         let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
@@ -198,6 +216,9 @@ impl std::fmt::Display for Rules {
         for (i, (name, ..)) in all().enumerate() {
             let space = if i == 0 { "" } else { " " };
             write!(f, "{space}{name}={}", report[name])?;
+        }
+        if !self.jobs_by_step.is_empty() {
+            write!(f, " jobs_by_step={}", report["jobs_by_step"])?;
         }
         Ok(())
     }
@@ -331,6 +352,25 @@ mod tests {
         let cfg = over(&file, &set).unwrap();
         assert!(unknown.is_empty());
         assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 2);
+    }
+
+    #[test]
+    fn job_settings_must_fit_the_host() {
+        let mut cfg = Builder {
+            step_jobs: Some(9),
+            ..Default::default()
+        };
+        for field in ["step_jobs", "jobs_by_step.test"] {
+            let rules = Rules::new(&cfg, RAM).unwrap();
+            assert!(rules.check_processors(9).is_ok());
+            let error = rules.check_processors(8).unwrap_err();
+            assert!(
+                error.contains(field) && error.contains("8 processors"),
+                "{error}"
+            );
+            cfg.step_jobs = Some(8);
+            cfg.jobs_by_step.insert("test".into(), 9);
+        }
     }
 
     #[test]

@@ -1085,7 +1085,7 @@
         },
         "step_backfill_seconds": {
           "type": "object",
-          "description": "How long smaller requests may pass a waiting one. 0: always.",
+          "description": "Backfill window for legacy requests. Fixed job requests always wait in arrival order.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1094,7 +1094,7 @@
         },
         "step_small_mib": {
           "type": "object",
-          "description": "A step that asks at most this many MiB may pass a waiting request after that too, while it does not fit.",
+          "description": "Size limit in MiB for passing a protected legacy request.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1103,7 +1103,7 @@
         },
         "step_small_total_mib": {
           "type": "object",
-          "description": "What the steps that passed one this way hold together, in MiB. 0: none passes.",
+          "description": "Combined limit in MiB for passing protected legacy requests. Zero disables this.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1299,7 +1299,7 @@
         },
         "step_backfill_seconds": {
           "type": "object",
-          "description": "How long smaller requests may pass a waiting one. 0: always.",
+          "description": "Backfill window for legacy requests. Fixed job requests always wait in arrival order.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,

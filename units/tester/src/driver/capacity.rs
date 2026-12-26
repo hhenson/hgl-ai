@@ -159,23 +159,15 @@ pub(super) fn bound_jobs(max: usize, env: &mut Vec<(String, String)>) -> usize {
     jobs
 }
 
-/// Remote executors keep their defaults. Only the CMake invocations which
-/// consume a concrete job budget need a fallback on those lanes.
-pub(super) fn unpooled(step: &Step, local: bool, env: &mut Vec<(String, String)>) {
+/// Service lanes have already resolved the recipe against the host.
+pub(super) fn unpooled(step: &Step, env: &mut Vec<(String, String)>) {
     if let Some(jobs) = step.jobs.or(step.min_jobs) {
         bound_jobs(jobs as usize, env);
-        return;
-    }
-    let Some(mib) = step.job_budget_mib else {
-        return;
-    };
-    let jobs = ((u64::from(mib) << 20) / step.job_bytes()) as usize;
-    if local {
-        bound_jobs(
-            jobs.min(std::thread::available_parallelism().map_or(1, usize::from)),
-            env,
-        );
-    } else if !env.iter().any(|(k, _)| k == "CMAKE_BUILD_PARALLEL_LEVEL") {
+    } else if let Some(mib) = step.job_budget_mib
+        && !env.iter().any(|(k, _)| k == "CMAKE_BUILD_PARALLEL_LEVEL")
+    {
+        // A standalone remote command may only have a native build budget.
+        let jobs = (u64::from(mib) << 20) / step.job_bytes();
         env.push(("CMAKE_BUILD_PARALLEL_LEVEL".into(), jobs.to_string()));
     }
 }
@@ -278,7 +270,7 @@ mod tests {
         for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
             let step = recipe.steps.iter().find(|s| s.name == name).unwrap();
             let mut env = Vec::new();
-            unpooled(step, false, &mut env);
+            unpooled(step, &mut env);
             assert!(
                 !env.iter()
                     .any(|(k, _)| k == "CARGO_BUILD_JOBS" || k == "RUST_TEST_THREADS")

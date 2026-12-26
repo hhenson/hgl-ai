@@ -139,6 +139,7 @@ pub struct Lane {
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     admission: Option<Arc<driver::admission::Host>>,
+    pub(crate) serial_jobs: std::sync::RwLock<driver::figures::Rules>,
     /// At the last look a former command kept this host from making a new checkout.
     refuses: tokio::sync::watch::Sender<bool>,
     /// Held during a look, so that an older one does not have the last word.
@@ -409,6 +410,7 @@ impl Lane {
             releases: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
+            serial_jobs: std::sync::RwLock::new(driver::figures::Rules::unpooled(&cfg.resources)),
             cfg,
             exec,
             arch,
@@ -987,6 +989,28 @@ impl Lane {
         ]))
     }
 
+    pub(crate) fn processors(&self) -> Result<usize> {
+        match &self.ssh {
+            Some(ssh) => ssh.processors().map_err(|e| anyhow::anyhow!("{e:?}")),
+            None => Ok(std::thread::available_parallelism()?.get()),
+        }
+    }
+
+    fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
+        if let Some(host) = &self.admission {
+            host.check_jobs(recipe, self.exec.platform())
+        } else {
+            let processors = self.processors()?;
+            self.serial_jobs.read().unwrap().check_recipe(
+                recipe,
+                self.exec.platform(),
+                &self.arch,
+                processors,
+            )
+        }
+        .map_err(anyhow::Error::msg)
+    }
+
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
         let text = self.git(
             &ws.src,
@@ -1095,13 +1119,7 @@ impl Lane {
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
-        if let Some(host) = &self.admission {
-            host.check_jobs(&candidate, self.exec.platform())
-                .map_err(anyhow::Error::msg)?;
-        } else if self.exec.kind() == "local" {
-            driver::admission::check_local_jobs(&candidate, self.exec.platform())
-                .map_err(anyhow::Error::msg)?;
-        }
+        self.check_jobs(&candidate)?;
         // A proof reads the change's, so that none lands which no artifact could be built by.
         if stamped(repo, purpose) || proof && repo == crate::unit::HOME {
             self.keeps_stamp(&ws.src, unit, &candidate)?;
@@ -1132,6 +1150,9 @@ impl Lane {
             recipe
         };
         ensure!(recipe.repo == repo, "wrong recipe repository");
+        if !matches!(purpose, "iterate" | "custom") {
+            self.check_jobs(&recipe)?;
+        }
         let recipe_rev = digest(&serde_json::to_vec(&recipe)?);
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
@@ -1270,6 +1291,14 @@ impl Lane {
             without.is_none_or(|n| n == "pack" || recipe.steps.iter().any(|s| s.name == n)),
             "unknown omitted step"
         );
+        if self.admission.is_none() {
+            let processors = self.processors()?;
+            self.serial_jobs
+                .read()
+                .unwrap()
+                .set_jobs(&mut recipe, platform, &self.arch, processors)
+                .map_err(anyhow::Error::msg)?;
+        }
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
@@ -1555,6 +1584,7 @@ impl Lane {
         // Its approvals to leave a step out count for the repository that it names.
         ensure!(r.repo == repo, "recipe names another repository");
         if refresh {
+            self.check_jobs(&r)?;
             let snapshot = self.cfg.root.join("placement").join(rev);
             crate::check_head(rev)?;
             if unit == "release" {

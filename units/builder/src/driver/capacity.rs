@@ -109,20 +109,6 @@ impl CpuWindow {
     }
 }
 
-/// What sizes a step's grant besides the host's capacity. A waiting step keeps it, and
-/// publishes it to the lane's other builder process, so that its request can be worked
-/// out again at any later capacity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct Sizing {
-    /// `None` without a job estimate.
-    pub job_bytes: Option<u64>,
-    /// The bytes its jobs may use together.
-    pub budget: u64,
-    pub min_jobs: Option<u32>,
-    /// The groups starting together, which share the idle cores.
-    pub starting: usize,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Capacity {
     pub bytes: u64,
@@ -157,20 +143,6 @@ impl Capacity {
         *pool = pool.saturating_sub(hold.charged);
         self.bytes = self.bytes.saturating_sub(hold.unsampled);
         self.cores = self.cores.saturating_sub(jobs);
-    }
-
-    /// Interpret the sizing record published by older peers.
-    pub fn sized(self, step: &Sizing, least: usize) -> usize {
-        if let Some(jobs) = step.min_jobs {
-            return jobs as usize;
-        }
-        let cores = (self.cores / step.starting.max(1)).max(least.max(1));
-        let Some(job_bytes) = step.job_bytes else {
-            return cores;
-        };
-        cores
-            .min((self.bytes.min(step.budget) / job_bytes.max(1)) as usize)
-            .max(1)
     }
 }
 
@@ -274,23 +246,15 @@ pub(super) fn bound_jobs(max: usize, env: &mut Vec<(String, String)>) -> usize {
     jobs
 }
 
-/// Remote executors keep their defaults. Only the CMake invocations which
-/// consume a concrete job budget need a fallback on those lanes.
-pub(super) fn unpooled(step: &Step, local: bool, env: &mut Vec<(String, String)>) {
+/// Service lanes have already resolved the recipe against the host.
+pub(super) fn unpooled(step: &Step, env: &mut Vec<(String, String)>) {
     if let Some(jobs) = step.jobs.or(step.min_jobs) {
         bound_jobs(jobs as usize, env);
-        return;
-    }
-    let Some(mib) = step.job_budget_mib else {
-        return;
-    };
-    let jobs = ((u64::from(mib) << 20) / step.job_bytes()) as usize;
-    if local {
-        bound_jobs(
-            jobs.min(std::thread::available_parallelism().map_or(1, usize::from)),
-            env,
-        );
-    } else if !env.iter().any(|(k, _)| k == "CMAKE_BUILD_PARALLEL_LEVEL") {
+    } else if let Some(mib) = step.job_budget_mib
+        && !env.iter().any(|(k, _)| k == "CMAKE_BUILD_PARALLEL_LEVEL")
+    {
+        // A standalone remote command may only have a native build budget.
+        let jobs = (u64::from(mib) << 20) / step.job_bytes();
         env.push(("CMAKE_BUILD_PARALLEL_LEVEL".into(), jobs.to_string()));
     }
 }
@@ -472,7 +436,7 @@ mod tests {
         for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
             let step = recipe.steps.iter().find(|s| s.name == name).unwrap();
             let mut env = Vec::new();
-            unpooled(step, false, &mut env);
+            unpooled(step, &mut env);
             assert!(
                 !env.iter()
                     .any(|(k, _)| k == "CARGO_BUILD_JOBS" || k == "RUST_TEST_THREADS")

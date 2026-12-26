@@ -359,10 +359,17 @@ impl Lane {
         Self::with_method(cfg, Method::detect())
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
+        Self::with_processors(cfg, method, std::thread::available_parallelism()?.get())
+    }
+    pub(crate) fn with_processors(
+        cfg: Settings,
+        method: Method,
+        processors: usize,
+    ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
         // Also without a pool, so that turning it on later cannot stop the start.
         let ram = driver::admission::physical_memory()?;
-        let followed = Arc::new(Followed::new(&cfg, ram).map_err(anyhow::Error::msg)?);
+        let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
         fs::create_dir_all(&cfg.root)?;
@@ -381,6 +388,7 @@ impl Lane {
                 #[cfg(target_os = "macos")]
                 crate::exec::record::Records::new(records.clone()),
                 cfg.resources.concurrency,
+                processors,
                 &cfg.root.join("ledger"),
                 move || figures.read().rules.clone(),
             )?)
@@ -541,12 +549,15 @@ impl Lane {
     }
     fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
         let platform = crate::build::Platform::current().context("unknown tester platform")?;
-        if let Some(host) = &self.admission {
-            host.check_jobs(recipe, platform)
-        } else {
-            driver::admission::check_local_jobs(recipe, platform)
-        }
-        .map_err(anyhow::Error::msg)?;
+        self.in_force_now()
+            .rules
+            .check_recipe(
+                recipe,
+                platform,
+                std::env::consts::ARCH,
+                self.followed.processors,
+            )
+            .map_err(anyhow::Error::msg)?;
         Ok(())
     }
 
@@ -842,6 +853,17 @@ impl Lane {
                 }
             }
         }
+        if self.admission.is_none() {
+            self.in_force_now()
+                .rules
+                .set_jobs(
+                    &mut recipe,
+                    crate::build::Platform::current().context("unknown tester platform")?,
+                    std::env::consts::ARCH,
+                    self.followed.processors,
+                )
+                .map_err(anyhow::Error::msg)?;
+        }
         let figures = self.figures();
         let (taken, rustup_home) = figures.taken_over(|name| std::env::var(name).ok());
         // The last value of a name counts: the tester's and the recipe's come after these.
@@ -1042,7 +1064,7 @@ fn a_job_count_out_of_range_stops_the_start_with_and_without_a_pool() {
         let e = start(resources.clone()).err().unwrap().to_string();
         assert!(e.contains("resources.step_jobs"), "{resources}: {e}");
     }
-    assert!(start(json!({"step_jobs":1024})).is_ok());
+    assert!(start(json!({"step_jobs":1})).is_ok());
 }
 
 #[test]

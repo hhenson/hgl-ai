@@ -193,8 +193,14 @@ count must fit. To replace the map for a host while the service runs, use
 
     hgl-ai rules set builder.jobs_by_step.HOST '{"test":12,"fmt":1}' --reason TEXT
 
-Waiting steps use the new settings. Running steps keep their original counts.
-`build status` shows the wait and the jobs held by running steps.
+Use a positive count that fits the host. With `memory_per_job_mib`, the
+count times that estimate must fit `job_budget_mib` or, if absent, the step's
+memory cap. Host settings accept 1 to 1024. `builder resources` shows the
+active default and overrides. Waiting steps use the new settings. Running
+steps keep their original counts. `build status` shows the wait and the
+jobs held by each run and step at the last check, including other builds
+in the pool. Lanes without a step pool resolve counts at
+recipe preparation. An SSH lane reads the processor count on its remote.
 
 For local step admission set `resources.concurrency`, the builds at a time.
 Each figure of the admission rules is a setting, named as in v2 (whose
@@ -243,7 +249,8 @@ purpose on this host, passed or failed. A step that was stopped does not count.
   for that reservation.
 - A step whose peak is above the pool reserves the whole pool. On Linux with
   `step_pool_gib` 0 that much is never free, so such a step starts with what is free
-  once no other step runs in either builder of a handover (#4491).
+  once no other step runs in either builder of a handover (#4491). The
+  memory needed for the requested jobs must still be free.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.

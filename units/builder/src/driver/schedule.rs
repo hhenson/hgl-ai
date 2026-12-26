@@ -331,7 +331,9 @@ impl<'a> Schedule<'a> {
                                 first.other_jobs.insert(step.name.clone(), jobs);
                             }
                         } else {
-                            self.waiting = Some(why.report(&step.name));
+                            let mut wait = why.report(&step.name);
+                            wait.held_jobs = client.holders();
+                            self.waiting = Some(wait);
                         }
                     }
                 }
@@ -500,7 +502,11 @@ pub(super) fn run(
                 let _ = tx.send(None);
             }
         };
-        let client = ctx.opts.admission.as_ref().map(|a| a.client(wake()));
+        let client = ctx
+            .opts
+            .admission
+            .as_ref()
+            .map(|a| a.client(wake()).for_run(&state.summary.id));
         let _on_stop = external.hook(wake());
         let admission = ctx.opts.admission.as_ref().zip(client.as_ref());
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
@@ -669,6 +675,7 @@ mod tests {
         let look = |state: &mut Schedule<'_>, rules: &Rules, pool: u64, charged, cores| {
             state.waiting = Some(AdmissionWait {
                 other_jobs: Default::default(),
+                held_jobs: Default::default(),
                 free_jobs: None,
                 step: "large".into(),
                 reason: crate::build::AdmissionBlock::MemoryPool,

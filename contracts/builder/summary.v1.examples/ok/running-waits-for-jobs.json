@@ -14,7 +14,8 @@
   "steps": [
     {
       "name": "compile",
-      "status": "pass",
+      "status": "running",
+      "jobs": 8,
       "wall_ms": 142000,
       "peak_bytes": 3650000000,
       "reserved_bytes": 34359738368,
@@ -24,14 +25,6 @@
       "errors": 0,
       "warnings": 0,
       "peak_at_us": 1798104742000000
-    },
-    {
-      "name": "lint",
-      "status": "not-run"
-    },
-    {
-      "name": "test",
-      "status": "not-run"
     }
   ],
   "admission": {
@@ -39,6 +32,7 @@
     "reason": "paused",
     "jobs": 12,
     "free_jobs": 2,
+    "held_jobs": {"peer/compile": 8},
     "other_jobs": {"lint": 4},
     "request_bytes": 17179869184,
     "pool_bytes": 120259084288,

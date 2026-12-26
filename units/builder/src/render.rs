@@ -126,8 +126,12 @@ pub(crate) fn waiting(w: &AdmissionWait) -> String {
     let cores = w.idle_cores.map_or("idle cores not measured".into(), |n| {
         format!("{n} idle cores")
     });
+    let free = w
+        .free_jobs
+        .map(|n| format!(", {n} jobs free"))
+        .unwrap_or_default();
     format!(
-        "waiting: step {} asks {}{}, held by {}{ahead}; {pool}; {available}; {cores}",
+        "waiting: step {} asks {}{}, held by {}{free}{ahead}; {pool}; {available}; {cores}",
         cut(&w.step, 60),
         size(w.request_bytes),
         w.jobs.map(|n| format!(" and {n} jobs")).unwrap_or_default(),
@@ -224,6 +228,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         .filter(|_| s.status == BuildStatus::Running)
     {
         let _ = writeln!(o, "  {}", waiting(w));
+        for (name, jobs) in &w.held_jobs {
+            let _ = writeln!(o, "  {} holds {jobs} jobs", cut(name, 100));
+        }
         for (name, jobs) in &w.other_jobs {
             let _ = writeln!(o, "  waiting: step {} asks for {jobs} jobs", cut(name, 60));
         }
@@ -523,7 +530,18 @@ pub fn resources(rows: &[Value]) -> String {
             [host, pool, res, par, jobs, sdk, art, rev, status]
         })
         .collect();
-    format_table(&RESOURCE_COLUMNS, &cells)
+    let mut table = format_table(&RESOURCE_COLUMNS, &cells);
+    for row in rows {
+        if let Some(jobs) = row["in_force"]["figures"]["jobs_by_step"].as_object() {
+            let host = row["host"].as_str().unwrap_or("-");
+            let _ = writeln!(
+                table,
+                "{host}: jobs_by_step {}",
+                Value::Object(jobs.clone())
+            );
+        }
+    }
+    table
 }
 
 fn number_unit_g(v: &Value) -> Option<String> {
@@ -900,8 +918,15 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
         let text = waiting(&wait);
         let rest = text.strip_prefix("waiting: ").unwrap_or(&text);
         let _ = writeln!(out, "waiting:  {}", clean(rest, 320));
+        for (name, jobs) in &wait.held_jobs {
+            let _ = writeln!(out, "holding:  {} holds {jobs} jobs", clean(name, 100));
+        }
         for (name, jobs) in &wait.other_jobs {
-            let _ = writeln!(out, "waiting:  step {} asks for {jobs} jobs", clean(name, 60));
+            let _ = writeln!(
+                out,
+                "waiting:  step {} asks for {jobs} jobs",
+                clean(name, 60)
+            );
         }
     }
     if let Some(reason) = opt_str(row, "reason") {
@@ -1357,11 +1382,14 @@ mod tests {
         (w.reason, w.jobs, w.ahead_bytes) = (crate::build::AdmissionBlock::Paused, Some(12), None);
         w.free_jobs = Some(2);
         w.other_jobs.insert("lint".into(), 4);
+        w.held_jobs.insert("peer/compile".into(), 8);
         let wire = serde_json::to_value(&*w).unwrap();
         assert_eq!(wire["reason"], "paused");
         assert_eq!(wire["free_jobs"], 2);
         assert!(super::render(&s).contains("12 jobs, held by processors in use"));
         assert!(super::render(&s).contains("step lint asks for 4 jobs"));
+        assert!(super::render(&s).contains("peer/compile holds 8 jobs"));
+        s.admission.as_mut().unwrap().held_jobs.clear();
         s.admission.as_mut().unwrap().other_jobs.clear();
         s.admission.as_mut().unwrap().jobs = None;
         s.admission.as_mut().unwrap().free_jobs = None;
@@ -1446,6 +1474,7 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
                         "step_reserve_gib": 12.5,
                         "step_max_parallel": 0,
                         "step_jobs": 2,
+                        "jobs_by_step": {"test": 8},
                         "step_sdk_jobs": 0,
                         "step_artifacts_mib": 0
                     },
@@ -1465,6 +1494,7 @@ build-1     -        -          -         -          -          -  -     refused
 build-2  116G      12G          8         -          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
 build-3     -        -          -         -          -       256M  -     ok
 build-4   64G    12.5G  unlimited         2  unlimited  unlimited  r9    ok
+build-4: jobs_by_step {\"test\":8}
 ";
         assert_eq!(super::resources(&rows), want);
     }

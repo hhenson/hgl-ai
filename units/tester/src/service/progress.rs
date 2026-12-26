@@ -14,6 +14,7 @@ pub(super) struct Change {
 struct Rows {
     steps: Value,
     waiting_jobs: Value,
+    held_jobs: Value,
     total: Option<u32>,
 }
 
@@ -22,6 +23,7 @@ impl Rows {
         Self {
             steps: json!(crate::summary::shared(s, roots).steps),
             waiting_jobs: json!(s.waiting_jobs),
+            held_jobs: json!(s.held_jobs),
             total: s.total_steps,
         }
     }
@@ -40,10 +42,15 @@ async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver
             if let Some(now) = &now {
                 amend(h, id, |r| {
                     ensure!(r["status"] == "running", "ended");
-                    if now.waiting_jobs == json!({}) {
-                        r.as_object_mut().unwrap().remove("waiting_jobs");
-                    } else {
-                        r["waiting_jobs"] = now.waiting_jobs.clone();
+                    for (field, jobs) in [
+                        ("waiting_jobs", &now.waiting_jobs),
+                        ("held_jobs", &now.held_jobs),
+                    ] {
+                        if jobs == &json!({}) {
+                            r.as_object_mut().unwrap().remove(field);
+                        } else {
+                            r[field] = jobs.clone();
+                        }
                     }
                     r["steps"] = now.steps.clone();
                     r["total_steps"] = json!(now.total.unwrap_or_default());

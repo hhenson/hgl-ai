@@ -59,7 +59,7 @@ impl Default for Times {
 
 /// The figures in force, as admission uses them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Rules {
+pub(crate) struct Rules {
     /// The pool's size, and the setting that caps it (0: only the reserve does).
     pub total: u64,
     pub pool_gib: u32,
@@ -96,7 +96,7 @@ pub(super) struct Rules {
     pub sdk_jobs: usize,
     /// Steps that one build runs at a time.
     pub parallel: usize,
-    pub times: Times,
+    pub(super) times: Times,
     /// See [`artifacts`]. Admission does not use it.
     pub artifacts: u64,
     /// How far a memory figure of the pool, in bytes, and the idle cores move before a
@@ -134,6 +134,17 @@ impl Rules {
         }
     }
 
+    /// Serial lanes use the same job policy without any memory figures.
+    pub(crate) fn unpooled(cfg: &Builder) -> Self {
+        let defaults = Self::of(0);
+        Self {
+            jobs_by_step: cfg.jobs_by_step.clone().into(),
+            configured_jobs: cfg.step_jobs.is_some(),
+            jobs: cfg.step_jobs.map_or(defaults.jobs, |n| n as usize),
+            ..defaults
+        }
+    }
+
     /// The figures that `cfg` sets on a host with `ram` bytes.
     pub fn new(cfg: &Builder, ram: u64) -> Result<Self, String> {
         check(cfg)?;
@@ -147,7 +158,10 @@ impl Rules {
         if total == 0 {
             return Err("step_reserve_gib leaves no memory for steps".into());
         }
-        let was = Self::of(total);
+        let was = Self {
+            total,
+            ..Self::unpooled(cfg)
+        };
         let ms = |set: Option<u32>, was| set.map_or(was, |n| Duration::from_millis(n.into()));
         let mib = |set: Option<u32>, was| set.map_or(was, |n| u64::from(n) << 20);
         // 0 sets no limit.
@@ -174,9 +188,9 @@ impl Rules {
             unmeasured: (cfg.step_unmeasured_gib).map_or(was.unmeasured, |n| u64::from(n) << 30),
             peak_runs,
             peaks_kept: runs(cfg.step_peaks_kept, was.peaks_kept).max(peak_runs),
-            jobs_by_step: cfg.jobs_by_step.clone().into(),
-            configured_jobs: cfg.step_jobs.is_some(),
-            jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
+            jobs_by_step: was.jobs_by_step,
+            configured_jobs: was.configured_jobs,
+            jobs: was.jobs,
             sdk_jobs: most(cfg.step_sdk_jobs, was.sdk_jobs),
             parallel: most(cfg.step_max_parallel, was.parallel),
             times: Times {
@@ -189,6 +203,24 @@ impl Rules {
                 .map_or(was.report_bytes, |n| u64::from(n) << 30),
             report_cores: cfg.step_wait_report_cores.unwrap_or(was.report_cores),
         })
+    }
+
+    /// Reject impossible live settings before replacing the last good set.
+    pub(crate) fn check_processors(&self, processors: usize) -> Result<(), String> {
+        if self.configured_jobs && self.jobs > processors {
+            return Err(format!(
+                "step_jobs requests {} jobs, host has {processors} processors",
+                self.jobs
+            ));
+        }
+        for (name, &jobs) in self.jobs_by_step.iter() {
+            if jobs as usize > processors {
+                return Err(format!(
+                    "jobs_by_step.{name} requests {jobs} jobs, host has {processors} processors"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// A measured `peak` with its margin.
@@ -214,6 +246,7 @@ impl Rules {
         let cores = |w: &AdmissionWait| w.idle_cores.map(u64::from);
         new.jobs != old.jobs
             || new.other_jobs != old.other_jobs
+            || new.held_jobs != old.held_jobs
             || new.free_jobs != old.free_jobs
             || new.step != old.step
             || new.reason != old.reason
@@ -417,6 +450,25 @@ mod tests {
         let (cfg, unknown) = live(&file, &section, "a").unwrap();
         assert!(unknown.is_empty());
         assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 2);
+    }
+
+    #[test]
+    fn job_settings_must_fit_the_host() {
+        let mut cfg = Builder {
+            step_jobs: Some(9),
+            ..Default::default()
+        };
+        for field in ["step_jobs", "jobs_by_step.test"] {
+            let rules = Rules::new(&cfg, RAM).unwrap();
+            assert!(rules.check_processors(9).is_ok());
+            let error = rules.check_processors(8).unwrap_err();
+            assert!(
+                error.contains(field) && error.contains("8 processors"),
+                "{error}"
+            );
+            cfg.step_jobs = Some(8);
+            cfg.jobs_by_step.insert("test".into(), 9);
+        }
     }
 
     #[test]

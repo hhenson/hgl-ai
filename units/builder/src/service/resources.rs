@@ -222,7 +222,16 @@ impl Following {
             let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
                 |(cfg, unknown)| {
                     let artifacts = figures::artifacts(&cfg)?;
-                    pool.map_or(Ok(()), |pool| pool.adjust(&cfg))?;
+                    if let Some(pool) = pool {
+                        pool.adjust(&cfg)?;
+                    } else {
+                        let rules = figures::Rules::unpooled(&cfg);
+                        if rules.configured_jobs || !rules.jobs_by_step.is_empty() {
+                            rules
+                                .check_processors(lane.processors().map_err(|e| e.to_string())?)?;
+                        }
+                        *lane.serial_jobs.write().unwrap() = rules;
+                    }
                     lane.artifact_limit.set(artifacts);
                     Ok(unknown)
                 },
@@ -234,7 +243,12 @@ impl Following {
                 }
                 None => {
                     let mib = figures::artifacts_mib(lane.artifact_limit.get());
-                    (json!({"step_artifacts_mib":mib}), None)
+                    let rules = lane.serial_jobs.read().unwrap();
+                    let mut active = json!({"step_artifacts_mib":mib, "step_jobs": rules.jobs});
+                    if !rules.jobs_by_step.is_empty() {
+                        active["jobs_by_step"] = json!(&*rules.jobs_by_step);
+                    }
+                    (active, None)
                 }
             };
             (applied, now)

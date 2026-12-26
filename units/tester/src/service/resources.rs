@@ -491,7 +491,7 @@ mod tests {
             let mut cfg: crate::lane::Settings =
                 hgl_ai_kit::settings::load_from(&path, "tester").unwrap();
             cfg.host_file = Some(path);
-            Worker::new(Lane::new(cfg).unwrap())
+            Worker::new(Lane::with_processors(cfg, crate::cap::Method::Rlimit, 16).unwrap())
         }
 
         async fn set(&self, tester: Value) -> u64 {

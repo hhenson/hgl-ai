@@ -188,6 +188,7 @@
       }
     },
     "waiting_jobs": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+    "held_jobs": {"description": "Jobs reserved at the last admission check, keyed by run ID/step name.", "type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
     "admission": {
       "description": "Only on a running build: its first ready step that waits at the host's step pool, and the pool as that step last saw it. A figure that was not measured is absent.",
       "type": "object",
@@ -201,6 +202,7 @@
         "pool_bytes": {"description": "The pool's size.", "type": "integer", "minimum": 0},
         "jobs": {"type": "integer", "minimum": 1},
         "other_jobs": {"description": "Jobs requested by the other waiting steps of this build, by name.", "type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+        "held_jobs": {"description": "Jobs reserved at the last admission check, keyed by run ID/step name.", "type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
         "free_jobs": {"description": "Present when admission is paused for lack of processors. The number still unassigned.", "type": "integer", "minimum": 0},
         "ahead_bytes": {"description": "`backfill`: what the earlier request asks for.", "type": "integer", "minimum": 0},
         "charged_bytes": {
