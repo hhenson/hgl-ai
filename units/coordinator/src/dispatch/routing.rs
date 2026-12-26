@@ -737,8 +737,9 @@ impl<'a> ReviewChecks<'a> {
 pub(super) struct MainWrite {
     repo: String,
     key: String,
-    old: Option<hgl_ai_kit::hub::Doc>,
-    value: Value,
+    revision: Option<Revision>,
+    before_pool: Option<Value>,
+    after_pool: Option<Value>,
 }
 
 impl MainWrite {
@@ -749,14 +750,40 @@ impl MainWrite {
             .as_ref()
             .and_then(|a| a.repo.as_ref())
             .context("missing lander repository")?;
-        let key = main_key(repo)?;
-        let old = hub.doc_get(&key).await?;
+        let mut write = Self {
+            repo: repo.clone(),
+            key: main_key(repo)?,
+            revision: None,
+            before_pool: None,
+            after_pool: None,
+        };
+        let old = hub.doc_get(&write.key).await?;
+        write.revision = old.as_ref().map(|doc| doc.revision);
+        // An unskip restores the old place even after EVT is remade.
+        // Recover its task, but never order today's main by that place.
+        // Older asides can lack the hub's acceptance time altogether.
+        let created = hub.stream_state("evt.forge.pr").await?.created;
+        let current = m.place.stream == hgl_ai_kit::hub::EVENTS
+            && match m.accepted_at() {
+                Some(at) => at >= created,
+                None => hub
+                    .doc_get(&format!("doc.coordinator.aside.{}", m.env.id))
+                    .await?
+                    .is_none(),
+            };
+        if !current {
+            if let Fact::Landed(l) = fact
+                && !train::valid_restored(m, l)
+            {
+                return Ok(None);
+            }
+            return Ok(Some(write));
+        }
         let mut value = old
             .as_ref()
             .map_or_else(|| json!({}), |doc| doc.value.clone());
         // No saved place, including the last landing, orders events in
         // another EVT stream. Keep the old revision for the replacing write.
-        let created = hub.stream_state("evt.forge.pr").await?.created;
         let reset = value
             .get("created")
             .is_some_and(|made| *made != json!(created));
@@ -764,10 +791,7 @@ impl MainWrite {
             value = json!({});
         }
         value["created"] = json!(created);
-        let main = if let Fact::Landed(l) = fact {
-            if !Box::pin(train::advance(hub, &mut value, m, l, created)).await? {
-                return Ok(None);
-            }
+        let main = if matches!(fact, Fact::Landed(_)) {
             &m.body["merge"]["resulting_main"]
         } else {
             &m.body["main"]
@@ -787,23 +811,34 @@ impl MainWrite {
         } else if let Some((at, main)) = known {
             value["known"] = json!({"at":at,"main":main});
         }
-        Ok(Some(Self {
-            repo: repo.clone(),
-            key,
-            old,
-            value,
-        }))
+        if let Fact::Landed(l) = fact {
+            match Box::pin(train::advance(hub, &mut value, m, l, created)).await? {
+                train::Advance::Refuse => return Ok(None),
+                train::Advance::Save => (),
+                train::Advance::Retire(retired) => write.after_pool = Some(retired),
+            }
+        }
+        if old.is_none_or(|doc| doc.value != value) {
+            write.before_pool = Some(value);
+        }
+        Ok(Some(write))
     }
 
-    pub(super) async fn save(self, hub: &dyn Hub) -> Result<String> {
-        match self.old {
-            None => {
-                hub.doc_create(&self.key, self.value).await?;
-            }
-            Some(old) if self.value != old.value => {
-                hub.doc_update(&self.key, self.value, old.revision).await?;
-            }
-            _ => (),
+    pub(super) async fn save(&mut self, hub: &dyn Hub) -> Result<()> {
+        if let Some(value) = self.before_pool.take() {
+            self.revision = Some(match self.revision {
+                None => hub.doc_create(&self.key, value).await?,
+                Some(rev) => hub.doc_update(&self.key, value, rev).await?,
+            });
+        }
+        Ok(())
+    }
+
+    /// A concurrent main write forces a retry from its newer snapshot.
+    pub(super) async fn finish(self, hub: &dyn Hub) -> Result<String> {
+        if let Some(value) = self.after_pool {
+            let revision = self.revision.context("missing train revision")?;
+            hub.doc_update(&self.key, value, revision).await?;
         }
         Ok(self.repo)
     }

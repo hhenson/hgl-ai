@@ -2215,7 +2215,7 @@ impl Handling<'_> {
                 Fact::Refusal(r) => r.main.is_some(),
                 _ => false,
             };
-        let main = if names_main {
+        let mut main = if names_main {
             let Some(write) = Box::pin(routing::MainWrite::prepare(hub, m, &fact)).await? else {
                 return Ok(Handled::Refused("contradictory train landing".into()));
             };
@@ -2229,11 +2229,9 @@ impl Handling<'_> {
         };
         let rules = matches!(fact, Fact::Rules);
         if rules || names_main {
-            let repo = if let Some(write) = main {
-                Some(write.save(hub).await?)
-            } else {
-                None
-            };
+            if let Some(write) = &mut main {
+                write.save(hub).await?;
+            }
             let mut began = false;
             let mut result = Handled::Done;
             // Release the landed task's reservations first so waiting
@@ -2245,9 +2243,16 @@ impl Handling<'_> {
                 if !began && !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
-                if landed || began {
-                    Box::pin(self.route(hub, task, m.place.seq)).await?;
-                }
+            }
+            let repo = if let Some(write) = main {
+                Some(write.finish(hub).await?)
+            } else {
+                None
+            };
+            if let Some(task) = &task
+                && (landed || began)
+            {
+                Box::pin(self.route(hub, task, m.place.seq)).await?;
             }
             // One that landed or began was routed above.
             let own = task.as_ref().filter(|_| !landed && !began);

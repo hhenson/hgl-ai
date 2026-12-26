@@ -1,6 +1,7 @@
 //! #6010 reports standalone checks on published main. Only the lander sees
 //! the merge onto the preceding member and judges the train there.
 use super::*;
+use hgl_ai_kit::Clock;
 
 const PREFIX: &str = "c7e2a90c4d5f60718293a4b5c6d7e8f901122334";
 
@@ -638,10 +639,68 @@ async fn a_skipped_middle_member_can_finish_after_the_tip() {
 }
 
 #[tokio::test]
+async fn a_member_waits_through_a_cut_before_its_pool_write() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let [a, b, c] = three(&p, &ctx).await;
+    give(&ctx, &a).await;
+    p.hub.cut("doc.coordinator.main.demo", 0);
+    assert!(matches!(lands().handle(&ctx, &b).await, Handled::Stuck(_)));
+    p.hub.cut("doc.coordinator.pool", 0);
+    assert!(matches!(lands().handle(&ctx, &c).await, Handled::Stuck(_)));
+    assert_eq!(saved(&ctx).await["known"]["at"], 47);
+    for event in [&b, &changed(48), &c, &c] {
+        give(&ctx, event).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    }
+    let ended: Vec<_> = decisions(&p, "landed").iter().map(|m| on(m).0).collect();
+    assert_eq!(ended, [Some(13), Some(14), Some(12)]);
+    assert!(saved(&ctx).await.get("train").is_none());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_cut_retiring_a_member_retries_against_the_newest_train() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    give(&ctx, &prefix(&p, &ctx, 43).await).await;
+    let b = second(45);
+    p.hub.cut("doc.coordinator.main.demo", 1);
+    assert!(matches!(lands().handle(&ctx, &b).await, Handled::Stuck(_)));
+    assert_eq!(decisions(&p, "landed").len(), 2);
+    assert!(saved(&ctx).await["train"][LATER].is_object());
+    next_train(&p, &ctx).await;
+    for _ in 0..2 {
+        give(&ctx, &b).await;
+        let doc = saved(&ctx).await;
+        assert_eq!(doc["known"]["at"], 52);
+        assert!(doc["train"][HEAD].is_object());
+        assert!(doc["train"].get(LATER).is_none());
+    }
+    let ended: Vec<_> = decisions(&p, "landed").iter().map(|m| on(m).0).collect();
+    assert_eq!(ended, [Some(13), Some(12), Some(20)]);
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
 async fn a_remade_evt_starts_a_new_landing_history() {
     let (mut p, unit, ctx, _a) = ordinary().await;
     let a = prefix(&p, &ctx, 43).await;
     give(&ctx, &a).await;
+    let mut old = first(90, PREFIX);
+    let about = old.env.about.as_mut().unwrap();
+    about.pr = Some(43);
+    about.issue = Some(15);
+    upgrade(&p, 88);
+    inject(&p, &mut old);
+    assert_eq!(old.place.seq, 90);
+    // A set-aside retains its original place and acceptance time in KV.
+    old.place = old.place.with_accepted_at(p.clock.now());
+    p.hub.cut("doc.coordinator.main.demo", 0);
+    assert!(matches!(
+        lands().handle(&ctx, &old).await,
+        Handled::Stuck(_)
+    ));
+    p.clock.advance(chrono::Duration::seconds(1));
     p.hub.remake_stream("EVT");
     let mut b = second(1);
     inject(&p, &mut b);
@@ -649,7 +708,24 @@ async fn a_remade_evt_starts_a_new_landing_history() {
     give(&ctx, &b).await;
     assert!(saved(&ctx).await.get("train").is_none());
     assert_eq!(saved(&ctx).await["known"]["at"], 1);
+    let current = saved(&ctx).await;
+    give(&ctx, &old).await;
+    assert_eq!(saved(&ctx).await, current);
+    assert_eq!(on(decisions(&p, "landed").last().unwrap()).0, Some(15));
     next_train(&p, &ctx).await;
+    let fresh = saved(&ctx).await;
+    // Legacy set-asides have a place but no acceptance timestamp.
+    let legacy = re(&p, status(91, MAIN));
+    ctx.hub
+        .doc_create(
+            &format!("doc.coordinator.aside.{}", legacy.env.id),
+            json!({"message":legacy.to_json(),"place":legacy.place}),
+        )
+        .await
+        .unwrap();
+    give(&ctx, &legacy).await;
+    give(&ctx, &old).await;
+    assert_eq!(saved(&ctx).await, fresh);
     keeps_contracts(&mut p, &unit);
 }
 

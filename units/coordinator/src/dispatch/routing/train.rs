@@ -118,6 +118,18 @@ impl Pending {
 // train must still be able to close after a subsequent push.
 type Trains = BTreeMap<String, Pending>;
 
+pub(super) enum Advance {
+    Refuse,
+    Save,
+    Retire(Value),
+}
+
+pub(super) fn valid_restored(m: &Message, l: &Landing) -> bool {
+    m.body
+        .get("train_remaining")
+        .is_none_or(|group| Remaining::read(m, l, group).is_some())
+}
+
 /// Validate before the revisioned main write. The watermark prevents a
 /// replay from installing a new snapshot. It never settles a skipped PR.
 pub(super) async fn advance(
@@ -126,15 +138,15 @@ pub(super) async fn advance(
     m: &Message,
     l: &Landing,
     created: Time,
-) -> Result<bool> {
+) -> Result<Advance> {
     let suffix = match m.body.get("train_remaining") {
         None => None,
         Some(group) => {
             let Some(s) = Remaining::read(m, l, group) else {
-                return Ok(false);
+                return Ok(Advance::Refuse);
             };
             if created == s.created && s.after >= m.place.seq {
-                return Ok(false);
+                return Ok(Advance::Refuse);
             }
             Some(s)
         }
@@ -153,37 +165,42 @@ pub(super) async fn advance(
                 .iter()
                 .any(|n| train.outstanding.contains_key(&n.pr) && l.issue == Some(n.task()))
         {
-            return Ok(false);
+            return Ok(Advance::Refuse);
         }
         let Some(i) = members.iter().position(|n| l.pr == Some(n.pr)) else {
             continue;
         };
         if end != tip || !train.matches(i, m, l, suffix.as_ref()) {
-            return Ok(false);
+            return Ok(Advance::Refuse);
         }
-        train.outstanding.remove(&members[i].pr);
+        if train.outstanding.remove(&members[i].pr).is_none() {
+            return Ok(Advance::Save);
+        }
+        // The tip is already known. Commit this delivery's progress
+        // and retire its binding together, only after the pool write.
+        let mut retired = value.clone();
+        retired["landed_at"] = json!(last.max(m.place.seq));
         if train.outstanding.is_empty() {
             trains.remove(tip);
         }
         if trains.is_empty() {
-            value.as_object_mut().unwrap().remove("train");
+            retired.as_object_mut().unwrap().remove("train");
         } else {
-            value["train"] = serde_json::to_value(trains)?;
+            retired["train"] = serde_json::to_value(trains)?;
         }
-        value["landed_at"] = json!(last.max(m.place.seq));
-        return Ok(true);
+        return Ok(Advance::Retire(retired));
     }
     if last >= m.place.seq {
-        return Ok(true);
+        return Ok(Advance::Save);
     }
     value["landed_at"] = json!(m.place.seq);
     // A saved push reported after stream replacement still landed,
     // but its earlier bound cannot identify a visit in the new stream.
     let Some(remaining) = suffix.filter(|s| s.created == created) else {
-        return Ok(true);
+        return Ok(Advance::Save);
     };
     if trains.contains_key(tip) {
-        return Ok(false);
+        return Ok(Advance::Refuse);
     }
     let mut outstanding = BTreeMap::new();
     for member in &remaining.members {
@@ -195,12 +212,12 @@ pub(super) async fn advance(
             .values()
             .any(|t| t.remaining.members.iter().any(|n| n.pr == member.pr))
         {
-            return Ok(false);
+            return Ok(Advance::Refuse);
         }
         if let Owner::Task(owner) = Observation::task_of(hub, (&l.repo, member.pr)).await?
             && owner != task
         {
-            return Ok(false);
+            return Ok(Advance::Refuse);
         }
         let row = Row::newest(hub, &task).await?;
         // The queue can first show the proved entry in follow() on
@@ -219,7 +236,7 @@ pub(super) async fn advance(
         },
     );
     value["train"] = serde_json::to_value(trains)?;
-    Ok(true)
+    Ok(Advance::Save)
 }
 
 fn read(saved: &Value) -> Result<Trains> {

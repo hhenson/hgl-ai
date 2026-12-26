@@ -717,9 +717,11 @@ in landing order (#6065). Coordinator saves them with the tip before routing.
 Only a matching task, PR, head, visit and original entry defer a new review
 or land ask. It checks the pre-push EVT stream and coverage on each use.
 A restart preserves those bindings. A replacement EVT stream starts a new
-landing history. Each member closes on its own event, even if an earlier
-delivery was skipped. Its neighbours in the saved chain still determine
-which merge and suffix it must report.
+landing history. Restoring an older delivery can finish its task without
+moving the new stream's main. Each member closes on its own event, even if
+an earlier delivery was skipped. Its neighbours in the saved chain still
+determine which merge and suffix it must report. Coordinator retires the
+member's wait only after recording the landing in the pool.
 Unlisted tasks can route immediately, including when a brought merge names
 a later main and carries no list.
 
