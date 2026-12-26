@@ -8463,25 +8463,6 @@ async fn admission_preserves_the_coordinators_owner_question_until_a_new_offer()
 }
 
 #[tokio::test]
-async fn admission_for_review_or_signoff_survives_a_changed_head() {
-    for cause in ["review", "signoff"] {
-        let (_, c) = context();
-        let p = Projector::saving_every(1);
-        apply(&p, &c, labelled(&["ready"]), 1).await;
-        let mut opened = forge_pr_at("opened", &"a".repeat(40));
-        opened["env"]["about"]["issue"] = json!(12);
-        apply(&p, &c, opened, 2).await;
-        apply(&p, &c, refused_at(cause, 1), 3).await;
-        let push = forge_pr_at("synchronized", &"b".repeat(40));
-        apply(&Projector::default(), &c, push, 4).await;
-        let task = get(&c, "task.demo.12").await;
-        assert_eq!(task["pr"]["head"], "b".repeat(40));
-        assert_waits(&task, cause, "");
-        assert_eq!(task["state"]["place"], 3);
-    }
-}
-
-#[tokio::test]
 async fn status_and_timeline_distinguish_pause_hold_room_and_owner() {
     let (_, c) = context();
     let p = Projector::default();
@@ -8592,18 +8573,29 @@ async fn a_park_waits_for_the_cause_that_it_states() {
 
 #[tokio::test]
 async fn a_park_for_a_review_outlives_a_change_of_the_pull_request() {
-    let (_, c) = context();
-    let p = Projector::default();
-    let mut opened = forge_pr_at("opened", &"a".repeat(40));
-    opened["env"]["about"]["issue"] = json!(12);
-    apply(&p, &c, opened, 1).await;
-    apply(&p, &c, park_for("review"), 2).await;
-    let push = forge_pr_at("synchronized", &"b".repeat(40));
-    apply(&p, &c, push, 3).await;
-    let task = get(&c, "task.demo.12").await;
-    assert_eq!(task["pr"]["head"], "b".repeat(40));
-    assert_eq!(task["state"]["for"], "review");
-    assert_eq!(task["state"]["place"], 2);
+    for (cause, queued) in [("review", false), ("review", true), ("signoff", true)] {
+        let (_, c) = context();
+        let p = Projector::saving_every(1);
+        let (opened_at, park) = if queued {
+            let trigger = 1;
+            apply(&p, &c, labelled(&["ready"]), trigger).await;
+            (trigger + 1, refused_at(cause, trigger))
+        } else {
+            (1, park_for(cause))
+        };
+        let mut opened = forge_pr_at("opened", &"a".repeat(40));
+        opened["env"]["about"]["issue"] = json!(12);
+        apply(&p, &c, opened, opened_at).await;
+        let parked_at = opened_at + 1;
+        apply(&p, &c, park, parked_at).await;
+        let after = if queued { Projector::default() } else { p };
+        let push = forge_pr_at("synchronized", &"b".repeat(40));
+        apply(&after, &c, push, parked_at + 1).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["pr"]["head"], "b".repeat(40));
+        assert_waits(&task, cause, "");
+        assert_eq!(task["state"]["place"], parked_at);
+    }
 }
 
 #[tokio::test]
