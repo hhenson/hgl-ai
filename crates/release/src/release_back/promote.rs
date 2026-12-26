@@ -535,6 +535,12 @@ struct Remotes<'a> {
     opts: &'a PassOpts<'a>,
 }
 
+enum ForkPublic {
+    AtBase,
+    AtRelease,
+    Unexpected { seen: String, message: String },
+}
+
 impl Remotes<'_> {
     async fn ws(&mut self) -> Result<&ReleaseWorkspace> {
         if self.ws.is_none() {
@@ -570,6 +576,28 @@ impl Remotes<'_> {
         let ep = self.public.clone();
         let branch = format!("refs/heads/{}", self.opts.prepare.branch);
         self.ws().await?.remote_ref(&ep, &branch).await
+    }
+
+    async fn fork_public(&mut self, p: &str, r: &str) -> Result<ForkPublic> {
+        let fork = self.fork.clone();
+        let current = self
+            .ws()
+            .await?
+            .remote_ref(&fork, "refs/heads/public")
+            .await?;
+        Ok(match current.as_deref() {
+            Some(c) if c == r => ForkPublic::AtRelease,
+            Some(c) if c == p => ForkPublic::AtBase,
+            other => {
+                let seen = other.map_or("<absent>", short).to_string();
+                let message = format!(
+                    "fork public is {seen}, neither P {} nor R {}; not moved",
+                    short(p),
+                    short(r)
+                );
+                ForkPublic::Unexpected { seen, message }
+            }
+        })
     }
 
     /// Make sure the workspace holds `R`: fetch it from the fork's release ref, or rebuild it
@@ -736,7 +764,8 @@ async fn pass_held(
         rec,
         rev,
         now,
-        tick,
+        // An older delivery can reconcile a late push but must not replace a newer marker.
+        tick: tick.filter(|_| !handled),
     };
     let mut remotes = Remotes {
         fork: fork_port.git_endpoint(repo)?,
@@ -782,7 +811,7 @@ async fn pass_held(
         (PassOutcome::Nothing(_), Ok(Some(wait))) => Ok(PassOutcome::Waiting(wait)),
         (o, _) => Ok(o),
     }?;
-    if pass.tick.is_some() && !handled {
+    if pass.tick.is_some() {
         pass.remember_tick(None);
         pass.save("completing the scheduled release-back pass")
             .await?;
@@ -1047,6 +1076,12 @@ async fn drive(
                         )));
                     }
                 }
+                if recovering_promotion
+                    && main.as_deref() == Some(&r)
+                    && let Some(stop) = check_recovery_public(pass, remotes, &a, &r).await?
+                {
+                    return Ok(stop);
+                }
                 if let Some(stop) = pass.confirm_promotion(main.as_deref()).await? {
                     return Ok(stop);
                 }
@@ -1143,31 +1178,19 @@ async fn finish_owed(
         return pass.foreign_main(main.as_deref()).await;
     }
     if !owed.public_moved {
-        let fork = remotes.fork.clone();
-        let current = remotes
-            .ws()
-            .await?
-            .remote_ref(&fork, "refs/heads/public")
-            .await?;
-        match current.as_deref() {
-            Some(c) if c == r => {}
-            Some(c) if c == p => {
+        match remotes.fork_public(p, r).await? {
+            ForkPublic::AtRelease => {}
+            ForkPublic::AtBase => {
                 remotes.ensure_release_commit(a).await?;
                 pass.lease.confirm("moving the fork's public").await?;
                 remotes
                     .push_fork_fenced(pass.lease, r, "refs/heads/public", p)
                     .await?;
             }
-            other => {
-                let seen = other.map_or("<absent>".to_string(), |s| short(s).to_string());
-                let msg = format!(
-                    "fork public is {seen}, neither P {} nor R {}; not moved",
-                    short(p),
-                    short(r)
-                );
-                pass.alert_once(&format!("fork-public:{seen}"), &msg)
+            ForkPublic::Unexpected { seen, message } => {
+                pass.alert_once(&format!("fork-public:{seen}"), &message)
                     .await?;
-                return Ok(PassOutcome::Stopped(msg));
+                return Ok(PassOutcome::Stopped(message));
             }
         }
         pass.attempt_mut().owed.get_or_insert_default().public_moved = true;
@@ -1253,6 +1276,24 @@ async fn delete_candidate(
     }
 }
 
+/// Check the fork before confirmation (§12.6). A record-level alert leaves any
+/// active successor intact, including on a crash during delivery.
+async fn check_recovery_public(
+    pass: &mut Pass<'_>,
+    remotes: &mut Remotes<'_>,
+    a: &ReleaseAttempt,
+    r: &str,
+) -> Result<Option<PassOutcome>> {
+    if let ForkPublic::Unexpected { seen, message } =
+        remotes.fork_public(&a.base_release, r).await?
+    {
+        pass.alert_record_once(&format!("fork-public:{}:{seen}", a.id), &message)
+            .await?;
+        return Ok(Some(PassOutcome::Stopped(message)));
+    }
+    Ok(None)
+}
+
 /// A push can arrive during failure cleanup or after its last write. Only the exact
 /// R of a promotion from the still-current P can supersede a later attempt on P.
 async fn recover_closed_promotion(
@@ -1307,7 +1348,13 @@ async fn recover_closed_promotion(
     {
         return Err(invalid("late promotion belongs to a different bump"));
     }
-    pass.rec.attempt = Some(a.clone());
+    let recovered = a.clone();
+    if let Some(stop) = check_recovery_public(pass, remotes, &recovered, &main).await? {
+        return Ok(Some(stop));
+    }
+    // The confirmation write must bind this tick even if we crash just after closing R.
+    pass.remember_tick(Some(recovered.id.clone()));
+    pass.rec.attempt = Some(recovered);
     if let Some(stop) = pass.confirm_promotion(Some(&main)).await? {
         return Ok(Some(stop));
     }

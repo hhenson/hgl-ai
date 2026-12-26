@@ -565,6 +565,22 @@ impl Harness {
         self.pass_as("release-test").await
     }
 
+    async fn scheduled(
+        &self,
+        tick: super::super::schedule::ScheduledTick<'_>,
+    ) -> Result<PassOutcome> {
+        super::super::promote::pass_with_tick(
+            &self.fork_port,
+            &self.public_port,
+            &self.api,
+            &self.store,
+            &self.alerts,
+            &self.pass_opts("scheduled-release"),
+            Some(tick),
+        )
+        .await
+    }
+
     async fn record(&self) -> ReleaseBackRecord {
         self.store
             .load_record("alpha")
@@ -588,6 +604,16 @@ impl Harness {
         assert!(err.to_string().contains("scripted crash"), "{err}");
         assert_eq!(self.attempt().await.2, AttemptState::Promoting);
         assert_eq!(self.public_main(), self.p, "the update was not sent");
+        (id, r)
+    }
+
+    async fn close_failed_promotion(&self) -> (String, String) {
+        let (id, r) = self.stop_after_promoting_saved().await;
+        self.api.rerun(Some("failure"));
+        assert!(matches!(
+            self.pass().await.unwrap(),
+            PassOutcome::Failed { .. }
+        ));
         (id, r)
     }
 
@@ -627,6 +653,13 @@ impl Harness {
 
     fn fork_public(&self) -> Option<String> {
         ref_of(&self.fork, "refs/heads/public")
+    }
+
+    fn set_fork_public(&self, from: &str, to: &str) {
+        run_git(
+            &self.fork.bare,
+            &["update-ref", "refs/heads/public", to, from],
+        );
     }
 
     fn candidate(&self, attempt: &str) -> Option<String> {
@@ -914,14 +947,88 @@ async fn promoting_recovers_arrival_during_alert_even_after_failed_closure() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
-async fn promoting_late_arrival_must_match_a_closed_promotion_from_the_current_base() {
+async fn promoting_late_recovery_binds_the_tick_before_closing() {
+    use super::super::schedule::ScheduledTick;
+    use hgl_ai_bus::ScriptedClock;
+
+    let h = Harness::new();
+    let (_, r) = h.close_failed_promotion().await;
+    h.move_main(r.clone())();
+    let now = h.advance(1);
+    let clock = ScriptedClock::new(now.timestamp());
+    let tick = ScheduledTick::scripted("recover", now, &clock);
+    // Confirm, move public, delete candidate, queue replies, close. Stop before tick completion.
+    h.store.arm(5, true);
+    let err = h.scheduled(tick).await.unwrap_err();
+    assert!(err.to_string().contains("scripted crash"), "{err}");
+    let closed = h.record().await;
+    assert!(closed.attempt.is_none());
+    assert_eq!(closed.confirmed.unwrap().release_commit, r);
+
+    let (tip, _) = h.fork.merge_feature(
+        "feat-2",
+        &[("next.txt", "later\n", "later change")],
+        "Merge pull request #2 from feat-2",
+    );
+    let replay = h.scheduled(tick).await.unwrap();
+    assert!(matches!(replay, PassOutcome::Nothing(_)), "{replay:?}");
+    assert!(h.record().await.attempt.is_none());
+    let later = h.advance(1);
+    clock.set(later.timestamp());
+    let next = ScheduledTick::scripted("next", later, &clock);
+    assert!(matches!(
+        h.scheduled(next).await.unwrap(),
+        PassOutcome::Waiting(_)
+    ));
+    assert_eq!(h.record().await.attempt.unwrap().fork_commit, tip);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_late_recovery_keeps_a_newer_tick_marker() {
+    use super::super::schedule::ScheduledTick;
+    use hgl_ai_bus::ScriptedClock;
+
+    let h = Harness::new();
+    let (_, r) = h.close_failed_promotion().await;
+    let now = h.advance(1);
+    let clock = ScriptedClock::new(now.timestamp());
+    let older = ScheduledTick::scripted("older", fixed_time(), &clock);
+    let newer = ScheduledTick::scripted("newer", now, &clock);
+    assert!(matches!(
+        h.scheduled(newer).await.unwrap(),
+        PassOutcome::Waiting(_)
+    ));
+    let marker = h.record().await.scheduled_pass.unwrap();
+    h.move_main(r.clone())();
+    assert!(matches!(
+        h.scheduled(older).await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    let rec = h.record().await;
+    assert_eq!(rec.scheduled_pass.unwrap(), marker);
+    assert_eq!(rec.confirmed.unwrap().release_commit, r);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_arrived_update_waits_for_fork_public_repair() {
     let h = Harness::new();
     let (id, r) = h.stop_after_promoting_saved().await;
-    h.api.rerun(Some("failure"));
-    assert!(matches!(
-        h.pass().await.unwrap(),
-        PassOutcome::Failed { .. }
-    ));
+    h.move_main(r.clone())();
+    h.set_fork_public(&h.p, &h.m);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(h.attempt().await.2, AttemptState::Promoting);
+    assert!(h.record().await.confirmed.is_none());
+    h.set_fork_public(&h.m, &h.p);
+    h.assert_confirmed_once(id, r, 1).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_late_arrival_must_match_a_closed_promotion_from_the_current_base() {
+    let h = Harness::new();
+    let (id, r) = h.close_failed_promotion().await;
 
     // A different tip after closure must not be adopted.
     h.move_main(h.m.clone())();
@@ -937,14 +1044,27 @@ async fn promoting_late_arrival_must_match_a_closed_promotion_from_the_current_b
     );
     h.advance(24 * 60 + 1);
     assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
-    let (next, _, _) = h.attempt().await;
+    let (next, next_r, _) = h.attempt().await;
     assert_ne!(next, id);
+    let before = h.record().await;
+    let alerts = h.alerts.deliveries();
+    h.set_fork_public(&h.p, &h.m);
     h.move_main(r.clone())();
-    let out = h.pass().await.unwrap();
-    assert!(matches!(out, PassOutcome::Released { attempt, .. } if attempt == id));
-    assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
+    for _ in 0..2 {
+        assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+        let stopped = h.record().await;
+        assert_eq!(stopped.confirmed, before.confirmed);
+        assert_eq!(stopped.attempt, before.attempt);
+        assert_eq!(stopped.failures, before.failures);
+        assert_eq!(stopped.tag_handoffs, before.tag_handoffs);
+        assert_eq!(h.candidate(&next), Some(next_r.clone()));
+        assert_eq!(h.fork_public().as_deref(), Some(h.m.as_str()));
+        assert_eq!(h.public_main(), r);
+        assert_eq!(h.alerts.deliveries(), alerts + 1);
+    }
+    h.set_fork_public(&h.m, &h.p);
+    h.assert_confirmed_once(id, r, alerts + 1).await;
     assert_eq!(h.candidate(&next), None);
-    assert_eq!(h.api.posts.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(feature = "integration-tests")]
@@ -1349,24 +1469,14 @@ async fn squash_then_record_loss_then_full_through_the_candidate_path() {
     assert!(!h.public.is_ancestor(&h.m, &r1));
 
     // A fresh tick sees the unchanged, squashed tip and tells the operator how to repair it.
-    use super::super::{promote::pass_with_tick, schedule::ScheduledTick};
+    use super::super::schedule::ScheduledTick;
     use hgl_ai_bus::ScriptedClock;
 
     *h.history.lock().unwrap() = History::Full;
     let now = h.advance(1);
     let clock = ScriptedClock::new(now.timestamp());
     let tick = ScheduledTick::scripted("release-back-squash", now, &clock);
-    let outcome = pass_with_tick(
-        &h.fork_port,
-        &h.public_port,
-        &h.api,
-        &h.store,
-        &h.alerts,
-        &h.pass_opts("scheduled-release"),
-        Some(tick),
-    )
-    .await
-    .unwrap();
+    let outcome = h.scheduled(tick).await.unwrap();
     let PassOutcome::Stopped(reason) = outcome else {
         panic!("expected a repair notice, got {outcome:?}");
     };
