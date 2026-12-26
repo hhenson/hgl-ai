@@ -662,7 +662,7 @@ One unit for each vendor, one card.
 | `req.tester.run` | a bridge for roles with a task (not triage); deploy, for a rehearsal; the operator's command line |
 | `req.tester.again` | coordinator, by rule; deploy, for a run it waits for; a bridge for its controller role; the operator's command line |
 | `req.tester.log` | a bridge for its roles, the operator's command line |
-| `req.forge.write` | a bridge for a worker (new issue in its task's repository), for a control seat opening a layer-change task (new issue in the layer's repository), and for its triage role (new issue, comment, label or `close_issue` in the pass's repository); release; integration (new issue with no labels); the operator's command line (dependencies and `close_issue` too) |
+| `req.forge.write` | a bridge for a worker (new issue in its task's repository), for a control seat proposing a layer change (new issue in the layer's repository, or a comment on an existing open layer task when the architect processes workers' lines), and for its triage role (new issue, comment, label or `close_issue` in the pass's repository); release; integration (new issue with no labels); the operator's command line (dependencies and `close_issue` too) |
 | `req.forge.find` | a bridge for its roles, the operator's command line |
 | `req.forge.read` | release, the operator's command line |
 | `req.coordinator.review` | release |
