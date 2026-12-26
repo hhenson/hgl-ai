@@ -964,7 +964,15 @@ pub(crate) async fn prepare_send(
     from: Time,
     settings: &Settings,
 ) -> hub::Result<DigestSend> {
-    prepare_send_bounded(hub, item, from, settings, SUMMARY_BYTES, OVERFLOW_PART_BYTES).await
+    prepare_send_bounded(
+        hub,
+        item,
+        from,
+        settings,
+        SUMMARY_BYTES,
+        OVERFLOW_PART_BYTES,
+    )
+    .await
 }
 
 async fn prepare_send_bounded(
