@@ -1,0 +1,10 @@
+name = "watcher"
+job = "Looks for what is stuck and says so."
+platforms = ["linux-x86_64", "linux-arm64"]
+provides = ["evt.watcher.stall.v2"]
+consumes = [
+  "evt.scheduler.tick.v1", "doc.scheduler.heartbeat.v1", "doc.rules.v2",
+  "doc.state.task.v1", "doc.state.pr.v1", "doc.state.seat.v2",
+  "doc.state.host.v1", "doc.state.unit.v1",
+]
+commands = ["watcher"]

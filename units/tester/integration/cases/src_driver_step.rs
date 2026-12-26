@@ -857,22 +857,8 @@ fn a_failed_setup_reports_nothing_from_the_shared_pack() {
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn packed_steps_and_retries_share_only_declared_state() {
-    use crate::exec::{launch::Launcher, local::Local};
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let path = |name: &str| {
-        let p = root.join(name);
-        std::fs::create_dir_all(&p).unwrap();
-        p.display().to_string()
-    };
-    let ws = Workspace {
-        src: path("pack"),
-        build: path("out"),
-        tmp: path("scratch"),
-    };
-    path("pack/tests");
-    let program = root.join("pack/tests/check");
     let script = r#"#!/bin/sh
 set -eu
 meet() { # Both sides pass only once both have written.
@@ -904,10 +890,10 @@ flaky)
   ! mkdir "$MARK/flaky" 2>/dev/null ;;
 esac
 "#;
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mark = root.join("mark");
+    std::fs::create_dir(&mark).unwrap();
+    let (ws, exec) = packed_fixture(&root, script, &mark);
     std::fs::write(root.join("pack/input"), "packed\n").unwrap();
-    let mark = path("mark");
     // Held open here, so that neither side waits for the other to open it.
     let mut pipes = ["one", "two"].map(|name| {
         let pipe = root.join("mark").join(name);
@@ -932,24 +918,13 @@ esac
             "[[step]]\nname='{name}'\nrun='tests/check {name}'\nneeds=[{needs}]\n"
         ));
     }
-    let mut launcher = Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit);
-    launcher.marks.push(root.join("mark"));
-    let exec = Local {
-        launcher,
-        input_root: root.clone(),
-        inputs: Default::default(),
-        place: None,
-        sdk: Default::default(),
-        rustup_home: None,
-        states: Default::default(),
-    };
     let opts = Options {
         release: true,
         times: 1,
         keep_going: true,
         log_dir: root.clone(),
         env: vec![
-            ("MARK".into(), mark),
+            ("MARK".into(), mark.display().to_string()),
             ("HGL_AI_BUILD_DIR".into(), ws.build.clone()),
         ],
         ..Default::default()

@@ -1,7 +1,7 @@
 //! State reads the same events as the coordinator and can be behind. The task
 //! waits for its document then, and nothing waits for the task (#3559).
 use super::room::{assigned, end, label, roomy};
-use super::step::{assign, refusal, request, take};
+use super::step::{RETRY, assign, refusal, request, take, watched};
 use super::*;
 use hgl_ai_kit::Level;
 
@@ -191,56 +191,432 @@ async fn a_wake_whose_bind_is_refused_leaves_no_wait_and_the_task_to_the_next_ro
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    None,
+    OperatorSave,
+    OperatorWake,
+    Successive,
+    TimerSave,
+    TimerWake,
+    TwoTimers,
+}
+
 /// The wake comes once, and does nothing while the operator's step is open.
 #[tokio::test]
 async fn a_wake_during_an_operators_step_comes_again_when_the_step_is_refused() {
-    let (mut p, unit, ctx, m, mut doc) = early().await;
+    for cut in [Cut::None, Cut::OperatorSave, Cut::TimerSave, Cut::TimerWake] {
+        refused_step(cut).await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_wake_does_not_reopen_the_same_refused_request() {
+    refused_step(Cut::OperatorWake).await;
+}
+
+#[tokio::test]
+async fn a_second_refusal_does_not_reopen_the_first_unanswered_request() {
+    refused_step(Cut::Successive).await;
+}
+
+#[tokio::test]
+async fn both_timer_refusals_are_parked_after_a_failed_wake() {
+    refused_step(Cut::TwoTimers).await;
+}
+
+async fn behind() -> (Player, UnitToml, Ctx, Value) {
+    let (p, unit, ctx, m, mut doc) = early().await;
     let folded = std::mem::replace(&mut doc["folded"], json!({"place":0,"id":"opened"}));
     written(&p, doc).await;
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
-    let binds = || {
-        let mut all: Vec<_> = p.hub.stored().iter().map(|s| s.decode().unwrap()).collect();
-        all.retain(|m| m.env.kind == "req.bridge.bind");
-        all
-    };
-    let ask = request("ov-1", 2385, assign());
-    let (outcome, ()) = tokio::join!(take(&ctx, &ask), async {
-        for n in 1..=3 {
-            p.hub.until(|_| binds().len() == n).await;
-            p.clock.set(binds()[n - 1].env.until.unwrap());
-        }
-    });
+    (p, unit, ctx, folded)
+}
+
+async fn miss(p: &Player, indices: std::ops::Range<usize>) {
+    for i in indices {
+        p.hub.until(|_| bind_requests(p).len() > i).await;
+        p.clock.set(bind_requests(p)[i].env.until.unwrap());
+    }
+}
+
+async fn unanswered(p: &Player, ctx: &Ctx, ask: &Message) -> Value {
+    let start = bind_requests(p).len();
+    let (outcome, ()) = tokio::join!(take(ctx, ask), miss(p, start..start + 3));
     let why = refusal(outcome);
     assert!(why.contains("no outcome after 3 tries"), "{why}");
-    let bind = binds().pop().unwrap().body;
+    bind_requests(p).pop().unwrap().body
+}
 
-    revise(&p, "state", TASK, |r| r["folded"] = folded).await;
-    let wake = woken(&p, &ctx).await;
-    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
-    assert_eq!(assigned(&p), Vec::<u64>::new());
+async fn catch_up(p: &Player, ctx: &Ctx, folded: Value) {
+    revise(p, "state", TASK, |r| r["folded"] = folded).await;
+    let wake = woken(p, ctx).await;
+    assert_eq!(dispatch().handle(ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(p), Vec::<u64>::new());
+}
 
-    // The bridge voided the open bind, and refuses the next request's too.
+async fn voided(p: &Player, bind: &Value) {
     let worker = &bind["worker"];
     let seat = json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],
         "bindings":[],"voided":[bind["number"]]});
     let bridge = p.connect("bridge.host-a");
     bridge.doc_create(IMPL_DOC, seat).await.unwrap();
+}
+
+async fn refused_step(cut: Cut) {
+    let (mut p, unit, ctx, folded) = behind().await;
+    let ask = request("ov-1", 2385, assign());
+    let bind = unanswered(&p, &ctx, &ask).await;
+    catch_up(&p, &ctx, folded).await;
+
+    // The bridge voided the open bind and refuses the retry.
+    voided(&p, &bind).await;
     let refused = Reply::refused("tree in use");
     p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
     let answering = p.answer_requests(&unit).await;
-    let ask = request("ov-2", 2385, assign());
-    assert_eq!(refusal(take(&ctx, &ask).await), "tree in use");
-    assert_eq!(assigned(&p), Vec::<u64>::new());
-    drop(answering);
-
     p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
-    let _answering = p.answer_requests(&unit).await;
+    let binds = || bind_requests(&p);
+    match cut {
+        Cut::None => (),
+        Cut::OperatorSave => p.hub.cut("doc.coordinator.pool", 0),
+        Cut::OperatorWake => p.hub.cut("evt.coordinator.decision", 0),
+        Cut::Successive => {
+            // Stop with ov-1 saved, before its wake or the kit's record.
+            let saved = p.hub.gate("wrote:doc.coordinator.pool");
+            tokio::select! {
+                _ = saved.reached() => (),
+                _ = take(&ctx, &ask) => panic!("the first request finished"),
+            }
+            assert_eq!(wakes(&p).len(), 1);
+        }
+        Cut::TimerSave | Cut::TimerWake | Cut::TwoTimers => {
+            p.clock.advance(RETRY);
+            let timer = watched(&p, &ctx, 1).await.remove(0);
+            let point = if matches!(cut, Cut::TimerSave) {
+                "doc.coordinator.pool"
+            } else {
+                "evt.coordinator.decision"
+            };
+            p.hub.cut(point, 0);
+            assert_eq!(dispatch().handle(&ctx, &timer).await, Handled::Done);
+            // Nothing can consume the renewal before the refusal is durable.
+            assert_eq!(wakes(&p).len(), 1, "{cut:?}");
+            if matches!(cut, Cut::TwoTimers) {
+                drop(answering);
+                return second_timer(&p, &unit, &ctx, timer).await;
+            }
+        }
+    }
+    let ready = if matches!(cut, Cut::OperatorWake) {
+        // Resume ov-1 itself. From the moment its refusal is saved, the
+        // bridge would accept a fresh bind, including on the internal retry.
+        let saved = p.hub.gate("wrote:doc.coordinator.pool");
+        let (result, ready) = tokio::join!(take(&ctx, &ask), async {
+            saved.reached().await;
+            drop(answering);
+            let ready = p.answer_requests(&unit).await;
+            saved.open();
+            ready
+        });
+        assert_eq!(refusal(result), "tree in use");
+        assert_eq!(binds().len(), 4);
+        assert!(binds().iter().all(|m| m.body["number"] == bind["number"]));
+        ready
+    } else {
+        // A distinct request recovers ov-1 or its missing wake, then tries
+        // its own bind before the next timer.
+        let next = request("ov-2", 2385, assign());
+        assert_eq!(refusal(take(&ctx, &next).await), "tree in use");
+        assert_ne!(binds().last().unwrap().body["step"], bind["step"]);
+        drop(answering);
+        p.answer_requests(&unit).await
+    };
+    // Even after a later refusal, replay while the bridge would accept
+    // must give the original answer without asking for another binding.
+    let before = binds().len();
+    assert_eq!(refusal(take(&ctx, &ask).await), "tree in use");
+    assert_eq!(binds().len(), before, "{cut:?}");
+    let original = binds()
+        .into_iter()
+        .filter(|m| m.body["step"] == bind["step"]);
+    let retried = matches!(cut, Cut::OperatorSave | Cut::TimerSave);
+    assert_eq!(original.count(), 4 + usize::from(retried), "{cut:?}");
+    assert_eq!(assigned(&p), Vec::<u64>::new());
+    let found = wakes(&p);
+    assert_eq!(found.len(), 2, "{cut:?}");
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &found[1]).await, Handled::Done);
+        assert_eq!(assigned(&p), [2385], "{cut:?}");
+    }
+    assert_eq!(wakes(&p).len(), 2);
+    assert_ne!(binds().last().unwrap().body["step"], bind["step"]);
+    assert!(ready.findings().is_empty());
+    assert_eq!(waits(&ctx).await, json!([]));
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+async fn refuse(p: &Player, bind: &Message) {
+    let reply = Reply::refused("tree in use").body(&bind.env.id);
+    p.connect("bridge.host-a")
+        .answer(bind, reply)
+        .await
+        .unwrap();
+}
+
+async fn listed_steps(ctx: &Ctx) -> Value {
+    let doc = ctx
+        .hub
+        .doc_get("doc.coordinator.steps")
+        .await
+        .unwrap()
+        .unwrap();
+    doc.value["asks"].clone()
+}
+
+#[tokio::test]
+async fn a_timer_left_before_the_step_was_saved_can_still_be_retired() {
+    let (p, _, ctx, _) = behind().await;
+    let first = request("ov-1", 2385, assign());
+    let saving = p.hub.gate("put:doc.coordinator.pool");
+    tokio::select! {
+        _ = saving.reached() => (),
+        _ = take(&ctx, &first) => panic!("step completed before the save"),
+    }
+    assert_eq!(listed_steps(&ctx).await[0]["issue"], 2385);
+    p.clock.advance(RETRY);
+    let timer = watched(&p, &ctx, 1).await.remove(0);
+    assert_eq!(dispatch().handle(&ctx, &timer).await, Handled::Done);
+    assert_eq!(listed_steps(&ctx).await, json!([]));
+    assert!(bind_requests(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_stale_refusal_cannot_cancel_the_next_steps_only_retry() {
+    // Hold ov-1 on replay, just after saving completion, or during the
+    // list write itself so that cleanup has to retry a conflicting write.
+    for (point, replay) in [
+        ("get:doc.coordinator.override.ov-1", true),
+        ("wrote:doc.coordinator.pool", false),
+        ("put:doc.coordinator.steps", false),
+    ] {
+        let (p, unit, ctx, folded) = behind().await;
+        let first = request("ov-1", 2385, assign());
+        let bind = unanswered(&p, &ctx, &first).await;
+        catch_up(&p, &ctx, folded).await;
+        voided(&p, &bind).await;
+        let complete = async || {
+            let (outcome, ()) = tokio::join!(take(&ctx, &first), async {
+                p.hub.until(|_| bind_requests(&p).len() == 4).await;
+                refuse(&p, &bind_requests(&p)[3]).await;
+            });
+            outcome
+        };
+        if replay {
+            assert_eq!(refusal(complete().await), "tree in use");
+        }
+        let gate = p.hub.gate(point);
+        let slow = async {
+            if replay {
+                take(&ctx, &first).await
+            } else {
+                complete().await
+            }
+        };
+        let (outcome, next) = tokio::join!(slow, async {
+            gate.reached().await;
+            let next = unanswered(&p, &ctx, &request("ov-2", 2385, assign())).await;
+            gate.open();
+            next
+        });
+        assert_eq!(refusal(outcome), "tree in use", "{point}");
+        assert_eq!(next["number"], 2);
+        let listed = listed_steps(&ctx).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{point}");
+        assert_eq!(listed[0]["issue"], 2385);
+        assert_eq!(listed[0]["unanswered"], true);
+        assert!(assigned(&p).is_empty());
+        assert_eq!(bind_requests(&p).len(), 7);
+
+        // No other event comes to the task. Its timer alone retries ov-2.
+        let ready = p.answer_requests(&unit).await;
+        p.clock.advance(RETRY);
+        let timer = watched(&p, &ctx, 1).await.remove(0);
+        assert_eq!(dispatch().handle(&ctx, &timer).await, Handled::Done);
+        let binds = bind_requests(&p);
+        assert_eq!(binds.len(), 8, "{point}");
+        assert_eq!(binds[7].body["step"], next["step"]);
+        assert_eq!(binds[7].body["number"], next["number"]);
+        assert_eq!(assigned(&p), [2385]);
+        assert_eq!(listed_steps(&ctx).await, json!([]));
+        assert!(ready.findings().is_empty());
+    }
+}
+
+async fn second_timer(p: &Player, unit: &UnitToml, ctx: &Ctx, first: Message) {
+    let next = unanswered(p, ctx, &request("ov-2", 2385, assign())).await;
+    assert_eq!(next["number"], 2);
+    let recovered = wakes(p);
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(dispatch().handle(ctx, &recovered[1]).await, Handled::Done);
+    assert!(assigned(p).is_empty());
+    revise(p, "bridge.host-a", IMPL_DOC, |seat| {
+        seat["voided"] = json!([1, 2]);
+    })
+    .await;
+    p.clock.advance(RETRY);
+    let second = watched(p, ctx, 2).await.remove(1);
+    let before = bind_requests(p).len();
+    let d = dispatch();
+    let (result, ready) = tokio::join!(d.handle(ctx, &second), async {
+        p.hub.until(|_| bind_requests(p).len() > before).await;
+        let retry = bind_requests(p).remove(before);
+        assert_eq!(retry.body["step"], next["step"]);
+        // The fixture also sees manually answered requests. Only let it
+        // accept binds once the timer's refusal has been saved.
+        let saved = p.hub.gate("wrote:doc.coordinator.pool");
+        refuse(p, &retry).await;
+        saved.reached().await;
+        let ready = p.answer_requests(unit).await;
+        saved.open();
+        ready
+    });
+    assert_eq!(result, Handled::Done);
+    let found = wakes(p);
+    assert_eq!(found.len(), 3);
+    assert_eq!(dispatch().handle(ctx, &found[2]).await, Handled::Done);
+    assert_eq!(assigned(p), [2385]);
+    let events = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let parks: Vec<_> = events
+        .filter(|m| m.body["reason"] == "bind refused: tree in use")
+        .map(|m| m.body["trigger"].as_u64().unwrap())
+        .collect();
+    assert_eq!(parks, [first.place.seq, second.place.seq]);
+    assert!(ready.findings().is_empty());
+}
+
+/// Serve overrides through the kit. Deliver the wakes separately.
+async fn overrides(ctx: &Ctx) -> hgl_ai_kit::Running {
+    let now = ctx.hub.clock().now();
+    Service::new("coordinator", "v1", ctx.hub.clone())
+        .boot(now, None)
+        .started(now)
+        .ways(&["step"])
+        .override_versions(&[2])
+        .start(dispatch())
+        .await
+        .unwrap()
+}
+
+async fn ask_first(p: &Player, ctx: &Ctx) -> Reply {
+    let operator = p.connect("operator");
+    let body = request("ov-1", 2385, assign()).body;
+    let draft = Draft::new("req.coordinator.override", body).v(2).id("ov-1");
+    let until = ctx.hub.clock().now() + RETRY;
+    let reply = operator.request(draft, until).await.unwrap();
+    let hgl_ai_kit::Answer::Reply(m) = reply else {
+        panic!("no answer")
+    };
+    Reply::of(&m.body).unwrap().1
+}
+
+#[tokio::test]
+async fn an_overlapping_delivery_cannot_bind_after_a_recorded_refusal_was_pruned() {
+    let (mut p, unit, ctx, folded) = behind().await;
+    let first = request("ov-1", 2385, assign());
+    let claim = json!({"request":"ov-1", "by":"operator", "way":"step",
+        "env":first.env.fixed(), "body":first.body, "event":"ov-1-event"});
+    ctx.hub
+        .doc_create("doc.coordinator.override-claim.ov-1", claim)
+        .await
+        .unwrap();
+    let bind = unanswered(&p, &ctx, &first).await;
+    catch_up(&p, &ctx, folded).await;
+    voided(&p, &bind).await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let refusing = p.answer_requests(&unit).await;
+    let why = refusal(take(&ctx, &first).await);
+    assert_eq!(why, "tree in use");
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+
+    // The other delivery read the claim and no record. The first kit
+    // writes its answer, then ov-2 retires it from the row.
+    let running = overrides(&ctx).await;
+    let read = p.hub.gate("get:doc.coordinator.override.ov-1");
+    let (reply, ready) = tokio::join!(ask_first(&p, &ctx), async {
+        read.reached().await;
+        let record = json!({"request":"ov-1", "by":"operator", "way":"step",
+            "item":first.body["item"], "reason":first.body["reason"],
+            "outcome":"refused", "refusal":why});
+        ctx.hub
+            .doc_create("doc.coordinator.override.ov-1", record)
+            .await
+            .unwrap();
+        let next = request("ov-2", 2385, assign());
+        assert_eq!(refusal(take(&ctx, &next).await), "tree in use");
+        let pool = ctx
+            .hub
+            .doc_get("doc.coordinator.pool")
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = &pool.value["row"]["refused_binds"];
+        assert!(saved.get("ov-1").is_none());
+        assert_eq!(saved["ov-2"], "tree in use");
+        assert_eq!(bind_requests(&p).len(), 5);
+        drop(refusing);
+        let ready = p.answer_requests(&unit).await;
+        read.open();
+        ready
+    });
+    running.stop().await.unwrap();
+    assert_eq!(reply, Reply::refused(why).repeated());
+    assert_eq!(bind_requests(&p).len(), 5);
+    assert!(assigned(&p).is_empty());
+    assert!(ready.findings().is_empty());
+}
+
+#[tokio::test]
+async fn the_kit_records_a_last_try_refusal_even_when_the_wake_fails() {
+    let (p, unit, ctx, folded) = behind().await;
+    let mut running = overrides(&ctx).await;
+    let (answer, ()) = tokio::join!(ask_first(&p, &ctx), async {
+        p.hub.until(|_| !bind_requests(&p).is_empty()).await;
+        catch_up(&p, &ctx, folded).await;
+        miss(&p, 0..2).await;
+        p.hub.until(|_| bind_requests(&p).len() == 3).await;
+        let third = bind_requests(&p).remove(2);
+        voided(&p, &third.body).await;
+        p.hub.cut("evt.coordinator.decision", 0);
+        refuse(&p, &third).await;
+    });
+    let record = ctx
+        .hub
+        .doc_get("doc.coordinator.override.ov-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.value["outcome"], "refused");
+    assert_eq!(record.value["refusal"], "tree in use");
+    assert_eq!(answer, Reply::refused("tree in use"));
+    running.wait(|s| !s.settled.is_empty()).await;
+    assert_eq!(ask_first(&p, &ctx).await, answer.repeated());
+    running.stop().await.unwrap();
+    assert_eq!(bind_requests(&p).len(), 3);
+    assert!(assigned(&p).is_empty());
+    assert_eq!(wakes(&p).len(), 1);
+
+    let ready = p.answer_requests(&unit).await;
+    p.clock.advance(RETRY);
+    let timer = watched(&p, &ctx, 1).await.remove(0);
+    assert_eq!(dispatch().handle(&ctx, &timer).await, Handled::Done);
     let found = wakes(&p);
     assert_eq!(found.len(), 2);
     assert_eq!(dispatch().handle(&ctx, &found[1]).await, Handled::Done);
     assert_eq!(assigned(&p), [2385]);
-    assert_eq!(waits(&ctx).await, json!([]));
-    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    assert_eq!(wakes(&p).len(), 2);
+    assert!(ready.findings().is_empty());
 }
 
 #[tokio::test]
