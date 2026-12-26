@@ -560,7 +560,7 @@ async fn an_end_that_a_repair_wrote_is_stated_before_the_note_goes() {
     w.roles.pipes_reply(1);
     let running = w.start().await;
     let long = w.h.send_task("long").await;
-    let reply = w.roles.replied(1).await;
+    let reply = w.roles.replied(&w.h.p.hub, 1).await;
     assert!(reply["accepted"].is_object(), "{reply}");
     let good = w.h.doc(TOPIC).await;
     w.amend(PLAYED_HOST, TOPIC, |d| d["asks"] = malformed())
@@ -607,7 +607,7 @@ async fn a_topics_result_waits_for_its_document_and_its_control_seat_does_not() 
     let running = w.start().await;
     let long = w.h.send_task("long").await;
     // Its preparation is accepted, and it waits for a decision.
-    let reply = w.roles.replied(1).await;
+    let reply = w.roles.replied(&w.h.p.hub, 1).await;
     assert!(reply["accepted"].is_object(), "{reply}");
     let good = w.h.doc(TOPIC).await;
     w.amend(PLAYED_HOST, TOPIC, |d| {

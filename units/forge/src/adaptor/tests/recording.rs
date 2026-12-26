@@ -33,6 +33,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         writes: write::Writes::new(WriteFigures::default(), crate::http::TIMEOUT_S, None),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
+        comparison: Comparison::new(ComparisonFigures::default(), None),
         turns: Default::default(),
         claims: Default::default(),
         queues: Default::default(),

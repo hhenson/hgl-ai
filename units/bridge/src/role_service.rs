@@ -60,7 +60,73 @@ impl TurnOut {
             said: Default::default(),
         }
     }
+
+    /// The end of a turn that gave no result. Of the errors only that of a command that
+    /// did not start is stated: another can quote what the command said.
+    pub fn crashed(error: &anyhow::Error) -> Self {
+        let mut out = Self::failed("crashed");
+        if let Some(why) = error.downcast_ref::<NotStarted>() {
+            let why: String = why.to_string().chars().take(512).collect();
+            out.diagnostics.insert("error".into(), json!(why));
+        }
+        out
+    }
 }
+
+/// This host could not start the command of a turn: it has no process, descriptor or
+/// room left for it, or the program is not there.
+#[derive(Debug)]
+struct NotStarted {
+    step: &'static str,
+    error: std::io::Error,
+}
+
+impl NotStarted {
+    fn new(step: &'static str, error: std::io::Error) -> Self {
+        Self { step, error }
+    }
+}
+
+/// The OS error code of `error`, following wrapped I/O errors such as `tempfile`'s path
+/// wrapper, so no local directory path enters the published event.
+fn os_error_code(error: &std::io::Error) -> Option<i32> {
+    if let Some(code) = error.raw_os_error() {
+        return Some(code);
+    }
+    let first = error.get_ref()?;
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(first);
+    while let Some(inner) = current {
+        if let Some(io) = inner.downcast_ref::<std::io::Error>()
+            && let Some(code) = os_error_code(io)
+        {
+            return Some(code);
+        }
+        current = inner.source();
+    }
+    None
+}
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(code) = os_error_code(&self.error) {
+            let plain = std::io::Error::from_raw_os_error(code);
+            write!(
+                f,
+                "the turn's command did not start ({}): {plain}",
+                self.step
+            )
+        } else {
+            write!(
+                f,
+                "the turn's command did not start ({}): {}",
+                self.step,
+                self.error.kind()
+            )
+        }
+    }
+}
+
+impl std::error::Error for NotStarted {}
 
 pub(super) async fn turn(
     program: PathBuf,
@@ -68,7 +134,9 @@ pub(super) async fn turn(
     handler: Handler,
     rx: mpsc::Receiver<Value>,
 ) -> Result<TurnOut> {
-    let endpoint = Endpoint::bind().await?;
+    let endpoint = Endpoint::bind()
+        .await
+        .map_err(|e| NotStarted::new("endpoint", e))?;
     let (stop, stopped) = watch::channel(false);
     let run = async {
         let result = run_command(program, &job, &endpoint, &handler, rx).await;
@@ -283,8 +351,9 @@ async fn run_command(
     } else {
         &["--json"]
     };
-    let file = tempfile::NamedTempFile::new()?;
-    serde_json::to_writer(file.as_file(), &job.request)?;
+    let file = tempfile::NamedTempFile::new().map_err(|e| NotStarted::new("request file", e))?;
+    serde_json::to_writer(file.as_file(), &job.request)
+        .map_err(|e| NotStarted::new("write request", e.into()))?;
     let mut child = Command::new(program)
         .args(["turn", "--request"])
         .arg(file.path())
@@ -295,7 +364,8 @@ async fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()?;
+        .spawn()
+        .map_err(|e| NotStarted::new("spawn", e))?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap().take(4 * 1024 * 1024 + 1));
     let mut line = Vec::new();
@@ -483,5 +553,61 @@ mod tests {
         write_control(&mut input, &json!({"decision":{"action":"end"}}))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn a_start_failure_keeps_the_step_and_os_error_without_local_paths() {
+        #[derive(Debug)]
+        struct WithPath {
+            path: String,
+            inner: std::io::Error,
+        }
+        impl std::fmt::Display for WithPath {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{} at path {}", self.inner, self.path)
+            }
+        }
+        impl std::error::Error for WithPath {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.inner)
+            }
+        }
+        let secret = ["/", "var", "/host-secret/req.tmp"].concat();
+        let wrapped = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            WithPath {
+                path: secret.clone(),
+                inner: std::io::Error::from_raw_os_error(libc::EACCES),
+            },
+        );
+        let err: anyhow::Error = NotStarted::new("request file", wrapped).into();
+        let out = TurnOut::crashed(&err);
+        let text = out.diagnostics["error"].as_str().unwrap();
+        assert!(
+            text.starts_with("the turn's command did not start"),
+            "{text}"
+        );
+        assert!(text.contains("request file"), "{text}");
+        assert!(
+            text.contains(&format!("os error {}", libc::EACCES)),
+            "{text}"
+        );
+        assert!(!text.contains(&secret), "{text}");
+
+        // Without an OS error code, the step and error kind stay and the path does not.
+        let plain = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("cannot create {secret}"),
+        );
+        let err: anyhow::Error = NotStarted::new("request file", plain).into();
+        let out = TurnOut::crashed(&err);
+        let text = out.diagnostics["error"].as_str().unwrap();
+        assert!(
+            text.starts_with("the turn's command did not start"),
+            "{text}"
+        );
+        assert!(text.contains("request file"), "{text}");
+        assert!(text.contains("permission denied"), "{text}");
+        assert!(!text.contains(&secret), "{text}");
     }
 }

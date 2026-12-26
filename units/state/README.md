@@ -5,17 +5,56 @@ task transitions. Run the service with `serve` and the kit's `[state.hub]`
 settings. Read the fleet with `hgl-ai status`, a timeline with
 `hgl-ai status REPO#N`, or a document with `hgl-ai state get KEY`.
 The key may omit `doc.state.`. Use `--json` for structured output.
-`hgl-ai status --repo REPO --state STATE` lists only the tasks of that repository
-and in that state, such as `WAITING`. Each option also works alone. Hosts,
-seats, set-aside messages and overrides are always all shown.
+`hgl-ai state list KIND [--prefix PREFIX] [--limit N | --count]` prints the keys of one kind, one a
+line, as `state get` takes them. KIND is `host`, `seat`, `unit`, `task`, `pr`,
+`timeline`, `thread`, `usual` or `day`. PREFIX is the start of what follows the
+kind in the key: `state list pr --prefix hgl-ai.` lists the pull requests of one
+repository. With `--json` it is an array of `key`, `revision` and `value`, which
+can be large for `thread` and `timeline`. Withdrawn documents and expired
+timelines are left out. A document in several parts is listed once, and `parts`
+in its value counts them.
+`--limit N` gives at most N documents of those that are listed, N being one or
+more. `--count` gives only how many there are, and with `--json` an object of
+`kind`, `prefix` (empty without `--prefix`) and `count`. The two do not go
+together.
+`hgl-ai status [--repo REPO] [--state STATE] [--for WAIT] [--limit N]` lists
+only the matching tasks, in priority order: `--repo` by repository, `--state`
+by state such as `WAITING`, `--for` by `state.for` wait cause such as `owner`,
+and `--limit` caps the returned task rows to a positive count after ordering.
+Each option works alone or together. Hosts, seats, set-aside messages and
+overrides are always all shown.
+`hgl-ai status day [YYYY-MM-DD]` reads `doc.state.day.<date>` (defaulting to
+today in UTC on the hub clock) and renders its summary lines; with `--json` it
+returns the masked day document.
+`hgl-ai status usual [REPO]` reads `doc.state.usual.<repo>` (or every
+`doc.state.usual.*` when `REPO` is omitted) and renders usual durations per
+step and unit; with `--json` it returns the masked document for one repository
+or an array of documents across repositories.
+`hgl-ai status hosts [--host HOST]` reads `doc.state.host.*` (or the single
+`doc.state.host.<host>` when `--host` is given) and renders each host's power,
+current-boot drain/upgrade state, active/live seats (excluding cleared and
+released workers), memory, free disk (`unknown` when unmeasured), update stamp
+and unreadable document count (including unreadable seats affecting load); with
+`--json` it returns `hosts`, `unreadable` and `errors` with secrets masked.
+`hgl-ai status seats [--host HOST] [--role ROLE]` reads `doc.state.seat.*`,
+filtering by host and/or role, and renders each seat's host, role,
+runtime/model, state, active turn, wait/hold and unreadable document count;
+with `--json` it returns `seats`, `unreadable` and `errors` with secrets masked.
 `status REPO#N` begins with a line on the task: its state, pull request, landing
 and what it has cost so far, as usage stated it: the tokens, and the amount where
 one is known. With `--json` the rows stay a list without that line; the figure is
 `cost` in `hgl-ai state get task.REPO.N`.
 Status lists set-aside message IDs and places without their bodies.
 JSON output masks secrets and otherwise keeps every value whole.
-In a control seat's turn a command goes by the turn's relay and reads no host
-file (hgl-ai#3672). The bridge refuses `state override` there.
+`hgl-ai state health [--json]` (or `hgl-ai-state health [--json]`) runs offline
+diagnostic checks without connecting to the hub: `settings` verifies `[state.hub]`
+in the host file, `credential` verifies that its credential file exists and is
+readable, and `schemas` verifies that the built-in contract schemas compile cleanly.
+With `--json` it emits `health.v1` JSON. `hgl-ai state health` refuses extra
+arguments and `--request` with a usage error.
+In a control seat's turn hub commands go by the turn's relay and read no host
+file (hgl-ai#3672), while `state health` always runs offline against the local
+host file. The bridge refuses `state override` there.
 
 `hgl-ai state override rebuild KEY --reason "..." [--thread ID] [--id ID]`
 folds one document again, or a whole thread or timeline ("Recovery and limits",
@@ -115,8 +154,8 @@ backlog or a replay gives the same figures. Past 512 KiB the rows of units whose
 last duration is the oldest are left out first, and of those that one event gave,
 the first by step and unit name. A row left out is kept, and a new duration makes
 it one of the newest. The rows over all tasks always stay. Read it with
-`hgl-ai state get usual.REPO`. `override.state` does not take this key for
-`rebuild`: a full read folds it again.
+`hgl-ai status usual [REPO]` or `hgl-ai state get usual.REPO`. `override.state`
+does not take this key for `rebuild`: a full read folds it again.
 
 `doc.state.day.<YYYY-MM-DD>` has one line for each release, landing, deploy and
 changed rule of a day in UTC, by the time at which the hub took the event
@@ -126,7 +165,7 @@ title, else the pull request's number. A version of a unit has one line a day:
 line when it takes another version, and comes back when that one is rolled back.
 The text says where it was rolled, and gives each roll-back with its reason. A change of several rules has a line for each key. At 2,000 lines or
 512 KiB the oldest landings are left out first, then the oldest other lines.
-Read it with `hgl-ai state get day.2026-12-22`.
+Read it with `hgl-ai status day [YYYY-MM-DD]` or `hgl-ai state get day.2026-12-22`.
 A day that began more than 14 days ago is left as it is: a rebuild refuses it
 and says why, and a full read does not write it again. Only a missing document, or
 a later event of that day, is still written. `override.state` does not take a

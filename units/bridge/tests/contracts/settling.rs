@@ -328,15 +328,13 @@ async fn a_repair_of_refused_paths_alone_starts_at_the_head_before_them() {
     assert_eq!(doc["turn"]["start"]["start_head"], H1);
     assert!(w.turns("round-end-done").is_empty());
     let turn = doc["turn"]["id"].clone();
-    w.h.p
-        .hub
-        .until(|hub| {
-            messages(hub, "evt.bridge.turn")
-                .iter()
-                .any(|t| t.body["id"] == turn)
-        })
-        .await;
-    assert!(w.roles.replied(4).await["accepted"].is_object());
+    w.h.until(|hub| {
+        messages(hub, "evt.bridge.turn")
+            .iter()
+            .any(|t| t.body["id"] == turn)
+    })
+    .await;
+    assert!(w.roles.replied(&w.h.p.hub, 4).await["accepted"].is_object());
     w.end_turn(&turn).await;
     w.h.ack(&next).await;
     let done = w.turns("round-end-done");

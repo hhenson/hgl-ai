@@ -4,13 +4,13 @@ use super::*;
 
 pub(crate) struct MissingStart {
     pub msg: Option<Message>,
-    start: Option<Value>,
+    start: Option<Message>,
     ended: Value,
     notice_published: bool,
     seq: Option<u64>,
 }
 
-async fn retained(bus: &Bus, kind: &str, versions: &[u32], id: &str) -> Result<Option<Value>> {
+async fn retained(bus: &Bus, kind: &str, versions: &[u32], id: &str) -> Result<Option<Message>> {
     let Some(event) = bus.hub.fetch(id).await? else {
         return Ok(None);
     };
@@ -22,7 +22,7 @@ async fn retained(bus: &Bus, kind: &str, versions: &[u32], id: &str) -> Result<O
         "foreign recovery event"
     );
     bus.check(&format!("{kind}.v{}", event.env.v), &event.body)?;
-    Ok(Some(event.body))
+    Ok(Some(event))
 }
 
 // Do not guess between conflicting facts. An omitted optional field can
@@ -70,7 +70,7 @@ impl MissingStart {
         let mut ended = json!({"seat":seat,"note":note,"state":"ended","end":"turn","turn":id});
         merge(&mut ended, turn, "task")?;
         if let Some(start) = &start {
-            merge(&mut ended, start, "task")?;
+            merge(&mut ended, &start.body, "task")?;
         }
         let mut seq = admission["seq"].as_u64().filter(|s| *s > 0);
         if let Some(msg) = &msg {
@@ -85,7 +85,9 @@ impl MissingStart {
         }
         let taken = if msg.is_none() && turn.get("notice").is_none() {
             let name = seat["name"].as_str().context("missing control seat")?;
-            retained(bus, "evt.bridge.note", &[1], &taken_id(name, note)).await?
+            retained(bus, "evt.bridge.note", &[1], &taken_id(name, note))
+                .await?
+                .map(|e| e.body)
         } else {
             None
         };
@@ -106,12 +108,12 @@ impl MissingStart {
             seq,
         };
         plan.check_note_task()?;
-        if let Some(body) = published {
-            plan.accept_notice(&body)?;
+        if let Some(event) = published {
+            plan.accept_notice(&event.body)?;
         }
         bus.check("evt.bridge.note.v1", &plan.ended)?;
-        if let Some(body) = &plan.start {
-            plan.check_start(turn, body)?;
+        if let Some(event) = &plan.start {
+            plan.check_start(turn, &event.body)?;
         }
         Ok(plan)
     }
@@ -191,14 +193,19 @@ impl MissingStart {
                 let winner = retained(bus, "evt.bridge.note", &[1], &key)
                     .await?
                     .context("missing duplicate notice")?;
-                self.accept_notice(&winner)?;
+                self.accept_notice(&winner.body)?;
                 if let Some(start) = &self.start {
-                    self.check_start(turn, start)?;
+                    self.check_start(turn, &start.body)?;
                 }
             }
         }
         if let Some(start) = &self.start {
-            return Ok(start.clone());
+            if turn.get("about").is_none()
+                && let Some(about) = turn_about(start, &start.body["task"])
+            {
+                turn["about"] = json!(about);
+            }
+            return Ok(start.body.clone());
         }
         merge(turn, &self.ended, "task")?;
         let id = turn["id"].as_str().context("missing turn id")?;
@@ -217,11 +224,20 @@ impl MissingStart {
             body
         };
         bus.check("evt.bridge.turn.v3", &start)?;
-        let receipt = bus
-            .hub
-            .publish(Draft::new("evt.bridge.turn", start.clone()).v(3).id(id))
-            .await?;
+        let msg = self.msg.as_ref();
+        let about = match stored_about(turn)? {
+            Some(about) => Some(about),
+            None => msg.and_then(|m| turn_about(m, &turn["task"])),
+        };
+        let mut draft = Draft::new("evt.bridge.turn", start.clone()).v(3).id(id);
+        if let Some(about) = &about {
+            draft = draft.about(about.clone());
+        }
+        let receipt = bus.hub.publish(draft).await?;
         if !receipt.duplicate {
+            if let Some(about) = about {
+                turn["about"] = json!(about);
+            }
             return Ok(start);
         }
         // A delayed publish from the old holder won. Use its binding for the end.
@@ -229,9 +245,14 @@ impl MissingStart {
             .await?
             .context("missing duplicate start")?;
         if self.msg.is_none() {
-            merge(&mut self.ended, &winner, "task")?;
+            merge(&mut self.ended, &winner.body, "task")?;
         }
-        self.check_start(turn, &winner)?;
-        Ok(winner)
+        self.check_start(turn, &winner.body)?;
+        if turn.get("about").is_none()
+            && let Some(about) = turn_about(&winner, &winner.body["task"])
+        {
+            turn["about"] = json!(about);
+        }
+        Ok(winner.body)
     }
 }

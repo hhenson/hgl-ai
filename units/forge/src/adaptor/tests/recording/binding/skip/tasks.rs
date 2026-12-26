@@ -21,6 +21,35 @@ async fn past(hub: &Arc<dyn Hub>, id: &str) {
     while held.next().await.unwrap().unwrap().value["hold"] != "past" {}
 }
 
+/// The slot is from before it kept the place, which the original has.
+#[tokio::test(start_paused = true)]
+async fn an_older_queued_ready_of_an_ended_life_is_refused_on_the_same_host() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.clone();
+    let running = deferred(&bus, &ingress, &["blocked"]).await;
+    running.stop().await.unwrap();
+    let slot = format!("{}.0", cursor("demo"));
+    let mut work = hub.doc_get(&slot).await.unwrap().unwrap();
+    let place = work.value.as_object_mut().unwrap().remove("place");
+    assert!(place.is_some());
+    hub.doc_update(&slot, work.value, work.revision)
+        .await
+        .unwrap();
+    super::super::life::reopen(&bus, "host-a").await;
+    state.lock().unwrap().unavailable = false;
+    let restarted = start(&bus, &state);
+    let workers = ready::workers(&restarted);
+    past(&hub, "blocked").await;
+    drop(workers);
+    assert_eq!(state.lock().unwrap().posts, 0);
+    let events = super::super::refused::events(&bus);
+    assert_eq!(events.len(), 1);
+    let line = events[0].body["line"].as_str().unwrap();
+    assert!(line.contains("before demo#12 was opened again"), "{line}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_claimed_task_without_a_row_waits_and_can_be_skipped() {
     let (bus, _) = MemoryHub::scripted();

@@ -1,4 +1,4 @@
-//! `doc.notifier.report`: the owner's report, and `hgl-ai report post` and `list` (v2's
+//! `doc.notifier.report`: the owner's report, and `hgl-ai report post`, `list` and `show` (v2's
 //! `status_post`, `statuses` and `periodic_status` of `crates/owner/src/lib.rs`, and the
 //! digest's shape of `crates/owner/src/digest.rs`).
 //!
@@ -17,16 +17,21 @@ use hgl_ai_kit::{
     way::{SKIP, UNSKIP},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::to_value;
+use serde_json::{Value, to_value};
 
 use crate::{
     gate_speed,
     item::{Asked, QUESTION, shown},
-    schema,
+    redact, schema,
     service::{ANSWER, OVERRIDES, contract, is_override},
 };
 
 pub const NAME: &str = "doc.notifier.report";
+const TASKS: &str = "doc.state.task.";
+const HOSTS: &str = "doc.state.host.";
+const DAYS: &str = "doc.state.day.";
+const RULES: &str = "doc.rules.rules";
+const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
 /// v2's digest version.
 const VERSION: u32 = 2;
 /// The most bytes of one report's body.
@@ -47,6 +52,9 @@ const UNKNOWN: &str = "unknown";
 pub struct Entry {
     pub seq: u64,
     pub at: String,
+    /// The unit's own: the seat that posted it. A report from before this was kept has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
     pub body: String,
 }
 
@@ -148,8 +156,10 @@ fn absent() -> HubError {
 }
 
 fn parsed(value: serde_json::Value) -> hub::Result<Report> {
-    serde_json::from_value(value)
-        .map_err(|e| HubError::Invalid(format!("{NAME} is not readable: {e}")))
+    let mut report: Report = serde_json::from_value(value)
+        .map_err(|e| HubError::Invalid(format!("{NAME} is not readable: {e}")))?;
+    report.name_newest();
+    Ok(report)
 }
 
 pub async fn read(hub: &dyn Hub) -> hub::Result<Report> {
@@ -317,6 +327,7 @@ pub async fn post(hub: &dyn Hub, sender: &str, body: &str) -> hub::Result<Report
         reports.push(Entry {
             seq: reports.last().map_or(1, |r| r.seq + 1),
             at: at.clone(),
+            sender: Some(sender.to_owned()),
             body: body.to_owned(),
         });
         let most = kept(&reports);
@@ -365,7 +376,55 @@ fn is_periodic_for(body: &str, interval: &str) -> bool {
         .is_some_and(|line| line.trim() == format!("Periodic status for {interval}"))
 }
 
+impl Entry {
+    fn is_from(&self, seat: Option<&str>) -> bool {
+        seat.is_none_or(|seat| self.sender.as_deref() == Some(seat))
+    }
+
+    fn text(&self) -> String {
+        let from = self.sender.as_ref().map(|s| format!(" from {s}"));
+        let from = from.unwrap_or_default();
+        let body = self.body.trim_end();
+        format!("--- {}{from} (seq {}) ---\n{body}\n", self.at, self.seq)
+    }
+}
+
 impl Report {
+    /// A document from before each report had its sender names that of the newest only.
+    fn name_newest(&mut self) {
+        if let Some(newest) = self.reports.last_mut()
+            && newest.sender.is_none()
+            && self.at.as_ref() == Some(&newest.at)
+        {
+            newest.sender.clone_from(&self.sender);
+        }
+    }
+
+    /// What a search by sender has to add: the reports that it could not judge.
+    fn unnamed(&self) -> String {
+        match self.reports.iter().filter(|r| r.sender.is_none()).count() {
+            0 => String::new(),
+            n => format!(" ({n} held without a sender)"),
+        }
+    }
+
+    /// The `n`th newest of the reports held, counted from 1, or of those from `seat`.
+    fn nth_newest(&self, n: u32, seat: Option<&str>) -> Result<&Entry, String> {
+        let mut of = self.reports.iter().rev().filter(|r| r.is_from(seat));
+        if let Some(found) = of.nth(n.saturating_sub(1) as usize) {
+            return Ok(found);
+        }
+        let held = self.reports.iter().filter(|r| r.is_from(seat)).count();
+        let (from, unnamed) = match seat {
+            Some(seat) => (format!(" from {seat}"), self.unnamed()),
+            None => Default::default(),
+        };
+        Err(match held {
+            0 => format!("no report{from} is held{unnamed}"),
+            _ => format!("no report {n}{from}: {held} held{unnamed}"),
+        })
+    }
+
     /// The periodic report for the interval that began at `start`. `Ok(None)` says that
     /// there is none, and only where the document still holds every report since then, less a
     /// minute for clocks that differ: no second one is posted on a guess.
@@ -385,12 +444,12 @@ impl Report {
         }
     }
 
-    /// The document as `list` prints it: its reports since `from`, at most `max`, the newest
-    /// first, without what is the unit's own.
-    fn listed(mut self, from: Time, max: usize) -> Self {
+    /// The document as `list` prints it: its reports since `since`, of `seat` where one is
+    /// given, at most `max`, the newest first, without the unit's own parts but the senders.
+    fn listed(mut self, since: Time, seat: Option<&str>, max: usize) -> Self {
         self.reports.reverse();
         self.reports
-            .retain(|r| parse_stamp(&r.at).is_some_and(|at| at >= from));
+            .retain(|r| r.is_from(seat) && parse_stamp(&r.at).is_some_and(|at| at >= since));
         self.reports.truncate(max);
         self.questions.iter_mut().for_each(|q| q.seat = None);
         self.read = None;
@@ -398,19 +457,11 @@ impl Report {
     }
 
     fn text(&self) -> String {
-        let mut out = String::new();
+        let mut out: String = self.reports.iter().map(Entry::text).collect();
         let mut line = |text: String| {
             out.push_str(&text);
             out.push('\n');
         };
-        for (n, r) in self.reports.iter().enumerate() {
-            let from = match (&self.sender, n) {
-                (Some(sender), 0) => format!(" from {sender}"),
-                _ => String::new(),
-            };
-            let body = r.body.trim_end();
-            line(format!("--- {}{from} (seq {}) ---\n{body}", r.at, r.seq));
-        }
         let more = |n: u64| match n {
             0 => String::new(),
             n => format!(", and {n} more"),
@@ -448,10 +499,12 @@ impl Report {
 }
 
 const TEXT: &str = "usage: hgl-ai report post --from SEAT (--body TEXT | --body-file FILE)
-       hgl-ai report list [--days N] [--max N]
+       hgl-ai report list [--days N] [--max N] [--from SEAT]
        hgl-ai report list --periodic YYYYMMDDTHHMMSSZ
        hgl-ai report list --gate-speed
-FILE can be - for standard input. SEAT is HGL_AI_SEAT where --from is not given.";
+       hgl-ai report show [N] [--from SEAT]
+FILE can be - for standard input. For post, SEAT is HGL_AI_SEAT where --from is not given.
+N of show counts from the newest report, which is 1 and the default.";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
     Usage(format!("{why}\n{TEXT}")).into()
@@ -466,25 +519,49 @@ pub enum Body {
 /// One command as it was typed, checked and not run.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
-    Post { from: String, body: Body },
-    List { days: u32, max: u32 },
+    Post {
+        from: String,
+        body: Body,
+    },
+    List {
+        days: u32,
+        max: u32,
+        from: Option<String>,
+    },
+    Show {
+        /// From 1, the newest.
+        n: u32,
+        from: Option<String>,
+    },
     Periodic(Time),
     GateSpeed,
 }
 
-/// Read the arguments after `report`. `seat` is the caller's own, for `--from`.
+/// Read the arguments after `report`. `seat` is the caller's own, for `post`
+/// without `--from`.
 pub fn parse(args: &[&str], seat: Option<&str>) -> anyhow::Result<Cmd> {
     let [verb, options @ ..] = args else {
-        return Err(usage("report needs post or list"));
+        return Err(usage("report needs post, list or show"));
     };
     let known: &[&str] = match *verb {
         "post" => &["--from", "--body", "--body-file"],
-        "list" => &["--days", "--max", "--periodic", "--gate-speed"],
-        _ => return Err(usage(format!("{verb:?} is neither post nor list"))),
+        "list" => &["--days", "--max", "--from", "--periodic", "--gate-speed"],
+        "show" => &["--from"],
+        _ => return Err(usage(format!("{verb:?} is none of post, list and show"))),
     };
     let mut given = BTreeMap::new();
+    let mut index = None;
     let mut rest = options;
     while let [flag, tail @ ..] = rest {
+        if *verb == "show" && !flag.starts_with('-') {
+            let n = flag.parse::<u32>().ok().filter(|n| *n > 0);
+            let n = n.ok_or_else(|| usage(format!("{flag:?} is not a number from 1")))?;
+            if index.replace(n).is_some() {
+                return Err(usage("show takes one number"));
+            }
+            rest = tail;
+            continue;
+        }
         if !known.contains(flag) {
             return Err(usage(format!("unexpected argument {flag:?}")));
         }
@@ -514,6 +591,14 @@ pub fn parse(args: &[&str], seat: Option<&str>) -> anyhow::Result<Cmd> {
     if given.len() > 1 && (given.contains_key("--periodic") || given.contains_key("--gate-speed")) {
         return Err(usage("--periodic and --gate-speed each go alone"));
     }
+    let from = get("--from");
+    if let Some(from) = from.as_ref().filter(|s| !is_seat(s)) {
+        return Err(usage(format!("--from: {from:?} is not a seat")));
+    }
+    if *verb == "show" {
+        let n = index.unwrap_or(1);
+        return Ok(Cmd::Show { n, from });
+    }
     if given.contains_key("--gate-speed") {
         return Ok(Cmd::GateSpeed);
     }
@@ -532,17 +617,35 @@ pub fn parse(args: &[&str], seat: Option<&str>) -> anyhow::Result<Cmd> {
     Ok(Cmd::List {
         days: number("--days", 7)?,
         max: number("--max", 20)?,
+        from,
     })
 }
 
-/// `hgl-ai report list`, in each of its forms.
+/// One report for `show`: the object itself, or its heading and its body.
+fn one(report: &Report, n: u32, seat: Option<&str>) -> anyhow::Result<Done> {
+    let found = report.nth_newest(n, seat).map_err(anyhow::Error::msg)?;
+    Ok(Done::new(to_value(found)?, found.text()))
+}
+
+/// `hgl-ai report list`, in each of its forms, and `report show`.
 pub async fn list(hub: &dyn Hub, cmd: &Cmd) -> anyhow::Result<Done> {
     match cmd {
-        Cmd::Post { .. } => Err(usage("post is not list")),
-        Cmd::List { days, max } => {
-            let from = hub.clock().now() - Duration::days((*days).into());
-            let listed = read(hub).await?.listed(from, *max as usize);
-            Ok(Done::new(to_value(&listed)?, listed.text()))
+        Cmd::Post { .. } => Err(usage("post is neither list nor show")),
+        Cmd::Show { n, from } => one(&read(hub).await?, *n, from.as_deref()),
+        Cmd::List { days, max, from } => {
+            let since = hub.clock().now() - Duration::days((*days).into());
+            let report = read(hub).await?;
+            let unnamed = report.unnamed();
+            let listed = report.listed(since, from.as_deref(), *max as usize);
+            let mut text = match from {
+                Some(seat) if listed.reports.is_empty() => {
+                    format!("no report from {seat} in {days} day(s){unnamed}\n")
+                }
+                _ => String::new(),
+            };
+            text.push_str(&listed.text());
+            text.push_str(&appended(hub).await);
+            Ok(Done::new(to_value(&listed)?, text))
         }
         Cmd::Periodic(start) => {
             let report = read(hub).await?;
@@ -574,6 +677,578 @@ pub async fn list(hub: &dyn Hub, cmd: &Cmd) -> anyhow::Result<Done> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct TaskRow {
+    repo: String,
+    issue: u64,
+    state: Option<String>,
+    since: Option<String>,
+    wait: Option<String>,
+    pr: Option<u64>,
+    workers: String,
+    headline: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct TaskSection {
+    rows: Vec<TaskRow>,
+    unreadable: usize,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PausedHost {
+    host: String,
+    reasons: Vec<String>,
+}
+
+enum HostDoc {
+    Active,
+    Paused(PausedHost),
+    Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveHold {
+    id: u64,
+    target: String,
+    reason: String,
+    by: String,
+    until: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HostsSection {
+    paused: Vec<PausedHost>,
+    holds: Vec<ActiveHold>,
+    unreadable_hosts: usize,
+    hosts_error: Option<String>,
+    rules_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LandingLine {
+    at: String,
+    repo: Option<String>,
+    pr: Option<u64>,
+    issue: Option<u64>,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DayState {
+    Present {
+        landings: Vec<LandingLine>,
+        cut: Option<u64>,
+    },
+    Missing,
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct LandingsSection {
+    day: String,
+    state: DayState,
+}
+
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
+fn field_str<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> &'a str {
+    map.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn parse_task(v: &Value) -> Option<TaskRow> {
+    if !schema::accepts("doc.state.task.v1", v) {
+        return None;
+    }
+    let repo = v["repo"].as_str()?;
+    let issue = v["issue"].as_u64()?;
+    let state = v["state"]["name"].as_str().map(str::to_owned);
+    let since = v["state"]["since"].as_str().map(str::to_owned);
+    let wait = task_wait(v);
+    let pr = v["pr"]["number"].as_u64();
+    let workers = task_workers(v);
+    let headline = v["headline"].as_str();
+    let headline = headline.map(|s| redact::single_line(s, 160));
+    Some(TaskRow {
+        repo: redact::single_line(repo, 100),
+        issue,
+        state,
+        since,
+        wait,
+        pr,
+        workers,
+        headline,
+    })
+}
+
+fn task_wait(v: &Value) -> Option<String> {
+    let held = v["waits"]["detail"].as_str() == Some(HELD_ASSIGN);
+    let (reason, detail, suffix) = if let Some(why) = v["state"]["for"].as_str() {
+        let suffix = if held { " (assign waits)" } else { "" };
+        (why, v["state"]["detail"].as_str(), suffix)
+    } else {
+        let on = v["waits"]["on"].as_str()?;
+        (on, v["waits"]["detail"].as_str(), "")
+    };
+    let reason = redact::single_line(reason, 64);
+    Some(match detail {
+        Some(detail) => {
+            let detail = redact::single_line(detail, 120);
+            format!("{reason} ({detail}){suffix}")
+        }
+        None => format!("{reason}{suffix}"),
+    })
+}
+
+fn task_workers(v: &Value) -> String {
+    let Some(list) = v["workers"].as_array() else {
+        return String::new();
+    };
+    let rendered: Vec<String> = list
+        .iter()
+        .filter_map(|w| {
+            let role = w["worker"]["role"].as_str()?;
+            let host = w["host"].as_str()?;
+            let host = redact::single_line(host, 64);
+            if role == "pin" {
+                return Some(format!("pin ({host})"));
+            }
+            let role = redact::single_line(role, 40);
+            let model = w["model"].as_str().unwrap_or_default();
+            let model = redact::single_line(model, 128);
+            let account = w["account"].as_str().unwrap_or_default();
+            let account = redact::single_line(account, 64);
+            Some(format!("{role} {model}@{account} ({host})"))
+        })
+        .collect();
+    rendered.join(", ")
+}
+
+async fn read_tasks(hub: &dyn Hub) -> TaskSection {
+    let keys = match hub.doc_keys(TASKS).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            return TaskSection {
+                error: Some(redact::single_line(&e.to_string(), 200)),
+                ..TaskSection::default()
+            };
+        }
+    };
+    let mut section = TaskSection::default();
+    for name in keys {
+        let doc = match hub.doc_get(&name).await {
+            Ok(Some(doc)) => doc,
+            Ok(None) => continue,
+            Err(_) => {
+                section.unreadable += 1;
+                continue;
+            }
+        };
+        if doc.value["withdrawn"] == true {
+            continue;
+        }
+        match parse_task(&doc.value) {
+            Some(row) => section.rows.push(row),
+            None => section.unreadable += 1,
+        }
+    }
+    let rows = &mut section.rows;
+    rows.sort_by(|a, b| a.repo.cmp(&b.repo).then_with(|| a.issue.cmp(&b.issue)));
+    section
+}
+
+impl TaskSection {
+    fn render(&self, out: &mut String) {
+        push_line(out, "--- tasks ---");
+        if let Some(err) = &self.error {
+            push_line(out, &format!("unavailable: {err}"));
+            return;
+        }
+        if self.rows.is_empty() {
+            push_line(out, "none");
+        } else {
+            push_line(out, "TASK STATE SINCE WAIT PR WORKERS");
+            for r in &self.rows {
+                let task = format!("{}#{}", r.repo, r.issue);
+                let state = r.state.as_deref().unwrap_or("-");
+                let since = r.since.as_deref().unwrap_or("-");
+                let wait = r.wait.as_deref().unwrap_or("-");
+                let pr = match r.pr {
+                    Some(n) => format!("#{n}"),
+                    None => "-".into(),
+                };
+                let workers = if r.workers.is_empty() {
+                    "-"
+                } else {
+                    r.workers.as_str()
+                };
+                let tail = match &r.headline {
+                    Some(h) => format!(" — {h}"),
+                    None => String::new(),
+                };
+                let row = format!("{task} {state} {since} {wait} {pr} {workers}{tail}");
+                push_line(out, &row);
+            }
+        }
+        if self.unreadable > 0 {
+            let n = self.unreadable;
+            let msg = format!("({n} unreadable task document(s) skipped)");
+            push_line(out, &msg);
+        }
+    }
+}
+
+fn parse_paused_host(v: &Value) -> HostDoc {
+    if !schema::accepts("doc.state.host.v1", v) {
+        return HostDoc::Unreadable;
+    }
+    let Some(host) = v["host"].as_str() else {
+        return HostDoc::Unreadable;
+    };
+    let mut reasons = Vec::new();
+    if let Some(state) = v["power"]["state"].as_str().filter(|s| *s != "awake") {
+        reasons.push(redact::single_line(state, 64));
+    }
+    if let Some(drain) = v["drain"].as_object() {
+        let drain_boot = drain.get("boot").and_then(Value::as_str);
+        let same_boot = match (v["boot"].as_str(), drain_boot) {
+            (Some(boot), Some(drain_boot)) => boot == drain_boot,
+            _ => true,
+        };
+        let stopped = drain.get("outcome").and_then(Value::as_str) == Some("stopped");
+        if same_boot && stopped {
+            if let Some(since) = v["bridge"]["draining_since"].as_str() {
+                let since = redact::single_line(since, 32);
+                reasons.push(format!("draining since {since}"));
+            }
+            let hold = drain
+                .get("hold")
+                .and_then(Value::as_u64)
+                .map(|id| format!(" (hold #{id})"))
+                .unwrap_or_default();
+            reasons.push(format!("drained{hold}"));
+        }
+    }
+    if let Some(seats) = v["seats"].as_array() {
+        for s in seats {
+            let Some(held) = s.get("held").and_then(Value::as_object) else {
+                continue;
+            };
+            let seat = s["seat"].as_str().unwrap_or("seat");
+            let seat = redact::single_line(seat, 64);
+            let id = held
+                .get("id")
+                .and_then(Value::as_u64)
+                .map(|n| format!(" #{n}"))
+                .unwrap_or_default();
+            let reason = redact::single_line(field_str(held, "reason"), 200);
+            reasons.push(format!("seat {seat} held{id}: {reason}"));
+        }
+    }
+    if reasons.is_empty() {
+        return HostDoc::Active;
+    }
+    HostDoc::Paused(PausedHost {
+        host: redact::single_line(host, 64),
+        reasons,
+    })
+}
+
+fn seat_parts_label(v: &Value) -> String {
+    match v["kind"].as_str().unwrap_or_default() {
+        "control" => {
+            let name = v["name"].as_str().unwrap_or_default();
+            redact::single_line(name, 64)
+        }
+        "worker" => {
+            let role = v["role"].as_str().unwrap_or_default();
+            let role = redact::single_line(role, 40);
+            let repo = v["repo"].as_str().unwrap_or_default();
+            let repo = redact::single_line(repo, 100);
+            let issue = v["issue"].as_u64().unwrap_or_default();
+            format!("{role}-{repo}#{issue}")
+        }
+        "topic" => {
+            let name = v["name"].as_str().unwrap_or_default();
+            let name = redact::single_line(name, 64);
+            let repo = v["repo"].as_str().unwrap_or_default();
+            let repo = redact::single_line(repo, 100);
+            let issue = v["issue"].as_u64().unwrap_or_default();
+            format!("{name}-{repo}#{issue}")
+        }
+        other => redact::single_line(other, 64),
+    }
+}
+
+fn hold_target(h: &Value) -> String {
+    let restart = h["restart"].as_bool() == Some(true);
+    if !restart && let Some(covers) = h["covers"].as_object() {
+        let field = |k: &str| redact::single_line(field_str(covers, k), 64);
+        return match field_str(covers, "kind") {
+            "fleet" => "fleet".into(),
+            "host" => format!("host {}", field("host")),
+            "account" => format!("account {}", field("account")),
+            "role" => format!("role {}", field("role")),
+            "task" => {
+                let task = covers.get("task").unwrap_or(&Value::Null);
+                let repo = task["repo"].as_str().unwrap_or_default();
+                let repo = redact::single_line(repo, 100);
+                let issue = task["issue"].as_u64().unwrap_or_default();
+                format!("task {repo}#{issue}")
+            }
+            "seat" => {
+                let seat = covers.get("seat").unwrap_or(&Value::Null);
+                format!("seat {}", seat_parts_label(seat))
+            }
+            other => redact::single_line(other, 64),
+        };
+    }
+    let host = h["host"].as_str().map(|s| redact::single_line(s, 64));
+    let seats: Vec<String> = h["seats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| redact::single_line(s, 64))
+        .collect();
+    match (host.as_deref(), seats.is_empty(), restart) {
+        (None, true, true) => "every seat (restart, including controller and deputy)".into(),
+        (Some(h), true, true) => {
+            format!("every seat on {h} (restart, including controller and deputy)")
+        }
+        (None, true, false) => "every seat (except controller and deputy)".into(),
+        (Some(h), true, false) => format!("every seat on {h} (except controller and deputy)"),
+        (Some(h), false, false) => format!("seats {} on {h}", seats.join(", ")),
+        (Some(h), false, true) => format!("seats {} on {h} (restart)", seats.join(", ")),
+        (None, false, false) => format!("seats {}", seats.join(", ")),
+        (None, false, true) => format!("seats {} (restart)", seats.join(", ")),
+    }
+}
+
+fn parse_rules_holds(v: &Value, now: Time) -> Option<Vec<ActiveHold>> {
+    if !v.is_object() {
+        return None;
+    }
+    let Some(section) = v.get("dispatch_hold") else {
+        return Some(Vec::new());
+    };
+    let wrapped = serde_json::json!({ "dispatch_hold": section });
+    if !schema::accepts("doc.rules.v2", &wrapped) {
+        return None;
+    }
+    let Some(holds) = section["holds"].as_array() else {
+        return Some(Vec::new());
+    };
+    let mut active = Vec::new();
+    for h in holds {
+        let until = h["until"].as_str().map(str::to_owned);
+        let end = until.as_deref().and_then(parse_stamp);
+        if end.is_some_and(|end| end <= now) {
+            continue;
+        }
+        let Some(id) = h["id"].as_u64() else {
+            continue;
+        };
+        let reason = h["reason"].as_str().unwrap_or_default();
+        let reason = redact::single_line(reason, 200);
+        let by = h["by"].as_str().unwrap_or_default();
+        let by = redact::single_line(by, 64);
+        active.push(ActiveHold {
+            id,
+            target: hold_target(h),
+            reason,
+            by,
+            until,
+        });
+    }
+    active.sort_by_key(|h| h.id);
+    Some(active)
+}
+
+async fn read_hosts_and_holds(hub: &dyn Hub) -> HostsSection {
+    let mut section = HostsSection::default();
+    match hub.doc_keys(HOSTS).await {
+        Ok(keys) => {
+            for name in keys {
+                let doc = match hub.doc_get(&name).await {
+                    Ok(Some(doc)) => doc,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        section.unreadable_hosts += 1;
+                        continue;
+                    }
+                };
+                if doc.value["withdrawn"] == true {
+                    continue;
+                }
+                match parse_paused_host(&doc.value) {
+                    HostDoc::Paused(paused) => section.paused.push(paused),
+                    HostDoc::Active => {}
+                    HostDoc::Unreadable => section.unreadable_hosts += 1,
+                }
+            }
+            section.paused.sort_by(|a, b| a.host.cmp(&b.host));
+        }
+        Err(e) => {
+            section.hosts_error = Some(redact::single_line(&e.to_string(), 200));
+        }
+    }
+    let now = hub.clock().now();
+    match hub.doc_get(RULES).await {
+        Ok(None) => section.rules_error = Some(format!("{RULES} is not there")),
+        Ok(Some(doc)) => match parse_rules_holds(&doc.value, now) {
+            Some(holds) => section.holds = holds,
+            None => section.rules_error = Some(format!("{RULES} is not readable")),
+        },
+        Err(e) => {
+            section.rules_error = Some(redact::single_line(&e.to_string(), 200));
+        }
+    }
+    section
+}
+
+impl HostsSection {
+    fn render(&self, out: &mut String) {
+        push_line(out, "--- paused hosts and holds ---");
+        if self.paused.is_empty()
+            && self.holds.is_empty()
+            && self.hosts_error.is_none()
+            && self.rules_error.is_none()
+            && self.unreadable_hosts == 0
+        {
+            push_line(out, "none");
+            return;
+        }
+        for host in &self.paused {
+            let reasons = host.reasons.join("; ");
+            let line = format!("host {}: {reasons}", host.host);
+            push_line(out, &line);
+        }
+        for hold in &self.holds {
+            let until = match &hold.until {
+                Some(stamp) => format!(", until {stamp}"),
+                None => String::new(),
+            };
+            let line = format!(
+                "hold #{} ({}): {} (by {}{until})",
+                hold.id, hold.target, hold.reason, hold.by
+            );
+            push_line(out, &line);
+        }
+        if let Some(err) = &self.hosts_error {
+            let msg = format!("hosts unavailable: {err}");
+            push_line(out, &msg);
+        }
+        if self.unreadable_hosts > 0 {
+            let n = self.unreadable_hosts;
+            let msg = format!("({n} unreadable host document(s) skipped)");
+            push_line(out, &msg);
+        }
+        if let Some(err) = &self.rules_error {
+            let msg = format!("rules holds unavailable: {err}");
+            push_line(out, &msg);
+        }
+    }
+}
+
+fn parse_day_landings(v: &Value, expected_day: &str) -> Option<(Vec<LandingLine>, Option<u64>)> {
+    if !schema::accepts("doc.state.day.v1", v) || v["day"].as_str() != Some(expected_day) {
+        return None;
+    }
+    let lines = v["lines"].as_array()?;
+    let landings = lines
+        .iter()
+        .filter(|l| l["kind"].as_str() == Some("landing"))
+        .filter_map(|l| {
+            let at = l["at"].as_str()?.to_owned();
+            let text = redact::single_line(l["text"].as_str()?, 200);
+            let repo = l["repo"].as_str();
+            let repo = repo.map(|s| redact::single_line(s, 100));
+            let pr = l["pr"].as_u64();
+            let issue = l["issue"].as_u64();
+            Some(LandingLine {
+                at,
+                repo,
+                pr,
+                issue,
+                text,
+            })
+        })
+        .collect();
+    let cut = v["cut"].as_u64();
+    Some((landings, cut))
+}
+
+async fn read_yesterday_landings(hub: &dyn Hub) -> LandingsSection {
+    let yesterday = hub.clock().now() - Duration::days(1);
+    let yesterday = yesterday.format("%Y-%m-%d").to_string();
+    let key = format!("{DAYS}{yesterday}");
+    let state = match hub.doc_get(&key).await {
+        Ok(None) => DayState::Missing,
+        Ok(Some(doc)) if doc.value["withdrawn"] == true => DayState::Missing,
+        Ok(Some(doc)) => match parse_day_landings(&doc.value, &yesterday) {
+            Some((landings, cut)) => DayState::Present { landings, cut },
+            None => DayState::Unavailable(format!("{key} is not readable")),
+        },
+        Err(e) => DayState::Unavailable(redact::single_line(&e.to_string(), 200)),
+    };
+    LandingsSection {
+        day: yesterday,
+        state,
+    }
+}
+
+impl LandingsSection {
+    fn render(&self, out: &mut String) {
+        let day = &self.day;
+        let heading = format!("--- yesterday's landings ({day}) ---");
+        push_line(out, &heading);
+        match &self.state {
+            DayState::Missing => push_line(out, "no day record"),
+            DayState::Unavailable(why) => push_line(out, &format!("unavailable: {why}")),
+            DayState::Present { landings, cut } => {
+                let cut_note = match cut {
+                    Some(n) => format!(" ({n} day line(s) omitted)"),
+                    None => String::new(),
+                };
+                let count = landings.len();
+                push_line(out, &format!("landings: {count}{cut_note}"));
+                for l in landings {
+                    let target = match (l.repo.as_deref(), l.pr, l.issue) {
+                        (Some(repo), Some(pr), Some(issue)) => {
+                            format!("{repo} PR #{pr} (#{issue}): ")
+                        }
+                        (Some(repo), Some(pr), None) => format!("{repo} PR #{pr}: "),
+                        (Some(repo), None, Some(issue)) => format!("{repo}#{issue}: "),
+                        (Some(repo), None, None) => format!("{repo}: "),
+                        (None, Some(pr), _) => format!("PR #{pr}: "),
+                        (None, None, _) => String::new(),
+                    };
+                    let (at, text) = (&l.at, &l.text);
+                    push_line(out, &format!("  {at} {target}{text}"));
+                }
+            }
+        }
+    }
+}
+
+/// The state and rules sections appended to the human-readable report view.
+/// Missing or unreadable documents degrade their own section without failing `report list`.
+async fn appended(hub: &dyn Hub) -> String {
+    let tasks = read_tasks(hub).await;
+    let hosts = read_hosts_and_holds(hub).await;
+    let landings = read_yesterday_landings(hub).await;
+    let mut out = String::new();
+    tasks.render(&mut out);
+    hosts.render(&mut out);
+    landings.render(&mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,8 +1261,111 @@ mod tests {
         Entry {
             seq,
             at: at.into(),
+            sender: None,
             body: body.into(),
         }
+    }
+
+    /// Four reports, the newest last. The first is from before each had its sender.
+    fn held() -> Report {
+        let of = |seq, day: &str, seat: &str, body| Entry {
+            sender: Some(seat.into()),
+            ..entry(seq, &format!("202612{day}T000000Z"), body)
+        };
+        Report {
+            v: VERSION,
+            reports: vec![
+                entry(1, "20261201T000000Z", "One."),
+                of(2, "02", "seat-a", "Two."),
+                of(3, "03", "seat-b", "Three."),
+                of(4, "04", "seat-a", "## Four\n\nWhole.\n"),
+            ],
+            ..Report::default()
+        }
+    }
+
+    #[test]
+    fn a_list_by_sender_is_filtered_before_it_is_cut() {
+        let seqs = |since: &str, seat, max| -> Vec<u64> {
+            let listed = held().listed(at(since), seat, max);
+            listed.reports.iter().map(|r| r.seq).collect()
+        };
+        let all = "20261201T000000Z";
+        assert_eq!(seqs(all, None, 20), [4, 3, 2, 1]);
+        assert_eq!(seqs(all, Some("seat-a"), 20), [4, 2]);
+        assert_eq!(seqs(all, Some("seat-b"), 1), [3]);
+        assert_eq!(seqs("20261203T000000Z", Some("seat-a"), 20), [4]);
+        assert!(seqs(all, Some("seat-c"), 20).is_empty());
+        let text = held().listed(at(all), Some("seat-b"), 20).text();
+        let first = "--- 20261203T000000Z from seat-b (seq 3) ---\nThree.\n";
+        assert!(text.starts_with(first), "{text}");
+    }
+
+    #[test]
+    fn show_gives_one_report_whole() {
+        let newest = one(&held(), 1, None).unwrap();
+        assert_eq!(
+            newest.text,
+            "--- 20261204T000000Z from seat-a (seq 4) ---\n## Four\n\nWhole.\n"
+        );
+        assert_eq!(
+            newest.value,
+            serde_json::json!({
+                "seq": 4,
+                "at": "20261204T000000Z",
+                "sender": "seat-a",
+                "body": "## Four\n\nWhole.\n",
+            })
+        );
+        let seq = |n, seat| one(&held(), n, seat).unwrap().value["seq"].clone();
+        assert_eq!(seq(2, None), 3);
+        assert_eq!(seq(4, None), 1);
+        assert_eq!(seq(1, Some("seat-b")), 3);
+        assert_eq!(seq(2, Some("seat-a")), 2);
+        let unnamed = one(&held(), 4, None).unwrap();
+        assert_eq!(unnamed.text, "--- 20261201T000000Z (seq 1) ---\nOne.\n");
+        assert_eq!(unnamed.value.get("sender"), None);
+    }
+
+    #[test]
+    fn show_says_what_is_not_held() {
+        let why = |report: &Report, n, seat| one(report, n, seat).unwrap_err().to_string();
+        assert_eq!(why(&held(), 5, None), "no report 5: 4 held");
+        assert_eq!(
+            why(&held(), 3, Some("seat-a")),
+            "no report 3 from seat-a: 2 held (1 held without a sender)"
+        );
+        assert_eq!(
+            why(&held(), 1, Some("seat-c")),
+            "no report from seat-c is held (1 held without a sender)"
+        );
+        let empty = Report::default();
+        assert_eq!(why(&empty, 1, None), "no report is held");
+        assert_eq!(
+            why(&empty, 1, Some("seat-a")),
+            "no report from seat-a is held"
+        );
+    }
+
+    /// The document of an earlier version has only the sender of its newest report.
+    #[test]
+    fn an_earlier_document_names_the_sender_of_its_newest_report() {
+        let old = |at: &str| {
+            let report = Report {
+                reports: vec![
+                    entry(1, "20261201T000000Z", "One."),
+                    entry(2, "20261202T000000Z", "Two."),
+                ],
+                sender: Some("seat-a".into()),
+                at: Some(at.into()),
+                ..Report::default()
+            };
+            let read = parsed(to_value(report).unwrap()).unwrap();
+            let senders = read.reports.into_iter().map(|r| r.sender);
+            senders.map(Option::unwrap_or_default).collect::<Vec<_>>()
+        };
+        assert_eq!(old("20261202T000000Z"), ["", "seat-a"]);
+        assert_eq!(old("20261203T000000Z"), ["", ""]);
     }
 
     /// v2's test of this name (`crates/proto/src/runbook.rs`).
@@ -653,19 +1431,54 @@ mod tests {
             ok(&["post", "--body-file", "-"], Some("controller")),
             post("controller", Body::File("-".into()))
         );
-        assert_eq!(ok(&["list"], None), Cmd::List { days: 7, max: 20 });
+        let list = |days, max, from: Option<&str>| Cmd::List {
+            days,
+            max,
+            from: from.map(str::to_owned),
+        };
+        // The caller's own seat is for `post` alone.
+        assert_eq!(ok(&["list"], Some("seat-a")), list(7, 20, None));
         assert_eq!(
             ok(&["list", "--max", "1", "--days", "2"], None),
-            Cmd::List { days: 2, max: 1 }
+            list(2, 1, None)
         );
+        assert_eq!(
+            ok(&["list", "--from", "seat-a", "--max", "1"], None),
+            list(7, 1, Some("seat-a"))
+        );
+        let show = |n, from: Option<&str>| Cmd::Show {
+            n,
+            from: from.map(str::to_owned),
+        };
+        assert_eq!(ok(&["show"], Some("seat-a")), show(1, None));
+        assert_eq!(ok(&["show", "3"], None), show(3, None));
+        for args in [
+            ["show", "2", "--from", "seat-a"],
+            ["show", "--from", "seat-a", "2"],
+        ] {
+            assert_eq!(ok(&args, None), show(2, Some("seat-a")));
+        }
         assert_eq!(
             ok(&["list", "--periodic", "20261202T030000Z"], None),
             Cmd::Periodic(at("20261202T030000Z"))
         );
         assert_eq!(ok(&["list", "--gate-speed"], None), Cmd::GateSpeed);
         for bad in [
-            &["show"][..],
+            &["print"][..],
             &[],
+            &["show", "0"],
+            &["show", "-1"],
+            &["show", "last"],
+            &["show", "1", "2"],
+            &["show", "--from"],
+            &["show", "--from", "Seat A"],
+            &["show", "--from", "a", "--from", "a"],
+            &["show", "--max", "1"],
+            &["list", "1"],
+            &["list", "--from", "Seat A"],
+            &["list", "--from", "a", "--from", "b"],
+            &["list", "--from", "a", "--periodic", "20261202T030000Z"],
+            &["list", "--gate-speed", "--from", "a"],
             &["post", "--body", "b"],
             &["post", "--from", "Seat A", "--body", "b"],
             &["post", "--from", "a"],

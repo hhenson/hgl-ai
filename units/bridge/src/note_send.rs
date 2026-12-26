@@ -141,6 +141,8 @@ fn deputys(name: &str) -> bool {
             "doc.usage.seat.",
             "doc.lander.queue.",
             "doc.deploy.host.",
+            "doc.coordinator.blocked.",
+            "doc.coordinator.triage.",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -881,7 +883,24 @@ impl Handler {
                 ensure!(!journaled, requests::Unknown(id));
                 return Err(error);
             }
-            requests::submit(&self.bus, &self.doc, draft, false).await
+            let (bus, doc, turn) = (&self.bus, &self.doc, &self.turn);
+            // Whether a turn on workers' lines runs again rests on this.
+            let marked = kind == "req.forge.write" && !bound;
+            if marked {
+                gather::writes(bus, doc, turn, &id).await?;
+            }
+            let sent = requests::submit(bus, doc, draft, false).await;
+            let unrouted = |error: &anyhow::Error| {
+                let error = error.downcast_ref::<kit::HubError>();
+                matches!(error, Some(kit::HubError::NoRoute(_)))
+            };
+            if marked
+                && sent.as_ref().is_err_and(unrouted)
+                && let Err(error) = gather::unwritten(bus, doc, turn, &id).await
+            {
+                tracing::warn!("turn {turn} counts as one that asked the forge: {error:#}");
+            }
+            sent
         } else {
             if once && self.bus.hub.fetch(&id).await?.is_some() {
                 return Ok(json!({"id":id}));
@@ -1243,6 +1262,8 @@ mod relay_tests {
             more,
             [
                 "doc.coordinator.accounts",
+                "doc.coordinator.blocked",
+                "doc.coordinator.triage",
                 "doc.deploy.host",
                 "doc.lander.queue",
                 "doc.notifier.wakes",
@@ -1273,6 +1294,10 @@ mod relay_tests {
             "doc.notifier.wakes.x",
             "doc.coordinator.",
             "doc.coordinator.accounts.x",
+            "doc.coordinator.blocked",
+            "doc.coordinator.triage",
+            "doc.coordinator.task.demo.12",
+            "doc.coordinator.override.r1",
         ] {
             assert!(!public(deputy::ROLE, name), "{name}");
         }
@@ -2472,11 +2497,13 @@ mod relay_tests {
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
                     owed: Default::default(),
+                    gather: Default::default(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         id: job.id.clone(),
                         job: job.id.clone(),
                         delivery: Some(Delivery::detached(note)),
+                        more: Vec::new(),
                         topic: None,
                         claims: None,
                         login: json!("login"),
@@ -2856,11 +2883,13 @@ mod relay_tests {
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
                     owed: Default::default(),
+                    gather: Default::default(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         id: job.id.clone(),
                         job: job.id.clone(),
                         delivery: Some(Delivery::detached(note)),
+                        more: Vec::new(),
                         topic: None,
                         claims: None,
                         login: json!("login"),
@@ -3092,6 +3121,163 @@ mod relay_tests {
             }
             assert_eq!(said[2], private(own));
             assert_eq!(said[3], above("doc.lander."));
+        }
+    }
+
+    /// `hgl-ai coordinator blocked` lists `doc.coordinator.blocked.` and reads each key through
+    /// the turn relay: allowed for the deputy under `unit.toml`'s `consumes`, refused for other
+    /// roles and for sibling coordinator documents (hgl-ai#5569).
+    #[tokio::test(start_paused = true)]
+    async fn the_deputy_lists_and_reads_blocked_tasks_and_other_roles_are_refused() {
+        let unit = UnitToml::load(Path::new("unit.toml")).unwrap();
+        let prefix = "doc.coordinator.blocked.";
+        let demo_prefix = "doc.coordinator.blocked.demo.";
+        let first = "doc.coordinator.blocked.demo.12";
+        let second = "doc.coordinator.blocked.other.7";
+        let missing = "doc.coordinator.blocked.demo.99";
+        let bare = "doc.coordinator.blocked";
+        let task = "doc.coordinator.task.demo.12";
+        let override_doc = "doc.coordinator.override.r1";
+        let private = |name: &str| json!({"error":format!("{name} is private")});
+        let above = |prefix: &str| {
+            let why = format!("not every document under {prefix} may be read");
+            json!({"error":why})
+        };
+        let roles = [
+            deputy::ROLE,
+            "controller",
+            "designer",
+            "architect",
+            "triage",
+            "implementor",
+            "reviewer",
+        ];
+        for role in roles {
+            let (mut p, handler) = relay(role);
+            p.limit_reads(&unit);
+            let id = "doc.coordinator.blocked.v1";
+            let (examples, _) = p.contracts.examples(id).unwrap();
+            assert!(examples.len() >= 2);
+            let held = examples[0].value.clone();
+            let waiting = examples[1].value.clone();
+            let hub = p.connect(&p.identity("coordinator"));
+            let rev = hub.doc_create(first, held.clone()).await.unwrap();
+            hub.doc_create(second, waiting.clone()).await.unwrap();
+            hub.doc_create(task, json!({})).await.unwrap();
+            hub.doc_create(override_doc, json!({})).await.unwrap();
+            let asked = [
+                json!({"list":{"prefix":prefix}}),
+                json!({"list":{"prefix":demo_prefix}}),
+                json!({"read":{"doc":first}}),
+                json!({"read":{"doc":first,"revision":rev.0}}),
+                json!({"read":{"doc":second}}),
+                json!({"read":{"doc":missing}}),
+                json!({"read":{"doc":bare}}),
+                json!({"read":{"doc":task}}),
+                json!({"read":{"doc":override_doc}}),
+                json!({"list":{"prefix":"doc.coordinator."}}),
+            ];
+            let said = replies(&mut p, &handler, &asked).await;
+            if role == deputy::ROLE {
+                let ok_first = json!({"ok":{"revision":rev.0,"value":held}});
+                assert_eq!(said[0], json!({"ok":{"names":[first, second]}}));
+                assert_eq!(said[1], json!({"ok":{"names":[first]}}));
+                assert_eq!(said[2], ok_first);
+                assert_eq!(said[3], ok_first);
+                assert_eq!(said[4]["ok"]["value"], waiting);
+                assert_eq!(said[5], json!({"ok":{"missing":true}}));
+            } else {
+                assert_eq!(said[0], above(prefix), "{role}");
+                assert_eq!(said[1], above(demo_prefix), "{role}");
+                assert_eq!(said[2], private(first), "{role}");
+                assert_eq!(said[3], private(first), "{role}");
+                assert_eq!(said[4], private(second), "{role}");
+                assert_eq!(said[5], private(missing), "{role}");
+            }
+            assert_eq!(said[6], private(bare), "{role}");
+            assert_eq!(said[7], private(task), "{role}");
+            assert_eq!(said[8], private(override_doc), "{role}");
+            assert_eq!(said[9], above("doc.coordinator."), "{role}");
+            let refused = p.refused_reads(&unit);
+            assert!(refused.is_empty(), "{role}: {refused:?}");
+        }
+    }
+
+    /// `hgl-ai coordinator triage` lists `doc.coordinator.triage.` and reads each key through
+    /// the turn relay: allowed for the deputy under `unit.toml`'s `consumes`, refused for other
+    /// roles and for sibling coordinator documents (hgl-ai#5587).
+    #[tokio::test(start_paused = true)]
+    async fn the_deputy_lists_and_reads_triage_state_and_other_roles_are_refused() {
+        let unit = UnitToml::load(Path::new("unit.toml")).unwrap();
+        let prefix = "doc.coordinator.triage.";
+        let first = "doc.coordinator.triage.demo";
+        let second = "doc.coordinator.triage.other";
+        let missing = "doc.coordinator.triage.absent";
+        let bare = "doc.coordinator.triage";
+        let task = "doc.coordinator.task.demo.12";
+        let override_doc = "doc.coordinator.override.r1";
+        let private = |name: &str| json!({"error":format!("{name} is private")});
+        let above = |prefix: &str| {
+            let why = format!("not every document under {prefix} may be read");
+            json!({"error":why})
+        };
+        let roles = [
+            deputy::ROLE,
+            "controller",
+            "designer",
+            "architect",
+            "triage",
+            "implementor",
+            "reviewer",
+        ];
+        for role in roles {
+            let (mut p, handler) = relay(role);
+            p.limit_reads(&unit);
+            let id = "doc.coordinator.triage.v1";
+            let (examples, _) = p.contracts.examples(id).unwrap();
+            assert!(examples.len() >= 2);
+            let demo = examples[0].value.clone();
+            let mut other = examples[1].value.clone();
+            other["repo"] = json!("other");
+            handler.bus.check(id, &demo).unwrap();
+            handler.bus.check(id, &other).unwrap();
+            let hub = p.connect(&p.identity("coordinator"));
+            let rev = hub.doc_create(first, demo.clone()).await.unwrap();
+            hub.doc_create(second, other.clone()).await.unwrap();
+            hub.doc_create(task, json!({})).await.unwrap();
+            hub.doc_create(override_doc, json!({})).await.unwrap();
+            let asked = [
+                json!({"list":{"prefix":prefix}}),
+                json!({"read":{"doc":first}}),
+                json!({"read":{"doc":first,"revision":rev.0}}),
+                json!({"read":{"doc":second}}),
+                json!({"read":{"doc":missing}}),
+                json!({"read":{"doc":bare}}),
+                json!({"read":{"doc":task}}),
+                json!({"read":{"doc":override_doc}}),
+                json!({"list":{"prefix":"doc.coordinator."}}),
+            ];
+            let said = replies(&mut p, &handler, &asked).await;
+            if role == deputy::ROLE {
+                let ok_first = json!({"ok":{"revision":rev.0,"value":demo}});
+                assert_eq!(said[0], json!({"ok":{"names":[first, second]}}));
+                assert_eq!(said[1], ok_first);
+                assert_eq!(said[2], ok_first);
+                assert_eq!(said[3]["ok"]["value"], other);
+                assert_eq!(said[4], json!({"ok":{"missing":true}}));
+            } else {
+                assert_eq!(said[0], above(prefix), "{role}");
+                assert_eq!(said[1], private(first), "{role}");
+                assert_eq!(said[2], private(first), "{role}");
+                assert_eq!(said[3], private(second), "{role}");
+                assert_eq!(said[4], private(missing), "{role}");
+            }
+            assert_eq!(said[5], private(bare), "{role}");
+            assert_eq!(said[6], private(task), "{role}");
+            assert_eq!(said[7], private(override_doc), "{role}");
+            assert_eq!(said[8], above("doc.coordinator."), "{role}");
+            let refused = p.refused_reads(&unit);
+            assert!(refused.is_empty(), "{role}: {refused:?}");
         }
     }
 
@@ -3789,6 +3975,7 @@ mod relay_tests {
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
             owed: Default::default(),
+            gather: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -3906,6 +4093,7 @@ mod relay_tests {
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
             owed: Default::default(),
+            gather: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -4116,11 +4304,13 @@ mod relay_tests {
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
                     owed: Default::default(),
+                    gather: Default::default(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         job: job.id.clone(),
                         id: job.id,
                         delivery: Some(Delivery::detached(note)),
+                        more: Vec::new(),
                         topic: None,
                         claims: None,
                         login: Value::Null,

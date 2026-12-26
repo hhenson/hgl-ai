@@ -127,20 +127,24 @@ impl Visits {
         Some((self.name.as_str(), self.mended.as_deref()?))
     }
 
-    /// Each open pull request that EVT told of up to `through` has its visit now. One that
-    /// comes later is new. In an EVT made again since the place is another: its tail of now.
-    pub async fn sure(&mut self, through: u64) -> Result<()> {
+    /// Each open pull request that EVT told of up to `through` has its visit now,
+    /// where `through` is of an EVT with no earlier one lost and no gap up to it.
+    /// Otherwise `unsure` stays set: a pre-existing pull request can still be silent.
+    pub async fn sure(&mut self, through: Option<(Time, u64)>) -> Result<()> {
         let Some(at) = self.unsure else {
             return Ok(());
         };
-        let evt = self.evt().await?;
-        if at.made != evt.created {
-            self.unsure = Some(Unsure::at(&evt));
-        } else if at.after <= through {
-            self.unsure = None;
-        } else {
+        let Some((made, through)) = through else {
+            return Ok(());
+        };
+        if at.made != made || at.after > through {
             return Ok(());
         }
+        let evt = self.evt().await?;
+        if at.made != evt.created {
+            return Ok(());
+        }
+        self.unsure = None;
         Ok(self.save(self.seen.clone()).await?)
     }
 
@@ -197,6 +201,14 @@ impl Visits {
         seen.insert(pr, new);
         self.save(seen).await?;
         Ok(after)
+    }
+
+    /// The EVT place after which evidence counts for `pr`'s noted visit, if `made` matches.
+    pub fn after(&self, pr: u64, made: Time) -> Option<u64> {
+        self.seen
+            .get(&pr)
+            .filter(|s| s.made == made)
+            .map(|s| s.after)
     }
 
     /// The first EVT place that is proved to be of the noted visit. The lander

@@ -116,7 +116,17 @@ paths = ["kit/"]
 [forge.refused]
 shown = 5     # so many tasks with a refused Ready are kept for the health check
 quoted = 300  # so many characters of a quoted name or list stand in a refusal
+
+[forge.comparison]
+max_boundary = 64        # most merge base candidates in base..head
+max_pages = 1000         # most pages read for the commit range or a tree listing
+max_page_bytes = 8388608 # most bytes read in one HTTP reply of a comparison
+max_bytes = 67108864     # most bytes across all pages of the commit range or a tree listing
 ```
+
+`[forge.comparison]` is read again before each Ready comparison, so raising a limit needs
+no restart or build. A value that is not valid leaves the last good ones in force, and the
+health check `comparison` shows them.
 
 `writer_id` is the numeric ID of the dedicated forge writer. Its token needs to
 read its own identity, repository data and Git objects, create pull
@@ -138,8 +148,10 @@ A file that is not valid leaves the last good ones in force, and the health chec
 **The worker.** A Ready names its task's worker in `seat_parts`: `impl` from the
 role `implementor`, `pin` from the role `pin-updater`. All else is the same for both.
 The adaptor reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if
-the worker is not cleared and a binding that is not void names the host whose bridge
-sent it. An earlier binding counts once a finished turn has proven it: a Ready can
+the worker is not cleared and a binding of the task's present life that is not void
+names the host whose bridge sent it. The record keeps the bindings of the lives before
+the task was opened again: they count no more, and a Ready from before that is refused
+on any host (#5275). An earlier binding counts once a finished turn has proven it: a Ready can
 wait while its task moves to another host, and the check of the live head decides
 whether it is current. The bridge voids an unproven one at a move, and its Ready is
 refused. A repeat of a published Ready is done and never refused, whatever has changed
@@ -153,7 +165,8 @@ another task has claimed are refused.
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a
 Ready of it is taken, and at a restart. A Ready for a repository with no row is
 refused too. If the hub or the record cannot be read, nothing is refused: the Ready
-waits.
+waits. A record without its `repo`, `issue` or `bindings`, or of another task, counts
+as one that cannot be read.
 
 Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from
 the direct path and from the queue. `to` is `worker` for the causes `outside` and
@@ -170,6 +183,26 @@ and in health only:
   first refusal, each unskip gets the same answer, and only a new Ready helps. An
   unskip asks the hub for it if the adaptor has not saved that it is there. Until
   then an unskip is checked afresh.
+
+**A task that was opened again** starts its claim anew at the first create of the later
+life, on a new branch or the same one, with a new marker. The claim goes by the `life` of
+the bindings and, where the bind that began the life named none, by that binding's number.
+A turn of the life before can still run after the opening. So a Ready is of this life only
+if it came after the coordinator's decision for the worker's first binding of it that is not
+void (`step`). It waits while the hub does not have that decision, also if the hub has dropped
+it: `skip` such a Ready, and have the coordinator start the task again. The claim keeps the
+place in `since` from the first look on. Where no bind names the life, the claim keeps its
+workers in `begun`: the one that began it, and each other once a Ready of it is published. A
+new binding of one of them begins the next life. Another worker is of the claim's life if both
+were bound since the issue was last said to be open or closed, or if it was bound later and a
+worker of that life still has it. Else its Ready waits: its bridge clears it if its own life has
+ended, and a worker that the claim has begins the next life with its new binding.
+It keeps the pull requests before in `past`, once the forge showed that they were the
+task's. They stay the task's, and a closed one of them does not count for the branch. A
+create without a known pull request can still arrive for `settle_s`, so the later life
+waits for that. A number that the create's answer gave is also read by itself, since the
+list can lack it. If the last one is still open, the later life goes on with it from the
+first Ready that is published, and a Ready on another branch is refused until it is closed.
 
 A task is in hand from its saved claim (`doc.forge.binding.*`) on, also after its
 row has left the settings: scans, webhooks and the start follow its branch and its
@@ -199,15 +232,21 @@ Uncertain outcomes keep the claim spent, including malformed success
 replies and server or gateway failures that may follow creation. If the
 forge then shows no pull request of the branch for `settle_s` of
 `[forge.write]`, counted from the last try, the next attempt sends the
-creation again with the same marker (#4307). If the first one arrives after
-all, the forge refuses the second, and the next attempt finds the first.
+creation again (#4307), with the same marker and the number of the try. If the first
+one arrives after all, the forge refuses the second with HTTP 409, and the next attempt
+finds the first. Any other permanent rejection refuses the Ready, unless the forge shows
+the first one by then. The rejection is saved before that look, and nothing is sent until
+the look succeeds. The claim stays spent, and a new Ready sends the creation again.
+A try that made nothing for sure, as with HTTP 429, starts no new wait.
+The claim keeps the branch tips of all tries. The number in the marker says which of them
+the pull request can have been at (#5275).
 The adaptor saves any returned number before the next read. After a lost
 reply or restart, it reconciles by branch, writer, marker, any saved
 number and current PR fields. The start finds one that closed meanwhile the
 same way, and publishes its closure. No answer can rule out an in-flight
 write, so only time does. The same holds after a crash before sending or
 before recording a rejection. Keep the marker until
-the binding is confirmed. Never reuse a task branch. A push updates
+the binding is confirmed. Never reuse a branch within one life of the task. A push updates
 the PR on the forge. Each subsequent Ready rechecks the association
 and comparison. A stamped PR must agree.
 
@@ -580,7 +619,7 @@ retry_s = 30        # the wait after a comment that could not be written
 quoted = 4000       # the most characters of one text; at most most_quoted
 most_quoted = 20000 # upper ceiling on quoted
 short = 400         # the most characters of a title, an option line or a sanitized name
-console_url = "https://console.example"  # no default; the link is <console_url>/t/<thread>
+console_url = "https://console.example"  # no default; the link is <console_url>/#thread/<thread>
 ```
 
 It works like `[forge.risk]` below. Without `console_url` a comment names the thread and
@@ -600,6 +639,7 @@ with v2 of it) once the write was read back, or `refused`. There is no `accepted
 - The operator closes an issue, and a bridge where the role that it stamped is `triage`.
 - Owner has three: a new issue without `ready` and `priority`, a comment, and `priority`
   set or taken off.
+- Integration has one: a new issue with no labels.
 - What lowers a risk names the owner's `thread`: to add `risk:low`, or to take off
   `risk:sensitive`, `risk-high` or a `tier-N`. A new issue and a renaming have no field for
   a thread, so there it is refused. The adaptor checks that a thread is named, and not by
@@ -1090,9 +1130,9 @@ own and answers from that. The words are compared as unit **owner** compares the
 phrase; case, accents and line breaks do not count. The newest change stands first.
 
 ```
-hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
-hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
-hgl-ai issues show REPO#N [--after NEXT] [--json]
+hgl-ai issues find WORDS... [--repo R] [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--count] [--json]
+hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT] [--count] [--sort number|updated] [--reverse] [--json]
+hgl-ai issues show REPO#N [--after NEXT] [--tail N] [--comments-only] [--json]
 ```
 
 Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
@@ -1104,7 +1144,16 @@ Version 2 of the request (hgl-ai#4550) has two more forms, and gives the labels:
 - **One issue whole** (`show`; `src/adaptor/find/whole.rs`), or one pull request: its text and
   its comments, oldest first. What one answer does not hold comes in parts by `next`. If a
   text that was already given, or begun, has changed since, `after` is refused and the reader
-  starts again.
+  starts again. `--tail N` keeps only the newest `N` comments (following `next` across pages
+  when needed, and cannot be combined with `--after`), and `--comments-only` omits the issue
+  body (combinable with `--tail N` and `--after NEXT`). Both apply to `--json` output as well.
+
+On `find` and `list`, `--count` prints the count of returned issues (`N`, or `N+` when another
+page follows; with `--json`, `{"count": N, "more": bool, "after": ...}` along with `as_of`,
+and `filling` or `withheld` when present). On `list`, `--sort number|updated` sorts the
+returned page deterministically before rendering (lowest number first, or newest `updated_at`
+first with number and repository tie-breakers) and `--reverse` reverses the order. `--count`
+cannot be combined with `--sort` or `--reverse`.
 
 The command sets each line of others' text in and prints nothing of it that steers a terminal.
 It connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
