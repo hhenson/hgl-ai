@@ -347,6 +347,20 @@ pub struct Receipt {
     pub position: Option<(i128, u64)>,
 }
 
+impl Receipt {
+    /// All ordinary report IDs start with cleanup_id, including those
+    /// reloaded from older journals. The publication tail can be much
+    /// later than the end, even in another stream.
+    pub fn end_stamp(&self) -> Option<DeliveryStamp> {
+        let (_, suffix) = self.id.strip_prefix("cleanup/")?.split_once('/')?;
+        let mut fields = suffix.split('/');
+        Some(DeliveryStamp {
+            stream_created: fields.next()?.parse().ok()?,
+            seq: fields.next()?.parse().ok()?,
+        })
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Cleanup {
     #[serde(skip)]

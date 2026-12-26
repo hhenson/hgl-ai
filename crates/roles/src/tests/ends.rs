@@ -1833,30 +1833,134 @@ async fn a_full_legacy_journal_binds_the_generation_before_removing_a_live_check
     assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_successor_acking_closed_cannot_strand_the_original_hosts_retry() {
-    let h = harness();
-    let dir = legacy_checkout(&h);
-    let file = hgl_ai_tree::read_task(&dir).unwrap();
-    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
-    std::fs::create_dir_all(obstruction.join("x")).unwrap();
-    let sibling = h.work().join("w1/demo-91");
-    std::fs::create_dir_all(sibling.join("src")).unwrap();
+fn pending_worker_failure(h: &H, dir: &Path, full: bool) -> PathBuf {
+    let file = hgl_ai_tree::read_task(dir).unwrap();
     let path = h.root.join("data/bridge/cleanup/w1.json");
-    let mut entries = [
-        serde_json::json!({
-            "repo":"demo","issue":90,"review":false,"end":42,"end_stream":10,
-            "failure":"Retry","tries":1,"error":"x".repeat(100)
-        }),
-        serde_json::json!({"repo":"demo","issue":91,"review":false,"end":40,"tries":1}),
-    ];
-    fill_cleanup_scope(&path, &mut entries);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut entries = vec![serde_json::json!({
+        "repo":"demo","issue":90,"review":false,"end":42,"end_stream":10,
+        "failure":"Retry","tries":1,"error":"x".repeat(100)
+    })];
+    if full {
+        entries
+            .push(serde_json::json!({"repo":"demo","issue":91,"review":false,"end":40,"tries":1}));
+        fill_cleanup_scope(&path, &mut entries);
+    }
     // Generation proof has a separate allowance above the full payload.
     entries[0]["generation"] = serde_json::json!({
         "created_at":file.created_at,"seq":40,"handoff_seq":40,"assign_seq":40,
         "created_stream":null,"notes_stream":null
     });
     std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+    path
+}
+
+async fn restart_for_reports(h: &H, count: usize, ready: impl Fn() -> bool) -> Vec<Note> {
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| ready() && h.bus.sent_containing("Cleanup: demo#90").len() >= count)
+        .await;
+    stop_after_fetch(tx, j).await;
+    let reports = h.bus.sent_containing("Cleanup: demo#90");
+    assert_eq!(reports.len(), count);
+    reports
+}
+
+async fn check_superseded_failure(reject: bool) {
+    let h = harness();
+    let dir = legacy_checkout(&h);
+    let path = pending_worker_failure(&h, &dir, false);
+    if reject {
+        h.bus.fail_sends(Kind::Done, u64::MAX);
+    }
+    let closed = note(Kind::Closed, "w1", 90, "closed");
+    h.bus.deliver_in_stream("w1", 10, 43, 1, closed.clone());
+    let (tx, j) = h.start(&["w1"]);
+    assert_eq!(h.bus.wait_settled(43).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    assert!(!dir.exists());
+    if reject {
+        assert!(h.bus.sent_containing("Cleanup: demo#90").is_empty());
+        h.bus.fail_sends(Kind::Done, 0);
+    } else {
+        assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 2);
+    }
+
+    // Replay after broker dedup expires. The accepted reports must each
+    // occur once, including when neither could be sent before restart.
+    h.bus.expire_dup_window();
+    h.bus.deliver_in_stream("w1", 10, 43, 2, closed);
+    let reports = restart_for_reports(&h, 2, || h.bus.events(43).len() >= 2).await;
+    assert_eq!(h.bus.events(43), [Ev::Ack, Ev::Ack]);
+    assert!(
+        reports[0].body.contains("tried again"),
+        "{}",
+        reports[0].body
+    );
+    assert!(reports[1].body.contains("removed demo-90"));
+    let ids: Vec<_> = h
+        .bus
+        .sent_id_calls()
+        .into_iter()
+        .filter(|(_, n)| n.body.contains("Cleanup: demo#90"))
+        .map(|(id, _)| id)
+        .collect();
+    let (failed, accepted) = ids.split_at(ids.len() - 2);
+    let failure = "cleanup/w1/10/42/build-1/retry/false/demo/90/failed";
+    assert_eq!(!failed.is_empty(), reject);
+    assert!(failed.iter().all(|id| id == failure));
+    assert_eq!(accepted, [failure, "cleanup/w1/10/43/build-1"]);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+}
+
+#[tokio::test(start_paused = true)]
+async fn superseded_failure_precedes_the_successful_end() {
+    check_superseded_failure(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn superseded_failure_precedes_success_after_rejection_and_restart() {
+    check_superseded_failure(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_cleanup_reports_follow_the_end_stream_and_sequence() {
+    let h = harness();
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // The publication tail can already be in the successor stream.
+    let journal = serde_json::json!({
+        "receipts": [{
+            "task":{"repo":"demo","issue":90}, "id":"cleanup/w1/10/100/build-1",
+            "body":"[bridge] Cleanup: demo#90: detailed", "position":[20,50]
+        }],
+        "owed":[
+            {"repo":"demo","issue":90,"review":false,"end_stream":10,"end":99,
+             "failure":"Retry","error":"first","ok":true},
+            {"repo":"demo","issue":90,"review":false,"end_stream":20,"end":1,
+             "failure":"Retired","error":"last"}
+        ]
+    });
+    std::fs::write(&path, journal.to_string()).unwrap();
+    let reports = restart_for_reports(&h, 4, || true).await;
+    for (report, expected) in reports
+        .iter()
+        .zip(["first", "removal complete", "detailed", "last"])
+    {
+        assert!(report.body.contains(expected), "{}", report.body);
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_successor_acking_closed_cannot_strand_the_original_hosts_retry() {
+    let h = harness();
+    let dir = legacy_checkout(&h);
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let sibling = h.work().join("w1/demo-91");
+    std::fs::create_dir_all(sibling.join("src")).unwrap();
+    let path = pending_worker_failure(&h, &dir, true);
 
     h.bus.fail_sends(Kind::Done, u64::MAX);
     let closed = note(Kind::Closed, "w1", 90, "closed");
@@ -2076,13 +2180,7 @@ async fn an_interrupted_failure_is_reported_before_recovery() {
             assert!(h.bus.sent_containing("Cleanup: demo#90").is_empty());
             h.bus.fail_sends(Kind::Done, 0);
         }
-        let (tx, j) = h.start(&["w1"]);
-        h.bus
-            .wait_until(|| h.bus.sent_containing("Cleanup: demo#90").len() >= 2)
-            .await;
-        stop_after_fetch(tx, j).await;
-        let reports = h.bus.sent_containing("Cleanup: demo#90");
-        assert_eq!(reports.len(), 2);
+        let reports = restart_for_reports(&h, 2, || true).await;
         assert!(reports[0].body.contains("tried again"));
         assert_eq!(reports[0].body, first);
         assert!(reports[1].body.contains(if reject_through_removal {
@@ -2149,6 +2247,13 @@ fn broken_review(h: &H) -> PathBuf {
     review
 }
 
+async fn restart_for_cleanup(h: &H, text: &str, count: usize) -> Vec<Note> {
+    restart_for_reports(h, count, || {
+        h.bus.events(42).contains(&Ev::Ack) && !h.bus.sent_containing(text).is_empty()
+    })
+    .await
+}
+
 #[tokio::test(start_paused = true)]
 async fn queued_sendback_preserves_worker_removal_when_closed_defers_on_review() {
     let h = harness();
@@ -2180,16 +2285,7 @@ async fn queued_sendback_preserves_worker_removal_when_closed_defers_on_review()
     assert_eq!(owed(&h, 90).unwrap()["ok"], true);
     h.bus.fail_sends(Kind::Done, 0);
     std::fs::remove_dir_all(review).unwrap();
-    let (tx, j) = h.start(&["w1"]);
-    h.bus
-        .wait_until(|| {
-            h.bus.events(42).contains(&Ev::Ack)
-                && !h.bus.sent_containing("Cleanup: demo#90").is_empty()
-        })
-        .await;
-    stop_after_fetch(tx, j).await;
-    let reports = h.bus.sent_containing("Cleanup: demo#90");
-    assert_eq!(reports.len(), 1);
+    let reports = restart_for_cleanup(&h, "Cleanup: demo#90", 1).await;
     let patch = reports[0]
         .body
         .split_once("salvage: ")
@@ -2226,16 +2322,7 @@ async fn closed_keeps_worker_failure_when_review_read_defers_the_end() {
     assert!(!h.bus.events(42).contains(&Ev::Ack));
     std::fs::remove_dir_all(obstruction).unwrap();
     hgl_ai_tree::write_task(&review, &survivor).unwrap();
-    let (tx, j) = h.start(&["w1"]);
-    h.bus
-        .wait_until(|| {
-            h.bus.events(42).contains(&Ev::Ack)
-                && !h.bus.sent_containing("removed demo-90").is_empty()
-        })
-        .await;
-    stop_after_fetch(tx, j).await;
-    let reports = h.bus.sent_containing("Cleanup: demo#90");
-    assert_eq!(reports.len(), 2);
+    let reports = restart_for_cleanup(&h, "removed demo-90", 2).await;
     assert!(reports[0].body.contains("tried again"));
     assert!(reports[1].body.contains("removed demo-90"));
     assert!(review.join("task.json").is_file());
@@ -2627,13 +2714,7 @@ async fn rejected_cleanup_results_survive_restart_in_order() {
             assert!(!dir.exists());
             assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 1);
         }
-        let (tx, j) = h.start(&["w1"]);
-        h.bus
-            .wait_until(|| h.bus.sent_containing("Cleanup: demo#90").len() >= 2)
-            .await;
-        stop_after_fetch(tx, j).await;
-        let reports = h.bus.sent_containing("Cleanup: demo#90");
-        assert_eq!(reports.len(), 2);
+        let reports = restart_for_reports(&h, 2, || true).await;
         assert!(reports[0].body.contains("tried again"));
         assert!(reports[1].body.contains("removed demo-90"));
         assert!(!dir.exists());

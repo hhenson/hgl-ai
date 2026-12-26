@@ -1871,7 +1871,6 @@ impl<B: BusApi> Bridge<B> {
         })
     }
 
-    // Deliver in journal order so recovery never overtakes the failure.
     pub(super) async fn flush_cleanup_reports(&self, seat: &SeatRt) {
         let (mut receipts, failures, compact) = {
             let journal = lock(&seat.cleanup);
@@ -1932,6 +1931,10 @@ impl<B: BusApi> Bridge<B> {
                 body,
             });
         }
+        // Detailed receipts and compact entries live in separate lists.
+        // Merge by the original end, keeping equal stamps stable so the
+        // initial failure still precedes its recovery.
+        receipts.sort_by_cached_key(Receipt::end_stamp);
         for receipt in receipts {
             if let Err(e) = self
                 .publish_cleanup(
