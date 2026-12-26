@@ -4,4 +4,6 @@ macro_rules! integration_items {
     ($($items:item)*) => { $($items)* };
 }
 pub(crate) use integration_items;
+#[cfg(all(feature = "integration", target_os = "linux"))]
+mod support;
 include!("../src/lib.rs");
