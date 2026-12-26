@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_checks::recipe::{Arch, Need, Platform, Recipe, Run, Step, StepTrigger};
+use hgl_ai_checks::test_time::paused;
 use regex::{Captures, Regex};
 
 #[path = "v3-pack.rs"]
@@ -159,15 +160,29 @@ fn main() -> Result<()> {
     if unit == "--pack" {
         return pack::main(env::args().skip(2));
     }
-    let dir = Path::new("units").join(&unit);
+    let snapshot = env::args_os().nth(2).context("missing recipe snapshot")?;
+    let integration = snapshot == "integration.toml";
+    let dir = if integration {
+        // The checkout gate invokes the separate recipe from inside the unit.
+        env::current_dir()?
+    } else {
+        Path::new("units").join(&unit)
+    };
     ensure!(
         fs::symlink_metadata(&dir)?.is_dir(),
         "expected unit directory"
     );
     let dir = fs::canonicalize(dir)?;
+    if unit == "builder" {
+        paused::check(&dir)?;
+    }
     let (platform, arch) = host()?;
-    let snapshot = env::args_os().nth(2).context("missing recipe snapshot")?;
-    let recipe = Recipe::parse(&fs::read_to_string(snapshot)?)?;
+    let text = fs::read_to_string(snapshot)?;
+    let recipe = if integration {
+        Recipe::parse_integration(&text)?
+    } else {
+        Recipe::parse(&text)?
+    };
     ensure!(
         recipe.repo == "hgl-ai" && recipe.unit.as_deref() == Some(&unit),
         "wrong repo or unit"
@@ -188,6 +203,12 @@ fn main() -> Result<()> {
         println!("v3-gate: {label}");
         execute(&dir, &recipe, step, script, &passed).context(label)?;
         passed.insert(step.name.as_str());
+    }
+    if integration {
+        ensure!(
+            passed.contains("pack") && passed.contains("integration"),
+            "integration.toml must run both pack and integration on this host"
+        );
     }
     ensure!(!passed.is_empty(), "no applicable steps");
     Ok(())
