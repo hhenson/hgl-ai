@@ -1,9 +1,121 @@
 //! hgl-ai#3595: a gate or Ready build of a whole repository chooses its steps by one plan.
 use super::*;
+use crate::exec::{ArtifactTarget, CargoPaths, Checkout, Collected, Executor, HostError};
+use crate::exec::{Out, Prep, Probe, StepRun, StepSpec, Workspace};
 
 const FOURTH: &str = "20261218-163500-4c2a22";
 const FIFTH: &str = "20261218-163500-4c2a23";
 const RAN: &str = "run='echo $0 >> $HGL_AI_BUILD_DIR/ran'";
+
+/// Wraps an executor so a named Git subcommand returns a scripted error.
+struct FailGit {
+    inner: Arc<dyn Executor>,
+    on: &'static str,
+    outcome: Option<(i32, &'static str)>,
+}
+
+impl Executor for FailGit {
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+    fn platform(&self) -> Platform {
+        self.inner.platform()
+    }
+    fn sdk(&self, name: &str) -> Option<String> {
+        self.inner.sdk(name)
+    }
+    fn sdk_names(&self) -> Vec<String> {
+        self.inner.sdk_names()
+    }
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
+        self.inner.has_tool(tool)
+    }
+    fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
+        if args.contains(&self.on) {
+            return match self.outcome {
+                Some((code, stderr)) => Ok(Out {
+                    ok: false,
+                    code: Some(code),
+                    stdout: String::new(),
+                    stderr: stderr.into(),
+                }),
+                None => Err(HostError::Failed("git failed".into())),
+            };
+        }
+        self.inner.git(cwd, args)
+    }
+    fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
+        self.inner.index_tree(src, repo)
+    }
+    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
+        self.inner.merge_tree(src, repo, start, head)
+    }
+    fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<(), HostError> {
+        self.inner.fetch_main(src, repo, cancel)
+    }
+    fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
+        self.inner.prepare(c)
+    }
+    fn fetch_dependencies(
+        &self,
+        ws: &Workspace,
+        dir: &str,
+        cargo: Option<&CargoPaths>,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.inner
+            .fetch_dependencies(ws, dir, cargo, sources, log_dir, cancel)
+    }
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        self.inner.prepare_step_dirs(ws, indices)
+    }
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        self.inner.run_step(ws, step, log, cancel)
+    }
+    fn collect(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        patterns: &[String],
+        env: &[(String, String)],
+        target: ArtifactTarget<'_>,
+        cancel: &Cancel,
+    ) -> Collected {
+        self.inner.collect(ws, cwd, patterns, env, target, cancel)
+    }
+    fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.inner.cleanup(ws)
+    }
+    fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
+        self.inner.settle(dir)
+    }
+    fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
+        self.inner.settle_outside(others)
+    }
+    fn clean_all(&self, keep: &BTreeSet<String>) -> Result<(), HostError> {
+        self.inner.clean_all(keep)
+    }
+    fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
+        self.inner.cargo_cache_slots()
+    }
+    fn cargo_cache_path(&self, slot: &str) -> String {
+        self.inner.cargo_cache_path(slot)
+    }
+    fn cargo_cache_size(&self, path: &str) -> Result<u64, HostError> {
+        self.inner.cargo_cache_size(path)
+    }
+    fn remove_cargo_cache(&self, path: &str) -> Result<(), HostError> {
+        self.inner.remove_cargo_cache(path)
+    }
+    fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
+        self.inner.probe(tools)
+    }
+    fn shell(&self, ws: &Workspace, env: &[(String, String)]) -> std::io::Result<i32> {
+        self.inner.shell(ws, env)
+    }
+}
 
 struct Repo {
     _place: tempfile::TempDir,
@@ -125,13 +237,27 @@ impl Repo {
         row
     }
 
-    async fn ready(&mut self, id: &str, head: &str) -> Value {
-        self.give(head);
+    async fn set_exec(&mut self, exec: Arc<dyn Executor>) {
+        let cfg = self.site.worker.lane.cfg.clone();
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.arch = self.site.worker.lane.arch.clone();
+        lane.exec = exec;
+        self.site.worker = Worker::new(lane);
+    }
+
+    fn ready_ask(&self, unit: &str, id: &str, head: &str) -> Message {
         let mut ask = placement::role_request(id);
         ask.body = super::super::ask(STD, id, head);
+        ask.body["unit"] = unit.into();
         let about = ask.env.about.as_mut().unwrap();
         (about.repo, about.issue) = (Some(STD.into()), Some(12));
         about.head = Some(head.into());
+        ask
+    }
+
+    async fn ready(&mut self, id: &str, head: &str) -> Value {
+        self.give(head);
+        let ask = self.ready_ask("repository", id, head);
         self.build(ask, 2).await
     }
 
@@ -426,4 +552,129 @@ async fn ready_gate_and_rerun_prepare_the_base_and_skip_strict_without_one() {
     assert_eq!(strict["reason"], "build has no comparison base");
     assert_eq!(step_row(&orphan, "fallback")["status"], "pass");
     assert_eq!(step_log(&repo, &orphan, "fallback"), "none\n");
+}
+
+/// hgl-ai#5687: a failed path diff drops `compared` and runs all steps, but Ready still
+/// keeps its resolved merge base so strict and fallback guards run against it.
+#[tokio::test]
+async fn a_failed_path_diff_still_runs_strict_and_fallback_with_the_resolved_base() {
+    let mut repo = Repo::new().await;
+    let recipe = format!(
+        "repo='{STD}'\nunit='repository'\n\
+         [[step]]\nname='strict'\npaths=['src/**']\n\
+         env={{HGL_AI_REQUIRES_BASE='1'}}\n\
+         run='test \"$HGL_AI_BASE_SHA\" != none && printf \"%s\\n\" \"$HGL_AI_BASE_SHA\"'\n\
+         [[step]]\nname='fallback'\npaths=['src/**']\n\
+         env={{HGL_AI_REQUIRES_BASE='fallback'}}\n\
+         run='printf \"%s\\n\" \"$HGL_AI_BASE_SHA\"'\n"
+    );
+    write(&repo.origin, "recipe.toml", &recipe);
+    let main = commit(&repo.origin, "marked recipe");
+    let head = repo.change(&[("src/a", "b\n")]);
+
+    let inner = repo.site.worker.lane.exec.clone();
+    repo.set_exec(Arc::new(FailGit {
+        inner,
+        on: "diff",
+        outcome: Some((128, "diff failed")),
+    }))
+    .await;
+
+    let ready = repo.ready(FIRST, &head).await;
+    assert_eq!(ready["compared"], Value::Null);
+    assert_eq!(ready["base"], main);
+    assert_eq!(ready["base_sha"], Value::Null);
+    let dir = repo.site.worker.lane.log_dir(work(&ready)).unwrap();
+    let steps = ready["steps"].as_array().unwrap();
+    for name in ["strict", "fallback"] {
+        let step = steps.iter().find(|s| s["name"] == name).unwrap();
+        assert_eq!(step["status"], "pass", "{name}: {step}");
+        let log = fs::read_to_string(dir.join(format!("{name}.log"))).unwrap();
+        assert_eq!(log, format!("{main}\n"), "{name}");
+    }
+}
+
+/// hgl-ai#5687: an execution failure in `git merge-base` ends Ready as `not-run` rather
+/// than silently treating it as unrelated history and skipping strict guards.
+#[tokio::test]
+async fn a_failed_merge_base_ends_ready_as_not_run_instead_of_skipping_strict() {
+    let mut repo = Repo::new().await;
+    let marked = |unit: &str| {
+        format!(
+            "repo='{STD}'\nunit='{unit}'\n\
+             [[step]]\nname='strict'\nenv={{HGL_AI_REQUIRES_BASE='1'}}\n\
+             run='test \"$HGL_AI_BASE_SHA\" != none && printf \"%s\\n\" \"$HGL_AI_BASE_SHA\"'\n\
+             [[step]]\nname='fallback'\nenv={{HGL_AI_REQUIRES_BASE='fallback'}}\n\
+             run='printf \"%s\\n\" \"$HGL_AI_BASE_SHA\"'\n"
+        )
+    };
+    write(&repo.origin, "recipe.toml", &marked("repository"));
+    write(&repo.origin, "units/demo/recipe.toml", &marked("demo"));
+    let main = commit(&repo.origin, "marked recipes");
+    let head = repo.change(&[("src/a", "b\n")]);
+    let base_exec = repo.site.worker.lane.exec.clone();
+
+    let mut n = 0u32;
+    let mut next = || {
+        n += 1;
+        format!("20261218-163500-5a{n:04x}")
+    };
+    for unit in ["repository", "demo"] {
+        for outcome in [
+            Some((128, "fatal: bad object")),
+            Some((1, "unexpected stderr")),
+            None,
+        ] {
+            repo.set_exec(Arc::new(FailGit {
+                inner: base_exec.clone(),
+                on: "merge-base",
+                outcome,
+            }))
+            .await;
+            repo.give(&head);
+            let ask = repo.ready_ask(unit, &next(), &head);
+            let row = repo.site.build(json!({"request": ask.to_json()})).await;
+            assert_eq!(row["status"], "not-run", "{unit} {outcome:?}: {row}");
+        }
+    }
+
+    // With a working executor, a non-repository Ready prepares its base and skips
+    // strict only on genuine unrelated history.
+    repo.set_exec(base_exec).await;
+    repo.give(&head);
+    let ask = repo.ready_ask("demo", &next(), &head);
+    let demo = repo.build(ask, 2).await;
+    assert_eq!(demo["base"], main);
+    assert_eq!(demo["base_sha"], Value::Null);
+    let dir = repo.site.worker.lane.log_dir(work(&demo)).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("strict.log")).unwrap(),
+        format!("{main}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("fallback.log")).unwrap(),
+        format!("{main}\n")
+    );
+
+    git(&repo.origin, &["switch", "-q", "--orphan", "other"]);
+    git(&repo.origin, &["checkout", "main", "--", "."]);
+    let orphan_head = commit(&repo.origin, "of no main");
+    git(&repo.origin, &["switch", "-q", "main"]);
+    repo.give(&orphan_head);
+    let ask = repo.ready_ask("demo", &next(), &orphan_head);
+    let orphan = repo.build(ask, 2).await;
+    assert_eq!(orphan["base"], Value::Null);
+    let strict = orphan["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "strict")
+        .unwrap();
+    assert_eq!(strict["status"], "skipped");
+    assert_eq!(strict["reason"], "build has no comparison base");
+    let dir = repo.site.worker.lane.log_dir(work(&orphan)).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("fallback.log")).unwrap(),
+        "none\n"
+    );
 }

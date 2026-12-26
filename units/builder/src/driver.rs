@@ -99,8 +99,8 @@ pub struct Options {
     pub gate: bool,
     /// A build run retrying a failed gate needs each selected step's whole suite.
     pub gate_rerun: bool,
-    /// A Ready build: its pass is proof a gate can reuse, so it runs every
-    /// base guard (hgl-ai#2913).
+    /// A Ready build: its pass is proof a gate can reuse when it has a prepared
+    /// comparison base (hgl-ai#2913, #5687).
     pub ready: bool,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,

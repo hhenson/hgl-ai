@@ -213,9 +213,18 @@ fn unescape(body: &str) -> String {
                 let hex: String = chars.by_ref().take(2).collect();
                 text.push(u8::from_str_radix(&hex, 16).map_or('\0', char::from));
             }
-            Some('u') => {
-                chars.by_ref().take_while(|&c| c != '}').for_each(drop);
-                text.push('\0');
+            Some('u') if chars.peek() == Some(&'{') => {
+                chars.next();
+                let hex: String = chars
+                    .by_ref()
+                    .take_while(|&c| c != '}')
+                    .filter(|&c| c != '_')
+                    .collect();
+                let ch = u32::from_str_radix(&hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or('\0');
+                text.push(ch);
             }
             _ => text.push('\0'),
         }
@@ -454,5 +463,13 @@ let _ = "// also not a line comment";
         let found = line_comments(source);
         let comments: Vec<&str> = found.iter().map(|&(_, s)| s).collect();
         assert_eq!(comments, ["// real line comment"]);
+    }
+
+    #[test]
+    fn decodes_unicode_escapes_in_string_literals() {
+        let source = r#"let p = "../../c\u{61}p/\u{00_75}nit.toml";"#;
+        let lits = string_literals(source);
+        assert_eq!(lits.len(), 1);
+        assert_eq!(lits[0].1, "../../cap/unit.toml");
     }
 }

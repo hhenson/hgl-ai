@@ -1100,22 +1100,21 @@ impl Lane {
             self.keeps_stamp(&ws.src, unit, &candidate)?;
         }
         let omissions = candidate.left_out.clone();
+        // Ready prepares the merge base of its head and `main` as its comparison base,
+        // independent of whether whole-repository path selection later succeeds (a failed
+        // diff drops `compared` and runs all steps, which must still receive the resolved
+        // base so strict guards run). Record it in `base`, leaving `base_sha` absent
+        // because Ready does not merge onto `main` (hgl-ai#5687).
+        if purpose == "ready"
+            && ws.base_sha.is_none()
+            && let Some(base) = self.merge_base(&ws, main)?
+        {
+            ws.base_sha = Some(base.clone());
+            meta.base = Some(base);
+        }
         let whole = whole::planned(unit, purpose)
             .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
             .transpose()?;
-        // Ready prepares the commit it names as `compared` (the merge base of its
-        // head and `main`) as its comparison base. Record it in `base`, leaving
-        // `base_sha` absent because Ready does not merge onto `main` (hgl-ai#5687).
-        if purpose == "ready" && ws.base_sha.is_none() {
-            let base = match &whole {
-                Some(whole) => whole.compared.clone(),
-                None => self.branched_at(&ws, main).ok(),
-            };
-            if let Some(base) = base.filter(|sha| crate::check_head(sha).is_ok()) {
-                ws.base_sha = Some(base.clone());
-                meta.base = Some(base);
-            }
-        }
         let pins = pins::moved(&landed, &candidate);
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
             candidate
@@ -1266,7 +1265,7 @@ impl Lane {
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
-            // Explicit steps are no implicit iteration: a guard among them runs.
+            // Explicit steps are no implicit iteration; strict guards still need a base.
             only,
             plan: whole.as_ref().map(|w| w.steps.clone()),
             main: known,

@@ -669,9 +669,11 @@ nothing else would run. Such a build has not run in full. A marked
 recipe adds the base to the work and admission identity. Without a
 base, a fallback may read a ref that moves while it runs, so the job
 shares and replays no result. Its Ready result answers a gate only when
-the Ready job had a prepared base, and only for that exact base. Ready
-keys carry a policy version, so older passes answer no gate (#2913,
-#5687).
+the Ready job had a prepared base, and only for that exact base
+(#5687). Ready keys carry a policy version (`ready.v4`), so passes from
+before that policy answer no gate (#2913); unmarked recipes keep their
+existing keys, while older marked Ready jobs had no prepared base and
+therefore stored no Ready key.
 
 ## The steps of a whole repository
 
