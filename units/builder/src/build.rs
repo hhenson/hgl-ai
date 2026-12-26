@@ -498,6 +498,9 @@ pub struct Summary {
     /// for a local run and until the builder has checked it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<SlotUse>,
+    /// Why the builder started cold when it expected to reuse a slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_reason: Option<String>,
     /// A worktree build (hgl-ai#1321): the commit built is a snapshot of a role's
     /// worktree as it stands, not a pushed commit. It gives no verdict.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
