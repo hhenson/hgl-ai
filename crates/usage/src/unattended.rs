@@ -13,6 +13,12 @@ pub const ENV: &[(&str, &str)] = &[
     ("BROWSER", "/usr/bin/false"),
     ("GH_BROWSER", "/usr/bin/false"),
     ("GH_PROMPT_DISABLED", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ASKPASS", "/bin/false"),
+    ("SSH_ASKPASS", "/bin/false"),
+    // A tool can allocate a new tty inside the turn. Force askpass even without DISPLAY.
+    ("SSH_ASKPASS_REQUIRE", "force"),
+    ("GCM_INTERACTIVE", "never"),
     ("AGY_CLI_NONINTERACTIVE_HEADLESS", "1"),
     ("AGY_CLI_INTERACTIVE_HEADLESS", "0"),
     #[cfg(target_os = "macos")]
@@ -70,6 +76,21 @@ pub fn agy_has_models(ok: bool, stdout: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_git_credentials_cannot_prompt() {
+        let cmd = command("git").unwrap();
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        for (key, value) in [
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_ASKPASS", "/bin/false"),
+            ("SSH_ASKPASS", "/bin/false"),
+            ("SSH_ASKPASS_REQUIRE", "force"),
+            ("GCM_INTERACTIVE", "never"),
+        ] {
+            assert_eq!(envs[OsStr::new(key)], Some(OsStr::new(value)), "{key}");
+        }
+    }
 
     #[test]
     fn macos_forces_agy_file_token_storage() {

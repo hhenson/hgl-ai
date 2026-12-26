@@ -32,3 +32,7 @@ senders = ["bridge", "operator"]
 name = "req.builder.artifact"
 senders = ["tester", "deploy", "release", "operator"]
 note = "a build's artifacts, fetched by build (the tester, deploy and release cards); page 3 has no row for it"
+
+[[request]]
+name = "req.builder.cancel"
+senders = ["lander"]

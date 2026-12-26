@@ -9,6 +9,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
 };
 
 #[path = "integration/kept.rs"]
@@ -53,16 +54,16 @@ fn dir(v: &Value) -> PathBuf {
     PathBuf::from(v["dir"].as_str().unwrap())
 }
 
-struct Fixture {
-    _temp: tempfile::TempDir,
-    root: PathBuf,
-    git: Git,
-    seed: PathBuf,
+// Keep the template in memory so its setup directory is cleaned up before any
+// fixture uses it. Each restore writes fresh files, including the Git objects.
+struct Seed {
+    directories: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>, fs::Permissions)>,
     base: String,
     head: String,
 }
-impl Fixture {
-    fn new() -> Self {
+impl Seed {
+    fn capture() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let git = testing::git(&root);
@@ -73,6 +74,72 @@ impl Fixture {
         git.run(&seed, ["checkout", "main"]).unwrap();
         let base = commit(&git, &seed, "base", "there", "base");
         git.run(&seed, ["push", "origin", "main"]).unwrap();
+        let mut snapshot = Self {
+            directories: Vec::new(),
+            files: Vec::new(),
+            base,
+            head,
+        };
+        for path in ["demo.git", "demo-seed"] {
+            snapshot.capture_dir(&root, Path::new(path));
+        }
+        snapshot
+    }
+
+    fn capture_dir(&mut self, root: &Path, relative: &Path) {
+        self.directories.push(relative.to_owned());
+        for entry in fs::read_dir(root.join(relative)).unwrap() {
+            let entry = entry.unwrap();
+            let path = relative.join(entry.file_name());
+            let metadata = entry.path().symlink_metadata().unwrap();
+            if metadata.is_dir() {
+                self.capture_dir(root, &path);
+            } else {
+                assert!(metadata.is_file(), "unexpected seed entry: {path:?}");
+                self.files.push((
+                    path,
+                    fs::read(entry.path()).unwrap(),
+                    metadata.permissions(),
+                ));
+            }
+        }
+    }
+
+    fn restore(&self, root: &Path) {
+        for directory in &self.directories {
+            fs::create_dir(root.join(directory)).unwrap();
+        }
+        for (relative, bytes, permissions) in &self.files {
+            let path = root.join(relative);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, permissions.clone()).unwrap();
+        }
+    }
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    git: Git,
+    seed: PathBuf,
+    base: String,
+    head: String,
+}
+impl Fixture {
+    fn new() -> Self {
+        static SEED: OnceLock<Seed> = OnceLock::new();
+        let snapshot = SEED.get_or_init(Seed::capture);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        snapshot.restore(&root);
+        let git = testing::git(&root);
+        let seed = root.join("demo-seed");
+        let origin = root.join("demo.git");
+        git.run(
+            &seed,
+            ["remote", "set-url", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
         fs::write(
             root.join("host.toml"),
             format!(
@@ -86,8 +153,8 @@ impl Fixture {
             root,
             git,
             seed,
-            base,
-            head,
+            base: snapshot.base.clone(),
+            head: snapshot.head.clone(),
         }
     }
     fn command(&self, args: &[&str]) -> Command {
@@ -165,6 +232,51 @@ impl Fixture {
             .trim()
             .to_owned()
     }
+}
+
+#[test]
+fn simultaneous_fixtures_have_independent_remotes_and_checkouts() {
+    let first = Fixture::new();
+    let second = Fixture::new();
+    assert_eq!(first.head, second.head);
+    assert_eq!(first.base, second.base);
+
+    let first_topic = first.rebase_topic();
+    assert_ne!(first_topic, second.head);
+    assert_eq!(first.head(&first.topic()), first_topic);
+    assert_eq!(second.head(&second.topic()), second.head);
+    assert_eq!(
+        fs::read_to_string(first.seed.join("topic")).unwrap(),
+        "rebased"
+    );
+    assert!(!second.seed.join("topic").exists());
+
+    first.delete_topic();
+    let first_origin = first.root.join("demo.git");
+    let second_origin = second.root.join("demo.git");
+    let resolve_topic = ["rev-parse", "--verify", "refs/heads/topic"];
+    assert!(!first.git.output(&first_origin, resolve_topic).unwrap().ok);
+    assert_eq!(
+        second
+            .git
+            .run(&second_origin, resolve_topic)
+            .unwrap()
+            .trim(),
+        second.head
+    );
+
+    first.disconnect();
+    let remote = ["ls-remote", "--exit-code", "origin", "refs/heads/topic"];
+    assert!(!first.git.output(&first.seed, remote).unwrap().ok);
+    assert_eq!(
+        second.git.run(&second.seed, remote).unwrap().trim(),
+        format!("{}\trefs/heads/topic", second.head)
+    );
+
+    let first_root = first.root.clone();
+    drop(first);
+    assert!(!first_root.exists());
+    assert!(second_origin.is_dir());
 }
 
 #[test]
