@@ -12,15 +12,15 @@ use std::{
     sync::OnceLock,
 };
 
-#[path = "integration/kept.rs"]
+#[path = "live/kept.rs"]
 mod kept;
-#[path = "integration/life.rs"]
+#[path = "live/life.rs"]
 mod life;
-#[path = "integration/recover.rs"]
+#[path = "live/recover.rs"]
 mod recover;
-#[path = "integration/submodules.rs"]
+#[path = "live/submodules.rs"]
 mod submodules;
-#[path = "integration/ways.rs"]
+#[path = "live/ways.rs"]
 mod ways;
 
 const KEY: &str = "host-a=demo=12";
