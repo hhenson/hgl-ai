@@ -261,9 +261,11 @@ impl RunLock {
             bail!("in-use");
         }
         self.keep(&Groups::default())?;
+        // While the ID is present a retry still needs the snapshot to exclude
+        // older processes. An empty lock makes a leftover snapshot harmless.
+        file.set_len(0)?;
         #[cfg(target_os = "linux")]
         snapshot::clear(&self.path)?;
-        file.set_len(0)?;
         file.rewind()?;
         Ok(Idle(file, self.path.clone()))
     }
@@ -775,6 +777,42 @@ mod left {
         // The first process is another user's, unless root runs this.
         let first = imp::bind(1).unwrap().unwrap();
         assert!(!first.gone());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_snapshot_cleanup_leaves_no_run_to_scan_again() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let env = [("XDG_STATE_HOME".into(), dir.path().into())].into();
+        let runs = RunLock::new(&env, "host-a=demo=12").unwrap();
+        let since = runs.path.with_extension("since");
+        let saved = dir.path().join("saved");
+        let record = format!("run:{}:[42,[7]]", boot().unwrap());
+        fs::write(&runs.path, "run").unwrap();
+        fs::write(&since, &record).unwrap();
+
+        // Interrupt cleanup at remove_file, after the scan read the snapshot.
+        let result = runs
+            .settle_with(|_, _, marker, _| {
+                assert_eq!(marker, Some(record.as_str()));
+                if !saved.exists() {
+                    fs::rename(&since, &saved)?;
+                    fs::create_dir(&since)?;
+                }
+                Ok(Found::new())
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(fs::read(&runs.path).unwrap().is_empty());
+
+        // Recreate the state a killed role leaves between truncate and unlink.
+        fs::remove_dir(&since).unwrap();
+        fs::rename(&saved, &since).unwrap();
+        runs.settle_with(|_, _, _, _| panic!("rescanned a completed run"))
+            .await
+            .unwrap();
+        assert!(!since.exists());
     }
 
     #[test]
