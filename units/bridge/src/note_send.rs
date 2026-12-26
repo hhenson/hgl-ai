@@ -1529,6 +1529,17 @@ mod relay_tests {
         let saved = hub.doc_update(&key, live.value, live.revision).await;
         saved.unwrap();
         publish_turn_start(&handler).await;
+        // A refusal of an earlier Ready reached the coordinator after
+        // this start. Its controller note is still waiting for delivery.
+        let decision = Draft::new(
+            "evt.coordinator.decision",
+            json!({"trigger":1,"rule":"ready-refused","action":"escalate","to":"controller",
+                "reason":"Ready refused","candidates":[],"state":"applied"}),
+        )
+        .v(2)
+        .about(ready.about.clone().unwrap());
+        let coordinator = p.connect("coordinator");
+        let tail = coordinator.publish(decision).await.unwrap().place.seq;
         let bus = successor(&p, &handler);
         let publish = p.hub.gate("publish:evt.roles.ready");
         let send = handler.publish(ready, None);
@@ -1542,18 +1553,14 @@ mod relay_tests {
         })
         .await;
         let events = p.hub.stored();
-        assert_eq!(events.len(), if by_override { 2 } else { 3 });
-        let original = events[0].decode().unwrap();
-        let repeated = events.last().unwrap().decode().unwrap();
-        assert_eq!(repeated.env.sender, "bridge.second");
-        assert_eq!(repeated.env.kind, original.env.kind);
-        assert_ne!(repeated.env.id, original.env.id);
-        assert_eq!(repeated.env.about, original.env.about);
-        assert_eq!(repeated.body, original.body);
-        if !by_override {
-            assert_eq!(repeated.env.kind, "evt.bridge.note");
-            assert_eq!(repeated.env.about.unwrap().ask.as_deref(), Some("release"));
-        }
+        // Only the fence follows the decision. In particular there is
+        // no later start to retire the pending escalation.
+        assert_eq!(events.len(), if by_override { 3 } else { 4 });
+        let fence = events.last().unwrap().decode().unwrap();
+        assert_eq!(fence.place.seq, tail + 1);
+        assert_eq!(fence.env.sender, "bridge.second");
+        assert_eq!(fence.env.kind, "evt.bridge.fence");
+        assert_eq!(fence.body, json!({"turn":handler.turn,"tail":tail}));
         publish.open();
         assert!(send.await.is_err());
         assert!(handler.bus.hub.fetch("ready").await.unwrap().is_none());
@@ -1571,16 +1578,16 @@ mod relay_tests {
             result = &mut send => panic!("missed publication: {result:?}"),
             () = publish.reached() => {}
         }
-        let repeat = p.hub.gate("publish:evt.bridge.turn");
+        let fence = p.hub.gate("publish:evt.bridge.fence");
         let takeover = bind_over_ready(&bus, &handler);
         tokio::pin!(takeover);
         tokio::select! {
             result = &mut takeover => panic!("missed takeover: {result:?}"),
-            () = repeat.reached() => {}
+            () = fence.reached() => {}
         }
         publish.open();
         send.await.unwrap();
-        repeat.open();
+        fence.open();
         takeover.await.unwrap();
         let events = p.hub.stored();
         assert_eq!(events.len(), 2);

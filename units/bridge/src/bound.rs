@@ -1703,27 +1703,25 @@ pub(super) async fn late(
     Ok(d.term().await?)
 }
 
-/// Restate the note's admission, which the seat has already decided. An
-/// override without a note has only the saved start. Keep its exact body
-/// and turn id. Use a fresh envelope so EVT won't return an old receipt.
-fn admission(turn: &Value) -> Result<Draft> {
-    let (draft, about) = if let Some(end) = completion::ended_notice(turn)? {
-        let notice = Draft::new("evt.bridge.note", end);
-        (notice, completion::notice_about(turn)?)
-    } else {
-        let start = Draft::new("evt.bridge.turn", turn["start"].clone()).v(3);
-        (start, completion::stored_about(turn)?)
+/// Consume only the place reserved for Ready. This says nothing about the
+/// turn's lifetime or whether the subsequent binding write succeeds. In
+/// particular, a fresh start would cancel an escalation and mislead renewal.
+pub(super) async fn fence_ready(bus: &Bus, turn: &str, tail: u64) -> Result<()> {
+    let body = json!({"turn":turn,"tail":tail});
+    bus.check("evt.bridge.fence.v1", &body)?;
+    let fence = Draft::new("evt.bridge.fence", body).expected_events_tail(tail);
+    let through = match bus.hub.publish(fence).await {
+        Ok(receipt) => receipt.place.seq,
+        Err(kit::HubError::Conflict { .. }) => bus.hub.events_tail().await?.seq,
+        Err(error) => return Err(error.into()),
     };
-    Ok(match about {
-        Some(about) => draft.about(about),
-        None => draft,
-    })
+    ensure!(through > tail, "EVT has not passed Ready reservation {tail}");
+    Ok(())
 }
 
 /// A Ready in flight can only take the place immediately after its saved
-/// tail. Restate the admission at that place alone, so even a delayed
-/// restatement cannot follow the turn end. A new reservation invalidates
-/// the seat write. Neither host's disk report is needed.
+/// tail. A new reservation invalidates the seat write. Neither host's disk
+/// report is needed.
 pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Result<bool> {
     let turn = &doc.value["turn"];
     if next.get("turn").is_none()
@@ -1731,16 +1729,8 @@ pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Re
         && bus.hub.events_tail().await?.seq <= tail
     {
         ensure!(completion::startable(bus, turn), "invalid Ready turn start");
-        let repeat = admission(turn)?.expected_events_tail(tail);
-        let through = match bus.hub.publish(repeat).await {
-            Ok(receipt) => receipt.place.seq,
-            Err(kit::HubError::Conflict { .. }) => bus.hub.events_tail().await?.seq,
-            Err(error) => return Err(error.into()),
-        };
-        ensure!(
-            through > tail,
-            "EVT has not passed Ready reservation {tail}"
-        );
+        let id = turn["id"].as_str().context("missing Ready turn id")?;
+        fence_ready(bus, id, tail).await?;
     }
     doc.save_if_current(bus, next).await
 }

@@ -388,7 +388,7 @@ fn other_notices(turn: &Value) -> Result<Vec<(String, Value)>> {
 }
 
 /// The reply's ask stays on its note's admission, from the claim on.
-pub(super) fn notice_about(turn: &Value) -> Result<Option<kit::About>> {
+fn notice_about(turn: &Value) -> Result<Option<kit::About>> {
     let note = turn["notes"][0].as_str().context("missing note")?;
     let found = turn["matched"].get(note).or_else(|| {
         let claim = &turn["claim"];
