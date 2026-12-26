@@ -3212,7 +3212,9 @@ impl Trees {
                 std::ffi::OsString::from(oid),
             ];
             let mode = if is_exec { exec_mode } else { 0 };
-            let print = self.git.read(src, &cmd, |r| aside::stream_print_reader(r, mode))?;
+            let print = self
+                .git
+                .read(src, &cmd, |r| aside::stream_print_reader(r, mode))?;
             out.insert(path, Some(print));
         }
         Ok(out)
