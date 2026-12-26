@@ -377,7 +377,7 @@ impl Intent {
 }
 
 impl Order {
-    fn matches(&self, want: &Intent, revision: Revision) -> bool {
+    fn matches(&self, want: &Intent, revision: Option<Revision>) -> bool {
         let old = &self.intent;
         match old.action.as_str() {
             "escalate" => (),
@@ -393,7 +393,7 @@ impl Order {
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
-        self.revision == revision
+        revision.is_none_or(|r| self.revision == r)
             && old.action == want.action
             && old.pr == want.pr
             && old.head == want.head
@@ -1282,18 +1282,36 @@ impl Handling<'_> {
             limits: Limits::new(&rules, &tuning),
             now: hub.clock().now(),
         });
+        let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
-            && let Some(why) = j.row.routing.attention(task, ask, visit.as_ref(), dropped)
+            && let Some(why) = j.row.routing.attention(task, ask, Some(now), dropped)
         {
-            j.row.routing.told_controller();
-            review = Some(Intent::escalate(
-                ask.change,
-                &rules,
-                why.into(),
-                tuning.escalation_bytes,
-            ));
+            let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes);
+            let told = j.row.routing.unrun_told(now);
+            let saved = j.row.routing.review.as_ref().filter(|order| {
+                if !now.holds(order.visit) {
+                    return false;
+                }
+                let mut want = intent.clone();
+                want.recipient = order.intent.recipient.clone();
+                order.matches(&want, None)
+            });
+            let due = match saved {
+                _ if told != Some(true) => true,
+                Some(order) if order.intent.recipient == intent.recipient => true,
+                // A new controller may take an alert whose decision is still
+                // unpublished. Once published, the decision fixes its recipient.
+                Some(order) if !order.sent => {
+                    published(hub, &order.decision(task), None).await?.is_none()
+                }
+                _ => false,
+            };
+            if due {
+                unrun_alert = told.is_some();
+                review = Some(intent);
+            }
         }
         for (slot, want) in [
             (Slot::Signoff, signoff),
@@ -1331,12 +1349,12 @@ impl Handling<'_> {
             }
             // Its turn is over with no answer, so the same request is due again.
             let unread = reviewing && j.row.routing.unread(old.as_ref());
+            let unrun_alert = reviewing && unrun_alert;
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    !(reviewing && early)
-                        && !unread
-                        && visit.as_ref().is_some_and(|v| v.holds(o.visit))
-                        && o.matches(i, rules_doc.revision)
+                    visit.as_ref().is_some_and(|v| v.holds(o.visit))
+                        && (unrun_alert || !(unread || reviewing && early))
+                        && o.matches(i, (!unrun_alert).then_some(rules_doc.revision))
                 }
                 (None, None) => true,
                 _ => false,
@@ -1480,6 +1498,9 @@ impl Handling<'_> {
                 // Only this bind's own refusal says what to wait for now.
                 j.row.routing.waiting = None;
                 j.row.routing.blocked = None;
+            }
+            if unrun_alert {
+                j.row.routing.told_controller();
             }
             rev = j.save(hub, Some(rev)).await?;
             let revision = rules_doc.revision;

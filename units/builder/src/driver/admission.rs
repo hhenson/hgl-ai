@@ -465,7 +465,7 @@ pub struct Host {
     /// Notified once the pool knows of a launch.
     #[cfg(test)]
     known: std::sync::Condvar,
-    #[cfg(feature = "integration")]
+    #[cfg(test)]
     pub(crate) blocked: tokio::sync::Notify,
 }
 
@@ -743,6 +743,36 @@ impl Host {
         Ok(pool)
     }
 
+    /// Real admission and shared peak accounting, independent of the test host's load.
+    #[cfg(test)]
+    pub(crate) fn scripted(
+        cfg: &crate::config::Builder,
+        ledger: &std::path::Path,
+    ) -> std::io::Result<Arc<Self>> {
+        let ram = 128 << 30;
+        let rules = Rules::new(cfg, ram).map_err(std::io::Error::other)?;
+        let mut pool = Self::with_rules(
+            rules,
+            |rules| {
+                Ok(Capacity {
+                    idle_measured: false,
+                    since: None,
+                    bytes: rules.total,
+                    cores: usize::MAX,
+                })
+            },
+            true,
+            Some(Ledger::open(ledger)?),
+        );
+        let host = Arc::get_mut(&mut pool).unwrap();
+        host.ram = ram;
+        host.check = Some(crate::lane::largest_check());
+        let peaks = &mut host.state.get_mut().unwrap().peaks;
+        peaks.share(ledger.join(PEAKS));
+        peaks.kept = host.rules.get_mut().unwrap().peaks_kept;
+        host.clock = Some(Box::new(|_| Duration::ZERO));
+        Ok(pool)
+    }
     #[cfg(test)]
     pub fn new(total: u64, cores: usize, allows_slices: bool) -> Arc<Self> {
         let mut pool = Self::with_ledger(
@@ -772,7 +802,7 @@ impl Host {
 
     /// The wake of a release, without one.
     #[cfg(test)]
-    pub(super) fn wake_waiters(&self) {
+    pub(crate) fn wake_waiters(&self) {
         self.state.lock().unwrap().notify();
     }
 
@@ -841,7 +871,7 @@ impl Host {
             queued: Default::default(),
             #[cfg(test)]
             known: Default::default(),
-            #[cfg(feature = "integration")]
+            #[cfg(test)]
             blocked: Default::default(),
         })
     }
@@ -1074,10 +1104,19 @@ impl Host {
         Ok((free, view, peers.places, running))
     }
 
-    /// Whether a waiting build must look again on its own: another process's release
-    /// wakes no waiter here.
+    /// Whether the pool uses a ledger shared with other builders.
     pub(crate) fn shared(&self) -> bool {
         self.ledger.is_some()
+    }
+
+    /// A peer cannot notify us across processes. With a scripted clock the
+    /// test supplies that event explicitly, even for a shared ledger.
+    pub(super) fn polls_ledger(&self) -> bool {
+        #[cfg(test)]
+        if self.clock.is_some() {
+            return false;
+        }
+        self.shared()
     }
 
     /// Use the existing ledger wake to keep a recent CPU baseline even
@@ -1363,6 +1402,11 @@ impl BuildAdmission {
             }
             if let Some(why) = client.blocked() {
                 refused(why.report("SDK installation"));
+            }
+            #[cfg(test)]
+            if self.host.clock.is_some() {
+                wait.notified();
+                continue;
             }
             wait.again()?;
         }
@@ -1656,7 +1700,7 @@ impl Client {
                 state.wakes.remove(&self.id);
             }
         } else {
-            #[cfg(feature = "integration")]
+            #[cfg(test)]
             self.host.blocked.notify_one();
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
                 if waiter.ask != ask {

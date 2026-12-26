@@ -15,9 +15,8 @@ async fn only_owners_change_review_even_through_a_revert() {
     let before = ok(&ctx, &controller(set("count", "tasks_in_hand", json!(2)))).await;
     let legacy = ctx.hub.doc_get(RULES).await.unwrap().unwrap();
     assert!(!proved(ctx.hub.as_ref(), &legacy).await);
-    let add = set("add", "review", dec14());
-    refuse_intact(&ctx, &controller(add.clone())).await;
-    let first = ok(&ctx, &tapped(add)).await;
+    refuse_intact(&ctx, &controller(set("add", "review", dec14()))).await;
+    let first = ok(&ctx, &tapped(set("add-with-tap", "review", dec14()))).await;
     for m in [
         set("same", "review", dec14()),
         set("next", "review", dec19()),
@@ -43,7 +42,7 @@ async fn only_owners_change_review_even_through_a_revert() {
     ok(&ctx, &set("clear", "review", Value::Null)).await;
     refuse_intact(&ctx, &controller(revert("restore", &first["revision"]))).await;
     assert!(current(&ctx).await.get("review").is_none());
-    ok(&ctx, &revert("restore", &first["revision"])).await;
+    ok(&ctx, &revert("owner-restore", &first["revision"])).await;
     ok(&ctx, &revert("clear-again", &before["revision"])).await;
     assert!(current(&ctx).await.get("review").is_none());
 }

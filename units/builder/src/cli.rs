@@ -2009,7 +2009,6 @@ mod tests {
         assert!(why.to_string().contains("HGL_AI_RELAY"), "{why}");
         assert!(command(BTreeMap::new(), &["status", BUILT]).await.is_err());
     }
-    #[cfg(feature = "integration")]
     fn hub() -> (
         hgl_ai_kit::hub::memory::MemoryHub,
         hgl_ai_kit::clock::ScriptedClock,
@@ -2018,18 +2017,20 @@ mod tests {
         hub.rights(&crate::rights(true));
         (hub, clock)
     }
-    #[cfg(feature = "integration")]
     fn host_a(root: &std::path::Path) -> Settings {
-        serde_json::from_value(json!({"host":"host-a","root":root,
+        let mut cfg: Settings = serde_json::from_value(json!({"host":"host-a","root":root,
 "tree":"unused","checks":"unused",
             "toolchain":"example"}))
-        .unwrap()
+        .unwrap();
+        cfg.script = Some(Default::default());
+        cfg
     }
     /// hgl-ai#3132
     #[cfg(feature = "integration")]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn each_start_gives_the_boot_of_the_host() {
-        let (hub, clock) = hub();
+        let hub = hgl_ai_kit::hub::memory::MemoryHub::new(Arc::new(UtcClock));
+        hub.rights(&crate::rights(true));
         let root = tempfile::tempdir().unwrap();
         let builder = Arc::new(hub.connect("builder.host-a"));
         let ups = |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
@@ -2040,7 +2041,9 @@ mod tests {
         // The system can correct the time of its boot between two reads.
         let mut boots = vec![way::boot().unwrap()];
         for start in 1..=2 {
-            let service = serve(builder.clone(), host_a(root.path()), stream::pending());
+            let mut cfg = host_a(root.path());
+            cfg.script = None;
+            let service = serve(builder.clone(), cfg, stream::pending());
             let stop = async {
                 hub.until(|h| ups(h).len() == start).await;
                 control(builder.as_ref(), "host-a", "handover")
@@ -2049,7 +2052,6 @@ mod tests {
             };
             tokio::join!(service, stop).0.unwrap();
             boots.push(way::boot().unwrap());
-            clock.advance(chrono::Duration::hours(1));
         }
         for up in ups(&hub) {
             let body = up.decode().unwrap().body;
@@ -2058,7 +2060,6 @@ mod tests {
         }
     }
     /// hgl-ai#4090: the host file has a bad table, and a request waits already.
-    #[cfg(feature = "integration")]
     #[tokio::test(start_paused = true)]
     async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
         use hgl_ai_kit::hub::memory::Ev;
@@ -2106,7 +2107,6 @@ mod tests {
         asked.abort();
     }
     /// hgl-ai#3027, hgl-ai#3940
-    #[cfg(feature = "integration")]
     #[tokio::test(start_paused = true)]
     async fn serve_goes_on_after_a_hub_error_that_ended_its_requests() {
         for control_state in ["handover", "retired"] {
@@ -2205,6 +2205,7 @@ mod tests {
         std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut cfg = host_a(&dir.join("service"));
+        cfg.script = None;
         cfg.tree = tree;
         let builder = Arc::new(hub.connect("builder.host-a"));
         let sign_doc = "doc.builder.sign.host-a";

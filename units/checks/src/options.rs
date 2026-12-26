@@ -21,6 +21,13 @@ pub struct Options {
     pub rules: Vec<String>,
 }
 
+pub(crate) fn root(value: Option<String>) -> Result<PathBuf> {
+    value
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("--root needs a value"))
+}
+
 /// The value of a `--rule`: a missing or an empty one is a usage error.
 pub(crate) fn rule(value: Option<String>) -> Result<String, Usage> {
     value
@@ -28,27 +35,40 @@ pub(crate) fn rule(value: Option<String>) -> Result<String, Usage> {
         .ok_or_else(|| Usage("--rule needs the name of a rule".into()))
 }
 
+/// An option-looking value must be attached with `=`.
+pub(crate) fn option_value<'a>(
+    inline: Option<String>,
+    it: &mut std::iter::Peekable<impl Iterator<Item = &'a String>>,
+) -> Option<String> {
+    inline.or_else(|| {
+        if it.peek().is_some_and(|arg| !arg.starts_with('-')) {
+            it.next().cloned()
+        } else {
+            None
+        }
+    })
+}
+
 impl Options {
     /// The options after the command's name; `base_ok` is whether the command has `--base`.
     pub fn parse(ctx: &Ctx, base_ok: bool) -> Result<Self> {
         let mut options = Self::default();
-        let mut it = command_args(ctx).iter().skip(1);
+        let mut it = command_args(ctx).iter().skip(1).peekable();
         while let Some(arg) = it.next() {
             let (flag, inline) = match arg.split_once('=') {
                 Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
                 _ => (arg.as_str(), None),
             };
-            let mut value = |name: &str| match inline.clone() {
-                Some(v) => Ok(v),
-                None => it
-                    .next()
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("{name} needs a value")),
-            };
             match flag {
-                "--root" => options.root = Some(PathBuf::from(value("--root")?)),
-                "--base" if base_ok => options.base = Some(value("--base")?),
-                "--rule" => options.rules.push(rule(value("--rule").ok())?),
+                "--root" => options.root = Some(root(inline.or_else(|| it.next().cloned()))?),
+                "--base" if base_ok => {
+                    options.base = Some(
+                        inline
+                            .or_else(|| it.next().cloned())
+                            .ok_or_else(|| anyhow::anyhow!("--base needs a value"))?,
+                    );
+                }
+                "--rule" => options.rules.push(rule(option_value(inline, &mut it))?),
                 _ => bail!("unknown option {arg}"),
             }
         }
@@ -171,6 +191,8 @@ mod tests {
             Options::parse(&ctx(&["change", "--rule=one-area", "--base", "main"]), true).unwrap();
         assert_eq!(options.rules, ["one-area"]);
         assert_eq!(options.base.as_deref(), Some("main"));
+        let options = Options::parse(&ctx(&["units", "--root", "dir with spaces"]), false).unwrap();
+        assert_eq!(options.root, Some(PathBuf::from("dir with spaces")));
     }
 
     #[test]

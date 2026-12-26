@@ -172,6 +172,7 @@ async fn a_lowered_number_of_receipts_holds_from_the_next_ended_wait() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_end_takes_the_place_of_the_marked_one_and_a_cut_loses_neither() {
+    let _tree = scope::shared(&contracts(), false);
     for published in [false, true] {
         let mut h = H::new(json!([])).await;
         let running = h.start().await;
