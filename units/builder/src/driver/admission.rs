@@ -1784,6 +1784,9 @@ impl Client {
             }
         };
         let mut protected = None;
+        // A protected step that needs the whole pool starts only once nothing runs. A
+        // stream of small steps would keep it waiting for ever, so none passes it.
+        let mut alone = false;
         // The peer's first step that fits but is not past its bound.
         let mut early = None;
         let bytes = minimum;
@@ -1798,6 +1801,7 @@ impl Client {
                 view.holds(minimum, free.bytes) && (protected.is_none() || may_pass(minimum));
             let due = now >= place.deadline;
             if !fits && due {
+                alone |= minimum == total;
                 protected.get_or_insert(first);
             }
             // A gate of the other builder goes at once before a later gate and before a
@@ -1811,7 +1815,7 @@ impl Client {
         }
         let passed = protected.is_some();
         if let Some(first) = protected {
-            if !may_pass(bytes) {
+            if alone || !may_pass(bytes) {
                 return behind(first, bytes);
             }
             // Until a request is protected the two processes backfill freely. Passing one
@@ -2749,7 +2753,7 @@ mod tests {
             (3, 2, 2, |c| c.step_pool_gib = Some(0), false),
             (1, 4, 2, |c| c.step_backfill_seconds = Some(0), true),
             (1, 4, 2, |c| c.step_backfill_seconds = Some(600), true),
-            (1, 4, 2, |c| c.step_small_mib = Some(2048), true),
+            (2, 3, 2, |c| c.step_small_mib = Some(2048), true),
         ];
         for (n, (held, first, next, change, passes)) in cases.into_iter().enumerate() {
             let mut host = pool();
@@ -3323,6 +3327,29 @@ mod tests {
     }
 
     /// The peaks and the pool can change while a step waits and nobody tries it.
+    #[test]
+    fn small_steps_do_not_keep_a_step_waiting_that_needs_the_whole_pool() {
+        const G: u64 = 1 << 30;
+        for peer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let available = Arc::new(Mutex::new(39 * G));
+            let ([a, b], time) = sharing_pools(dir.path(), &available, (G, 4 * G));
+            for pool in [&a, &b] {
+                pool.rules.write().unwrap().total = 40 * G;
+            }
+            let (waiting, host) = (a.build().client(|| {}), if peer { &b } else { &a });
+            let small = host.build().client(|| {});
+            let first = small.take(G, false).unwrap();
+            assert!(waiting.admit(0, "demo", &step(""), 1).unwrap().is_none());
+            let second = small.take(G, false).expect("it may pass for a while");
+            drop(first);
+            time(120);
+            assert!(small.take(G, false).is_none(), "the pool must run empty");
+            drop(second);
+            assert!(waiting.admit(0, "demo", &step(""), 1).unwrap().is_some());
+        }
+    }
+
     #[test]
     fn a_waiting_step_asks_by_the_peaks_and_the_pool_of_now() {
         const G: u64 = 1 << 30;
