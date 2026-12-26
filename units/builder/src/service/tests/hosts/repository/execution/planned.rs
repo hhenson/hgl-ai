@@ -554,8 +554,9 @@ async fn ready_gate_and_rerun_prepare_the_base_and_skip_strict_without_one() {
     assert_eq!(step_log(&repo, &orphan, "fallback"), "none\n");
 }
 
-/// hgl-ai#5687: a failed path diff drops `compared` and runs all steps, but Ready still
-/// keeps its resolved merge base so strict and fallback guards run against it.
+/// hgl-ai#5687: a failed path diff drops `compared` and runs all steps, keeping the
+/// resolved merge base for strict and fallback guards while withholding gate reuse so a
+/// subsequent gate runs its own PullRequest plan (including `on = ["pull-request"]` steps).
 #[tokio::test]
 async fn a_failed_path_diff_still_runs_strict_and_fallback_with_the_resolved_base() {
     let mut repo = Repo::new().await;
@@ -566,29 +567,58 @@ async fn a_failed_path_diff_still_runs_strict_and_fallback_with_the_resolved_bas
          run='test \"$HGL_AI_BASE_SHA\" != none && printf \"%s\\n\" \"$HGL_AI_BASE_SHA\"'\n\
          [[step]]\nname='fallback'\npaths=['src/**']\n\
          env={{HGL_AI_REQUIRES_BASE='fallback'}}\n\
-         run='printf \"%s\\n\" \"$HGL_AI_BASE_SHA\"'\n"
+         run='printf \"%s\\n\" \"$HGL_AI_BASE_SHA\"'\n\
+         [[step]]\nname='pr-only'\non=['pull-request']\nrun='true'\n"
     );
     write(&repo.origin, "recipe.toml", &recipe);
     let main = commit(&repo.origin, "marked recipe");
     let head = repo.change(&[("src/a", "b\n")]);
 
-    let inner = repo.site.worker.lane.exec.clone();
+    let base_exec = repo.site.worker.lane.exec.clone();
     repo.set_exec(Arc::new(FailGit {
-        inner,
+        inner: base_exec.clone(),
         on: "diff",
         outcome: Some((128, "diff failed")),
     }))
     .await;
 
+    let step_of = |row: &Value, name: &str| {
+        row["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()
+            .clone()
+    };
+
     let ready = repo.ready(FIRST, &head).await;
     assert_eq!(ready["compared"], Value::Null);
     assert_eq!(ready["base"], main);
     assert_eq!(ready["base_sha"], Value::Null);
+    assert_eq!(ready["ready_key"], Value::Null);
+    let pr_only = step_of(&ready, "pr-only");
+    assert_eq!(pr_only["status"], "skipped");
+    assert_eq!(pr_only["trigger_skip"], "trigger-mismatch");
     let dir = repo.site.worker.lane.log_dir(work(&ready)).unwrap();
-    let steps = ready["steps"].as_array().unwrap();
     for name in ["strict", "fallback"] {
-        let step = steps.iter().find(|s| s["name"] == name).unwrap();
-        assert_eq!(step["status"], "pass", "{name}: {step}");
+        assert_eq!(step_of(&ready, name)["status"], "pass", "{name}");
+        let log = fs::read_to_string(dir.join(format!("{name}.log"))).unwrap();
+        assert_eq!(log, format!("{main}\n"), "{name}");
+    }
+
+    // With a working diff, the gate does not reuse the fallback-planned Ready and runs
+    // the PR-only step alongside both marked guards.
+    repo.set_exec(base_exec).await;
+    let gate = repo.gate("repository", SECOND, &head).await;
+    assert_eq!(gate["reused"], Value::Null);
+    assert_eq!(gate["compared"], main);
+    assert_eq!(gate["base"], main);
+    assert_eq!(gate["base_sha"], main);
+    assert_eq!(step_of(&gate, "pr-only")["status"], "pass");
+    let dir = repo.site.worker.lane.log_dir(work(&gate)).unwrap();
+    for name in ["strict", "fallback"] {
+        assert_eq!(step_of(&gate, name)["status"], "pass", "{name}");
         let log = fs::read_to_string(dir.join(format!("{name}.log"))).unwrap();
         assert_eq!(log, format!("{main}\n"), "{name}");
     }

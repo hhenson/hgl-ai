@@ -1205,6 +1205,7 @@ impl Lane {
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
         let ready_key = if purpose == "ready"
             && compare::ready_reusable(&recipe, &ws)
+            && whole.as_ref().is_none_or(|w| w.compared.is_some())
             && self
                 .exec
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
