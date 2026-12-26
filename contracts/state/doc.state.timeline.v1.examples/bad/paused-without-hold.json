@@ -12,10 +12,10 @@
       "at": "20261226T060000Z",
       "kind": "evt.coordinator.decision",
       "state": "WAITING",
+      "paused": true,
       "change": {
         "from": "QUEUED",
-        "to": "WAITING",
-        "paused": true
+        "to": "WAITING"
       }
     }
   ]

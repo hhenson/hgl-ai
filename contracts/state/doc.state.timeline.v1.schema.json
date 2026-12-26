@@ -27,7 +27,34 @@
       "type": "array",
       "items": {
         "type": "object",
+        "oneOf": [
+          {},
+          {
+            "description": "Refuse a paused change unless the task is WAITING after the event.",
+            "required": ["paused"],
+            "properties": {"state": {"oneOf": [{}, {"const": "WAITING"}]}}
+          },
+          {
+            "description": "A pause marks a change to WAITING for hold. An absent change or reason is invalid too.",
+            "required": ["paused"],
+            "properties": {
+              "change": {
+                "oneOf": [
+                  {},
+                  {
+                    "required": ["for"],
+                    "properties": {"to": {"const": "WAITING"}, "for": {"const": "hold"}}
+                  }
+                ]
+              }
+            }
+          }
+        ],
         "properties": {
+          "paused": {
+            "const": true,
+            "description": "The change on this row is a dispatch pause, as in doc.state.task (#5874)."
+          },
           "place": {
             "type": "integer",
             "minimum": 1,
@@ -55,19 +82,6 @@
           },
           "change": {
             "type": "object",
-            "oneOf": [
-              {},
-              {
-                "description": "Refuse a pause outside WAITING.",
-                "required": ["paused"],
-                "properties": {"to": {"oneOf": [{}, {"const": "WAITING"}]}}
-              },
-              {
-                "description": "Refuse a pause without a hold, including an absent reason.",
-                "required": ["paused"],
-                "properties": {"for": {"oneOf": [{}, {"const": "hold"}]}}
-              }
-            ],
             "description": "The change of the task's state that this event caused, where it caused one: from which state to which, and for WAITING for what.",
             "properties": {
               "from": {
@@ -99,10 +113,6 @@
                   "WAITING",
                   "DONE"
                 ]
-              },
-              "paused": {
-                "const": true,
-                "description": "The new state is WAITING for hold due to a dispatch pause, as in doc.state.task (#5874)."
               },
               "for": {
                 "type": "string",

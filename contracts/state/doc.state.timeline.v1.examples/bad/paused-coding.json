@@ -12,11 +12,11 @@
       "at": "20261226T060000Z",
       "kind": "evt.coordinator.decision",
       "state": "CODING",
+      "paused": true,
       "change": {
         "from": "QUEUED",
         "to": "CODING",
-        "for": "hold",
-        "paused": true
+        "for": "hold"
       }
     }
   ]
