@@ -23,7 +23,7 @@ use regex::Regex;
 use crate::{
     finding::{Finding, Report},
     options::Options,
-    rust_source::{mask_rust_tests, re},
+    rust_source::{mask_rust_tests, re, string_spans, unescape},
     source::Input,
 };
 
@@ -250,7 +250,7 @@ fn boundary(b: Option<u8>, set: &str) -> bool {
 
 /// Whether the path at `start` follows a one-letter option (`-L/…`) or a string escape
 /// (`\n/…`): the letter before it is then no part of a relative path.
-fn after_option_or_escape(text: &[u8], start: usize) -> bool {
+fn after_option_or_escape(text: &[u8], start: usize, spelled_escapes: bool) -> bool {
     let before = &text[..start];
     if !text[start..].starts_with(b"/") {
         return false;
@@ -261,7 +261,7 @@ fn after_option_or_escape(text: &[u8], start: usize) -> bool {
             last != Some(b'/') && boundary(last, "a-z0-9_.-")
         }
         // `normalize` has halved each pair of backslashes, so they are not counted.
-        [.., b'\\', b'n' | b't' | b'r'] => true,
+        [.., b'\\', b'n' | b't' | b'r'] => spelled_escapes,
         _ => false,
     }
 }
@@ -269,7 +269,8 @@ fn after_option_or_escape(text: &[u8], start: usize) -> bool {
 struct Finder<'a> {
     protocol: &'a BTreeSet<String>,
     text: &'a str,
-    lines: Vec<usize>,
+    lines: &'a [(usize, usize)],
+    spelled_escapes: bool,
     seen: BTreeSet<(String, usize, usize)>,
     findings: Vec<Hit>,
 }
@@ -282,7 +283,8 @@ impl Finder<'_> {
             let matched = caps.get(0).unwrap();
             let bytes = self.text.as_bytes();
             if !(boundary(matched.start().checked_sub(1).map(|i| bytes[i]), left)
-                || matches!(rule, Rule::Home) && after_option_or_escape(bytes, matched.start()))
+                || matches!(rule, Rule::Home)
+                    && after_option_or_escape(bytes, matched.start(), self.spelled_escapes))
                 || !boundary(bytes.get(matched.end()).copied(), right)
                 || (quoted && bytes[matched.start()] != bytes[matched.end() - 1])
             {
@@ -343,10 +345,11 @@ impl Finder<'_> {
                 .insert((canonical.clone(), value.start(), value.end()))
             {
                 self.findings.push(Hit {
-                    line: self
+                    line: self.lines[self
                         .lines
-                        .partition_point(|&offset| offset < matched.start())
-                        + 1,
+                        .partition_point(|&(offset, _)| offset <= matched.start())
+                        - 1]
+                    .1,
                     category,
                     literal: canonical,
                 });
@@ -577,12 +580,18 @@ pub fn protocol_list(text: &str) -> Result<BTreeSet<String>> {
     Ok(list)
 }
 
-fn findings(text: &str, protocol: &BTreeSet<String>) -> Vec<Hit> {
+fn findings(
+    text: &str,
+    protocol: &BTreeSet<String>,
+    lines: &[(usize, usize)],
+    spelled_escapes: bool,
+) -> Vec<Hit> {
     use Rule::*;
     let mut scan = Finder {
         protocol,
         text,
-        lines: text.match_indices('\n').map(|(i, _)| i).collect(),
+        lines,
+        spelled_escapes,
         seen: BTreeSet::new(),
         findings: Vec::new(),
     };
@@ -643,17 +652,70 @@ pub fn selected(path: &str) -> bool {
         || name.starts_with("Containerfile")
 }
 
+/// Append text whose physical line breaks still correspond to source line breaks.
+fn append_lines(text: &mut String, lines: &mut Vec<(usize, usize)>, line: &mut usize, chunk: &str) {
+    for (offset, _) in chunk.match_indices('\n') {
+        *line += 1;
+        lines.push((text.len() + offset + 1, *line));
+    }
+    text.push_str(chunk);
+}
+
+fn rust_text(source: &str) -> (String, Vec<(usize, usize)>) {
+    let source = mask_rust_tests(source);
+    let mut text = String::new();
+    let mut lines = vec![(0, 1)];
+    let mut line = 1;
+    let mut cursor = 0;
+    for ((start, end), body, raw) in string_spans(&source) {
+        append_lines(
+            &mut text,
+            &mut lines,
+            &mut line,
+            &normalize(&source[cursor..start]),
+        );
+        // Keep the quotes so field and quoted-value rules still see the assignment.
+        text.push('"');
+        if raw {
+            append_lines(&mut text, &mut lines, &mut line, body);
+        } else {
+            let start = text.len();
+            let decoded = unescape(body, |offset, count| {
+                line += count;
+                lines.push((start + offset, line));
+            });
+            text.push_str(&decoded);
+        }
+        text.push('"');
+        cursor = end;
+    }
+    append_lines(
+        &mut text,
+        &mut lines,
+        &mut line,
+        &normalize(&source[cursor..]),
+    );
+    (text, lines)
+}
+
 /// The findings of one file's text; a Rust file's test code is masked first.
 fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit> {
     if text.contains('\0') {
         return Vec::new();
     }
-    let text = if path.ends_with(".rs") {
-        normalize(&mask_rust_tests(text))
+    let rust = path.ends_with(".rs");
+    let (text, lines) = if rust {
+        rust_text(text)
     } else {
-        normalize(text)
+        let text = normalize(text);
+        let lines = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(offset, _)| offset + 1))
+            .enumerate()
+            .map(|(index, start)| (start, index + 1))
+            .collect();
+        (text, lines)
     };
-    let mut hits = findings(&text, protocol);
+    let mut hits = findings(&text, protocol, &lines, !rust);
     // The `repo` of a recipe.toml and a tests.toml is this repository's name
     // (file.builder.recipe.v1 requires it): in those two files alone.
     if matches!(path.rsplit('/').next(), Some("recipe.toml" | "tests.toml")) {
@@ -794,6 +856,49 @@ const WINDOWS: &str = "C:\\Users\\actual\\project";
         ] {
             assert!(!has(&found, skipped), "{skipped}: {found:#?}");
         }
+    }
+
+    #[test]
+    fn rust_string_continuations_keep_the_authority_at_its_source_line() {
+        let path = "units/demo/src/lib.rs";
+        for source in [
+            "
+// Production
+const URL: &str = \"nats://broker\";
+",
+            r#"
+// Production
+const URL: &str = "nats://\
+    broker";
+"#,
+        ] {
+            let result = found(&[(path, source)]);
+            assert_eq!(result.len(), 1, "{result:?}");
+            assert!(
+                has(&result, &format!("{path}:3 authority broker")),
+                "{result:?}"
+            );
+        }
+        assert!(
+            found(&[(
+                path,
+                r#"const URL: &str = "nats://\
+    demo.example.net";"#
+            )])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_raw_rust_string_keeps_a_backslash_in_a_relative_path() {
+        let path = "units/demo/src/lib.rs";
+        let home = ["/", "home", "/alice/state"].concat();
+        let raw = format!(r#"const KEY: &str = r"relative\n{home}";"#);
+        assert!(found(&[(path, &raw)]).is_empty());
+        let cooked = format!(r#"const KEY: &str = "relative\n{home}";"#);
+        let result = found(&[(path, &cooked)]);
+        assert_eq!(result.len(), 1, "{result:?}");
+        assert!(has(&result, &format!("{path}:1 home {home}")), "{result:?}");
     }
 
     #[test]

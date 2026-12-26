@@ -191,8 +191,9 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
 /// `--request` or `run_parsed` intercepts bare `health`.
 pub fn precheck(args: &[String]) -> anyhow::Result<()> {
     let mut saw_request = false;
+    let mut missing_host_file = false;
     let mut words: Vec<&str> = Vec::new();
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
         let (flag, inline) = arg
             .split_once('=')
@@ -200,9 +201,11 @@ pub fn precheck(args: &[String]) -> anyhow::Result<()> {
         match flag {
             "--json" if inline.is_none() => {}
             "--host-file" => {
-                if inline.is_none() {
-                    it.next();
-                }
+                let value = inline.or_else(|| {
+                    it.next_if(|value| !value.starts_with("--"))
+                        .map(String::as_str)
+                });
+                missing_host_file |= value.is_none_or(str::is_empty);
             }
             "--request" => {
                 saw_request = true;
@@ -218,6 +221,9 @@ pub fn precheck(args: &[String]) -> anyhow::Result<()> {
         other => other,
     };
     if let ["health", extra @ ..] = rest {
+        if missing_host_file {
+            return Err(Usage("--host-file needs a file".into()).into());
+        }
         if saw_request {
             let msg = format!("health takes no --request; {HEALTH_USAGE}");
             return Err(Usage(msg).into());

@@ -5,7 +5,7 @@
 //! Rules: `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`,
 //! `layer-cap` and `layer-near-cap` (advisory).
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use hgl_ai_kit::command::{Ctx, Done};
@@ -69,7 +69,7 @@ pub fn run(ctx: &Ctx) -> Result<Done> {
 fn parse_args(ctx: &Ctx) -> Result<(Options, Vec<String>)> {
     let mut options = Options::default();
     let mut files = Vec::new();
-    let mut it = options::command_args(ctx).iter().skip(1);
+    let mut it = options::command_args(ctx).iter().skip(1).peekable();
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
@@ -77,17 +77,11 @@ fn parse_args(ctx: &Ctx) -> Result<(Options, Vec<String>)> {
         };
         match flag {
             "--root" => {
-                let value = match inline {
-                    Some(v) => v,
-                    None => it
-                        .next()
-                        .cloned()
-                        .ok_or_else(|| anyhow::anyhow!("--root needs a value"))?,
-                };
-                options.root = Some(PathBuf::from(value));
+                let value = inline.or_else(|| it.next().cloned());
+                options.root = Some(options::root(value)?);
             }
             "--rule" => {
-                let value = inline.or_else(|| it.next().cloned());
+                let value = options::option_value(inline, &mut it);
                 options.rules.push(options::rule(value)?);
             }
             _ if arg.starts_with('-') => bail!("unknown option {arg}"),
@@ -114,7 +108,8 @@ pub fn check(source: &dyn Source, files: &[String]) -> Result<Report> {
     let mut rows: Vec<LayerRow> = Vec::new();
     let mut seen_layers: BTreeMap<String, String> = BTreeMap::new();
 
-    for file in files {
+    let mut seen_files = BTreeSet::new();
+    for file in files.iter().filter(|file| seen_files.insert(*file)) {
         let Some(bytes) = source.read_bytes(file)? else {
             report.push(Finding::new("layer-head", file, "file not found"));
             continue;

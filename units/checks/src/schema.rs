@@ -77,7 +77,15 @@ pub(crate) fn compare_in_context(
     let mut out = Comparison::default();
     let peers = (!shared).then(Vec::new);
     let callers = callers.filter(|_| shared);
-    node(old, new, "", shared, peers.as_deref(), callers, &mut out);
+    node(
+        (old, new),
+        &[],
+        "",
+        shared,
+        peers.as_deref(),
+        callers,
+        &mut out,
+    );
     out.refused.sort();
     out
 }
@@ -228,8 +236,8 @@ fn number(v: &Value) -> Option<f64> {
 /// `peers` is all else that the old schema says about the same instance, or `None` where a
 /// caller of a shared schema can say more; `callers` then has what they say.
 fn node(
-    old: &Value,
-    new: &Value,
+    (old, new): (&Value, &Value),
+    required_above: &[&str],
     at: &str,
     shared: bool,
     peers: Option<&[&Value]>,
@@ -310,18 +318,9 @@ fn node(
             _ => {}
         }
     }
-    let names = |v: Option<&Value>| -> Vec<String> {
-        v.and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let was = names(old.get("required"));
-    for name in names(new.get("required")) {
-        if !was.contains(&name) {
+    let was = str_list(old, "required");
+    for name in str_list(new, "required") {
+        if !was.contains(&name) && !required_above.contains(&name) {
             out.refused.push(Change {
                 kind: Kind::RequiredAdded,
                 at: join(at, "required"),
@@ -353,8 +352,8 @@ fn node(
             Some(now) => {
                 let peers = all.as_deref().and_then(|all| about(all, name));
                 node(
-                    was,
-                    now,
+                    (was, now),
+                    &[],
                     &here,
                     children_shared,
                     peers.as_deref(),
@@ -377,15 +376,23 @@ fn node(
         // takes no less. What it adds needs an example by its own name alone.
         if let Some(was) = old.get("additionalProperties") {
             let mut value = Comparison::default();
-            node(was, now, &here, children_shared, inner, callers, &mut value);
+            node(
+                (was, now),
+                &[],
+                &here,
+                children_shared,
+                inner,
+                callers,
+                &mut value,
+            );
             out.refused.append(&mut value.refused);
         }
         out.added.push(here);
     }
     match (old.get("items"), new.get("items")) {
         (Some(o), Some(n)) => node(
-            o,
-            n,
+            (o, n),
+            &[],
             &join(at, "items"),
             children_shared,
             inner,
@@ -400,8 +407,8 @@ fn node(
         new.get("additionalProperties"),
     ) {
         (Some(o), Some(n)) => node(
-            o,
-            n,
+            (o, n),
+            &[],
             &join(at, "additionalProperties"),
             children_shared,
             inner,
@@ -429,9 +436,19 @@ fn node(
                     format!("oneOf has {} branches, it had {}", n.len(), o.len()),
                 );
             }
+            // A oneOf branch constrains the same object as its ancestors.
+            let required_here: Vec<_> = required_above.iter().copied().chain(was).collect();
             for (i, (o, n)) in o.iter().zip(n).enumerate() {
                 let here = join(at, &format!("oneOf[{i}]"));
-                node(o, n, &here, true, all.as_deref(), callers, out);
+                node(
+                    (o, n),
+                    &required_here,
+                    &here,
+                    true,
+                    all.as_deref(),
+                    callers,
+                    out,
+                );
             }
             // Beside a branch that matches everything, one more match only rules out: the
             // old schema takes all that the new one takes.
@@ -444,14 +461,22 @@ fn node(
                 Some(callers) => callers.at(parent, now).map(Known::Callers),
                 None => all.map(Known::Here),
             };
-            second_matches([parent, now], [o, n], known.as_ref(), at, out);
+            second_matches(
+                [parent, now],
+                [o, n],
+                &required_here,
+                known.as_ref(),
+                at,
+                out,
+            );
         }
         (None, Some(branches)) => {
             let said = callers.and_then(|callers| callers.at(parent, now));
             let is_new = |name: &str| {
                 new_props.contains_key(name)
                     && !old_props.contains_key(name)
-                    && !was.iter().any(|s| s == name)
+                    && !was.contains(&name)
+                    && !required_above.contains(&name)
                     && !old.get("const").is_some_and(|v| v.get(name).is_some())
                     && !old
                         .get("enum")
@@ -502,13 +527,14 @@ fn is_object(schema: Option<&Value>) -> bool {
 fn second_matches(
     [parent, now]: [&Value; 2],
     [old_branches, new_branches]: [&[Value]; 2],
+    required_above: &[&str],
     known: Option<&Known>,
     at: &str,
     out: &mut Comparison,
 ) {
     for (j, branch) in new_branches.iter().enumerate() {
         let grown = match old_branches.get(j) {
-            Some(was) => accepts_more(was, branch),
+            Some(was) => accepts_more(was, branch, required_above),
             None => !known.is_some_and(|old| needs_new_field(branch, old, Some(parent), Some(now))),
         };
         // What the schema around the branches says holds for every old value too, such as
@@ -531,9 +557,9 @@ fn second_matches(
 
 /// Whether the way back from `new` to `old` makes the schema accept less. A property that
 /// only `new` declares was open before, so its loss on the way back says nothing.
-fn accepts_more(old: &Value, new: &Value) -> bool {
+fn accepts_more(old: &Value, new: &Value, required_above: &[&str]) -> bool {
     let mut back = Comparison::default();
-    node(new, old, "", true, None, None, &mut back);
+    node((new, old), required_above, "", true, None, None, &mut back);
     back.refused
         .iter()
         .any(|c| matches!(c.kind, Kind::Stricter | Kind::RequiredAdded))

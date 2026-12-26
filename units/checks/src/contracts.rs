@@ -1292,6 +1292,58 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_can_repeat_a_parent_requirement_but_not_add_one() {
+        use hgl_ai_kit::testing::schema::Schemas;
+        let base = json!({
+            "type": "object",
+            "required": ["kind"],
+            "properties": {"kind": {"type": "string"}, "id": {"type": "string"}},
+            "oneOf": [
+                {"properties": {"kind": {"const": "a"}}},
+                {"properties": {"kind": {"const": "b"}}}
+            ]
+        });
+        let snapshot = |schema: &Value| {
+            with(
+                contract(&schema.to_string()),
+                &format!("{ID}.examples/ok/one.json"),
+                r#"{"kind":"a","id":"kept"}"#,
+            )
+        };
+        let mut redundant = base.clone();
+        redundant["oneOf"][0]["required"] = json!(["kind"]);
+        assert!(rules(snapshot(&redundant), Some(snapshot(&base))).is_empty());
+
+        let mut stricter = base.clone();
+        stricter["oneOf"][0]["required"] = json!(["id"]);
+        assert_eq!(
+            rules(snapshot(&stricter), Some(snapshot(&base))),
+            ["required-added"]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, schema, accepts_missing_id) in [
+            ("base.json", &base, true),
+            ("redundant.json", &redundant, true),
+            ("stricter.json", &stricter, false),
+        ] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, schema.to_string()).unwrap();
+            let mut kit = Schemas::new(&[dir.path().to_owned()]);
+            for (value, accepted) in [
+                (json!({"kind":"a","id":"kept"}), true),
+                (json!({"kind":"a"}), accepts_missing_id),
+                (json!({"kind":"b"}), true),
+                (json!({"kind":"c"}), false),
+                (json!({}), false),
+            ] {
+                let errors = kit.validate(&file, &value);
+                assert_eq!(errors.is_empty(), accepted, "{name} {value}: {errors:?}");
+            }
+        }
+    }
+
+    #[test]
     fn an_example_is_never_changed_or_removed() {
         let base = contract(&schema(""));
         let ok = format!("{ID}.examples/ok/one.json");
