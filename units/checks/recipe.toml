@@ -1,4 +1,4 @@
-# How the checks unit is built (file.builder.recipe.v1). The compile step also runs
+# How the checks unit is built (file.builder.recipe.v1). Proof builds also run
 # the built program's four file checks over the checkout. No platform is left out.
 repo = "hgl-ai"
 unit = "checks"
@@ -21,6 +21,5 @@ name = "compile"
 run = "sh pack.sh"
 parser = "cargo"
 needs = ["tool:cargo", "tool:git", "tool:jq", "step:clippy"]
-env = { HGL_AI_REQUIRES_BASE = "fallback" }
 memcap_gb = 8
 time = "30m"

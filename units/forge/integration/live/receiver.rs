@@ -40,6 +40,9 @@ use std::{
 mod hub;
 #[path = "receiver/risk.rs"]
 mod risk;
+// Resolve from the unit root on either side of the integration move (#5927).
+#[path = "../../integration/live/receiver/train.rs"]
+mod train;
 #[path = "receiver/words.rs"]
 mod words;
 
@@ -1294,6 +1297,13 @@ struct Repo<'a> {
 
 impl<'a> Repo<'a> {
     async fn new(forge: &'a Forge, name: &str, fork: bool) -> Self {
+        let mut r = Self::unmarked(forge, name, fork).await;
+        r.mark = r.mark_after("", None);
+        r.ok(r.push("lander", "owner", &format!("{}:{MARK}", r.mark)));
+        r
+    }
+
+    async fn unmarked(forge: &'a Forge, name: &str, fork: bool) -> Self {
         let made = forge
             .api("owner", "POST", "user/repos", json!({"name": name}))
             .await;
@@ -1330,23 +1340,30 @@ impl<'a> Repo<'a> {
             r.source = "writer".into();
         }
         r.head = r.commit("writer", &[&r.base]);
-        r.ok(r.push("writer", &r.source, &format!("{}:{TASK}", r.head)));
-        // The forge records a pushed branch later, from a queue.
-        r.ok(&mut Forge::command(
-            forge.dir.path(),
-            &["manager", "flush-queues"],
-        ));
-        let head = if fork { "writer:task" } else { "task" };
-        let ask = json!({"title": "work", "head": head, "base": "main"});
-        forge
-            .api("writer", "POST", &format!("{full}/pulls"), ask)
-            .await;
+        let pr = r.open_pull(&r.source, TASK, &r.head, "work").await;
+        assert_eq!(pr["number"], 1);
         r.merge = r.commit("lander", &[&r.base, &r.head]);
         r.install();
         r.receiver = r.probe(None).receiver;
-        r.mark = r.mark_after("", None);
-        r.ok(r.push("lander", "owner", &format!("{}:{MARK}", r.mark)));
         r
+    }
+
+    async fn open_pull(&self, source: &str, branch: &str, head: &str, title: &str) -> Value {
+        self.ok(self.push("writer", source, &format!("{head}:{branch}")));
+        // The forge records a pushed branch later, from a queue.
+        self.ok(&mut Forge::command(
+            self.forge.dir.path(),
+            &["manager", "flush-queues"],
+        ));
+        let name = branch.strip_prefix("refs/heads/").unwrap();
+        let head = if source == "owner" {
+            name.to_owned()
+        } else {
+            format!("{source}:{name}")
+        };
+        let ask = json!({"title": title, "head": head, "base": "main"});
+        let pulls = format!("repos/owner/{}/pulls", self.name);
+        self.forge.api("writer", "POST", &pulls, ask).await
     }
 
     fn work(&self) -> PathBuf {
@@ -1572,7 +1589,11 @@ impl<'a> Repo<'a> {
     }
 
     fn probe(&self, issues: Option<&str>) -> Answer {
-        let said = self.question(issues);
+        self.probe_for(1, issues)
+    }
+
+    fn probe_for(&self, pr: u64, issues: Option<&str>) -> Answer {
+        let said = self.question_for(pr, issues);
         let line = said
             .lines()
             .find_map(|l| l.split_once("hgl-receiver "))
@@ -1582,11 +1603,20 @@ impl<'a> Repo<'a> {
 
     /// What the receiver says to a question, whether or not it is an answer.
     fn question(&self, issues: Option<&str>) -> String {
+        self.question_for(1, issues)
+    }
+
+    fn question_for(&self, pr: u64, issues: Option<&str>) -> String {
         let object = self.commit("lander", &[]);
         let name = format!("refs/lander/probe/{}", hgl_ai_kit::hub::new_id());
         let mut cmd = self.push_many("lander", "owner", &[&format!("{object}:{name}")]);
         if let Some(issues) = issues {
-            cmd.args(["-o", "hgl-pr=1", "-o", &format!("hgl-issues={issues}")]);
+            cmd.args([
+                "-o",
+                &format!("hgl-pr={pr}"),
+                "-o",
+                &format!("hgl-issues={issues}"),
+            ]);
         }
         let out = self.output(&mut cmd);
         assert!(!out.status.success(), "a question is never stored");
@@ -1640,9 +1670,13 @@ impl<'a> Repo<'a> {
     }
 
     fn mark_with(&self, previous: &str, attempt: &Attempt) -> String {
+        self.mark_message(previous, &attempt.message().unwrap())
+    }
+
+    fn mark_message(&self, previous: &str, message: &str) -> String {
         let tree = self.ok(self.git("lander").arg("mktree").stdin(Stdio::null()));
         let mut cmd = self.git("lander");
-        cmd.args(["commit-tree", &tree, "-m", &attempt.message().unwrap()]);
+        cmd.args(["commit-tree", &tree, "-m", message]);
         if !previous.is_empty() {
             cmd.args(["-p", previous]);
         }
@@ -1700,6 +1734,24 @@ impl<'a> Repo<'a> {
     fn assert_landed(&self, mark: &str) {
         assert_eq!(self.at(MAIN), self.merge);
         assert_eq!(self.at(MARK), mark);
+    }
+
+    fn kill_held_push(&self, mark: &str, check: impl FnOnce(&Self)) {
+        self.arm("held");
+        let mut push = self.spawn("push", &mut self.landing(mark));
+        let [server, hook] = self.stands_handles("held", &mut push);
+        let [holder, ..] = self.lockers(server.pid);
+        check(self);
+        self.end_handle(&server, libc::SIGTERM);
+        self.open_watching("held", hook.pid);
+        assert!(
+            !self
+                .wait_output("push wait_with_output", push)
+                .status
+                .success()
+        );
+        ended_for(&holder.pidfd, "holder exit", &self.stall());
+        self.assert_unmoved("killed");
     }
 
     fn arm(&self, barrier: &str) {
@@ -2148,11 +2200,7 @@ async fn a_pack_passes_and_a_deletion_of_a_packed_mark_does_not() {
 #[tokio::test]
 async fn a_writer_cannot_block_the_first_mark() {
     let forge = Forge::start().await;
-    let r = Repo::new(&forge, "first", false).await;
-    // As before the first mark.
-    let args = ["-c", "core.hooksPath=/dev/null", "update-ref", "-d", MARK];
-    assert!(r.local("owner", &args).status.success());
-    std::fs::remove_file(r.state().join(format!("{}.refs", r.id))).unwrap();
+    let r = Repo::unmarked(&forge, "first", false).await;
     for name in ["refs/lander", "refs/lander/mark/x", "refs/lander/other"] {
         let spec = format!("{}:{name}", r.head);
         let out = r.output(r.push("writer", "owner", &spec));
@@ -2615,19 +2663,7 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     let forge = Forge::start().await;
     let mut r = Repo::new(&forge, "killed", false).await;
     let mark = r.mark_after(&r.mark, Some(r.land().await));
-    r.arm("held");
-    let mut push = r.spawn("push", &mut r.landing(&mark));
-    let [server, hook] = r.stands_handles("held", &mut push);
-    let [holder, ..] = r.lockers(server.pid);
-    r.end_handle(&server, libc::SIGTERM);
-    r.open_watching("held", hook.pid);
-    assert!(
-        !r.wait_output("push wait_with_output", push)
-            .status
-            .success()
-    );
-    r.assert_unmoved("killed");
-    ended_for(&holder.pidfd, "holder exit", &r.stall());
+    r.kill_held_push(&mark, |_| {});
     let said = r.reports();
     let line = format!(
         "the push that lands pull request 1 at {} was killed",

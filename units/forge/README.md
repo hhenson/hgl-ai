@@ -909,15 +909,27 @@ writes nothing there but its own reports.
 The lander's push stays an ordinary `git push --atomic` of `main` and
 `refs/lander/mark`, so branch protection and writer rights are unchanged.
 
-The new mark commit states the attempt (`landing-attempt.v1`): the receiver's
-identity and, for a landing, the PR, base, head and visit. A landing by the rules
-adds the evidence: forge facts, hub places and the settings digest. An override has
+Single landings and mark-only fences use `landing-attempt.v1`. The mark states
+the receiver's identity and, for a landing, the PR, base, head and visit. A landing
+by the rules adds Forge facts, hub places and the settings digest. An override has
 none. Rules without evidence, an override with it and a version that the receiver
 does not know are refused. A field that it does not know is ignored.
+
+For a train, `landing-attempt.v2` names at least two distinct PRs in order.
+Only a rules push from the stated base straight to the gated tip can pass.
+For each merge the receiver verifies the subject `Batch: merge #PR at HEAD`,
+the previous tip and PR head as its two parents in that order, and the clean
+tree from `git --attr-source=<previous> merge-tree --write-tree`. The final
+tree must equal the gated tree. The lander judges each member's receipts.
+The receiver requires the receipt subject, checks every bound including earlier
+reads of the same subject, and refuses receiver reports and unknown streams.
+Keep v2 writes off until the receiver and every recovery reader have rolled.
+
 In Git's `prepared` phase `main` and the mark are locked. The hook then takes
-the write lock of Forgejo's SQLite database through `sqlite3`, resolves the PR's
-real source repository and branch from it, and prepares a second Git transaction
-that verifies the source branch. It checks the attempt under these locks. A
+the write lock of Forgejo's SQLite database through `sqlite3`, resolves each PR's
+real source repository and branch from it, and prepares one verify-only Git
+transaction per source repository. With every lock held it checks each member's
+head, visit and facts, then the receiver identity, settings and shared hub bounds. A
 second process keeps them until Git has committed or aborted. So a source push,
 deletion, rename or rebinding, a dismissed review or a changed label either
 comes first and refuses both refs, or follows both.
@@ -1038,8 +1050,8 @@ source_wait = "2s"
 hub_wait = "2s"
 check_limit = "10s"                 # for the whole `prepared` hook, from its start,
                                     # and for a question about a branch that moves
-answer_wait = "2s"                  # for each lock to say that it was kept; the
-                                    # hook waits three times that for both
+answer_wait = "2s"                  # once per source repository, once for
+                                    # the database and once for the holder
 landing_settings = "/etc/example/landing.toml" # no default
 
 [receiver.hub]                      # the receiver's own identity

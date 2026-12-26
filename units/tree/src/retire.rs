@@ -788,7 +788,8 @@ impl Trees {
             }
             // The proof covers exactly HEAD. A detached checkout can also
             // own a different local branch tip, which still needs live proof.
-            let kept = !salvage && recorded && tree.kept_head(&head);
+            // A staged fast-forward can leave its proof before task.json.
+            let kept = !salvage && (recorded || tree.suffix.is_none()) && tree.kept_head(&head);
             let other_tip = tip.as_deref().filter(|oid| *oid != head);
             if (!kept || other_tip.is_some()) && tips.is_none() {
                 // Callers retry a failed lookup but park work reported as not-on-forge.
