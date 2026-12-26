@@ -12,41 +12,71 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use regex::{Captures, Regex};
+use regex::Regex;
 
 use crate::{
     diff::Diff,
     finding::Finding,
     rust_source::{Span, matching_delimiter, re, skip_space, string_literals, strip_comments},
     source::Source,
-    test_code::test_code,
+    test_code::{imports::Imports, test_code},
 };
 
 const RULE: &str = "test-sleeps";
 const KINDS: [&str; 4] = ["sleep", "poll", "timeout", "timer"];
 
-/// `code` with calls and paths through a renamed import of the file spelt by the original name.
-fn unaliased(full: &str, code: String) -> Result<String> {
+/// Spell calls through a renamed import by the name bound at that call site.
+fn unaliased(full: &str, mut code: String) -> String {
+    const NAMES: &[&str] = &[
+        "sleep",
+        "sleep_until",
+        "timeout",
+        "timeout_at",
+        "yield_now",
+        "spin_loop",
+        "park_timeout",
+        "interval",
+        "interval_at",
+        "SystemTime",
+    ];
     let (_, full) = strip_comments(full);
-    let mut code = code;
-    for import in re!(r"\buse\b[^;]*;").find_iter(&full) {
-        for renamed in re!(
-            r"\b(sleep|sleep_until|timeout|timeout_at|yield_now|spin_loop|park_timeout|interval|interval_at|SystemTime)\s+as\s+([A-Za-z_]\w*)"
-        )
-        .captures_iter(import.as_str())
+    if !re!(r"\bas\s+").is_match(&full) {
+        return code;
+    }
+    let imports = Imports::parse(&full);
+    let aliases: BTreeSet<_> = imports
+        .aliases()
+        .filter_map(|(name, alias)| NAMES.contains(&name).then_some(alias))
+        .collect();
+    if aliases.is_empty() {
+        return code;
+    }
+    let mut edits = Vec::new();
+    for matched in re!(r"\b([A-Za-z_]\w*)\s*(?:\(|::)").captures_iter(&code) {
+        let alias = matched.get(1).unwrap();
+        if !aliases.contains(alias.as_str()) {
+            continue;
+        }
+        let before = code[..alias.start()].trim_end();
+        let start = re!(r"(?:\b(?:self|super)\s*::\s*)+$")
+            .find(before)
+            .map_or(alias.start(), |m| m.start());
+        let prefix = code[..start].trim_end();
+        if prefix.ends_with('.') || prefix.ends_with("::") {
+            continue;
+        }
+        let resolved = imports.resolve(start, &code[start..alias.end()]);
+        if let Some(name) = NAMES
+            .iter()
+            .find(|&&name| name != alias.as_str() && resolved.rsplit("::").next() == Some(name))
         {
-            if &renamed[2] == "_" {
-                continue;
-            }
-            let call = Regex::new(&format!(r"(^|[^.\w]){}(\s*(?:\(|::))", &renamed[2]))?;
-            code = call
-                .replace_all(&code, |m: &Captures<'_>| {
-                    format!("{}{}{}", &m[1], &renamed[1], &m[2])
-                })
-                .into_owned();
+            edits.push((alias.range(), *name));
         }
     }
-    Ok(code)
+    for (range, name) in edits.into_iter().rev() {
+        code.replace_range(range, name);
+    }
+    code
 }
 
 /// The offsets of the body braces of the block whose keyword ends at `start`.
@@ -327,7 +357,7 @@ fn sites(files: &BTreeMap<String, String>) -> Result<Sites> {
             .into_iter()
             .map(|at| line_of(&text, at))
             .collect();
-        let code = unaliased(raw, code)?;
+        let code = unaliased(raw, code);
         let lines = |offsets: Vec<usize>| -> Vec<usize> {
             offsets.into_iter().map(|at| line_of(&code, at)).collect()
         };
@@ -830,6 +860,60 @@ fn each() { for file in files { touch(file, SystemTime::now()); } }
             .filter(|f| f.rule == RULE)
             .map(|f| (f.file.clone(), f.line.unwrap(), f.message.clone()))
             .collect()
+    }
+
+    #[test]
+    fn sibling_test_modules_can_rename_different_waits_the_same_way() {
+        let at = "units/demo/src/lib.rs";
+        let with_sleep = r#"#[cfg(test)]
+mod sleeping {
+    use std::thread::SLEEP as wait;
+    #[test]
+    fn check() { wait(Duration::ZERO); }
+}
+"#;
+        let with_timeout = r#"#[cfg(test)]
+mod timing {
+    use tokio::time::timeout as wait;
+    #[tokio::test]
+    async fn check() { wait(Duration::ZERO, std::future::ready(())).await.unwrap(); }
+}
+"#;
+        for (head, line) in [
+            (format!("{with_sleep}{with_timeout}"), 11),
+            (format!("{with_timeout}{with_sleep}"), 5),
+        ] {
+            let found = judged(&[(at, with_sleep)], &[(at, &head)]);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!((found[0].0.as_str(), found[0].1), (at, line));
+            assert!(
+                found[0]
+                    .2
+                    .starts_with("timeout: 1 in this file, 0 at the base")
+            );
+        }
+    }
+
+    #[test]
+    fn renamed_waits_use_the_nearest_scope_and_allow_explicit_parent_paths() {
+        let cases = r#"
+use std::thread::SLEEP as wait;
+fn outer() {
+    use tokio::time::timeout as wait;
+    wait(limit, event);
+    self::wait(tick);
+}
+mod child {
+    fn run() { super::wait(tick); }
+}
+"#;
+        assert_eq!(
+            counted(&[("units/demo/tests/all.rs", cases)]),
+            [
+                "sleep units/demo/tests/all.rs 2",
+                "timeout units/demo/tests/all.rs 1",
+            ]
+        );
     }
 
     fn calls(n: usize) -> String {

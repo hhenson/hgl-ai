@@ -17,6 +17,8 @@ use crate::rust_source::{
     rust_construct_end, skip_space, split_predicates, strip_comments,
 };
 
+pub(crate) mod imports;
+
 /// Supported `(target_os, target_arch)` pairs for v3 units (all `unix`).
 const TARGETS: &[(&str, &str)] = &[
     ("linux", "x86_64"),
