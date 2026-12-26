@@ -1356,6 +1356,7 @@ fn cut_over(h: &mut H) {
 
 #[tokio::test(start_paused = true)]
 async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
+    let _trees = [false, true].map(|per_host| scope::shared(&contracts(), per_host));
     for case in ["build", "release", "direct"] {
         let mut h = H::new(json!([])).await;
         let run = "20261217-020000-000001";
@@ -1426,6 +1427,7 @@ async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_per_host_reply_is_taken_from_the_host_of_its_work() {
+    let _trees = [false, true].map(|per_host| scope::shared(&contracts(), per_host));
     for case in ["build", "release", "direct"] {
         let mut h = H::new(json!([])).await;
         cut_over(&mut h);

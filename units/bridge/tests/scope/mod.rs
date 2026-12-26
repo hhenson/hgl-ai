@@ -18,7 +18,8 @@ impl Shared {
     }
 }
 
-/// [`scoped`], once for the tests that run at one time.
+/// [`scoped`], once for the tests that run at one time. A test that starts afresh again and
+/// again holds one of its own from before the first time, so that the copy stays.
 pub fn shared(contracts: &Path, per_host: bool) -> Arc<Shared> {
     static COPIES: [Mutex<Weak<Shared>>; 2] = [const { Mutex::new(Weak::new()) }; 2];
     let mut copy = COPIES[usize::from(per_host)]
