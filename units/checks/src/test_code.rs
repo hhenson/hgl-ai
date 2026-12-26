@@ -186,7 +186,7 @@ pub(crate) mod imports {
         values: BTreeSet<String>,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Namespace {
         Type,
         Value,
@@ -196,7 +196,34 @@ pub(crate) mod imports {
     enum Resolution<T> {
         Path(String),
         Local,
+        LocalType(String),
         Tracked(String, T),
+        OtherNamespace,
+    }
+
+    impl<T> Resolution<T> {
+        fn imported_path(self) -> String {
+            match self {
+                Self::Path(path) => path,
+                _ => String::new(),
+            }
+        }
+    }
+
+    /// Namespace information for standard paths used by the checks.
+    fn external_namespace(path: &str) -> Option<Namespace> {
+        match path {
+            "std" | "core" | "tokio" | "std::time" | "tokio::time" | "std::process"
+            | "tokio::process" | "std::thread" | "std::mem" | "core::mem" | "tokio::runtime"
+            | "std::net" | "tokio::net" | "tokio::task" => Some(Namespace::Type),
+            "tokio::test" => Some(Namespace::Macro),
+            "std::thread::sleep"
+            | "tokio::time::sleep"
+            | "tokio::time::sleep_until"
+            | "tokio::time::timeout"
+            | "tokio::time::timeout_at" => Some(Namespace::Value),
+            _ => None,
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -257,7 +284,15 @@ pub(crate) mod imports {
                 .map_or((path, None), |(first, rest)| (first, Some(rest)));
             let depth = depth + 1;
             match first {
-                "std" | "tokio" | "core" => return Some(Resolution::Path(path.to_owned())),
+                "std" | "tokio" | "core" => {
+                    return Some(
+                        if external_namespace(path).is_some_and(|kind| kind != namespace) {
+                            Resolution::OtherNamespace
+                        } else {
+                            Resolution::Path(path.to_owned())
+                        },
+                    );
+                }
                 "self" => return self.module().resolve(rest?, depth, namespace, local),
                 "crate" => {
                     let root =
@@ -274,6 +309,7 @@ pub(crate) mod imports {
             } else {
                 namespace
             };
+            let mut other_namespace = false;
             for scope in std::iter::successors(Some(self), |scope| scope.enclosing()) {
                 if let Some(item) = local(scope, path) {
                     return Some(Resolution::Tracked(path.to_owned(), item));
@@ -287,7 +323,7 @@ pub(crate) mod imports {
                 let alias = match first_namespace {
                     Namespace::Type => match declared.and_then(|items| items.types.get(first)) {
                         Some(Some(target)) => Some(target.as_str()),
-                        Some(None) => return Some(Resolution::Local),
+                        Some(None) => return Some(Resolution::LocalType(path.to_owned())),
                         None => None,
                     },
                     Namespace::Value
@@ -297,19 +333,24 @@ pub(crate) mod imports {
                     }
                     _ => None,
                 };
-                let bound = alias.or_else(|| {
-                    items
-                        .iter()
-                        .rev()
-                        .find(|(_, local)| local == first)
-                        .map(|(bound, _)| bound.as_str())
-                });
-                if let Some(bound) = bound {
+                let named_imports = items
+                    .iter()
+                    .rev()
+                    .filter(|(_, name)| name == first)
+                    .map(|(bound, _)| bound.as_str());
+                for bound in alias.into_iter().chain(named_imports) {
+                    if external_namespace(bound).is_some_and(|kind| kind != first_namespace) {
+                        other_namespace = true;
+                        continue;
+                    }
                     let path = rest.map_or_else(|| bound.to_owned(), |tail| join_path(bound, tail));
-                    let resolved = (bound != first)
+                    match (bound != first)
                         .then(|| scope.resolve(&path, depth, namespace, local))
-                        .flatten();
-                    return Some(resolved.unwrap_or(Resolution::Path(path)));
+                        .flatten()
+                    {
+                        Some(Resolution::OtherNamespace) => other_namespace = true,
+                        resolved => return Some(resolved.unwrap_or(Resolution::Path(path))),
+                    }
                 }
                 if let Some(&block) = scope
                     .imports
@@ -321,13 +362,22 @@ pub(crate) mod imports {
                         block: Some(block),
                         ..scope
                     };
-                    return module.resolve(rest?, depth, namespace, local);
+                    if let Some(rest) = rest {
+                        return module.resolve(rest, depth, namespace, local);
+                    }
+                    if namespace == Namespace::Type {
+                        return Some(Resolution::Path(path.to_owned()));
+                    }
+                    other_namespace = true;
                 }
                 if items.iter().any(|(bound, _)| bound == "super::*")
                     && let Some(parent) = scope.parent_module()
                     && let Some(resolved) = parent.resolve(path, depth, namespace, local)
                 {
-                    return Some(resolved);
+                    match resolved {
+                        Resolution::OtherNamespace => other_namespace = true,
+                        _ => return Some(resolved),
+                    }
                 }
                 let globs: &[&str] = match (first_namespace, first) {
                     (Namespace::Type, "Instant") => &["std::time", "tokio::time"],
@@ -335,10 +385,13 @@ pub(crate) mod imports {
                     _ => &[],
                 };
                 for &glob in globs {
-                    if items
+                    let prefixes = items
                         .iter()
-                        .any(|(bound, _)| bound.strip_suffix("::*") == Some(glob))
-                    {
+                        .filter_map(|(bound, _)| bound.strip_suffix("::*"));
+                    if prefixes.filter(|prefix| *prefix != "super").any(|prefix| {
+                        matches!(scope.resolve(prefix, depth, Namespace::Type, local),
+                            Some(Resolution::Path(path)) if path == glob)
+                    }) {
                         return Some(Resolution::Path(join_path(glob, path)));
                     }
                 }
@@ -346,7 +399,7 @@ pub(crate) mod imports {
                     break;
                 }
             }
-            None
+            other_namespace.then_some(Resolution::OtherNamespace)
         }
     }
 
@@ -449,16 +502,22 @@ pub(crate) mod imports {
         /// Resolve a type path in the lexical scope enclosing `offset`.
         pub fn resolve(&self, offset: usize, raw_path: &str) -> String {
             self.resolve_in(offset, raw_path, Namespace::Type, |_, _| None::<()>)
-                .0
+                .imported_path()
         }
 
         pub(crate) fn resolve_value(&self, offset: usize, raw_path: &str) -> String {
             self.resolve_in(offset, raw_path, Namespace::Value, |_, _| None::<()>)
-                .0
+                .imported_path()
         }
 
         pub(crate) fn resolve_macro(&self, offset: usize, raw_path: &str) -> String {
             self.resolve_in(offset, raw_path, Namespace::Macro, |_, _| None::<()>)
+                .imported_path()
+        }
+
+        /// Keep nominal type names for guards that also recognize local fixtures.
+        pub(crate) fn resolve_type_name(&self, offset: usize, raw_path: &str) -> String {
+            self.resolve_with_locals(offset, raw_path, |_, _| None::<()>)
                 .0
         }
 
@@ -469,7 +528,11 @@ pub(crate) mod imports {
             raw_path: &str,
             local: impl Fn(Option<usize>, &str) -> Option<T>,
         ) -> (String, Option<T>) {
-            self.resolve_in(offset, raw_path, Namespace::Type, local)
+            match self.resolve_in(offset, raw_path, Namespace::Type, local) {
+                Resolution::Path(path) | Resolution::LocalType(path) => (path, None),
+                Resolution::Tracked(path, item) => (path, Some(item)),
+                Resolution::Local | Resolution::OtherNamespace => (String::new(), None),
+            }
         }
 
         fn resolve_in<T>(
@@ -478,26 +541,23 @@ pub(crate) mod imports {
             raw_path: &str,
             namespace: Namespace,
             local: impl Fn(Option<usize>, &str) -> Option<T>,
-        ) -> (String, Option<T>) {
+        ) -> Resolution<T> {
             let cleaned = clean_path(raw_path);
             if raw_path.trim_start().starts_with("::") || cleaned.is_empty() {
-                return (cleaned, None);
+                return Resolution::Path(cleaned);
             }
             let scope = Scope {
                 imports: self,
                 block: self.immediate_scope(offset),
             };
             // The caller's scope indexes belong only to this file.
-            match scope.resolve(&cleaned, 0, namespace, &|scope, path| {
-                std::ptr::eq(scope.imports, self)
-                    .then(|| local(scope.block, path))
-                    .flatten()
-            }) {
-                Some(Resolution::Path(path)) => (path, None),
-                Some(Resolution::Local) => (String::new(), None),
-                Some(Resolution::Tracked(path, item)) => (path, Some(item)),
-                None => (cleaned, None),
-            }
+            scope
+                .resolve(&cleaned, 0, namespace, &|scope, path| {
+                    std::ptr::eq(scope.imports, self)
+                        .then(|| local(scope.block, path))
+                        .flatten()
+                })
+                .unwrap_or(Resolution::Path(cleaned))
         }
     }
 }
@@ -692,12 +752,28 @@ fn excluded_cfg_spans(code: &str, text: &str, excluded: impl Fn(&str) -> bool) -
 }
 
 fn test_fn_spans(code: &str) -> Vec<Span> {
-    re!(r"#\s*\[\s*(?:tokio\s*::\s*)?test\b")
-        .find_iter(code)
-        .filter_map(|attr| {
+    let imports = std::cell::OnceCell::new();
+    let can_import_tokio = code.contains("tokio");
+    re!(r"#\s*\[\s*((?:::)?\w+(?:\s*::\s*\w+)*)")
+        .captures_iter(code)
+        .filter_map(|cap| {
+            let attr = cap.get(0)?;
+            let path = cap.get(1)?;
             let bracket = attr.start() + attr.as_str().find('[')?;
-            let end = matching_delimiter(code, bracket, b'[', b']')? + 1;
-            Some((attr.start(), rust_construct_end(code, end)?))
+            let end = matching_delimiter(code, bracket, b'[', b']')?;
+            let bare_test = path.as_str() == "test" && code[path.end()..end].trim().is_empty();
+            let tokio_test = re!(r"^(?:::)?tokio\s*::\s*test$").is_match(path.as_str());
+            if !bare_test
+                && !tokio_test
+                && !(can_import_tokio
+                    && imports
+                        .get_or_init(|| imports::Imports::parse(code))
+                        .resolve_macro(path.start(), path.as_str())
+                        == "tokio::test")
+            {
+                return None;
+            }
+            Some((attr.start(), rust_construct_end(code, end + 1)?))
         })
         .collect()
 }
@@ -740,7 +816,6 @@ pub(crate) fn sleep_cfg_views(
         .filter(|feature| text.contains(feature))
         .collect();
     let library_support = kit_test_support(path);
-    let test_functions = test_fn_spans(code);
     let mut views = Vec::new();
     for &(os, arch) in targets {
         for enabled in 0..(1 << features.len()) {
@@ -759,7 +834,8 @@ pub(crate) fn sleep_cfg_views(
                 let eval = |expr: &str| eval_cfg_with(expr, is_test, &feature_enabled, os, arch);
                 let mut excluded = excluded_cfg_spans(code, text, |expr| eval(expr) == Some(false));
                 if !is_test {
-                    excluded.extend(&test_functions);
+                    let active = mask(code, &excluded);
+                    excluded.extend(test_fn_spans(&active));
                 }
                 let selected = if is_test || library_support {
                     mask(test, &excluded)

@@ -1095,6 +1095,37 @@ mod child {
     }
 
     #[test]
+    fn kit_library_excludes_renamed_tokio_test_functions() {
+        let at = "kit/src/testing.rs";
+        let imports = r#"
+#[cfg(not(test))] use std::thread::SLEEP as wait;
+#[cfg(test)] use std::mem::drop as wait;
+use tokio::test as check;
+"#;
+        for attr in ["#[tokio::test]", "#[check]"] {
+            let source = format!("{imports}{attr}\nasync fn sample() {{ wait(tick); }}");
+            assert!(counted(&[(at, &source)]).is_empty(), "{attr}");
+        }
+        let helper = format!("{imports}pub fn sample() {{ wait(tick); }}");
+        assert_eq!(counted(&[(at, &helper)]), ["sleep kit/src/testing.rs 1"]);
+    }
+
+    #[test]
+    fn a_module_import_does_not_shadow_a_wait_function() {
+        let at = "units/demo/src/lib.rs";
+        for module in ["clock", "wait"] {
+            let source = format!(
+                "use std::thread::SLEEP as wait;\n#[test]\nfn example() {{ use std::time as {module}; wait({module}::Duration::ZERO); }}"
+            );
+            assert_eq!(
+                counted(&[(at, &source)]),
+                ["sleep units/demo/src/lib.rs 1"],
+                "{module}"
+            );
+        }
+    }
+
+    #[test]
     fn local_is_a_valid_wait_alias() {
         let at = "units/demo/src/lib.rs";
         let source = "use std::thread::SLEEP as local;\n#[test]\nfn check() { local(tick); }";

@@ -169,7 +169,7 @@ fn linked_sites(code: &str, imports: &Imports) -> Sites {
         let linked = field.captures_iter(fields.as_str()).any(|cap| {
             let ty = cap.get(1).unwrap();
             imports
-                .resolve(fields.start() + ty.start(), ty.as_str())
+                .resolve_type_name(fields.start() + ty.start(), ty.as_str())
                 .rsplit("::")
                 .next()
                 == Some("LinkedFixture")
@@ -686,6 +686,7 @@ mod tests {
         for (parent, expected) in [
             ("use std::process::Command;", Some(4)),
             ("use std::process::*;", Some(4)),
+            ("use std::process as proc; use proc::*;", Some(4)),
             ("struct Command;", None),
         ] {
             let source = format!(
@@ -693,6 +694,15 @@ mod tests {
             );
             assert_eq!(violation(&source), expected, "{parent}");
         }
+    }
+
+    #[test]
+    fn a_local_linked_fixture_keeps_its_process_guard() {
+        assert_eq!(
+            paused("struct LinkedFixture; LinkedFixture::new().await;"),
+            Some(1)
+        );
+        assert_eq!(paused("struct Command; Command::new(tool).status();"), None);
     }
 
     #[test]

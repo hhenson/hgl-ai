@@ -372,7 +372,7 @@ fn closure_param_hub_options(
         let is_hub = ty.is_some_and(|(ty_rel, ty_str)| {
             let trimmed = ty_str.trim();
             let ty_pos = params_start + rel + ty_rel;
-            !trimmed.is_empty() && is_hub_options_type(&imports.resolve(ty_pos, trimmed))
+            !trimmed.is_empty() && is_hub_options_type(&imports.resolve_type_name(ty_pos, trimmed))
         });
         return Some(is_hub);
     }
@@ -407,7 +407,7 @@ fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Impo
     for cap in pat.captures_iter(params) {
         if &cap[1] == var
             && let Some(m) = cap.get(2)
-            && is_hub_options_type(&imports.resolve(open + 1 + m.start(), m.as_str()))
+            && is_hub_options_type(&imports.resolve_type_name(open + 1 + m.start(), m.as_str()))
         {
             return true;
         }
@@ -475,7 +475,7 @@ fn rhs_is_hub_options(
         return false;
     }
     match extract_receiver(code, semi) {
-        Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
+        Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve_type_name(pos, ty)),
         Some(Receiver::Var(pos, other)) => {
             let next_pos = if other == var { before_pos } else { pos };
             is_hub_options_var(code, next_pos, other, imports, depth + 1)
@@ -513,7 +513,7 @@ fn is_hub_options_var(
             if let Some(colon) = ann.find(':') {
                 let ty = ann[colon + 1..].trim();
                 let ty_pos = after_name + colon + 1;
-                if !ty.is_empty() && is_hub_options_type(&imports.resolve(ty_pos, ty)) {
+                if !ty.is_empty() && is_hub_options_type(&imports.resolve_type_name(ty_pos, ty)) {
                     return true;
                 }
             }
@@ -604,10 +604,10 @@ fn hub_starts<'a>(
             let at = base + call.start();
             if call.as_str().starts_with("::") {
                 let (start, ty) = extract_path_before(code, at)?;
-                return is_real_hub_type(&imports.resolve(start, ty)).then_some(start);
+                return is_real_hub_type(&imports.resolve_type_name(start, ty)).then_some(start);
             }
             let is_hub = match extract_receiver(code, at)? {
-                Receiver::Type(pos, ty) => is_hub_options_type(&imports.resolve(pos, ty)),
+                Receiver::Type(pos, ty) => is_hub_options_type(&imports.resolve_type_name(pos, ty)),
                 Receiver::Var(pos, var) => is_hub_options_var(code, pos, var, imports, 0),
             };
             is_hub.then_some(at)
@@ -1134,6 +1134,10 @@ mod other {
                 "use std::process::*;",
                 Some("process units/demo/src/lib.rs 1"),
             ),
+            (
+                "use std::process as proc; use proc::*;",
+                Some("process units/demo/src/lib.rs 1"),
+            ),
             ("struct Command;", None),
         ] {
             let source = format!(
@@ -1151,6 +1155,16 @@ mod other {
                 expected.is_some()
             );
         }
+    }
+
+    #[test]
+    fn a_test_beside_its_local_test_hub_definition_counts_the_start() {
+        let at = "kit/src/testing/hub_process.rs";
+        let source = "struct TestHub;\n#[test]\nfn check() { TestHub::start(); }";
+        assert_eq!(
+            counted(&[(at, source)]),
+            ["hub kit/src/testing/hub_process.rs 1"]
+        );
     }
 
     #[test]
