@@ -501,15 +501,19 @@ impl Pass<'_> {
         }
         let am = self.attempt_mut();
         am.state = AttemptState::Confirmed;
+        am.failure = None;
         am.owed = Some(OwedSteps::default());
         self.save("storing confirmed").await?;
         Ok(None)
     }
 
-    /// End the attempt as failed (FORGE-9) and store it before anything else.
+    /// Store the failure before cleanup. A prior push may still arrive, so keep
+    /// Promoting recoverable until we reconcile main, including after a restart.
     async fn fail(&mut self, reason: String) -> Result<()> {
         let a = self.attempt_mut();
-        a.state = AttemptState::Failed;
+        if a.state != AttemptState::Promoting {
+            a.state = AttemptState::Failed;
+        }
         a.failure = Some(clean(&reason));
         self.save("storing a failed attempt").await
     }
@@ -998,6 +1002,9 @@ async fn drive(
             AttemptState::Promoting => {
                 let mut main = remotes.public_main().await?;
                 if main.as_deref() == Some(p.as_str()) {
+                    if a.failure.is_some() {
+                        return close_failed(pass, remotes, &a, &r, now).await;
+                    }
                     // The update did not arrive: send the same conditional update again.
                     remotes.ensure_release_commit(&a).await?;
                     if a.tag.is_some() {
@@ -1013,7 +1020,8 @@ async fn drive(
                         if let Some(stop) = pass.check_candidate(public_api, &r, builds).await? {
                             return Ok(stop);
                         }
-                        if pass.attempt().state == AttemptState::Failed {
+                        if pass.attempt().failure.is_some() {
+                            // Reconcile a push that arrived during the hosted read or failure write.
                             continue;
                         }
                     } else if let Verdict::Pending(why) = builds {
@@ -1045,6 +1053,10 @@ async fn drive(
                 return finish_owed(pass, remotes, &a, &p, &r).await;
             }
             AttemptState::Failed => {
+                let main = remotes.public_main().await?;
+                if main.as_deref() != Some(p.as_str()) {
+                    return pass.foreign_main(main.as_deref()).await;
+                }
                 return close_failed(pass, remotes, &a, &r, now).await;
             }
         }
@@ -1239,7 +1251,7 @@ async fn delete_candidate(
     }
 }
 
-/// A failed attempt: alert once, delete its candidate, record the failure, close it.
+/// With main verified at P, alert once, delete the candidate, record the failure and close it.
 async fn close_failed(
     pass: &mut Pass<'_>,
     remotes: &mut Remotes<'_>,
@@ -1247,11 +1259,6 @@ async fn close_failed(
     r: &str,
     now: DateTime<Utc>,
 ) -> Result<PassOutcome> {
-    // The table: a failed attempt is cleaned up only while main is still P.
-    let main = remotes.public_main().await?;
-    if main.as_deref() != Some(a.base_release.as_str()) {
-        return pass.foreign_main(main.as_deref()).await;
-    }
     let reason = a.failure.clone().unwrap_or_else(|| "failed".into());
     pass.alert_once(
         "failed",

@@ -52,6 +52,7 @@ const PUBLIC_ISSUE: u64 = 501;
 #[derive(Default)]
 struct ScriptedPublic {
     runs: Mutex<Vec<WorkflowRun>>,
+    during_runs: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     comments: Mutex<BTreeMap<u64, Vec<PublicComment>>>,
     /// Posts held in flight: (item, body, the time the request was sent).
     held: Mutex<Vec<(u64, String, String)>>,
@@ -159,6 +160,9 @@ impl ReleasePublicPort for ScriptedPublic {
         commit: &'a str,
     ) -> BoxFuture<'a, Result<Vec<WorkflowRun>>> {
         Box::pin(async move {
+            if let Some(arrive) = self.during_runs.lock().unwrap().take() {
+                arrive();
+            }
             if self.unsupported.load(Ordering::SeqCst) {
                 return Err(Error::Unsupported("cannot satisfy: scripted".into()));
             }
@@ -579,6 +583,14 @@ impl Harness {
         (id, r)
     }
 
+    fn move_main_during_runs(&self, target: String) {
+        let bare = self.public.bare.clone();
+        let p = self.p.clone();
+        *self.api.during_runs.lock().unwrap() = Some(Box::new(move || {
+            run_git(&bare, &["update-ref", "refs/heads/main", &target, &p]);
+        }));
+    }
+
     fn public_main(&self) -> String {
         ref_of(&self.public, "refs/heads/main").unwrap()
     }
@@ -802,6 +814,80 @@ async fn promoting_retry_fails_once_when_a_newer_run_fails_the_stored_job() {
     assert_eq!(rec.failures.len(), 1);
     assert_eq!(rec.failures[0].id, id);
     assert_eq!(h.candidate(&id), None);
+    assert_eq!(h.alerts.deliveries(), 1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_restart_at_p_closes_the_saved_failure_without_retrying() {
+    let h = Harness::new();
+    let (id, _) = h.stop_after_promoting_saved().await;
+    h.api.rerun(Some("failure"));
+    h.store.arm(1, true);
+    let err = h.pass().await.unwrap_err();
+    assert!(err.to_string().contains("scripted crash"), "{err}");
+    h.api.rerun(Some("success"));
+    let out = h.pass().await.unwrap();
+    assert!(matches!(out, PassOutcome::Failed { attempt, .. } if attempt == id));
+    assert_eq!(h.public_main(), h.p);
+    assert_eq!(h.alerts.deliveries(), 1);
+    assert_eq!(h.candidate(&id), None);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_recovers_an_update_arriving_during_a_red_rerun() {
+    for restart in [false, true] {
+        let h = Harness::new();
+        let (id, r) = h.stop_after_promoting_saved().await;
+        h.api.rerun(Some("failure"));
+        h.move_main_during_runs(r.clone());
+        if restart {
+            h.store.arm(1, true); // Stop after saving the failed verdict, before reconciling main.
+            let err = h.pass().await.unwrap_err();
+            assert!(err.to_string().contains("scripted crash"), "{err}");
+            assert_eq!(h.public_main(), r);
+            assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+            let a = h.record().await.attempt.unwrap();
+            assert_eq!(a.state, AttemptState::Promoting);
+            assert!(a.failure.unwrap().contains("ci.yml:test failure"));
+        }
+        let out = h.pass().await.unwrap();
+        assert_eq!(
+            out,
+            PassOutcome::Released {
+                attempt: id.clone(),
+                release_commit: r.clone(),
+            }
+        );
+        assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
+        assert_eq!(h.candidate(&id), None);
+        assert!(matches!(
+            h.pass().await.unwrap(),
+            PassOutcome::Nothing(_) | PassOutcome::Waiting(_)
+        ));
+        let rec = h.record().await;
+        assert_eq!(rec.confirmed.unwrap().release_commit, r);
+        assert!(rec.failures.is_empty());
+        assert_eq!(h.alerts.deliveries(), 0);
+        assert_eq!(h.api.posts.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn promoting_stops_on_foreign_main_during_a_red_rerun() {
+    let h = Harness::new();
+    let (id, r) = h.stop_after_promoting_saved().await;
+    h.api.rerun(Some("failure"));
+    h.move_main_during_runs(h.m.clone()); // R's second parent is neither P nor R.
+    for _ in 0..2 {
+        assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    }
+    assert_eq!(h.public_main(), h.m);
+    assert_eq!(h.attempt().await.2, AttemptState::Promoting);
+    assert_eq!(h.candidate(&id).as_deref(), Some(r.as_str()));
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
     assert_eq!(h.alerts.deliveries(), 1);
 }
 
