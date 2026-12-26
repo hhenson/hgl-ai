@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Body of an evt.bridge.fence v1 message. An example is a whole message. A replacing bridge publishes this event only with expected_events_tail(tail), before its guarded seat write, to consume the next EVT place and close a pending Ready publication slot. The event records only that the next EVT place was consumed. It conveys no binding change, turn start, or turn end. Readers take no action.",
+  "type": "object",
+  "properties": {
+    "turn": {
+      "$ref": "./evt.bridge.turn.v3.schema.json#/properties/id",
+      "description": "The turn that reserved the Ready publication slot."
+    },
+    "tail": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The reserved EVT tail before the fence is published."
+    }
+  },
+  "required": [
+    "turn",
+    "tail"
+  ]
+}
