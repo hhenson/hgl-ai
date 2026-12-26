@@ -17,11 +17,13 @@ use hgl_ai_kit::{
     hub::{cred::Credential, is_head, is_host, new_id},
     testing::player::UnitToml,
 };
+crate::integration_items! {
 #[cfg(all(test, feature = "integration"))]
 pub(crate) use launch::{
     INTERRUPT,
     fixtures::{install_workers, stage_workers},
 };
+}
 pub(crate) use mac::Role;
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};

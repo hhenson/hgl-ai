@@ -1,4 +1,4 @@
-//! The PR gate runs the recipe before cargo integration. Exercise the
+//! The integration recipe runs pack.sh first. Exercise the
 //! resulting archive as a tester would, in a separate working directory.
 //! This harness isn't a tests.toml step, so unpacking cannot recurse.
 #![cfg(feature = "integration")]
@@ -11,9 +11,6 @@ fn packed_release_tiers_with_parallel_tests() {
         return;
     };
     let archive = PathBuf::from(out).join("install-tests.tar");
-    if !archive.is_file() {
-        return;
-    }
     let tmp = OwnedDir::new("packed-install").unwrap();
     let compile = tmp.path().join("artifacts/compile");
     fs::create_dir_all(&compile).unwrap();

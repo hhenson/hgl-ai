@@ -7,7 +7,7 @@ fn rehearse(f: &Fixture, case: &str) {
     let here = std::env::current_dir().unwrap();
     let status = Command::new("podman")
         .args(["unshare", "sh"])
-        .arg(here.join("tests/integration/pairs.sh"))
+        .arg(here.join("integration/live/pairs.sh"))
         .arg(case)
         .arg(&f.home)
         .arg(binary().canonicalize().unwrap())
