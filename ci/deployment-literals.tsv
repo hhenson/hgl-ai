@@ -9,6 +9,7 @@
 # no generated entry, while unmatched vendor output requires reviewed provenance here.
 ci/test-release.sh	token.actions.githubusercontent.com	1	protocol	The scripted verifier checks the exact GitHub Actions OIDC issuer required by the Mac helper (#2041)
 ci/verify-release.sh	token.actions.githubusercontent.com	1	protocol	Fixed GitHub Actions OIDC issuer claim on the Sigstore signing certificate for release archives (#2041)
+ci/v3-gate-test.sh	hgl-ai	1	protocol	The gate's own test writes a root recipe, whose repo field names the repository it belongs to (#5807)
 .github/CODEOWNERS	github.com	1	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 .github/CODEOWNERS	hhenson	2	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 .github/workflows/ci.yml	~/.cargo/git/db/	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
@@ -434,3 +435,5 @@ skill/SKILL.md	r9	2	protocol	r9 is an existing quoted protocol/documentation exa
 skill/controller-runbook.md	GitHub	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 docs/install-profiles.md	slack.com	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	.slack.com	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+integration.toml	hgl-ai	1	protocol	The repo field of a root recipe names the repository it belongs to; the gate refuses another (#5807)
+integration/landing/packed.toml	hgl-ai	1	protocol	The repo field of a tests file names the repository it belongs to (file.tester.tests.v1, #5807)

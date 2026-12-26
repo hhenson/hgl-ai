@@ -1,0 +1,20 @@
+repo = "hgl-ai"
+unit = "repository"
+
+[[step]]
+name = "lint"
+run = "cd integration/landing && cargo fmt --check && cargo clippy --all-targets --features integration --locked -- -D warnings && sh -n run.sh"
+needs = ["tool:cargo"]
+time = "30m"
+
+[[step]]
+name = "pack"
+run = "sh integration/landing/run.sh --pack"
+needs = ["step:lint", "tool:cargo", "tool:git"]
+time = "30m"
+
+[[step]]
+name = "integration"
+run = "sh integration/landing/run.sh --test"
+needs = ["step:pack", "tool:forgejo", "tool:sqlite3", "tool:nats-server", "tool:tar"]
+time = "15m"
