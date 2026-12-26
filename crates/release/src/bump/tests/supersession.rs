@@ -118,6 +118,7 @@ impl Script {
                 &execution(&config, name, 42),
                 &forge,
                 async || Ok(Some(imported(text, 42))),
+                forge.version_file("tool", base, "release.toml"),
                 async |record| {
                     let retired = serde_json::from_value(json!(record)).unwrap();
                     rev = self.store.save_version("tool", &retired, rev).await?;
@@ -223,6 +224,7 @@ async fn check_restored_import(staged: bool) {
                 &execution(&config, "core", revision),
                 &forge,
                 async || Ok(Some(imported(text, active))),
+                forge.version_file("tool", MAIN, "release.toml"),
                 async |record| {
                     let next = serde_json::from_value(json!(record)).unwrap();
                     script.store.save_version("tool", &next, expected).await?;
@@ -494,6 +496,7 @@ async fn staged_retirement_cannot_overwrite_an_intervening_pr() {
             &execution(&config, "renamed", 42),
             &forge,
             async || panic!("retiring a staged head must not rebind its import"),
+            async { panic!("retiring a staged head must not read release.toml") },
             async |record| {
                 script
                     .store

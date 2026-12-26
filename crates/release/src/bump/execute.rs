@@ -387,12 +387,13 @@ impl Checkpoint {
         Ok(checkpoint)
     }
 
-    pub(super) async fn intent_at_main<G: Gh>(
+    pub(super) async fn intent_at_main(
         &mut self,
         latest: &str,
         opts: &Execution<'_>,
-        forge: &Adapter<'_, G>,
+        forge: &impl Forge,
         active: impl AsyncFnOnce() -> Result<Option<BuildEntry>>,
+        release_file: impl Future<Output = Result<String>>,
         save: impl AsyncFnOnce(&Record) -> Result<()>,
     ) -> Result<&mut Option<Record>> {
         if let Some(r) = &mut self.saved
@@ -419,7 +420,7 @@ impl Checkpoint {
                 if let Some(head) = &r.head {
                     hgl_ai_proto::check_head(head)?;
                 }
-                verify_import(forge, repo, latest, opts.revision, active().await?).await?;
+                verify_import(opts.revision, active().await?, release_file).await?;
                 r.revision = opts.revision;
                 save(r).await?;
             } else if removed && let Some(head) = &r.head {
@@ -495,21 +496,13 @@ impl Checkpoint {
     }
 }
 
-async fn verify_import<G: Gh>(
-    forge: &Adapter<'_, G>,
-    repo: &str,
-    base: &str,
+async fn verify_import(
     revision: u64,
     active: Option<BuildEntry>,
+    release_file: impl Future<Output = Result<String>>,
 ) -> Result<()> {
     let active = active.ok_or_else(|| invalid("release configuration missing"))?;
-    if active.revision != revision
-        || active.value
-            != forge
-                .version_file(repo, base, "release.toml")
-                .await?
-                .as_bytes()
-    {
+    if active.revision != revision || active.value != release_file.await?.as_bytes() {
         return Err(invalid(
             "active release configuration differs from release.toml at current main",
         ));
@@ -758,11 +751,19 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
         .await
         .map_err(crate::redacted_gh_error("could not read main"))?;
     let active = async || Ok(bus.build_get(&release::config_key(repo)).await?);
+    let release_file = async |base: &str| forge.version_file(repo, base, "release.toml").await;
     let saved = checkpoint
-        .intent_at_main(&latest, &opts, forge, &active, async |record| {
-            guard.check("updating the unlanded bump intent").await?;
-            journal.save(record).await
-        })
+        .intent_at_main(
+            &latest,
+            &opts,
+            forge,
+            &active,
+            release_file(&latest),
+            async |record| {
+                guard.check("updating the unlanded bump intent").await?;
+                journal.save(record).await
+            },
+        )
         .await?;
     if let Some(r) = saved.as_ref()
         && r.done
@@ -850,7 +851,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             ));
         }
         if r.revision != opts.revision {
-            let text = forge.version_file(repo, &r.base, "release.toml").await?;
+            let text = release_file(&r.base).await?;
             pinned = release::Config::parse(repo, &text)?;
             &pinned
         } else {
@@ -926,7 +927,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             plan,
             Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         )?;
-        verify_import(forge, repo, &r.base, r.revision, active().await?).await?;
+        verify_import(r.revision, active().await?, release_file(&r.base)).await?;
         if fork {
             forge.check_release_blockers(repo).await?;
         }
