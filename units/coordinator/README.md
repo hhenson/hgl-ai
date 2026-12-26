@@ -288,10 +288,10 @@ request then goes out again, once:
   the mix offers and the review rule allows gets it under a new binding. The
   answer to a dispute waits for its own account;
 - an implementor with no Ready in hand gets the coordinator's last note to it
-  again, with the rule `allowance-spent`. If its own account has room by a later
-  reading, it keeps its binding and so its session. Else another account is
-  bound. The bridge refuses another host while a push is owed on the first, so
-  the picker waits for `round-end-done` there.
+  again, with the rule `allowance-spent`. If a later reading gives its account
+  room on the same host, it keeps its binding and so its session. A login that
+  moved needs a new binding. The bridge refuses another host while a push is
+  owed on the first, so the picker waits for `round-end-done` there.
 
 If no account has room, the task is listed as above and the `allowance-reset`
 decision sends the request. The same if the bridge refuses the implementor's
