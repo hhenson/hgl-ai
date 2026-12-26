@@ -8,6 +8,7 @@ use super::{
     figures::Source,
     landings,
     missed::Missed,
+    ready,
 };
 use crate::{MAX_JSON, fact::digest};
 use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, redact::redact};
@@ -279,16 +280,9 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     }
 }
 
-fn ours<'a>(ingress: &'a Ingress, comment: &Comment) -> Option<(&'a ForgejoForge, u64)> {
-    // Without a row here the repository is another's to write, as for a Ready.
-    let row = ingress.rows.of(&comment.repo)?;
-    let repo = ingress.repos.values().find(|r| r.repo == comment.repo)?;
-    Some((repo, row.writer_id))
-}
-
 // A receipt that comes again changes nothing.
 async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(), HubError> {
-    if ours(ingress, comment).is_none() {
+    if ready::ours(ingress, &comment.repo).is_none() {
         return Ok(());
     }
     let key = comment.key();
@@ -358,7 +352,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         return Ok(());
     }
     // The row can have left the settings since.
-    if let Some((repo, writer)) = ours(ingress, &comment) {
+    if let Some((repo, writer)) = ready::ours(ingress, &comment.repo) {
         let posted = post(repo, writer, &comment).await;
         posted.map_err(|why| (comment.name(), why))?;
         ingress.changed(&comment.repo, comment.pr);

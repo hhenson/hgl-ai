@@ -327,7 +327,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
 /// is closed here.
 async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
     let away = || Handled::Stuck(HUB.into());
-    let Some((repo, writer)) = ours(ingress, &given) else {
+    let Some((repo, writer)) = ready::ours(ingress, &given.repo) else {
         return Handled::Refused(format!(
             "{} is in a repository that the adaptor does not write in",
             given.name()
@@ -391,13 +391,6 @@ fn copy(ingress: &Ingress, landed: &Landed) {
     }
 }
 
-fn ours<'a>(ingress: &'a Ingress, landed: &Landed) -> Option<(&'a ForgejoForge, u64)> {
-    // Without a row here the repository is another's to write, as for a Ready.
-    let row = ingress.rows.of(&landed.repo)?;
-    let repo = ingress.repos.values().find(|r| r.repo == landed.repo)?;
-    Some((repo, row.writer_id))
-}
-
 async fn bound_issue(hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> crate::Result<Option<u64>> {
     let full = repo.full(&repo.repo);
     let bound = ready::bindings(hub).await?;
@@ -408,7 +401,7 @@ async fn bound_issue(hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> crate::Resu
 // A landing that comes again changes nothing.
 async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Result<()> {
     let unsaved = |_| crate::invalid("the hub could not be read or written");
-    let Some((repo, _)) = ours(ingress, &landed) else {
+    let Some((repo, _)) = ready::ours(ingress, &landed.repo) else {
         return Ok(());
     };
     // It takes no turn: a try can wait long for the forge, and holds back no event. A try
@@ -442,7 +435,7 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
         if doc.value["settled"] == true {
             if let Ok(mut landed) = serde_json::from_value::<Landed>(doc.value) {
                 // Nothing would show that an issue of another's repository is closed.
-                landed.left_open &= ours(ingress, &landed).is_some();
+                landed.left_open &= ready::ours(ingress, &landed.repo).is_some();
                 ingress.landings.settled(&landed, doc.created);
             }
             continue;
@@ -500,7 +493,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         let gone = ingress.landings.open.lock().unwrap().remove(key);
         if let Some(landed) = gone {
             tracing::warn!(pr=%landed.name(), "the document of a landing is gone: it is not closed");
-            if let Some((repo, _)) = ours(ingress, &landed) {
+            if let Some((repo, _)) = ready::ours(ingress, &landed.repo) {
                 for number in [Some(landed.pr), landed.issue].into_iter().flatten() {
                     ingress.defer(repo, number);
                 }
@@ -519,7 +512,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         return Ok(());
     }
     // The row can have left the settings since.
-    if let Some((repo, writer)) = ours(ingress, &landed) {
+    if let Some((repo, writer)) = ready::ours(ingress, &landed.repo) {
         let name = landed.name();
         let trouble = |why: String| (name.clone(), why);
         let mut held = None;
@@ -588,7 +581,7 @@ fn settled(ingress: &Ingress, key: &str, landed: &Landed, written: Time) {
     ingress.landings.settled(landed, written);
     ingress.landings.open.lock().unwrap().remove(key);
     ingress.landings.due.remove(key);
-    if let Some((repo, _)) = ours(ingress, landed) {
+    if let Some((repo, _)) = ready::ours(ingress, &landed.repo) {
         // What the scan left out, and a closure whose webhook did not come.
         ingress.defer(repo, landed.pr);
         // One that was left open can have been opened again before it was settled.
