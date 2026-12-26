@@ -197,6 +197,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         }
         None => {}
     }
+    if let Some(reason) = &s.slot_reason {
+        let _ = writeln!(o, "  build slot: {}", clean(reason, 160));
+    }
     if s.worktree {
         o.push_str(
             "  worktree build: the role's tree as it stands, not a pushed commit; no verdict\n",
@@ -862,6 +865,9 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     let mut details = Vec::new();
     if let Some(slot) = opt_str(row, "slot") {
         details.push(format!("slot {}", clean(slot, 40)));
+    }
+    if let Some(reason) = opt_str(row, "slot_reason") {
+        details.push(clean(reason, 160));
     }
     if let Some(rev) = row.get("recipe_rev").and_then(Value::as_u64) {
         details.push(format!("recipe r{rev}"));
