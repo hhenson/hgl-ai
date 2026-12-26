@@ -165,6 +165,7 @@ async fn enterprise_default_port_preserves_the_public_tag_namespace() {
     let core = named("core", "core");
     for (port, prefix, excluded) in [
         (":443", "/group", true),
+        (":443", "/Group", false),
         (":8443", "/group", false),
         (":443", "/other", false),
     ] {
@@ -192,6 +193,73 @@ async fn enterprise_default_port_preserves_the_public_tag_namespace() {
     }
 }
 
+async fn check_retired_publication(script: &Script, renamed: &str, retired: &VersionRecord) {
+    use crate::release_back::{
+        port::{BoxFuture, providers_from_settings},
+        promote::ReleaseAlerts,
+        version::{VersionOpts, publish_pass},
+    };
+    use std::time::Duration;
+
+    struct NoAlerts;
+    impl ReleaseAlerts for NoAlerts {
+        fn alert<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            panic!("retirement must not trigger a release alert")
+        }
+        fn evidence_window(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    // A separate publish invocation reloads the removed release at the pinned base.
+    let s = settings();
+    let working = FakeGh::default().on(
+        &format!("contents/release.toml?ref={MAIN}"),
+        &file(&named("core", "core")),
+    );
+    let mut config = Config::parse("tool", renamed).unwrap();
+    let plan = PublicationPlan::load(&working, &s, "tool", retired, &mut config, 42)
+        .await
+        .unwrap();
+    let release = sources(config.select("tool", plan.name.as_deref()).unwrap());
+    assert_eq!(release.name("tool"), "core");
+    let gh = FakeGh::default();
+    let port = GhVersionPort::new(
+        &gh,
+        &gh,
+        &s,
+        (release, 42),
+        crate::guard::Guard::new(None, None),
+        Duration::ZERO,
+        script.public.clone(),
+    )
+    .unwrap();
+    let providers = providers_from_settings(&s, None, None);
+    let opts = VersionOpts {
+        repo: "tool",
+        owner: &s.owner,
+        holder: "test",
+        branch: "main",
+        now: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    };
+    let err = publish_pass(
+        &providers.fork,
+        &providers.public,
+        &script.store,
+        &port,
+        &NoAlerts,
+        &opts,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("1.2.4 was retired before publication"),
+        "{err}"
+    );
+    assert!(gh.calls().is_empty());
+}
+
 #[tokio::test]
 async fn staged_head_without_a_pull_is_retired_before_the_old_name_fails_selection() {
     let script = Script::staged(FakeGh::default().on("pulls?head=", "[]")).await;
@@ -208,6 +276,8 @@ async fn staged_head_without_a_pull_is_retired_before_the_old_name_fails_selecti
     let (retired, written) = script.read().await;
     assert!(retired.done && !retired.superseded && written > rev);
     assert_eq!(retired.rest["head"], "c".repeat(40));
+    check_retired_publication(&script, &renamed, &retired).await;
+    assert_eq!(script.read().await, (retired, written));
     let next = script
         .start(NEW_MAIN, "renamed", &renamed, "1.2.3", Part::Patch)
         .await

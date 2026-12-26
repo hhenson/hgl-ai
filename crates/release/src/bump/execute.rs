@@ -133,8 +133,8 @@ impl Supersession {
         // URL origins include the effective port. Enterprise installations
         // can also occupy separate paths on the same host.
         match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
-            (Ok(a), Ok(b)) => a.origin() == b.origin() && a.path().eq_ignore_ascii_case(b.path()),
-            _ => a.eq_ignore_ascii_case(b),
+            (Ok(a), Ok(b)) => a.origin() == b.origin() && a.path() == b.path(),
+            _ => a == b,
         }
     }
 
@@ -348,6 +348,10 @@ impl Checkpoint {
                     ))?;
                 if pulls.is_empty() {
                     r.done = true;
+                    r.extra.insert(
+                        crate::release_back::version::RETIRED_BEFORE_PR.into(),
+                        Value::Bool(true),
+                    );
                     save(r).await?;
                 }
             }

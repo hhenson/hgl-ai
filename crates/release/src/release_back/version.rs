@@ -35,6 +35,8 @@ pub const RUN_WAIT: Duration = Duration::from_secs(10 * 60);
 pub const MAX_DISPATCHES: usize = 3;
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 const TEXT_MAX: usize = 300;
+/// A removed release's staged intent was retired after verifying no PR existed.
+pub(crate) const RETIRED_BEFORE_PR: &str = "retired_before_pr";
 
 /// One dispatch of a release workflow, stored before its request is sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,6 +458,12 @@ pub async fn publish_pass(
     if rec.done && rec.rest.get("cancelled") == Some(&Value::Bool(true)) {
         return Ok(VersionOutcome::Nothing(format!(
             "{} was closed without merging",
+            rec.next
+        )));
+    }
+    if rec.done && rec.rest.get(RETIRED_BEFORE_PR) == Some(&Value::Bool(true)) {
+        return Err(invalid(format!(
+            "{} was retired before publication",
             rec.next
         )));
     }
