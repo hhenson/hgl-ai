@@ -241,8 +241,11 @@ mod tests {
     /// answer. Meanwhile what the run waited for comes: its place, or another's result.
     #[tokio::test(start_paused = true)]
     async fn a_run_looks_for_a_newer_build_again_after_each_wait() {
-        for result in [false, true] {
-            let e = Examples::new();
+        let e = Examples::new();
+        for (result, waits) in [
+            (false, "waits for a free place"),
+            (true, line::WAITS_FOR_RUN),
+        ] {
             let p = Player::new(&e.roots()).unwrap();
             let h = p.connect("tester");
             let dir = tempfile::tempdir().unwrap();
@@ -266,10 +269,6 @@ mod tests {
             h.doc_create(&key(OLD), old).await.unwrap();
             let mut rows = h.doc_watch(&key(OLD)).await.unwrap();
             w.start(h.clone()).await.unwrap();
-            let waits = match result {
-                true => line::WAITS_FOR_RUN,
-                false => "waits for a free place",
-            };
             loop {
                 let row = rows.next().await.unwrap().unwrap().value;
                 if row["reason"].as_str().is_some_and(|r| r.starts_with(waits)) {
@@ -287,17 +286,21 @@ mod tests {
             drop(place);
             w.drained().await;
             let ended = get(h.as_ref(), OLD).await.unwrap().value;
-            assert_eq!(ended["status"], "not-run", "{ended}");
-            assert!(ended["reason"].as_str().unwrap().starts_with("replaced: "));
+            assert_eq!(ended["status"], "not-run", "{waits}: {ended}");
+            assert!(
+                ended["reason"].as_str().unwrap().starts_with("replaced: "),
+                "{waits}: {ended}"
+            );
             let sent: Vec<_> = p.hub.stored().iter().map(|m| m.decode().unwrap()).collect();
-            assert_eq!(sent.len(), 1, "{sent:?}");
-            assert_eq!(sent[0].env.kind, "evt.tester.not_run");
+            assert_eq!(sent.len(), 1, "{waits}: {sent:?}");
+            assert_eq!(sent[0].env.kind, "evt.tester.not_run", "{waits}");
             w.shutdown().await;
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_build_whose_record_does_not_fit_its_event_replaces_nothing() {
+        let e = Examples::new();
         let edits = [
             ("/id", json!("20261219-090500-cccccc")),
             ("/head", json!("a".repeat(40))),
@@ -307,7 +310,6 @@ mod tests {
             ("/asked/request/env/about/repo", json!("another")),
         ];
         for (field, other) in edits {
-            let e = Examples::new();
             let p = Player::new(&e.roots()).unwrap();
             let h = p.connect("tester");
             let dir = tempfile::tempdir().unwrap();
@@ -329,11 +331,18 @@ mod tests {
             // The same record without the fault counts.
             builder.doc_update(&name, sound, revision).await.unwrap();
             w.note_gate(h.as_ref(), &new).await.unwrap();
-            assert!(why(h.as_ref(), &old, &build).await.unwrap().is_some());
+            assert!(
+                why(h.as_ref(), &old, &build).await.unwrap().is_some(),
+                "{field}: the corrected record should replace the old run"
+            );
             // Nor is a run dropped by the time of a request for another pull request.
             let mut build = build;
             build["asked"]["request"]["env"]["about"]["pr"] = 35.into();
-            assert_eq!(why(h.as_ref(), &old, &build).await.unwrap(), None);
+            assert_eq!(
+                why(h.as_ref(), &old, &build).await.unwrap(),
+                None,
+                "{field}: another pull request should not replace the old run"
+            );
         }
     }
 
