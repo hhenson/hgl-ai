@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "land-demo-36-1",
+    "kind": "req.lander.land",
+    "v": 1,
+    "time": "20261219T101300Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 36,
+      "head": "89abcdef0123456789abcdef0123456789abcdef"
+    },
+    "until": "20261219T101800Z",
+    "reply": "_INBOX.coordinator.land-demo-36-1"
+  },
+  "body": {
+    "life": 0
+  }
+}
