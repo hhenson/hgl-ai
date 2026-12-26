@@ -372,6 +372,8 @@ async fn reports_are_per_attempt_and_shared_results_are_redacted() {
     // Each attempt has its own workspace, so the script keeps its marks here.
     let marks = tempfile::tempdir().unwrap();
     let mut lane = lane(dir.path());
+    // This test inspects failure output from all five steps in one run.
+    lane.set_step_figures(json!({"after_failure": "go-on"})).unwrap();
     lane.launcher.marks.push(marks.path().into());
     // A step cannot write to the pack. Change it from outside once the step has
     // named its build directory, before the tester reads the attempt's result.

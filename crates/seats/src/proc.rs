@@ -520,12 +520,23 @@ fn configure_child_env(
                 cmd.env_remove(key);
             }
         }
-        cmd.envs(unattended::ENV.iter().copied());
     }
-    // Explicit task and sandbox settings override any removals of inherited values.
-    if !spec.isolated {
+    // Apply the unattended policy last, including inside the isolated env -i.
+    if spec.isolated {
+        cmd.arg("-i");
+        for (key, value) in &spec.env {
+            let mut assignment = key.clone();
+            assignment.push("=");
+            assignment.push(value);
+            cmd.arg(assignment);
+        }
+        for (key, value) in unattended::ENV {
+            cmd.arg(format!("{key}={value}"));
+        }
+    } else {
         cmd.envs(spec.env.iter().map(|(key, value)| (key, value)));
     }
+    cmd.envs(unattended::ENV.iter().copied());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -570,24 +581,8 @@ async fn run_with_env(
     } else if lock.is_some() {
         cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"]);
     }
-    if spec.isolated {
-        if lock.is_some() || kimi {
-            cmd.arg("/usr/bin/env");
-        }
-        cmd.arg("-i");
-        for (key, value) in unattended::ENV {
-            cmd.arg(format!("{key}={value}"));
-        }
-        for (key, value) in &spec.env {
-            let mut assignment = key.clone();
-            assignment.push("=");
-            assignment.push(value);
-            cmd.arg(assignment);
-        }
-        cmd.arg(format!("{MARKER}={marker}"));
-    }
-    if lock.is_some() || spec.isolated || kimi {
-        cmd.arg(&spec.program);
+    if spec.isolated && (lock.is_some() || kimi) {
+        cmd.arg("/usr/bin/env");
     }
     configure_child_env(
         &mut cmd,
@@ -596,6 +591,12 @@ async fn run_with_env(
         (kimi || matches!(env, AgentEnv::Provider) || cfg!(target_os = "macos"))
             .then(|| std::env::vars_os().map(|(key, _)| key)),
     );
+    if spec.isolated {
+        cmd.arg(format!("{MARKER}={marker}"));
+    }
+    if lock.is_some() || spec.isolated || kimi {
+        cmd.arg(&spec.program);
+    }
     cmd.args(&spec.args).current_dir(&spec.cwd);
     cmd.env(MARKER, marker);
     let (stdin, piped) = match lock {
@@ -1993,6 +1994,51 @@ pub use imp::child_flock_proof;
 #[cfg(test)]
 mod tests {
     use super::testing::*;
+
+    #[test]
+    fn unattended_settings_win_over_inherited_and_task_values() {
+        let mut spec = sh("", std::path::Path::new("."));
+        spec.env = unattended::ENV
+            .iter()
+            .map(|&(key, _)| (key.into(), "override".into()))
+            .collect();
+        for policy in [
+            AgentEnv::Host,
+            AgentEnv::Seat(Runtime::Codex),
+            AgentEnv::Seat(Runtime::Kimi),
+            AgentEnv::Provider,
+            AgentEnv::Screen,
+        ] {
+            let mut cmd = unattended::command(&spec.program).unwrap();
+            let inherited = spec.env.iter().map(|(key, _)| key.clone());
+            configure_child_env(&mut cmd, policy, &spec, Some(inherited));
+            let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            for &(key, value) in unattended::ENV {
+                assert_eq!(
+                    edits[std::ffi::OsStr::new(key)],
+                    Some(value.as_ref()),
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_launch_restores_unattended_settings_after_env_reset() {
+        let mut spec = sh("", std::path::Path::new("."));
+        spec.isolated = true;
+        spec.env.push(("GIT_ASKPASS".into(), "override".into()));
+        let mut cmd = unattended::command("/usr/bin/env").unwrap();
+        configure_child_env(&mut cmd, AgentEnv::Host, &spec, None::<std::iter::Empty<_>>);
+        let mut args = cmd.get_args();
+        assert_eq!(args.next(), Some("-i".as_ref()));
+        let settings: std::collections::BTreeMap<_, _> = args
+            .map(|arg| arg.to_str().unwrap().split_once('=').unwrap())
+            .collect();
+        for &(key, value) in unattended::ENV {
+            assert_eq!(settings[key], value, "{key}");
+        }
+    }
 
     #[test]
     fn provider_policy_removes_native_credentials() {
