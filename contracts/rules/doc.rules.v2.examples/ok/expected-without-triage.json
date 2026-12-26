@@ -14,28 +14,19 @@
       },
       {
         "repo": "demo",
-        "schedule": "nightly",
-        "source": "nightly",
-        "platforms": ["linux-x86_64", "macos-arm64"],
-        "enabled": true,
-        "first_due": "20261226T060000Z",
-        "every_seconds": 86400,
-        "grace_seconds": 300
-      },
-      {
-        "repo": "demo",
-        "schedule": "integration",
-        "source": "integration",
-        "enabled": false,
-        "first_due": "20261226T060000Z",
-        "every_seconds": 86400,
-        "grace_seconds": 300
-      },
-      {
-        "repo": "demo",
         "schedule": "counts",
         "source": "daily",
         "enabled": true,
+        "first_due": "20261226T060000Z",
+        "every_seconds": 86400,
+        "grace_seconds": 300,
+        "unit": "reports"
+      },
+      {
+        "repo": "demo",
+        "schedule": "digest",
+        "source": "daily",
+        "enabled": false,
         "first_due": "20261226T060000Z",
         "every_seconds": 86400,
         "grace_seconds": 300,

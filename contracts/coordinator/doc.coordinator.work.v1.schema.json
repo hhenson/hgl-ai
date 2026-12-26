@@ -36,7 +36,7 @@
           "count": {
             "type": "integer",
             "minimum": 0,
-            "description": "For this pass only. New issues at triage start, nightly runs, integration runs or items the daily job processed. Zero is a measured count."
+            "description": "For this pass only. New issues at triage start or items the daily job processed. Zero is a measured count."
           }
         },
         "oneOf": [

@@ -127,7 +127,7 @@ common shapes:
 | `binding.v1` | the value: a worker's binding, a part |
 | `key-token.v1` | the value: one part of a key, a string |
 | `progress.v1` | the value: the body of an `evt.<unit>.progress` |
-| `work-pass.v1` | the value of `doc.<unit>.pass.<schedule>.<repo>.<tick>` for a daily job or integration run |
+| `work-pass.v1` | the value of `doc.<unit>.pass.<schedule>.<repo>.<tick>` for a daily job |
 
 ## The hub
 
