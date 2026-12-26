@@ -2584,7 +2584,7 @@
     },
     "review": {
       "type": "object",
-      "description": "Added (#2607). The lander judges receipts by v2's Policy (crates/proto/src/review_policy.rs) as JSON. The rules unit keeps revision and authorship with the reason for each write, so the PolicyDoc wrapper is omitted. On set and revert, rules decodes strictly and runs Policy::validate (#2900) to check list sizes, byte limits, group names, unique ids and references to groups and earlier stages in the same path.",
+      "description": "Added (#2607). The lander judges receipts by v2's Policy (crates/proto/src/review_policy.rs) as JSON, extended here. The rules unit keeps revision and authorship with the reason for each write, so the PolicyDoc wrapper is omitted. On set and revert, rules decodes strictly and runs Policy::validate (#2900) to check list sizes, byte limits, group names, unique ids and references to groups and earlier stages in the same path. Deploy readers for train_main in Rules, Coordinator and Lander before any write or revert containing it.",
       "properties": {
         "reviewers": {
           "type": "object",
@@ -2790,6 +2790,16 @@
                               "current"
                             ],
                             "description": "MainNeed for the reviewed main. `disjoint` accepts current main or an earlier main proved disjoint."
+                          },
+                          "train_main": {
+                            "type": "string",
+                            "enum": [
+                              "stacked",
+                              "disjoint",
+                              "current",
+                              "any"
+                            ],
+                            "description": "Added (#6020). Singles and the first train member use `main` against published main M. Above a predecessor use this stage's `train_main` if present, otherwise `main`. Judge `current` and `disjoint` against the selected predecessor's merge P. The former requires P itself, the latter P or Git proof of disjointness from the reviewed main to P. `any` accepts any reviewed main. `stacked` requires a receipt for the current visit at the exact member head reviewed on M and a proved clean Git merge of that head onto P. A shared file is allowed. Record each such pair with member identities and merges for review after landing. This changes only this stage's base comparison, grants no carry or disjointness credit and preserves proof, findings, writer, reviewer and ordering checks. Risk defaults come from `when.risk` rows. Never infer permission from unknown risk or unreadable rules."
                           },
                           "carry": {
                             "type": "array",
