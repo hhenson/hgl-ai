@@ -718,8 +718,15 @@ async fn per_login_files_add_renew_and_remove_while_a_turn_runs() {
     // Release the turn: it finishes cleanly and emits its receipt.
     w.roles.release(&w.h.p.hub, 1).await;
     w.h.ack(&note).await;
-    let end = ends(&w, review_doc, 1).await.remove(0);
-    assert_eq!(end["outcome"], "clean", "{end}");
+    let doc = w
+        .until(review_doc, |d| {
+            d.get("turn").is_none()
+                && d["turns"]
+                    .as_array()
+                    .is_some_and(|t| t.len() == 1 && t[0]["published"] == true)
+        })
+        .await;
+    assert_eq!(doc["turns"][0]["body"]["outcome"], "clean", "{doc}");
     assert_eq!(w.h.events("evt.roles.receipt").len(), 1);
 
     // Remove the added login by deleting its file and remove the legacy host.toml
