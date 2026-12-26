@@ -452,7 +452,11 @@ task has less to find out again.
    topic continues that topic's session. So topics that are worked side by side neither
    mix nor lose state. For a worker the topic is its task. A control seat is given the
    list of its open topics after the base, from its own document. The list is not
-   written in a layer, so a layer changes only by a reviewed change.
+   written in a layer, so a layer changes only by a reviewed change. A control seat's
+   note that names no issue opens no topic: a `distil` note names a layer, and a triage
+   pass (`note.triage`, [workflow 16](4-workflows.md#16-a-triage-pass)) names a
+   repository; each runs in a session of its own, from the base, which is forgotten when
+   the turn ends.
 4. **The base grows only by distillation.** When a topic closes, its seat proposes a short
    change to its role's layer, or none. Which control roles do so is a row of the rules
    document: the architect and the designer first (decision 12). For the others the
@@ -488,10 +492,10 @@ task has less to find out again.
    to the lines that name it. A session that started under an older version is given the
    change with its next turn.
 9. **The deputy keeps no session.** A chat has no work in progress: its state is its thread.
-   So each turn of the deputy starts from the base, as the turn of a `distil` note does, then
-   takes the thread's record from the turn request, and its session is forgotten when the turn
-   ends. It has no topic, no handoff record and no handover. So the owner can pick another
-   model for any message, and a restart loses nothing.
+   So each turn of the deputy starts from the base, as the turn of a `distil` or `triage`
+   note does, then takes the thread's record from the turn request, and its session is
+   forgotten when the turn ends. It has no topic, no handoff record and no handover. So
+   the owner can pick another model for any message, and a restart loses nothing.
 
 **The owner's preferences are in no layer.** They are `ways`, lines in the rules document that
 the owner sees on one page and corrects himself (the owner, 2026-12-23, hgl-ai#3857, in place

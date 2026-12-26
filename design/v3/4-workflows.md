@@ -6,7 +6,7 @@ Workflows 1, 2, 3, 4, 5, 9, 10 and 11 are changed to it, and workflows 12 and 13
 Workflow 14, the fleet seen by task, was asked by the owner on 2026-12-19 (hgl-ai#2449).
 Workflow 15, the chat, and the last point of workflow 8 were agreed by the owner on 2026-12-23
 (hgl-ai#3857). In workflow 6, the rights before a roll and the standby follow the architect's
-ruling of 2026-12-23 (hgl-ai#4065).
+ruling of 2026-12-23 (hgl-ai#4065). Workflow 16, a triage pass, follows hgl-ai#4061.
 
 Each workflow shows the units it crosses and the contract at each crossing. Names are those
 of [the contracts](3-contracts.md): `evt.` is an event, `req.` a request, `note.` a note to
@@ -437,7 +437,8 @@ sequenceDiagram
   answer from the work they have.
 - The lander's job ends at the merge. What follows is done by the units that read
   `evt.lander.landed`. The builder takes the landed recipe. The coordinator closes the
-  task and, where another repository pins the landed one, sends a `pin` note. The role
+  task and, where another repository pins the landed one, sends a `pin` note (not built
+  yet: hgl-ai#4954). The role
   that takes a `pin` note runs no model, and its change goes through the gate like any
   other. Its worker is `pin-<repo>#N`, bound to a host and to no account. Its turns are
   stamped as any worker's, with no family. So its push is a link of the lander's chain
@@ -926,7 +927,7 @@ What is stuck, and the step that gets past it:
 | A hold that should no longer be there. | `hgl-ai hold clear` | No override |
 | A tree that is stale, or at the wrong branch. | `hgl-ai bridge override tree remove TREE`, `tree set-branch TREE BRANCH`; `hgl-ai build override tree remove TREE` for a builder's | Rewrite |
 | The count, a limit or the mix leaves a task with no worker, or its worker is on an account that cannot do the work. | `hgl-ai coordinator override step TASK assign --account ACCOUNT` | Override |
-| A question to the owner is open on a task, and one step of it must go on all the same. | `hgl-ai coordinator override step TASK assign`, `review` or `land` | Override |
+| A question to the owner is open on a task, and one step of it must go on all the same. | `hgl-ai coordinator override step TASK assign`, `review` or `land` (for a question whose `issue` names the task, its pull request or an issue it closes, the lander still refuses until `hgl-ai thread override close THREAD` or `hgl-ai land override merge PR HEAD`) | Override |
 | A task is blocked on a change that will not land. | `hgl-ai coordinator override unblock TASK --at REVISION` | Rewrite |
 | A Land ask is stuck in the queue. | `hgl-ai land override drop PR HEAD --at REVISION`, with the head that the ask was made for | Rewrite |
 | The lander's last attempt cannot be settled, and holds up the next ones. | `hgl-ai land override set-aside`, with the arguments that line 1 of a waiting ask shows | Rewrite |
@@ -1165,7 +1166,8 @@ sequenceDiagram
   note, with no model run. The architect proposes a change to the project's layer or to
   that role's, or none. Its proposal opens a task in the same way, and that turn pushes
   nothing. No note is sent where the worker had no line. A `distil` note
-  names the layer and no task, so it opens no topic, and each of its lines names the
+  names the layer and no task, so it opens no topic (as a triage pass does for a
+  repository, [workflow 16](#16-a-triage-pass)), and each of its lines names the
   record that it rests on. Its turn runs in a session of its own, from the base, and the
   bridge has that session forgotten when the turn ends. So a note that comes after the
   task has closed, or from a task that the architect never worked on, opens nothing
@@ -1309,6 +1311,65 @@ sequenceDiagram
 - Later an event can start the turn as well: **notifier** sends a `wake` note for it, by a row
   of the rules. Then no words of the owner are behind an act, and the column "on its own" of
   the table holds.
+
+## 16. A triage pass
+
+```mermaid
+sequenceDiagram
+    participant Sc as scheduler
+    participant F as Forge
+    participant A as forge adaptor
+    participant C as coordinator
+    participant B as bridge
+    participant Ro as roles (triage)
+    alt on the schedule
+        Sc->>C: evt.scheduler.tick (the schedule in doc.rules triage)
+    else enough new issues
+        F->>A: new issue opened
+        A->>C: evt.forge.issue (issue-opened)
+    end
+    C->>C: checks doc.rules triage and doc.coordinator.triage.<repo> (one pass at a time)
+    C->>C: writes doc.coordinator.triage.<repo> (pass, note id from cause and repo)
+    C->>B: note.SEAT triage (repo, no issue, cause, since, opened)
+    B->>Ro: runs roles turn (no topic, no tree; read-only main from shared clone; base layers)
+    Ro->>A: req.forge.find (list open issues, show one whole, search)
+    A-->>Ro: issues and threads (from its copy)
+    Ro->>A: req.forge.write (new issue, comment, label, close_issue in this repo)
+    A->>F: writes on the forge (each keyed, once)
+    Ro->>B: evt.roles.done (count, naming the repository alone), forgets the session
+    B->>C: evt.bridge.turn (ended or failed; or evt.bridge.note if dropped)
+    C->>C: marks the pass ended in doc.coordinator.triage.<repo>
+```
+
+- Crosses: scheduler, forge adaptor, coordinator, bridge, roles.
+- **Two causes, one pass at a time for a repository** (hgl-ai#4061, #4553). `doc.rules`
+  `triage` names the repositories (`repos`), the count (`new_issues`, 10) and the schedule
+  (`schedule`, `triage`). A pass starts on an `evt.scheduler.tick` of that schedule (one per
+  repository; a tick past its `not_after` is dropped) or once `new_issues` newly opened issues
+  since the last pass (neither reopened nor created before the last pass started) are still
+  open. While a pass is under way, no second one starts for that repository: issues opened
+  meanwhile count for the next pass, and a tick meanwhile is dropped.
+- **No task, no topic, no tree.** A pass binds no worker, takes no place of N, and has no
+  task row and no decision. `note.triage` names the repository and no issue, so it opens no
+  topic at the seat (as `note.distil`, [workflow 13](#13-a-topic-closes-and-a-layer-grows)):
+  its turn runs in a session of its own, from the three base layers (with the pass's
+  repository as the project layer), over a read-only copy of `main`'s files from the host's
+  shared clone, with no round end and no handoff. The role forgets the session before and
+  after the run.
+- **Reads and writes through the relay.** The bridge sends `req.forge.find` (v2: search, list
+  open issues, show one whole) and `req.forge.write` (v3: new issue, comment, label, and
+  `close_issue`, which only `triage` among seats may ask) for the pass's repository alone;
+  `ask` and any write to another repository are refused.
+- **End and failure.** The model ends the pass with `note send --kind done`
+  (`evt.roles.done`, naming the repository alone); without it the turn fails.
+  `evt.bridge.turn` (ended or failed) or `evt.bridge.note` (dropped) marks the pass ended in
+  `doc.coordinator.triage.<repo>`. A failed pass is not retried: the next cause starts
+  another. If enough new issues opened during the pass, its end starts the next pass at once.
+- **Restart and ways out.** The coordinator writes `doc.coordinator.triage.<repo>` before
+  sending `note.triage`, with the note's ID made from the causing event and the repository,
+  so a redelivery sends the same note once. A waiting pass that does not start is ended by
+  `hgl-ai bridge override drop NOTE --at REVISION|none`; a running turn ends by its limits or
+  `req.bridge.run` (`end`).
 
 ## What a feature looks like across these workflows
 
