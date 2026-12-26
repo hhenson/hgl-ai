@@ -3,7 +3,7 @@ use super::*;
 
 /// The adaptor's own text, as its unit test has it. It names @writer, and #3 behind a
 /// closing word, inside and outside a code block of the owner's.
-const QUOTED: &str = include_str!("../../fixtures/decision.md");
+const QUOTED: &str = include_str!("../../../tests/fixtures/decision.md");
 
 #[tokio::test]
 async fn quoted_words_notify_nobody_and_refer_to_nothing() {
