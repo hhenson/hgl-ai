@@ -497,11 +497,16 @@ impl Places {
             if let Some(held) = self.writer(id, None) {
                 return Some(held);
             }
-            if changed.borrow().writers.get(id) == Some(&false) {
+            if self.build_writing(id) {
                 return None;
             }
             changed.changed().await.expect("places alive");
         }
+    }
+
+    /// The build's own writer, as opposed to a recovery sweep.
+    pub(super) fn build_writing(&self, id: &str) -> bool {
+        self.0.borrow().writers.get(id) == Some(&false)
     }
 
     /// Exclude a new recovery writer until the build's live file is released.

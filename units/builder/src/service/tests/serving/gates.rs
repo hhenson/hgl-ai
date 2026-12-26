@@ -315,9 +315,19 @@ fn active<'a>(worker: &'a Worker, id: &'a str) -> deadline::Active<'a> {
 
 #[tokio::test(start_paused = true)]
 async fn the_last_reader_drains_only_after_the_lenders_recovery_writer() {
+    drain_with_recovery_writer(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_reader_waits_for_recovery_while_the_lender_publishes() {
+    drain_with_recovery_writer(true).await;
+}
+
+async fn drain_with_recovery_writer(publishing: bool) {
     let site = kit().await;
     let row = lender(&site, "pass").await;
     let worker = &site.worker;
+    let owner = publishing.then(|| active(worker, FIRST));
     let reader = active(worker, SECOND);
     let lent = worker.lane.release(PLACE, FIRST).unwrap();
     assert_eq!(lent, Outcome::Lent);
@@ -326,6 +336,7 @@ async fn the_last_reader_drains_only_after_the_lenders_recovery_writer() {
 
     // A sweep lost its waiter. Only its blocking writer remains.
     let writer = worker.slots.releasing(FIRST).await.unwrap();
+    let recovery = worker.live.recovery(FIRST).unwrap();
     let freed = worker.lane.release(PLACE, SECOND).unwrap();
     assert!(worker.returned(SECOND, freed));
     worker.quiesce();
@@ -333,9 +344,13 @@ async fn the_last_reader_drains_only_after_the_lenders_recovery_writer() {
         worker.retire_lender(site.h.as_ref(), SECOND).await;
         drop(reader);
     });
-    assert!(finish.as_mut().now_or_never().is_none());
+    let first_poll = finish.as_mut().now_or_never();
+    // Successful publication drops Active without scheduling release_after_stop.
+    drop(owner);
     assert!(worker.kept.has(FIRST));
     assert!(worker.drained().now_or_never().is_none());
+    assert!(first_poll.is_none());
+    drop(recovery);
     drop(writer);
     finish.await;
     worker.drained().await;

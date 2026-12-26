@@ -431,11 +431,12 @@ impl Worker {
             // Active guard completes retirement, including on a fence.
             return;
         }
-        // A sweep can lose its waiter while its blocking writer continues.
-        // Keep the last reader in the drain until the ended owner is retired.
+        // A sweep can lose its waiter even while the owner is publishing.
+        // Keep the last reader in the drain through that recovery writer.
         while !self.retire(&owner) {
-            if self.active.lock().unwrap().contains_key(&owner) {
-                // A stopped job needs the kept entry for release_after_stop.
+            if self.active.lock().unwrap().contains_key(&owner) && self.slots.build_writing(&owner)
+            {
+                // Only a stopped job retries its own writer in release_after_stop.
                 return;
             }
             self.slots.writer_done(&owner).await;
