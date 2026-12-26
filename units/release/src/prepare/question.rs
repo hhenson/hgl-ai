@@ -1129,6 +1129,7 @@ impl Preparer {
                 }
             };
             history.save(hub).await?;
+            open_other.retain(|number| !open_holding.contains(number));
 
             // Point A of hgl-ai#4524 holds until the tag even under a `blockers` waiver: a
             // blocker closed by hand after a newer landing moves the cut to present `main`.
@@ -1196,8 +1197,13 @@ impl Preparer {
                     });
                 }
             }
-            for number in open_other.iter().chain(&open_holding) {
+            for number in &open_holding {
                 w.waits.unverified_blockers.remove(number);
+            }
+            if both_readable {
+                for number in &open_other {
+                    w.waits.unverified_blockers.remove(number);
+                }
             }
             // Include event-recorded unended blockers not yet returned by a refused list so
             // a new `release-blocker` arriving during a list refusal still invalidates the card.

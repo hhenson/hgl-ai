@@ -2722,3 +2722,61 @@ async fn waived_proof_passing_clears_historical_override_failure_wording() {
         "{missing:?}"
     );
 }
+
+/// Under a `blockers` waiver while `release-blocker` is refused and `bug` is readable, an
+/// unverified issue seen only in `open_other` (a P2 `bug` that also carries `release-blocker`)
+/// must NOT be cleared from `unverified_blockers` until both lists are readable; closing it
+/// by hand after a landing still moves the cut (#4524 point A).
+#[tokio::test]
+async fn waived_blockers_retains_unverified_open_other_while_blocker_list_refused() {
+    let case = Case::new(Some("none")).await;
+    case.prepare().await;
+    let override_id = new_id();
+    case.bench
+        .change("hgraph", |run| {
+            run["steps"] = json!([
+                { "name": "version", "state": "done", "at": "20261224T060000Z" },
+                { "name": "needs", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "proof", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+                { "name": "reviews", "state": "done", "at": "20261224T060000Z" },
+                {
+                    "name": "blockers", "state": "set_aside",
+                    "at": "20261224T060000Z", "override": override_id,
+                },
+                { "name": "sync", "state": "done", "at": "20261224T060000Z" },
+                { "name": "rehearsal", "state": "done", "at": "20261224T060000Z" },
+            ]);
+            run["override"] = json!(override_id);
+        })
+        .await;
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+
+    // Keep `release-blocker` refused while `bug` stays readable. Issue #783 carries both
+    // `bug` and `release-blocker` with a P2 title, and arrives as a bare reopen.
+    case.bench.board.lock().unwrap().no_label = vec!["release-blocker".into()];
+    case.open_issue(783, "[P2] Minor cosmetic issue", &["bug", "release-blocker"]);
+    let mut bare = example("forge/evt.forge.issue.v1.examples/ok/opened.json");
+    bare["env"]["about"] = json!({ "repo": "hgraph" });
+    bare["body"] = json!({ "kind": "issue-opened", "number": 783 });
+    let msg = case.event(bare, "evt.forge.issue.v1");
+    case.bench.preparer().issue("hgraph", &msg).await.unwrap();
+
+    // Waived look sees #783 in `open_other` while `release-blocker` is still refused ->
+    // MUST retain #783 in `unverified_blockers`.
+    let run = case.look().await;
+    assert_eq!(run["state"], "asked");
+
+    // Land PR #4, hand-close #783, restore `release-blocker` list, and look again ->
+    // #783 promotes on close and moves the cut to PR #4.
+    let newer = case.fix(4, None).await;
+    case.remove_issue(783);
+    case.issue_event("issue-closed", 783, None, &[]).await;
+    case.bench.board.lock().unwrap().no_label.clear();
+    let run = case.look().await;
+    assert_eq!(run["state"], "preparing");
+    assert_eq!(run["commit"], newer);
+}
