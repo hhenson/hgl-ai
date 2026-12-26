@@ -2583,7 +2583,7 @@
       "description": "Added (rules and state cards): how long a task's timeline (doc.state.timeline) is kept after the task is over, in v2's parse_duration form; then state removes it. Absent: it is removed when the task is over."
     },
     "review_trigger": {
-      "description": "Added (hgl-ai#2624). When to ask for review. Absent or `ready` waits for Ready. With `first_push` the coordinator can ask alongside builds as soon as the forge verifies the task, pull request and current head on its assigned branch, including a draft. A raw push alone is insufficient. Ready at the same head does not repeat the request. The trigger changes neither receipt policy nor landing evidence. Set `first_push` explicitly via req.rules.set once readers support it.",
+      "description": "Added (hgl-ai#2624). When to ask for review. Absent or `ready` waits for Ready. With `first_push` the coordinator can ask alongside builds as soon as the forge verifies the task, pull request and current head on its assigned branch, including a draft. A raw push alone is insufficient. Ready at the same head does not repeat the request. The trigger changes neither receipt policy nor landing evidence. Before activation require owner authorization on set and revert, verify the revision and ensure all readers support the trigger. Set `first_push` explicitly via req.rules.set.",
       "type": "string",
       "enum": [
         "first_push",

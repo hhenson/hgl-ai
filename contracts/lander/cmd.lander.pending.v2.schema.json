@@ -1,76 +1,37 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "cmd.lander.pending, v2 (hgl-ai#5660). Level: the task's. This version extends the argument pattern with the filters from hgl-ai#5411. The result and exits are unchanged. v1 stays while the lander names it. `hgl-ai land pending`, read by the operator before drop and by the controller role. An example is one run, as the kit plays it (#2418 kit/src/testing/contract.rs command, command_player.rs): an ok one is run and what it printed is checked against this schema, so a malformed result is found there; a bad one is a malformed invocation, which must fail with its exit (1 where it names none). The player answers a run with the first ok example, by file name, whose args are the run's: [\"pending\"] is two-asks; an outcome that the arguments do not select, such as hub-away, is chosen by name (CommandPlayer::answer).",
+  "description": "cmd.lander.pending, v2 (hgl-ai#5660). Level: the task's. This version extends the argument pattern with the filters from hgl-ai#5411. The result lists the queue entries with their age and overdue status. The exit codes are unchanged. v1 stays while the lander names it. `hgl-ai land pending`, read by the operator before drop and by the controller role. An example is one run, as the kit plays it (#2418 kit/src/testing/contract.rs command, command_player.rs): an ok one is run and what it printed is checked against this schema, so a malformed result is found there; a bad one is a malformed invocation, which must fail with its exit (1 where it names none). The player answers a run with the first ok example, by file name, whose args are the run's: [\"pending\"] is two-asks; an outcome that the arguments do not select, such as hub-away, is chosen by name (CommandPlayer::answer).",
   "properties": {
     "args": {
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^(--host-file|--overdue|--repo|--limit|--limit=0*[1-9][0-9]*|(--repo=)?[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})$"
+        "pattern": "^(--host-file|--overdue|--repo|--limit|(--limit=)?0*[1-9][0-9]*|(--repo=)?[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})$"
       },
-      "description": "After `hgl-ai land`, as the kit runs a unit's command (health is [\"health\"]): `pending [REPO | --repo REPO] [--overdue] [--limit N]` also accepts `--repo=REPO` and `--limit=N`. Filter by repository and overdue status before taking the first N in the usual order. Each option may appear once, in any order. A positional repository and `--repo` cannot appear together. N must use ASCII decimal digits and fit a positive `usize`. A duplicate, unknown option, missing value or invalid argument gives exit 1 (reader check). REPO is v2's check_repo with no leading - (crates/hgl-ai/src/cmd/gh/crossing.rs check_repo), so an option is never a repository. The kit adds --json and takes it and --host-file FILE out before it matches a run to an example (kit command::parse), so an example names no --json. --host-file names the host file whose hub the command reads: hub-away names one whose hub is not there."
+      "description": "After `hgl-ai land`, as the kit runs a unit's command (health is [\"health\"]): `pending [REPO | --repo REPO] [--overdue] [--limit N]` also accepts `--repo=REPO` and `--limit=N`. Filter by repository and overdue status before taking the first N in the usual order. Each option may appear once, in any order. A positional repository and `--repo` cannot appear together. In both forms N must use ASCII decimal digits and fit a positive `usize`. Leading zeros are allowed. Check each value by its position, including the 100-character bound on a numeric REPO (reader check). A duplicate, unknown option, missing value or invalid argument gives exit 1 (reader check). REPO is v2's check_repo with no leading - (crates/hgl-ai/src/cmd/gh/crossing.rs check_repo), so an option is never a repository. The kit adds --json and takes it and --host-file FILE out before it matches a run to an example (kit command::parse), so an example names no --json. --host-file names the host file whose hub the command reads: hub-away names one whose hub is not there."
     },
     "result": {
       "oneOf": [
         {
           "type": "array",
           "items": {
-            "type": "object",
-            "description": "v2's PendingLandAsk, with the entry's revision.",
+            "$ref": "doc.lander.queue.v1.schema.json#/properties/asks/items",
+            "description": "Each pending ask is a queue entry, including its optional task `issue`, with two fields computed at read time.",
             "properties": {
-              "repo": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
-                "description": "A repository name: v2's check_repo."
-              },
-              "pr": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "An issue or pull request number."
-              },
-              "head": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{40}$",
-                "description": "A full 40-character commit."
-              },
-              "asked_at": {
-                "type": "string",
-                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
-              },
-              "revision": {
-                "type": "integer",
-                "minimum": 1,
-                "description": "Added (the card: drop names the revision of its entry): rises at each change of the entry. It counts within the entry only, as doc.lander.queue has it: drop names request too."
-              },
-              "request": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-]{1,160}$",
-                "description": "Added: the req.lander.land or override that made the ask (v2 names it by notes stream and seq); doc.lander.queue's request, which drop names."
-              },
-              "under_way": {
-                "type": "boolean",
-                "description": "Added (the card): the landing is under way."
-              },
               "age_seconds": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 0,
+                "description": "Whole seconds since `asked_at`, floored at zero."
               },
               "overdue": {
                 "type": "boolean",
-                "description": "v2: age_seconds over 1800."
+                "description": "True exactly when `age_seconds > overdue_seconds` (reader check). The lander's configured `overdue_seconds` defaults to 1800. With 60 configured, `--overdue` excludes age 60 and includes age 61."
               }
             },
             "required": [
-              "repo",
-              "pr",
-              "head",
-              "asked_at",
               "age_seconds",
-              "overdue",
-              "revision",
-              "request"
+              "overdue"
             ]
           },
           "description": "v2's `land pending --json`: an array, [] when there are none."

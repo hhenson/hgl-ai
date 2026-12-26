@@ -14,6 +14,6 @@
       "row": "89abcdef0123456789abcdef0123456789abcdef",
       "at": 17
     },
-    "reason": "The landing record cannot be read. Request a fresh review."
+    "reason": "Preserve the unreadable row and file a new issue documenting the missing pull request. Review remains blocked."
   }
 }

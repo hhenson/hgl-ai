@@ -124,7 +124,7 @@
       }
     },
     {
-      "description": "`review-renew REPO ROW --at REVISION` replaces an unreadable landing row at the revision shown by `status`. Refuse a missing, readable or changed row, or an open run. Preserve the old row for the operator, remove its issue mappings and record only the renewal request id in its place. The next preparation requests review on a new issue. No earlier receipt counts.",
+      "description": "`review-renew REPO ROW --at REVISION` replaces an unreadable landing row. Refuse a new request if the repository has an open run, the row is missing or readable, or its revision differs from `at`. Preserve the original for the operator, remove the old issue mappings and replace the row at that revision with only `renewed`, the request's envelope id. Return the old issue numbers. A retry of the same request under the same id after replacement returns the recorded outcome without another renewal. A different id with the stale revision is refused.\n\nThe next `prepare` files a new issue with `renewed` in the filing key. It requests review on that issue only with both a pull request number and a recoverable head (the merge's second parent after renewal). Only a receipt for the new request on that issue and head can count. Old receipts and `landed.reviewed` never pass a renewed row, even on replay. If either identifier is missing, the new issue records the blocker. No review is requested and `reviews` stays blocked. Only a separate `override publish` with the owner's yes can release it.",
       "properties": {
         "way": {
           "const": "review-renew"
@@ -142,9 +142,9 @@
               "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
             },
             "row": {
-              "description": "Last part of `doc.release.landing.REPO.ROW`, as text. Use the positive decimal pull request number, or the full commit for a landing without a pull request.",
+              "description": "Last part of `doc.release.landing.REPO.ROW`, as text. Use the decimal pull request number (positive `u64`, at most 18446744073709551615, reader check), or the full commit for a landing without a pull request.",
               "type": "string",
-              "pattern": "^([1-9][0-9]{0,18}|[0-9a-f]{40})$"
+              "pattern": "^([1-9][0-9]{0,19}|[0-9a-f]{40})$"
             },
             "at": {
               "description": "Revision of the existing row.",

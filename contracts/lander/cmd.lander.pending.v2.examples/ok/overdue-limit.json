@@ -2,22 +2,22 @@
   "args": [
     "pending",
     "--repo",
-    "hgl-ai",
+    "demo",
     "--overdue",
     "--limit",
     "1"
   ],
   "result": [
     {
-      "repo": "hgl-ai",
-      "pr": 2410,
-      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
-      "asked_at": "20261218T200000Z",
+      "repo": "demo",
+      "issue": 12,
+      "pr": 34,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+      "asked_at": "20261219T101300Z",
+      "revision": 1,
+      "request": "land-demo-34-1",
       "age_seconds": 2400,
-      "overdue": true,
-      "revision": 3,
-      "request": "land-2410-1",
-      "under_way": true
+      "overdue": true
     }
   ],
   "exit": 0
