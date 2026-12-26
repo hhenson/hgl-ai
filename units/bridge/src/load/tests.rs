@@ -160,6 +160,7 @@ struct Disk {
     id: &'static str,
     used: u64,
     looks: u64,
+    counters: Option<(u64, Device)>,
     /// A look at it ends once the test drops the other end.
     hangs: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
     asked: Arc<tokio::sync::Notify>,
@@ -189,6 +190,7 @@ impl Play {
             id,
             used,
             looks: 0,
+            counters: None,
             hangs: None,
             asked: Default::default(),
             answered: Default::default(),
@@ -229,8 +231,8 @@ impl Machine for Play {
         }
     }
 
-    /// At its look `n` a disk has moved `n` times its use, and had work for 3 s of
-    /// each 30 s.
+    /// By default, at look `n` a disk has moved `n` times its use and had work
+    /// for 3 s of each 30 s.
     fn volume(&self, path: &Path) -> Option<Volume> {
         let (is, hangs) = {
             let mut disks = self.1.lock().unwrap();
@@ -240,13 +242,16 @@ impl Machine for Play {
             // Each look has a thread of its own.
             LOOK.set(Some(Ends(disk.answered.clone())));
             let n = disk.looks;
-            let device = Device {
-                busy_ms: Some(3000 * n),
-                bytes: 30 * disk.used * n,
-            };
+            let (seconds, device) = disk.counters.unwrap_or((
+                30 * n,
+                Device {
+                    busy_ms: Some(3000 * n),
+                    bytes: 30 * disk.used * n,
+                },
+            ));
             let is = Volume {
                 id: disk.id.into(),
-                taken: Duration::from_secs(30 * n),
+                taken: Duration::from_secs(seconds),
                 room: Room {
                     used: disk.used,
                     total: 1000,
@@ -679,6 +684,102 @@ async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
         health.contains("the volume builds: /builds is not there or cannot be read"),
         "{health}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_volume_sample_breaks_the_counter_baseline() {
+    for times_out in [false, true] {
+        let t = T::new(
+            "[tree]\nwork_root = '/work'\n[load]\nvolumes = [{name = 'builds', path = '/builds'}]\n",
+        );
+        t.tuning.set(
+            Tuning {
+                load_history_every_s: 60,
+                ..Default::default()
+            },
+            None,
+        );
+        // The return sample lands on a history boundary, before the next idle sample.
+        let first = "20261218T120900Z";
+        t.p.clock.set(time(first));
+        let path = "/builds";
+        let counters = |disk: &mut Disk, seconds, bytes, busy_ms| {
+            disk.counters = Some((
+                seconds,
+                Device {
+                    bytes,
+                    busy_ms: Some(busy_ms),
+                },
+            ));
+        };
+        t.machine.has(path, "b", 400);
+        let (asked, answered) = t.machine.with(path, |disk| {
+            counters(disk, 0, 0, 0);
+            (disk.asked.clone(), disk.answered.clone())
+        });
+        let load = t.start();
+        t.volumes(&load, first).await;
+        asked.notified().await;
+        answered.notified().await;
+
+        if times_out {
+            let (release, hangs) = std::sync::mpsc::channel();
+            t.machine.with(path, |disk| {
+                counters(disk, 30, 6000, 12000);
+                disk.hangs = Some(Arc::new(Mutex::new(hangs)));
+            });
+            t.advance(30);
+            asked.notified().await;
+            t.advance(5);
+            let mut shown = load.shown.0.subscribe();
+            shown
+                .wait_for(|state| {
+                    state.written.as_deref().is_some_and(|stamp| stamp != first)
+                        && state
+                            .missing
+                            .iter()
+                            .any(|why| why.contains("gave no answer in 5 s"))
+                })
+                .await
+                .unwrap();
+            t.machine.with(path, |disk| disk.hangs = None);
+            drop(release);
+            answered.notified().await;
+        } else {
+            t.machine.1.lock().unwrap().retain(|disk| disk.path != path);
+            t.advance(30);
+            let (volumes, health) = t.volumes(&load, "20261218T120930Z").await;
+            assert_eq!(volumes, Value::Null);
+            assert!(
+                health.contains("is not there or cannot be read"),
+                "{health}"
+            );
+            t.machine.has(path, "b", 400);
+        }
+
+        t.machine.with(path, |disk| counters(disk, 60, 6000, 12000));
+        t.advance(if times_out { 25 } else { 30 });
+        let returned = "20261218T121000Z";
+        t.volumes(&load, returned).await;
+        let doc = t.written(returned).await;
+        assert_eq!(
+            doc["now"]["volumes"],
+            json!([{"name": "builds", "used_bytes": 400, "total_bytes": 1000}])
+        );
+        assert_eq!(
+            doc["history"].as_array().unwrap().last().unwrap()["volumes"],
+            json!([{"name": "builds", "used_bytes": 400}])
+        );
+
+        t.machine.with(path, |disk| counters(disk, 90, 6000, 12000));
+        t.advance(30);
+        let (volumes, _) = t.volumes(&load, "20261218T121030Z").await;
+        assert_eq!(
+            volumes,
+            json!([{"name": "builds", "used_bytes": 400, "total_bytes": 1000,
+                "bytes_per_s": 0, "busy_pct": 0.0}])
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
