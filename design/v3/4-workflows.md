@@ -248,18 +248,22 @@ sequenceDiagram
         C->>B: sendback note to the seat that wrote, impl-TASK or a control seat (findings, head)
         opt first Ready at the same head after findings (dispute, once for each head and stage)
             Ro->>C: evt.roles.ready (the same head, naming the disputed findings and why)
-            C->>B: note.review-TASK review (the same head, delta, that receipt's findings, the Ready's text)
+            C->>B: note.review-TASK review (same stage reviewer, the same head, delta, that receipt's findings, the Ready's text)
             B->>Rv: runs roles turn (the same session, answer each disputed finding)
             Rv->>C: evt.roles.receipt (the same head, clean or findings, disputes)
             Rv->>A: evt.roles.receipt
             A->>A: posts the review at that head
             alt findings
                 C->>B: sendback note (findings, head, only a new head enters review again)
-            else clean
+            else clean, next review stage required
+                C->>B: next stage review note, e.g. review-final-TASK (binding if first, pull request, the same head)
+            else clean, last stage
                 C->>L: req.lander.land (pull request, head)
             end
         end
-    else clean
+    else clean, next review stage required
+        C->>B: next stage review note, e.g. review-final-TASK (binding if first, pull request, head)
+    else clean, last stage
         C->>L: req.lander.land (pull request, head)
     end
 ```
@@ -270,9 +274,13 @@ sequenceDiagram
   request to name.
 - A receipt names one head. A push makes `evt.forge.pr` (head moved), and every unit that
   holds a receipt or a verdict for the old head drops it. One exception, as in `design/`: a
-  receipt carries over a merge of `main` that touches none of the reviewed code. The lander
-  makes no such merge, so this arises only when an author merges `main` to settle a
-  conflict.
+  clean receipt carries over a clean merge of `main` that touches none of the reviewed
+  code (and makes no other change). The carry-over turns on that condition on the reviewed
+  code, not on why `main` was merged: the lander makes no merge on the author's branch, so
+  such a merge comes from the branch itself, whether to settle a landing conflict or from
+  a routine merge of `main` by **roles** (workflow 2). A merge of `main` after findings
+  still makes a new head with no clean receipt, so a later Ready enters a delta review
+  (with an empty delta where nothing else changed).
 - The first review of a change is full. A re-review is a delta: the named findings and
   their fix. A later round stays a delta although `main` moved (the architect, 2026-12-23,
   hgl-ai#3082): **roles** compares the merge of the earlier reviewed head and `main` with
