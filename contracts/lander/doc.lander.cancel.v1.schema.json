@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. One durable stop per original build ID, including its automatic release tests. The first reason stands. An operator retry has its own ID.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "^ended: (the gate failed on [a-z0-9_]+-[a-z0-9_]+|replaced by [0-9a-f]{40})$"
+    }
+  },
+  "required": [
+    "id",
+    "reason"
+  ]
+}

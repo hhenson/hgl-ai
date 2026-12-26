@@ -987,6 +987,54 @@ mod visits {
         assert!(assigned(t, &events, after + 1, Some(&seen)));
     }
 
+    /// hgl-ai#5682: on a first visit a request (and read) at or before the lander's
+    /// visit `after` counts from the newest push that the events show. On a later
+    /// visit it does not.
+    #[test]
+    fn a_first_visit_counts_a_read_from_before_the_lander_saw_the_visit() {
+        let judge = |t: Target<'_>, events: &[Message], after: usize, first: bool| {
+            let originals = crate::evidence::complete_originals(events, &[]).unwrap();
+            let seen = facts::from_originals(t, &originals).unwrap();
+            let asked = answered(after, first);
+            let present = crate::contract_read::Present::of(&seen, Some(&asked));
+            let designer = Some("designer");
+            crate::contract_read::check(t, &originals, present, designer, true, |_, _| false)
+        };
+        // Opened PR with no later push (`seen.after == 0`).
+        let (t, mut events) = fixture();
+        let trigger = events.len();
+        read_contract(t, &mut events, trigger);
+        let asked_at = trigger + 1;
+        for after in [asked_at, asked_at + 1, events.len()] {
+            assert!(judge(t, &events, after, true).is_ok(), "first {after}");
+            let e = judge(t, &events, after, false).unwrap_err().to_string();
+            let want = format!(
+                "the one at EVT {asked_at} is from before the branch's present visit, \
+                 which counts after EVT {after}"
+            );
+            assert!(e.contains(&want), "{after}: {e}");
+        }
+        // A push on a first visit still excludes a read from before that push,
+        // while admitting one from after it even if the lander noted the visit later.
+        let (t, mut before_push) = initial();
+        let old = before_push.len();
+        read_contract(t, &mut before_push, old);
+        push(&mut before_push, &"b".repeat(40), 72);
+        push(&mut before_push, t.head, 73);
+        next(&mut before_push, 3);
+        assert!(judge(t, &before_push, before_push.len(), true).is_err());
+
+        let (t, mut after_push) = initial();
+        push(&mut after_push, &"b".repeat(40), 72);
+        push(&mut after_push, t.head, 73);
+        let pushed = after_push.len();
+        next(&mut after_push, 3);
+        read_contract(t, &mut after_push, pushed);
+        let after = after_push.len();
+        assert!(judge(t, &after_push, after, true).is_ok());
+        assert!(judge(t, &after_push, after, false).is_err());
+    }
+
     #[test]
     fn an_unknown_push_head_cannot_restore_a_prior_visit() {
         let (t, mut events) = initial();

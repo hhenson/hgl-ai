@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 15] = [
+const UNITS: [&str; 17] = [
     "common",
     "coordinator",
     "roles",
@@ -32,14 +32,16 @@ const UNITS: [&str; 15] = [
     "receiver",
     "builder",
     "release",
-    "rules",
+    "watcher",
     "scheduler",
+    "state",
+    "rules",
     "owner",
     "tester",
-    "state",
     "bridge",
     "usage",
     "notifier",
+    "lander",
 ];
 
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
@@ -85,6 +87,7 @@ async fn the_service() {
         "evt.receiver.report",
         "evt.builder.fault",
         "evt.release.stopped",
+        "evt.watcher.stall",
         "evt.lander.override",
         "evt.state.override",
         "evt.usage.override",
@@ -103,8 +106,14 @@ async fn the_service() {
     rules["wakes"] = json!({ "rows": rows, "gather_minutes": 0 });
     rules["deputy"] = json!({ "host": "host-a", "default": "quick", "models": {
         "quick": { "model": "model-a", "accounts": ["claude-a"] } } });
+    let raw = &CONTRACTS["state/doc.state.unit.v1.examples/ok/one-aside.json"];
+    let one_aside: Value = serde_json::from_str(raw).unwrap();
     let prepare = |player: &mut hgl_ai_kit::testing::player::Player| {
-        player.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules);
+        player.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules).doc(
+            "doc.state.unit.v1",
+            "forge",
+            one_aside,
+        );
     };
     let start = |hub| async move {
         let channels = Box::new(|_: &_| Ok(Box::new(Taken) as Box<dyn Deliver>));
@@ -142,6 +151,40 @@ fn the_item_examples_are_read_and_written_as_the_contract_has_them() {
         }
     }
     assert!(ok > 0 && bad > 0);
+}
+
+/// Every new contract consumed for the digest and answered questions matches `schema::accepts`.
+#[test]
+fn the_digest_and_answer_contract_examples_match_their_schemas() {
+    for (dir, id) in [
+        ("scheduler", "evt.scheduler.tick.v1"),
+        ("lander", "evt.lander.landed.v1"),
+        ("owner", "evt.owner.answer.v1"),
+        ("state", "doc.state.unit.v1"),
+        ("owner", "doc.owner.thread.v1"),
+    ] {
+        let prefix = format!("{dir}/{id}.examples/");
+        let (mut ok, mut bad) = (0, 0);
+        for (name, text) in CONTRACTS.iter() {
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(text).unwrap();
+            let body = if id.starts_with("evt.") {
+                &value["body"]
+            } else {
+                &value
+            };
+            if rest.starts_with("ok/") {
+                assert!(schema::accepts(id, body), "{name}");
+                ok += 1;
+            } else if rest.starts_with("bad/") {
+                assert!(!schema::accepts(id, body), "{name}");
+                bad += 1;
+            }
+        }
+        assert!(ok > 0 && bad > 0, "{id}: ok={ok} bad={bad}");
+    }
 }
 
 #[test]

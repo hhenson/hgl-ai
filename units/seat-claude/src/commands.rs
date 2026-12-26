@@ -732,6 +732,23 @@ struct LoginReport {
     has_other_leftover: bool,
 }
 
+impl LoginReport {
+    fn record_entry_issue(&mut self, msg: String) {
+        self.issues.push(msg);
+        self.has_entry_issue = true;
+    }
+
+    fn record_mode_issue(&mut self, msg: String) {
+        self.issues.push(msg);
+        self.has_mode_issue = true;
+    }
+
+    fn record_other_leftover(&mut self, msg: String) {
+        self.leftovers.push(msg);
+        self.has_other_leftover = true;
+    }
+}
+
 enum LockProbe {
     Unlocked { _guard: Option<std::fs::File> },
     Held,
@@ -803,17 +820,14 @@ fn check_account_dir_unix(
     // SAFETY: geteuid has no preconditions.
     let euid: u32 = unsafe { libc::geteuid() };
     if meta.uid() != euid {
-        report
-            .issues
-            .push(format!("{account}: not owned by the current user"));
-        report.has_mode_issue = true;
+        let msg = format!("{account}: not owned by the current user");
+        report.record_mode_issue(msg);
         clean = false;
     }
     let mode = meta.mode() & 0o7777;
     if mode != 0o700 {
         let msg = format!("{account}: mode {mode:04o} (expected 0700)");
-        report.issues.push(msg);
-        report.has_mode_issue = true;
+        report.record_mode_issue(msg);
         clean = false;
     }
     clean
@@ -880,25 +894,21 @@ fn inspect_credential_file(path: &Path, label: &str, report: &mut LoginReport) -
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
         Err(e) => {
-            report.issues.push(format!("{label}: cannot inspect ({e})"));
-            report.has_entry_issue = true;
+            report.record_entry_issue(format!("{label}: cannot inspect ({e})"));
             return false;
         }
     };
     if meta.file_type().is_symlink() {
-        report.issues.push(format!("{label}: symlink"));
-        report.has_entry_issue = true;
+        report.record_entry_issue(format!("{label}: symlink"));
         return false;
     }
     if !meta.is_file() {
-        report.issues.push(format!("{label}: not a regular file"));
-        report.has_entry_issue = true;
+        report.record_entry_issue(format!("{label}: not a regular file"));
         return false;
     }
     if let Some(mode) = permissive_mode(&meta) {
         let msg = format!("{label}: mode {mode:04o} is group/world-accessible");
-        report.issues.push(msg);
-        report.has_mode_issue = true;
+        report.record_mode_issue(msg);
         return false;
     }
     true
@@ -918,29 +928,23 @@ fn inspect_credential_file_at(
         Err(Errno::NOENT) => return true,
         Err(e) => {
             let err = io::Error::from(e);
-            report
-                .issues
-                .push(format!("{label}: cannot inspect ({err})"));
-            report.has_entry_issue = true;
+            report.record_entry_issue(format!("{label}: cannot inspect ({err})"));
             return false;
         }
     };
     let kind = FileType::from_raw_mode(st.st_mode as _);
     if kind == FileType::Symlink {
-        report.issues.push(format!("{label}: symlink"));
-        report.has_entry_issue = true;
+        report.record_entry_issue(format!("{label}: symlink"));
         return false;
     }
     if kind != FileType::RegularFile {
-        report.issues.push(format!("{label}: not a regular file"));
-        report.has_entry_issue = true;
+        report.record_entry_issue(format!("{label}: not a regular file"));
         return false;
     }
     let mode = st.st_mode & 0o7777;
     if mode & 0o077 != 0 {
         let msg = format!("{label}: mode {mode:04o} is group/world-accessible");
-        report.issues.push(msg);
-        report.has_mode_issue = true;
+        report.record_mode_issue(msg);
         return false;
     }
     true
@@ -952,26 +956,22 @@ fn inspect_leftover_dir(dir: &Path, label: &str, report: &mut LoginReport) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
         Err(e) => {
             let msg = format!("{label}: cannot inspect ({e})");
-            report.leftovers.push(msg);
-            report.has_other_leftover = true;
+            report.record_other_leftover(msg);
             return;
         }
     };
     if !meta.is_dir() {
-        report.leftovers.push(format!("{label}: not a directory"));
-        report.has_other_leftover = true;
+        report.record_other_leftover(format!("{label}: not a directory"));
         return;
     }
     match sorted_entries(dir) {
         Ok(entries) if !entries.is_empty() => {
             let count = count_word(entries.len(), "leftover entry", "leftover entries");
-            report.leftovers.push(format!("{label} ({count})"));
-            report.has_other_leftover = true;
+            report.record_other_leftover(format!("{label} ({count})"));
         }
         Ok(_) => {}
         Err(e) => {
-            report.leftovers.push(format!("{label}: cannot read ({e})"));
-            report.has_other_leftover = true;
+            report.record_other_leftover(format!("{label}: cannot read ({e})"));
         }
     }
 }
@@ -982,8 +982,7 @@ fn inspect_hgl_tmp_dir(dir: &Path, label: &str, one: &str, many: &str, report: &
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
         Err(e) => {
             let msg = format!("{label}: cannot inspect ({e})");
-            report.leftovers.push(msg);
-            report.has_other_leftover = true;
+            report.record_other_leftover(msg);
             return;
         }
     };
@@ -994,8 +993,7 @@ fn inspect_hgl_tmp_dir(dir: &Path, label: &str, one: &str, many: &str, report: &
         Ok(e) => e,
         Err(e) => {
             let msg = format!("{label}: cannot read ({e})");
-            report.leftovers.push(msg);
-            report.has_other_leftover = true;
+            report.record_other_leftover(msg);
             return;
         }
     };
@@ -1005,8 +1003,7 @@ fn inspect_hgl_tmp_dir(dir: &Path, label: &str, one: &str, many: &str, report: &
         .count();
     if count > 0 {
         let what = count_word(count, one, many);
-        report.leftovers.push(format!("{label} ({what})"));
-        report.has_other_leftover = true;
+        report.record_other_leftover(format!("{label} ({what})"));
     }
 }
 
@@ -1030,36 +1027,29 @@ fn inspect_staging_dir(
         Err(Errno::NOENT) => return true,
         Err(e) => {
             let err = io::Error::from(e);
-            report
-                .issues
-                .push(format!("{label}: cannot inspect ({err})"));
-            report.has_entry_issue = true;
+            report.record_entry_issue(format!("{label}: cannot inspect ({err})"));
             return false;
         }
     };
     let kind = FileType::from_raw_mode(st.st_mode as _);
     if kind == FileType::Symlink {
-        report.issues.push(format!("{label}: symlink"));
-        report.has_entry_issue = true;
+        report.record_entry_issue(format!("{label}: symlink"));
         return false;
     }
     if kind != FileType::Directory {
-        report.leftovers.push(format!("{label}: not a directory"));
-        report.has_other_leftover = true;
+        report.record_other_leftover(format!("{label}: not a directory"));
         return true;
     }
     let stage_fd = match open_dir_nofollow(login_fd, Path::new(name)) {
         Ok(fd) => fd,
         Err(Errno::LOOP) => {
-            report.issues.push(format!("{label}: symlink"));
-            report.has_entry_issue = true;
+            report.record_entry_issue(format!("{label}: symlink"));
             return false;
         }
         Err(Errno::NOENT) => return true,
         Err(e) => {
             let err = io::Error::from(e);
-            report.issues.push(format!("{label}: cannot open ({err})"));
-            report.has_entry_issue = true;
+            report.record_entry_issue(format!("{label}: cannot open ({err})"));
             return false;
         }
     };
@@ -1068,8 +1058,7 @@ fn inspect_staging_dir(
         let mode = fst.st_mode & 0o7777;
         if mode & 0o077 != 0 {
             let msg = format!("{label}: mode {mode:04o} is group/world-accessible");
-            report.issues.push(msg);
-            report.has_mode_issue = true;
+            report.record_mode_issue(msg);
             clean = false;
         }
     }
@@ -1133,20 +1122,17 @@ fn inspect_sessions_dir(account: &str, login_dir: &Path, report: &mut LoginRepor
         Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
         Err(e) => {
             let msg = format!("{account}/sessions: cannot inspect ({e})");
-            report.issues.push(msg);
-            report.has_entry_issue = true;
+            report.record_entry_issue(msg);
             return false;
         }
     };
     if meta.file_type().is_symlink() {
-        report.issues.push(format!("{account}/sessions: symlink"));
-        report.has_entry_issue = true;
+        report.record_entry_issue(format!("{account}/sessions: symlink"));
         return false;
     }
     if !meta.is_dir() {
         let msg = format!("{account}/sessions: not a directory");
-        report.issues.push(msg);
-        report.has_entry_issue = true;
+        report.record_entry_issue(msg);
         return false;
     }
 
@@ -1172,8 +1158,7 @@ fn inspect_sessions_dir(account: &str, login_dir: &Path, report: &mut LoginRepor
         Ok(e) => e,
         Err(e) => {
             let msg = format!("{account}/sessions: cannot read ({e})");
-            report.issues.push(msg);
-            report.has_entry_issue = true;
+            report.record_entry_issue(msg);
             return false;
         }
     };
@@ -1199,16 +1184,14 @@ fn inspect_sessions_dir(account: &str, login_dir: &Path, report: &mut LoginRepor
             Ok(m) => m,
             Err(e) => {
                 let msg = format!("{account}/sessions/{name}: cannot inspect ({e})");
-                report.issues.push(msg);
-                report.has_entry_issue = true;
+                report.record_entry_issue(msg);
                 clean = false;
                 continue;
             }
         };
         if bmeta.file_type().is_symlink() {
             let msg = format!("{account}/sessions/{name}: symlink");
-            report.issues.push(msg);
-            report.has_entry_issue = true;
+            report.record_entry_issue(msg);
             clean = false;
             continue;
         }
@@ -1243,17 +1226,13 @@ fn inspect_sessions_dir(account: &str, login_dir: &Path, report: &mut LoginRepor
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
                 let msg = format!("{account}/sessions/{name}/projects: cannot inspect ({e})");
-                report.leftovers.push(msg);
-                report.has_other_leftover = true;
+                report.record_other_leftover(msg);
             }
         }
     }
     if sessions_tmp > 0 {
         let what = count_word(sessions_tmp, "leftover temp entry", "leftover temp entries");
-        report
-            .leftovers
-            .push(format!("{account}/sessions ({what})"));
-        report.has_other_leftover = true;
+        report.record_other_leftover(format!("{account}/sessions ({what})"));
     }
     clean
 }
@@ -1267,20 +1246,17 @@ fn inspect_login_dir(account: &str, path: &Path, report: &mut LoginReport) {
         Ok(m) => m,
         Err(e) => {
             let msg = format!("{account}: cannot inspect ({e})");
-            report.issues.push(msg);
-            report.has_entry_issue = true;
+            report.record_entry_issue(msg);
             return;
         }
     };
     if meta.file_type().is_symlink() {
         let msg = format!("{account}: symlink where a login directory is expected");
-        report.issues.push(msg);
-        report.has_entry_issue = true;
+        report.record_entry_issue(msg);
         return;
     }
     if !meta.is_dir() {
-        report.issues.push(format!("{account}: not a directory"));
-        report.has_entry_issue = true;
+        report.record_entry_issue(format!("{account}: not a directory"));
         return;
     }
     let mut clean = check_account_dir_unix(account, &meta, report);
@@ -1288,16 +1264,12 @@ fn inspect_login_dir(account: &str, path: &Path, report: &mut LoginReport) {
         Ok(fd) => fd,
         Err(Errno::LOOP) => {
             let msg = format!("{account}: symlink where a login directory is expected");
-            report.issues.push(msg);
-            report.has_entry_issue = true;
+            report.record_entry_issue(msg);
             return;
         }
         Err(e) => {
             let err = io::Error::from(e);
-            report
-                .issues
-                .push(format!("{account}: cannot open ({err})"));
-            report.has_entry_issue = true;
+            report.record_entry_issue(format!("{account}: cannot open ({err})"));
             return;
         }
     };
@@ -1357,13 +1329,11 @@ fn inspect_login_dir(account: &str, path: &Path, report: &mut LoginReport) {
             }
             if tmp_count > 0 {
                 let what = count_word(tmp_count, "leftover temp entry", "leftover temp entries");
-                report.leftovers.push(format!("{account} ({what})"));
-                report.has_other_leftover = true;
+                report.record_other_leftover(format!("{account} ({what})"));
             }
         }
         Err(e) => {
-            report.issues.push(format!("{account}: cannot read ({e})"));
-            report.has_entry_issue = true;
+            report.record_entry_issue(format!("{account}: cannot read ({e})"));
             clean = false;
         }
     }
@@ -2311,6 +2281,94 @@ mod tests {
                 .contains(&format!("claude-a/{stage_name} (stale sign-in directory)")),
             "{leftovers:?}"
         );
+    }
+
+    #[test]
+    fn health_selects_login_fix_for_entry_mode_both_and_ordinary_leftovers() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+        use hgl_ai_kit::way::Level as HealthLevel;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        // Entry issue alone selects FIX_ENTRY with ordered messages.
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let a = c.logins.create("claude-a").unwrap();
+        let outside = d.path().join("outside");
+        write_private(&outside, "{}", 0o600);
+        symlink(&outside, a.join(".credentials.json")).unwrap();
+        write_private(&c.logins.root.join("claude-b"), "x", 0o600);
+
+        let out = checks(Ok(c));
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Fail, "{logins:?}");
+        assert_eq!(logins.fix.as_deref(), Some(FIX_ENTRY), "{logins:?}");
+        let expected_entry = "0 healthy accounts; \
+            claude-a/.credentials.json: symlink; claude-b: not a directory";
+        assert_eq!(logins.detail, expected_entry);
+        assert!(out.iter().all(|ch| ch.name != "login-leftovers"), "{out:?}");
+
+        // Mode issue alone selects FIX_MODE with ordered messages.
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let a = c.logins.create("claude-a").unwrap();
+        write_private(&a.join(".credentials.json"), "{}", 0o644);
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = checks(Ok(c));
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Fail, "{logins:?}");
+        assert_eq!(logins.fix.as_deref(), Some(FIX_MODE), "{logins:?}");
+        let expected_mode = "0 healthy accounts; claude-a: mode 0755 (expected 0700); \
+            claude-a/.credentials.json: mode 0644 is group/world-accessible";
+        assert_eq!(logins.detail, expected_mode);
+        assert!(out.iter().all(|ch| ch.name != "login-leftovers"), "{out:?}");
+
+        // Entry and mode issues together select FIX_BOTH with ordered messages.
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let a = c.logins.create("claude-a").unwrap();
+        write_private(&a.join(".credentials.json"), "{}", 0o644);
+        let outside = d.path().join("outside");
+        write_private(&outside, "{}", 0o600);
+        symlink(&outside, a.join(".claude.json")).unwrap();
+        write_private(&c.logins.root.join("claude-b"), "x", 0o600);
+
+        let out = checks(Ok(c));
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Fail, "{logins:?}");
+        assert_eq!(logins.fix.as_deref(), Some(FIX_BOTH), "{logins:?}");
+        let expected_both = "0 healthy accounts; \
+            claude-a/.credentials.json: mode 0644 is group/world-accessible; \
+            claude-a/.claude.json: symlink; claude-b: not a directory";
+        assert_eq!(logins.detail, expected_both);
+        assert!(out.iter().all(|ch| ch.name != "login-leftovers"), "{out:?}");
+
+        // Ordinary leftovers alone keep logins Ok and warn with the ordinary leftover remedy.
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let a = c.logins.create("claude-a").unwrap();
+        write_private(&a.join(".credentials.json"), "{}", 0o600);
+        let tmp_uuid = "12345678-1234-4123-8123-123456789abc";
+        write_private(&a.join("renewal"), "x", 0o600);
+        write_private(&a.join(format!(".hgl-tmp-{tmp_uuid}")), "x", 0o600);
+        private_dir(&a.join("sessions/.ending/worker.impl.demo.12.1")).unwrap();
+        write_private(&a.join(format!("sessions/.hgl-tmp-{tmp_uuid}")), "x", 0o600);
+
+        let out = checks(Ok(c));
+        let logins = check_of(&out, "logins");
+        assert_eq!(logins.level, HealthLevel::Ok, "{logins:?}");
+        let expected_ok = "the logins' directory is there (1 healthy account)";
+        assert_eq!(logins.detail, expected_ok);
+        let leftovers = check_of(&out, "login-leftovers");
+        assert_eq!(leftovers.level, HealthLevel::Warn, "{leftovers:?}");
+        let expected_leftovers = "claude-a/renewal: not a directory; \
+            claude-a (1 leftover temp entry); \
+            claude-a/sessions/.ending (1 leftover entry); \
+            claude-a/sessions (1 leftover temp entry)";
+        assert_eq!(leftovers.detail, expected_leftovers);
+        let expected_fix = "ensure no forget or import is running, then inspect and remove \
+            leftover .ending or .hgl-tmp entries";
+        assert_eq!(leftovers.fix.as_deref(), Some(expected_fix));
     }
 
     #[test]

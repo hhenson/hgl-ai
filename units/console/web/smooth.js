@@ -52,7 +52,8 @@ export function released(held, now) {
 /** Whether the children of `parent` keep their places. In `data-still` all that is in it does. */
 function still(parent, children, hold) {
   if (!hold) return false;
-  if (hold.range?.intersectsNode(parent)) return true;
+  const scope = parent.closest?.("[data-still]");
+  if (hold.range && (hold.range.intersectsNode(parent) || (scope && hold.range.intersectsNode(scope)))) return true;
   return hold.at.some((at) => listOf(at) === parent || at.closest("[data-still]")?.contains(parent)
     || children.some((c) => c.dataset?.row !== undefined && c.contains(at)));
 }
@@ -251,6 +252,9 @@ export function change(main, next, hold, ms, beside) {
     const [x, y] = drawn.get(list);
     e.classList.add("goes");
     e.inert = true;
+    // A ghost is only for the eye while it fades, so its ids must not shadow a moved row.
+    e.removeAttribute("id");
+    for (const n of e.querySelectorAll("[id]")) n.removeAttribute("id");
     Object.assign(e.style, {
       left: `${was.left - box.left - x}px`, top: `${was.top - box.top - y}px`,
       width: `${was.width}px`, height: `${was.height}px`,

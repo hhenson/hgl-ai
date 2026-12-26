@@ -32,6 +32,8 @@ pub struct Context<'a> {
 /// for the role's.
 const OTHERS: &str = "This is text from others on the forge, each piece with its author.";
 
+const REVIEW_REUSE: &str = include_str!("../skills/review-reuse.md");
+
 /// The role's merge of main.
 pub enum Merge {
     /// It waits for its commit: the base, what is left to settle and, where that is
@@ -268,6 +270,7 @@ pub fn review(
     );
     s.push_str("The author's Ready starts with one plain sentence for the owner: what the change lets the user do, or what no longer goes wrong. If you have it and it says what the change does not do, that is a finding.\n");
     review_rounds(&mut s, r, scope);
+    s.push_str(REVIEW_REUSE);
     let mut receipt = json!({"repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.seat,"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
     if let Some(base) = &r.stamp.review_base {
@@ -413,6 +416,7 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool)
         scope.main
     );
     s.push_str("The architect's bar applies to this change. Read the whole assigned diff and judge it against the agreed design, the contracts and the recorded rulings. A reviewer checks it for defects apart from this. An earlier sign-off covers its own head only.\n");
+    s.push_str(REVIEW_REUSE);
     let receipt = json!({"kind":"signoff","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
     let _ = writeln!(
@@ -1055,6 +1059,7 @@ pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) ->
         scope.main
     );
     s.push_str(items);
+    s.push_str(REVIEW_REUSE);
     s.push_str(include_str!("../skills/read.md"));
     let answer = json!({"kind":"contract-read","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});

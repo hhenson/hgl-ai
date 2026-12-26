@@ -498,8 +498,9 @@ const told = (docs, line) => ({
  * The owner's ways of working, each with its earlier versions, the newest first; and the lines
  * that were taken out, the last one first. `past` has the versions of each line by its id, the
  * oldest first, as `api/ways` gives them. It can be one change behind the lines themselves.
+ * `keep` names ids whose card must stay under "Taken out" even before `past` has them.
  */
-export function ways(docs, past = {}) {
+export function ways(docs, past = {}, keep = []) {
   const now = docs[RULES]?.ways ?? {};
   const said = (line) => ({ line, ...told(docs, line) });
   const masked = (id) => id.includes("[redacted]");
@@ -508,9 +509,19 @@ export function ways(docs, past = {}) {
     return (line && equal(all[0]?.line, line) ? all.slice(1) : all).filter((v) => v.line).map((v) => ({ ...said(v.line), from: time(v.at), same: equal(v.line, line) }));
   };
   const lines = Object.entries(now).map(([id, line]) => ({ id, masked: masked(id), ...said(line), earlier: before(id, line) }));
-  const gone = Object.entries(past).filter(([id, all]) => !now[id] && all.some((v) => v.line))
-    .map(([id, all]) => ({ id, masked: masked(id), out: all.at(-1).line ? null : time(all.at(-1).at), earlier: before(id, null) }))
-    .sort((a, b) => (b.out ?? Infinity) - (a.out ?? Infinity) || text(a.id, b.id));
+  const seen = new Set(Object.keys(now));
+  const gone = Object.entries(past).filter(([id, all]) => !seen.has(id) && all.some((v) => v.line))
+    .map(([id, all]) => {
+      seen.add(id);
+      return { id, masked: masked(id), out: all.at(-1).line ? null : time(all.at(-1).at), earlier: before(id, null) };
+    });
+  for (const id of keep) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      gone.push({ id, masked: masked(id), out: null, earlier: [] });
+    }
+  }
+  gone.sort((a, b) => (b.out ?? Infinity) - (a.out ?? Infinity) || text(a.id, b.id));
   return { lines, gone, full: lines.length >= MOST_WAYS };
 }
 

@@ -145,7 +145,7 @@ fn a_proposal_opens_one_task_in_the_layer_s_repository() {
     };
     assert_eq!(send["kind"], "req.forge.write");
     let body = &send["body"];
-    let (_dir, mut contracts) = schemas();
+    let mut contracts = Contracts::built().unwrap();
     let errors = contracts.check_value("req.forge.write.v1", body);
     assert!(errors.is_empty(), "{errors:?} {body}");
     assert_eq!(body["op"], "create_issue");
@@ -250,7 +250,7 @@ fn unconfirmed(found: &Value) -> Value {
         panic!("{sent:?}")
     };
     assert_eq!(last, write);
-    let (_dir, mut contracts) = schemas();
+    let mut contracts = Contracts::built().unwrap();
     let errors = contracts.check_value("req.forge.find.v1", &find["body"]);
     assert!(errors.is_empty(), "{errors:?} {find}");
     assert_eq!(find["body"]["repos"], json!(["farm"]));
