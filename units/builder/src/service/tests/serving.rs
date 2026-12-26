@@ -129,16 +129,26 @@ impl Site {
     }
 
     async fn hold_make(&self) -> mpsc::Sender<()> {
+        self.hold_phase(&self.script.make, FIRST, self.submit(FIRST))
+            .await
+    }
+
+    async fn hold_phase(
+        &self,
+        hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        id: &str,
+        trigger: impl Future<Output = ()>,
+    ) -> mpsc::Sender<()> {
         let (started, up) = oneshot::channel();
         let (go, resume) = mpsc::channel();
-        *self.script.make.lock().unwrap() = Some(Box::new(move || {
+        *hook.lock().unwrap() = Some(Box::new(move || {
             let _ = started.send(());
             let _ = resume.recv();
         }));
-        self.submit(FIRST).await;
+        trigger.await;
         tokio::select! {
             started = up => started.unwrap(),
-            row = self.ended(FIRST) => panic!("ended before tree make: {row}"),
+            row = self.ended(id) => panic!("ended before the held phase: {row}"),
         }
         go
     }

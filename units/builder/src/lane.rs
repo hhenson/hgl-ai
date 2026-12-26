@@ -621,6 +621,7 @@ impl Lane {
             self.exec
                 .settle(dir.as_deref())
                 .inspect_err(|error| {
+                    self.gates.withdraw(key);
                     tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
                 })
                 .is_ok()
@@ -949,12 +950,21 @@ impl Lane {
         }
         let cold = gates::cold(record);
         let (build, slot, slot_reason) = self.select_build_slot(&dir, id, cold)?;
-        let tmp = format!("{dir}/tmp/{id}");
-        self.prepare_tree(&build, &tmp)?;
+        let ws = self.tree_workspace(&dir, id, build, base_sha)?;
+        Ok((ws, expected, slot, slot_reason))
+    }
+
+    fn tree_workspace(
+        &self,
+        dir: &str,
+        id: &str,
+        build: String,
+        base_sha: Option<String>,
+    ) -> Result<Workspace> {
         let ws = Workspace {
-            src,
+            src: format!("{dir}/src"),
             build,
-            tmp,
+            tmp: format!("{dir}/tmp/{id}"),
             job: Some(dir.to_owned()),
             clone: None,
             slot: true,
@@ -964,7 +974,8 @@ impl Lane {
             .lock()
             .unwrap()
             .insert(id.into(), ws.clone());
-        Ok((ws, expected, slot, slot_reason))
+        self.prepare_tree(&ws.build, &ws.tmp)?;
+        Ok(ws)
     }
 
     pub(crate) fn version(&self, src: &str, dir: &str) -> Result<String> {

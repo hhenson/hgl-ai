@@ -53,6 +53,12 @@ pub(super) enum Release {
 }
 
 impl Gates {
+    pub(super) fn withdraw(&self, key: &str) {
+        if let Some(c) = self.0.lock().unwrap().get_mut(key) {
+            c.offer = None;
+        }
+    }
+
     pub(super) fn key(&self, id: &str) -> Option<String> {
         self.0
             .lock()
@@ -89,7 +95,7 @@ impl Gates {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("the gate returned its checkout before this reader arrived")]
+#[error("the gate withdrew its checkout before this reader arrived")]
 pub(crate) struct Returned;
 
 impl Lane {
@@ -127,34 +133,37 @@ impl Lane {
     ) -> Result<(Workspace, String, SlotUse, Option<String>)> {
         let id = field(r, "id")?;
         let gate = Gate::of(r).context("missing gate input")?;
-        // Register before any fallible I/O. A lost race with the last release
-        // goes back through the queue, never through a second tree make.
-        let (key, dir) = {
-            let mut gates = self.gates.0.lock().unwrap();
-            let (key, c) = gates
-                .iter_mut()
-                .find(|(_, c)| c.offer.as_deref() == Some(&gate))
-                .ok_or(Returned)?;
-            ensure!(c.users.insert(id.into()), "already reading gate checkout");
-            (key.clone(), c.dir.clone())
-        };
-        self.taking.lock().unwrap().insert(id.into());
-        let tmp = format!("{dir}/tmp/{id}");
-        // The warm build can write *all* of dir/build, including cold slots.
-        let ws = Workspace {
-            src: format!("{dir}/src"),
-            build: format!("{tmp}/build"),
-            tmp,
-            job: Some(dir),
-            clone: None,
-            slot: true,
-            base_sha: Some(gate.base),
-        };
-        self.workspaces
+        // A queue grant can predate a failed settle or the last release.
+        // Serialize the proof and registration with both, without holding
+        // the gates map across a wait or an executor call.
+        let (key, dir) = self
+            .gates
+            .0
             .lock()
             .unwrap()
-            .insert(id.into(), ws.clone());
-        self.prepare_tree(&ws.build, &ws.tmp)?;
+            .iter()
+            .find(|(_, c)| c.offer.as_deref() == Some(&gate))
+            .map(|(key, c)| (key.clone(), c.dir.clone()))
+            .ok_or(Returned)?;
+        {
+            let turn = self.releases.turn(&key);
+            let _one = turn.wait(|| ());
+            if let Err(error) = self.settle(&dir) {
+                tracing::warn!(%id, %key, %error, "withdrawing a checkout a command may still write");
+                self.gates.withdraw(&key);
+                return Err(Returned.into());
+            }
+            let mut gates = self.gates.0.lock().unwrap();
+            let c = gates
+                .get_mut(&key)
+                .filter(|c| c.offer.as_deref() == Some(&gate) && c.dir == dir)
+                .ok_or(Returned)?;
+            ensure!(c.users.insert(id.into()), "already reading gate checkout");
+        }
+        self.taking.lock().unwrap().insert(id.into());
+        // The warm build can write *all* of dir/build, including cold slots.
+        let build = format!("{dir}/tmp/{id}/build");
+        let ws = self.tree_workspace(&dir, id, build, Some(gate.base))?;
         let reason = (!cold(r)).then(|| "private output for a shared gate checkout".into());
         Ok((ws, key, SlotUse::Cold, reason))
     }

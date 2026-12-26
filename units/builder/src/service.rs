@@ -1154,7 +1154,9 @@ impl Worker {
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
         let writing = self.writing(r)?;
         let job = self
-            .blocking(writing, move || lane.prepare_as(&input, &landed, &cancel, reader))
+            .blocking(writing, move || {
+                lane.prepare_as(&input, &landed, &cancel, reader)
+            })
             .await??;
         if r["unit"] == "release" {
             return self.prepare_packages(h, r, job).await;
