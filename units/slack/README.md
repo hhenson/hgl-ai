@@ -13,6 +13,9 @@ closes and answers to unit **owner** via `req.owner.answer` (v2).
   startup status under `doc.slack.*`, which no other unit reads.
 - Commands: `hgl-ai slack serve`, `health`, `override skip|unskip MESSAGE --reason ...`.
 
+The health command reads the local Slack settings and asks the running service
+for its checks using the operator credential from `[hub]`.
+
 ## Configuration
 
 The unit reads only `[slack]` of the host file (`HGL_AI_HOST_FILE`), with `[slack.hub]`

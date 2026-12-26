@@ -591,7 +591,6 @@ dependencies = [
  "hgl-ai-kit",
  "libc",
  "pulldown-cmark-escape",
- "regex",
  "reqwest",
  "rustls",
  "serde",

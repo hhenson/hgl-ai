@@ -15,6 +15,8 @@ pub mod settings;
 pub mod way;
 pub mod web;
 
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::future::Future;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -23,7 +25,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
+use futures::stream::FuturesUnordered;
 use futures::{SinkExt as _, StreamExt as _};
+use hgl_ai_kit::hub::{Doc, Revisions};
 use hgl_ai_kit::service::Quiesce;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Reply, Revision, State};
 use serde::{Deserialize, Serialize};
@@ -334,7 +338,7 @@ pub struct Adapter {
     pub(crate) bot: Bot,
     pub(crate) web: Web,
     pub(crate) health: Arc<HealthState>,
-    pub(crate) quiesce: Quiesce,
+    pub(crate) quiesce: Arc<Quiesce>,
 }
 
 pub(crate) struct Post<'a> {
@@ -428,7 +432,7 @@ impl Adapter {
             bot,
             web,
             health,
-            quiesce: Quiesce::default(),
+            quiesce: Arc::default(),
         })
     }
 
@@ -589,6 +593,32 @@ impl Adapter {
         Ok(())
     }
 
+    // Owner preserves the start request ID in the opening message, including
+    // when the request was accepted before the conversation was written.
+    fn origin_from_start(&self, thread: &Thread) -> Option<NativeOrigin> {
+        if thread.kind != ThreadKind::Conversation || thread.older != 0 {
+            return None;
+        }
+        let opening = thread.messages.first()?;
+        if opening.sender != OWNER || !opening.from_slack() {
+            return None;
+        }
+        let prefix = format!("slack-{}-", self.cfg.team);
+        let (channel, key) = opening
+            .id
+            .as_deref()?
+            .strip_prefix(&prefix)?
+            .split_once("-start_")?;
+        let parent = key.replace('_', ".");
+        if !self.cfg.owner_channel(channel) || slack_timestamp(&parent).is_none() {
+            return None;
+        }
+        Some(NativeOrigin {
+            channel: channel.into(),
+            parent,
+        })
+    }
+
     async fn save_origin(&self, id: &str, channel: &str, parent: &str) -> Result<()> {
         let key = self.origin_key(id);
         let origin = NativeOrigin {
@@ -655,7 +685,6 @@ impl Adapter {
         let (connected, ready) = tokio::sync::oneshot::channel();
         let status = async {
             if ready.await.is_ok() {
-                self.health.set_startup_error(None);
                 clear_startup(self.hub.as_ref()).await;
             }
         };
@@ -668,6 +697,8 @@ impl Adapter {
                 if started.elapsed() >= HEALTHY {
                     retries = Backoff::default();
                 }
+                self.health
+                    .set_startup_error(Some("reconnecting to Slack".into()));
                 let delay = match result {
                     Err(error) if connected.is_some() => {
                         startup_failure(self.hub.as_ref(), &self.health, &mut retries, &error).await
@@ -685,8 +716,8 @@ impl Adapter {
         connected: &mut Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<()> {
         let mut socket = self.web.socket().await?;
+        self.health.set_startup_error(None);
         if let Some(connected) = connected.take() {
-            self.health.set_startup_error(None);
             let _ = connected.send(());
         }
         while let Some(frame) = timeout(Duration::from_secs(120), socket.next())
@@ -742,53 +773,108 @@ impl Adapter {
     }
 
     pub(crate) async fn threads_loop(&self) {
-        let mut retries = Backoff::default();
-        loop {
-            let started = Instant::now();
-            let result = self.drain_threads().await;
-            if started.elapsed() >= HEALTHY {
-                retries = Backoff::default();
-            }
-            pause(&mut retries, result.err(), "Slack owner threads").await;
-        }
+        self.drive_deliveries(
+            || self.hub.doc_watch_all(THREAD_PREFIX),
+            async |doc| self.deliver_thread(&doc.name, &doc.value).await,
+        )
+        .await;
     }
 
-    pub(crate) async fn drain_threads(&self) -> Result<()> {
-        let mut watch = self.hub.doc_watch_all(THREAD_PREFIX).await?;
-        let mut retries = Backoff::default();
-        while let Some(doc) = watch.next().await {
-            let doc = doc?;
-            if doc.is_deleted() || doc.value.is_null() {
-                continue;
+    async fn drive_deliveries<Open, Watch, Deliver>(&self, open: Open, deliver: Deliver)
+    where
+        Open: Fn() -> Watch,
+        Watch: Future<Output = hgl_ai_kit::hub::Result<Revisions>>,
+        Deliver: AsyncFn(&Doc) -> Result<()>,
+    {
+        // The reader can reconnect while deliveries already handed to the worker
+        // keep retrying. Each document name has its own ordered queue.
+        let (send, mut receive) = tokio::sync::mpsc::channel(1);
+        let watch = async {
+            let mut retries = Backoff::default();
+            loop {
+                let started = Instant::now();
+                let result = match open().await {
+                    Ok(mut revisions) => loop {
+                        match revisions.next().await {
+                            Some(Ok(doc)) => {
+                                if send.send(doc).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Some(Err(error)) => break Some(error.into()),
+                            None => break None,
+                        }
+                    },
+                    Err(error) => Some(error.into()),
+                };
+                if started.elapsed() >= HEALTHY {
+                    retries = Backoff::default();
+                }
+                pause(&mut retries, result, "Slack document watch").await;
             }
-            let _unit = self.quiesce.unit().await;
-            let delivery = timeout(DELIVERY_TIMEOUT, self.deliver_thread(&doc.name, &doc.value))
-                .await
-                .context("Slack delivery timed out")
-                .and_then(|result| result);
-            if let Err(error) = delivery {
-                if ApiError::permanent(&error) {
+        };
+        let work = async {
+            let mut active = FuturesUnordered::new();
+            let mut pending: HashMap<String, VecDeque<Doc>> = HashMap::new();
+            let mut seen = HashMap::new();
+            loop {
+                tokio::select! {
+                    Some(doc) = receive.recv() => {
+                        if doc.is_deleted() || doc.value.is_null() {
+                            continue;
+                        }
+                        let revision = seen.entry(doc.name.clone()).or_insert(0);
+                        if doc.revision.0 <= *revision {
+                            continue;
+                        }
+                        *revision = doc.revision.0;
+                        match pending.entry(doc.name.clone()) {
+                            Entry::Occupied(mut entry) => {
+                                entry.get_mut().push_back(doc);
+                            }
+                            Entry::Vacant(entry) => {
+                                entry.insert(VecDeque::new());
+                                active.push(self.retry_delivery(doc, &deliver));
+                            }
+                        }
+                    }
+                    Some(name) = active.next() => {
+                        if let Some(doc) = pending.get_mut(&name).and_then(VecDeque::pop_front) {
+                            active.push(self.retry_delivery(doc, &deliver));
+                        } else {
+                            pending.remove(&name);
+                        }
+                    }
+                    else => break,
+                }
+            }
+        };
+        tokio::join!(watch, work);
+    }
+
+    async fn retry_delivery(&self, doc: Doc, deliver: &impl AsyncFn(&Doc) -> Result<()>) -> String {
+        let mut retries = Backoff::default();
+        loop {
+            let result = {
+                let _unit = self.quiesce.unit().await;
+                timeout(DELIVERY_TIMEOUT, deliver(&doc))
+                    .await
+                    .context("Slack delivery timed out")
+                    .and_then(|result| result)
+            };
+            match result {
+                Ok(()) => break,
+                Err(error) if ApiError::permanent(&error) => {
                     tracing::error!(
                         document = doc.name,
-                        "Slack delivery refused permanently; continuing: {error}"
+                        "Slack delivery refused permanently: {error}"
                     );
-                    retries = Backoff::default();
-                } else {
-                    let delay = retries.delay(Some(&error));
-                    tracing::warn!(
-                        document = doc.name,
-                        ?delay,
-                        "Slack delivery pending: {error}"
-                    );
-                    drop(_unit);
-                    sleep(delay).await;
-                    return Err(error);
+                    break;
                 }
-            } else {
-                retries = Backoff::default();
+                Err(error) => pause(&mut retries, Some(error), &doc.name).await,
             }
         }
-        Ok(())
+        doc.name
     }
 
     pub(crate) async fn deliver_thread(&self, doc_name: &str, value: &Value) -> Result<()> {
@@ -813,14 +899,20 @@ impl Adapter {
         } else {
             format!("{}/t/{}", self.console_origin, thread.id)
         };
-        let (channel, parent) = match self
+        let origin = self
             .doc_get::<NativeOrigin>(&self.origin_key(&thread.id))
             .await?
-        {
-            Some((origin, _))
+            .map(|(origin, _)| origin)
+            .or_else(|| self.origin_from_start(&thread));
+        let (channel, parent) = match origin {
+            Some(origin)
                 if self.cfg.owner_channel(&origin.channel)
                     && slack_timestamp(&origin.parent).is_some() =>
             {
+                self.save_origin(&thread.id, &origin.channel, &origin.parent)
+                    .await?;
+                self.map_thread(&origin.channel, &thread.id, &origin.parent)
+                    .await?;
                 (origin.channel, Some(origin.parent))
             }
             _ => (self.cfg.channel.clone(), None),

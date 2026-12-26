@@ -31,6 +31,9 @@ use tokio_websockets::{Message as WsMessage, ServerBuilder};
 mod inputs;
 use inputs::CONTRACTS;
 
+#[path = "support/slack.rs"]
+mod slack_fixture;
+
 const GUARD: Duration = Duration::from_secs(30);
 
 struct Daemon(Child);
@@ -53,16 +56,11 @@ fn program() -> PathBuf {
 }
 
 fn layout() -> Layout {
-    let hubs = CONTRACTS
-        .iter()
-        .filter(|(name, _)| name.ends_with("/hub.toml"))
-        .map(|(name, text)| (name.clone(), text.clone()))
-        .collect::<Vec<_>>();
     let unit = (
         "slack/unit.toml".to_owned(),
         include_str!("../unit.toml").to_owned(),
     );
-    let layout = Layout::from_files(&hubs).unwrap();
+    let layout = Layout::built().unwrap();
     layout.with_units(&[unit]).unwrap()
 }
 
@@ -221,16 +219,7 @@ impl StandIn {
                      Json(body): Json<Value>| async move {
                         assert_eq!(headers["authorization"], "Bearer xoxb-test");
                         let mut data = state.data.lock().unwrap();
-                        let item = data
-                            .items
-                            .iter_mut()
-                            .find(|item| {
-                                item["channel"] == body["channel"] && item["ts"] == body["ts"]
-                            })
-                            .unwrap();
-                        for name in ["text", "blocks", "metadata"] {
-                            item[name] = body[name].clone();
-                        }
+                        slack_fixture::update_message(&mut data.items, &body);
                         data.updates += 1;
                         drop(data);
                         state.changed.notify_waiters();
@@ -483,6 +472,14 @@ async fn an_example_question_is_shown_and_its_answer_becomes_one_req_owner_answe
 
     // Listen for req.owner.answer on the real hub, send the modal submission, and verify.
     let mut asked = owner.requests("owner").await.unwrap();
+    let mut stream = live
+        .admin()
+        .get_stream(hgl_ai_kit::hub::nats::REQUESTS)
+        .await
+        .unwrap();
+    let before = stream.info().await.unwrap().state.last_sequence;
+    let mut replay = submit_env.clone();
+    replay["envelope_id"] = json!("env-submit-2");
     stand_in.ws_to_client.send(submit_env).unwrap();
     // test-sleeps: exception: hang guard around req.owner.answer delivery
     let delivery = timeout(GUARD, asked.next())
@@ -512,13 +509,18 @@ async fn an_example_question_is_shown_and_its_answer_becomes_one_req_owner_answe
         )
         .await
         .unwrap();
+    // test-sleeps: exception: hang guard around submission and redelivery acks
+    timeout(GUARD, async {
+        let ack = stand_in.ws_acks.recv().await.unwrap();
+        assert_eq!(ack, json!({ "envelope_id": "env-submit-1" }));
+        stand_in.ws_to_client.send(replay).unwrap();
+        let ack = stand_in.ws_acks.recv().await.unwrap();
+        assert_eq!(ack, json!({ "envelope_id": "env-submit-2" }));
+    })
+    .await
+    .expect("missing Slack submission acknowledgement");
+    assert_eq!(stream.info().await.unwrap().state.last_sequence, before + 1);
     delivery.ack().await.unwrap();
-    // test-sleeps: exception: hang guard around submission ack
-    let ack = timeout(GUARD, stand_in.ws_acks.recv())
-        .await
-        .expect("no submission ack")
-        .unwrap();
-    assert_eq!(ack, json!({ "envelope_id": "env-submit-1" }));
 
     // Update the thread document to answered and verify Slack updates the root message.
     let mut answered = answered_example;

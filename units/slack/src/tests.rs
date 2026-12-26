@@ -23,6 +23,9 @@ use crate::digest::{Decision, Digest, Question, REPORT_DOC, Report};
 use crate::model::{Answer, Choice, Priority, QOption};
 use crate::settings::{APP_TOKEN_FILE, BOT_TOKEN_FILE};
 
+#[path = "../tests/support/slack.rs"]
+mod slack_fixture;
+
 const GUARD: Duration = Duration::from_secs(10);
 
 fn settings() -> Slack {
@@ -553,7 +556,7 @@ impl FakeSlack {
                         }
                         let base_ts = posts
                             .now_epoch
-                            .unwrap_or_else(|| Utc::now().timestamp());
+                            .expect("the adapter supplies the post timestamp");
                         let timestamp = base_ts + std::mem::take(&mut posts.next_post_skew);
                         let ts = format!("{timestamp}.{:06}", posts.items.len() + 1);
                         body["ts"] = json!(ts);
@@ -576,18 +579,8 @@ impl FakeSlack {
                      headers: HeaderMap,
                      Json(body): Json<Value>| async move {
                         assert_eq!(headers["authorization"], "Bearer xoxb-test");
-                        assert_eq!(body["mrkdwn"], false);
                         let mut posts = state.posts.lock().unwrap();
-                        let item = posts
-                            .items
-                            .iter_mut()
-                            .find(|item| {
-                                item["channel"] == body["channel"] && item["ts"] == body["ts"]
-                            })
-                            .unwrap();
-                        for name in ["text", "blocks", "metadata"] {
-                            item[name] = body[name].clone();
-                        }
+                        slack_fixture::update_message(&mut posts.items, &body);
                         posts.updates += 1;
                         let lose = std::mem::take(&mut posts.lose_response);
                         drop(posts);
@@ -881,7 +874,7 @@ fn assert_terminal(root: &Value, state: &str) {
 }
 
 #[tokio::test]
-async fn question_and_replies_survive_slack_and_jetstream_restart() {
+async fn question_and_replies_survive_adapter_restart() {
     let (mem, clock) = memory_hub();
     let owner = FakeOwner::start(&mem);
     let slack: Arc<dyn Hub> = Arc::new(mem.connect("slack"));
@@ -1473,6 +1466,7 @@ async fn rate_limit_cools_down_a_method_for_every_caller() {
         "xoxb-test".into(),
     )
     .unwrap();
+    tokio::time::pause();
     let Err(first) = web.socket().await else {
         panic!("Slack should have rejected the request");
     };
@@ -1484,10 +1478,44 @@ async fn rate_limit_cools_down_a_method_for_every_caller() {
         panic!("method should still be limited");
     };
     let after = second.downcast_ref::<RetryAfter>().unwrap().0;
-    assert!((Duration::from_secs(80)..=Duration::from_secs(90)).contains(&after));
+    assert_eq!(after, Duration::from_secs(90));
     assert_eq!(fake.state.posts.lock().unwrap().socket_opens, 1);
     // Slack limits by method, so a throttled socket open does not block auth.test.
     web.identify().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_thread_watcher_routes_a_slack_start_before_the_reply() {
+    let (mem, clock) = memory_hub();
+    let owner = FakeOwner::start(&mem);
+    let slack: Arc<dyn Hub> = Arc::new(mem.connect("slack"));
+    let fake = FakeSlack::start().await;
+    let adapter = fake.adapter(slack).await;
+    let parent = format!("{}.900000", clock.now().timestamp());
+    let id = "c-00000001";
+    let mut thread = open_conversation(id, "Release", "Start in Slack", &utc_stamp(clock.now()));
+    thread.messages[0].id = Some(format!(
+        "slack-TQA-CDESIGN-start_{}",
+        timestamp_key(&parent)
+    ));
+    thread.messages[0].via = Some("slack".into());
+    thread.messages[0].user = Some("slack:TQA:UOWNER".into());
+    owner.put_thread(&thread).await;
+
+    // Owner can write this document before Slack receives a reply with the thread ID.
+    deliver_doc(&adapter, id).await;
+    assert_eq!(
+        adapter
+            .thread_for("CDESIGN", &parent)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(id)
+    );
+    let items = fake.items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["channel"], "CDESIGN");
+    assert_eq!(items[0]["thread_ts"], parent);
 }
 
 #[tokio::test]

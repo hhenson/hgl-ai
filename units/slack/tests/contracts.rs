@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 
-use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, schema::Schemas};
+use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, player::Contracts, schema::Schemas};
 use hgl_ai_slack::{read_document, schema, service, settings::Slack, way};
 
 #[path = "support/inputs.rs"]
@@ -78,21 +78,23 @@ async fn the_service_answers_health_and_override() {
 /// matches its compiled-in schema checker.
 #[test]
 fn requests_and_find_result_match_their_contracts() {
+    let (_dir, roots, _) = staged();
+    let contracts = Contracts::open(&roots).unwrap();
     for id in ["req.owner.answer.v2", "req.owner.find.v1", "find-result.v1"] {
-        let mut played = [0, 0];
-        for (name, text) in CONTRACTS.iter() {
-            let Some(example) = name.strip_prefix(&format!("owner/{id}.examples/")) else {
-                continue;
+        let (good, bad) = contracts.examples(id).unwrap();
+        assert!(!good.is_empty() && !bad.is_empty(), "{id}");
+        for (example, expected) in good
+            .into_iter()
+            .map(|e| (e, true))
+            .chain(bad.into_iter().map(|e| (e, false)))
+        {
+            let value = if id.starts_with("req.") {
+                &example.value["body"]
+            } else {
+                &example.value
             };
-            let good = example.starts_with("ok/");
-            let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
-            if id.starts_with("req.") {
-                value = value["body"].take();
-            }
-            assert_eq!(schema::accepts(id, &value), good, "{name}");
-            played[usize::from(good)] += 1;
+            assert_eq!(schema::accepts(id, value), expected, "{:?}", example.file);
         }
-        assert!(played.iter().all(|n| *n > 0), "{id}: {played:?}");
     }
 }
 

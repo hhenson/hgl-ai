@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use hgl_ai_kit::{UtcClock, command, hub::nats::NatsHub, settings};
+use hgl_ai_kit::{
+    Answer, Check, Draft, Hub, Reply, UtcClock, command, hub::nats::NatsHub, settings,
+};
 
 use crate::settings::{APP_TOKEN_FILE, BOT_TOKEN_FILE, load_host};
 use crate::web::Web;
@@ -21,6 +23,17 @@ impl command::Command for SlackCmd {
 
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
+    }
+
+    fn checks(&self, ctx: &command::Ctx) -> Vec<Check> {
+        match live_checks(ctx) {
+            Ok(checks) => checks,
+            Err(error) => vec![Check::fail(
+                "slack",
+                error.to_string(),
+                "check the Slack settings and the operator hub connection",
+            )],
+        }
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
@@ -80,11 +93,50 @@ impl command::Command for SlackCmd {
                 )
                 .await?;
                 let (running, runner) = service::start(Arc::new(hub), cfg, Some(web)).await?;
-                tokio::select! {
-                    done = running.join() => done?,
-                    () = runner.run() => anyhow::bail!("the Slack adapter ended"),
+                let gate = runner.quiesce.clone();
+                let mut result = None;
+                let stopped = async { result = Some(running.join().await) };
+                if hgl_ai_kit::service::until_stopped(&gate, runner.run(), stopped)
+                    .await
+                    .is_some()
+                {
+                    anyhow::bail!("the Slack adapter ended");
                 }
+                result.expect("service ended before adapter shutdown")?;
                 Ok(command::Done::new(serde_json::Value::Null, ""))
             })
     }
+}
+
+fn live_checks(ctx: &command::Ctx) -> Result<Vec<Check>> {
+    let path = ctx.host_file()?;
+    load_host(&path)?;
+    let hub_cfg: settings::HubSettings = settings::load_from(&path, "hub")?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let hub = NatsHub::connect(
+                &hub_cfg.url,
+                &hub_cfg.credential_path()?,
+                Arc::new(UtcClock),
+            )
+            .await?;
+            let request = Draft::new("req.slack.health", serde_json::json!({}));
+            let until = hub.clock().now() + chrono::Duration::seconds(10);
+            let Answer::Reply(reply) = hub.request(request, until).await? else {
+                anyhow::bail!("the Slack service did not answer");
+            };
+            let (_, reply) = Reply::of(&reply.body).context("invalid Slack health reply")?;
+            let value = reply.value.context("Slack health reply has no checks")?;
+            let mut checks: Vec<Check> = serde_json::from_value(value["checks"].clone())?;
+            let connection = checks
+                .iter_mut()
+                .find(|check| check.name == "slack")
+                .context("Slack health reply has no connection check")?;
+            if connection.level != hgl_ai_kit::Level::Ok {
+                connection.level = hgl_ai_kit::Level::Fail;
+            }
+            Ok(checks)
+        })
 }

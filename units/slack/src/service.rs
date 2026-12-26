@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
+use hgl_ai_kit::service::Quiesce;
 use hgl_ai_kit::{Check, Ctx, Hub, Running, Service, Unit, hub};
 use tokio::time::sleep;
 
@@ -101,6 +102,7 @@ impl Unit for SlackUnit {
 
 /// Runs the Slack adapter beside the kit service.
 pub struct Runner {
+    pub(crate) quiesce: Arc<Quiesce>,
     hub: Arc<dyn Hub>,
     cfg: Slack,
     web: Option<Web>,
@@ -116,7 +118,7 @@ impl Runner {
             return;
         };
         let mut slack_retry = Backoff::default();
-        let adapter = loop {
+        let mut adapter = loop {
             match Adapter::new(
                 self.hub.clone(),
                 self.cfg.clone(),
@@ -134,6 +136,7 @@ impl Runner {
                 }
             }
         };
+        adapter.quiesce = self.quiesce;
         tokio::join!(
             adapter.threads_loop(),
             adapter.socket_loop(),
@@ -161,6 +164,7 @@ pub async fn start(
         .start(unit)
         .await?;
     let runner = Runner {
+        quiesce: Arc::default(),
         hub,
         cfg,
         web,

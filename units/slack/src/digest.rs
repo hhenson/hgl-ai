@@ -2,20 +2,18 @@
 //! (`doc.notifier.report.v1`). Moved from v2's `crates/slack/src/digest.rs` and
 //! `crates/owner/src/digest.rs`.
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
-use futures::StreamExt as _;
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::redact::redact;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::{Instant, sleep, timeout};
 
 use crate::model::check_id;
 use crate::retry::Backoff;
 use crate::settings::OwnerTimeZone;
-use crate::web::{ApiError, Marker};
-use crate::{Adapter, DELIVERY_TIMEOUT, HEALTHY, Post, interaction, pause, schema};
+use crate::web::Marker;
+use crate::{Adapter, Post, interaction, pause, schema};
 
 /// The document written by unit notifier.
 pub const REPORT_DOC: &str = "doc.notifier.report";
@@ -99,53 +97,15 @@ impl Adapter {
         while let Err(e) = self.web.verify_channel(channel).await {
             pause(&mut retry, Some(e), "Slack status channel").await;
         }
-        let mut retries = Backoff::default();
-        loop {
-            let started = Instant::now();
-            let result = self.drain_status(channel).await;
-            if started.elapsed() >= HEALTHY {
-                retries = Backoff::default();
-            }
-            pause(&mut retries, result.err(), "Slack status report").await;
-        }
+        self.drain_status(channel).await;
     }
 
-    pub(crate) async fn drain_status(&self, channel: &str) -> Result<()> {
-        let mut watch = self.hub.doc_watch(REPORT_DOC).await?;
-        let mut retries = Backoff::default();
-        while let Some(doc) = watch.next().await {
-            let doc = doc?;
-            if doc.is_deleted() || doc.value.is_null() {
-                continue;
-            }
-            let _unit = self.quiesce.unit().await;
-            let delivery = timeout(DELIVERY_TIMEOUT, self.deliver_digest(channel, &doc.value))
-                .await
-                .context("Slack digest delivery timed out")
-                .and_then(|result| result);
-            if let Err(error) = delivery {
-                if ApiError::permanent(&error) {
-                    tracing::error!(
-                        revision = doc.revision.0,
-                        "Slack digest delivery refused permanently; continuing: {error}"
-                    );
-                    retries = Backoff::default();
-                } else {
-                    let delay = retries.delay(Some(&error));
-                    tracing::warn!(
-                        revision = doc.revision.0,
-                        ?delay,
-                        "Slack digest delivery pending: {error}"
-                    );
-                    drop(_unit);
-                    sleep(delay).await;
-                    return Err(error);
-                }
-            } else {
-                retries = Backoff::default();
-            }
-        }
-        Ok(())
+    pub(crate) async fn drain_status(&self, channel: &str) {
+        self.drive_deliveries(
+            || self.hub.doc_watch(REPORT_DOC),
+            async |doc| self.deliver_digest(channel, &doc.value).await,
+        )
+        .await;
     }
 
     pub(crate) async fn deliver_digest(&self, channel: &str, value: &Value) -> Result<()> {
