@@ -338,8 +338,7 @@ async fn ready_gate_and_rerun_prepare_the_base_and_skip_strict_without_one() {
     let head = repo.change(&[("src/a", "b\n")]);
 
     let step_log = |repo: &Repo, row: &Value, step: &str| {
-        let id = field(row, "id").unwrap();
-        let dir = repo.site.worker.lane.log_dir(id).unwrap();
+        let dir = repo.site.worker.lane.log_dir(work(row)).unwrap();
         fs::read_to_string(dir.join(format!("{step}.log"))).unwrap()
     };
     let step_row = |row: &Value, name: &str| {
@@ -352,7 +351,8 @@ async fn ready_gate_and_rerun_prepare_the_base_and_skip_strict_without_one() {
             .clone()
     };
 
-    // Ready on top of main prepares `compared` as its base, and answers the gate.
+    // Ready on top of main prepares `compared` as its base; its rerun keeps it,
+    // and the fresh Ready pass answers the gate on that base.
     let ready = repo.ready(FIRST, &head).await;
     assert_eq!(ready["compared"], main);
     assert_eq!(ready["base"], main);
@@ -363,13 +363,24 @@ async fn ready_gate_and_rerun_prepare_the_base_and_skip_strict_without_one() {
     assert_eq!(step_log(&repo, &ready, "strict"), format!("{main}\n"));
     assert_eq!(step_log(&repo, &ready, "fallback"), format!("{main}\n"));
 
+    let again = repo.fresh("fresh-ready", FIRST).await;
+    assert_eq!(again["reused"], Value::Null);
+    assert_eq!(again["replaces"], FIRST);
+    assert_eq!(again["compared"], main);
+    assert_eq!(again["base"], main);
+    assert_eq!(again["base_sha"], Value::Null);
+    assert!(again["ready_key"].is_string(), "{again}");
+    assert_eq!(step_log(&repo, &again, "strict"), format!("{main}\n"));
+    assert_eq!(step_log(&repo, &again, "fallback"), format!("{main}\n"));
+
     let reused = repo.gate("repository", SECOND, &head).await;
-    assert_eq!(reused["reused"]["from"], FIRST);
+    assert_eq!(reused["reused"]["from"], again["id"]);
     assert_eq!(reused["base"], main);
     assert_eq!(reused["base_sha"], main);
     assert_eq!(reused["compared"], main);
 
-    // Main moves: Ready behind main prepares the merge base, and its rerun does too.
+    // Main moves: Ready behind main still prepares the merge base (`main`) and does
+    // not answer the gate on `moved`.
     write(&repo.origin, "docs/a", "b\n");
     let moved = commit(&repo.origin, "landed");
     let behind = repo.ready(THIRD, &head).await;
@@ -377,17 +388,9 @@ async fn ready_gate_and_rerun_prepare_the_base_and_skip_strict_without_one() {
     assert_eq!(behind["base"], main);
     assert_eq!(behind["base_sha"], Value::Null);
     assert_eq!(behind["ready_key"], Value::Null);
+    assert_eq!(behind["reused"]["from"], again["id"]);
     assert_eq!(step_log(&repo, &behind, "strict"), format!("{main}\n"));
     assert_eq!(step_log(&repo, &behind, "fallback"), format!("{main}\n"));
-
-    let again = repo.fresh("fresh-ready", THIRD).await;
-    assert_eq!(again["reused"], Value::Null);
-    assert_eq!(again["replaces"], THIRD);
-    assert_eq!(again["compared"], main);
-    assert_eq!(again["base"], main);
-    assert_eq!(again["base_sha"], Value::Null);
-    assert_eq!(step_log(&repo, &again, "strict"), format!("{main}\n"));
-    assert_eq!(step_log(&repo, &again, "fallback"), format!("{main}\n"));
 
     // Gate on the moved main prepares `moved`, and its rerun does too.
     let gate = repo.gate("repository", FOURTH, &head).await;
