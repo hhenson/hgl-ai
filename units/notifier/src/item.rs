@@ -346,14 +346,22 @@ pub(crate) async fn item_asked(
     Ok(item.asked.clone().filter(|_| is_ask_title(&item.title)))
 }
 
+/// If `doc.owner.thread.<ask>` exists and is no longer open, returns its hub revision.
+/// Absent: not yet folded or no owner unit, so the question stays open here.
+pub(crate) async fn thread_closed_rev(hub: &dyn Hub, ask: &str) -> hub::Result<Option<u64>> {
+    let Some(doc) = hub.doc_get(&format!("{THREAD_PREFIX}{ask}")).await? else {
+        return Ok(None);
+    };
+    let state = doc.value.get("state").and_then(Value::as_str);
+    Ok(state
+        .is_some_and(|state| state != "open")
+        .then_some(doc.revision.0))
+}
+
 /// Whether `doc.owner.thread.<ask>` exists and is no longer open (answered, withdrawn or
 /// closed). Absent: not yet folded or no owner unit, so the question stays open here.
 pub(crate) async fn thread_closed(hub: &dyn Hub, ask: &str) -> hub::Result<bool> {
-    let Some(doc) = hub.doc_get(&format!("{THREAD_PREFIX}{ask}")).await? else {
-        return Ok(false);
-    };
-    let state = doc.value.get("state").and_then(Value::as_str);
-    Ok(state.is_some_and(|state| state != "open"))
+    Ok(thread_closed_rev(hub, ask).await?.is_some())
 }
 
 /// Whether `asked` is already resolved: either `doc.owner.thread.<ask>` is non-`open`, or
