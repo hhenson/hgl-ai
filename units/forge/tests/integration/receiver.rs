@@ -40,7 +40,8 @@ use std::{
 mod hub;
 #[path = "receiver/risk.rs"]
 mod risk;
-#[path = "receiver/train.rs"]
+// Resolve from the unit root on either side of the integration move (#5927).
+#[path = "../../integration/live/receiver/train.rs"]
 mod train;
 #[path = "receiver/words.rs"]
 mod words;
