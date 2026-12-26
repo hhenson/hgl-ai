@@ -1,0 +1,16 @@
+{
+  "host": "build-1",
+  "owner": 3,
+  "used": 4,
+  "waiting": 1,
+  "in_force": {
+    "figures": {"slots": 4, "step_jobs": 8, "step_artifacts_mib": 256},
+    "pool_bytes": null,
+    "since": "20261226T090000Z",
+    "rules_revision": 12,
+    "set": {"slots": 4}
+  },
+  "refused": null,
+  "unknown": [],
+  "retry": "30s"
+}
