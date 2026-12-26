@@ -275,7 +275,13 @@ fn installed_program_reads_a_unit_recipe() {
         .collect();
     assert_eq!(
         names,
-        ["engine", "contracts", "parsers", "hub", "integration-library"]
+        [
+            "engine",
+            "contracts",
+            "parsers",
+            "hub",
+            "integration-library"
+        ]
     );
     assert_eq!(steps[0]["run"], "tests/hgl_ai_tester --skip integration::");
     assert_eq!(steps[4]["run"], "tests/hgl_ai_tester integration::");
