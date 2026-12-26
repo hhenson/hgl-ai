@@ -917,9 +917,9 @@ impl Sorter<'_> {
     async fn keep_drops(&self, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
         for (by, row) in drop_rows(raw) {
-            let sound = Dropped::read(row, self.repo, by).ok();
+            let known = Dropped::known(row, self.repo, by);
             // As a later save would move it.
-            let value = sound
+            let value = known
                 .as_ref()
                 .map_or_else(|| row.clone(), |drop| json!(drop));
             let key = Dropped::key(self.repo, by)?;
@@ -939,31 +939,27 @@ impl Sorter<'_> {
             if old.as_ref().is_some_and(|old| old.value == value) {
                 continue;
             }
-            // One that lacks the decision gives a wrong answer or none, so it gets that.
-            let better = old.and_then(|old| {
-                let new = match &sound {
-                    Some(drop) => {
-                        let read = Dropped::read(&old.value, self.repo, by);
-                        let less = |old: Dropped| old.aside.is_none() && drop.aside.is_some();
-                        read.map_or(true, less).then_some(value)
+            let how = "it has the answer that the row of the queue had";
+            match (old, &known) {
+                (Some(old), Some(drop)) => match drop.beside(&old.value, self.repo) {
+                    Beside::Enough => continue,
+                    Beside::Less(new) => {
+                        unread::mend(hub, self.r.mended, &old, Some(new), how).await?;
+                        continue;
                     }
-                    None if decides(&row["aside"]) && !decides(&old.value["aside"]) => {
-                        let mut new = old.value.clone();
-                        // Else it is no object, and does not read.
-                        new.as_object_mut()?
-                            .insert("aside".into(), row["aside"].clone());
-                        Dropped::read(&new, self.repo, by).is_ok().then_some(new)
+                    Beside::Other => {}
+                },
+                // One that lacks the decision gives a wrong answer or none, so it gets that,
+                // unless what still reads of the row is of another ask.
+                (Some(old), None) if decides(&row["aside"]) => {
+                    let drop = Dropped::known(&old.value, self.repo, by);
+                    let less = |d: &Dropped| d.says() < 2 && !names_another(&row["ask"], &d.ask);
+                    if let Some(mut drop) = drop.filter(less) {
+                        drop.aside = Some(row["aside"].clone());
+                        unread::mend(hub, self.r.mended, &old, Some(json!(drop)), how).await?;
                     }
-                    None => None,
-                };
-                new.map(|new| (old, new))
-            });
-            if let Some((old, new)) = better {
-                let how = "it has the answer that the row of the queue had";
-                unread::mend(hub, self.r.mended, &old, Some(new), how).await?;
-                if sound.is_some() {
-                    continue;
                 }
+                _ => {}
             }
             // Whatever that document says, a later renewal finds the row too.
             unread::keep_value(hub, &key, row).await?;
@@ -1460,26 +1456,25 @@ impl Sorter<'_> {
         unread: &mut Vec<String>,
     ) -> Result<(Vec<Dropped>, Vec<Value>)> {
         // That an ask was dropped also counts where the answer to it does not read.
-        let dropped = |value: &Value, by: &str| {
-            let drop = Dropped::deserialize(value).ok();
-            drop.filter(|drop| drop.is_of(self.repo, by))
-        };
+        let known = |value: &Value, by: &str| Dropped::known(value, self.repo, by);
         let rows = drop_rows(raw);
-        let mut drops: Vec<_> = rows
-            .iter()
-            .filter_map(|(by, row)| dropped(row, by))
-            .collect();
+        let mut drops: Vec<_> = rows.iter().filter_map(|(by, row)| known(row, by)).collect();
         let mut asides: Vec<_> = rows.iter().map(|(_, row)| row["aside"].clone()).collect();
         let under = format!("doc.lander.dropped.{}.", queue::token(self.repo)?);
         for key in self.hub.doc_keys(&under).await? {
             let by = key.strip_prefix(&under).unwrap_or_default();
+            let mut shows = "no drop".to_owned();
             let read = match self.hub.doc_get(&key).await {
                 Ok(None) => continue,
                 Ok(Some(doc)) => {
                     // Only the override that the key names can have written it.
                     let own = hub::is_id(by) && doc.value["by"] == by;
                     asides.extend(own.then(|| doc.value["aside"].clone()));
-                    drops.extend(dropped(&doc.value, by));
+                    if let Some(drop) = known(&doc.value, by) {
+                        let ask = &drop.ask.request;
+                        shows = format!("that {ask} was dropped, and not the whole answer");
+                        drops.push(drop);
+                    }
                     Dropped::read(&doc.value, self.repo, by)
                 }
                 Err(HubError::Invalid(why)) => Err(why),
@@ -1488,7 +1483,7 @@ impl Sorter<'_> {
             if let Err(why) = read {
                 let why = redact(&why);
                 tracing::warn!(repo = self.repo, document = key, %why, "saved drop not read");
-                unread.push(format!("{key}, which shows no drop: {why}"));
+                unread.push(format!("{key}, which shows {shows}: {why}"));
             }
         }
         let under = format!("{}dropped.{}.", unread::KEPT, queue::token(self.repo)?);

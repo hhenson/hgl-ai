@@ -1546,18 +1546,29 @@ async fn a_drop_writes_over_no_other_lease_at_its_revision() -> anyhow::Result<(
 }
 
 /// hgl-ai#5258: the row of a `set-aside` or its document has lost what was answered. The one
-/// that has it stays, and no save is held up.
+/// that has it gives the answer, before the row moves and after, and no save is held up. Where
+/// neither has it, the override waits. A document for another ask is no version of the row.
 #[tokio::test]
 async fn a_set_aside_keeps_its_answer_in_the_document_that_it_moves_to() -> anyhow::Result<()> {
     let aside = |outcome: Value| json!({"attempt":"nonce-1","state":"Landed","outcome":outcome});
     let whole = Some(aside(json!("missed")));
     let undone = Some(aside(Value::Null));
-    for (row, saved) in [
-        (&whole, &None),
-        (&whole, &undone),
-        (&None, &whole),
-        (&undone, &whole),
+    let none = None;
+    let same = ("", Value::Null);
+    let damaged = ("revision", json!("text"));
+    let another = ("pr", json!(36));
+    for (row, saved, (part, new), answers) in [
+        (&whole, &none, &same, true),
+        (&whole, &undone, &same, true),
+        (&none, &whole, &same, true),
+        (&undone, &whole, &same, true),
+        (&none, &whole, &damaged, true),
+        (&none, &undone, &same, false),
+        (&undone, &none, &same, false),
+        (&whole, &none, &another, true),
+        (&whole, &undone, &another, true),
     ] {
+        let case = format!("{row:?} {saved:?} {part}");
         let mut old = Queue::new("hgl-ai")?;
         old.apply(&ask(1, "ask-1", 1, "a"), intake())?;
         let entry = old.asks()[0].clone();
@@ -1576,15 +1587,46 @@ async fn a_set_aside_keeps_its_answer_in_the_document_that_it_moves_to() -> anyh
         let h = std::sync::Arc::new(hub.connect("lander"));
         h.doc_create(DISPATCH, value).await?;
         let name = "doc.lander.dropped.hgl-ai.aside";
-        h.doc_create(name, drop(saved)).await?;
+        let mut archived = drop(saved);
+        if !part.is_empty() {
+            archived["ask"][*part] = new.clone();
+        }
+        h.doc_create(name, archived.clone()).await?;
         let ttl = chrono::Duration::seconds(60);
         let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
-        journal.enqueue(&ask(2, "ask-2", 2, "a"), intake()).await?;
+        let check = async || -> anyhow::Result<()> {
+            let read = Journal::dropped(h.as_ref(), "hgl-ai", "aside").await;
+            if answers {
+                assert_eq!(
+                    read?,
+                    Some((entry.clone(), whole.clone().unwrap())),
+                    "{case}"
+                );
+            } else {
+                let e = read.unwrap_err();
+                assert!(
+                    e.is::<hgl_ai_lander::journal::UnreadDrop>(),
+                    "{case}: {e:#}"
+                );
+            }
+            Ok(())
+        };
+        check().await?;
+        let saves = journal.enqueue(&ask(2, "ask-2", 2, "a"), intake()).await;
         let left = h.doc_get(DISPATCH).await?.unwrap().value;
-        assert!(left["drops"].as_array().is_none_or(Vec::is_empty), "{left}");
-        assert_eq!(h.doc_get(name).await?.unwrap().value, drop(&whole));
-        let read = Journal::dropped(h.as_ref(), "hgl-ai", "aside").await?;
-        assert_eq!(read, Some((entry.clone(), whole.clone().unwrap())));
+        let now = h.doc_get(name).await?.unwrap().value;
+        if *part == "pr" {
+            let e = saves.unwrap_err();
+            assert!(e.is::<hgl_ai_lander::queue::NotNow>(), "{case}: {e:#}");
+            assert_eq!(left["drops"], json!([drop(row)]), "{case}");
+            assert_eq!(now, archived, "{case}");
+        } else {
+            saves?;
+            assert!(left["drops"].as_array().is_none_or(Vec::is_empty), "{left}");
+            let best = if answers { &whole } else { &undone };
+            assert_eq!(now, drop(best), "{case}");
+        }
+        check().await?;
     }
     Ok(())
 }

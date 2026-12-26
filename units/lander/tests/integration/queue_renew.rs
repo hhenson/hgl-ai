@@ -916,7 +916,8 @@ async fn a_saved_drop_is_not_refused_while_the_queue_cannot_be_read() -> Result<
 /// is damaged: in its own document, or in its row in dispatch, beside a document that has lost
 /// the decision ("thin": with the ask damaged too, "bare": with a sound ask, "undone": with one
 /// and the state of a push that landed). The row can also be sound, beside such a document, or
-/// be the one of the old form beside damaged ones ("legacy").
+/// be the one of the old form beside damaged ones ("legacy"), also where the document is of
+/// another ask ("other") and stays.
 #[tokio::test]
 async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> Result<()> {
     for case in [
@@ -938,6 +939,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         "bare sound",
         "undone sound",
         "legacy",
+        "legacy other",
     ] {
         let (left, with) = case.split_once(' ').unwrap_or((case, ""));
         // The name for the copy of one of the two values holds another.
@@ -980,6 +982,11 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         } else if left == "undone" {
             archived["aside"].as_object_mut().unwrap().remove("outcome");
         }
+        if with == "other" {
+            archived = sound.clone();
+            archived["ask"]["pr"] = json!(36);
+            archived.as_object_mut().unwrap().remove("aside");
+        }
         let copied = match left {
             "thin" => damaged.clone(),
             _ => archived.clone(),
@@ -992,8 +999,9 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         if taken {
             own.doc_create(&copy, json!(7)).await?;
         }
-        if ["revision", "thin", "bare", "undone"].contains(&left) {
-            own.doc_update(archive, archived, saved.revision).await?;
+        if ["revision", "thin", "bare", "undone"].contains(&left) || with == "other" {
+            own.doc_update(archive, archived.clone(), saved.revision)
+                .await?;
         }
         let (at, _) = edit(&fleet, |value| {
             if by_record {
@@ -1039,7 +1047,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
             value["attempt"] = attempt;
         })
         .await?;
-        if !by_record || left == "row" || left == "legacy" {
+        if !by_record || left == "row" || case == "legacy" {
             // As where the landing was stated once, and its event is gone. Or the row in
             // dispatch is all there is.
             for key in own.doc_keys("doc.lander.dropped.demo.").await? {
@@ -1055,6 +1063,9 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         }
         let said = set_aside(&hub);
         assert!(said.contains("the attempt did not land"), "{said}");
+        if case.starts_with("undone") {
+            assert!(said.contains("shows that land-34 was dropped"), "{said}");
+        }
         assert_eq!(fleet.asks().await?[0]["request"], "land-35");
         assert_eq!(fleet.on(MAIN).await?, main);
         if ["attempt", "stale", "pair", "whole", "quiet"].contains(&left) {
@@ -1067,7 +1078,9 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         if !by_record {
             continue;
         }
-        if ["bare", "undone", "legacy"].contains(&left) {
+        if with == "other" {
+            assert_eq!(own.doc_get(archive).await?.unwrap().value, archived);
+        } else if ["bare", "undone", "legacy"].contains(&left) {
             assert_eq!(own.doc_get(archive).await?.unwrap().value, sound);
         }
         if taken {

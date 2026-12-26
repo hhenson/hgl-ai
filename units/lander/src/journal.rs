@@ -245,9 +245,47 @@ impl Dropped {
         self.aside.as_ref().is_none_or(decides)
     }
 
-    /// Whether it says at least what `row` does, of the same ask.
-    fn covers(&self, row: &Self) -> bool {
-        self.ask == row.ask && self.is_whole() && !row.aside.as_ref().is_some_and(decides)
+    /// The drop of a whole ask that this is, also where the answer to it does not read.
+    fn known(value: &Value, repo: &str, by: &str) -> Option<Self> {
+        let drop = Self::deserialize(value).ok();
+        drop.filter(|drop| drop.is_of(repo, by))
+    }
+
+    /// How much it says of what a `set-aside` answered: nothing, a part, or all.
+    fn says(&self) -> u8 {
+        match &self.aside {
+            None => 0,
+            Some(aside) if !decides(aside) => 1,
+            Some(_) => 2,
+        }
+    }
+
+    /// What this row makes of the document that it moves to. Only of the same ask can one be
+    /// a more complete version of the other.
+    fn beside(&self, old: &Value, repo: &str) -> Beside {
+        let Some(known) = Self::known(old, repo, &self.by) else {
+            let mut new = self.clone();
+            // The ask is damaged there, and the answer can be all the same.
+            if self.says() < 2
+                && old["by"] == self.by
+                && decides(&old["aside"])
+                && !names_another(&old["ask"], &self.ask)
+            {
+                new.aside = Some(old["aside"].clone());
+            }
+            return Beside::Less(json!(new));
+        };
+        if known == *self {
+            return Beside::Enough;
+        }
+        if known.ask != self.ask {
+            return Beside::Other;
+        }
+        match (known.says(), self.says()) {
+            (old, row) if old > row => Beside::Enough,
+            (2, 2) => Beside::Other,
+            _ => Beside::Less(json!(self)),
+        }
     }
 
     /// One that has left the dispatch document.
@@ -295,6 +333,30 @@ impl Dropped {
         let after = left(&ask, action);
         (ask, after)
     }
+}
+
+/// What the document has that a row of the queue moves to.
+enum Beside {
+    /// As much as the row, or more: it stays.
+    Enough,
+    /// Something else, so neither is known to be right.
+    Other,
+    /// Less, or it does not read: this is to be there.
+    Less(Value),
+}
+
+/// Whether what still reads of a damaged ask is of another one than `ask`.
+fn names_another(damaged: &Value, ask: &LandAsk) -> bool {
+    let request = damaged["request"].as_str().filter(|id| hub::is_id(id));
+    let head = damaged["head"]
+        .as_str()
+        .filter(|h| crate::git::full_head(h));
+    let pr = damaged["pr"].as_u64().filter(|pr| *pr > 0);
+    let repo = damaged["repo"].as_str().filter(|repo| hub::is_repo(repo));
+    request.is_some_and(|id| id != ask.request)
+        || head.is_some_and(|head| head != ask.head)
+        || pr.is_some_and(|pr| pr != ask.pr)
+        || repo.is_some_and(|repo| repo != ask.repo)
 }
 
 /// The document of an override's own drop is there and cannot be read. So the drop was saved,
@@ -517,16 +579,32 @@ impl Kept {
     }
 
     /// What this override dropped. An older drop has a document of its own,
-    /// written before it left this one.
+    /// written before it left this one. Where the row has no answer of a `set-aside`, that
+    /// document can have it: this is what the next save would leave there.
     async fn dropped(&self, hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Dropped>> {
-        match self.drops.iter().find(|d| d.by == by) {
-            Some(done) if done.is_whole() => Ok(Some(done.clone())),
-            Some(_) => {
-                let why = format!("the saved drop of {by} does not say what became of its attempt");
-                Err(UnreadDrop(why).into())
-            }
-            None => Dropped::archived(hub, repo, by).await,
+        let Some(row) = self.drops.iter().find(|d| d.by == by) else {
+            return Dropped::archived(hub, repo, by).await;
+        };
+        if row.says() == 2 {
+            return Ok(Some(row.clone()));
         }
+        let old = match hub.doc_get(&Dropped::key(repo, by)?).await {
+            Ok(old) => old.map(|old| old.value),
+            Err(HubError::Invalid(why)) => return Err(UnreadDrop(why).into()),
+            Err(e) => return Err(e.into()),
+        };
+        let left = match old {
+            None => json!(row),
+            Some(old) => match row.beside(&old, repo) {
+                Beside::Enough => old,
+                Beside::Less(new) => new,
+                Beside::Other => json!(row),
+            },
+        };
+        let read = Dropped::read(&left, repo, by);
+        Ok(Some(read.map_err(|why| {
+            UnreadDrop(format!("the saved drop of {by} {why}"))
+        })?))
     }
 }
 
@@ -1376,13 +1454,13 @@ impl Journal {
     }
 
     /// [write_once] of what a save moves out of the dispatch document. One that is there and
-    /// does not read, as `reads` says, is written anew: it would hold up every save. One that
+    /// does not read, as `beside` says, is written anew: it would hold up every save. One that
     /// reads and says something else does, which is no fault of the ask that this save is for.
     async fn move_out(
         &self,
         key: &str,
-        value: Value,
-        reads: impl Fn(&Value) -> bool,
+        value: &Value,
+        beside: impl Fn(&Value) -> Beside,
     ) -> Result<()> {
         let hub = self.hub.as_ref();
         match hub.doc_create(key, value.clone()).await {
@@ -1391,14 +1469,17 @@ impl Journal {
         }
         let old = hub.doc_get(key).await?;
         let old = old.with_context(|| format!("lost document {key}"))?;
-        if old.value == value {
+        if old.value == *value {
             return Ok(());
         }
-        if reads(&old.value) {
-            return Err(anyhow::anyhow!("conflicting document {key}").context(BESIDE));
+        match beside(&old.value) {
+            Beside::Enough => Ok(()),
+            Beside::Other => Err(anyhow::anyhow!("conflicting document {key}").context(BESIDE)),
+            Beside::Less(new) => {
+                let how = "written anew from the queue";
+                self.mend(&old, Some(new), how).await
+            }
         }
-        self.mend(&old, Some(value), "written anew from the queue")
-            .await
     }
 
     /// Give each spent request a document of its own before the queue lets it
@@ -1409,12 +1490,19 @@ impl Journal {
         let mut newest = BTreeMap::<u64, Newest>::new();
         for (id, a) in spent {
             let key = queue::spent_key(&self.repo, id)?;
-            let reads = |old: &Value| Spent::deserialize(old).is_ok();
-            self.move_out(&key, json!(a.spent(id)), reads).await?;
+            let value = json!(a.spent(id));
+            let beside = |old: &Value| match Spent::deserialize(old) {
+                Ok(_) => Beside::Other,
+                Err(_) => Beside::Less(value.clone()),
+            };
+            self.move_out(&key, &value, beside).await?;
             let key = queue::place_key(&self.repo, a.seq())?;
             let place = json!({"request": id});
-            let reads = |old: &Value| SpentPlace::deserialize(old).is_ok();
-            self.move_out(&key, place, reads).await?;
+            let beside = |old: &Value| match SpentPlace::deserialize(old) {
+                Ok(_) => Beside::Other,
+                Err(_) => Beside::Less(place.clone()),
+            };
+            self.move_out(&key, &place, beside).await?;
             let pr = a.pr().context("missing PR")?;
             if newest.get(&pr).is_none_or(|n| n.seq < a.seq()) {
                 newest.insert(pr, a.newest(id));
@@ -1558,22 +1646,8 @@ impl Journal {
             .collect();
         for drop in &old {
             let key = Dropped::key(&self.repo, &drop.by)?;
-            let read = |old: &Value| Dropped::read(old, &self.repo, &drop.by).ok();
-            // One that has lost what the `set-aside` answered gets it from the row.
-            let reads = |old: &Value| {
-                read(old).is_some_and(|old| old.aside.is_some() || drop.aside.is_none())
-            };
-            let moved = self.move_out(&key, json!(drop), reads).await;
-            if let Err(e) = moved {
-                // Or the row has lost it, and the document stays as it is.
-                let old = match e.is::<NotNow>() {
-                    true => self.hub.doc_get(&key).await?,
-                    false => None,
-                };
-                if !old.is_some_and(|old| read(&old.value).is_some_and(|old| old.covers(drop))) {
-                    return Err(e);
-                }
-            }
+            let beside = |old: &Value| drop.beside(old, &self.repo);
+            self.move_out(&key, &json!(drop), beside).await?;
         }
         kept.drops.retain(|d| !old.contains(d));
         for id in self.kept.renewed.keys() {
