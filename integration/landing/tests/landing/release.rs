@@ -1,4 +1,4 @@
-//! From a checkout: the step `landing` of the root `tests.toml` as the tester runs it, on
+//! From a checkout: the step `landing` of the integration `packed.toml` as the tester runs it, on
 //! a pack as the builder lays it out. The tester clears the environment and runs no shell.
 use crate::ok;
 use serde_json::json;
@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const TESTS: &str = include_str!("../../../../tests.toml");
+const TESTS: &str = include_str!("../../packed.toml");
 
 /// `run.sh` has built the programs.
 pub async fn run() {
@@ -26,8 +26,12 @@ pub async fn run() {
     for name in ["hgl-ai-lander", "hgl-ai-forge"] {
         std::fs::copy(built.join(name), pack.join("bin").join(name)).unwrap();
     }
-    std::fs::copy(std::env::current_exe().unwrap(), pack.join("tests/landing")).unwrap();
-    // As the step `compile` of recipe.toml packs them.
+    std::fs::copy(
+        std::env::current_exe().unwrap(),
+        pack.join("tests/integration_landing"),
+    )
+    .unwrap();
+    // The contracts read by the packed test.
     ok(tokio::process::Command::new("sh")
         .args(["-c", "tar -cf \"$1\" contracts/*/hub.toml", "sh"])
         .arg(artifacts.join("contracts.tar"))

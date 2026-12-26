@@ -73,16 +73,16 @@ directories out: `checks` takes the second over (`literals`) and the first stays
 ## The rest of the repository
 
 In v3 the unit `repository` (`contracts/README.md`) gates paths outside `units/`, `kit/`
-and `contracts/`. The root `recipe.toml` lints and builds `integration/landing`, checks its
-launcher and runs v2's `deployment-literals` and `structure`; the root `tests.toml` runs
-the landing test.
+and `contracts/`. The root `recipe.toml` checks test separation, deployment literals
+and structure. The root `tests.toml` runs the regression tests of the separation
+check. The landing rehearsal belongs to the root `integration.toml`.
 The owner's landing settings, `units.repository.paths`, list what it covers, and v3
 refuses every other path (hgl-ai#3546, hgl-ai#3591):
 
 | Path | Until v2 is retired | After |
 | --- | --- | --- |
 | `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | in the list | in the list |
-| `recipe.toml`, `tests.toml` | v2 lands them | added to the list |
+| `recipe.toml`, `tests.toml`, `integration.toml` | v2 lands them | added to the list |
 | `ci/v3-*` | v2 lands them | they go with v2 |
 | `.gitignore`, `.gitattributes`, `LICENSE` | v2 lands them | added to the list |
 | `.cargo/`, `clippy.toml`, `rust-toolchain.toml` | v2 lands them | **never in the list** |
@@ -128,17 +128,28 @@ it.
   has a name and a version, and one with a `source` must be in the root lock with
   that name, version and source.
 - **A unit:** in `units/<unit>/`, `cargo fmt --check`,
-  `cargo clippy --all-targets --locked -- -D warnings`, the same with
-  `--all-features`, and `cargo test --locked` (the unit and contract tiers).
-- **The integration tier** is not in the gate (hgl-ai#3362). A test that starts a
-  program, or that joins two units, is behind the feature `integration`, which each
-  unit and the kit have. `sh ci/v3-gate.sh --integration [--hub] [NAME]` runs
-  `cargo test --locked --no-fail-fast --features integration` for each, without a base
-  or a change rule. The steps `v3-integration` and `v3-hub-integration` do so for
-  the nightly and the release. `--integration --hub landing` (the step
-  `v3-landing-integration`) runs the real lander with the real receiver
-  (`integration/landing/`). `v3-hub` lints that package when it, the kit or the
-  contracts change.
+  `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`.
+  The normal pack builds without the integration feature, including release programs.
+- **The integration tier** runs only by explicit recipe selection (#5807).
+  `sh ci/v3-gate.sh --integration [--hub] [NAME]` runs each selected unit's
+  `integration.toml`. Its `[pack]` table lists the named Cargo test programs
+  under `integration/` in `targets`. The checker and runner both expand that
+  list into the lint, pack and run steps in `units/checks/src/recipe.rs`.
+  Install sets `prepare = true` to stage the pack its tests use and names
+  the extra tools in `needs`.
+  Each requires the `integration` feature. A private harness includes the source
+  of the unit and its shared tests. Only the separate program expands
+  `integration_items!` to include the process, server and connection cases.
+  Where the library and the harness both include `src/lib.rs`, the library
+  keeps its crate docs in `src/root.rs`. The recipe formats the shared file
+  explicitly because rustfmt does not follow `include!`.
+  The kit keeps its own feature command. The nightly and release steps
+  `v3-integration` and `v3-hub-integration` run both groups.
+  `--integration --hub landing` runs the root integration recipe.
+  `checks units` enforces the split in `units/checks/src/tiers.rs`. Record each exception
+  by path, source line and reason in `ci/v3-tier-exceptions.tsv`. Add the row
+  before changing the unit, then remove any obsolete row. An unused row is
+  advisory. An unlisted use fails the check.
 - **The release tests** (`sh ci/v3-gate.sh --pack [NAME]`, hgl-ai#3712) are not in the
   gate either: the step `v3-pack` runs them for the nightly and the release, on Linux.
   Each unit's `compile` step is packed as the builder packs it, the sources and the

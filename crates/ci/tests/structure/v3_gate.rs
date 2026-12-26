@@ -249,8 +249,10 @@ fn gated(dir: &str) -> String {
         "cargo clippy --all-targets --all-features --locked -- -D warnings",
         "cargo test --locked",
     ]
+    .into_iter()
+    .filter(|command| dir == "kit" || !command.contains("--all-features"))
     .map(|command| format!("{dir}: {command}\n"))
-    .concat()
+    .collect()
 }
 
 #[test]
@@ -566,7 +568,7 @@ fn a_pass_of_the_unit_tier_is_no_pass_of_the_integration_tier() {
 #[test]
 fn the_landing_test_is_linted_by_the_hub_run_and_has_its_own_integration_run() {
     let gate = Gate::new();
-    let lint = "integration/landing: cargo fmt --check\nintegration/landing: cargo clippy --all-targets --locked -- -D warnings\n";
+    let lint = "integration/landing: cargo fmt --check\n";
     assert_output(
         gate.run(&["--hub", "landing"]),
         2,
