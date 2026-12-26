@@ -33,10 +33,9 @@ pub fn candidate_branch(attempt_id: &str) -> String {
 /// alone (`ci.yml`) or its path in the repository (`.github/workflows/ci.yml`).
 fn same_workflow(configured: &str, path: &str) -> bool {
     let configured = configured.trim().trim_start_matches("./");
-    if configured.contains('/') {
-        return path == configured;
-    }
-    path.rsplit('/').next() == Some(configured)
+    path == configured
+        || (!configured.contains('/')
+            && path.strip_prefix(".github/workflows/") == Some(configured))
 }
 
 /// Judge `checks` against the `runs` seen at `release_commit` (FORGE-9).
@@ -219,6 +218,51 @@ mod tests {
             judge(&by_path, &good, &branch, R, early),
             CheckVerdict::Passed
         );
+    }
+
+    #[test]
+    fn only_matching_workflow_and_branch_names_compete_by_run_id() {
+        let branch = candidate_branch("a1");
+        let checks = [check("ci.yml", "test")];
+        let path = ".github/workflows/ci.yml";
+        let push = |id, workflow: &str, head: &str, conclusion: &str| {
+            run(
+                id,
+                workflow,
+                "push",
+                head,
+                R,
+                &[("test", "completed", Some(conclusion))],
+            )
+        };
+        let failed = push(10, path, &branch, "failure");
+        let check_both_orders = |newer: WorkflowRun, expected: CheckVerdict| {
+            for runs in [[failed.clone(), newer.clone()], [newer, failed.clone()]] {
+                assert_eq!(judge(&checks, &runs, &branch, R, Duration::ZERO), expected);
+            }
+        };
+        for unrelated in [
+            push(11, "other/ci.yml", &branch, "success"),
+            push(11, path, "main", "success"),
+            // Only a distinguishable tag can be excluded here. A short name
+            // alone carries no ref kind in WorkflowRun (#5860).
+            push(11, path, &format!("refs/tags/{branch}"), "success"),
+        ] {
+            let alone = std::slice::from_ref(&unrelated);
+            assert_eq!(
+                judge(&checks, alone, &branch, R, Duration::ZERO),
+                CheckVerdict::Pending(vec!["ci.yml:test not yet run".into()])
+            );
+            assert_eq!(
+                judge(&checks, alone, &branch, R, ABSENT_AFTER),
+                CheckVerdict::Failed(vec!["ci.yml:test absent".into()])
+            );
+            check_both_orders(
+                unrelated,
+                CheckVerdict::Failed(vec!["ci.yml:test failure".into()]),
+            );
+        }
+        check_both_orders(push(11, path, &branch, "success"), CheckVerdict::Passed);
     }
 
     #[test]
