@@ -122,11 +122,6 @@ struct Handling<'a> {
     reading: Reading,
 }
 
-enum Repositories<'a> {
-    Only(&'a str),
-    RoomOnlyIn(&'a str),
-}
-
 impl<'a> Handling<'a> {
     fn new(dispatch: &'a Dispatch) -> Self {
         Self {
@@ -1370,28 +1365,19 @@ impl Handling<'_> {
         Box::pin(self.fill_room(hub, trigger, false)).await
     }
 
-    /// Route the selected repositories' reviews except for `past`. One whose
+    /// Route the reviews of a repository, or of all, but not `past`. One whose
     /// bind had no answer waits for its next try, unless this event is its `own`.
     async fn route_reviews(
         &self,
         hub: &dyn Hub,
         trigger: u64,
-        repos: Option<Repositories<'_>>,
+        repo: Option<&str>,
         past: Option<&Task>,
         own: Option<&Task>,
     ) -> Result<()> {
         for input in self.review_inputs(hub).await? {
             let task = &input.task;
-            let included = match repos {
-                None => true,
-                Some(Repositories::Only(r)) => r == task.repo,
-                // A late rules landing can free the only reviewer slot
-                // without another landing to offer it again.
-                Some(Repositories::RoomOnlyIn(r)) => {
-                    r != task.repo || self.reading.row(hub, task).await?.routing.waits_for_room()
-                }
-            };
-            if !included || past == Some(task) {
+            if repo.is_some_and(|r| r != task.repo) || past == Some(task) {
                 continue;
             }
             // Read for each: a route before this one can take a while.
@@ -2223,20 +2209,28 @@ impl Handling<'_> {
             return Ok(Handled::Done);
         }
         let landed = m.env.kind == "evt.lander.landed";
-        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
-            Ok(found) => found,
-            Err(why) => return Ok(Handled::Refused(why.into())),
-        };
-        let rules = matches!(fact, Fact::Rules);
         let names_main = landed
             || match &fact {
                 Fact::Lander(a) => matches!(a.what, crate::lander::What::Status { .. }),
                 Fact::Refusal(r) => r.main.is_some(),
                 _ => false,
             };
+        let main = if names_main {
+            let Some(write) = Box::pin(routing::MainWrite::prepare(hub, m, &fact)).await? else {
+                return Ok(Handled::Refused("contradictory train landing".into()));
+            };
+            Some(write)
+        } else {
+            None
+        };
+        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
+            Ok(found) => found,
+            Err(why) => return Ok(Handled::Refused(why.into())),
+        };
+        let rules = matches!(fact, Fact::Rules);
         if rules || names_main {
-            let repo = if names_main {
-                self.save_main(hub, m).await?
+            let repo = if let Some(write) = main {
+                Some(write.save(hub).await?)
             } else {
                 None
             };
@@ -2258,20 +2252,8 @@ impl Handling<'_> {
             // One that landed or began was routed above.
             let own = task.as_ref().filter(|_| !landed && !began);
             let closing = task.as_ref().filter(|_| landed);
-            // A train publishes its members in order, all naming the tip.
-            // Rerouting here could review the next member just before its
-            // landing arrives. Still offer the room just freed.
-            let merge = &m.body["merge"];
-            let prefix = landed
-                && matches!(m.body["mark"].as_str(), None | Some("rules"))
-                && merge["merge_commit"] != merge["resulting_main"];
-            let repos = match (repo.as_deref(), closing) {
-                (Some(_), None) if prefix => return Ok(result),
-                (Some(r), Some(_)) if prefix => Some(Repositories::RoomOnlyIn(r)),
-                (Some(r), None) => Some(Repositories::Only(r)),
-                _ => None,
-            };
-            self.route_reviews(hub, m.place.seq, repos, closing, own)
+            let repo = repo.as_deref().filter(|_| closing.is_none());
+            self.route_reviews(hub, m.place.seq, repo, closing, own)
                 .await?;
             // An end makes room, and so can other rules.
             if rules || landed || began {

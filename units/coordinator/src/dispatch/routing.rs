@@ -30,6 +30,7 @@ mod quota;
 mod report;
 mod rerun;
 mod sendback;
+mod train;
 mod unbuilt;
 mod unserved;
 pub(super) use commit::RefusedCommit;
@@ -687,46 +688,71 @@ pub(super) async fn published(
     Ok(Some(m.place.seq))
 }
 
-impl Handling<'_> {
-    pub(super) async fn save_main(&self, hub: &dyn Hub, m: &Message) -> Result<Option<String>> {
+/// Validate a landing before even staging a PR without a known task.
+/// Publish its tip and remaining members together once the task agrees.
+pub(super) struct MainWrite {
+    repo: String,
+    key: String,
+    old: Option<hgl_ai_kit::hub::Doc>,
+    value: Value,
+}
+
+impl MainWrite {
+    pub(super) async fn prepare(hub: &dyn Hub, m: &Message, fact: &Fact) -> Result<Option<Self>> {
         let repo = m
             .env
             .about
             .as_ref()
             .and_then(|a| a.repo.as_ref())
             .context("missing lander repository")?;
-        let k = main_key(repo)?;
-        let main = if m.env.kind == "evt.lander.landed" {
+        let key = main_key(repo)?;
+        let old = hub.doc_get(&key).await?;
+        let mut value = old
+            .as_ref()
+            .map_or_else(|| json!({}), |doc| doc.value.clone());
+        let main = if let Fact::Landed(l) = fact {
+            if !Box::pin(train::advance(hub, &mut value, m, l)).await? {
+                return Ok(None);
+            }
             &m.body["merge"]["resulting_main"]
         } else {
             &m.body["main"]
         };
         let new = json!({"at":m.place.seq,"main":main});
-        let Some(old) = hub.doc_get(&k).await? else {
-            let mut value = new.clone();
-            if main.is_string() {
-                value["known"] = new;
-            }
-            hub.doc_create(&k, value).await?;
-            return Ok(Some(repo.clone()));
-        };
-        let mut value = old.value.clone();
-        if value["at"].as_u64().context("bad main place")? < m.place.seq {
-            value = new.clone();
+        let known = old.as_ref().and_then(|d| known_main(&d.value));
+        if old.is_none() || value["at"].as_u64().context("bad main place")? < m.place.seq {
+            value["at"] = new["at"].clone();
+            value["main"] = main.clone();
         }
-        // An event that could not read `main` hides no move seen before it.
-        let known = known_main(&old.value);
+        // An event that could not read main hides no earlier move.
         if main.is_string() && known.is_none_or(|(at, _)| at < m.place.seq) {
             value["known"] = new;
         } else if let Some((at, main)) = known {
             value["known"] = json!({"at":at,"main":main});
         }
-        if value != old.value {
-            hub.doc_update(&k, value, old.revision).await?;
-        }
-        Ok(Some(repo.clone()))
+        Ok(Some(Self {
+            repo: repo.clone(),
+            key,
+            old,
+            value,
+        }))
     }
 
+    pub(super) async fn save(self, hub: &dyn Hub) -> Result<String> {
+        match self.old {
+            None => {
+                hub.doc_create(&self.key, self.value).await?;
+            }
+            Some(old) if self.value != old.value => {
+                hub.doc_update(&self.key, self.value, old.revision).await?;
+            }
+            _ => (),
+        }
+        Ok(self.repo)
+    }
+}
+
+impl Handling<'_> {
     /// A proof after its sender's revocation cutoff counts once EVT shows
     /// no earlier copy of its original at or below the cutoff. All of those
     /// places precede the proof, so they can be read now, whether or not
@@ -996,6 +1022,7 @@ impl Handling<'_> {
         let mut known_reviewers = BTreeSet::new();
         let mut said_at = 0;
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
+        let pending = main.as_ref().filter(|d| d.value.get("train").is_some());
         let known = main.as_ref().and_then(|d| known_main(&d.value));
         let main = main.as_ref().and_then(|d| d.value["main"].as_str());
         // Read the queue even without a step, as before the signoff (#3389).
@@ -1003,9 +1030,14 @@ impl Handling<'_> {
         if let Some(now) = &visit {
             let listed = landing::listed(hub, task, now.pr, &now.head).await?;
             newer = landing::in_force(listed.as_ref(), &j.row, now);
-            if self.follow(&mut j.row, now, listed) {
+            if self.follow(&mut j.row, now, listed, trigger) {
                 rev = j.save(hub, Some(rev)).await?;
             }
+        }
+        if let Some(saved) = pending
+            && Box::pin(train::defers(hub, &saved.value, &j.row)).await?
+        {
+            return Ok(ControlFlow::Break(None));
         }
         let newer = newer.as_deref();
         if sendback.is_some()

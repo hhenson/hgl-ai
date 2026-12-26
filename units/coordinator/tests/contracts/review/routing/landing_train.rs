@@ -18,13 +18,7 @@ fn waiting(seq: u64) -> Message {
 }
 
 async fn published(ctx: &Ctx) -> Value {
-    let main = ctx
-        .hub
-        .doc_get("doc.coordinator.main.demo")
-        .await
-        .unwrap()
-        .unwrap();
-    main.value["known"]["main"].clone()
+    saved(ctx).await["known"]["main"].clone()
 }
 
 async fn parked(p: &Player, ctx: &Ctx) {
@@ -72,6 +66,24 @@ fn first(seq: u64, tip: &str) -> Message {
     m
 }
 
+async fn prefix(p: &Player, ctx: &Ctx, seq: u64) -> Message {
+    upgrade(p, seq);
+    let evt = ctx.hub.stream_state("evt.forge.pr").await.unwrap();
+    let mut m = first(seq, LATER);
+    m.body["train_remaining"] = json!({
+        "created":evt.created, "after":42,
+        "members":[{"pr":40,"issue":12,"head":HEAD,"merge_commit":LATER,
+                    "request":asked(p)[0].env.id}]
+    });
+    m
+}
+
+fn second(seq: u64) -> Message {
+    let mut m = landed(seq);
+    m.body["merge"] = json!({"previous_main":PREFIX,"merge_commit":LATER,"resulting_main":LATER});
+    m
+}
+
 #[tokio::test]
 async fn each_landed_member_names_the_final_main_and_ends_its_own_task() {
     for settled in [false, true] {
@@ -85,10 +97,10 @@ async fn each_landed_member_names_the_final_main_and_ends_its_own_task() {
             queue(&p, None).await;
         }
 
-        let mut second = landed(44);
-        second.body["merge"] =
-            json!({"previous_main":PREFIX,"merge_commit":LATER,"resulting_main":LATER});
-        for m in [first(43, LATER), second] {
+        let a = prefix(&p, &ctx, 43).await;
+        // Lander restarts after A. An unrelated rules change reaches a
+        // fresh Coordinator before B's event.
+        for m in [a.clone(), changed(44), second(45), a] {
             give(&ctx, &m).await;
             give(&ctx, &m).await;
             assert_eq!(published(&ctx).await, LATER);
@@ -102,15 +114,17 @@ async fn each_landed_member_names_the_final_main_and_ends_its_own_task() {
 
 // A and C have left the queue. B waits beside their train.
 #[tokio::test]
-async fn a_parked_ask_is_reassessed_once_at_the_tip_without_queue_evidence() {
+async fn a_parked_nonmember_is_reassessed_on_the_first_event() {
     let (mut p, unit, ctx, _a) = queued(|_| ()).await;
     parked(&p, &ctx).await;
-    let a = first(45, LATER);
+    let mut a = prefix(&p, &ctx, 45).await;
+    a.body["train_remaining"]["members"][0] =
+        json!({"pr":42,"issue":14,"head":"d".repeat(40),"merge_commit":LATER});
     give(&ctx, &a).await;
     give(&ctx, &a).await;
     assert_eq!(published(&ctx).await, LATER);
     assert_eq!(decisions(&p, "landed").len(), 1);
-    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
 
     let mut c = landed(46);
     let about = c.env.about.as_mut().unwrap();
@@ -130,6 +144,9 @@ async fn a_parked_ask_is_reassessed_once_at_the_tip_without_queue_evidence() {
 async fn the_first_member_still_offers_room_to_other_repositories() {
     let (mut p, unit, ctx, _a) = eligible(None).await;
     let mut member = first(50, LATER);
+    let evt = ctx.hub.stream_state("evt.forge.pr").await.unwrap();
+    member.body["train_remaining"] = json!({"created":evt.created,"after":42,
+        "members":[{"pr":42,"head":HEAD,"merge_commit":LATER}]});
     member.env.about.as_mut().unwrap().head = Some(HEAD.into());
     // An absent mark also means rules.
     member.body.as_object_mut().unwrap().remove("mark");
@@ -140,9 +157,9 @@ async fn the_first_member_still_offers_room_to_other_repositories() {
             .map(|m| on(m).0.unwrap())
             .collect::<Vec<_>>()
     };
-    assert_eq!(issues(), [14]);
+    assert_eq!(issues(), [12, 14]);
     give(&ctx, &changed(51)).await;
-    assert_eq!(issues(), [14, 12]);
+    assert_eq!(issues(), [12, 14]);
     keeps_contracts(&mut p, &unit);
 }
 
@@ -156,9 +173,7 @@ async fn a_late_landing_allows_reconciliation_without_a_tip_event() {
         late.body["mark"] = json!(mark);
         give(&ctx, &late).await;
         assert_eq!(published(&ctx).await, LATER);
-        if mark != "rules" {
-            assert_eq!(asks(&p).len(), 2, "{mark}");
-        }
+        assert_eq!(asks(&p).len(), 2, "{mark}");
         give(&ctx, &changed(43)).await;
         assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{mark}");
         keeps_contracts(&mut p, &unit);
@@ -305,5 +320,268 @@ async fn an_unreadable_policy_cannot_fall_back_to_the_previous_review() {
     );
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
     assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Queued");
+    keeps_contracts(&mut p, &unit);
+}
+
+async fn saved(ctx: &Ctx) -> Value {
+    ctx.hub
+        .doc_get("doc.coordinator.main.demo")
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+}
+
+#[tokio::test]
+async fn status_refusal_and_replay_preserve_the_original_entry_and_progress() {
+    for recovered in [false, true] {
+        let (mut p, unit, ctx, _a) = ordinary().await;
+        let mut entry = asked(&p)[0].clone();
+        entry.env.id = "console".into();
+        queue(&p, Some(&entry)).await;
+        give(&ctx, &changed(42)).await;
+        let mut a = prefix(&p, &ctx, 43).await;
+        let b = a.body["train_remaining"]["members"][0]
+            .as_object_mut()
+            .unwrap();
+        if recovered {
+            b.remove("request");
+        } else {
+            b.insert("request".into(), json!("console"));
+        }
+        queue(&p, None).await;
+        give(&ctx, &a).await;
+        let pending = saved(&ctx).await["train"].clone();
+        assert!(!pending.is_null());
+        let mut other = names(refusal(45, "unresolved", "BLOCKED", false), "other");
+        other.body["main"] = json!(PREFIX);
+        for m in [
+            names(status(44, LATER), "console"),
+            other,
+            changed(46),
+            a.clone(),
+        ] {
+            give(&ctx, &m).await;
+            assert_eq!(saved(&ctx).await["train"], pending);
+            assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+        }
+        assert_eq!(published(&ctx).await, PREFIX);
+        give(&ctx, &second(47)).await;
+        give(&ctx, &names(status(48, MAIN), "other")).await;
+        give(&ctx, &a).await;
+        assert_eq!(published(&ctx).await, MAIN);
+        assert!(saved(&ctx).await.get("train").is_none());
+        assert_eq!(decisions(&p, "landed").len(), 2);
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_entry_is_free_to_route_before_or_after_the_first_member() {
+    for before in [false, true] {
+        let (mut p, unit, ctx, _a) = ordinary().await;
+        let a = prefix(&p, &ctx, 43).await;
+        let mut other = asked(&p)[0].clone();
+        other.env.id = "replacement".into();
+        if !before {
+            give(&ctx, &a).await;
+            assert_eq!(asks(&p).len(), 1);
+        }
+        queue(&p, Some(&other)).await;
+        give(&ctx, &a).await;
+        give(&ctx, &changed(44)).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn neither_a_new_head_nor_a_return_is_part_of_the_saved_push() {
+    for delayed in [false, true] {
+        for returns in [false, true] {
+            let (mut p, unit, ctx, _a) = ordinary().await;
+            labels(&p, &ctx, 42, "demo", 12, "sensitive").await;
+            let a = prefix(&p, &ctx, if delayed { 51 } else { 43 }).await;
+            if !delayed {
+                give(&ctx, &a).await;
+                assert_eq!(asks(&p).len(), 1);
+            }
+            let head = if returns {
+                give(&ctx, &regressions::sync(44, NEXT, 77)).await;
+                give(&ctx, &regressions::sync(45, HEAD, 78)).await;
+                give(&ctx, &a).await;
+                for m in [
+                    pr(52, "read", HEAD, None),
+                    pr(53, "unlabelled", HEAD, None),
+                    ready(54, HEAD, Some(40)),
+                ] {
+                    give(&ctx, &m).await;
+                }
+                HEAD
+            } else {
+                push(&ctx, 44).await;
+                give(&ctx, &a).await;
+                NEXT
+            };
+            assert_eq!(asks(&p).len(), 2, "delayed={delayed} returns={returns}");
+            assert_eq!(on(&asks(&p)[1]).2.as_deref(), Some(head));
+            keeps_contracts(&mut p, &unit);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_suffix_needs_the_same_stream_and_continuous_coverage() {
+    for gap in [true, false] {
+        let (mut p, unit, ctx, _a) = ordinary().await;
+        let mut a = prefix(&p, &ctx, 45).await;
+        if gap {
+            p.hub.remove(&Place::new("EVT", 43));
+        } else {
+            a.body["train_remaining"]["created"] = json!("2001-01-01T00:00:00Z");
+        }
+        give(&ctx, &a).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_contradictory_train_is_refused_before_saving_main_or_ending_a_task() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let a = prefix(&p, &ctx, 43).await;
+    let prior = saved(&ctx).await;
+    for (field, value) in [
+        ("pr", json!(41)),
+        ("issue", json!(99)),
+        ("head", json!("0".repeat(40))),
+        ("merge_commit", json!(MAIN)),
+    ] {
+        let mut bad = a.clone();
+        bad.body["train_remaining"]["members"][0][field] = value;
+        assert!(
+            matches!(lands().handle(&ctx, &bad).await, Handled::Refused(_)),
+            "{field}"
+        );
+    }
+    for fault in ["empty", "after", "owner", "repeated", "merge"] {
+        let mut bad = a.clone();
+        let suffix = &mut bad.body["train_remaining"];
+        match fault {
+            "empty" => suffix["members"] = json!([]),
+            "after" => suffix["after"] = json!(43),
+            "owner" => bad.body["mark"] = json!("owner"),
+            _ => {
+                let mut duplicate = suffix["members"][0].clone();
+                if fault == "merge" {
+                    duplicate["pr"] = json!(42)
+                } else {
+                    duplicate["merge_commit"] = json!(MAIN)
+                }
+                suffix["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, duplicate);
+            }
+        }
+        assert!(
+            matches!(lands().handle(&ctx, &bad).await, Handled::Refused(_)),
+            "{fault}"
+        );
+    }
+    assert_eq!(saved(&ctx).await, prior);
+    assert!(decisions(&p, "landed").is_empty());
+    give(&ctx, &a).await;
+    let pending = saved(&ctx).await;
+    let mut wrong = second(44);
+    wrong.body["merge"]["previous_main"] = json!(MAIN);
+    assert!(matches!(
+        lands().handle(&ctx, &wrong).await,
+        Handled::Refused(_)
+    ));
+    assert_eq!(saved(&ctx).await, pending);
+    assert_eq!(decisions(&p, "landed").len(), 1);
+    give(&ctx, &second(45)).await;
+    assert_eq!(decisions(&p, "landed").len(), 2);
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn each_suffix_agrees_with_the_first_even_after_a_cut_before_closure() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let mut a = prefix(&p, &ctx, 43).await;
+    let mid = "e".repeat(40);
+    let mut b = second(45);
+    b.env.about.as_mut().unwrap().pr = Some(42);
+    b.env.about.as_mut().unwrap().issue = Some(14);
+    b.body["merge"]["merge_commit"] = json!(mid);
+    b.body["train_remaining"] = a.body["train_remaining"].clone();
+    a.body["train_remaining"]["members"]
+        .as_array_mut()
+        .unwrap()
+        .insert(
+            0,
+            json!({"pr":42,"issue":14,"head":HEAD,"merge_commit":mid}),
+        );
+    p.hub.cut("doc.coordinator.pool", 0);
+    assert!(matches!(lands().handle(&ctx, &a).await, Handled::Stuck(_)));
+    assert_eq!(published(&ctx).await, LATER);
+    assert!(saved(&ctx).await["train"].is_object());
+    give(&ctx, &a).await;
+    let mut conflict = b.clone();
+    conflict.body["train_remaining"]["members"][0]["request"] = json!("other");
+    assert!(matches!(
+        lands().handle(&ctx, &conflict).await,
+        Handled::Refused(_)
+    ));
+    let mut c = second(47);
+    c.body["merge"]["previous_main"] = json!(mid);
+    for event in [changed(44), b.clone(), a.clone(), changed(46), c, b, a] {
+        give(&ctx, &event).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    }
+    assert!(saved(&ctx).await.get("train").is_none());
+    let ended: Vec<_> = decisions(&p, "landed").iter().map(|m| on(m).0).collect();
+    assert_eq!(ended, [Some(13), Some(14), Some(12)]);
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn recovery_cannot_bind_a_replacement_seen_after_the_mark() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let mut a = prefix(&p, &ctx, 45).await;
+    a.body["train_remaining"]["members"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("request");
+    let mut other = asked(&p)[0].clone();
+    other.env.id = "after-mark".into();
+    queue(&p, Some(&other)).await;
+    give(&ctx, &changed(44)).await;
+    queue(&p, None).await;
+    give(&ctx, &a).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_brought_pr_can_share_the_merge_without_consuming_the_member() {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let a = prefix(&p, &ctx, 43).await;
+    give(&ctx, &a).await;
+    let mut brought = second(44);
+    let about = brought.env.about.as_mut().unwrap();
+    about.pr = Some(42);
+    about.issue = Some(14);
+    about.head = Some("d".repeat(40));
+    let pending = saved(&ctx).await["train"].clone();
+    give(&ctx, &brought).await;
+    give(&ctx, &changed(45)).await;
+    assert_eq!(saved(&ctx).await["train"], pending);
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    give(&ctx, &second(46)).await;
+    let ended: Vec<_> = decisions(&p, "landed").iter().map(|m| on(m).0).collect();
+    assert_eq!(ended, [Some(13), Some(14), Some(12)]);
+    assert!(saved(&ctx).await.get("train").is_none());
     keeps_contracts(&mut p, &unit);
 }

@@ -38,6 +38,10 @@ pub(super) struct Land {
     // The request that made the lander's entry, once that is seen. An ask
     // for a listed head changes the entry and keeps its first request.
     entry: Option<String>,
+    // First observation of an adopted entry. A recovered train can lack
+    // request IDs, so a later replacement cannot stand for the old ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adopted: Option<u64>,
     // The entry of the step before, which the lander's refusal ended.
     prior: Option<String>,
     // Evidence through this place did not give the lander its review.
@@ -151,6 +155,23 @@ impl Asked {
 }
 
 impl Land {
+    pub(super) fn train_entry(
+        &self,
+        now: &Visit,
+        after: u64,
+        proved: Option<&str>,
+    ) -> Option<&str> {
+        if !self.covers(now) || !self.open() || self.visit > after || self.trigger > after {
+            return None;
+        }
+        let entry = self.entry.as_ref().unwrap_or(&self.request);
+        match proved {
+            Some(id) if id != entry => None,
+            None if entry != &self.request && self.adopted.is_none_or(|at| at > after) => None,
+            _ => Some(entry),
+        }
+    }
+
     fn open(&self) -> bool {
         matches!(self.state, Standing::Asking | Standing::Queued)
     }
@@ -665,7 +686,13 @@ impl Handling<'_> {
     /// answer alone. A dropped step is followed too: a request of ours that
     /// was on its way at the drop can still make an entry (#3384), and so can
     /// the operator. True if the row changed.
-    pub(super) fn follow(&self, row: &mut Row, now: &Visit, listed: Option<Entry>) -> bool {
+    pub(super) fn follow(
+        &self,
+        row: &mut Row,
+        now: &Visit,
+        listed: Option<Entry>,
+        trigger: u64,
+    ) -> bool {
         let issue = row.task.issue;
         let Some(land) = row.routing.land.as_mut().filter(|l| {
             l.covers(now) && !matches!(l.state, Standing::Landed(_) | Standing::Closed(_))
@@ -691,7 +718,7 @@ impl Handling<'_> {
         match listed {
             Some(e) if e.live(&row.refusals, now, &drops) => {
                 if land.other(&e.request) {
-                    land.adopt(e.request, &row.refusals);
+                    land.adopt(e.request, &row.refusals, trigger);
                     changed = true;
                 }
             }
@@ -741,6 +768,7 @@ impl Handling<'_> {
             supersedes,
             request: new_id(),
             entry: None,
+            adopted: None,
             prior: same
                 .filter(|l| matches!(l.state, Standing::Refused(_)))
                 .map(|l| l.entry.clone().unwrap_or_else(|| l.request.clone())),
@@ -915,7 +943,7 @@ impl Handling<'_> {
                 };
                 let mut changed = false;
                 if let Some(entry) = entry {
-                    changed = land.adopt(entry.clone(), &j.row.refusals);
+                    changed = land.adopt(entry.clone(), &j.row.refusals, trigger);
                     if let Some(r) = j.row.refusals.ended(&now, &entry) {
                         land.end(r);
                         changed = true;
@@ -1025,14 +1053,15 @@ impl Land {
             });
         }
         self.other(&e.request)
-            .then(|| self.adopt(e.request.clone(), said))
+            .then(|| self.adopt(e.request.clone(), said, trigger))
     }
 
     /// The step stands in this entry of the lander's queue. True if a status
     /// that came before says something new of the review.
-    fn adopt(&mut self, request: String, said: &Refusals) -> bool {
+    fn adopt(&mut self, request: String, said: &Refusals, trigger: u64) -> bool {
         let said = said.heard(&request);
         if !self.names(Some(&request)) {
+            self.adopted = Some(trigger);
             // What was said of the entry before is not of this one.
             self.status = (0, None);
             self.missing = None;

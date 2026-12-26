@@ -712,6 +712,14 @@ main. Each landed event ends its own task and records the shared
 `resulting_main`. Even a late rules landing that names a newer main offers
 the freed place to reviews waiting for room in the same repository.
 
+On a confirmed train, each nonfinal event carries the remaining members
+in landing order (#6065). Coordinator saves them with the tip before routing.
+Only a matching task, PR, head, visit and original entry defer a new review
+or land ask. It checks the pre-push EVT stream and coverage on each use.
+A restart preserves those bindings. Each member closes on its own event.
+Unlisted tasks can route immediately, including when a brought merge names
+a later main and carries no list.
+
 ### A seat's state that comes again
 
 A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so
