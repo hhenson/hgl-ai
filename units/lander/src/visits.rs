@@ -153,6 +153,10 @@ impl Visits {
         Ok(self.hub.stream_state(PULLS).await?)
     }
 
+    pub(crate) fn same_visit(&self, pr: u64, visit: &str) -> bool {
+        self.seen.get(&pr).is_some_and(|s| s.visit == visit)
+    }
+
     /// Whether the receiver was asked since this place of `evt` told of the
     /// head.
     pub fn knows(&self, pr: u64, told: u64, evt: &StreamState) -> bool {
@@ -201,6 +205,14 @@ impl Visits {
         seen.insert(pr, new);
         self.save(seen).await?;
         Ok(after)
+    }
+
+    /// The EVT place after which evidence counts for `pr`'s noted visit, if `made` matches.
+    pub fn after(&self, pr: u64, made: Time) -> Option<u64> {
+        self.seen
+            .get(&pr)
+            .filter(|s| s.made == made)
+            .map(|s| s.after)
     }
 
     /// The first EVT place that is proved to be of the noted visit. The lander

@@ -297,6 +297,7 @@ mod tests {
             platform: "linux-x86_64".into(),
             main: "a".repeat(40),
             on: on.iter().map(|s| s.to_string()).collect(),
+            pending: false,
         }
     }
 

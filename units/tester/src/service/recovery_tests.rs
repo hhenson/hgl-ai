@@ -16,6 +16,33 @@ impl Worker {
     }
 }
 
+// Keep the player's complete rights table and only the contract examples read below.
+fn recovery_examples() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+    for (name, data) in files {
+        if name.ends_with("/hub.toml")
+            || matches!(
+                *name,
+                "tester/doc.tester.run.v1.schema.json"
+                    | "tester/doc.tester.run.v1.examples/ok/ready-from-built.json"
+                    | "coordinator/evt.coordinator.decision.v2.schema.json"
+                    | "coordinator/evt.coordinator.decision.v2.examples/ok/assign.json"
+                    | "tester/req.tester.log.v1.schema.json"
+                    | "tester/req.tester.log.v1.examples/ok/step.json"
+            )
+        {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+    }
+    for unit in ["builder", "tester"] {
+        Examples::per_host(dir.path(), unit, false);
+    }
+    dir
+}
+
 fn worker(root: &Path) -> Worker {
     let cfg = serde_json::from_value(json!({
         "host":"test-a", "root":root
@@ -26,8 +53,8 @@ fn worker(root: &Path) -> Worker {
 
 #[tokio::test]
 async fn denied_watch_before_commit_keeps_reading_the_run() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = crate::cut::Cut::new(p.connect("tester"));
     let name = key("20261218-181501-123456");
     h.deny_watches(&name);
@@ -48,8 +75,8 @@ async fn denied_watch_before_commit_keeps_reading_the_run() {
 
 #[tokio::test]
 async fn released_queue_permit_resumes_create_before_the_next_read() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = crate::cut::Cut::new(p.connect("tester"));
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path());
@@ -72,8 +99,8 @@ async fn released_queue_permit_resumes_create_before_the_next_read() {
 
 #[tokio::test]
 async fn invalid_binding_stops_recovery_after_a_transient_read() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = crate::cut::Cut::new(p.connect("tester"));
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path());
@@ -150,8 +177,8 @@ async fn check_lost_cap_result(block_rotation: bool) {
         exec::{Workspace, local::Local},
     };
     use std::os::unix::fs::PermissionsExt;
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path());
@@ -247,9 +274,9 @@ fi
 
 #[tokio::test]
 async fn closure_wins_over_saved_pass_on_restart_and_background_retry() {
-    let examples = Examples::new();
+    let examples = recovery_examples();
     for restart in [true, false] {
-        let p = Player::new(&examples.roots()).unwrap();
+        let p = Player::new(&[examples.path().to_owned()]).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
         let w = worker(root.path());
@@ -288,7 +315,7 @@ async fn closure_wins_over_saved_pass_on_restart_and_background_retry() {
 
 #[tokio::test]
 async fn restart_ends_a_run_whose_saved_summary_is_unreadable() {
-    let examples = Examples::new();
+    let examples = recovery_examples();
     let unknown = br#"{"status":"password=fixture"}"#;
     for saved in [
         Some(&b""[..]),
@@ -296,7 +323,7 @@ async fn restart_ends_a_run_whose_saved_summary_is_unreadable() {
         Some(&unknown[..]),
         None,
     ] {
-        let p = Player::new(&examples.roots()).unwrap();
+        let p = Player::new(&[examples.path().to_owned()]).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
         let (run, summary) = running(&p, h.as_ref()).await;
@@ -323,14 +350,14 @@ async fn restart_ends_a_run_whose_saved_summary_is_unreadable() {
 /// its index. A host that lost power can leave the index without its data.
 #[tokio::test]
 async fn a_run_interrupted_after_taking_ends_at_restart_and_loses_its_output_at_closure() {
-    let examples = Examples::new();
+    let examples = recovery_examples();
     for (taken, index_left) in [
         (false, None),
         (true, None),
         (true, Some(false)),
         (true, Some(true)),
     ] {
-        let p = Player::new(&examples.roots()).unwrap();
+        let p = Player::new(&[examples.path().to_owned()]).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
         let (run, _) = running(&p, h.as_ref()).await;
@@ -360,8 +387,8 @@ async fn a_run_interrupted_after_taking_ends_at_restart_and_loses_its_output_at_
 
 #[tokio::test]
 async fn a_started_run_that_did_not_run_ends_once_across_recovery() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let (run, _) = running(&p, h.as_ref()).await;
@@ -379,8 +406,8 @@ async fn a_started_run_that_did_not_run_ends_once_across_recovery() {
 
 #[tokio::test]
 async fn a_retry_whose_result_is_owed_names_both_earlier_runs_after_a_restart() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let (run, _) = running(&p, h.as_ref()).await;
@@ -412,8 +439,8 @@ async fn a_retry_whose_result_is_owed_names_both_earlier_runs_after_a_restart() 
 /// place only.
 #[tokio::test]
 async fn a_recipe_that_does_not_parse_is_told_by_its_place_only() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let (run, _) = running(&p, h.as_ref()).await;
@@ -472,8 +499,8 @@ async fn task_cleanup_removes_read_only_output_before_replaying_gone() {
         fs,
         os::unix::fs::{PermissionsExt, symlink},
     };
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let (run, summary) = running(&p, h.as_ref()).await;
@@ -512,8 +539,8 @@ async fn task_cleanup_removes_read_only_output_before_replaying_gone() {
 
 #[tokio::test]
 async fn an_outcome_that_lost_the_race_publishes_the_one_that_won() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path());
@@ -536,8 +563,8 @@ async fn an_outcome_that_lost_the_race_publishes_the_one_that_won() {
 
 #[tokio::test]
 async fn closure_converges_with_publication_and_answers_logs_from_its_tombstone() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path());
@@ -592,8 +619,8 @@ async fn closure_converges_with_publication_and_answers_logs_from_its_tombstone(
 /// hgl-ai#3206: the closure stopped with a part of the output removed.
 #[tokio::test]
 async fn a_log_that_a_closure_removed_in_part_is_gone_and_a_wrong_request_is_still_told() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path());
@@ -676,8 +703,8 @@ fn planned_for(run: &mut Value, purpose: &str) {
 
 #[tokio::test]
 async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path());
@@ -735,8 +762,8 @@ async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
 /// request for the same artifact on its own issue.)
 #[tokio::test]
 async fn shared_runs_start_on_no_issue() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let h = p.connect("tester");
     let (own, _) = running(&p, h.as_ref()).await;
     for (n, purpose, issue) in [
@@ -773,7 +800,7 @@ async fn shared_runs_start_on_no_issue() {
 /// hgl-ai#3196: the reasons of the steps carried the path of a log to every reader.
 #[tokio::test]
 async fn a_step_log_that_cannot_be_made_is_told_without_its_path() {
-    let examples = Examples::new();
+    let examples = recovery_examples();
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().canonicalize().unwrap().join("tester root");
     let link = dir.path().join("link");
@@ -783,7 +810,7 @@ async fn a_step_log_that_cannot_be_made_is_told_without_its_path() {
         (BuildStatus::NotRun, StepStatus::NotRun),
         (BuildStatus::Fail, StepStatus::Fail),
     ] {
-        let p = Player::new(&examples.roots()).unwrap();
+        let p = Player::new(&[examples.path().to_owned()]).unwrap();
         let h = p.connect("tester");
         let (run, mut summary) = running(&p, h.as_ref()).await;
         let id = field(&run, "id").unwrap();
@@ -835,8 +862,8 @@ async fn a_step_log_that_cannot_be_made_is_told_without_its_path() {
 /// hgl-ai#3196: no prune finds the lock file of a run whose directory is gone.
 #[tokio::test]
 async fn a_start_removes_the_lock_files_that_nobody_holds() {
-    let examples = Examples::new();
-    let p = Player::new(&examples.roots()).unwrap();
+    let examples = recovery_examples();
+    let p = Player::new(&[examples.path().to_owned()]).unwrap();
     let root = tempfile::tempdir().unwrap();
     let (left, held) = ("20261218-172233-9c04ee", "20261218-172234-9c04ee");
     let other = crate::live::Live::new(&root.path().join("logs"));

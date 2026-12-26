@@ -44,10 +44,11 @@ needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `[builder.waits]` sets the builder's waits, each a duration such as `30s`
 or `2m`. A running builder reads the table again, so a change needs no
 restart. A bad table is refused as a whole and the last good one stays in
-force, also over a restart. `builder waits [--host HOST]` prints what is
-in force on a builder (`doc.builder.waits.<host>`), the `owner` epoch of
-the start that wrote it, and why its table was refused. A refusal names
-the key and never its value.
+force, also over a restart. `builder waits [--host HOST]` prints a
+human-readable summary of what is in force on a builder
+(`doc.builder.waits.<host>`), the `owner` epoch of the start that wrote
+it, and why its table was refused, or the full JSON document with
+`--json`. A refusal names the key and never its value.
 
 | Key | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -177,18 +178,47 @@ Otherwise first make sure that the command is gone, then settle the record
 (see [Past a stall](#past-a-stall)).
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
+Set `jobs = 12` on a recipe step to run it with twelve jobs. A step starts with
+that count as soon as a slot and its memory are free. No count and
+no reading of processors holds it back: the operating system shares
+them among all that runs. Readings of the load are for the choice of a host and
+for the reports. If the work backs up, change the slots or the counts. The host
+rejects a request above its processor count before running any recipe step.
+Older recipes can still use `min_jobs` with their memory estimate. Its value
+becomes the exact count. Use only one spelling. Remove `step_min_jobs` from
+host files and live rules. The builder ignores it. Upgrade all recipe readers
+to schema 10 before switching recipes to `jobs`.
+
+The host's `jobs_by_step` map overrides the recipe by step name. Otherwise
+`step_jobs` supplies the count for steps without one. Its built-in default is
+two, or one on a single processor or with a one-job memory budget. An explicit
+count must fit. To replace the map for a host while the service runs, use
+
+    hgl-ai rules set builder.jobs_by_step.HOST '{"test":12,"fmt":1}' --reason TEXT
+
+Use a positive count that fits the host. With `memory_per_job_mib`, the
+count times that estimate must fit `job_budget_mib` or, if absent, the step's
+memory cap. Host settings accept 1 to 1024. `builder resources` shows the
+active default and overrides. Waiting steps use the new settings. Running
+steps keep their original counts. `build status` shows the wait and the
+jobs held by each run and step at the last check, including other builds
+in the pool. Lanes without a step pool resolve counts at
+recipe preparation. An SSH lane reads the processor count on its remote.
+
 For local step admission set `resources.concurrency`, the builds at a time.
 Each figure of the admission rules is a setting, named as in v2 (whose
 `step_memory_gib` is `step_pool_gib` here). 0 switches its rule off, except for
-the three times in milliseconds, which are never off.
+the times in milliseconds and the positive job count.
 
 | Figure | Default | Rule |
 | --- | --- | --- |
 | `step_pool_gib` | 0 | The pool's size, at most what the reserve leaves. |
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | Memory the host keeps outside the pool. |
-| `step_backfill_seconds` | 120 | How long smaller requests may pass a waiting one. 0: always. |
-| `step_small_mib` | 1024 | A step that asks at most this with its least jobs may pass it after that too, while it does not fit. It then gets no more jobs than fit in this. |
-| `step_small_total_mib` | 4096 | What the steps that passed one this way hold together, over both builders in a handover. 0: none passes. |
+| `step_idle_wait_seconds` | 1800 | How long the first step may wait solely for available memory in an idle Linux pool. |
+| `step_idle_min_percent` | 50 | Percentage that must be free for a job estimate equal to the whole pool to start alone. |
+| `step_backfill_seconds` | 120 | Backfill window for legacy requests. |
+| `step_small_mib` | 1024 | Size limit for passing an earlier step that waits for memory. |
+| `step_small_total_mib` | 4096 | Combined limit for that. After twice `step_backfill_seconds` nothing passes the waiting step. |
 | `step_growth_percent` | 25 | Linux: the pool and `MemAvailable` each hold back this share of the growth still expected of all running steps. |
 | `step_growth_largest_percent` | 100 | The least held back, as a share of the largest growth of one step. |
 | `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it reserves, in percent of the peak. |
@@ -196,7 +226,7 @@ the three times in milliseconds, which are never off.
 | `step_unmeasured_gib` | 32 | What a step without a measured run reserves if its recipe sets no `memcap_gb`: 1 to 32. |
 | `step_peak_runs` | 10 | The measured runs that count as recent, at most 1000. A very high peak drops out after that many. 0: each step reserves as before its first run. |
 | `step_peaks_kept` | 50 | The measured runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
-| `step_min_jobs` | 2 | The least jobs of a step whose recipe sets no `min_jobs`. |
+| `step_jobs` | 2 | Default processor count for a step. |
 | `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
@@ -220,11 +250,16 @@ purpose on this host, passed or failed. A step that was stopped does not count.
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead.
 - A peak counts with the jobs of its run: with that estimate, each job that a step gets
-  beyond those of a measured run adds it to that run's figure (hgl-ai#4461). It gets no
-  more jobs than fit in what is free.
+  beyond those of a measured run adds it to that run's figure (hgl-ai#4461). The step waits
+  for that reservation.
 - A step whose peak is above the pool reserves the whole pool. On Linux with
   `step_pool_gib` 0 that much is never free, so such a step starts with what is free
-  once no other step runs in either builder of a handover (#4491).
+  once no other step runs in either builder of a handover (#4491). A job
+  estimate equal to the whole pool can also start alone if at least
+  `step_idle_min_percent` is free. It reserves the full pool and all its
+  jobs. Smaller estimates must fit in full. If an idle pool remains short
+  of memory for `step_idle_wait_seconds`, the request ends as not-run and
+  releases its place in both builders.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
@@ -256,7 +291,11 @@ The host file's `resources` holds the figures at the start. It is install's,
 so only the owner changes it. The owner's channels and the operator change a
 figure while the builder runs, with one command:
 
-    hgl-ai rules set builder.step_backfill_seconds.HOST 60 --reason TEXT
+    hgl-ai rules set builder.step_jobs.HOST 2 --reason TEXT
+
+Check every step budget before raising that default. For example, the
+compiler's `fmt` has a 256 MiB budget at 128 MiB per job and can take at
+most two. Give it a separate override if the host default is higher.
 
 `null` in place of the value brings the host file's figure back, and `hgl-ai
 rules revert` undoes a change. The builder follows `doc.rules.rules` and
@@ -289,21 +328,18 @@ A start reads the peaks from the hub's records of this host's builds. The builde
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover
 loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
-process ends. Their waiting steps form one line, by the time each joined, with
-gates first (see below): an earlier step that fits goes before a small step
-that would pass a protected request, in either process. What an earlier step
-asks for follows from the peaks and the figures at the time of each check.
+process ends. Waits for memory share one line across handover.
 
-While the first ready step of a running build waits for memory, the build's
-`status.json` in its log directory has `admission`: the step, what holds it
-(`memory-pool`, `mem-available`, `backfill`, or `paused` during a handover
-or after a failed check), what it asks for and the pool's figures. A figure that was
-not measured is left out. The builder logs the same as one `waiting:` line.
-Both change only when the step or the reason changes or a figure moves by
-`step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
+While a ready step waits, the build's `status.json` records the first such
+step under `admission`. It includes the requested `jobs`, the reason
+(`memory-pool`, `mem-available`, `backfill` or `paused`) and the measured
+pool figures. The `other_jobs`
+map lists the counts for additional waiting steps by name. The builder logs
+the first wait. A change to the requests or the reason
+updates the report. Memory and idle-core readings use the thresholds
+`step_wait_report_gib` and `step_wait_report_cores`. An SDK installation that
 waits for memory before the first step shows the same, as the step
-`SDK installation`. `build status` reads the hub's record, which has no live
-step state, so it does not show the wait.
+`SDK installation`. `build status` reads the wait from the hub.
 
 ## Gates go first
 
@@ -311,10 +347,7 @@ A build gets its checkout and its place on the host together, so a waiting build
 neither. The next free place goes to the first waiting build whose checkout is free: a
 build with purpose `gate` before those with purpose `iterate`, `custom` or `ready`
 (#3139), and else in the order asked. A gate whose checkout is in use changes the order
-of no other build. The steps of a gate go before theirs in the pool in the same way, over
-both builders of a handover, but not before a step that has waited for
-`step_backfill_seconds`. Gates keep the order in which they were asked, and a gate passes
-no `artifact` or `release` build. No running build is stopped for one.
+of no other build. This priority applies to checkout placement.
 
 ## What a pending record states
 
@@ -624,8 +657,10 @@ plan is a change of this unit, and is in force once it has landed.
 
 A plan leaves out nothing: `left_out`, `[release]`, `on` and `paths` are refused,
 as are links, a file without a step for this platform, and a name of another unit
-or repository. A step may not name a tracked file of the candidate that is not in
-the plan. A gate or Ready build by a plan takes no `steps`, and there is no
+or repository. `recipe activate` installs a plan on every builder host without the
+checks for this platform, so another host can pass a request on; a build still
+requires this platform. A step may not name a tracked file of the candidate that is
+not in the plan. A gate or Ready build by a plan takes no `steps`, and there is no
 artifact by one.
 
 The work key has the recipe, as ever, and the tree id of the plan's directory: a
@@ -655,16 +690,22 @@ file of main.
 
 A step with `HGL_AI_REQUIRES_BASE` in its env receives the job's
 prepared base as `HGL_AI_BASE_SHA`, or `none` without one. The recipe
-and caller cannot set that variable. An implicit iteration with no base
-skips a strict step (any other value). Placement ignores that step's
-SDKs and tools, and does not pick a host where nothing else would run.
-Such a build has not run in full. A `fallback` step still runs its own
-comparison. Ready, gates, reruns and explicit or full steps run both. A
-marked recipe adds the base to the work and admission identity. Without
-a base, a fallback may read a ref that moves while it runs, so the job
+and caller cannot set that variable. A gate prepares its requested
+base, and Ready prepares the commit it compares against (the merge base
+of its head and `main`, recorded in `base`). Without a comparison base,
+a strict step (any value other than `fallback`) is skipped with that
+reason and the build is not red; a `fallback` step still runs its own
+comparison. On an implicit iteration with no base, placement ignores
+the strict step's SDKs and tools, and does not pick a host where
+nothing else would run. Such a build has not run in full. A marked
+recipe adds the base to the work and admission identity. Without a
+base, a fallback may read a ref that moves while it runs, so the job
 shares and replays no result. Its Ready result answers a gate only when
-the Ready job had a prepared base, and only for that exact base. Ready
-keys carry a policy version, so older passes answer no gate (#2913).
+the Ready job had a prepared base, and only for that exact base
+(#5687). Ready keys carry a policy version (`ready.v4`), so passes from
+before that policy answer no gate (#2913); unmarked recipes keep their
+existing keys, while older marked Ready jobs had no prepared base and
+therefore stored no Ready key.
 
 ## The steps of a whole repository
 
@@ -923,7 +964,13 @@ its record (about 300 KB) loses their names when the task ends and the files go.
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
 checks and tree programs are fixtures. On Linux some tests build
-`units/cap` from this tree and run under it. One test needs live JetStream.
+`units/cap` from this tree and run under it. One of them, the dependency fetch, runs on
+macOS too. In a builder step there, which is under a Seatbelt profile already, it only
+checks that cap refuses a second one (hgl-ai#5198). GitHub's macOS `test` job in
+`.github/workflows/ci.yml` runs it whole outside any profile (hgl-ai#5212). By hand on a
+Mac, outside any profile, in `units/builder`:
+`cargo test --locked --features integration --lib real_cap_`.
+One test needs live JetStream.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
 and cleanup. No per-host layout is enabled by these tests.

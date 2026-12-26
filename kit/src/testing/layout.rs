@@ -58,7 +58,8 @@ pub const MAX_PAYLOAD: &str = "4MB";
 /// How long an event and a note are kept (v2's `NOTES_MAX_AGE`). A request has no age:
 /// it is kept until its unit has taken it (hgl-ai#2384).
 pub const MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
-/// A message published again with its id in this time is stored once (PROTO-9).
+/// A message published again with its id in this time is stored once (PROTO-9). Set here for
+/// both hubs: the hub in memory keeps to it by its clock.
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(86_400);
 /// The readers of replies, created only with a filter, which each identity's own
 /// permission narrows to its replies ([`Layout::publish_allow`]).

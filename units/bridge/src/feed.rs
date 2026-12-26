@@ -18,6 +18,8 @@ pub(super) struct Feed {
     /// The first and the last place of each stretch whose events are not known: the hub
     /// holds them no longer, or the kit cannot read them.
     pub gaps: Vec<(u64, u64)>,
+    /// Those of them that the hub holds, and the kit cannot read.
+    pub unread: Vec<u64>,
 }
 
 impl Feed {
@@ -44,6 +46,7 @@ pub(super) async fn read(hub: &dyn Hub, filters: &[String]) -> kit::hub::Result<
         let part = part?;
         all.events.extend(part.events);
         all.gaps.extend(part.gaps);
+        all.unread.extend(part.unread);
     }
     Ok(all)
 }
@@ -69,6 +72,7 @@ async fn stretch(
             EventStep::Unread(message) => {
                 at = message.place;
                 found.gaps.push((at.seq, at.seq));
+                found.unread.push(at.seq);
             }
             EventStep::Event(message) => {
                 at = message.place.clone();

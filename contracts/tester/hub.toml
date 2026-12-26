@@ -28,3 +28,7 @@ note = "the coordinator by rule; deploy for a run it waits for; owner by the tab
 [[request]]
 name = "req.tester.log"
 senders = ["bridge", "operator"]
+
+[[request]]
+name = "req.tester.cancel"
+senders = ["lander"]

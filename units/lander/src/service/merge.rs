@@ -161,8 +161,8 @@ impl Lander {
         })
     }
 
-    /// The settings do not allow this request now, for this reason. What it did before
-    /// that is its answer all the same.
+    /// This request cannot be done now, for this reason: the settings do not allow it, or
+    /// there is no Git workspace. What it did before that is its answer all the same.
     async fn barred(
         &self,
         req: &Message,
@@ -180,12 +180,15 @@ impl Lander {
                 Ok(None) | Err(_) => Err(why),
             };
         }
-        match Journal::of_override(self.hub.as_ref(), repo, &req.env.id).await {
+        let hub = self.hub.as_ref();
+        // Before the override is looked for: a renewal can come between.
+        let unread = Journal::is_unread(hub, repo).await;
+        match Journal::of_override(hub, repo, &req.env.id).await {
             Ok(Some(Some(ended))) => answer(&ended).map(Some),
             // The repository's loop settles it.
             Ok(Some(None)) => Ok(None),
             Err(e) if lease_lost(&e) => Ok(None),
-            Ok(None) | Err(_) => Err(why),
+            Ok(None) | Err(_) => refused_unless(unread, why),
         }
     }
 
@@ -289,7 +292,11 @@ impl Lander {
         // In a workspace of its own: the repository's loop can be at work.
         let again = earlier.is_some();
         let mut lane = Lane::new(repo.to_owned());
-        lane.remotes = Some(self.own_remotes(repo, &s, earlier).await?);
+        lane.remotes = match self.own_remotes(repo, &s, earlier).await {
+            Ok(remotes) => Some(remotes),
+            // An earlier run can have landed it, or left its push open.
+            Err(e) => return self.barred(req, ov, e).await,
+        };
         // It can have landed before the lander stopped.
         if let Some(settled) = self.settled(&s, &lane, &named).await? {
             keep(held, lane, &settled);
@@ -359,7 +366,8 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         let open = match self.journal(&mut slot, repo, &s.figures).await {
             Ok(journal) => journal.outstanding(),
-            Err(e) if lease_lost(&e) => return Ok(Some(None)),
+            // It can have landed, also where the saved queue cannot be read.
+            Err(e) if unknown(&e) => return Ok(Some(None)),
             Err(e) => return Err(e),
         };
         // Only settling a push moves the mark. Else the loop's own stays good.

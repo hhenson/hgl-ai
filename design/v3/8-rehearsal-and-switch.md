@@ -24,7 +24,7 @@ v2 to v3. This page settles them. "v2" is the system that runs today.
 
 The units of v3 are built side by side and each is proven alone, against examples. The
 rehearsal is the one place where they run together (V11). It has to exist early. A
-mismatch between two units that shows only when all 26 are written costs weeks. One that
+mismatch between two units that shows only when all 27 are written costs weeks. One that
 shows on the night the second unit lands costs a day.
 
 ### What it is

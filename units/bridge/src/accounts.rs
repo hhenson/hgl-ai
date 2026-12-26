@@ -248,6 +248,9 @@ struct Seen {
     login: Login,
     /// It is of the bridge's own user, under whom `roles` runs a turn.
     own: bool,
+    /// Bumped when a per-login file is replaced (renewed), fencing out any
+    /// older in-flight reading from restoring stale figures.
+    generation: u64,
     /// The last report that the hub took.
     last: Option<(bool, String)>,
     /// The last reading that stands, whether or not the hub has it.
@@ -266,6 +269,27 @@ impl Shown {
             change(seen);
             self.1.notify_one();
         }
+    }
+
+    fn change_if(&self, name: &str, generation: u64, change: impl FnOnce(&mut Seen)) -> bool {
+        let mut map = self.0.lock().unwrap();
+        let Some(seen) = map.get_mut(name) else {
+            return false;
+        };
+        if seen.generation != generation {
+            return false;
+        }
+        change(seen);
+        self.1.notify_one();
+        true
+    }
+
+    fn is_current(&self, name: &str, generation: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_some_and(|seen| seen.generation == generation)
     }
 
     /// No turn can start under the login before its next reading: none stands, for a
@@ -405,6 +429,7 @@ impl Seen {
         Self {
             login: login.clone(),
             own,
+            generation: 0,
             last: None,
             found: None,
             ran_out: None,
@@ -627,9 +652,12 @@ impl Left<'_> {
 
 struct Following {
     login: Login,
+    stamp: Option<logins::Stamp>,
     pace: watch::Sender<Pace>,
     /// Counts the turns that ended under it.
     turns: watch::Sender<u64>,
+    /// Counts per-login file renewals (rewrites), which wake an immediate reading.
+    renewed: watch::Sender<u64>,
     task: AbortHandle,
 }
 
@@ -643,6 +671,13 @@ impl Drop for Following {
 #[derive(Default)]
 pub(super) struct Accounts {
     logins: BTreeMap<String, Following>,
+    /// Logins from `[bridge.logins]` of the host file (or test Options), before
+    /// `<data_dir>/logins/*.toml` files are overlaid.
+    base_logins: BTreeMap<String, Login>,
+    /// Stamps from the last read of `<data_dir>/logins/*.toml`.
+    stamps: BTreeMap<String, logins::Stamp>,
+    /// Live adaptor list checked by `req.bridge.health`.
+    programs: Option<program::Programs>,
     shown: Shown,
     /// What a bridge that leaves told last ([`tell`]).
     last: Value,
@@ -710,8 +745,35 @@ impl Accounts {
         }
     }
 
-    /// Follow the logins of the host file as it is now. Read at each beat, so
-    /// a login that install adds needs no restart, and no row of the rules.
+    pub fn set_base_logins(&mut self, logins: BTreeMap<String, Login>) {
+        self.base_logins = logins;
+    }
+
+    pub fn base_logins(&self) -> &BTreeMap<String, Login> {
+        &self.base_logins
+    }
+
+    pub fn set_stamps(&mut self, stamps: BTreeMap<String, logins::Stamp>) {
+        self.stamps = stamps;
+    }
+
+    pub fn stamps(&self) -> &BTreeMap<String, logins::Stamp> {
+        &self.stamps
+    }
+
+    pub fn set_programs(&mut self, programs: program::Programs) {
+        self.programs = Some(programs);
+    }
+
+    pub fn refresh_programs(&self, opts: &Options) {
+        if let Some(programs) = &self.programs {
+            programs.update(opts);
+        }
+    }
+
+    /// Follow the logins of the host file and `<data_dir>/logins/*.toml` as they
+    /// are now. Read at each beat, so a login that install adds, renews or removes
+    /// needs no restart, and no row of the rules.
     pub fn set(&mut self, bus: &Bus, opts: &Options, tuning: &Tuning, rules: &Value) {
         let own = own_user();
         self.follow(bus, &opts.logins, tuning, rules, |login| {
@@ -741,18 +803,34 @@ impl Accounts {
         seen.retain(|name, _| self.logins.contains_key(name));
         for (name, login) in logins {
             let pace = Pace::of(name, logins, tuning, rules);
-            if let Some(following) = self.logins.get(name) {
+            let stamp = self.stamps.get(name).cloned();
+            if let Some(following) = self.logins.get_mut(name) {
                 following.pace.send_if_modified(|was| {
                     let changed = *was != pace;
                     *was = pace;
                     changed
                 });
+                if following.stamp != stamp {
+                    following.stamp = stamp;
+                    // Invalidate standing figures for new admissions and fence out
+                    // any in-flight reading from before this renewal.
+                    let next_gen = if let Some(s) = seen.get_mut(name) {
+                        s.generation = s.generation.wrapping_add(1);
+                        s.found = None;
+                        s.fault = None;
+                        s.generation
+                    } else {
+                        0
+                    };
+                    following.renewed.send_replace(next_gen);
+                }
                 continue;
             }
             let own = own.as_deref() == Some(login.user.as_str());
             seen.insert(name.clone(), Seen::new(login, own));
             let (pace, paced) = watch::channel(pace);
             let (turns, turned) = watch::channel(0);
+            let (renewed, on_renew) = watch::channel(0);
             let reader = Reader {
                 bus: bus.clone(),
                 name: name.clone(),
@@ -760,11 +838,13 @@ impl Accounts {
                 adaptor: adaptor(login),
                 shown: self.shown.clone(),
             };
-            let task = tokio::spawn(reader.run(paced, turned)).abort_handle();
+            let task = tokio::spawn(reader.run(paced, turned, on_renew)).abort_handle();
             let following = Following {
                 login: login.clone(),
+                stamp,
                 pace,
                 turns,
+                renewed,
                 task,
             };
             self.logins.insert(name.clone(), following);
@@ -825,25 +905,57 @@ struct Reader {
 }
 
 impl Reader {
-    async fn run(self, mut pace: watch::Receiver<Pace>, mut turns: watch::Receiver<u64>) {
+    async fn run(
+        self,
+        mut pace: watch::Receiver<Pace>,
+        mut turns: watch::Receiver<u64>,
+        mut renewed: watch::Receiver<u64>,
+    ) {
         let clock = self.bus.hub.clock();
         loop {
-            // A turn that ends from here on asks for a later reading.
+            // A turn that ends or a renewal from here on asks for a later reading.
             turns.borrow_and_update();
+            let generation = *renewed.borrow_and_update();
             let now = pace.borrow_and_update().clone();
-            match self.read(&now, clock.as_ref()).await {
+            let outcome = tokio::select! {
+                biased;
+                changed = renewed.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                outcome = self.read(&now, clock.as_ref()) => outcome,
+            };
+            let current = match outcome {
                 Ok(Read::Report(body, text)) => {
-                    self.shown.change(&self.name, |s| {
+                    let applied = self.shown.change_if(&self.name, generation, |s| {
                         s.shared.clear();
                         s.found = Some(body.clone());
                     });
-                    self.publish(body, text, &now, clock.as_ref()).await;
+                    if applied {
+                        tokio::select! {
+                            biased;
+                            changed = renewed.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            () = self.publish(generation, body, text, &now, clock.as_ref()) => {}
+                        }
+                    }
+                    applied
                 }
-                Ok(Read::Shared) => self.shown.change(&self.name, |s| {
+                Ok(Read::Shared) => self.shown.change_if(&self.name, generation, |s| {
                     s.shared = now.beside.clone();
                     s.found = None;
                 }),
-                Err(fault) => self.fault(fault),
+                Err(fault) => self.fault_if(generation, fault),
+            };
+            if !current {
+                // Superseded by a newer renewal while this reading was in flight.
+                continue;
             }
             let ended = clock.now();
             let waits = self.shown.waits(&self.name);
@@ -852,11 +964,23 @@ impl Reader {
                 let soon = waits || next.beside != now.beside;
                 tokio::select! {
                     biased;
+                    changed = renewed.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
                     turned = turns.changed(), if !soon => {
                         if turned.is_err() {
                             return;
                         }
-                        clock.until(ended + next.least).await;
+                        tokio::select! {
+                            biased;
+                            changed = renewed.changed() => if changed.is_err() {
+                                return;
+                            },
+                            () = clock.until(ended + next.least) => {}
+                        }
                         break;
                     }
                     () = clock.until(ended + if soon { next.least } else { next.every }) => break,
@@ -868,15 +992,18 @@ impl Reader {
         }
     }
 
-    fn fault(&self, fault: Fault) {
-        tracing::warn!("login {}: {}", self.name, fault.why);
-        self.shown.change(&self.name, |s| {
+    fn fault_if(&self, generation: u64, fault: Fault) -> bool {
+        let applied = self.shown.change_if(&self.name, generation, |s| {
             s.shared.clear();
             if fault.wrong {
                 s.found = None;
             }
-            s.fault = Some(fault.why);
+            s.fault = Some(fault.why.clone());
         });
+        if applied {
+            tracing::warn!("login {}: {}", self.name, fault.why);
+        }
+        applied
     }
 
     async fn read(&self, pace: &Pace, clock: &dyn Clock) -> Result<Read, Fault> {
@@ -966,18 +1093,29 @@ impl Reader {
     }
 
     /// One event for one reading. One that the hub did not confirm goes again
-    /// under its id, with the times that it had.
-    async fn publish(&self, body: Value, text: String, pace: &Pace, clock: &dyn Clock) {
+    /// under its id, with the times that it had, unless a newer renewal
+    /// superseded this generation.
+    async fn publish(
+        &self,
+        generation: u64,
+        body: Value,
+        text: String,
+        pace: &Pace,
+        clock: &dyn Clock,
+    ) {
         let id = new_id();
         let signed_in = body["signed_in"] == true;
         loop {
+            if !self.shown.is_current(&self.name, generation) {
+                return;
+            }
             let sent = self
                 .bus
                 .publish_once("evt.bridge.account", 1, &id, &body)
                 .await;
             match sent {
                 Ok(()) => {
-                    self.shown.change(&self.name, |s| {
+                    self.shown.change_if(&self.name, generation, |s| {
                         s.last = Some((signed_in, text));
                         s.fault = None;
                     });
@@ -989,10 +1127,17 @@ impl Reader {
                         Some(HubError::Unreachable { .. })
                     ) =>
                 {
-                    self.fault("the hub has not confirmed the report".into());
+                    let why = "the hub has not confirmed the report".into();
+                    if !self.fault_if(generation, why) {
+                        return;
+                    }
                     clock.until(clock.now() + pace.least).await;
                 }
-                Err(_) => return self.fault("the hub or the contract refused the report".into()),
+                Err(_) => {
+                    let why = "the hub or the contract refused the report".into();
+                    self.fault_if(generation, why);
+                    return;
+                }
             }
         }
     }

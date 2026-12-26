@@ -817,6 +817,9 @@ test("each way of working has whom it is for, its thread and its earlier version
   // The archive can be one change behind the rules.
   const behind = model.ways({ "doc.rules.rules": { ways: {} } }, { short: past.short });
   assert.deepEqual(behind.gone.map((g) => [g.out, g.earlier.map((v) => v.text)]), [[null, ["Short: the decision first.", "Short."]]]);
+  // A removed line with an open draft or notice stays under Taken out without archive history.
+  const kept = model.ways({ "doc.rules.rules": { ways: { plain: line("Plain words.") } } }, undefined, ["short", "plain", "short"]);
+  assert.deepEqual(kept.gone, [{ id: "short", masked: false, out: null, earlier: [] }]);
   const most = Object.fromEntries(Array.from({ length: model.MOST_WAYS }, (_, i) => [`w${i}`, first]));
   assert.equal(model.ways({ "doc.rules.rules": { ways: most } }).full, true);
   assert.deepEqual(model.ways({}), { lines: [], gone: [], full: false });

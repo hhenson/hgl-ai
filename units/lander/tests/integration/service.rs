@@ -27,6 +27,7 @@ mod renew;
 mod repository;
 mod skip;
 mod unread;
+mod wide;
 
 pub(super) const LANDED: &str = "evt.lander.landed";
 pub(super) const REFUSED: &str = "evt.lander.refused";
@@ -161,6 +162,24 @@ pub(super) enum Work {
     Late(&'static str),
     /// The first target is as in `Late`, the second as in `Slow`.
     LateAndSlow(&'static str, &'static str),
+    /// First two requests for this unit are late; later retries record and emit a passing
+    /// build event without tests.
+    LateThenBuilt(&'static str),
+    /// First two requests for this unit are late; later retries record a queued build and
+    /// lose their replies.
+    LateThenLost(&'static str),
+    /// Requests for this unit receive no reply and record no build; other units pass.
+    SilentUnit(&'static str),
+    /// First unit receives no reply and records no build; second unit's first request records
+    /// as queued and does not end, while later requests pass.
+    SilentAndSlow(&'static str, &'static str),
+    /// First two requests for the first unit receive no reply and record no build; later
+    /// retries of the first unit and the second unit's first request record as queued and do
+    /// not end, while later requests for the second unit pass.
+    DelayedReply(&'static str, &'static str),
+    /// Holds this unit's requests (no reply, no record yet) until another unit's request
+    /// arrives, then finishes recording the held builds as queued after answering the other.
+    DelayedRecord(&'static str),
     /// Passes all but this target. Its build is recorded, no reply about it can be read,
     /// and it has no verdict. `true`: the build passes.
     Lost(&'static str, bool),
@@ -237,6 +256,18 @@ impl Fleet {
         let text = std::fs::read_to_string(&file)?;
         let text = text.split("[lander.figures]").next().unwrap();
         std::fs::write(&file, format!("{text}[lander.figures]\n{figures}\n"))?;
+        Ok(())
+    }
+
+    pub fn wide(&self, wide: &str) -> Result<()> {
+        let file = self.dir.path().join("host.toml");
+        let text = std::fs::read_to_string(&file)?;
+        let (head, figures) = match text.split_once("[lander.figures]") {
+            Some((head, tail)) => (head, format!("[lander.figures]{tail}")),
+            None => (text.as_str(), String::new()),
+        };
+        let head = head.split("[lander.wide]").next().unwrap();
+        std::fs::write(&file, format!("{head}[lander.wide]\n{wide}\n{figures}"))?;
         Ok(())
     }
 
@@ -456,6 +487,9 @@ async fn play_gate(
 ) -> Result<()> {
     let mut requests = builder.requests("builder").await?;
     let mut waiting = Vec::new();
+    let mut delayed: Vec<Message> = Vec::new();
+    let mut dropped = 0usize;
+    let mut slowed = false;
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
@@ -464,6 +498,33 @@ async fn play_gate(
             gates.push(m.clone());
             gates.len()
         };
+        if matches!(
+            work,
+            Work::SilentUnit(unit) | Work::SilentAndSlow(unit, _) if m.body["unit"] == unit
+        ) {
+            delivery.ack().await?;
+            continue;
+        }
+        if matches!(
+            work,
+            Work::DelayedReply(unit, _) if m.body["unit"] == unit && dropped < 2
+        ) {
+            dropped += 1;
+            delivery.ack().await?;
+            continue;
+        }
+        if matches!(work, Work::DelayedRecord(unit) if m.body["unit"] == unit) {
+            let id = m.body["id"].as_str().unwrap().to_owned();
+            let known = builder
+                .doc_get(&format!("doc.builder.build.{id}"))
+                .await?
+                .is_some();
+            if !known {
+                delayed.push(m);
+                delivery.ack().await?;
+                continue;
+            }
+        }
         let refusal = match work {
             Work::Refused => Some("no builder of the platform"),
             Work::Once(why) if nth == 1 => Some(why),
@@ -471,6 +532,11 @@ async fn play_gate(
                 Some("late: received after its until")
             }
             Work::LateAndLost(unit) if m.body["unit"] == unit && m.body["platform"] != "linux" => {
+                Some("late: received after its until")
+            }
+            Work::LateThenBuilt(unit) | Work::LateThenLost(unit)
+                if m.body["unit"] == unit && nth <= 2 =>
+            {
                 Some("late: received after its until")
             }
             _ => None,
@@ -492,18 +558,36 @@ async fn play_gate(
             Work::Slow(unit)
             | Work::LateAndSlow(_, unit)
             | Work::Lost(unit, _)
-            | Work::LateAndLost(unit) => m.body["unit"] == unit,
+            | Work::LateAndLost(unit)
+            | Work::LateThenLost(unit)
+            | Work::DelayedRecord(unit) => m.body["unit"] == unit,
+            Work::SilentAndSlow(_, second) => {
+                let first_second = m.body["unit"] == second && !slowed;
+                slowed |= first_second;
+                first_second
+            }
+            Work::DelayedReply(first, second) => {
+                let first_second = m.body["unit"] == second && !slowed;
+                slowed |= first_second;
+                m.body["unit"] == first || first_second
+            }
             _ => false,
         };
         // As the builder does, before its answer.
         if slow && !known {
-            let queued = json!({"id":id,"status":"queued"});
+            let queued = json!({"id":id,"status":"queued","asked":{"request":m.to_json()}});
             let key = format!("doc.builder.build.{id}");
             builder.doc_create(&key, queued).await?;
         }
         let silent = match work {
             Work::Silent => true,
-            Work::Slow(_) | Work::LateAndSlow(..) | Work::LateAndLost(_) => slow,
+            Work::Slow(_)
+            | Work::LateAndSlow(..)
+            | Work::SilentAndSlow(..)
+            | Work::DelayedReply(..)
+            | Work::LateAndLost(_)
+            | Work::LateThenLost(_)
+            | Work::DelayedRecord(_) => slow,
             Work::Lost(_, built) => slow && !built,
             Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
             Work::LinuxAsX86 => m.body["platform"] != "linux",
@@ -519,7 +603,7 @@ async fn play_gate(
         };
         let body = match work {
             // It states no outcome, so the lander knows as much as without a reply.
-            Work::Lost(..) if slow => json!({"id":m.env.id}),
+            Work::Lost(..) | Work::LateThenLost(_) if slow => json!({"id":m.env.id}),
             Work::LateAndLost(_) if slow && !known => json!({"id":m.env.id}),
             _ => reply.body(&m.env.id),
         };
@@ -533,6 +617,14 @@ async fn play_gate(
         }
         for (m, id, tree) in waiting.drain(..) {
             answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
+        }
+        for held in delayed.drain(..) {
+            let id = held.body["id"].as_str().unwrap().to_owned();
+            let key = format!("doc.builder.build.{id}");
+            if builder.doc_get(&key).await?.is_none() {
+                let queued = json!({"id":id,"status":"queued","asked":{"request":held.to_json()}});
+                builder.doc_create(&key, queued).await?;
+            }
         }
     }
     Ok(())
@@ -613,7 +705,10 @@ async fn answer_gate(
     let event = Draft::new("evt.builder.built", built.clone()).v(2);
     let event = event.id(format!("built-{id}")).about(about.clone());
     builder.publish(event).await?;
-    let untested = matches!(work, Work::Lost(unit, _) if m.body["unit"] == unit);
+    let untested = matches!(
+        work,
+        Work::Lost(unit, _) | Work::LateThenBuilt(unit) if m.body["unit"] == unit
+    );
     if untested || work == Work::BuildFails {
         return Ok(());
     }

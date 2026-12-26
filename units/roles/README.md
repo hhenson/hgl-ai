@@ -192,7 +192,11 @@ the push, the turn is `failed`, and the same note again sends the Ready.
 The model has no Git: the checkout's Git directory is in the shared clone,
 which cap does not grant. For a conflict that a `note.sendback` names in
 `conflict.base`, the role checks that the commit is on origin's `main` and
-merges exactly it before launch, without a commit. The prompt lists each
+merges exactly it before launch, without a commit. It begins that merge only
+for a note of the coordinator that names this task and the checkout's head,
+as it is once a debt is paid. It holds Git's `HEAD.lock` from that check to the
+end of the merge, so no other Git moves the branch in between. Otherwise the
+prompt says why the branch goes on without it (#4879). The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
 file that `.gitattributes` keeps out of the diff, under any name and with any
@@ -204,7 +208,18 @@ not tell, each gets the label. A merge with such a conflict in a file over 64 Mi
 not kept, and the prompt says so. A conflict without markers takes the file as it
 stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
-no model was shown, or that a failed run left untouched, is undone. One
+no model was shown is undone, and so is an untouched one unless the last run
+that was shown it ended well, which the journal records. A model is shown it
+when its started run has the whole prompt, unless cap or the adaptor then says
+that no model started and nothing contradicts it, such as token usage. Undoing it puts back the files
+of the merge alone, and any other change in the checkout stays. The role holds
+Git's `index.lock` from the checks until the new index is in place. It moves
+each file to `undo` beside the checkout and looks at it again before it goes.
+It follows no symbolic link there and writes over none. If a file changed
+meanwhile, the merge stays. Where somebody changed a file of the merge, in the
+checkout or in the index, or put another in the way of one, or the branch moved
+in a merge that no model was shown, nothing is undone, and the turn fails with
+the operator's way. One
 whose commit is in the journal stays, and the next step finishes that commit.
 The role does not merge where a submodule conflicts, and the prompt says so.
 Where a merge moves a submodule's pin, the directory stays at the old commit

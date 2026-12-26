@@ -346,11 +346,13 @@ async fn read_reply(mut resp: reqwest::Response, max: usize) -> Result<Reply> {
         return Err(Error::ResponseTooLarge);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| transport_error("reading the reply failed"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        transport_error(if e.is_timeout() {
+            "timed out"
+        } else {
+            "reading the reply failed"
+        })
+    })? {
         if body.len() + chunk.len() > max {
             return Err(Error::ResponseTooLarge);
         }

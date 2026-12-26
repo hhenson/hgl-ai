@@ -4,6 +4,10 @@
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "automatic_retry": {
+      "description": "The coordinator requested this retry. Without this stamp a retry may be manual and the lander leaves it alone.",
+      "type": "boolean"
+    },
     "asked": {
       "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.builder.run` as taken, its envelope (including the original ask id, `sender`, `seat` or `seat_parts`, `role` and `about`) and its body. For a role, check the bridge and role, use its stamped seat and refuse a conflicting body. A worker or topic omits `body.notify`. A control seat may repeat its name there. Carry `asked.request.env.id` in result and note `about.ask`, including on replay. `event`: the event that started it with no request (`evt.lander.landed` for an artifact), by kind and envelope id, with the inputs it resolved to.",
       "type": "object",

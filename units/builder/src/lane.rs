@@ -139,6 +139,9 @@ pub struct Lane {
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     admission: Option<Arc<driver::admission::Host>>,
+    // Set only after the execution site has answered its startup probes.
+    pub(crate) site_processors: Option<usize>,
+    pub(crate) serial_jobs: std::sync::RwLock<driver::figures::Rules>,
     /// At the last look a former command kept this host from making a new checkout.
     refuses: tokio::sync::watch::Sender<bool>,
     /// Held during a look, so that an older one does not have the last word.
@@ -403,12 +406,14 @@ impl Lane {
             }
             Arc::new(local)
         };
-        let lane = Self {
+        let mut lane = Self {
             workspaces: Default::default(),
             taking: Default::default(),
             releases: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
+            site_processors: None,
+            serial_jobs: std::sync::RwLock::new(driver::figures::Rules::unpooled(&cfg.resources)),
             cfg,
             exec,
             arch,
@@ -828,7 +833,9 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":"test","at":head})),
                 )?
-            } else if let Some(base) = record["base"].as_str() {
+            } else if record["purpose"] != "ready"
+                && let Some(base) = record["base"].as_str()
+            {
                 crate::check_head(base)?;
                 base_sha = Some(base.to_owned());
                 let merge = json!({"head":head,"base":base});
@@ -985,6 +992,26 @@ impl Lane {
         ]))
     }
 
+    pub(crate) fn processors(&self) -> Result<usize> {
+        self.site_processors
+            .context("execution site processor count unavailable")
+    }
+
+    fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
+        if let Some(host) = &self.admission {
+            host.check_jobs(recipe, self.exec.platform())
+        } else {
+            let processors = self.processors()?;
+            self.serial_jobs.read().unwrap().check_recipe(
+                recipe,
+                self.exec.platform(),
+                &self.arch,
+                processors,
+            )
+        }
+        .map_err(anyhow::Error::msg)
+    }
+
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
         let text = self.git(
             &ws.src,
@@ -1017,7 +1044,7 @@ impl Lane {
         // An older builder accepted what a request is refused for now.
         request::check_tests(b)
             .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
-        let (ws, tree_key) = self.take(record, cancel)?;
+        let (mut ws, tree_key) = self.take(record, cancel)?;
         let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
         let mut meta = Meta {
             slot: Some(if cold {
@@ -1029,7 +1056,10 @@ impl Lane {
             id: id.into(),
             repo: repo.into(),
             head: Some(head.into()),
-            base: record["base"].as_str().map(String::from),
+            base: record["base"]
+                .as_str()
+                .filter(|_| purpose != "ready")
+                .map(String::from),
             base_sha: ws.base_sha.clone(),
             host: self.cfg.host.clone(),
             issue: b["issue"].as_u64().filter(|&i| i > 0),
@@ -1048,12 +1078,13 @@ impl Lane {
         }
         let fetched_main = self.git(&ws.src, &["rev-parse", "origin/main"])?;
         let main = if let Some(base) = &ws.base_sha {
-            base.as_str()
+            base.clone()
         } else if matches!(purpose, "artifact" | "release") {
-            head
+            head.to_owned()
         } else {
-            &fetched_main
+            fetched_main
         };
+        let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
         let judge = (repo == crate::unit::HOME)
             .then(|| self.judge(&ws, main, programs))
@@ -1067,7 +1098,7 @@ impl Lane {
             .transpose()?;
         let package = crate::unit::package(unit);
         let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
-            let plan = self.reviewed(&ws.src, repo, unit, main)?;
+            let plan = self.reviewed(&ws.src, repo, unit, main, true)?;
             ensure!(
                 !matches!(purpose, "artifact" | "release"),
                 "{unit} has no artifact on main"
@@ -1089,11 +1120,24 @@ impl Lane {
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
+        self.check_jobs(&candidate)?;
         // A proof reads the change's, so that none lands which no artifact could be built by.
         if stamped(repo, purpose) || proof && repo == crate::unit::HOME {
             self.keeps_stamp(&ws.src, unit, &candidate)?;
         }
         let omissions = candidate.left_out.clone();
+        // Ready prepares the merge base of its head and `main` as its comparison base,
+        // independent of whether whole-repository path selection later succeeds (a failed
+        // diff drops `compared` and runs all steps, which must still receive the resolved
+        // base so strict guards run). Record it in `base`, leaving `base_sha` absent
+        // because Ready does not merge onto `main` (hgl-ai#5687).
+        if purpose == "ready"
+            && ws.base_sha.is_none()
+            && let Some(base) = self.merge_base(&ws, main)?
+        {
+            ws.base_sha = Some(base.clone());
+            meta.base = Some(base);
+        }
         let whole = whole::planned(unit, purpose)
             .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
             .transpose()?;
@@ -1107,6 +1151,9 @@ impl Lane {
             recipe
         };
         ensure!(recipe.repo == repo, "wrong recipe repository");
+        if !matches!(purpose, "iterate" | "custom") {
+            self.check_jobs(&recipe)?;
+        }
         let recipe_rev = digest(&serde_json::to_vec(&recipe)?);
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
@@ -1164,7 +1211,7 @@ impl Lane {
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
         let planning = compare::planning(b, purpose)?;
-        if let Some(c) = compare::comparison(&recipe, &ws, &planning, id) {
+        if let Some(c) = compare::comparison(&recipe, &ws, id) {
             inputs["compare"] = c;
         }
         if let Some(input) = whole.as_ref().and_then(|w| w.input.as_ref()) {
@@ -1187,6 +1234,7 @@ impl Lane {
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
         let ready_key = if purpose == "ready"
             && compare::ready_reusable(&recipe, &ws)
+            && whole.as_ref().is_none_or(|w| w.compared.is_some())
             && self
                 .exec
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
@@ -1244,10 +1292,18 @@ impl Lane {
             without.is_none_or(|n| n == "pack" || recipe.steps.iter().any(|s| s.name == n)),
             "unknown omitted step"
         );
+        if self.admission.is_none() {
+            let processors = self.processors()?;
+            self.serial_jobs
+                .read()
+                .unwrap()
+                .set_jobs(&mut recipe, platform, &self.arch, processors)
+                .map_err(anyhow::Error::msg)?;
+        }
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
-            // Explicit steps are no implicit iteration: a guard among them runs.
+            // Explicit steps are no implicit iteration; strict guards still need a base.
             only,
             plan: whole.as_ref().map(|w| w.steps.clone()),
             main: known,
@@ -1508,7 +1564,7 @@ impl Lane {
     ) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
         let file = if self.planned_by_main(src, repo, unit, rev)? {
-            self.reviewed(src, repo, unit, rev)?;
+            self.reviewed(src, repo, unit, rev, !refresh)?;
             format!("{}/recipe.toml", crate::unit::plan(repo, unit))
         } else {
             crate::unit::path(unit, "recipe.toml")
@@ -1524,7 +1580,21 @@ impl Lane {
             self.install(&dir, &object, text.as_bytes())?;
             text
         };
-        let r = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
+        self.placement_recipe(src, repo, unit, rev, refresh, &text)
+    }
+
+    /// Install metadata for every routing peer. Only the execution host
+    /// checks the processor count when it prepares the selected recipe.
+    fn placement_recipe(
+        &self,
+        src: &str,
+        repo: &str,
+        unit: &str,
+        rev: &str,
+        refresh: bool,
+        text: &str,
+    ) -> Result<Recipe> {
+        let r = Recipe::parse(text).map_err(crate::recipe::RecipeError::told)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
         // Its approvals to leave a step out count for the repository that it names.
         ensure!(r.repo == repo, "recipe names another repository");

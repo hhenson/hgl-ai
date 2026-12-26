@@ -268,7 +268,7 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
 
         f.model(
             "cat own >../../../kept; test ! -e moved || mv moved both; \
-             cp both ../../../seen; echo settled >both",
+             cp both ../../../seen; echo settled >both; echo '> A note' >note.md",
         );
         j["owed"] = json!({"turn":"evt-first","refusal":refusal});
         j["turn_id"] = LATER.into();
@@ -285,6 +285,7 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
         assert_eq!(f.rev("HEAD^1^"), Some(before));
         assert_eq!(f.at(&["show", "HEAD:both"]), "settled\n");
         assert_eq!(f.at(&["show", "HEAD:own"]), "fix\n");
+        assert_eq!(f.at(&["show", "HEAD:note.md"]), "> A note\n");
     }
 }
 
@@ -496,7 +497,7 @@ fn a_conflict_before_the_ready_build_is_undone_and_the_send_back_has_it() {
     assert_eq!(build["body"]["head"], json!(f.head()));
 
     f.model("echo settled >both; rm gone");
-    let mut back = conflict::sent_back(&main);
+    let mut back = f.sent_back(&main);
     back["turn_id"] = LATER.into();
     f.pushed(&f.turn(&back));
     assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
@@ -647,7 +648,7 @@ fn a_merge_never_takes_an_ignored_local_file() {
             fs::write(&path, "mine\n").unwrap();
             let main = f.land(&[(landed, "main\n")]);
             let req = if sent_back {
-                conflict::sent_back(&main)
+                f.sent_back(&main)
             } else {
                 assign()
             };

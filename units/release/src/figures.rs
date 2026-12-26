@@ -15,15 +15,36 @@ use hgl_ai_kit::{
     settings::{self, parse_duration},
     way::Check,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::list::{Entry, List, Prepare};
+
+/// Whether a release whose proofs all hold needs the owner's yes (hgl-ai#4354).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approval {
+    /// Every proof there: goes out without a question.
+    #[default]
+    None,
+    /// Every proof there: one question to the owner first.
+    Owner,
+}
+
+impl Approval {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Owner => "owner",
+        }
+    }
+}
 
 /// The table as it is written. Each key may be left out.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Table {
     serves: Vec<String>,
+    approval: BTreeMap<String, String>,
     every_days: BTreeMap<String, u64>,
     timeout: BTreeMap<String, String>,
     fetch_wait: Option<String>,
@@ -52,6 +73,9 @@ pub struct Figures {
     /// The repositories whose releases the unit prepares: those that v3's lander serves,
     /// since their landings and receipts are on v3's hub only from then.
     pub serves: Vec<String>,
+    /// Whether each repository needs the owner's yes (`owner`) or goes out once every proof
+    /// holds (`none`, the default).
+    approval: BTreeMap<String, Approval>,
     every_days: BTreeMap<String, u64>,
     timeout: BTreeMap<String, String>,
     /// How long one command of git, or one read of the forge, may take.
@@ -96,6 +120,7 @@ impl Default for Figures {
     fn default() -> Self {
         Self {
             serves: Vec::new(),
+            approval: BTreeMap::new(),
             every_days: BTreeMap::new(),
             timeout: BTreeMap::new(),
             fetch_wait: Duration::minutes(10),
@@ -204,6 +229,19 @@ impl Kept for Figures {
                 "gate.{repo} is not a list of platforms such as linux-x86_64, each once"
             );
         }
+        let mut approval = BTreeMap::new();
+        for (repo, value) in &table.approval {
+            ensure!(
+                list.release(repo).is_some(),
+                "approval.{repo}: not a released repository of the list"
+            );
+            let mode = match value.as_str() {
+                "none" => Approval::None,
+                "owner" => Approval::Owner,
+                _ => anyhow::bail!("approval.{repo} is not none or owner"),
+            };
+            approval.insert(repo.clone(), mode);
+        }
         let login = |s: &String| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
         ensure!(
             table.status_by.iter().all(login),
@@ -212,6 +250,7 @@ impl Kept for Figures {
         let d = Self::default();
         Ok(Self {
             serves: table.serves,
+            approval,
             gate: table.gate,
             status_by: table.status_by,
             status_wait: wait("status_wait", table.status_wait, d.status_wait)?,
@@ -252,11 +291,12 @@ impl Kept for Figures {
             rows.collect::<Vec<_>>().join(", ")
         };
         format!(
-            "prepares {serves}; every_days: {}; timeout: {}; fetch_wait {}s, ask_wait {}s, \
-             retry_every {}s, retry_for {}s, look_every {}s, max_changes {}, max_title {}, \
-             max_note_bytes {}, gate: {}; status_by {}, status_wait {}s, landed_wait {}s, \
-             max_issues {}, keep_receipts {}s, max_findings {}, stop_wait {}s, \
+            "prepares {serves}; approval: {}; every_days: {}; timeout: {}; fetch_wait {}s, \
+             ask_wait {}s, retry_every {}s, retry_for {}s, look_every {}s, max_changes {}, \
+             max_title {}, max_note_bytes {}, gate: {}; status_by {}, status_wait {}s, \
+             landed_wait {}s, max_issues {}, keep_receipts {}s, max_findings {}, stop_wait {}s, \
              watch_every {}s, start_wait {}s",
+            of(&|r| Some(self.approval(&r.repo).word().to_owned())),
             of(&|r| self.every_days(r).map(|d| d.to_string())),
             of(&|r| self.timeout(r).map(str::to_owned)),
             self.fetch_wait.num_seconds(),
@@ -287,6 +327,12 @@ impl Kept for Figures {
 impl Figures {
     pub fn serves(&self, repo: &str) -> bool {
         self.serves.iter().any(|r| r == repo)
+    }
+
+    /// Whether a release of `repo` needs the owner's yes once every proof holds. No row means
+    /// `none`.
+    pub fn approval(&self, repo: &str) -> Approval {
+        self.approval.get(repo).copied().unwrap_or(Approval::None)
     }
 
     /// The platforms of its gate. `None`: nobody has said them.
@@ -322,8 +368,8 @@ impl Figures {
 /// One table of one host file.
 pub struct Live<T = Figures> {
     file: Option<PathBuf>,
-    /// The last good one, and why the file's is not in force.
-    held: Mutex<(T, Option<String>)>,
+    /// The last good one, whether a table was read well once, and why the file's is not in force.
+    held: Mutex<(T, bool, Option<String>)>,
 }
 
 impl<T: Kept> Live<T> {
@@ -331,8 +377,13 @@ impl<T: Kept> Live<T> {
     pub fn new(file: Option<PathBuf>) -> Self {
         Self {
             file,
-            held: Mutex::default(),
+            held: Mutex::new((T::default(), false, None)),
         }
+    }
+
+    /// Whether a table was read well at least once. Until then, no release goes out.
+    pub fn taken(&self) -> bool {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).1
     }
 
     /// Read again.
@@ -342,16 +393,17 @@ impl<T: Kept> Live<T> {
         let refused = match read {
             Ok(figures) => {
                 held.0 = figures;
+                held.1 = true;
                 None
             }
             Err(why) => Some(format!("{why:#}")),
         };
-        if held.1 != refused {
+        if held.2 != refused {
             match &refused {
                 Some(why) => tracing::warn!(%why, "[release.{}] is not taken", T::NAME),
                 None => tracing::info!("[release.{}] is taken again", T::NAME),
             }
-            held.1 = refused;
+            held.2 = refused;
         }
         held.0.clone()
     }
@@ -370,12 +422,23 @@ impl<T: Kept> Live<T> {
     pub fn check(&self, list: &List) -> Check {
         let line = self.now(list).line(list);
         let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        match &held.1 {
-            None => Check::ok(T::NAME, line),
-            Some(why) => Check::warn(
+        match (&held.2, held.1) {
+            (None, _) => Check::ok(T::NAME, line),
+            (Some(why), true) => Check::warn(
                 T::NAME,
                 format!(
                     "[release.{}] is not taken: {why}. In force: {line}",
+                    T::NAME
+                ),
+                format!(
+                    "mend [release.{}] of the host file; it needs no restart",
+                    T::NAME
+                ),
+            ),
+            (Some(why), false) => Check::warn(
+                T::NAME,
+                format!(
+                    "[release.{}] is not taken: {why}. No table has been read yet",
                     T::NAME
                 ),
                 format!(

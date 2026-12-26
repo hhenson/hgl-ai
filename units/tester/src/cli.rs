@@ -802,10 +802,11 @@ pub(crate) async fn client(
                 .await?
                 .context("unknown run")?
                 .value;
-            let s = serde_json::from_value(r.clone())?;
-            let mut text = crate::summary::render(&s);
-            if let Some(way) = way_out(&r) {
-                text = format!("{}\nway out: {way}\n", text.trim_end());
+            let mut s: crate::build::Summary = serde_json::from_value(r.clone())?;
+            s.wall_ms = s.wall_ms_at(h.clock().now());
+            let way = way_out(&r);
+            let text = crate::render::status(&r, &s, way.as_deref());
+            if let Some(way) = way {
                 r["way_out"] = way.into();
             }
             Ok(Done::new(r, text))
@@ -1239,8 +1240,17 @@ async fn status_names_the_command_that_gets_past_the_state() {
             row[k] = v.clone();
         }
         let name = format!("doc.tester.run.{id}");
-        tester.doc_create(&name, row).await.unwrap();
-        let shown = client(&tester, "status", &[id], None).await.unwrap();
+        tester.doc_create(&name, row.clone()).await.unwrap();
+        let args = [id.clone()];
+        let shown = client(&tester, "status", &args, None).await.unwrap();
+        let state = row["status"].as_str().unwrap().to_uppercase();
+        let first = shown.text.lines().next().unwrap();
+        assert!(first.starts_with(&format!("test run {id} hgl-ai/builder at ")));
+        assert!(first.contains(&format!(" on test-a (linux-x86_64): {state}")));
+        // `--json` is the document, and `way_out` where there is one.
+        let mut value = shown.value.clone();
+        value.as_object_mut().unwrap().remove("way_out");
+        assert_eq!(value, row);
         let said = shown.value["way_out"].as_str();
         assert_eq!(said.is_some(), way.is_some(), "{edit}");
         if let (Some(said), Some(way)) = (said, way) {
@@ -2071,10 +2081,10 @@ mod flakes_and_resources {
         assert_eq!(none.text, "no tester has shown its figures");
 
         let a = json!({"host":"test-a","in_force":{"figures":{"step_pool_gib":96,
-            "step_reserve_gib":24,"step_backfill_seconds":120,"step_min_jobs":4,
+            "step_reserve_gib":24,"step_backfill_seconds":120,"step_jobs":4,"jobs_by_step":{"test":8},
             "step_peak_runs":10,"step_peak_margin_percent":10,"step_peak_margin_mib":256,
             "step_unmeasured_gib":32,"step_poll_ms":1000},"pool_bytes":64u64 << 30,
-            "since":"20261218T100000Z","rules_revision":3,"set":{"step_min_jobs":4}},
+            "since":"20261218T100000Z","rules_revision":3,"set":{"step_jobs":4}},
             "refused":{"rules_revision":5,"error":"too many"},"unknown":[]});
         let b = json!({"host":"test-b","in_force":null,"refused":null,"unknown":["later"]});
         for row in [&a, &b] {
@@ -2087,11 +2097,12 @@ mod flakes_and_resources {
         assert!(all.text.starts_with(head), "{}", all.text);
         let line_a = "test-a 64G 96 24 120 4 10 10 256 32 20261218T100000Z";
         let line_b = "test-b - - - - - - - - - -";
+        let jobs = r#"test-a: jobs_by_step {"test":8}"#;
         let refused = "test-a: refused rules revision 5: too many";
         let unknown = "test-b: unknown in the rules: later";
-        assert_eq!(cells(&all.text), [line_a, line_b, refused, unknown]);
+        assert_eq!(cells(&all.text), [line_a, line_b, jobs, refused, unknown]);
         let one = ask(&h, "resources", &["test-a"]).await;
         assert_eq!(one.value, json!([a]));
-        assert_eq!(cells(&one.text), [line_a, refused]);
+        assert_eq!(cells(&one.text), [line_a, jobs, refused]);
     }
 }
