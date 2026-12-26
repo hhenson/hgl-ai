@@ -3875,30 +3875,37 @@ fn replace_labeled_files_preserves_mid_swap_races_and_recovers() {
         assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"orig-b\n");
     }
 
-    // 5e. `rescue_open_inode` keeps a completed synced rescue file when final rename fails.
+    // 5e. `aside::archive_held` moves a held file into `<dir>/kept` via `linkat` + `unlinkat`
+    // so the inode never drops to 0 links and later open-fd writes still land on disk.
     {
         use rustix::fs::{Mode, OFlags, fstat, open};
         let dir = tempfile::tempdir().unwrap();
         let undo = dir.path().join(aside::HELD);
         std::fs::create_dir_all(&undo).unwrap();
-        let src_inode = dir.path().join("unlinked-src");
-        std::fs::write(&src_inode, b"rescued-edit\n").unwrap();
-        let mut open_src = std::fs::File::open(&src_inode).unwrap();
-        let st = fstat(&open_src).unwrap();
-        std::fs::remove_file(&src_inode).unwrap();
         let held_name = aside::name_of(b"a.txt");
         let held_path = undo.join(&held_name);
-        std::fs::write(&held_path, b"occupant\n").unwrap();
+        std::fs::write(&held_path, b"orig-a\n").unwrap();
+        let mut open_a = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&held_path)
+            .unwrap();
+        let st = fstat(&open_a).unwrap();
         let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let dir_fd = open(dir.path(), dflags, Mode::empty()).unwrap();
         let held_fd = open(&undo, dflags, Mode::empty()).unwrap();
-        let err = rescue_open_inode(&held_fd, &held_name, &held_path, &mut open_src, &st)
-            .unwrap_err()
-            .to_string();
-        let rescue_path = undo.join(format!("{held_name}.rescue"));
-        let want = rescue_path.display().to_string();
-        assert!(err.contains(&want), "{err}");
-        assert_eq!(std::fs::read(&rescue_path).unwrap(), b"rescued-edit\n");
-        assert_eq!(std::fs::read(&held_path).unwrap(), b"occupant\n");
+        let kept_dir = dir.path().join(aside::KEPT);
+        let archived =
+            aside::archive_held(&dir_fd, &kept_dir, &held_fd, &held_name, &held_path, &st)
+                .unwrap()
+                .unwrap();
+        assert!(!held_path.exists());
+        assert!(archived.starts_with(&kept_dir));
+        open_a.set_len(0).unwrap();
+        open_a.seek(std::io::SeekFrom::Start(0)).unwrap();
+        open_a.write_all(b"after-archive\n").unwrap();
+        open_a.flush().unwrap();
+        drop(open_a);
+        assert_eq!(std::fs::read(&archived).unwrap(), b"after-archive\n");
     }
 
     // 5c. Exact executable mask (0755 -> 0744) preserved across crash + slot collision.
@@ -4249,10 +4256,10 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         assert_eq!(std::fs::read(&target).unwrap(), b"ours\r\n");
     }
 
-    // 7. Interrupted labeling with CRLF edit at `BeforeMove` and stop at `AfterMove` is
-    // preserved across both uninterrupted recovery and a crash right after `give_back`
-    // unlinks the held name and before `write_work` persists `dirty` / clears `restoring`.
-    for stop_after_give_back in [false, true] {
+    // 7. Interrupted labeling with CRLF edit (either in the held copy or recreated in the
+    // checkout slot while the held copy stays untouched) is preserved across uninterrupted
+    // recovery and a crash between `give_back` and `write_work`.
+    for mode in [0u8, 1, 2] {
         let e = env();
         commit(
             &e.git,
@@ -4266,14 +4273,20 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         let base = e.land(&[]);
         let target = e.src().join("both.txt");
         let target_hook = target.clone();
+        let held_copy = e.dir.join(aside::HELD).join(aside::name_of(b"both.txt"));
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_with_swap_hook(
                 move |pt| {
-                    if pt == SwapPoint::BeforeMove(b"both.txt") {
+                    if mode != 2 && pt == SwapPoint::BeforeMove(b"both.txt") {
                         let text = std::fs::read_to_string(&target_hook).unwrap();
                         let crlf = text.replace('\n', "\r\n");
                         std::fs::write(&target_hook, crlf).unwrap();
                     } else if pt == SwapPoint::AfterMove(b"both.txt") {
+                        if mode == 2 {
+                            let text = std::fs::read_to_string(&held_copy).unwrap();
+                            let crlf = text.replace('\n', "\r\n");
+                            std::fs::write(&target_hook, crlf).unwrap();
+                        }
                         panic!("simulated stop after move-aside");
                     }
                 },
@@ -4282,7 +4295,7 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
                 },
             );
         }));
-        if stop_after_give_back {
+        if mode == 1 {
             // Simulate stopping after `give_back` unlinked `undo` and before `write_work`.
             let restoring = e.record().merging.unwrap().restoring;
             let src = e.src();
@@ -4295,11 +4308,11 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         }
         let end = "it was not undone: both.txt";
         let err1 = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
-        assert!(err1.ends_with(end), "{err1}");
+        assert!(err1.ends_with(end), "mode {mode}: {err1}");
         let bytes = std::fs::read(&target).unwrap();
-        assert!(bytes.windows(2).any(|w| w == b"\r\n"));
+        assert!(bytes.windows(2).any(|w| w == b"\r\n"), "mode {mode}");
         let err2 = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
-        assert!(err2.ends_with(end), "{err2}");
+        assert!(err2.ends_with(end), "mode {mode}: {err2}");
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
         // Restoring exact HEAD allows clean recovery.
         std::fs::write(&target, b"ours\n").unwrap();
@@ -4350,5 +4363,55 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         e.trees.drop_merge(&e.dir).unwrap();
         assert_eq!(e.record().merging, None);
         assert_eq!(std::fs::read(&target).unwrap(), b"ours\n");
+    }
+
+    // 9. Active writer held open across both labeling refusal and `drop_merge` recovery:
+    // neither labeling nor `Aside::give_back` unlinks `<dir>/undo/<name>` while the writer
+    // stays open, so writes made after `drop_merge` still land on disk.
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Seek as _, Write as _};
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        let holder = Arc::new(std::sync::Mutex::new(None::<std::fs::File>));
+        let holder_hook = Arc::clone(&holder);
+        let target_hook = target.clone();
+        let err = run_with_swap_hook(
+            move |pt| {
+                if pt == SwapPoint::BeforeMove(b"both.txt") {
+                    let f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&target_hook)
+                        .unwrap();
+                    *holder_hook.lock().unwrap() = Some(f);
+                }
+            },
+            || {
+                e.trees
+                    .merge_main(&e.dir, &base, MergeFor::SentBack)
+                    .unwrap_err()
+                    .to_string()
+            },
+        );
+        let held = e.dir.join(aside::HELD).join(aside::name_of(b"both.txt"));
+        let want = held.display().to_string();
+        assert!(err.contains(&want), "{err}");
+        // Run `drop_merge` BEFORE the open writer writes: `give_back` must still keep `held`.
+        let err_rec = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(err_rec.contains(&want), "{err_rec}");
+        assert!(held.exists());
+        let mut writer = holder.lock().unwrap().take().unwrap();
+        writer.set_len(0).unwrap();
+        writer.seek(std::io::SeekFrom::Start(0)).unwrap();
+        writer.write_all(b"after-drop-merge\n").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        assert_eq!(std::fs::read(&held).unwrap(), b"after-drop-merge\n");
+        let err_after = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(err_after.contains(&want), "{err_after}");
+        assert_eq!(std::fs::read(&held).unwrap(), b"after-drop-merge\n");
     }
 }

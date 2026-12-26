@@ -4189,159 +4189,23 @@ fn clear_restoring(
 }
 
 enum Discard {
-    /// Held file was untouched before and after unlink, and has been removed.
+    /// Held file was untouched and has been removed (with Linux read lease) or archived into
+    /// `<dir>/kept` (without leases).
     Removed,
-    /// Held file was modified (before or during unlink) and is kept at `<dir>/undo/<held_name>`.
-    Kept,
-}
-
-fn same_file_meta(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    a.size() == b.size()
-        && a.mode() == b.mode()
-        && a.nlink() == b.nlink()
-        && a.mtime() == b.mtime()
-        && a.mtime_nsec() == b.mtime_nsec()
-        && a.ctime() == b.ctime()
-        && a.ctime_nsec() == b.ctime_nsec()
-}
-
-#[cfg(target_os = "linux")]
-struct LeaseGuard(libc::c_int);
-
-#[cfg(target_os = "linux")]
-impl LeaseGuard {
-    fn still_exclusive(&self) -> bool {
-        // SAFETY: `self.0` is a live open descriptor outlived by `held_file`.
-        unsafe { libc::fcntl(self.0, libc::F_GETLEASE) == libc::F_RDLCK }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for LeaseGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a live open descriptor outlived by `held_file`.
-        unsafe {
-            let _ = libc::fcntl(self.0, libc::F_SETLEASE, libc::F_UNLCK);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-enum ExclusiveLease {
-    Acquired(LeaseGuard),
-    Busy,
-    Unsupported,
-}
-
-#[cfg(target_os = "linux")]
-fn try_exclusive_lease(file: &std::fs::File, path: &Path) -> Result<ExclusiveLease> {
-    use std::os::fd::AsRawFd as _;
-    let raw = file.as_raw_fd();
-    // SAFETY: `raw` is a live `O_RDONLY` descriptor on `file`; `F_SETLEASE` with `F_RDLCK`
-    // succeeds only when no process holds the inode open for writing (`i_writecount == 0`),
-    // and is unaffected by `O_CLOEXEC` read-only fd duplication during `fork()` in other
-    // threads.
-    let rc = unsafe { libc::fcntl(raw, libc::F_SETLEASE, libc::F_RDLCK) };
-    if rc >= 0 {
-        // Clear signal owner so a conflicting open cannot send SIGIO to this process.
-        // SAFETY: `raw` is a live open descriptor on `file`.
-        unsafe {
-            let _ = libc::fcntl(raw, libc::F_SETOWN, 0);
-        }
-        return Ok(ExclusiveLease::Acquired(LeaseGuard(raw)));
-    }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::EAGAIN | libc::EACCES | libc::EPERM) => Ok(ExclusiveLease::Busy),
-        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(ExclusiveLease::Unsupported),
-        _ => Err(TreeError::io(path, err)),
-    }
-}
-
-/// Copy modified bytes from a still-open unlinked inode to a fresh `<held_name>.rescue*`
-/// file and move it into `held_name` without overwriting anything. Never deletes a written
-/// rescue file on failure so the user's edit stays recoverable on disk.
-fn rescue_open_inode(
-    held_fd: &std::os::fd::OwnedFd,
-    held_name: &str,
-    held_path: &Path,
-    held_file: &mut std::fs::File,
-    post_st: &rustix::fs::Stat,
-) -> Result<()> {
-    use rustix::{
-        fs::{Mode, OFlags, RenameFlags, fchmod, openat, renameat_with},
-        io::Errno,
-    };
-    use std::io::{Seek as _, Write as _};
-    let wflags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
-    let wflags = wflags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mode = Mode::from_raw_mode(post_st.st_mode & 0o777);
-    let mut attempt = 0usize;
-    let (rescue_name, rescue_path, rfd) = loop {
-        let candidate = if attempt == 0 {
-            format!("{held_name}.rescue")
-        } else {
-            format!("{held_name}.rescue.{attempt}")
-        };
-        let cand_path = held_path.with_file_name(&candidate);
-        match openat(held_fd, candidate.as_str(), wflags, mode) {
-            Ok(fd) => break (candidate, cand_path, fd),
-            Err(Errno::EXIST) => attempt += 1,
-            Err(e) => return Err(TreeError::io(&cand_path, e.into())),
-        }
-    };
-    let mut out = std::fs::File::from(rfd);
-    let io_read = |e| TreeError::io(held_path, e);
-    let io_rescue = |e| TreeError::io(&rescue_path, e);
-    let copied = (|| -> Result<()> {
-        held_file
-            .seek(std::io::SeekFrom::Start(0))
-            .map_err(io_read)?;
-        let mut buf = [0u8; 8192];
-        loop {
-            let n = read_chunk(held_file, &mut buf).map_err(io_read)?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n]).map_err(io_rescue)?;
-        }
-        fchmod(&out, mode).map_err(|e| io_rescue(e.into()))?;
-        out.sync_all().map_err(io_rescue)
-    })();
-    drop(out);
-    if let Err(e) = copied {
-        return Err(TreeError::Invalid(format!(
-            "could not finish rescuing modified copy of {} (rescue file kept at {}): {e}",
-            held_path.display(),
-            rescue_path.display()
-        )));
-    }
-    if let Err(e) = renameat_with(
-        held_fd,
-        rescue_name.as_str(),
-        held_fd,
-        held_name,
-        RenameFlags::NOREPLACE,
-    ) {
-        return Err(TreeError::Invalid(format!(
-            "could not restore rescued copy to {} ({}); complete rescue kept at {}",
-            held_path.display(),
-            std::io::Error::from(e),
-            rescue_path.display()
-        )));
-    }
-    Ok(())
+    /// Held file was modified or held open by a writer and stays named at this path.
+    Kept(PathBuf),
 }
 
 /// Remove `held_name` from `held_fd` only when it is still an untouched regular file matching
 /// `expected`. On Linux, an `F_RDLCK` lease on the `O_RDONLY` descriptor guarantees no process
 /// holds the inode open for writing before unlinking; if any writer holds it open, `held_name`
-/// stays named and is returned as `Discard::Kept`. On platforms without leases, bytes and
-/// metadata are verified before and after unlink and any raced write is rescued without
-/// deleting completed rescue files on failure.
+/// stays named and is returned as `Discard::Kept`. On platforms without leases, the original
+/// inode is never unlinked without another name: it is archived into `<dir>/kept` via
+/// `linkat` + `unlinkat` so it remains recoverable across crashes and open-fd writes.
 #[allow(clippy::too_many_arguments)]
 fn discard_if_untouched(
+    dir: &Path,
+    dir_fd: &std::os::fd::OwnedFd,
     held_fd: &std::os::fd::OwnedFd,
     held_name: &str,
     held_path: &Path,
@@ -4358,74 +4222,79 @@ fn discard_if_untouched(
     #[cfg(not(test))]
     let _ = path;
     let io_held = |e: Errno| TreeError::io(held_path, e.into());
-    let io_meta = |e| TreeError::io(held_path, e);
+    let io_err = |e| TreeError::io(held_path, e);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = match openat(held_fd, held_name, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(Discard::Removed),
         Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => {
-            return Ok(Discard::Kept);
+            return Ok(Discard::Kept(held_path.to_path_buf()));
         }
         Err(e) => return Err(io_held(e)),
     };
-    let actual_st = fstat(&fd).map_err(io_held)?;
-    if FileType::from_raw_mode(actual_st.st_mode) != FileType::RegularFile
-        || actual_st.st_nlink != 1
-    {
-        return Ok(Discard::Kept);
-    }
     let mut held_file = std::fs::File::from(fd);
-    let meta = |f: &std::fs::File| f.metadata().map_err(io_meta);
 
     #[cfg(target_os = "linux")]
-    match try_exclusive_lease(&held_file, held_path)? {
-        ExclusiveLease::Busy => return Ok(Discard::Kept),
-        ExclusiveLease::Acquired(guard) => {
-            let pre_meta = meta(&held_file)?;
+    match aside::try_exclusive_lease(&held_file, held_path)? {
+        aside::ExclusiveLease::Busy => return Ok(Discard::Kept(held_path.to_path_buf())),
+        aside::ExclusiveLease::Acquired(guard) => {
+            let pre_st = fstat(&held_file).map_err(io_held)?;
+            if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile
+                || pre_st.st_nlink != 1
+            {
+                return Ok(Discard::Kept(held_path.to_path_buf()));
+            }
             if !files_equal(
                 expected,
                 expected_st,
                 &mut held_file,
-                &actual_st,
+                &pre_st,
                 expected_path,
                 held_path,
             )? {
-                return Ok(Discard::Kept);
+                return Ok(Discard::Kept(held_path.to_path_buf()));
             }
-            let post_meta = meta(&held_file)?;
-            if !same_file_meta(&pre_meta, &post_meta) || !guard.still_exclusive() {
-                return Ok(Discard::Kept);
+            let post_st = fstat(&held_file).map_err(io_held)?;
+            if !aside::same_stat(&pre_st, &post_st) || !guard.still_exclusive() {
+                return Ok(Discard::Kept(held_path.to_path_buf()));
             }
             #[cfg(test)]
             swap_point(SwapPoint::BeforeUnlink(path));
             unlinkat(held_fd, held_name, AtFlags::empty()).map_err(io_held)?;
             return Ok(Discard::Removed);
         }
-        ExclusiveLease::Unsupported => {}
+        aside::ExclusiveLease::Unsupported => {}
     }
 
-    let pre_meta = meta(&held_file)?;
+    let pre_st = fstat(&held_file).map_err(io_held)?;
+    if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile || pre_st.st_nlink != 1 {
+        return Ok(Discard::Kept(held_path.to_path_buf()));
+    }
     if !files_equal(
         expected,
         expected_st,
         &mut held_file,
-        &actual_st,
+        &pre_st,
         expected_path,
         held_path,
     )? {
-        return Ok(Discard::Kept);
+        return Ok(Discard::Kept(held_path.to_path_buf()));
     }
-    let mid_meta = meta(&held_file)?;
-    if !same_file_meta(&pre_meta, &mid_meta) {
-        return Ok(Discard::Kept);
+    let mid_st = fstat(&held_file).map_err(io_held)?;
+    if !aside::same_stat(&pre_st, &mid_st) {
+        return Ok(Discard::Kept(held_path.to_path_buf()));
     }
     #[cfg(test)]
     swap_point(SwapPoint::BeforeUnlink(path));
-    unlinkat(held_fd, held_name, AtFlags::empty()).map_err(io_held)?;
+    let kept_dir = dir.join(aside::KEPT);
+    let Some(archive_path) =
+        aside::archive_held(dir_fd, &kept_dir, held_fd, held_name, held_path, &pre_st)?
+    else {
+        return Ok(Discard::Kept(held_path.to_path_buf()));
+    };
     let post_st = fstat(&held_file).map_err(io_held)?;
-    let post_meta = meta(&held_file)?;
     let start = std::io::SeekFrom::Start(0);
-    held_file.seek(start).map_err(io_meta)?;
+    held_file.seek(start).map_err(io_err)?;
     let eq = files_equal(
         expected,
         expected_st,
@@ -4434,12 +4303,11 @@ fn discard_if_untouched(
         expected_path,
         held_path,
     )?;
-    let end_meta = meta(&held_file)?;
-    if eq && same_file_meta(&post_meta, &end_meta) {
+    let end_st = fstat(&held_file).map_err(io_held)?;
+    if eq && aside::same_stat(&post_st, &end_st) {
         return Ok(Discard::Removed);
     }
-    rescue_open_inode(held_fd, held_name, held_path, &mut held_file, &post_st)?;
-    Ok(Discard::Kept)
+    Ok(Discard::Kept(archive_path))
 }
 
 /// Put `held_name` back into `src_parent/name` without overwriting anything new. If the slot
@@ -4470,6 +4338,8 @@ fn restore_held(
             Ok(Labeled::Changed(whole(path)))
         }
         Err(Errno::EXIST) => match discard_if_untouched(
+            dir,
+            dir_fd,
             held_fd,
             held_name,
             &held_path,
@@ -4482,10 +4352,10 @@ fn restore_held(
                 clear_restoring(dir, dir_fd, rec, path)?;
                 Ok(Labeled::Changed(whole(path)))
             }
-            Discard::Kept => Err(TreeError::Invalid(format!(
+            Discard::Kept(kept_at) => Err(TreeError::Invalid(format!(
                 "the conflicted file {} changed while labeling conflict separators, and its moved copy is kept at {}",
                 whole(path),
-                held_path.display()
+                kept_at.display()
             ))),
         },
         Err(e) => Err(TreeError::Invalid(format!(
@@ -4739,6 +4609,8 @@ fn replace_one_labeled_file(
         Err(Errno::EXIST) => {
             record_dirty(dir, rec, path)?;
             match discard_if_untouched(
+                dir,
+                dir_fd,
                 &held_fd,
                 &held_name,
                 &held_path,
@@ -4751,11 +4623,11 @@ fn replace_one_labeled_file(
                     clear_restoring(dir, dir_fd, rec, path)?;
                     return Ok(Labeled::Changed(whole(path)));
                 }
-                Discard::Kept => {
+                Discard::Kept(kept_at) => {
                     return Err(TreeError::Invalid(format!(
                         "the conflicted file {} changed while labeling conflict separators, and its moved copy is kept at {}",
                         whole(path),
-                        held_path.display()
+                        kept_at.display()
                     )));
                 }
             }
@@ -4784,6 +4656,8 @@ fn replace_one_labeled_file(
     #[cfg(test)]
     swap_point(SwapPoint::AfterPlace(path));
     match discard_if_untouched(
+        dir,
+        dir_fd,
         &held_fd,
         &held_name,
         &held_path,
@@ -4793,12 +4667,12 @@ fn replace_one_labeled_file(
         path,
     )? {
         Discard::Removed => {}
-        Discard::Kept => {
+        Discard::Kept(kept_at) => {
             record_dirty(dir, rec, path)?;
             return Err(TreeError::Invalid(format!(
                 "the conflicted file {} was modified while labeling conflict separators; its edited copy is kept at {}",
                 whole(path),
-                held_path.display()
+                kept_at.display()
             )));
         }
     }
