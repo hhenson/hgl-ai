@@ -166,8 +166,10 @@ impl Volumes {
                 format!("gave no answer in {wait_s} s")
             } else if answered {
                 "is not there or cannot be read".into()
-            } else {
+            } else if self.pending.len() == MAX_PENDING {
                 "could not be checked while too many reads are pending".into()
+            } else {
+                format!("was not checked before the {wait_s} s deadline")
             }
         };
         if let (Some(path), Some(probe)) = (work, disk) {
@@ -237,6 +239,41 @@ fn figures(was: Option<&Volume>, is: &Volume) -> Figures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_can_pass_before_dispatch_with_slots_free() {
+        // Set the deadline at 5 s, dispatch the named read at 3 s and
+        // reach the work directory at 6 s, regardless of worker scheduling.
+        struct Steps(hgl_ai_kit::ScriptedClock);
+
+        #[async_trait::async_trait]
+        impl Clock for Steps {
+            fn now(&self) -> hgl_ai_kit::Time {
+                let at = self.0.now();
+                self.0.advance(chrono::Duration::seconds(3));
+                at
+            }
+
+            async fn until(&self, time: hgl_ai_kit::Time) {
+                self.0.until(time).await;
+            }
+        }
+
+        let clock = Steps(hgl_ai_kit::ScriptedClock::at_epoch());
+        let machine: Arc<dyn Machine> = Arc::new(super::super::tests::Play::default());
+        let named = [Named {
+            name: "system".into(),
+            path: "/".into(),
+        }];
+        let mut volumes = Volumes::default();
+        let work = Some(Path::new("/work"));
+        let seen = volumes.sample(&named, work, &machine, &clock, 5).await;
+        assert!(volumes.pending.len() < MAX_PENDING);
+        assert_eq!(
+            seen.work_error.as_deref(),
+            Some("the work root /work was not checked before the 5 s deadline")
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn new_paths_wait_for_capacity_until_old_reads_end() {
