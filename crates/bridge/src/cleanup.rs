@@ -88,7 +88,27 @@ impl CheckoutGeneration {
         &repaired == current
     }
 
+    // Both stamped handoffs can miss tree_put. The registry may still
+    // describe the original unstamped assignment. Compare its completion
+    // with the one retained across both handoffs, never with the new seq.
+    fn completed_legacy_creation(&self, record: &TreeRecord) -> bool {
+        let Some(seq) = self.seq else { return false };
+        self.created_stream
+            .zip(self.notes_stream)
+            .is_some_and(|(created, current)| created < current)
+            && self.created_at == record.created_at
+            && record.seq == Some(seq)
+            && record.created_stream.is_none()
+            && record.handoff_position() == (None, Some(seq))
+            && record.assign_seq == Some(seq)
+            && (record.assign_done_stream, record.assign_done_seq) == (None, Some(seq))
+            && (self.assign_done_stream, self.assign_done_seq) == (None, Some(seq))
+    }
+
     pub fn matches(&self, record: &TreeRecord) -> bool {
+        if self.completed_legacy_creation(record) {
+            return true;
+        }
         // The task file advances before tree_put. The registry may still
         // describe an earlier handoff of this creation. Never fold in a
         // newer assignment, even if a handoff sequence stayed unchanged.
@@ -153,7 +173,11 @@ pub struct Owed {
     pub local: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<Failure>,
-    /// The last error, one line.
+    /// A later successful removal must not change the stage or diagnostic
+    /// of the first failure while its report is still awaiting publication.
+    #[serde(default, rename = "after", skip_serializing_if = "std::ops::Not::not")]
+    pub failed_after_removal: bool,
+    /// The pending failure's diagnostic, otherwise the last retry error.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
     /// Zero until the first removal result is committed.
@@ -197,6 +221,7 @@ impl Owed {
             generation: None,
             local: None,
             failure: None,
+            failed_after_removal: false,
             error,
             tries,
             done: false,
@@ -218,7 +243,9 @@ impl Owed {
 
     // Even with an empty error, "ok":true fits in the space of "tries":1.
     fn mark_done(&mut self) {
-        self.error.clear();
+        if self.failure.is_none() {
+            self.error.clear();
+        }
         self.tries = 0;
         self.expected = None;
         self.generation = None;
@@ -353,17 +380,12 @@ impl Cleanup {
             .collect()
     }
 
-    /// Only a committed ordinary removal with an exact generation can
-    /// be reconciled by a host that no longer owns the seat lease.
+    /// An ordinary intent with generation proof can outlive local deletion
+    /// even if the bridge stopped before recording the result.
     pub fn pending_deregistrations(&self) -> Vec<Owed> {
         self.owed
             .iter()
-            .filter(|o| {
-                o.local.is_some()
-                    && o.generation.is_some()
-                    && o.audit.is_none()
-                    && o.needs_removal()
-            })
+            .filter(|o| o.generation.is_some() && o.audit.is_none() && o.needs_removal())
             .cloned()
             .collect()
     }
@@ -456,6 +478,7 @@ impl Cleanup {
                 return Err(std::io::Error::other("cleanup entry changed"));
             };
             o.failure = Some(Failure::Retry);
+            o.failed_after_removal = o.local.is_some();
             o.tries = 1;
             o.error = diagnostic.into();
             journal.save()
@@ -479,6 +502,7 @@ impl Cleanup {
         for review in failures {
             if let Some(o) = self.entry(&receipt.task, review, stamp) {
                 o.failure = None;
+                o.failed_after_removal = false;
             }
         }
         self.record(receipt)
@@ -532,6 +556,7 @@ impl Cleanup {
         self.receipts.retain(|r| r.id != id);
         self.owed.retain_mut(|o| {
             if o.failure.is_some() && o.failure_id(host, seat) == id {
+                o.failed_after_removal = false;
                 return o.failure.take() != Some(Failure::Retired);
             }
             !o.done || o.recovery_id(host, seat) != id
@@ -598,6 +623,7 @@ impl Cleanup {
             generation: None,
             local: None,
             failure: None,
+            failed_after_removal: false,
             error: String::new(),
             tries: 0,
             done: false,
@@ -646,7 +672,9 @@ impl Cleanup {
                     o.end_stream = end.stream_created;
                     o.end = end.seq;
                 }
-                o.error = error;
+                if o.failure.is_none() {
+                    o.error = error;
+                }
                 o.tries += 1;
             }
             None => self
@@ -941,6 +969,35 @@ mod tests {
             &journal.failures()[0].failure_id("test", &seat),
         );
         assert!(journal.is_empty());
+    }
+
+    #[test]
+    fn unsent_failure_keeps_its_stage_and_error_across_later_retries() {
+        for deregister in [false, true] {
+            let (_dir, task, stamp, mut journal) = scoped_intent();
+            let path = journal.path.clone().unwrap();
+            if deregister {
+                journal
+                    .record_local(&task, false, stamp, "removed".into())
+                    .unwrap();
+            }
+            journal
+                .first_failure(&task, false, stamp, "original")
+                .unwrap();
+            let item = journal.failures().pop().unwrap();
+            journal.retry_failed(&item, "later").unwrap();
+            if !deregister {
+                journal
+                    .record_local(&task, false, stamp, "removed".into())
+                    .unwrap();
+            }
+            journal.mark_removed(&item).unwrap();
+            let saved = Cleanup::load(path).unwrap();
+            let pending = &saved.failures()[0];
+            assert_eq!(pending.error, "original");
+            assert_eq!(pending.failed_after_removal, deregister);
+            assert!(pending.done);
+        }
     }
 
     #[test]

@@ -1502,16 +1502,21 @@ fn obstruct_landing(h: &H) -> PathBuf {
 }
 
 // A following, absent task provides an event at the end of the retry pass.
-async fn run_cleanup_pass(h: &H) {
+async fn run_cleanup_pass(h: &H, issue: u64) {
     let path = h.root.join("data/bridge/cleanup/w1.json");
     let mut journal: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    journal
-        .push(serde_json::json!({"repo":"demo", "issue":91, "review":false, "end":42, "tries":1}));
+    journal.push(
+        serde_json::json!({"repo":"demo", "issue":issue, "review":false, "end":42, "tries":1}),
+    );
     std::fs::write(path, serde_json::to_vec(&journal).unwrap()).unwrap();
     let (tx, j) = h.start(&["w1"]);
     h.bus
-        .wait_until(|| !h.bus.sent_containing("Cleanup: demo#91").is_empty())
+        .wait_until(|| {
+            !h.bus
+                .sent_containing(&format!("Cleanup: demo#{issue}"))
+                .is_empty()
+        })
         .await;
     stop_after_fetch(tx, j).await;
 }
@@ -1536,7 +1541,7 @@ async fn deferred_discard_lookup_cannot_retire_a_cleanup_retry() {
     std::fs::remove_dir_all(obstruction).unwrap();
     h.bus.set_discard_reads_down(true);
     h.bus.deliver_in_stream("w1", 10, 45, 2, dup.clone());
-    run_cleanup_pass(&h).await;
+    run_cleanup_pass(&h, 91).await;
     assert!(dir.exists() && owed(&h, 90).is_some());
     h.bus.set_discard_reads_down(false);
     h.bus.deliver_in_stream("w1", 10, 45, 3, dup);
@@ -1569,7 +1574,7 @@ async fn cleanup_retry_accepts_only_repair_of_the_admitted_assignment() {
         file.assign_done_stream = Some(10);
         file.assign_done_seq = Some(completion);
         hgl_ai_tree::write_task(&dir, &file).unwrap();
-        run_cleanup_pass(&h).await;
+        run_cleanup_pass(&h, 91).await;
         assert_eq!(dir.exists(), completion != 40);
         assert_eq!(
             h.bus.sent_containing("removed demo-90").len(),
@@ -1652,7 +1657,7 @@ async fn failed_deregistration_preserves_local_salvage_across_restart() {
     stop_after_fetch(tx, j).await;
     assert!(!dir.exists());
     h.bus.set_tree_del_down(false);
-    run_cleanup_pass(&h).await;
+    run_cleanup_pass(&h, 91).await;
     let reports = h.bus.sent_containing("Cleanup: demo#90");
     assert_eq!(reports.len(), 2);
     assert!(reports[0].body.contains("removed demo-90"));
@@ -1910,43 +1915,72 @@ async fn unreadable_end_targets_are_held_until_age_and_scope_can_be_verified() {
 
 #[tokio::test(start_paused = true)]
 async fn an_interrupted_failure_is_reported_before_recovery() {
-    let h = harness();
-    let dir = obstruct_landing(&h);
-    let path = h.root.join("data/bridge/cleanup/w1.json");
-    let branch = hgl_ai_tree::read_task(&dir).unwrap().branch.unwrap();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &path,
-        serde_json::json!([{
-            "repo":"demo","issue":90,"review":false,"end":42,"end_stream":10,
-            "expected":branch,"error":"interrupted before the result was recorded"
-        }])
-        .to_string(),
-    )
-    .unwrap();
-    h.bus.fail_sends(Kind::Done, 1);
-    let (tx, j) = h.start(&["w1"]);
-    h.bus
-        .wait_until(|| {
+    for reject_through_removal in [true, false] {
+        let h = harness();
+        let dir = obstruct_landing(&h);
+        let path = h.root.join("data/bridge/cleanup/w1.json");
+        let branch = hgl_ai_tree::read_task(&dir).unwrap().branch.unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!([{
+                "repo":"demo","issue":90,"review":false,"end":42,"end_stream":10,
+                "expected":branch,"error":"interrupted before the result was recorded"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        h.bus.fail_sends(
+            Kind::Done,
+            if reject_through_removal { u64::MAX } else { 1 },
+        );
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .wait_until(|| {
+                h.bus
+                    .sent_id_calls()
+                    .iter()
+                    .any(|(_, n)| n.body.contains("will be tried again"))
+            })
+            .await;
+        stop_after_fetch(tx, j).await;
+        assert!(owed(&h, 90).unwrap()["failure"].is_string());
+        let first = h
+            .bus
+            .sent_id_calls()
+            .into_iter()
+            .find(|(_, n)| n.body.contains("will be tried again"))
+            .unwrap()
+            .1
+            .body;
+        std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
+        if reject_through_removal {
+            let (tx, j) = h.start(&["w1"]);
+            // The send attempt following the durable recovery wakes this watch.
             h.bus
-                .sent_id_calls()
-                .iter()
-                .any(|(_, n)| n.body.contains("will be tried again"))
-        })
-        .await;
-    stop_after_fetch(tx, j).await;
-    assert!(owed(&h, 90).unwrap()["failure"].is_string());
-    std::fs::remove_dir_all(dir.join(hgl_ai_tree::REMOVING_FILE)).unwrap();
-    let (tx, j) = h.start(&["w1"]);
-    h.bus
-        .wait_until(|| !h.bus.sent_containing("removed demo-90").is_empty())
-        .await;
-    stop_after_fetch(tx, j).await;
-    let reports = h.bus.sent_containing("Cleanup: demo#90");
-    assert_eq!(reports.len(), 2);
-    assert!(reports[0].body.contains("tried again"));
-    assert!(reports[1].body.contains("removed demo-90"));
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+                .wait_until(|| owed(&h, 90).is_some_and(|o| o["ok"] == true))
+                .await;
+            stop_after_fetch(tx, j).await;
+            assert!(!dir.exists());
+            assert!(h.bus.sent_containing("Cleanup: demo#90").is_empty());
+            h.bus.fail_sends(Kind::Done, 0);
+        }
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .wait_until(|| h.bus.sent_containing("Cleanup: demo#90").len() >= 2)
+            .await;
+        stop_after_fetch(tx, j).await;
+        let reports = h.bus.sent_containing("Cleanup: demo#90");
+        assert_eq!(reports.len(), 2);
+        assert!(reports[0].body.contains("tried again"));
+        assert_eq!(reports[0].body, first);
+        assert!(reports[1].body.contains(if reject_through_removal {
+            "removal complete for demo-90"
+        } else {
+            "removed demo-90"
+        }));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1962,7 +1996,8 @@ async fn failed_retry_save_holds_reassignment_through_redelivery() {
     let tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
     std::fs::create_dir(&tmp).unwrap();
     let (tx, j) = h.start(&["w1"]);
-    h.bus.wait_until(|| !dir.exists()).await;
+    h.opts.local_removal_save_failed.notified().await;
+    assert!(!dir.exists());
     h.bus.deliver_in_stream(
         "w1",
         10,
@@ -2142,6 +2177,8 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         ReusedStream,
         NewCompletion,
         EarlierCreationStamp,
+        BothWritesLost,
+        DifferentLegacyHandoff,
         RegistryCompletion,
     }
     for case in [
@@ -2155,21 +2192,26 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         NewCompletion,
         RegistryCompletion,
         EarlierCreationStamp,
+        BothWritesLost,
+        DifferentLegacyHandoff,
     ] {
         let h = harness();
         h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
         let dir = legacy_checkout(&h);
         let mut file = hgl_ai_tree::read_task(&dir).unwrap();
-        let (stream, end, assign) =
-            if matches!(case, ReusedStream | NewCompletion | EarlierCreationStamp) {
-                (20, 6, 7)
-            } else {
-                (10, 42, 45)
-            };
-        if matches!(
+        let (stream, end, assign) = if matches!(
             case,
-            ClearedAssign | ReusedStream | NewCompletion | EarlierCreationStamp
+            ReusedStream
+                | NewCompletion
+                | EarlierCreationStamp
+                | BothWritesLost
+                | DifferentLegacyHandoff
         ) {
+            (20, 6, 7)
+        } else {
+            (10, 42, 45)
+        };
+        if stream == 20 || matches!(case, ClearedAssign) {
             // The first stamped Sendback clears a completed legacy
             // assignment. Later handoffs carry the same completion.
             file.assign_done_seq = Some(40);
@@ -2194,10 +2236,15 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
                 record.notes_stream = Some(20);
                 record.created_stream = Some(20);
             }
-            ClearedAssign => {
-                // The file advanced but tree_put failed.
+            ClearedAssign | BothWritesLost | DifferentLegacyHandoff => {
+                // Even the first stamped handoff may have missed tree_put.
+                record.created_stream = None;
                 record.notes_stream = None;
-                record.handoff_seq = Some(40);
+                record.handoff_seq = Some(if matches!(case, DifferentLegacyHandoff) {
+                    44
+                } else {
+                    40
+                });
                 record.assign_seq = Some(40);
             }
             EarlierCreationStamp => {
@@ -2228,7 +2275,10 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
         assert_eq!(h.bus.sent_containing("Cleanup: demo#90").len(), 2);
         assert!(owed(&h, 90).is_none());
         assert!(review.exists());
-        if matches!(case, NewCreation | NewHandoff | NewCompletion) {
+        if matches!(
+            case,
+            NewCreation | NewHandoff | NewCompletion | DifferentLegacyHandoff
+        ) {
             assert_eq!(h.bus.trees()[&record.key()], record);
             assert!(h.calls("codex").is_empty());
         } else {
@@ -2239,30 +2289,56 @@ async fn missing_retry_reconciles_the_registration_before_reassignment() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn returning_host_reconciles_only_committed_removals_while_successor_serves() {
+async fn returning_host_reconciles_removed_generations_while_successor_serves() {
     use hgl_ai_bus::Registry;
     #[derive(Clone, Copy, PartialEq)]
     enum Worker {
         Removed,
         Replacement,
         Live,
+        FailedSave,
+        FailedSaveReplacement,
+        Uncertain,
     }
-    for worker in [Worker::Removed, Worker::Replacement, Worker::Live] {
+    use Worker::*;
+    for worker in [
+        FailedSave,
+        FailedSaveReplacement,
+        Uncertain,
+        Removed,
+        Replacement,
+        Live,
+    ] {
         let h = harness();
         h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
         let dir = legacy_checkout(&h);
         let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
-        if worker == Worker::Live {
+        let retry = matches!(worker, FailedSave | FailedSaveReplacement | Uncertain);
+        if retry || worker == Live {
             std::fs::create_dir_all(obstruction.join("x")).unwrap();
         }
         h.bus.fail_sends(Kind::Done, u64::MAX);
         let (mut record, review) = land_with_surviving_review(&h, &dir, 10, 42).await;
-        if worker == Worker::Live {
+        if retry || worker == Live {
             std::fs::remove_dir_all(obstruction).unwrap();
-        } else {
+        }
+        if retry {
+            // The directory disappears, but only the generation-bound
+            // intent survives the failed result save and restart.
+            let tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
+            std::fs::create_dir(&tmp).unwrap();
+            let (tx, j) = h.start(&["w1"]);
+            h.opts.local_removal_save_failed.notified().await;
+            stop_after_fetch(tx, j).await;
+            std::fs::remove_dir(tmp).unwrap();
+            let saved = owed(&h, 90).unwrap();
+            assert!(saved["generation"].is_object() && saved["local"].is_null());
             assert!(!dir.exists());
         }
-        if worker == Worker::Replacement {
+        if worker == Uncertain {
+            std::os::unix::fs::symlink("missing", &dir).unwrap();
+        }
+        if matches!(worker, Replacement | FailedSaveReplacement) {
             record.handoff_seq = Some(44);
             h.bus.tree_put(&record).await.unwrap();
         }
@@ -2284,7 +2360,7 @@ async fn returning_host_reconciles_only_committed_removals_while_successor_serve
         assert_eq!(h.bus.lease_holder("seat.w1"), Some(holder));
         assert!(review.join("task.json").is_file());
         assert!(h.calls("codex").is_empty());
-        if worker == Worker::Removed {
+        if matches!(worker, Removed | FailedSave) {
             h.bus
                 .deliver_in_stream("w1", 10, 45, 1, note(Kind::Assign, "w1", 90, "Again"));
             assert_eq!(h.bus.wait_settled(45).await, [Ev::Ack]);
@@ -2298,11 +2374,13 @@ async fn returning_host_reconciles_only_committed_removals_while_successor_serve
             assert_eq!(held.seq, record.seq);
         }
         stop_after_fetch(tx_b, j_b).await;
-        assert_eq!(dir.join("src/.git").exists(), worker == Worker::Live);
-        assert_eq!(owed(&h, 90).is_some(), worker == Worker::Live);
+        let pending = matches!(worker, Live | Uncertain);
+        assert_eq!(dir.join("src/.git").exists(), worker == Live);
+        assert_eq!(dir.is_symlink(), worker == Uncertain);
+        assert_eq!(owed(&h, 90).is_some(), pending);
         assert_eq!(
             h.bus.sent_containing("Cleanup: demo#90").len(),
-            if worker == Worker::Live { 1 } else { 2 }
+            if pending { 1 } else { 2 }
         );
     }
 }
@@ -2397,32 +2475,14 @@ async fn unreadable_landing_marker_waits_for_proof_of_the_checkout() {
             file.branch.as_deref().unwrap()
         );
         std::fs::write(dir.join("task.json"), "unreadable").unwrap();
-        let path = h.root.join("data/bridge/cleanup/w1.json");
-        // A later absent tree's receipt marks the end of each journal pass.
-        let mark_pass = |issue| {
-            let mut entries: Vec<serde_json::Value> =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            entries.push(serde_json::json!({"repo":"demo","issue":issue,"review":false,"end":issue,"error":"retry","tries":1}));
-            std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
-        };
-        mark_pass(91);
-        let (tx, j) = h.start(&["w1"]);
-        h.bus
-            .wait_until(|| !h.bus.sent_containing("Cleanup: demo#91").is_empty())
-            .await;
-        stop_after_fetch(tx, j).await;
+        run_cleanup_pass(&h, 91).await;
         assert!(owed(&h, 90).is_some());
         assert!(dir.exists());
         if replacement {
             file.branch = Some("codex/q90-other".into());
         }
         hgl_ai_tree::write_task(&dir, &file).unwrap();
-        mark_pass(92);
-        let (tx, j) = h.start(&["w1"]);
-        h.bus
-            .wait_until(|| !h.bus.sent_containing("Cleanup: demo#92").is_empty())
-            .await;
-        stop_after_fetch(tx, j).await;
+        run_cleanup_pass(&h, 92).await;
         assert_eq!(dir.exists(), replacement);
         assert!(owed(&h, 90).is_none());
         assert_eq!(

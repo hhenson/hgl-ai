@@ -1530,6 +1530,8 @@ impl<B: BusApi> Bridge<B> {
                 local_result(rm, self.roles.work_root()),
             )
         {
+            #[cfg(feature = "test-util")]
+            self.opts.local_removal_save_failed.notify_one();
             return (
                 removed,
                 Err(format!(
@@ -1544,12 +1546,20 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// A successor can serve the seat but cannot retire this host's
-    /// registration. Under the local lock, finish only recorded deletions.
-    /// No checkout access, delivery settlement or task-wide end is needed.
+    /// registration. Under the local lock, finish only proven deletions.
+    /// Leave checkout changes and delivery settlement to the lease owner.
     pub(super) async fn reconcile_local_cleanup(&self, seat: &SeatRt) {
-        let removed = lock(&seat.cleanup).pending_deregistrations();
-        for item in removed {
+        let pending = lock(&seat.cleanup).pending_deregistrations();
+        for item in pending {
             let task = item.task();
+            // A crash can leave just the intent, and even a recorded
+            // deletion can have a new occupant. Only NotFound is proof.
+            let Some(dir) = self.roles.task_dir(seat.name(), &task, item.review) else {
+                continue;
+            };
+            if !matches!(checkout_present(&dir), Ok(false)) {
+                continue;
+            }
             if let Err(error) = self
                 .deregister_checkout(seat, &task, item.review, item.generation.as_ref())
                 .await
@@ -1853,8 +1863,10 @@ impl<B: BusApi> Bridge<B> {
             let task = item.task();
             let name = self.roles.task_dir_name(&task, item.review);
             let failure = match &item.local {
-                Some(details) => format!("removed {name}, {details}. Deregistration failed"),
-                None => format!("removal of {name} failed"),
+                Some(details) if item.failed_after_removal => {
+                    format!("removed {name}, {details}. Deregistration failed")
+                }
+                _ => format!("removal of {name} failed"),
             };
             let body = format!(
                 "[bridge] {}/{}: Cleanup: {}#{}: {failure}. It will be tried again unless reassigned. {}",

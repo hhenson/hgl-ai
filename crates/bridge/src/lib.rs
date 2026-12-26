@@ -159,6 +159,8 @@ pub struct Options {
     pub scripted_cli_root: Option<PathBuf>,
     #[cfg(feature = "test-util")]
     pub captured_command: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "test-util")]
+    pub local_removal_save_failed: Arc<tokio::sync::Notify>,
     pub config_path: Option<PathBuf>,
     pub bins: BTreeMap<Runtime, PathBuf>,
     /// How turns are capped; `None` detects it (`hgl_ai_cap::Method::detect`).
@@ -201,6 +203,8 @@ impl Options {
             scripted_cli_root: None,
             #[cfg(feature = "test-util")]
             captured_command: Arc::default(),
+            #[cfg(feature = "test-util")]
+            local_removal_save_failed: Arc::default(),
             config_path: Config::default_path().ok(),
             bins: Runtime::ALL
                 .iter()
