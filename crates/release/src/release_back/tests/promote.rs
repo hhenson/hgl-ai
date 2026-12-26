@@ -474,6 +474,13 @@ struct Harness {
 }
 
 #[cfg(feature = "integration-tests")]
+impl hgl_ai_bus::TickClock for Harness {
+    fn now_secs(&self) -> i64 {
+        self.now.lock().unwrap().timestamp()
+    }
+}
+
+#[cfg(feature = "integration-tests")]
 impl Harness {
     fn new() -> Self {
         let fork = GitFixture::new("alpha-fork");
@@ -529,6 +536,7 @@ impl Harness {
         let now = *self.now.lock().unwrap();
         PassOpts {
             builds: &self.builds,
+            clock: self,
             expected: None,
             prepare: PrepareOpts {
                 repo: "alpha",
@@ -755,6 +763,87 @@ async fn green_candidate_promotes_then_moves_public_and_replies_once() {
     assert!(h.record().await.replies.is_empty(), "the final scan ran");
     assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
     assert_eq!(h.api.posts.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn absent_job_deadline_survives_preparation_and_restart_after_push() {
+    for crash in [false, true] {
+        let h = Harness::new();
+        h.advance(120); // 12:00
+        let opts = h.pass_opts("first");
+        let pushed = h.advance(5);
+        if crash {
+            // Store prepared, checking and the push intent. Lose the observation of R.
+            h.store.arm(4, false);
+        }
+        let out = release_pass(
+            &h.fork_port,
+            &h.public_port,
+            &h.api,
+            &h.store,
+            &h.alerts,
+            &opts,
+        )
+        .await;
+        let (id, r, state) = h.attempt().await;
+        assert_eq!(state, AttemptState::Checking);
+        assert_eq!(h.candidate(&id), Some(r));
+        let saved = h.record().await.attempt.unwrap();
+        assert_eq!(saved.candidate_push_at, Some(pushed.to_rfc3339()));
+        if crash {
+            assert!(out.unwrap_err().to_string().contains("scripted crash"));
+            assert!(saved.candidate_seen_at.is_none());
+            h.advance(35); // 12:40
+        } else {
+            assert!(matches!(out.unwrap(), PassOutcome::Waiting(_)));
+            h.advance(25); // 12:30
+            assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+            assert_eq!(h.alerts.deliveries(), 0);
+            h.advance(5); // 12:35
+        }
+        let out = h.pass_as("restart").await.unwrap();
+        assert!(
+            matches!(&out, PassOutcome::Failed { attempt, reason }
+            if attempt == &id && reason.contains("test absent")),
+            "{out:?}"
+        );
+        assert_eq!(h.candidate(&id), None);
+        assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+        assert_eq!(h.public_main(), h.p);
+        assert_eq!(h.alerts.deliveries(), 1);
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn retry_after_an_unsent_intent_gives_the_new_push_its_full_window() {
+    let h = Harness::new();
+    h.store.arm(3, true); // Intent saved, create not sent.
+    assert!(
+        h.pass()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("scripted crash")
+    );
+    let (id, r, _) = h.attempt().await;
+    assert_eq!(h.candidate(&id), None);
+    let sent = h.advance(40);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    assert_eq!(h.candidate(&id).as_ref(), Some(&r));
+    assert_eq!(
+        h.record().await.attempt.unwrap().candidate_push_at,
+        Some(sent.to_rfc3339())
+    );
+    h.advance(29);
+    h.api.green(&id, &r);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r);
+    assert_eq!(h.alerts.deliveries(), 0);
 }
 
 #[cfg(feature = "integration-tests")]
@@ -1769,6 +1858,42 @@ async fn a_reopened_item_is_scanned_again_and_not_dropped() {
     assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn moved_candidate_survives_closure_and_restart_until_its_own_r_returns() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, state) = h.attempt().await;
+    assert_eq!(state, AttemptState::Checking);
+    let branch = format!("refs/heads/{}", candidate_branch(&id));
+    run_git(&h.public.bare, &["update-ref", &branch, &h.p, &r]);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert!(h.record().await.attempt.is_none());
+    assert_eq!(h.candidate(&id).as_ref(), Some(&h.p));
+    assert!(
+        h.alerts
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body.contains("left in place"))
+    );
+
+    h.advance(3 * 24 * 60);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (active, active_r, _) = h.attempt().await;
+    assert!(h.record().await.failures.is_empty());
+    assert_eq!(h.candidate(&id).as_ref(), Some(&h.p));
+    run_git(&h.public.bare, &["update-ref", &branch, &r, &h.p]);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    assert_eq!(h.candidate(&id), None);
+    assert_eq!(h.candidate(&active), Some(active_r));
+    assert_eq!(h.public_main(), h.p);
+}
+
 /// Review of #878: a displaced holder's delayed create-only push that brings a cleaned-up
 /// candidate back is deleted again by the next pass.
 #[cfg(feature = "integration-tests")]
@@ -2155,6 +2280,7 @@ async fn live_daily_release_tick_and_manual_trigger_recover_without_repeating_a_
         let run = async |tick: ScheduledTick<'_>| {
             let mut opts = h.pass_opts("scheduled-release");
             opts.prepare.now = DateTime::from_timestamp(clock.now_secs(), 0).unwrap();
+            opts.clock = clock;
             pass_with_tick(
                 &h.fork_port,
                 &h.public_port,

@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFX524400000000000000034",
+    "kind": "req.release.override",
+    "v": 4,
+    "time": "20261226T090000Z",
+    "sender": "operator",
+    "until": "20261226T090500Z"
+  },
+  "body": {
+    "way": "publish",
+    "item": {
+      "repo": "demo",
+      "head": "89abcdef0123456789abcdef0123456789abcdef",
+      "tag": "v2026.12.13"
+    },
+    "reason": "Ask the owner about the missing rehearsal."
+  }
+}

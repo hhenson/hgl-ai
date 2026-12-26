@@ -215,7 +215,7 @@
     "error": {
       "type": "string",
       "minLength": 1,
-      "description": "Added: cap's own error line on stderr where no result is written: v2's `hgl-ai cap: PROGRAM: command not found` (127) or `permission denied` (126), a cap that the host did not admit (125), cap's own failure (1), a usage error (2)."
+      "description": "Added: cap's own error line on stderr where no result is written: v2's `hgl-ai cap: PROGRAM: command not found` (127) or `permission denied` (126), a cap that the host did not admit (125), cap's own failure (1), a usage error (2). It must be one nonblank line (reader check)."
     },
     "exit": {
       "type": "integer",
@@ -834,7 +834,7 @@
       "required": [
         "error"
       ],
-      "description": "No result, an error line instead: the command did not run, or cap failed. With 125 nothing ran."
+      "description": "No result, an error line instead: the command did not run, or cap failed. With 125 nothing ran. On pre-execution errors (2, 125, 126 or 127), `lines` must be empty (reader check)."
     }
   ]
 }

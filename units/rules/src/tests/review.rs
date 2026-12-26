@@ -82,6 +82,7 @@ async fn malformed_review_is_refused_on_set_and_revert() {
         ("/rule/0", "path", json!([path, path])),
         ("/rule/0", "path", json!([["p"]])),
         ("/rule/0/path/1", "weight", json!(1)),
+        ("/rule/0/path/1", "train_main", json!("stacked")),
         ("/rule/0/path/1", "stage", json!([])),
         ("/rule/0/path/1", "stage", json!([stage, stage])),
         ("/rule/0/path/1", "stage", json!([["a", ["key"], "any"]])),
@@ -97,6 +98,9 @@ async fn malformed_review_is_refused_on_set_and_revert() {
         ("proof", json!([])),
         ("proof", json!(["trust"])),
         ("main", json!("anywhere")),
+        ("main", json!("stacked")),
+        ("train_main", json!("stack")),
+        ("train_main", Value::Null),
         ("carry", json!(["guess"])),
         ("reviewer", json!("nobody")),
         ("reviewer", json!([])),
@@ -114,6 +118,12 @@ async fn malformed_review_is_refused_on_set_and_revert() {
         rows["rule"][0]["path"][1]["stage"][0][field] = value;
         bad.push(rows);
     }
+    // Even a valid train choice cannot supply the required main.
+    let mut rows = valid.clone();
+    let stage = &mut rows["rule"][0]["path"][1]["stage"][0];
+    stage["train_main"] = json!("stacked");
+    stage.as_object_mut().unwrap().remove("main");
+    bad.push(rows);
     for field in ["main", "proof"] {
         let mut rows = valid.clone();
         rows["rule"][0]["path"][1]["stage"][0]
@@ -224,6 +234,116 @@ async fn review_publication_waits_for_the_archive_and_replays_once() {
     );
     restarted.hub.doc_delete(RULES, now.revision).await.unwrap();
     assert!(!proved(&reader, &now).await);
+}
+
+fn train_by_risk() -> Value {
+    let example: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/rules/doc.rules.v2.examples/ok/review-train-by-risk.json"
+    ))
+    .unwrap();
+    example["review"].clone()
+}
+
+#[tokio::test]
+async fn train_choice_switches_and_reverts_only_with_owner_authority() {
+    use crate::review_policy::{MainNeed, Policy, TrainMain};
+
+    let (_, ctx) = fixture();
+    let rows = train_by_risk();
+    let old = ok(&ctx, &set("prior", "review", dec19())).await;
+    refuse_intact(&ctx, &controller(set("denied", "review", rows.clone()))).await;
+    let selected = ok(&ctx, &tapped(set("select", "review", rows.clone()))).await;
+    let saved = current(&ctx).await;
+    assert_eq!(saved["review"], rows);
+
+    // Coordinator and Lander evaluate the selectors. Only an explicit
+    // ordinary risk can match the stacked row in this policy.
+    let rules = serde_json::from_value::<Policy>(saved["review"].clone())
+        .unwrap()
+        .rule;
+    assert_eq!(rules.len(), 2);
+    for (row, risk, choice) in [
+        (&rules[0], "ordinary", TrainMain::Stacked),
+        (&rules[1], "sensitive", TrainMain::Disjoint),
+    ] {
+        assert_eq!(row.when.risk.as_deref().unwrap(), [risk]);
+        let stage = &row.path[0].stage[0];
+        assert_eq!(stage.main, MainNeed::Current);
+        assert_eq!(stage.train_main, Some(choice));
+    }
+
+    let mut switched = rows.clone();
+    for choice in ["any", "current"] {
+        switched["rule"][0]["path"][0]["stage"][0]["train_main"] = json!(choice);
+        let reply = ok(&ctx, &set(choice, "review", switched.clone())).await;
+        assert_eq!(reply["state"], "changed");
+        assert_eq!(current(&ctx).await["review"], switched);
+    }
+    // Only train_main differs.
+    refuse_intact(&ctx, &controller(revert("blocked", &selected["revision"]))).await;
+    let restored = ok(&ctx, &revert("restore", &selected["revision"])).await;
+    assert_eq!(current(&ctx).await["review"], rows);
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    assert_eq!(event["revision"], restored["revision"]);
+    assert_eq!(event["reverted_to"], selected["revision"]);
+    assert_eq!(event["keys"], json!(["review"]));
+    ok(&ctx, &tapped(revert("prior-rows", &old["revision"]))).await;
+    assert_eq!(current(&ctx).await["review"], dec19());
+}
+
+#[tokio::test]
+async fn unrelated_edit_keeps_review_and_its_evidence_across_restart() {
+    check_review_restart(dec19()).await;
+    check_review_restart(train_by_risk()).await;
+}
+
+async fn check_review_restart(rows: Value) {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let set_reply = ok(&ctx, &set("policy", "review", rows.clone())).await;
+    let first = revision_key(set_reply["revision"].as_u64().unwrap());
+    let original = h.doc_get(&first).await.unwrap().unwrap();
+    assert_eq!(original.value["document"], json!({"review":rows}));
+
+    // Stop after the unrelated edit is archived but before its event is published.
+    let edit = controller(set("count", "tasks_in_hand", json!(4)));
+    bus.cut("evt.rules.changed", 0);
+    assert!(Rules.request(&ctx, &edit).now_or_never().is_none());
+    let doc = h.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(doc.value, json!({"review":rows,"tasks_in_hand":4}));
+    let n = doc.revision.0;
+    let key = revision_key(n);
+    let archive = h.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(bus.stored().len(), 1);
+
+    let restarted = context(&bus);
+    let reader = bus.connect("coordinator");
+    store::apply(restarted.hub.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap();
+    let replay = Rules.request(&restarted, &edit).await;
+    assert!(replay.repeated);
+    assert_eq!(
+        replay.value.unwrap(),
+        json!({"state":"changed","revision":n})
+    );
+    assert!(proved(&reader, &doc).await);
+    assert_eq!(h.doc_get(&first).await.unwrap().unwrap(), original);
+    assert_eq!(h.doc_get(&key).await.unwrap().unwrap(), archive);
+    let event = reader
+        .fetch(&format!("rules-rev-{n}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.body["keys"], json!(["tasks_in_hand"]));
+    assert_eq!(event.body["by"], "control");
+    assert_eq!(event.body["reason"], "adjust");
+    assert_eq!(
+        archive.value,
+        json!({"document":doc.value,"event":event.body,"review_checked":true,
+            "verb":"set","request":"count"})
+    );
+    assert_eq!(bus.stored().len(), 2);
 }
 
 #[tokio::test]

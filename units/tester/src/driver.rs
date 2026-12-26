@@ -14,8 +14,6 @@ pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 mod failed;
 pub(crate) mod figures;
-#[cfg(target_os = "macos")]
-mod mac_cpu;
 pub(crate) mod peaks;
 mod schedule;
 mod step;
@@ -285,8 +283,9 @@ fn drive_at_width<const WIDTH: usize>(
                 &mut serial,
                 exec.platform(),
                 std::env::consts::ARCH,
-                opts.serial_processors
-                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
+                opts.serial_processors.unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(usize::MAX, usize::from)
+                }),
             );
             recipe = &serial;
             result

@@ -526,17 +526,19 @@ async fn a_bind_with_no_answer_is_finished_when_the_bridge_states_it() {
 
 /// The bridge of host-b makes the open bind void, which is the request after
 /// `n` others.
-async fn makes_void(p: &Player, open: &Value, n: usize) {
+pub(super) async fn makes_void(p: &Player, open: &Value, n: usize) {
     let bridge = p.connect("bridge.host-b");
     p.hub.until(|_| sent(p, "req.bridge.bind").len() > n).await;
     let void = sent(p, "req.bridge.bind")[n].clone();
     assert_eq!(void.body["void"], true);
     assert_eq!(void.body["host"], "host-b");
     assert_eq!(void.body["number"], open["number"]);
-    let doc = json!({"seat":open["worker"],"repo":"hgl-ai","issue":66,"bindings":[],
-        "voided":[open["number"]]});
-    let key = "doc.bridge.seat.worker.impl.hgl-ai.66";
-    bridge.doc_create(key, doc).await.unwrap();
+    let worker = &open["worker"];
+    let seat: hgl_ai_kit::Seat = serde_json::from_value(worker.clone()).unwrap();
+    let doc = json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],
+        "bindings":[],"voided":[open["number"]]});
+    let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
+    bridge.doc_create(&key, doc).await.unwrap();
     let done = Reply::done().body(&void.env.id);
     bridge.answer(&void, done).await.unwrap();
 }

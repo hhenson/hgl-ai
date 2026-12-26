@@ -547,7 +547,6 @@ impl KeyLocks {
 pub struct Worker {
     pub(crate) lane: Arc<Lane>,
     active: Active,
-    slots: Arc<tokio::sync::Semaphore>,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     tasks: KeyLocks,
     queues: KeyLocks,
@@ -593,14 +592,17 @@ async fn announce(h: &dyn Hub, mut r: Value) -> Result<()> {
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
-        let slots = lane.cfg.resources.concurrency.max(1) as usize;
+        let slots = lane
+            .cfg
+            .resources
+            .slots
+            .unwrap_or(lane.cfg.resources.concurrency.max(1));
         Self {
             lane: Arc::new(lane),
             active: Default::default(),
             tasks: Default::default(),
             queues: Default::default(),
-            line: Arc::new(tokio::sync::watch::channel(Default::default()).0),
-            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
             startup: Default::default(),
             discovery: Default::default(),
@@ -1024,10 +1026,9 @@ impl Worker {
         if lock.is_some() {
             turn.step(line::At::Place);
         }
-        let _slot = self.wait_for(h.as_ref(), id, &self.slots, cancel).await?;
+        self.wait_for_place(h.as_ref(), &turn, cancel).await?;
         // The newer build can be known before its event has ended this run.
         replaced::check(h.as_ref(), r, &b).await?;
-        turn.step(line::At::Runs);
         ensure!(!cancel.is_cancelled(), "ended");
         begun.store(true, Ordering::Relaxed);
         let Some(d) = self.begin(h.as_ref(), id).await? else {
@@ -1427,8 +1428,7 @@ impl Worker {
         let b = &m.body;
         match m.env.kind.as_str() {
             "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
-                // Every tester is given it. One that can run it takes it, and
-                // the first of those to save the run is its owner.
+                // Each eligible tester gets the event. The first create fixes its owner.
                 if !self.claims(h, b) {
                     return Ok(());
                 }
@@ -1441,7 +1441,14 @@ impl Worker {
                 }
                 // `unskip` gives the event once, so a lost answer is no refusal.
                 retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
-                self.submit(h, r.clone()).await?;
+                if h.host().is_some()
+                    && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
+                    && !self.owns(&saved.value)
+                {
+                    Self::check_replay(&saved.value, &r)?;
+                } else {
+                    self.submit(h, r.clone()).await?;
+                }
                 retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {

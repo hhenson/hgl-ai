@@ -12,41 +12,98 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use regex::{Captures, Regex};
+use regex::Regex;
 
 use crate::{
     diff::Diff,
     finding::Finding,
     rust_source::{Span, matching_delimiter, re, skip_space, string_literals, strip_comments},
     source::Source,
-    test_code::test_code,
+    test_code::{
+        imports::{Imports, extract_path_before},
+        sleep_cfg_views, test_code,
+    },
 };
 
 const RULE: &str = "test-sleeps";
 const KINDS: [&str; 4] = ["sleep", "poll", "timeout", "timer"];
 
-/// `code` with calls and paths through a renamed import of the file spelt by the original name.
-fn unaliased(full: &str, code: String) -> Result<String> {
-    let (_, full) = strip_comments(full);
-    let mut code = code;
-    for import in re!(r"\buse\b[^;]*;").find_iter(&full) {
-        for renamed in re!(
-            r"\b(sleep|sleep_until|timeout|timeout_at|yield_now|spin_loop|park_timeout|interval|interval_at|SystemTime)\s+as\s+([A-Za-z_]\w*)"
-        )
-        .captures_iter(import.as_str())
-        {
-            if &renamed[2] == "_" {
-                continue;
-            }
-            let call = Regex::new(&format!(r"(^|[^.\w]){}(\s*(?:\(|::))", &renamed[2]))?;
-            code = call
-                .replace_all(&code, |m: &Captures<'_>| {
-                    format!("{}{}{}", &m[1], &renamed[1], &m[2])
-                })
-                .into_owned();
+const WAIT_NAMES: &[&str] = &[
+    "sleep",
+    "sleep_until",
+    "timeout",
+    "timeout_at",
+    "yield_now",
+    "spin_loop",
+    "park_timeout",
+    "interval",
+    "interval_at",
+    "SystemTime",
+];
+
+/// Spell calls by the import bound in this configuration. Keep their original
+/// offsets so the same site counts once across configurations.
+fn unaliased(code: String, full: &str) -> (String, Vec<AliasEdit>) {
+    let imports = Imports::parse(full);
+    let mut normalized = String::with_capacity(code.len());
+    let mut edits = Vec::new();
+    let mut start = 0;
+    for matched in re!(r"\b([A-Za-z_]\w*)\s*\(").captures_iter(&code) {
+        let alias = matched.get(1).unwrap();
+        let Some((path_at, path)) = extract_path_before(&code, alias.end()) else {
+            continue;
+        };
+        if code[..path_at].trim_end().ends_with('.') || defines(&code, path_at) {
+            continue;
         }
+        let resolved = imports.resolve_value(path_at, path);
+        let (range, name) = if resolved
+            .strip_suffix("::now")
+            .is_some_and(|ty| ty.rsplit("::").next() == Some("SystemTime"))
+            && let Some(separator) = code[..alias.start()].trim_end().strip_suffix("::")
+            && let Some((type_at, ty)) = extract_path_before(&code, separator.len())
+        {
+            let end = type_at + ty.len();
+            let last = ty.rsplit("::").next().unwrap_or(ty).trim();
+            (end - last.len()..end, "SystemTime")
+        } else {
+            (
+                alias.range(),
+                resolved.rsplit("::").next().unwrap_or(&resolved),
+            )
+        };
+        if name == &code[range.clone()] || !WAIT_NAMES.contains(&name) {
+            continue;
+        }
+        normalized.push_str(&code[start..range.start]);
+        let begin = normalized.len();
+        normalized.push_str(name);
+        start = range.end;
+        edits.push(AliasEdit {
+            begin,
+            end: normalized.len(),
+            original: range,
+        });
     }
-    Ok(code)
+    normalized.push_str(&code[start..]);
+    (normalized, edits)
+}
+
+struct AliasEdit {
+    begin: usize,
+    end: usize,
+    original: std::ops::Range<usize>,
+}
+
+fn original_offset(edits: &[AliasEdit], offset: usize) -> usize {
+    let index = edits.partition_point(|edit| edit.begin <= offset);
+    let Some(edit) = index.checked_sub(1).map(|index| &edits[index]) else {
+        return offset;
+    };
+    if offset < edit.end {
+        return edit.original.start;
+    }
+    edit.original.end + (offset - edit.end)
 }
 
 /// The offsets of the body braces of the block whose keyword ends at `start`.
@@ -322,44 +379,30 @@ fn sites(files: &BTreeMap<String, String>) -> Result<Sites> {
     for (path, test) in test_code(files) {
         let raw = &files[&path];
         let (text, code) = strip_comments(&test);
-        // Lines, not offsets: spelling a renamed call out moves offsets only.
-        let children: Vec<_> = child_sleeps(&text, &code)
+        let child_lines = child_sleeps(&text, &code)
             .into_iter()
-            .map(|at| line_of(&text, at))
-            .collect();
-        let code = unaliased(raw, code)?;
-        let lines = |offsets: Vec<usize>| -> Vec<usize> {
-            offsets.into_iter().map(|at| line_of(&code, at)).collect()
-        };
-        // A `.sleep(...)` method is an injected clock or system, not a sleep.
-        let mut sleep = lines(
-            re!(r"\bsleep(?:_until)?\s*\(")
-                .find_iter(&code)
-                .map(|m| m.start())
-                .filter(|&at| !defines(&code, at) && !code[..at].trim_end().ends_with('.'))
-                .collect(),
-        );
-        sleep.extend(children);
-        let mut timeout = lines(
-            re!(r"\b(?:timeout|timeout_at|recv_timeout|wait_timeout|wait_timeout_while)\s*\(")
-                .find_iter(&code)
-                .map(|m| m.start())
-                .filter(|&at| !defines(&code, at))
-                .collect(),
-        );
-        timeout.extend(lines(clock_checks(&code).into_iter().collect()));
-        // A method or a type's own `interval` is a setting, not a timer.
-        let timer = lines(
-            re!(r"\binterval(?:_at)?\s*\(")
-                .find_iter(&code)
-                .map(|m| m.start())
-                .filter(|&at| {
-                    !defines(&code, at)
-                        && !re!(r"(?:\.|\b[A-Z]\w*\s*::)$").is_match(code[..at].trim_end())
-                })
-                .collect(),
-        );
-        let mut at = [sleep, lines(polling_loops(&code)?), timeout, timer];
+            .map(|at| line_of(raw, at));
+        let (full_text, full_code) = strip_comments(raw);
+        let mut offsets: [BTreeSet<usize>; KINDS.len()] = Default::default();
+        if re!(r"\b(?:as|type)\b").is_match(&full_code)
+            && WAIT_NAMES.iter().any(|name| full_code.contains(name))
+        {
+            for (selected, full) in sleep_cfg_views(&path, &code, &full_text, &full_code) {
+                let (normalized, edits) = unaliased(selected, &full);
+                for (all, view) in offsets.iter_mut().zip(wait_sites(&normalized)?) {
+                    all.extend(view.into_iter().map(|at| original_offset(&edits, at)));
+                }
+            }
+        } else {
+            offsets = wait_sites(&code)?.map(|sites| sites.into_iter().collect());
+        }
+        let mut at = offsets.map(|sites| {
+            sites
+                .into_iter()
+                .map(|at| line_of(raw, at))
+                .collect::<Vec<_>>()
+        });
+        at[0].extend(child_lines);
         let excepted = excepted(raw);
         for lines in &mut at {
             lines.retain(|line| !excepted.contains(line));
@@ -370,6 +413,31 @@ fn sites(files: &BTreeMap<String, String>) -> Result<Sites> {
         }
     }
     Ok(found)
+}
+
+fn wait_sites(code: &str) -> Result<[Vec<usize>; KINDS.len()]> {
+    // A `.sleep(...)` method belongs to an injected clock or system.
+    let sleep = re!(r"\bsleep(?:_until)?\s*\(")
+        .find_iter(code)
+        .map(|m| m.start())
+        .filter(|&at| !defines(code, at) && !code[..at].trim_end().ends_with('.'))
+        .collect();
+    let mut timeout: Vec<_> =
+        re!(r"\b(?:timeout|timeout_at|recv_timeout|wait_timeout|wait_timeout_while)\s*\(")
+            .find_iter(code)
+            .map(|m| m.start())
+            .filter(|&at| !defines(code, at))
+            .collect();
+    timeout.extend(clock_checks(code));
+    // A method or a type's own `interval` is a setting.
+    let timer = re!(r"\binterval(?:_at)?\s*\(")
+        .find_iter(code)
+        .map(|m| m.start())
+        .filter(|&at| {
+            !defines(code, at) && !re!(r"(?:\.|\b[A-Z]\w*\s*::)$").is_match(code[..at].trim_end())
+        })
+        .collect();
+    Ok([sleep, polling_loops(code)?, timeout, timer])
 }
 
 /// The unit or the kit that holds a Rust file.
@@ -866,6 +934,247 @@ fn each() { for file in files { touch(file, SystemTime::now()); } }
             .filter(|f| f.rule == RULE)
             .map(|f| (f.file.clone(), f.line.unwrap(), f.message.clone()))
             .collect()
+    }
+
+    #[test]
+    fn sibling_test_modules_can_rename_different_waits_the_same_way() {
+        let at = "units/demo/src/lib.rs";
+        let with_sleep = r#"#[cfg(test)]
+mod sleeping {
+    use std::thread::SLEEP as wait;
+    #[test]
+    fn check() { wait(Duration::ZERO); }
+}
+"#;
+        let with_timeout = r#"#[cfg(test)]
+mod timing {
+    use tokio::time::timeout as wait;
+    #[tokio::test]
+    async fn check() { wait(Duration::ZERO, std::future::ready(())).await.unwrap(); }
+}
+"#;
+        for (head, line) in [
+            (format!("{with_sleep}{with_timeout}"), 11),
+            (format!("{with_timeout}{with_sleep}"), 5),
+        ] {
+            let found = judged(&[(at, with_sleep)], &[(at, &head)]);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!((found[0].0.as_str(), found[0].1), (at, line));
+            assert!(
+                found[0]
+                    .2
+                    .starts_with("timeout: 1 in this file, 0 at the base")
+            );
+        }
+    }
+
+    #[test]
+    fn renamed_waits_use_the_nearest_scope_and_allow_explicit_parent_paths() {
+        let cases = r#"
+use std::thread::SLEEP as wait;
+fn outer() {
+    use tokio::time::timeout as wait;
+    wait(limit, event);
+    self::wait(tick);
+}
+mod child {
+    fn run() { super::wait(tick); }
+    fn glob() { use super::*; wait(tick); }
+}
+"#;
+        assert_eq!(
+            counted(&[("units/demo/tests/all.rs", cases)]),
+            [
+                "sleep units/demo/tests/all.rs 3",
+                "timeout units/demo/tests/all.rs 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn qualified_waits_resolve_in_the_named_module() {
+        let path = "units/demo/src/lib.rs";
+        let imports = r#"
+use std::thread::SLEEP as wait;
+mod helpers { pub(super) use std::thread::SLEEP as wait; }
+mod unrelated { pub(super) use std::mem::drop as wait; }
+"#;
+        for (call, count) in [
+            ("crate::wait", 1),
+            ("helpers::wait", 1),
+            ("unrelated::wait", 0),
+        ] {
+            let before = format!("{imports}#[test]\nfn check() {{}}\n");
+            let after = format!("{imports}#[test]\nfn check() {{\n    {call}(tick);\n}}\n");
+            assert_eq!(
+                judged(&[(path, &before)], &[(path, &after)]).len(),
+                count,
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chained_alias_does_not_depend_on_a_sibling_import() {
+        let path = "units/demo/src/lib.rs";
+        let base = r#"
+use std::thread::SLEEP as delay;
+#[cfg(test)]
+mod child {
+    use super::delay as wait;
+    #[test]
+    fn check() { wait(tick); }
+}
+"#;
+        let head =
+            format!("{base}#[cfg(test)] mod sibling {{ use tokio::time::timeout as wait; }}");
+        for text in [base, &head] {
+            assert_eq!(counted(&[(path, text)]), ["sleep units/demo/src/lib.rs 1"]);
+        }
+        assert_eq!(judged(&[(path, base)], &[(path, &head)]), []);
+    }
+
+    #[test]
+    fn wait_imports_are_resolved_with_the_active_cfg() {
+        let path = "units/demo/src/lib.rs";
+        let unit = "#[cfg(test)] use std::thread::SLEEP as wait;\n";
+        let production = "#[cfg(not(test))] use std::mem::drop as wait;\n";
+        for imports in [format!("{unit}{production}"), format!("{production}{unit}")] {
+            let before = format!("{imports}#[test]\nfn check() {{}}\n");
+            let after = format!("{imports}#[test]\nfn check() {{\n    wait(tick);\n}}\n");
+            let found = judged(&[(path, &before)], &[(path, &after)]);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!((found[0].0.as_str(), found[0].1), (path, 5));
+            assert!(
+                found[0]
+                    .2
+                    .starts_with("sleep: 1 in this file, 0 at the base")
+            );
+        }
+    }
+
+    #[test]
+    fn compact_and_spaced_grouped_imports_resolve_the_same_way() {
+        let path = "units/demo/src/lib.rs";
+        for space in ["", " "] {
+            let text = format!(
+                "use{space}{{std::thread::SLEEP as wait}};\n#[test]\nfn check() {{ wait(tick); }}"
+            );
+            assert_eq!(counted(&[(path, &text)]), ["sleep units/demo/src/lib.rs 1"]);
+        }
+    }
+
+    #[test]
+    fn kit_support_counts_wait_aliases_in_the_library_build() {
+        let at = "kit/src/testing.rs";
+        let direct = "#[cfg(not(test))]\npub fn helper() { std::thread::SLEEP(tick); }";
+        let renamed = r#"
+#[cfg(not(test))] use std::thread::SLEEP as wait;
+#[cfg(not(test))] pub fn helper() { wait(tick); }
+"#;
+        for source in [direct, renamed] {
+            assert_eq!(counted(&[(at, source)]), ["sleep kit/src/testing.rs 1"]);
+        }
+    }
+
+    #[test]
+    fn non_test_feature_views_scan_helpers_but_exclude_test_functions() {
+        let at = "units/demo/src/lib.rs";
+        let imports = r#"
+#[cfg(not(test))] use std::thread::SLEEP as wait;
+#[cfg(test)] use std::mem::drop as wait;
+"#;
+        let test = format!(
+            "{imports}#[cfg(feature = \"integration\")]\n#[test]\nfn check() {{ wait(tick); }}"
+        );
+        let helper = format!(
+            "{imports}#[cfg(feature = \"integration\")]\npub fn helper() {{ wait(tick); }}"
+        );
+        assert_eq!(counted(&[(at, &test)]), [] as [&str; 0]);
+        assert_eq!(counted(&[(at, &helper)]), ["sleep units/demo/src/lib.rs 1"]);
+    }
+
+    #[test]
+    fn kit_library_excludes_renamed_tokio_test_functions() {
+        let at = "kit/src/testing.rs";
+        let imports = r#"
+#[cfg(not(test))] use std::thread::SLEEP as wait;
+#[cfg(test)] use std::mem::drop as wait;
+use tokio::test as check;
+"#;
+        for attr in ["#[tokio::test]", "#[check]"] {
+            let source = format!("{imports}{attr}\nasync fn sample() {{ wait(tick); }}");
+            assert!(counted(&[(at, &source)]).is_empty(), "{attr}");
+        }
+        let helper = format!("{imports}pub fn sample() {{ wait(tick); }}");
+        assert_eq!(counted(&[(at, &helper)]), ["sleep kit/src/testing.rs 1"]);
+    }
+
+    #[test]
+    fn a_module_import_does_not_shadow_a_wait_function() {
+        let at = "units/demo/src/lib.rs";
+        for module in ["clock", "wait"] {
+            let source = format!(
+                "use std::thread::SLEEP as wait;\n#[test]\nfn example() {{ use std::time as {module}; wait({module}::Duration::ZERO); }}"
+            );
+            assert_eq!(
+                counted(&[(at, &source)]),
+                ["sleep units/demo/src/lib.rs 1"],
+                "{module}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_only_imports_leave_the_outer_wait_visible() {
+        let at = "units/demo/src/lib.rs";
+        let actual = [
+            ("", "std::time::Duration as wait"),
+            ("", "std::fs as wait"),
+            ("mod inner { pub type wait = std::time::Duration; }", "inner::wait"),
+        ].map(|(module, import)| {
+            let source = format!(
+                "use std::thread::SLEEP as wait; {module}\n#[test]\nfn example() {{ use {import}; wait(std::time::Duration::ZERO); }}"
+            );
+            counted(&[(at, &source)])
+        });
+        assert_eq!(actual, [["sleep units/demo/src/lib.rs 1"]; 3]);
+    }
+
+    #[test]
+    fn kit_library_recognizes_a_test_macro_sharing_a_value_import() {
+        let source = r#"
+#[cfg(not(test))] use std::thread::SLEEP as wait;
+#[cfg(test)] use std::mem::drop as wait;
+use tokio::test as check;
+use tokio::time::pause as check;
+#[check] async fn sample() { wait(tick); }
+"#;
+        assert!(counted(&[("kit/src/testing.rs", source)]).is_empty());
+    }
+
+    #[test]
+    fn local_is_a_valid_wait_alias() {
+        let at = "units/demo/src/lib.rs";
+        let source = "use std::thread::SLEEP as local;\n#[test]\nfn check() { local(tick); }";
+        assert_eq!(counted(&[(at, source)]), ["sleep units/demo/src/lib.rs 1"]);
+    }
+
+    #[test]
+    fn now_as_a_wait_alias_counts_with_or_without_a_crate_qualifier() {
+        let at = "units/demo/src/lib.rs";
+        for callee in ["now", "crate::now"] {
+            let source = format!(
+                "use std::thread::SLEEP as now;\n#[test]\nfn check() {{ {callee}(tick); }}"
+            );
+            assert_eq!(
+                counted(&[(at, &source)]),
+                ["sleep units/demo/src/lib.rs 1"],
+                "{callee}"
+            );
+        }
+        let clock = "use std::time::SystemTime as Wall;\n#[test]\nfn check() { Wall::now(); SystemTime::now(); }";
+        assert!(counted(&[(at, clock)]).is_empty());
     }
 
     fn calls(n: usize) -> String {

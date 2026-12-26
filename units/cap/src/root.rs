@@ -38,5 +38,7 @@
 //! [`std::process::Command`] in a [`CapCommand`], [`spawn`](CapCommand::spawn)
 //! it, and call the blocking [`CapChild::wait`] (from async code, inside
 //! `spawn_blocking`); [`Stopper::stop`] ends a run early from any thread.
+//! For Linux scopes, call [`set_scope_reporter`] with the cap executable before
+//! starting commands, or provide the installed `cap` via `HGL_AI_CAP` or `PATH`.
 
 include!("lib.rs");

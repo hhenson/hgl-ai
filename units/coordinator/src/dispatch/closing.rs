@@ -278,6 +278,35 @@ fn owns(seat: &Seat, task: &Task) -> bool {
         if *repo == task.repo && *issue == task.issue)
 }
 
+/// A bridge can keep the exact note it took, even after NOTES expires it.
+async fn kept_close(hub: &dyn Hub, seat: &Seat, draft: &Draft) -> Result<bool> {
+    let Some(doc) = hub.doc_get(&doc_key(seat)?).await? else {
+        return Ok(false);
+    };
+    let kept = &doc.value;
+    let active = &kept["turn"];
+    let waiting = &kept["closing"];
+    let notes = [
+        (&active["ends_task"], &active["closing_note"]),
+        (&waiting["seq"], &waiting["message"]),
+    ];
+    for (seq, message) in notes {
+        let Some(seq) = seq.as_u64().filter(|&n| n > 0) else {
+            continue;
+        };
+        let Ok(note) = Message::decode(
+            &serde_json::to_vec(message)?,
+            Place::new(hgl_ai_kit::hub::NOTES, seq),
+        ) else {
+            continue;
+        };
+        if routing::matches_draft(hub, &note, draft, Some(seat)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Closing {
     /// Events of an earlier lifetime, delivered late, and those of a PR that
     /// ended with it. When another old PR opened and closed still counts.
@@ -544,11 +573,15 @@ impl Journal {
         let end = row.closing.end.as_mut().context("task has not ended")?;
         let old = end.id(&row.task);
         for i in 0..end.recipients.len() {
+            if end.recipients[i].sent {
+                continue;
+            }
             // A note can be out with its record lost.
             let seat = &end.recipients[i].seat;
             let note = end.note(&row.task, seat)?;
-            let out = routing::published(hub, &note, Some(seat)).await?;
-            end.recipients[i].sent |= out.is_some();
+            let out = routing::published(hub, &note, Some(seat)).await?.is_some()
+                || kept_close(hub, seat, &note).await?;
+            end.recipients[i].sent = out;
         }
         end.supersedes = hub.fetch(&old).await?.map(|_| old);
         if let Some(land) = &mut row.routing.land {
