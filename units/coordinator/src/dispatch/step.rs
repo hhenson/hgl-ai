@@ -12,7 +12,11 @@ use crate::{
     redact::single_line,
     worker::Named,
 };
-use hgl_ai_kit::{About, Draft, Place, Seat, Time, hub::NOTES, way::Changed};
+use hgl_ai_kit::{
+    About, Draft, Place, Record, Seat, Time,
+    hub::NOTES,
+    way::{Changed, Outcome},
+};
 use serde_json::json;
 
 pub(super) const WAYS: [&str; 2] = ["step", "unblock"];
@@ -37,6 +41,30 @@ pub(super) struct Stepped {
 pub(super) struct Voided {
     request: String,
     what: String,
+}
+
+fn with_void(why: String, voided: Option<&str>, limit: usize) -> String {
+    match voided {
+        Some(v) => format!("{why}; already set aside: {}", single_line(v, limit)),
+        None => why,
+    }
+}
+
+/// The kit's durable answer is already formatted for the operator.
+async fn recorded(hub: &dyn Hub, request: &str) -> Result<Option<WayOutcome>> {
+    let key = format!("doc.coordinator.override.{request}");
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(None);
+    };
+    let record: Record = serde_json::from_value(doc.value)?;
+    ensure!(
+        record.request == request,
+        "override record names another request"
+    );
+    Ok(Some(match record.outcome {
+        Outcome::Done => WayOutcome::Done(record.changed),
+        Outcome::Refused => WayOutcome::Refused(record.refusal.context("missing refusal")?),
+    }))
 }
 
 impl Stepped {
@@ -181,12 +209,24 @@ pub(super) fn noted(note: &Message) -> Value {
 }
 
 impl Row {
+    fn voided_by(&self, request: &str) -> Option<&str> {
+        self.voided
+            .as_ref()
+            .filter(|v| v.request == request)
+            .map(|v| v.what.as_str())
+    }
+
+    /// Keep the complete answer with its request. A later takeover or
+    /// reopening can replace the row's last void before the kit records it.
+    pub(super) fn bind_refusal(&self, request: &str, why: &str, limit: usize) -> String {
+        with_void(single_line(why, limit), self.voided_by(request), limit)
+    }
+
     /// Once the kit has recorded an answer it handles repeats itself. A
     /// missing or unreadable record leaves the refusal in the next save.
     async fn keep_unanswered(&mut self, hub: &dyn Hub) {
         for (id, why) in std::mem::take(&mut self.refused_binds) {
-            let key = format!("doc.coordinator.override.{id}");
-            if !matches!(hub.doc_get(&key).await, Ok(Some(_))) {
+            if !matches!(recorded(hub, &id).await, Ok(Some(_))) {
                 self.refused_binds.insert(id, why);
             }
         }
@@ -294,35 +334,10 @@ impl Handling<'_> {
         let mut last = String::new();
         // Kept here too, for when the row that names it cannot be saved.
         let mut voided = None;
-        let refused = |why: String, voided: Option<String>| {
-            WayOutcome::Refused(match voided {
-                Some(v) => {
-                    let v = single_line(&v, tuning.escalation_bytes);
-                    format!("{why}; already set aside: {v}")
-                }
-                None => why,
-            })
-        };
         for _ in 0..tuning.step_tries {
             self.reading.end();
-            let outcome = match &ask.land {
-                _ if ask.closes => {
-                    let asked = asked_by(&req.env.id, &ask, tuning.step_reason_bytes);
-                    Box::pin(self.close_by_word(hub, &ask.task, asked)).await
-                }
-                Some(change) => Box::pin(self.land_again(hub, &req.env.id, &ask, change)).await,
-                None => Box::pin(self.step(hub, &req.env.id, &ask, &mut voided)).await,
-            };
-            match outcome {
-                Ok(Ok(set_aside)) => {
-                    return WayOutcome::Done(Changed {
-                        set_aside,
-                        ..Changed::default()
-                    });
-                }
-                Ok(Err(why)) => {
-                    return refused(single_line(&why, tuning.escalation_bytes), voided);
-                }
+            match Box::pin(self.try_step(hub, &req.env.id, &ask, &mut voided)).await {
+                Ok(answer) => return answer,
                 Err(e) => last = e.to_string(),
             }
         }
@@ -338,9 +353,64 @@ impl Handling<'_> {
         if let Ok(row) = Box::pin(Row::newest(hub, &ask.task)).await
             && let Some(why) = row.refused_binds.get(&req.env.id)
         {
-            return refused(single_line(why, tuning.escalation_bytes), voided);
+            return WayOutcome::Refused(why.clone());
         }
-        refused(self.no_outcome(hub, &ask.task, last).await, voided)
+        let why = self.no_outcome(hub, &ask.task, last).await;
+        WayOutcome::Refused(with_void(why, voided.as_deref(), tuning.escalation_bytes))
+    }
+
+    async fn try_step(
+        &self,
+        hub: &dyn Hub,
+        request: &str,
+        ask: &Ask,
+        voided: &mut Option<String>,
+    ) -> Result<WayOutcome> {
+        let tuning = self.tuning.get();
+        let task = &ask.task;
+        let result = match &ask.land {
+            _ if ask.closes => {
+                let asked = asked_by(request, ask, tuning.step_reason_bytes);
+                Box::pin(self.close_by_word(hub, task, asked)).await?
+            }
+            Some(change) => Box::pin(self.land_again(hub, request, ask, change)).await?,
+            None => {
+                let (mut j, rev) =
+                    Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
+                // Another delivery may have finished since the kit read no
+                // answer. Recheck after loading the revision that could have
+                // dropped the refusal, before making a new reservation.
+                if let Some(answer) = recorded(hub, request).await? {
+                    return Ok(answer);
+                }
+                let rev = match rev {
+                    Some(rev) => rev,
+                    None => j.save(hub, None).await?,
+                };
+                // A timer may have saved a refusal but stopped before its park.
+                let rev = self.park(hub, &mut j, rev).await?;
+                if let Some(why) = j.row.refused_binds.get(request) {
+                    // Loading recovered the wake. A later step owns its own timer.
+                    if j.row.stepped.is_none() {
+                        again::set(&STEP, hub, task, 0, None).await?;
+                    }
+                    return Ok(WayOutcome::Refused(why.clone()));
+                }
+                Box::pin(self.step(hub, request, ask, voided, j, rev)).await?
+            }
+        };
+        let limit = tuning.escalation_bytes;
+        Ok(match result {
+            Ok(set_aside) => WayOutcome::Done(Changed {
+                set_aside,
+                ..Changed::default()
+            }),
+            Err(why) => WayOutcome::Refused(with_void(
+                single_line(&why, limit),
+                voided.as_deref(),
+                limit,
+            )),
+        })
     }
 
     /// Why no step is taken for a task of this repository, if none is.
@@ -500,16 +570,12 @@ impl Handling<'_> {
         request: &str,
         ask: &Ask,
         voided: &mut Option<String>,
+        mut j: Journal,
+        mut rev: Revision,
     ) -> Result<Result<Vec<String>, String>> {
         let tuning = self.tuning.get();
         let refused = |why: String| Ok(Err(why));
         let task = &ask.task;
-        let (mut j, rev) =
-            Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
-        let mut rev = match rev {
-            Some(rev) => rev,
-            None => j.save(hub, None).await?,
-        };
         let own = |j: &Journal| {
             let step = j.row.stepped.as_ref();
             step.filter(|s| s.asked.request == request)
@@ -519,17 +585,8 @@ impl Handling<'_> {
         if let Some((true, set_aside)) = mine {
             return Ok(Ok(set_aside));
         }
-        if let Some(v) = j.row.voided.as_ref().filter(|v| v.request == request) {
-            *voided = Some(v.what.clone());
-        }
-        // A timer may have saved a refusal but stopped before its park.
-        rev = self.park(hub, &mut j, rev).await?;
-        if let Some(why) = j.row.refused_binds.get(request) {
-            // Loading recovered any missing wake. A later step owns its own timer.
-            if j.row.stepped.is_none() {
-                again::set(&STEP, hub, task, 0, None).await?;
-            }
-            return refused(why.clone());
+        if let Some(v) = j.row.voided_by(request) {
+            *voided = Some(v.to_owned());
         }
         j.row.keep_unanswered(hub).await;
         if ask.over && mine.is_none() {

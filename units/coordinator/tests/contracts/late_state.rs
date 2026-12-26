@@ -405,30 +405,94 @@ async fn second_timer(p: &Player, unit: &UnitToml, ctx: &Ctx, first: Message) {
     assert!(ready.findings().is_empty());
 }
 
-#[tokio::test]
-async fn the_kit_records_a_last_try_refusal_even_when_the_wake_fails() {
-    let (p, unit, ctx, folded) = behind().await;
-    // Serve overrides through the kit. Deliver the wakes separately.
+/// Serve overrides through the kit. Deliver the wakes separately.
+async fn overrides(ctx: &Ctx) -> hgl_ai_kit::Running {
     let now = ctx.hub.clock().now();
-    let mut running = Service::new("coordinator", "v1", ctx.hub.clone())
+    Service::new("coordinator", "v1", ctx.hub.clone())
         .boot(now, None)
         .started(now)
         .ways(&["step"])
         .override_versions(&[2])
         .start(dispatch())
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn ask_first(p: &Player, ctx: &Ctx) -> Reply {
     let operator = p.connect("operator");
-    let ask = async || {
-        let body = request("ov-1", 2385, assign()).body;
-        let draft = Draft::new("req.coordinator.override", body).v(2).id("ov-1");
-        let reply = operator.request(draft, now + RETRY).await.unwrap();
-        let hgl_ai_kit::Answer::Reply(m) = reply else {
-            panic!("no answer")
-        };
-        Reply::of(&m.body).unwrap().1
+    let body = request("ov-1", 2385, assign()).body;
+    let draft = Draft::new("req.coordinator.override", body).v(2).id("ov-1");
+    let until = ctx.hub.clock().now() + RETRY;
+    let reply = operator.request(draft, until).await.unwrap();
+    let hgl_ai_kit::Answer::Reply(m) = reply else {
+        panic!("no answer")
     };
-    let (answer, ()) = tokio::join!(ask(), async {
+    Reply::of(&m.body).unwrap().1
+}
+
+#[tokio::test]
+async fn an_overlapping_delivery_cannot_bind_after_a_recorded_refusal_was_pruned() {
+    let (mut p, unit, ctx, folded) = behind().await;
+    let first = request("ov-1", 2385, assign());
+    let claim = json!({"request":"ov-1", "by":"operator", "way":"step",
+        "env":first.env.fixed(), "body":first.body, "event":"ov-1-event"});
+    ctx.hub
+        .doc_create("doc.coordinator.override-claim.ov-1", claim)
+        .await
+        .unwrap();
+    let bind = unanswered(&p, &ctx, &first).await;
+    catch_up(&p, &ctx, folded).await;
+    voided(&p, &bind).await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let refusing = p.answer_requests(&unit).await;
+    let why = refusal(take(&ctx, &first).await);
+    assert_eq!(why, "tree in use");
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+
+    // The other delivery read the claim and no record. The first kit
+    // writes its answer, then ov-2 retires it from the row.
+    let running = overrides(&ctx).await;
+    let read = p.hub.gate("get:doc.coordinator.override.ov-1");
+    let (reply, ready) = tokio::join!(ask_first(&p, &ctx), async {
+        read.reached().await;
+        let record = json!({"request":"ov-1", "by":"operator", "way":"step",
+            "item":first.body["item"], "reason":first.body["reason"],
+            "outcome":"refused", "refusal":why});
+        ctx.hub
+            .doc_create("doc.coordinator.override.ov-1", record)
+            .await
+            .unwrap();
+        let next = request("ov-2", 2385, assign());
+        assert_eq!(refusal(take(&ctx, &next).await), "tree in use");
+        let pool = ctx
+            .hub
+            .doc_get("doc.coordinator.pool")
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = &pool.value["row"]["refused_binds"];
+        assert!(saved.get("ov-1").is_none());
+        assert_eq!(saved["ov-2"], "tree in use");
+        assert_eq!(bind_requests(&p).len(), 5);
+        drop(refusing);
+        let ready = p.answer_requests(&unit).await;
+        read.open();
+        ready
+    });
+    running.stop().await.unwrap();
+    assert_eq!(reply, Reply::refused(why).repeated());
+    assert_eq!(bind_requests(&p).len(), 5);
+    assert!(assigned(&p).is_empty());
+    assert!(ready.findings().is_empty());
+}
+
+#[tokio::test]
+async fn the_kit_records_a_last_try_refusal_even_when_the_wake_fails() {
+    let (p, unit, ctx, folded) = behind().await;
+    let mut running = overrides(&ctx).await;
+    let (answer, ()) = tokio::join!(ask_first(&p, &ctx), async {
         p.hub.until(|_| !bind_requests(&p).is_empty()).await;
         catch_up(&p, &ctx, folded).await;
         miss(&p, 0..2).await;
@@ -448,7 +512,7 @@ async fn the_kit_records_a_last_try_refusal_even_when_the_wake_fails() {
     assert_eq!(record.value["refusal"], "tree in use");
     assert_eq!(answer, Reply::refused("tree in use"));
     running.wait(|s| !s.settled.is_empty()).await;
-    assert_eq!(ask().await, answer.repeated());
+    assert_eq!(ask_first(&p, &ctx).await, answer.repeated());
     running.stop().await.unwrap();
     assert_eq!(bind_requests(&p).len(), 3);
     assert!(assigned(&p).is_empty());

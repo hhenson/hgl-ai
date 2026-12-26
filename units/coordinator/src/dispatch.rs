@@ -1523,10 +1523,8 @@ impl Handling<'_> {
                         // operator's step it waits as it did before, and a
                         // worker that is bound has its place.
                         if let Some(asked) = &step.asked {
-                            // take_step escapes the answer, including on replay.
                             let limit = self.tuning.get().escalation_bytes;
-                            let why =
-                                crate::redact::bound(hgl_ai_kit::redact::redact(&reason), limit);
+                            let why = journal.row.bind_refusal(&asked.request, &reason, limit);
                             journal.row.refused_binds.insert(asked.request.clone(), why);
                         } else if step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
