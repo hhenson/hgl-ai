@@ -256,7 +256,12 @@ impl Handling<'_> {
             return refused(format!("a turn of {name} runs: {id}"));
         }
         let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
-        notes.extend(hub.fetch(&note).await?.map(|n| n.place.seq));
+        let sent = hub.fetch(&note).await?.map(|n| n.place.seq).or_else(|| {
+            // The bridge can still deliver a receipt after its request has expired.
+            row.proofs
+                .newest_request(worker, &order.intent.head, order.visit)
+        });
+        notes.extend(sent);
         let held = crate::dispatch::step::held(hub, worker, binding).await?;
         let waits = crate::question::aside(&row.asks_owner(hub, &self.reading).await?);
         Ok(Ok(order.again(Again {

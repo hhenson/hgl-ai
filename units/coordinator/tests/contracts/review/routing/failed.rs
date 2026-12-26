@@ -152,6 +152,97 @@ async fn a_reviewers_refused_turn_repeats_its_request_on_the_same_binding() {
     assert!(answering.findings().is_empty());
 }
 
+#[tokio::test]
+async fn recovering_a_sent_retry_clears_only_the_superseded_order() {
+    for busy_retry in [false, true] {
+        let (p, unit, ctx, first) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        let end = reviewer_turn(&p, "failed", "refused-1", &first, refused);
+        stopped(&p, &ctx, &end, "review-inbox-ack", 0).await;
+        assert_eq!(asks(&p).len(), 2);
+        let next = asks(&p).pop().unwrap();
+        if busy_retry {
+            let busy = reviewer_turn(&p, "ended", "busy-2", &next, in_use);
+            play(&ctx, &busy).await;
+        }
+        play(&ctx, &end).await;
+        let pool = ctx
+            .hub
+            .doc_get("doc.coordinator.pool")
+            .await
+            .unwrap()
+            .unwrap();
+        let routing = &pool.value["row"]["routing"];
+        assert_eq!(routing["review"]["sent"], true);
+        if busy_retry {
+            assert_eq!(routing["quota"]["order"], routing["review"]["id"]);
+            assert!(routing["quota"]["pause"].is_object());
+        } else {
+            assert!(routing["quota"].is_null());
+        }
+        let (counting, calls) = altered::counted(&ctx);
+        play(&counting, &changed(900)).await;
+        if !busy_retry {
+            let calls = calls.lock().unwrap();
+            let routed = calls
+                .iter()
+                .filter(|call| *call == "doc_get_at doc.rules.rules")
+                .count();
+            assert_eq!(routed, 1);
+        }
+        assert_eq!(asks(&p).len(), 2);
+        assert_eq!(decisions(&p, "review").len(), 2);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_review() {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut push = pr(100, "synchronized-with-files", NEXT, Some(12));
+    push.body["files"] = pr(0, "opened-with-files", HEAD, Some(12)).body["files"].clone();
+    push.body["whole"] = json!(true);
+    let mut w = writer(0);
+    w.body["id"] = json!("20261220T090000Z-next");
+    w.body["start_head"] = json!(HEAD);
+    w.body["end_head"] = json!(NEXT);
+    w.body["family"] = json!("gpt");
+    let events = [
+        push,
+        pr(0, "read", NEXT, Some(12)),
+        w,
+        ready(0, NEXT, Some(40)),
+    ];
+    for (i, mut m) in events.into_iter().enumerate() {
+        m.env.id = format!("next-head-{i}");
+        inject(&p, &mut m);
+        play(&ctx, &m).await;
+    }
+    let replacement = asks(&p).pop().unwrap();
+    assert_eq!(
+        replacement.env.about.as_ref().unwrap().head.as_deref(),
+        Some(NEXT)
+    );
+    assert_eq!(replacement.env.recipient(), first.env.recipient());
+
+    let failed = reviewer_turn(&p, "ended", "checkout", &first, |m| {
+        not_prepared(m);
+        m.body["error"] = json!("pushed head not found");
+    });
+    for _ in 0..2 {
+        play(&ctx, &failed).await;
+        assert_eq!(asks(&p).len(), 2);
+        assert_eq!(told(&p).len(), 1);
+    }
+    let reports = all(&p, "note.escalate");
+    assert_eq!(reports.len(), 1);
+    let report = reports[0].body["text"].as_str().unwrap();
+    assert!(report.contains("pushed head not found"), "{report}");
+    assert!(!report.contains("coordinator again"), "{report}");
+    assert!(answering.findings().is_empty());
+}
+
 const PTY: &str = "failed to create PTY: open /dev/ptmx: permission denied";
 
 fn reviewer_error(p: &Player, id: &str, ask: &Message, error: &str) -> Message {
@@ -776,6 +867,51 @@ fn waits(p: &Player) -> String {
     reason(parks.last().unwrap()).to_owned()
 }
 
+#[tokio::test]
+async fn a_busy_sendback_is_retired_when_the_pr_merges() {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut finding = receipt(&first, 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    play(&ctx, &finding).await;
+    let back = all(&p, "note.sendback").pop().unwrap();
+    let end = turn(&p, "ended", "busy-back", |m| {
+        in_use(m);
+        m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+    });
+    play(&ctx, &end).await;
+    assert!(waits(&p).contains("ended busy"));
+
+    let mut merged = pr(0, "merged", HEAD, None);
+    inject(&p, &mut merged);
+    play(&ctx, &merged).await;
+    let mut closed = event("forge/evt.forge.issue.v1.examples/ok/labelled", 0);
+    closed.env.about.as_mut().unwrap().repo = Some("demo".into());
+    closed.body = json!({"kind":"issue-closed","number":12,"closed_at":"2026-12-20T09:00:00Z"});
+    inject(&p, &mut closed);
+    play(&ctx, &closed).await;
+    p.clock.advance(chrono::Duration::seconds(60));
+    let mut wake = decisions(&p, "park")
+        .into_iter()
+        .find(|m| m.body["rule"] == "not-run")
+        .unwrap();
+    wake.env.id = "busy-back-due".into();
+    wake.body["rule"] = json!("run-again");
+    wake.body["action"] = json!("again");
+    inject(&p, &mut wake);
+    for _ in 0..2 {
+        play(&ctx, &wake).await;
+    }
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert!(
+        decisions(&p, "assign")
+            .iter()
+            .all(|m| m.body["rule"] != "failed-turn-again")
+    );
+    assert!(answering.findings().is_empty());
+}
+
 /// #5040: nothing else runs it again or tells anyone.
 #[tokio::test]
 async fn a_busy_turn_is_tried_again_after_a_wait_and_the_last_one_is_told() {
@@ -1064,5 +1200,30 @@ async fn a_later_turn_for_a_note_or_a_ready_takes_the_place_of_the_repeat() {
             }
             assert!(decisions(&p, "assign").is_empty(), "{at}");
         }
+    }
+}
+
+/// The completed turn can be in the bridge history before its events arrive.
+#[tokio::test]
+async fn a_completed_ready_override_supersedes_an_old_quota_end() {
+    for ready in [false, true] {
+        let (p, unit, ctx) = quota::writing(&["claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        let end = quota::author_ran_out(&p);
+        let mut later = turn(&p, "ended", "later", |m| m.body["notes"] = json!([]));
+        if ready {
+            later.body["override"] = json!("ov-ready-1");
+        }
+        revise(&p, "bridge.host-a", IMPL, |d| {
+            d["turns"] = json!([{"body":end.body},{"body":later.body}]);
+        })
+        .await;
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            assert_eq!(notes(&p).len(), usize::from(!ready));
+            assert_eq!(quota::binds(&p).len(), usize::from(!ready));
+        }
+        assert_eq!(quota::waiting(&ctx).await, 0);
+        assert!(answering.findings().is_empty());
     }
 }

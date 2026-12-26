@@ -193,6 +193,41 @@ async fn a_review_with_one_account_waits_for_the_reset_and_gets_one_note() {
     keeps_contracts(&mut p, &unit);
 }
 
+#[tokio::test]
+async fn a_limit_that_expires_during_routing_still_wakes_the_reviewer() {
+    let (p, unit, ctx, first) = reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    let second = chrono::Duration::seconds(1);
+    let noon = "2026-12-05T12:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    p.clock.set(noon - second);
+    read_again(&p, &ctx, "codex-b").await;
+    let (key, _) = reading(&ctx, "codex-b").await;
+    revise(&p, "usage", &key, |r| {
+        r["exhaustion"] = json!([{"scope":"all","window":"5h",
+            "observed_at":LATER,"resets_at":"20261205T120000Z"}]);
+    })
+    .await;
+    let clock = p.clock.clone();
+    let racing = altered::during(
+        &ctx,
+        |name, revision| name == "doc.rules.rules" && revision.is_number(),
+        Box::pin(async move { clock.set(noon) }),
+    );
+    give(&racing, &review_ran_out(&p, &first)).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(waiting(&ctx).await, 1);
+    let reset = resets(&p, &ctx).await;
+    assert_eq!(reset.len(), 1);
+    for _ in 0..2 {
+        give(&ctx, &reset[0]).await;
+        assert_eq!(asks(&p).len(), 2);
+        assert_eq!(waiting(&ctx).await, 0);
+    }
+    assert!(answering.findings().is_empty());
+}
+
 /// The bridge had read the login again before the coordinator saw the end.
 #[tokio::test]
 async fn a_reading_from_after_the_turn_sends_the_request_at_once() {
@@ -414,6 +449,29 @@ async fn an_implementor_with_one_account_keeps_its_binding_until_the_reset() {
     assert_eq!(steps[0].body["worker"], worker().unwrap());
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_bound_implementor_outside_the_mix_wakes_on_its_own_reading() {
+    let (p, unit, ctx) = writing(&["claude-b"]).await;
+    let answering = p.answer_requests(&unit).await;
+    let (key, _) = reading(&ctx, "claude-b").await;
+    revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+    let end = author_ran_out(&p);
+    play(&ctx, &end).await;
+    assert_eq!(waiting(&ctx).await, 1);
+    assert!(resets(&p, &ctx).await.is_empty());
+
+    read_again(&p, &ctx, "claude-a").await;
+    let reset = resets(&p, &ctx).await;
+    assert_eq!(reset.len(), 1);
+    for _ in 0..2 {
+        play(&ctx, &reset[0]).await;
+        assert_eq!(all(&p, "note.assign").len(), 1);
+        assert_eq!(waiting(&ctx).await, 0);
+        assert!(binds(&p).is_empty());
+    }
+    assert!(answering.findings().is_empty());
 }
 
 /// The first try is whole, or cut at each write of the pool.
