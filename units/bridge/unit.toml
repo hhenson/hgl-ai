@@ -24,7 +24,7 @@ consumes = [
   # And to know the Ready of an override by what it is (hgl-ai#4389).
   "evt.roles.ready.v1",
   "envelope.v1", "doc.rules.v2", "cmd.roles.turn.v3", "cmd.seat.forget.v1",
-  "cmd.seat.describe.v1", "cmd.seat.usage.v1", "cmd.tree.list.v1", "cmd.tree.remove.v2", "cmd.tree.set-branch.v1",
+  "cmd.seat.describe.v1", "cmd.seat.usage.v1", "cmd.tree.free.v1", "cmd.tree.list.v1", "cmd.tree.remove.v2", "cmd.tree.set-branch.v1",
   "req.builder.run.v2", "req.tester.run.v1", "req.builder.log.v1",
   "req.tester.log.v1", "req.forge.find.v2", "req.forge.write.v1", "req.rules.set.v1",
   # The highest number that a worker's bindings had, where its document does not show it.

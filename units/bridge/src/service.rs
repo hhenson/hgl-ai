@@ -30,6 +30,7 @@ struct Inbox {
     load: load::Load,
     room: host::Room,
     waiting: passed::Waiting,
+    claims: claims::Shown,
     ways: ways::Ways,
     /// What the start did to a drain record that could not be read.
     rebuilt: Option<String>,
@@ -56,6 +57,7 @@ impl Unit for Inbox {
             self.load.check(),
             self.room.check(),
             self.waiting.check(),
+            self.claims.check(),
             self.waiting
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
@@ -309,7 +311,10 @@ pub(super) async fn start(
     let waiting = passed::Waiting::default();
     let ways = ways::Ways::new(&bus, &opts, &shown, &waiting);
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
-    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
+    let (first, listed) = oneshot::channel();
+    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown, first);
+    let claims = claims::Claims::new(&opts, &shown, listed);
+    let held = claims.shown();
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::of(link.logins().clone());
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
@@ -330,6 +335,7 @@ pub(super) async fn start(
         shown: shown.clone(),
         waiting: waiting.clone(),
         accounts: reports,
+        claims,
     };
     let rebuilt = bridge.drain.rebuilt.clone();
     let replay_bus = bus.clone();
@@ -376,6 +382,7 @@ pub(super) async fn start(
             load,
             room,
             waiting,
+            claims: held,
             ways,
             rebuilt,
         })
@@ -709,6 +716,7 @@ impl Bridge {
     pub(super) async fn reconcile(&mut self) -> Result<()> {
         let _pass = self.waiting.pass().await;
         let bus = self.bus.waiting();
+        self.free_left();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
         if !bus.stopping() {
@@ -1282,6 +1290,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1391,6 +1400,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1586,6 +1596,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, host, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1843,6 +1854,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),

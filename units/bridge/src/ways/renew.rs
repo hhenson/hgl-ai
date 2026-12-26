@@ -1251,7 +1251,7 @@ mod tests {
             let ways = Ways {
                 bus,
                 data: data.path().into(),
-                tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+                tree: Arc::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
                 shown: Default::default(),
                 waiting: Default::default(),
             };
