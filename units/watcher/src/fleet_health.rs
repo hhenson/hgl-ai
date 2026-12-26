@@ -752,11 +752,7 @@ pub fn assigned_idle_incident(seat: &str, task: &TaskKey, assignment: &str) -> S
 }
 
 /// A fresh, awake heartbeat of a bridge that is not draining: its seats are served.
-pub fn serves(
-    record: &HostRecord,
-    heartbeat_limit: Option<TimeDelta>,
-    now: DateTime<Utc>,
-) -> bool {
+pub fn serves(record: &HostRecord, heartbeat_limit: Option<TimeDelta>, now: DateTime<Utc>) -> bool {
     let draining = record
         .bridge
         .as_ref()
@@ -1395,9 +1391,13 @@ impl fmt::Display for Finding {
                 problem,
                 refusal,
             } => {
-                let due_stamp = DateTime::from_timestamp(*due, 0)
-                    .map_or_else(|| due.to_string(), utc_stamp);
-                write!(f, "nightly {} {due_stamp} {platform}: {problem}", clean(repo))?;
+                let due_stamp =
+                    DateTime::from_timestamp(*due, 0).map_or_else(|| due.to_string(), utc_stamp);
+                write!(
+                    f,
+                    "nightly {} {due_stamp} {platform}: {problem}",
+                    clean(repo)
+                )?;
                 if let Some(head) = head {
                     write!(f, ", commit {}", clean(head))?;
                 }

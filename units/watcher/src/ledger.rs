@@ -89,10 +89,8 @@ impl Ledger {
                     changed = true;
                 }
                 Some(fault) => {
-                    let new_gate_work = stall
-                        .gate_ids
-                        .iter()
-                        .any(|id| !fault.gate_ids.contains(id));
+                    let new_gate_work =
+                        stall.gate_ids.iter().any(|id| !fault.gate_ids.contains(id));
                     let level_changed = stall.level_tag.is_some() && fault.level != stall.level_tag;
                     let repeat_due = stall.repeat_every.is_some_and(|every| {
                         fault.notified
@@ -221,10 +219,7 @@ pub async fn read_unit_doc(hub: &dyn Hub, unit: &str) -> Result<Option<Value>, H
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let mut aside = first.value["aside"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let mut aside = first.value["aside"].as_array().cloned().unwrap_or_default();
     for n in 2..=count {
         let Some(part) = hub.doc_get(&format!("{base}.{n}")).await? else {
             return Err(HubError::Invalid(format!(

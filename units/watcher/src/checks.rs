@@ -397,9 +397,8 @@ pub fn check_scheduler_stale(
         "limit": limit_secs("scheduler_stale", limit),
     });
     let age = (now - at).num_seconds().max(0);
-    let summary = format!(
-        "scheduler heartbeat stale ({age}s old, last on {instance}, lease {lease})"
-    );
+    let summary =
+        format!("scheduler heartbeat stale ({age}s old, last on {instance}, lease {lease})");
     Some(Stall::simple(
         format!("scheduler-stale:{}:{lease}", single_line(instance, 100)),
         None,
@@ -655,9 +654,8 @@ pub fn check_restart_and_reboot(
                     "since": stamp,
                     "limit": limit_secs("reboot_pending", limit),
                 });
-                let summary = format!(
-                    "host {host} stopped for reboot (boot {drain_boot}) since {stamp}"
-                );
+                let summary =
+                    format!("host {host} stopped for reboot (boot {drain_boot}) since {stamp}");
                 stalls.push(Stall::simple(key, None, body, summary));
             }
         }
@@ -705,7 +703,11 @@ pub fn check_forge_aside(
             })
         });
         let since = override_time
-            .or_else(|| item["message"]["env"]["time"].as_str().and_then(parse_stamp))
+            .or_else(|| {
+                item["message"]["env"]["time"]
+                    .as_str()
+                    .and_then(parse_stamp)
+            })
             .unwrap_or_else(|| track_since(first_seen, &key, now));
         if now - since >= limit {
             let stamp = utc_stamp(since);
@@ -751,7 +753,11 @@ pub fn check_unread_inbox(
         };
         let host = seat["host"].as_str().unwrap_or("");
         if seat["held"].is_object()
-            || (!host.is_empty() && rules.dispatch_hold.holding(host, name, controller).is_some())
+            || (!host.is_empty()
+                && rules
+                    .dispatch_hold
+                    .holding(host, name, controller)
+                    .is_some())
         {
             continue;
         }
@@ -862,9 +868,10 @@ pub fn check_v3_workers(
         if t["closed_at"].is_string() || t["landed"].is_object() {
             continue;
         }
-        let has_worker = t["workers"]
-            .as_array()
-            .is_some_and(|w| w.iter().any(|x| x["worker"]["role"].as_str() != Some("pin")));
+        let has_worker = t["workers"].as_array().is_some_and(|w| {
+            w.iter()
+                .any(|x| x["worker"]["role"].as_str() != Some("pin"))
+        });
         let has_slot = t["slot"].is_object();
         let waiting_owner = t["state"]["name"].as_str() == Some("WAITING")
             && t["state"]["for"].as_str() == Some("owner");
@@ -984,7 +991,10 @@ pub fn check_v3_workers(
                 && n_has_room
                 && repo_room
                 && role_has_room("impl")
-                && rules.dispatch_hold.holding_work(&task_ref, "impl").is_none()
+                && rules
+                    .dispatch_hold
+                    .holding_work(&task_ref, "impl")
+                    .is_none()
             {
                 let key = format!("unbound-work:{repo}#{issue}:impl");
                 active_v3_keys.insert(key.clone());
@@ -1060,7 +1070,9 @@ pub fn check_v3_workers(
     // 2. bound_after_task
     if let Some(limit) = limits.bound_after_task {
         for s in seats {
-            let Some(parts) = s.get("parts").filter(|p| p["kind"].as_str() == Some("worker"))
+            let Some(parts) = s
+                .get("parts")
+                .filter(|p| p["kind"].as_str() == Some("worker"))
             else {
                 continue;
             };
@@ -1077,10 +1089,7 @@ pub fn check_v3_workers(
                     || t["landed"].is_object()
                     || t["state"]["name"].as_str() == Some("DONE")
             });
-            let pending = s["pending"]
-                .as_array()
-                .filter(|p| !p.is_empty())
-                .cloned();
+            let pending = s["pending"].as_array().filter(|p| !p.is_empty()).cloned();
             let state = s["state"].as_str().unwrap_or("");
             let is_cleared_pending = state == "cleared" && pending.is_some();
             let is_still_bound = !matches!(state, "cleared" | "released") && task_over;
@@ -1137,7 +1146,9 @@ pub fn check_v3_workers(
                 continue;
             };
             for w in workers {
-                let Some(parts) = w.get("worker").filter(|p| p["kind"].as_str() == Some("worker"))
+                let Some(parts) = w
+                    .get("worker")
+                    .filter(|p| p["kind"].as_str() == Some("worker"))
                 else {
                     continue;
                 };
@@ -1218,13 +1229,11 @@ pub fn check_v3_workers(
                 continue;
             }
             // Locate the task's worker (impl first, else any worker of the task).
-            let worker_entry = t["workers"]
-                .as_array()
-                .and_then(|ws| {
-                    ws.iter()
-                        .find(|w| w["worker"]["role"].as_str() == Some("impl"))
-                        .or_else(|| ws.first())
-                });
+            let worker_entry = t["workers"].as_array().and_then(|ws| {
+                ws.iter()
+                    .find(|w| w["worker"]["role"].as_str() == Some("impl"))
+                    .or_else(|| ws.first())
+            });
             let (parts, binding, host) = if let Some(w) = worker_entry {
                 let (Some(p), Some(b), Some(h)) = (
                     w.get("worker").filter(|p| p.is_object()),
@@ -1244,9 +1253,7 @@ pub fn check_v3_workers(
                 let (Some(p), Some(b), Some(h)) = (
                     s.get("parts").filter(|p| p.is_object()),
                     s["binding"]["number"].as_u64().filter(|&n| n >= 1),
-                    s["binding"]["host"]
-                        .as_str()
-                        .or_else(|| s["host"].as_str()),
+                    s["binding"]["host"].as_str().or_else(|| s["host"].as_str()),
                 ) else {
                     continue;
                 };
@@ -1443,10 +1450,8 @@ pub mod idle {
                         "since": entry.since,
                         "limit": limit_secs(name, limit),
                     });
-                    let summary = format!(
-                        "seat {seat} dispatch-idle since {} ({name})",
-                        entry.since
-                    );
+                    let summary =
+                        format!("seat {seat} dispatch-idle since {} ({name})", entry.since);
                     stalls.push(Stall::simple(
                         format!("dispatch-idle:{seat}:{name}"),
                         None,

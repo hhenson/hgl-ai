@@ -403,11 +403,10 @@ impl Watcher {
             .await;
         let before_meta = (ledger.first_seen.clone(), ledger.idle.clone());
         let stalls = evaluate_picture(&picture, &mut ledger, now);
-        let state_changed =
-            ledger.first_seen != before_meta.0 || ledger.idle != before_meta.1;
+        let state_changed = ledger.first_seen != before_meta.0 || ledger.idle != before_meta.1;
         let force_save = meta_changed || state_changed;
-        let _ = ledger::publish_stalls(hub, &mut ledger, revision, &stalls, now, force_save)
-            .await?;
+        let _ =
+            ledger::publish_stalls(hub, &mut ledger, revision, &stalls, now, force_save).await?;
         Ok(())
     }
 }
@@ -426,7 +425,11 @@ impl Unit for Watcher {
                 "doc.rules.rules is not there",
                 "start the rules service",
             )),
-            Err(e) => out.push(Check::fail("rules", e.to_string(), "check hub connectivity")),
+            Err(e) => out.push(Check::fail(
+                "rules",
+                e.to_string(),
+                "check hub connectivity",
+            )),
         }
         match ledger::load(ctx.hub.as_ref()).await {
             Ok((ledger, _)) => out.push(Check::ok(

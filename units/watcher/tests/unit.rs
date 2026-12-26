@@ -283,12 +283,22 @@ fn builder_drains_restart_window_restarts_requeues_and_builds() {
         ends_at: now + TimeDelta::minutes(30),
     });
     let mut out = Vec::new();
-    check_builder(&FleetRules::default(), &remote, now - TimeDelta::seconds(1), &mut out);
+    check_builder(
+        &FleetRules::default(),
+        &remote,
+        now - TimeDelta::seconds(1),
+        &mut out,
+    );
     assert_eq!(out.len(), 1);
     out.clear();
     check_builder(&FleetRules::default(), &remote, now, &mut out);
     assert!(out.is_empty());
-    check_builder(&FleetRules::default(), &remote, now + TimeDelta::minutes(30), &mut out);
+    check_builder(
+        &FleetRules::default(),
+        &remote,
+        now + TimeDelta::minutes(30),
+        &mut out,
+    );
     assert_eq!(out.len(), 1);
 
     // Rising restart count >= 2 faults an idle builder.
@@ -754,7 +764,10 @@ fn disk_levels_alert_state_largest_and_over_budget() {
         },
     ];
     assert_eq!(largest(&trees, 2)[0].0, "h=demo=3");
-    assert_eq!(over_budget(&trees, 50, 5), vec![("h=demo=2".into(), 60_000_000_000)]);
+    assert_eq!(
+        over_budget(&trees, 50, 5),
+        vec![("h=demo=2".into(), 60_000_000_000)]
+    );
     assert_eq!(human_bytes(60_000_000_000), "60.0 GB");
 }
 
@@ -777,15 +790,33 @@ fn idle_snapshot_and_repo_cursor_behavior() {
         review: false,
         started_at: utc_stamp(start),
     });
-    snap.observe(start + TimeDelta::minutes(5), max_gap, &[host.clone()], &busy, &excl);
+    snap.observe(
+        start + TimeDelta::minutes(5),
+        max_gap,
+        &[host.clone()],
+        &busy,
+        &excl,
+    );
     assert!(snap.seats.is_empty());
     host.seats[0].turn = None;
-    snap.observe(start + TimeDelta::minutes(10), max_gap, &[host.clone()], &busy, &excl);
+    snap.observe(
+        start + TimeDelta::minutes(10),
+        max_gap,
+        &[host.clone()],
+        &busy,
+        &excl,
+    );
     assert_eq!(snap.seats["w1"].since, "20260401T081000Z");
 
     // Excluded seat drops immediately.
     let excl_w1 = BTreeSet::from(["w1".into()]);
-    snap.observe(start + TimeDelta::minutes(15), max_gap, &[host], &busy, &excl_w1);
+    snap.observe(
+        start + TimeDelta::minutes(15),
+        max_gap,
+        &[host],
+        &busy,
+        &excl_w1,
+    );
     assert!(!snap.seats.contains_key("w1"));
 
     // RepoCursor resets on inactive observation or gap.
@@ -829,7 +860,10 @@ fn operator_inbox_tracks_silent_asks_and_resolution() {
         |_| Seen::Unknown,
         Some(&at),
     );
-    assert_eq!(over.due(silent).map(|a| a.seq).collect::<Vec<_>>(), vec![10]);
+    assert_eq!(
+        over.due(silent).map(|a| a.seq).collect::<Vec<_>>(),
+        vec![10]
+    );
     over.resolve(10);
     let after = OperatorInbox::observe(
         "s1".into(),
@@ -875,7 +909,10 @@ fn scheduler_logic_and_buildwatch_candidate() {
     );
     assert_eq!(
         scheduler_check_at(
-            Some(&Hb { at: 305, ..hb.clone() }),
+            Some(&Hb {
+                at: 305,
+                ..hb.clone()
+            }),
             std::slice::from_ref(&st),
             310,
             120
@@ -892,10 +929,19 @@ fn scheduler_logic_and_buildwatch_candidate() {
 
     // next_slot_after for Every and At.
     assert_eq!(
-        next_slot_after(&ScheduleKind::Every { period: 300, offset: 0 }, 300),
+        next_slot_after(
+            &ScheduleKind::Every {
+                period: 300,
+                offset: 0
+            },
+            300
+        ),
         Some(600)
     );
-    assert_eq!(next_slot_after(&ScheduleKind::At { at: 500 }, 400), Some(500));
+    assert_eq!(
+        next_slot_after(&ScheduleKind::At { at: 500 }, 400),
+        Some(500)
+    );
     assert_eq!(next_slot_after(&ScheduleKind::At { at: 500 }, 500), None);
 
     // buildwatch candidate filter.
@@ -1021,7 +1067,11 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     ];
     let ready = check_ready_stalled(&prs, &limits, now);
     assert_eq!(ready.len(), 2);
-    assert!(ready.iter().all(|s| schema::accepts("evt.watcher.stall.v2", &s.body)));
+    assert!(
+        ready
+            .iter()
+            .all(|s| schema::accepts("evt.watcher.stall.v2", &s.body))
+    );
     assert!(ready.iter().any(|s| s.body["on"] == "landing"));
     assert!(ready.iter().any(|s| s.body.get("on").is_none()));
 
@@ -1060,7 +1110,11 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     let not_run = check_not_run_wait(&seats, &prs, &limits, now);
     assert_eq!(not_run.len(), 3);
     for s in &not_run {
-        assert!(schema::accepts("evt.watcher.stall.v2", &s.body), "{}", s.body);
+        assert!(
+            schema::accepts("evt.watcher.stall.v2", &s.body),
+            "{}",
+            s.body
+        );
     }
     let gate_stall = not_run.iter().find(|s| s.body["target"] == "gate").unwrap();
     assert_eq!(gate_stall.gate_ids, vec!["20261220-110000-0a0b0c"]);
@@ -1095,7 +1149,10 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
     })];
     let rr = check_restart_and_reboot(&rules, &hosts, &limits, now, &mut fs);
     assert_eq!(rr.len(), 2);
-    assert!(rr.iter().all(|s| schema::accepts("evt.watcher.stall.v2", &s.body)));
+    assert!(
+        rr.iter()
+            .all(|s| schema::accepts("evt.watcher.stall.v2", &s.body))
+    );
     let disks = disk::check_hosts(&hosts, &limits, now);
     assert_eq!(disks.len(), 1);
     assert_eq!(disks[0].body["level"], "critical");
@@ -1146,13 +1203,25 @@ fn every_v3_stall_kind_emits_schema_valid_events_and_clears_when_limits_raised()
         }),
     ];
     let v3 = check_v3_workers(&tasks, &seats, &rules, &limits, now, &mut fs);
-    let kinds: BTreeSet<&str> = v3.iter().map(|s| s.body["kind"].as_str().unwrap()).collect();
+    let kinds: BTreeSet<&str> = v3
+        .iter()
+        .map(|s| s.body["kind"].as_str().unwrap())
+        .collect();
     assert_eq!(
         kinds,
-        BTreeSet::from(["unbound_work", "bound_after_task", "handover_open", "round_end_owed"])
+        BTreeSet::from([
+            "unbound_work",
+            "bound_after_task",
+            "handover_open",
+            "round_end_owed"
+        ])
     );
     for s in &v3 {
-        assert!(schema::accepts("evt.watcher.stall.v2", &s.body), "{}", s.body);
+        assert!(
+            schema::accepts("evt.watcher.stall.v2", &s.body),
+            "{}",
+            s.body
+        );
     }
 
     // Raising every limit in doc.rules clears every timed stall!
@@ -1327,8 +1396,14 @@ async fn multipart_forge_unit_document_is_assembled_and_withdrawn_ignored() {
         }],
         "folded": { "place": 10, "id": "ov-1" }
     });
-    state.doc_create("doc.state.unit.forge", part1).await.unwrap();
-    state.doc_create("doc.state.unit.forge.2", part2).await.unwrap();
+    state
+        .doc_create("doc.state.unit.forge", part1)
+        .await
+        .unwrap();
+    state
+        .doc_create("doc.state.unit.forge.2", part2)
+        .await
+        .unwrap();
     let merged = ledger::read_unit_doc(&watcher, "forge")
         .await
         .unwrap()
@@ -1355,7 +1430,10 @@ async fn service_tick_host_trigger_raised_limits_and_check_command() {
             "ready_stalled": "15m"
         }
     });
-    let r_rev = rules_hub.doc_create("doc.rules.rules", rules).await.unwrap();
+    let r_rev = rules_hub
+        .doc_create("doc.rules.rules", rules)
+        .await
+        .unwrap();
     let hb_rev = sched_hub
         .doc_create(
             "doc.scheduler.heartbeat",
@@ -1397,7 +1475,9 @@ async fn service_tick_host_trigger_raised_limits_and_check_command() {
 
     // `watcher check` finds ready_stalled, publishes nothing, writes no ledger.
     let err = cmd::run_check(watcher_hub.as_ref()).await.unwrap_err();
-    let with_val = err.downcast_ref::<hgl_ai_kit::command::WithValue>().unwrap();
+    let with_val = err
+        .downcast_ref::<hgl_ai_kit::command::WithValue>()
+        .unwrap();
     assert_eq!(with_val.value.as_array().unwrap().len(), 1);
     assert_eq!(with_val.value[0]["kind"], "ready_stalled");
     assert!(watcher_hub.doc_get(LEDGER_KEY).await.unwrap().is_none());
