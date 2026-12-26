@@ -1737,7 +1737,10 @@ pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Re
             Err(kit::HubError::Conflict { .. }) => bus.hub.events_tail().await?.seq,
             Err(error) => return Err(error.into()),
         };
-        ensure!(through > tail, "EVT has not passed Ready reservation {tail}");
+        ensure!(
+            through > tail,
+            "EVT has not passed Ready reservation {tail}"
+        );
     }
     doc.save_if_current(bus, next).await
 }
