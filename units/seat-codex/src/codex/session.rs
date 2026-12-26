@@ -160,7 +160,22 @@ pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
 }
 
 fn forgotten(login: &Path, b: &Binding, session: &str) -> bool {
-    fs::read_to_string(forgotten_mark(login, b)).is_ok_and(|t| t.lines().any(|l| l == session))
+    let Ok(sessions) = open_dir(CWD, login).and_then(|l| open_dir(l, "sessions")) else {
+        return false;
+    };
+    let Ok(dir) = open_dir(&sessions, ".forgotten") else {
+        return false;
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(fd) = openat(&dir, b.key().as_str(), flags, Mode::empty()) else {
+        return false;
+    };
+    let mut file = fs::File::from(fd);
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).is_ok() && text.lines().any(|l| l == session)
 }
 
 /// The time and the session id in a rollout's file name.
@@ -252,8 +267,14 @@ pub fn resume(
     {
         return Ok(tag.id);
     }
-    if forgotten(login, b, session) {
-        return Err(Refusal::new("forgotten", "the session was forgotten"));
+    match check_dir(&login.join("sessions/.forgotten")) {
+        Ok(()) => {
+            if forgotten(login, b, session) {
+                return Err(Refusal::new("forgotten", "the session was forgotten"));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(e) => return Err(Refusal::io("binding", e)),
     }
     Err(Refusal::new(
         "no-session",
@@ -422,6 +443,7 @@ pub fn import(
     };
     // Check the serialized tag size before mutating the binding.
     let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
+    checked_dir(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
     check_dir(&login.join("sessions/.forgotten"))
         .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
@@ -1385,7 +1407,9 @@ mod tests {
     }
 
     /// hgl-ai#6055: a start checks only `sessions` and its own binding directory, while
-    /// `forget` checks `sessions/.forgotten` and `sessions/.ended` outside the sandbox.
+    /// `forget` checks `sessions/.forgotten` and `sessions/.ended` outside the sandbox,
+    /// a failed `resume` refuses a substituted `.forgotten`, and `import` checks `sessions`
+    /// before `.forgotten` and before mutating the binding.
     #[test]
     fn forget_checks_forgotten_and_ended_dirs_while_prepare_and_resume_leave_them_alone() {
         let root = tempfile::tempdir().unwrap();
@@ -1393,6 +1417,11 @@ mod tests {
         let other = root.path().join("other");
         private_dir(&other).unwrap();
         let b = binding();
+        let b2 = Binding::from_value(
+            &json!({"seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},"number":2}),
+        )
+        .unwrap();
+        fs::write(other.join(b.key()), "missing\n").unwrap();
         let tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
         let dir = binding_dir(login, &b);
 
@@ -1401,12 +1430,30 @@ mod tests {
             symlink(&other, &path).unwrap();
             assert_eq!(prepare(login, &b).unwrap(), dir);
             assert_eq!(resume(login, &b, &dir, &tag.name, "m").unwrap(), tag.id);
+            let missed = resume(login, &b, &dir, "missing", "m").unwrap_err();
+            if name == ".forgotten" {
+                assert_eq!(missed.code, None, "must not follow substituted .forgotten");
+                let imp = import(login, &b2, BUNDLE, Level::Full, "m", "1", "m").unwrap_err();
+                assert_eq!(imp.code, None);
+                assert!(!binding_dir(login, &b2).exists());
+            } else {
+                assert_eq!(missed.code, Some("no-session"));
+            }
             assert!(forget(login, &b, true, at(0)).is_err(), "{name}");
             assert!(dir.exists(), "{name}");
             fs::remove_file(&path).unwrap();
         }
-        assert_eq!(other.read_dir().unwrap().count(), 0);
+        assert_eq!(other.read_dir().unwrap().count(), 1);
         assert!(forget(login, &b, true, at(0)).unwrap());
+
+        // A symlink at `sessions` is rejected before probing `sessions/.forgotten`.
+        let redirected = tempfile::tempdir().unwrap();
+        fs::write(other.join(".forgotten"), "not a dir").unwrap();
+        symlink(&other, redirected.path().join("sessions")).unwrap();
+        let err = import(redirected.path(), &b2, BUNDLE, Level::Full, "m", "1", "m").unwrap_err();
+        assert_eq!(err.code, None);
+        let why = err.error;
+        assert!(why.starts_with("the binding's directory:"), "{why}");
     }
 
     #[test]

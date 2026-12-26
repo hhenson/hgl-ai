@@ -1548,4 +1548,10 @@ fn seatbelt_allows_a_second_binding_after_a_first_was_forgotten() {
     let resumed = h.run("codex-a", 2, MODEL, Some("gpt-5-[impl-demo#12]"), "go on");
     assert_eq!(resumed.code, 0, "{}{}", resumed.stdout, resumed.stderr);
     assert_eq!(resumed.result()["session_id"], id2.as_str());
+
+    let missing = h.run("codex-a", 2, MODEL, Some("no-such-session"), "go on");
+    assert_eq!(missing.code, 1, "{}{}", missing.stdout, missing.stderr);
+    assert_eq!(missing.result()["ended"]["kind"], "cannot-start");
+    let why = missing.result()["ended"]["why"].as_str().unwrap();
+    assert!(why.contains("not a session"), "{}", missing.stdout);
 }
