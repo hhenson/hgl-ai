@@ -131,14 +131,16 @@ fn add_spent(found: &mut Vec<Against>, spent: Against) {
 }
 
 impl Policy {
-    /// When the next stop ends with no new reading: a spent window's reset,
-    /// or the end of a reservation.
+    /// The next reset, reservation end or collection time that the clock
+    /// can reach without another reading.
     pub(crate) fn next_release(&self, records: &[UsageRecord], now: Time) -> Option<Time> {
         let resets = records.iter().flat_map(|r| &r.exhaustion);
         let resets = resets.map(|e| e.resets_at.as_str());
         let ends = self.reservations.iter().filter_map(|r| r.until.as_deref());
+        let collections = records.iter().map(|r| r.collected_at.as_str());
         resets
             .chain(ends)
+            .chain(collections)
             .filter_map(parse_stamp)
             .filter(|t| *t > now)
             .min()
@@ -324,5 +326,26 @@ impl Policy {
             Ok(pct) if found.is_empty() => Ok(pct),
             _ => Err(found),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_future_collection_is_due_once() {
+        let at = "20261223T160102Z";
+        let records = [serde_json::from_value(serde_json::json!({
+            "place": 1, "runtime": "claude", "account": "000000000001", "host": "host-a",
+            "login": "claude-b", "observed_at": at, "collected_at": at,
+            "buckets": [{"scope": "all", "window": "5h", "used_pct": 10.0}]
+        }))
+        .unwrap()];
+        let policy = Policy::default();
+        let collected = parse_stamp(at).unwrap();
+        let before = collected - chrono::Duration::seconds(1);
+        assert_eq!(policy.next_release(&records, before), Some(collected));
+        assert_eq!(policy.next_release(&records, collected), None);
     }
 }

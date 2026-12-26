@@ -332,6 +332,13 @@ impl Handling<'_> {
         let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
         let own = current.account.clone().zip(current.model.clone());
+        // A reading for a login that moved cannot revive the old binding.
+        let own = own.filter(|(login, _)| {
+            rules
+                .accounts
+                .get(login)
+                .is_some_and(|a| a.host == current.host)
+        });
         let own = own.map(|(account, model)| Offered { account, model });
         // Its session is there, so the account it has goes first. A failed
         // turn or commit was not the account's fault, and binds no other.

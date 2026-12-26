@@ -129,9 +129,8 @@ async fn publish(hub: &dyn Hub, task: &Task, on: On, through: u64) -> Result<()>
 /// Wake a task again that waits for its document, after an operator's step
 /// that stood in the way was refused. Where state is still behind, the task
 /// waits on, and the wake of its wait is still to come.
-pub(crate) async fn renew(hub: &dyn Hub, task: &Task, through: u64) -> Result<()> {
-    let tail = hub.events_tail().await?.seq;
-    let id = format!("wake-task-{through}-{}-{tail}", crate::review::scope(task));
+pub(crate) async fn renew(hub: &dyn Hub, task: &Task, through: u64, step: &str) -> Result<()> {
+    let id = format!("wake-task-{through}-{}-{step}", crate::review::scope(task));
     let reason = "an operator's step was refused while the task waited for its document".into();
     once(hub, task, id, through, TASK_RULE, "again", reason).await
 }

@@ -405,6 +405,85 @@ async fn a_login_of_another_host_that_is_signed_out_changes_nothing() {
     assert!(answering.findings().is_empty());
 }
 
+/// Only claude-b on host-a can implement. The deputy ran out on the named
+/// host in the same second as this login's reading.
+async fn quota_end(host: &str) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = setup().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([]);
+        let models = &mut r["mix"][0]["models"];
+        models.as_array_mut().unwrap().truncate(1);
+        models[0]["accounts"] = json!(["claude-b"]);
+    })
+    .await;
+    let mut e = example("bridge/evt.bridge.turn.v2.examples/ok/ended-deputy.json");
+    e["env"]["sender"] = json!(format!("bridge.{host}"));
+    e["body"]["host"] = json!(host);
+    e["body"]["id"] = json!(format!("20261223T160000Z-{host}-deputy-1-1"));
+    e["body"]["outcome"] = json!("quota");
+    let end = Message::decode(&serde_json::to_vec(&e).unwrap(), Place::new("EVT", 10)).unwrap();
+    p.clock.set(end.env.time);
+    collect(&p, &ctx, end.env.time).await;
+    assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+    (p, unit, ctx, m)
+}
+
+async fn collect(p: &Player, ctx: &Ctx, at: hgl_ai_kit::Time) {
+    readings(p, ctx, |r| {
+        if r["login"] == "claude-b" {
+            r["observed_at"] = json!(utc_stamp(at));
+            r["collected_at"] = json!(utc_stamp(at));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_quota_end_spends_only_the_login_on_the_host_of_the_turn() {
+    for host in ["host-z", "host-a"] {
+        let (p, unit, ctx, m) = quota_end(host).await;
+        let answering = p.answer_requests(&unit).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        if host == "host-a" {
+            assert_eq!(binds(&p), 0);
+            assert_eq!(waiting(&ctx).await.len(), 1);
+            p.clock.advance(chrono::Duration::seconds(1));
+            collect(&p, &ctx, ctx.hub.clock().now()).await;
+            hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+            let wake = resets(&p).remove(0);
+            assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        }
+        assert_eq!(assigned(&p), [2385], "{host}");
+        assert_eq!(binds(&p), 1);
+        assert!(waiting(&ctx).await.is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_reading_one_second_ahead_wakes_the_task_without_another_write() {
+    let (p, unit, ctx, m) = quota_end("host-a").await;
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(waiting(&ctx).await.len(), 1);
+
+    let second = chrono::Duration::seconds(1);
+    p.clock.advance(second);
+    collect(&p, &ctx, ctx.hub.clock().now() + second).await;
+    let (watching, idle) = idling(&ctx, WAITS);
+    let wake = reset(&p, &watching, async {
+        idle.notified().await;
+        assert!(resets(&p).is_empty());
+        p.clock.advance(second);
+    })
+    .await;
+    assert_eq!(resets(&p).len(), 1);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(waiting(&ctx).await.is_empty());
+    assert!(answering.findings().is_empty());
+}
+
 /// The sign-in is on record before the room is offered.
 #[tokio::test]
 async fn a_cut_at_the_sign_in_still_offers_the_room() {
