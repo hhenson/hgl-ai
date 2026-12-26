@@ -10,6 +10,7 @@
 mod activity;
 mod assign_drops;
 pub mod bus;
+pub mod children;
 mod cleanup;
 mod completion;
 pub mod disk;
@@ -146,6 +147,8 @@ pub struct Options {
     pub turn_timeout: Duration,
     /// When a still running turn publishes its `soft-limit` event; none publishes nothing.
     pub turn_soft_timeout: Option<Duration>,
+    /// Shared with running turns, including turns started before the latest reload.
+    pub silent_turn_minutes: watch::Sender<u32>,
     pub shutdown_grace: Duration,
     pub kill_grace: Duration,
     /// Longest line of agent output kept.
@@ -190,6 +193,7 @@ impl Options {
             seat_retry: Duration::from_secs(30),
             turn_timeout: cfg.turn_timeout(),
             turn_soft_timeout: cfg.turn_soft_timeout(),
+            silent_turn_minutes: watch::channel(cfg.limits.silent_turn_minutes).0,
             shutdown_grace: Duration::from_secs(30),
             kill_grace: Duration::from_secs(10),
             max_line: 16 << 20,
@@ -513,6 +517,7 @@ struct FailedReport<D> {
 
 /// A turn in flight in a seat loop.
 struct Running<D> {
+    signalled: HashSet<(u32, u64)>,
     tick_batch: Vec<hgl_ai_bus::DeliveryStamp>,
     turn_id: String,
     target: Target,

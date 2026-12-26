@@ -126,11 +126,20 @@ pub(crate) fn waiting(w: &AdmissionWait) -> String {
     let cores = w.idle_cores.map_or("idle cores not measured".into(), |n| {
         format!("{n} idle cores")
     });
+    let free = w
+        .free_jobs
+        .map(|n| format!(", {n} jobs free"))
+        .unwrap_or_default();
     format!(
-        "waiting: step {} asks {}, held by {}{ahead}; {pool}; {available}; {cores}",
+        "waiting: step {} asks {}{}, held by {}{free}{ahead}; {pool}; {available}; {cores}",
         cut(&w.step, 60),
         size(w.request_bytes),
-        w.reason.as_str(),
+        w.jobs.map(|n| format!(" and {n} jobs")).unwrap_or_default(),
+        if w.free_jobs.is_some() {
+            "processors in use"
+        } else {
+            w.reason.as_str()
+        },
     )
 }
 
@@ -219,6 +228,12 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         .filter(|_| s.status == BuildStatus::Running)
     {
         let _ = writeln!(o, "  {}", waiting(w));
+        for (name, jobs) in &w.held_jobs {
+            let _ = writeln!(o, "  {} holds {jobs} jobs", cut(name, 100));
+        }
+        for (name, jobs) in &w.other_jobs {
+            let _ = writeln!(o, "  waiting: step {} asks for {jobs} jobs", cut(name, 60));
+        }
     }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
@@ -426,7 +441,7 @@ const RESOURCE_COLUMNS: [(&str, bool); 9] = [
     ("POOL", true),
     ("RESERVE", true),
     ("PARALLEL", true),
-    ("MIN_JOBS", true),
+    ("JOBS_SET", true),
     ("SDK_JOBS", true),
     ("ARTIFACTS", true),
     ("REV", false),
@@ -498,7 +513,7 @@ pub fn resources(rows: &[Value]) -> String {
             let par = fig("step_max_parallel")
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), limit_or_unlimited);
-            let min = fig("step_min_jobs")
+            let jobs = fig("step_jobs")
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), |n| n.to_string());
             let sdk = fig("step_sdk_jobs")
@@ -512,10 +527,21 @@ pub fn resources(rows: &[Value]) -> String {
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), |r| format!("r{r}"));
             let status = resource_status(row, in_force.is_some());
-            [host, pool, res, par, min, sdk, art, rev, status]
+            [host, pool, res, par, jobs, sdk, art, rev, status]
         })
         .collect();
-    format_table(&RESOURCE_COLUMNS, &cells)
+    let mut table = format_table(&RESOURCE_COLUMNS, &cells);
+    for row in rows {
+        if let Some(jobs) = row["in_force"]["figures"]["jobs_by_step"].as_object() {
+            let host = row["host"].as_str().unwrap_or("-");
+            let _ = writeln!(
+                table,
+                "{host}: jobs_by_step {}",
+                Value::Object(jobs.clone())
+            );
+        }
+    }
+    table
 }
 
 fn number_unit_g(v: &Value) -> Option<String> {
@@ -785,7 +811,7 @@ fn status_commits(out: &mut String, row: &Value) {
         (None, None) => {}
     }
     if let Some(compared) = opt_str(row, "compared")
-        && Some(compared) != base_sha
+        && Some(compared) != base_sha.or(base_ref)
     {
         let _ = writeln!(out, "compared: {}", clean(compared, 80));
     }
@@ -892,16 +918,27 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
         let text = waiting(&wait);
         let rest = text.strip_prefix("waiting: ").unwrap_or(&text);
         let _ = writeln!(out, "waiting:  {}", clean(rest, 320));
+        for (name, jobs) in &wait.held_jobs {
+            let _ = writeln!(out, "holding:  {} holds {jobs} jobs", clean(name, 100));
+        }
+        for (name, jobs) in &wait.other_jobs {
+            let _ = writeln!(
+                out,
+                "waiting:  step {} asks for {jobs} jobs",
+                clean(name, 60)
+            );
+        }
     }
     if let Some(reason) = opt_str(row, "reason") {
         let _ = writeln!(out, "reason:   {}", clean(reason, 240));
     }
 }
 
-const PLAN_OMIT_REASONS: [&str; 3] = [
+const PLAN_OMIT_REASONS: [&str; 4] = [
     "left out by the landed recipe",
     "left out by the override (without)",
     "iteration build has no comparison base",
+    "build has no comparison base",
 ];
 
 /// Whether a `skipped` step row was excluded before execution (and thus omitted from a
@@ -1341,6 +1378,21 @@ mod tests {
                     request; pool charged 150G of 159G (48G resident); MemAvailable allows 62G; \
                     77 idle cores\n";
         assert!(super::render(&s).contains(line), "{}", super::render(&s));
+        let w = s.admission.as_mut().unwrap();
+        (w.reason, w.jobs, w.ahead_bytes) = (crate::build::AdmissionBlock::Paused, Some(12), None);
+        w.free_jobs = Some(2);
+        w.other_jobs.insert("lint".into(), 4);
+        w.held_jobs.insert("peer/compile".into(), 8);
+        let wire = serde_json::to_value(&*w).unwrap();
+        assert_eq!(wire["reason"], "paused");
+        assert_eq!(wire["free_jobs"], 2);
+        assert!(super::render(&s).contains("12 jobs, held by processors in use"));
+        assert!(super::render(&s).contains("step lint asks for 4 jobs"));
+        assert!(super::render(&s).contains("peer/compile holds 8 jobs"));
+        s.admission.as_mut().unwrap().held_jobs.clear();
+        s.admission.as_mut().unwrap().other_jobs.clear();
+        s.admission.as_mut().unwrap().jobs = None;
+        s.admission.as_mut().unwrap().free_jobs = None;
         // A macOS pool: no MemAvailable, a fixed CPU share, no cgroup RSS.
         let w = s.admission.as_mut().unwrap();
         (w.reason, w.ahead_bytes) = (crate::build::AdmissionBlock::MemoryPool, None);
@@ -1421,7 +1473,8 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
                     "figures": {
                         "step_reserve_gib": 12.5,
                         "step_max_parallel": 0,
-                        "step_min_jobs": 0,
+                        "step_jobs": 2,
+                        "jobs_by_step": {"test": 8},
                         "step_sdk_jobs": 0,
                         "step_artifacts_mib": 0
                     },
@@ -1436,11 +1489,12 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
             }),
         ];
         let want = "\
-HOST     POOL  RESERVE   PARALLEL  MIN_JOBS   SDK_JOBS  ARTIFACTS  REV   STATUS
+HOST     POOL  RESERVE   PARALLEL  JOBS_SET   SDK_JOBS  ARTIFACTS  REV   STATUS
 build-1     -        -          -         -          -          -  -     refused: the step pool cannot be read
-build-2  116G      12G          8         2          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
+build-2  116G      12G          8         -          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
 build-3     -        -          -         -          -       256M  -     ok
-build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
+build-4   64G    12.5G  unlimited         2  unlimited  unlimited  r9    ok
+build-4: jobs_by_step {\"test\":8}
 ";
         assert_eq!(super::resources(&rows), want);
     }
@@ -1694,6 +1748,26 @@ build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
             "{out}"
         );
         assert!(!out.contains("way_out"), "{out}");
+
+        // Ready records its comparison commit in `base` and `compared` with no
+        // `base_sha`: show that commit once rather than repeating it on a second line.
+        let sha = "dd89230b3cad6c215c3fa63ace259db25906413a";
+        let ready = json!({
+            "v": 1,
+            "id": "20261226-041448-b1503a",
+            "repo": "hgl-compiler",
+            "unit": "repository",
+            "purpose": "ready",
+            "platform": "linux",
+            "host": "lab1",
+            "base": sha,
+            "compared": sha,
+            "status": "pass",
+            "steps": []
+        });
+        let out = super::status(&ready);
+        assert!(out.contains(&format!("base:     {sha}\n")), "{out}");
+        assert!(!out.contains("compared:"), "{out}");
 
         let mut fail: Value = serde_json::from_str(include_str!(
             "../../../contracts/builder/doc.builder.build.v2.examples/ok/v2-protocol-summary.json"

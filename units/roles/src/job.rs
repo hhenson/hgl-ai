@@ -681,12 +681,34 @@ impl Job {
     }
     /// The commit of `main` to merge, where the newest send-back names a real conflict.
     pub fn conflict(&self) -> Option<&str> {
-        let newest = self
-            .items()
-            .iter()
+        conflict(self.sent_back()?)?["base"].as_str()
+    }
+    /// The newest send-back of the turn.
+    fn sent_back(&self) -> Option<&Item> {
+        let items = self.items().iter();
+        items
             .filter(|i| i.note["env"]["kind"] == "note.sendback")
-            .max_by_key(|i| i.seq)?;
-        conflict(newest)?["base"].as_str()
+            .max_by_key(|i| i.seq)
+    }
+    /// Why the conflict sent back is not one of the checkout at `head`, if it is not: the
+    /// note can be late, and the branch have moved since.
+    pub fn stale_conflict(&self, head: &str) -> Option<String> {
+        let env = &self.sent_back()?.note["env"];
+        let about = &env["about"];
+        if env["sender"] != "coordinator" {
+            return Some("the conflict that was sent back is not from the coordinator".into());
+        }
+        if about["repo"] != self.repo() || about["issue"] != self.issue() {
+            return Some("the conflict that was sent back does not name this task".into());
+        }
+        match about["head"].as_str() {
+            Some(of) if of == head => None,
+            Some(of) => Some(format!(
+                "the conflict that was sent back is of head {}, and the branch is at {head}",
+                crate::redact::single_line(of, 64)
+            )),
+            None => Some("the conflict that was sent back names no head".into()),
+        }
     }
     /// Whether the turn starts from the main of the moment (hgl-ai#3793): it begins or
     /// repairs the work. In any other a Ready build or a review can be running at the head,
@@ -874,6 +896,41 @@ mod tests {
         alone.as_object_mut().unwrap().remove("notes");
         alone["owed"] = json!({"turn":"evt-1"});
         assert!(Job::parse(&alone).unwrap().pins.is_empty());
+    }
+
+    #[test]
+    fn a_conflict_is_the_coordinators_and_of_this_task_at_the_head() {
+        let mut v = example("assign");
+        v["notes"][0]["note"] = contract("roles/note.sendback.v1.examples/ok/conflict.json");
+        let about = v["notes"][0]["note"]["env"]["about"].clone();
+        v["seat"]["repo"] = about["repo"].clone();
+        v["seat"]["issue"] = about["issue"].clone();
+        v["target"]["repo"] = about["repo"].clone();
+        v["target"]["issue"] = about["issue"].clone();
+        let head = about["head"].as_str().unwrap();
+        let stale = |v: &Value, head: &str| Job::parse(v).unwrap().stale_conflict(head);
+        assert_eq!(stale(&v, head), None);
+        let moved = "b".repeat(40);
+        let why = stale(&v, &moved).unwrap();
+        assert!(why.contains(head) && why.contains(&moved), "{why}");
+        for (path, part) in [
+            ("/sender", "not from the coordinator"),
+            ("/about/repo", "does not name this task"),
+            ("/about/issue", "does not name this task"),
+            ("/about/head", "names no head"),
+        ] {
+            let mut bad = v.clone();
+            let env = &mut bad["notes"][0]["note"]["env"];
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            let of = env.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            if key == "sender" {
+                of.insert(key.into(), json!("bridge.host-a"));
+            } else {
+                of.remove(key);
+            }
+            let why = stale(&bad, head).unwrap();
+            assert!(why.contains(part), "{path}: {why}");
+        }
     }
 
     #[test]

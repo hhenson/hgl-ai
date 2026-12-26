@@ -479,8 +479,8 @@ impl Gate<'_> {
         {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
+        let after = seen.after.max(self.asked.ok().map_or(0, |a| a.after));
         let present = contract_read::Present::of(&seen, self.asked.ok());
-        let after = present.after;
         let read = risk::Read {
             events: self.events,
             issues: self.issues,
@@ -531,7 +531,8 @@ impl Gate<'_> {
             _ => None,
         };
         if let (Some(facts), Some(read)) = (&mut facts, &read) {
-            facts.early = contract_read::early(target, &originals, after, read, &facts.receipts);
+            facts.early =
+                contract_read::early(target, &originals, present.after, read, &facts.receipts);
         }
         // Taken below, in the order of the lines. The review needs it here.
         let tier = match &risk {

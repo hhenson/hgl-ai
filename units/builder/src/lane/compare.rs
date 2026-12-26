@@ -29,19 +29,14 @@ fn marked(recipe: &Recipe) -> bool {
 }
 
 /// What a marked recipe's result depends on besides its tree: the exact
-/// prepared base and whether an unbased iteration skipped its strict steps.
+/// prepared base and whether the build had none (skipping strict steps).
 /// Without a base, a fallback reads a shared ref such as `origin/main`
 /// while it runs, which another task can move after preparation. Nothing
 /// pins that input, so the job's own `id` keeps it from sharing or replay.
 /// `None` for an unmarked recipe keeps its earlier identity.
-pub(crate) fn comparison(
-    recipe: &Recipe,
-    ws: &Workspace,
-    opts: &Options,
-    id: &str,
-) -> Option<Value> {
+pub(crate) fn comparison(recipe: &Recipe, ws: &Workspace, id: &str) -> Option<Value> {
     marked(recipe).then(|| {
-        let mut c = json!({"base":ws.base_sha,"unbased":opts.unbased_iteration(ws)});
+        let mut c = json!({"base":ws.base_sha,"unbased":ws.base_sha.is_none()});
         if ws.base_sha.is_none() {
             c["unshared"] = id.into();
         }
@@ -59,7 +54,6 @@ pub(crate) fn ready_reusable(recipe: &Recipe, ws: &Workspace) -> bool {
 mod tests {
     use super::*;
     use crate::admit::{Identity, LaneFacts};
-    use crate::build::Trigger;
 
     const ID: &str = "20261218-163500-4c2a19";
 
@@ -75,27 +69,10 @@ mod tests {
         }
     }
 
-    fn iterate() -> Options {
-        Options {
-            trigger: Trigger::PullRequest {
-                base: None,
-                full: false,
-            },
-            ..Default::default()
-        }
-    }
-
-    fn gate() -> Options {
-        Options {
-            gate: true,
-            ..iterate()
-        }
-    }
-
     /// The work and admission identity of one tree, as `Lane::prepare` forms it.
-    fn key_at(recipe: &Recipe, ws: &Workspace, opts: &Options, id: &str) -> String {
+    fn key_at(recipe: &Recipe, ws: &Workspace, id: &str) -> String {
         let mut inputs = json!({"tree":"t".repeat(40),"recipe":7});
-        if let Some(c) = comparison(recipe, ws, opts, id) {
+        if let Some(c) = comparison(recipe, ws, id) {
             inputs["compare"] = c;
         }
         let body = json!({"repo":"fixture","unit":"demo","purpose":"gate"});
@@ -110,8 +87,8 @@ mod tests {
         .key()
     }
 
-    fn key(recipe: &Recipe, ws: &Workspace, opts: &Options) -> String {
-        key_at(recipe, ws, opts, ID)
+    fn key(recipe: &Recipe, ws: &Workspace) -> String {
+        key_at(recipe, ws, ID)
     }
 
     fn marked_recipe() -> Recipe {
@@ -131,33 +108,15 @@ mod tests {
     fn a_comparison_is_not_reused_across_bases_of_an_identical_tree() {
         let recipe = marked_recipe();
         let (a, b) = ("a".repeat(40), "b".repeat(40));
-        assert_eq!(
-            key(&recipe, &ws(Some(&a)), &gate()),
-            key(&recipe, &ws(Some(&a)), &gate())
-        );
+        const LATER: &str = "20261218-163500-4c2a20";
+        assert_eq!(key(&recipe, &ws(Some(&a))), key(&recipe, &ws(Some(&a))));
+        assert_ne!(key(&recipe, &ws(Some(&a))), key(&recipe, &ws(Some(&b))));
+        // Without a base, no job shares with another or with a based job.
         assert_ne!(
-            key(&recipe, &ws(Some(&a)), &gate()),
-            key(&recipe, &ws(Some(&b)), &gate())
+            key_at(&recipe, &ws(None), ID),
+            key_at(&recipe, &ws(None), LATER)
         );
-        // Without a base, a verdict runs the strict guard while an
-        // iteration skips it: neither may answer the other.
-        assert_ne!(
-            key(&recipe, &ws(None), &gate()),
-            key(&recipe, &ws(None), &iterate())
-        );
-        // An explicit check also runs the guard.
-        let explicit = Options {
-            only: Some(vec!["compare".into()]),
-            ..iterate()
-        };
-        assert_ne!(
-            key(&recipe, &ws(None), &explicit),
-            key(&recipe, &ws(None), &iterate())
-        );
-        assert_ne!(
-            key(&recipe, &ws(None), &gate()),
-            key(&recipe, &ws(Some(&a)), &gate())
-        );
+        assert_ne!(key(&recipe, &ws(None)), key(&recipe, &ws(Some(&a))));
     }
 
     /// Two jobs at the same head, tree and fetched main: the shared ref can
@@ -168,19 +127,13 @@ mod tests {
         let mut recipe = marked_recipe();
         recipe.steps.retain(|s| s.name != "compare");
         const LATER: &str = "20261218-163500-4c2a20";
-        let ready = Options {
-            ready: true,
-            ..iterate()
-        };
-        for opts in [iterate(), gate(), ready] {
-            let at = |id| key_at(&recipe, &ws(None), &opts, id);
-            // A retaken checkout of the same job keeps its admission name.
-            assert_eq!(at(ID), at(ID));
-            assert_ne!(at(ID), at(LATER));
-        }
+        let at = |id| key_at(&recipe, &ws(None), id);
+        // A retaken checkout of the same job keeps its admission name.
+        assert_eq!(at(ID), at(ID));
+        assert_ne!(at(ID), at(LATER));
         // A prepared base pins the comparison, so such jobs still share.
         let a = "a".repeat(40);
-        let based = |id| key_at(&recipe, &ws(Some(&a)), &gate(), id);
+        let based = |id| key_at(&recipe, &ws(Some(&a)), id);
         assert_eq!(based(ID), based(LATER));
     }
 
@@ -190,10 +143,7 @@ mod tests {
         recipe.steps.retain(|s| s.name != "compare");
         assert!(recipe.steps.iter().all(|s| !s.skip_without_base()));
         let (a, b) = ("a".repeat(40), "b".repeat(40));
-        assert_ne!(
-            key(&recipe, &ws(Some(&a)), &gate()),
-            key(&recipe, &ws(Some(&b)), &gate())
-        );
+        assert_ne!(key(&recipe, &ws(Some(&a))), key(&recipe, &ws(Some(&b))));
         assert!(!ready_reusable(&recipe, &ws(None)));
     }
 
@@ -202,12 +152,9 @@ mod tests {
         let mut recipe = marked_recipe();
         recipe.steps.retain(|s| s.name == "ordinary");
         let (a, b) = ("a".repeat(40), "b".repeat(40));
-        assert_eq!(comparison(&recipe, &ws(Some(&a)), &gate(), ID), None);
-        assert_eq!(comparison(&recipe, &ws(None), &iterate(), ID), None);
-        assert_eq!(
-            key(&recipe, &ws(Some(&a)), &gate()),
-            key(&recipe, &ws(Some(&b)), &gate())
-        );
+        assert_eq!(comparison(&recipe, &ws(Some(&a)), ID), None);
+        assert_eq!(comparison(&recipe, &ws(None), ID), None);
+        assert_eq!(key(&recipe, &ws(Some(&a))), key(&recipe, &ws(Some(&b))));
         assert!(ready_reusable(&recipe, &ws(None)));
     }
 
@@ -223,17 +170,12 @@ mod tests {
         let b = ready_body();
         let ready = planning(&b, "ready").unwrap();
         assert!(ready.ready && !ready.implicit_iteration());
-        assert!(!ready.unbased_iteration(&ws(None)));
         assert!(!unbased_request(&b));
         // The same body as an iteration is unbased; a base, steps or a
         // full flag make it explicit.
         let mut b = b;
         b["purpose"] = "iterate".into();
-        assert!(
-            planning(&b, "iterate")
-                .unwrap()
-                .unbased_iteration(&ws(None))
-        );
+        assert!(planning(&b, "iterate").unwrap().implicit_iteration());
         assert!(unbased_request(&b));
         for (field, value) in [
             ("base", json!("a".repeat(40))),

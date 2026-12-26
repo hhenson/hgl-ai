@@ -1955,6 +1955,48 @@ async fn forward_progress(
         .await
 }
 
+/// An unpinned lookup already read the active key. A pinned lookup can
+/// also return a historical revision or the separate review-recipe key.
+async fn cache_authority(
+    requested: Option<u64>,
+    stored: &store::Stored,
+    url: &str,
+    lookup: impl Future<Output = Result<Option<store::Stored>, store::StoreError>>,
+) -> (Option<driver::CxxOrigin>, driver::SdkAuthority) {
+    use driver::SdkAuthority;
+    let needs_sdk = stored.recipe.steps.iter().any(driver::needs_hgraph);
+    let needs_cxx = stored.recipe.steps.iter().any(|s| s.cxx_cache.is_some());
+    let active = if requested.is_some() && (needs_sdk || needs_cxx) {
+        lookup.await.ok().flatten()
+    } else {
+        None
+    };
+    let current = stored.key == hgl_ai_proto::build::recipe_key(&stored.recipe.repo)
+        && requested.is_none_or(|rev| {
+            rev == stored.revision
+                && active
+                    .as_ref()
+                    .is_some_and(|a| a.revision == rev && a.key == stored.key)
+        });
+    let cxx = needs_cxx.then(|| driver::CxxOrigin {
+        url: url.into(),
+        active: current,
+    });
+    let sdk = if !needs_sdk {
+        SdkAuthority::ReadOnly
+    } else if current {
+        SdkAuthority::Current
+    } else if let Some(active) = active
+        && active.recipe.steps.iter().any(driver::needs_hgraph)
+        && active.recipe.hgraph_repo().is_some()
+    {
+        SdkAuthority::Active(Box::new(active.recipe))
+    } else {
+        SdkAuthority::ReadOnly
+    };
+    (cxx, sdk)
+}
+
 /// Execute a claimed job, returning it to the inbox on shutdown or loss of contact.
 #[allow(clippy::too_many_arguments)]
 async fn execute_job(
@@ -2298,38 +2340,21 @@ async fn execute_job(
         let urls =
             |recipe: &crate::Recipe| driver::git_urls(recipe, |repo| (settings.clone_url)(repo));
         let mut git_urls = urls(&stored.recipe);
-        // An explicit revision selects the steps, never the cache writer.
-        // The release and compiler repos may be absent from the review.
-        use driver::SdkAuthority;
-        let sdk_authority = if !stored.recipe.steps.iter().any(driver::needs_hgraph) {
-            SdkAuthority::ReadOnly
-        } else if job.recipe_rev.is_none() {
-            SdkAuthority::Current
-        } else {
-            match store::recipe_get(bus, &job.repo, None).await {
-                Ok(Some(active))
-                    if active.revision == stored.revision && active.key == stored.key =>
-                {
-                    SdkAuthority::Current
-                }
-                Ok(Some(active))
-                    if active.recipe.steps.iter().any(driver::needs_hgraph)
-                        && active.recipe.hgraph_repo().is_some() =>
-                {
-                    git_urls.extend(urls(&active.recipe));
-                    SdkAuthority::Active(Box::new(active.recipe))
-                }
-                _ => SdkAuthority::ReadOnly,
-            }
-        };
+        let (cxx_origin, sdk_authority) = cache_authority(
+            job.recipe_rev,
+            &stored,
+            &checkout.url,
+            store::recipe_get(bus, &job.repo, None),
+        )
+        .await;
+        if let driver::SdkAuthority::Active(recipe) = &sdk_authority {
+            // The release and compiler repos may be absent from the review.
+            git_urls.extend(urls(recipe));
+        }
         let opts = Options {
             gate_rerun,
             sdk_authority,
-            // Only the unpinned lookup above selects the active recipe.
-            cxx_origin: Some(driver::CxxOrigin {
-                url: checkout.url.clone(),
-                active: job.recipe_rev.is_none(),
-            }),
+            cxx_origin,
             admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
             keep_going: job.keep_going,
@@ -4570,6 +4595,34 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cxx_writers_include_the_active_revision_by_number_but_never_review_imports() {
+        let text = include_str!("../tests/fixtures/ccache.toml");
+        let active = store::Stored {
+            key: hgl_ai_proto::build::recipe_key("demo"),
+            recipe: crate::Recipe::parse(text).unwrap(),
+            text: text.into(),
+            revision: 7,
+            created: 0,
+        };
+        let writer = async |rev, stored: &store::Stored, current| {
+            let (origin, sdk) =
+                cache_authority(rev, stored, "", std::future::ready(Ok(current))).await;
+            assert!(matches!(sdk, driver::SdkAuthority::ReadOnly));
+            origin.unwrap().active
+        };
+        assert!(writer(None, &active, None).await);
+        assert!(writer(Some(7), &active, Some(active.clone())).await);
+        assert!(!writer(Some(7), &active, None).await);
+        let mut other = active.clone();
+        other.revision = 6;
+        assert!(!writer(Some(6), &other, Some(active.clone())).await);
+        other.revision = 7;
+        other.key = "review-recipe.demo".into();
+        assert!(!writer(Some(7), &other, Some(active)).await);
+        assert!(!writer(None, &other, None).await);
+    }
 
     #[test]
     fn running_deadline_covers_both_attempts_and_the_margin() {

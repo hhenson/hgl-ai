@@ -115,6 +115,20 @@ impl Options {
     fn tracks_profiles(&self) -> bool {
         self.admission.as_ref().is_some_and(|a| a.profiling())
     }
+
+    fn cxx_bypass(&self) -> Option<&'static str> {
+        if matches!(self.trigger, Trigger::Nightly | Trigger::ReleaseTag) {
+            Some("nightly or release build")
+        } else if self
+            .env
+            .iter()
+            .any(|(k, v)| k == "HGL_AI_BUILD_COLD" && v == "1")
+        {
+            Some("cold build")
+        } else {
+            None
+        }
+    }
 }
 
 /// Resolve each declared repository through the builder's checkout configuration.
@@ -1012,13 +1026,8 @@ pub(crate) fn drive_started<const WIDTH: usize>(
     };
     // A cold comparison and a nightly must not even fetch the optional tool.
     let mut cxx_tools = BTreeMap::new();
-    if meta.builder_job
-        && !matches!(opts.trigger, Trigger::Nightly | Trigger::ReleaseTag)
-        && !opts
-            .env
-            .iter()
-            .any(|(k, v)| k == "HGL_AI_BUILD_COLD" && v == "1")
-    {
+    let bypass = opts.cxx_bypass();
+    if meta.builder_job && bypass.is_none() {
         for source in &recipe.sources {
             if !cancel.is_cancelled()
                 && planned.iter().any(|(step, plan)| {
@@ -1066,22 +1075,43 @@ pub(crate) fn drive_started<const WIDTH: usize>(
     let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
     // Still under the build slot lease. Every selected cache step must
     // actually have passed, including those skipped after a failure.
-    if let Some(tree) = context.tree
-        && let Some(store) = store
-        && origin.is_some_and(|o| o.active)
-        && !meta.worktree
-        && !driven.unreachable
-        && !cancel.is_cancelled()
-        && selected.iter().all(|name| {
+    if let Some(origin) = &opts.cxx_origin {
+        let reason = if !origin.active {
+            Some("recipe key and revision not confirmed active")
+        } else if meta.worktree {
+            Some("worktree build")
+        } else if driven.unreachable || cancel.is_cancelled() {
+            Some("builder unreachable or build cancelled")
+        } else if bypass.is_some() {
+            bypass
+        } else if selected.is_empty() {
+            Some("no C++ cache steps selected")
+        } else if context.cxx_tools.is_empty() {
+            Some("ccache unavailable")
+        } else if !selected.iter().all(|name| {
             driven
                 .summary
                 .steps
                 .iter()
                 .any(|s| s.name == *name && s.status == hgl_ai_proto::build::StepStatus::Pass)
-        })
-        && let Err(error) = store.publish(ws, &tree, opts.tracks_profiles())
-    {
-        tracing::warn!(%error, "skipping C++ cache candidate");
+        }) {
+            Some("a selected C++ cache step did not pass")
+        } else if let (Some(tree), Some(store)) = (context.tree, store) {
+            match store.publish(ws, &tree, opts.tracks_profiles()) {
+                Ok(reason) => reason,
+                Err(error) => {
+                    tracing::warn!(build = %meta.id, %error, "skipping C++ cache candidate");
+                    None
+                }
+            }
+        } else {
+            Some("checkout tree or C++ cache store unavailable")
+        };
+        if driven.summary.status == BuildStatus::Pass
+            && let Some(reason) = reason
+        {
+            tracing::info!(build = %meta.id, reason, "passed build gave no C++ cache candidate");
+        }
     }
     driven
 }

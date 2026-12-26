@@ -12,6 +12,8 @@ type Answer = oneshot::Sender<Result<Said, Fault>>;
 struct Play {
     asks: mpsc::UnboundedSender<Answer>,
     free: Mutex<Option<u64>>,
+    /// The volume does not answer.
+    stuck: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -24,6 +26,9 @@ impl Look for Play {
 
     async fn free(&self, work: &Path) -> Option<u64> {
         assert_eq!(work, Path::new("/work"));
+        if self.stuck.load(std::sync::atomic::Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
         *self.free.lock().unwrap()
     }
 }
@@ -35,6 +40,7 @@ struct T {
     play: Arc<Play>,
     asked: mpsc::UnboundedReceiver<Answer>,
     room: Room,
+    first: oneshot::Receiver<Vec<Value>>,
 }
 
 impl T {
@@ -54,9 +60,14 @@ impl T {
         std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
         let (asks, asked) = mpsc::unbounded_channel();
         let free = Mutex::new(Some(41_999_999_999));
-        let play = Arc::new(Play { asks, free });
+        let play = Arc::new(Play {
+            asks,
+            free,
+            stuck: Default::default(),
+        });
         let tuning = tuning::Shown::default();
-        let room = Room::of(&bus, PLAYED_HOST, Some(file), &tuning, play.clone());
+        let (first, listed) = oneshot::channel();
+        let room = Room::of(&bus, PLAYED_HOST, Some(file), &tuning, play.clone(), first);
         Self {
             p,
             dir,
@@ -64,6 +75,7 @@ impl T {
             play,
             asked,
             room,
+            first: listed,
         }
     }
 
@@ -280,4 +292,32 @@ async fn the_interval_and_the_work_root_are_taken_without_a_restart() {
     t.shows("warn", "no [tree] work_root");
     std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
     t.asks_after(5).await;
+}
+
+/// The bridge ends by it the claims of turns that do not run (hgl-ai#5032).
+#[tokio::test(start_paused = true)]
+async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
+    let mut t = T::new();
+    t.answer(2, Value::Null).await;
+    settle().await;
+    assert!(t.first.try_recv().is_err());
+    t.asks_after(30).await;
+    t.answer(0, listing()).await;
+    settle().await;
+    let rows = t.first.try_recv().unwrap();
+    assert_eq!(json!(rows), t.events()[0].body["trees"]);
+    assert!(rows.iter().any(|row| row["user"]["kind"] == "build"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_volume_that_does_not_answer_keeps_no_listing_back() {
+    let mut t = T::new();
+    t.play
+        .stuck
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    t.answer(0, listing()).await;
+    settle().await;
+    let rows = t.first.try_recv().unwrap();
+    assert_eq!(rows.len(), listing().as_array().unwrap().len());
+    assert!(t.events().is_empty());
 }

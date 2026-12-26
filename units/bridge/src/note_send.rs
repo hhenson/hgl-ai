@@ -2233,6 +2233,7 @@ mod relay_tests {
             delivered: false,
             ready: false,
             read: None,
+            tree: None,
         }
     }
 

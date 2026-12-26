@@ -124,8 +124,8 @@ struct LaunchOptions {
     credential: Option<PathBuf>,
     agy: Option<agy::Login>,
     host: Option<PathBuf>,
-    // The flag named `host`, not the default. Only then does the child's
-    // environment name it; without the flag the environment is left alone.
+    // The flag named `host`, not the default. On Linux the winning `--host-file`
+    // argument is also pointed at the per-run snapshot.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     host_flag: bool,
 }
@@ -165,6 +165,49 @@ fn kit_args(args: &[OsString]) -> KitArgs<'_> {
         }
     }
     parsed
+}
+
+/// Replace the winning `--host-file` value in `args` (parsed with the same rules
+/// as [`kit_args`]) with `replacement`.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn rewrite_host_file_arg(args: &mut [OsString], replacement: &Path) {
+    let mut last: Option<(usize, bool)> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let bytes = args[i].as_bytes();
+        let (flag, has_inline) = match bytes.iter().position(|&b| b == b'=') {
+            Some(eq) => (&bytes[..eq], true),
+            None => (bytes, false),
+        };
+        match flag {
+            b"--json" if !has_inline => i += 1,
+            b"--host-file" | b"--request" => {
+                if has_inline {
+                    if flag == b"--host-file" {
+                        last = Some((i, true));
+                    }
+                    i += 1;
+                } else if i + 1 < args.len() {
+                    if flag == b"--host-file" {
+                        last = Some((i + 1, false));
+                    }
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if let Some((index, inline)) = last {
+        if inline {
+            let mut value = OsString::from("--host-file=");
+            value.push(replacement);
+            args[index] = value;
+        } else {
+            args[index] = replacement.as_os_str().to_owned();
+        }
+    }
 }
 
 // Match the adaptors' verb_of without reading a request file or stdin.
@@ -227,8 +270,9 @@ impl LaunchOptions {
         Ok(())
     }
 
-    /// Check whether creating a private scratch directory inside `parent` would overlap
-    /// a fetch checkout or a reviewer Git store, without creating any directory.
+    /// Check whether creating a private scratch or host-snapshot directory inside `parent`
+    /// would overlap a fetch checkout, a reviewer Git store, or (for a Linux seat host
+    /// snapshot) a writable grant, without creating any directory.
     fn check_scratch_parent(&self, parent: Option<&Root>) -> io::Result<()> {
         let Some(parent) = parent else {
             return Ok(());
@@ -244,6 +288,30 @@ impl LaunchOptions {
             if git.boundary.overlaps_child_in(parent) {
                 return Err(io::Error::other(
                     "a writable directory overlaps the reviewer Git store",
+                ));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.host.is_some() {
+            for write in &self.writable {
+                if parent.within(write) {
+                    return Err(io::Error::other(
+                        "host file snapshot directory overlaps a writable directory",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that a Linux host-file snapshot directory does not overlap any writable root
+    /// or the run's writable scratch directory.
+    #[cfg(target_os = "linux")]
+    fn check_host_snapshot(&self, snapshot: &Root, scratch: &Root) -> io::Result<()> {
+        for write in self.writable.iter().chain([scratch]) {
+            if snapshot.within(write) || write.within(snapshot) {
+                return Err(io::Error::other(
+                    "host file snapshot directory overlaps a writable directory",
                 ));
             }
         }
@@ -1249,6 +1317,40 @@ fn an_explicit_host_file_is_the_seat_grant_wherever_the_kit_takes_it() {
         )
         .unwrap();
         assert!(!opts.host_flag);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rewrite_host_file_arg_replaces_only_the_winning_host_file() {
+    for (input, expected) in [
+        ("--host-file a run", "--host-file /s run"),
+        ("--host-file=a run", "--host-file=/s run"),
+        (
+            "--host-file a --host-file b run",
+            "--host-file a --host-file /s run",
+        ),
+        (
+            "--host-file=a --host-file b run",
+            "--host-file=a --host-file /s run",
+        ),
+        ("--host-file --binding run", "--host-file /s run"),
+        ("--request --host-file r", "--request --host-file r"),
+        (
+            "run --binding --host-file a b",
+            "run --binding --host-file /s b",
+        ),
+        (
+            "--host-file a run --host-file",
+            "--host-file /s run --host-file",
+        ),
+        ("run --cwd t", "run --cwd t"),
+    ] {
+        let mut args: Vec<OsString> = input.split(' ').map(OsString::from).collect();
+        rewrite_host_file_arg(&mut args, Path::new("/s"));
+        let actual: Vec<String> = args.into_iter().map(|a| a.into_string().unwrap()).collect();
+        let expected: Vec<&str> = expected.split(' ').collect();
+        assert_eq!(actual, expected, "{input}");
     }
 }
 

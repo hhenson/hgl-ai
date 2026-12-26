@@ -269,6 +269,9 @@ pub struct Bridge {
     /// Public user NKeys trusted to assign tasks for review imports.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub review_recipe_assigners: Vec<String>,
+    /// Public user NKeys allowed to inspect and end a turn's children. Empty disables commands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turn_operator_keys: Vec<String>,
 }
 
 impl Default for Bridge {
@@ -279,6 +282,7 @@ impl Default for Bridge {
             retry: Vec::new(),
             review_recipe_credential: None,
             review_recipe_assigners: Vec::new(),
+            turn_operator_keys: Vec::new(),
         }
     }
 }
@@ -505,6 +509,9 @@ pub struct Limits {
     /// A duration such as `3d`, `12h`, `90m`, `30s`.
     pub stale_after: String,
     pub turn_timeout: String,
+    /// Minutes without an agent event before notifying the operator (controller and triage).
+    #[serde(default = "default_silent_turn_minutes")]
+    pub silent_turn_minutes: u32,
     /// When a still running turn publishes a `soft-limit` event (hgl-ai#1572): longer than
     /// zero and shorter than `turn_timeout`. Absent, the turn has only its hard limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -529,6 +536,10 @@ pub struct Limits {
     /// hgl-ai#3051); no limit when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_cpus: Option<u32>,
+}
+
+fn default_silent_turn_minutes() -> u32 {
+    15
 }
 
 pub fn default_failover_cooldown() -> String {
@@ -560,6 +571,7 @@ impl Default for Limits {
             min_free_gb: 200,
             stale_after: "3d".into(),
             turn_timeout: "2h".into(),
+            silent_turn_minutes: default_silent_turn_minutes(),
             turn_soft_timeout: None,
             failover_cooldown: default_failover_cooldown(),
             disk_alert_every: default_disk_alert_every(),
@@ -1803,6 +1815,14 @@ impl Config {
             ));
         }
         self.controller()?;
+        if self.bridge.turn_operator_keys.iter().any(|public| {
+            nkeys::KeyPair::from_public_key(public)
+                .map_or(true, |key| key.key_pair_type() != nkeys::KeyPairType::User)
+        }) {
+            return Err(ConfigError::Invalid(
+                "bridge.turn_operator_keys requires public user NKeys".into(),
+            ));
+        }
         if let Some(path) = &self.bridge.review_recipe_credential
             && (path.trim().is_empty()
                 || self.bridge.review_recipe_assigners.is_empty()
@@ -1897,6 +1917,11 @@ impl Config {
             &self.github.release.timeout,
         ] {
             parse_duration(d).ok_or_else(|| ConfigError::Invalid(format!("duration {d:?}")))?;
+        }
+        if self.limits.silent_turn_minutes == 0 {
+            return Err(ConfigError::Invalid(
+                "limits.silent_turn_minutes must be positive".into(),
+            ));
         }
         if let Some(soft) = &self.limits.turn_soft_timeout {
             let at = parse_duration(soft)
@@ -2927,6 +2952,19 @@ model = "gpt-6.2-sol"
         assert!(bad.validate().is_err());
     }
 
+    #[test]
+    fn silent_turn_limit_and_operator_trust_are_explicit() {
+        let mut cfg = Config::new("h");
+        assert_eq!(cfg.limits.silent_turn_minutes, 15);
+        assert!(cfg.bridge.turn_operator_keys.is_empty());
+        cfg.limits.silent_turn_minutes = 0;
+        assert!(cfg.validate().is_err());
+        cfg.limits.silent_turn_minutes = 7;
+        cfg.validate().unwrap();
+        cfg.bridge.turn_operator_keys.push("invalid".into());
+        assert!(cfg.validate().is_err());
+    }
+
     /// hgl-ai#1572: no soft limit unless written, and a written one is inside the hard one.
     #[test]
     fn the_soft_turn_limit() {
@@ -2934,6 +2972,7 @@ model = "gpt-6.2-sol"
         // A `[limits]` table written before the key existed keeps its hard limit alone.
         let t = "host = \"h\"\n[limits]\nmemcap_gb = 8\nmin_free_gb = 10\nstale_after = \"3d\"\nturn_timeout = \"3h\"\n";
         let old: Config = toml::from_str(t).unwrap();
+        assert_eq!(old.limits.silent_turn_minutes, 15);
         assert_eq!(old.turn_soft_timeout(), None);
         assert_eq!(old.turn_timeout(), Duration::from_secs(3 * 3600));
         assert!(!toml::to_string(&old).unwrap().contains("turn_soft_timeout"));
