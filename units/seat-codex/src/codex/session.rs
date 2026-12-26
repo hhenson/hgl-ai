@@ -865,7 +865,8 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
     }
     // Serialize binding removal with login/prepare writing `<binding>/auth.json`.
     // Lock order is strictly `sessions/.ending` -> `.auth.lock`.
-    let _auth = super::auth::lock(login)?;
+    let auth = super::auth::lock(login)?;
+    super::auth::discard_binding_staging(&auth, home.as_fd());
     remove(&sessions, key.as_str())?;
     Ok(true)
 }

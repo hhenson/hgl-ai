@@ -276,6 +276,7 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
     let report = sync_bindings(login_fd, login, bytes, Some(pending.id.as_str()));
     if report.failures == 0 {
         clear_pending_at(login_fd);
+        cleanup_staging_dir_at(login_fd);
         Ok(())
     } else {
         let summary = report.summary();
@@ -295,6 +296,7 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     let Some(bytes) = read_login_at(login_fd)? else {
         clear_pending_at(login_fd);
         clear_gen_at(login_fd);
+        cleanup_staging_dir_at(login_fd);
         return Ok(());
     };
     if !has_token(&bytes) {
@@ -305,6 +307,7 @@ pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
     let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
     if report.failures == 0 {
         clear_pending_at(login_fd);
+        cleanup_staging_dir_at(login_fd);
         Ok(())
     } else {
         write_pending_at(login_fd, &digest);
@@ -325,6 +328,7 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
     let Some(bytes) = read_login_at(login_fd)? else {
         clear_pending_at(login_fd);
         clear_gen_at(login_fd);
+        cleanup_staging_dir_at(login_fd);
         return Ok(());
     };
     if !has_token(&bytes) {
@@ -335,6 +339,7 @@ pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
     let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
     if report.failures == 0 {
         clear_pending_at(login_fd);
+        cleanup_staging_dir_at(login_fd);
         Ok(())
     } else {
         write_pending_at(login_fd, &digest);
@@ -583,6 +588,48 @@ fn unlink_staged_if_matching(
         }
     }
     Ok(())
+}
+
+/// Retire any staged credential in `<login>/.auth.staging` referenced by a binding
+/// being removed by `forget`, verifying `(dev, ino)` before unlinking.
+pub(crate) fn discard_binding_staging(held: &Lock, dir: BorrowedFd<'_>) {
+    let Ok(Some(BindingGen::Pending(p))) = read_binding_gen_at(dir) else {
+        return;
+    };
+    let Ok(Some(staging)) = open_staging_dir_at(held.login.as_fd(), false) else {
+        return;
+    };
+    let sfd = staging.as_fd();
+    if let Err(e) = unlink_staged_if_matching(sfd, &p.staged_tmp, p.target_dev, p.target_ino) {
+        tracing::warn!("retiring staged credential for forgotten binding: {e}");
+    }
+}
+
+/// Retire orphaned staged credential files left inside the verified private
+/// `<login>/.auth.staging` directory (e.g., after a process exit before writing a stamp
+/// or after a binding was forgotten). Only called under `.auth.lock` after a zero-failure
+/// full sweep (or sign-out), when no binding holds an active `Pending` stamp.
+fn cleanup_staging_dir_at(login_fd: BorrowedFd<'_>) {
+    let Ok(Some(staging)) = open_staging_dir_at(login_fd, false) else {
+        return;
+    };
+    let Ok(entries) = Dir::read_from(&staging) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if !valid_tmp_name(name) {
+            continue;
+        }
+        let Ok(st) = statat(&staging, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile {
+            let _ = unlinkat(&staging, name, AtFlags::empty());
+        }
+    }
 }
 
 fn clear_gen_at(login: BorrowedFd<'_>) {
@@ -2338,5 +2385,63 @@ mod tests {
             read_binding_gen_at(dir_fd.as_fd()).unwrap(),
             Some(BindingGen::Done { id: target_id })
         );
+
+        // 4. Forgetting a binding after a pre-publication interruption immediately retires
+        // its staged credential in `<login>/.auth.staging`, and a subsequent zero-failure
+        // sweep also retires any unreferenced orphan left after staging before writing a stamp.
+        fs::write(&b2_auth, t20).unwrap();
+        fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o700)).unwrap();
+        let target_id = {
+            let held = lock(&login).unwrap();
+            let digest = sha256_hex(t18);
+            active_gen_id_at(held.login.as_fd(), &digest)
+                .unwrap()
+                .unwrap()
+        };
+        let staged_tmp_path = {
+            let held = lock(&login).unwrap();
+            let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
+            let lfd = held.login.as_fd();
+            let staging = open_staging_dir_at(lfd, true).unwrap().unwrap();
+            let sfd = Some(staging.as_fd());
+            let id = Some(target_id.as_str());
+            let update = begin_binding_update(lfd, sfd, dir_fd.as_fd(), &login, t18, id).unwrap();
+            let BindingUpdate::Commit { staged_auth, .. } = update else {
+                panic!("expected binding commit");
+            };
+            login.join(STAGING_DIR).join(&staged_auth.tmp)
+        };
+        assert!(staged_tmp_path.is_file());
+        let b2_binding = Binding::from_value(&json!({
+            "seat": { "kind": "worker", "role": "impl", "repo": "demo", "issue": 12 },
+            "number": 2,
+        }))
+        .unwrap();
+        let fixed_now = chrono::DateTime::parse_from_rfc3339("2026-12-23T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(super::super::session::forget(&login, &b2_binding, false, fixed_now).unwrap());
+        assert!(!b2.exists());
+        assert!(!staged_tmp_path.exists());
+        retry_pending(&login).unwrap();
+        assert!(!login.join(PENDING).exists());
+
+        // An unreferenced staged file (simulating exit after staging before writing a stamp)
+        // is retired on the next zero-failure sweep under `.auth.lock`.
+        let orphan_path = {
+            let held = lock(&login).unwrap();
+            let staging = open_staging_dir_at(held.login.as_fd(), true)
+                .unwrap()
+                .unwrap();
+            let mut staged = StagedFile::new(staging.as_fd(), t18).unwrap();
+            staged.disarm();
+            login.join(STAGING_DIR).join(&staged.tmp)
+        };
+        assert!(orphan_path.is_file());
+        sync_refreshed(&login).unwrap();
+        assert!(!orphan_path.exists());
     }
 }
