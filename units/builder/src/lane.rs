@@ -1053,12 +1053,13 @@ impl Lane {
         }
         let fetched_main = self.git(&ws.src, &["rev-parse", "origin/main"])?;
         let main = if let Some(base) = &ws.base_sha {
-            base.as_str()
+            base.clone()
         } else if matches!(purpose, "artifact" | "release") {
-            head
+            head.to_owned()
         } else {
-            &fetched_main
+            fetched_main
         };
+        let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
         let judge = (repo == crate::unit::HOME)
             .then(|| self.judge(&ws, main, programs))
