@@ -42,6 +42,7 @@ pub(crate) struct NotRun {
     pub test: bool,
     /// The build or the run.
     pub id: String,
+    pub retry_of: Option<String>,
     /// The worker's first ask. It is the same after each new try.
     pub ask: Option<String>,
     pub head: Option<String>,
@@ -695,6 +696,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 worker,
                 test,
                 id: text("id").filter(|id| is_id(id)).context("missing id")?,
+                retry_of: text("retry_of"),
                 ask: a.ask.clone(),
                 head: a.head.clone(),
                 cause: text("not_run_cause"),
