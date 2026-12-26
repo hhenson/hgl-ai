@@ -1,0 +1,7 @@
+repo = "hgl-ai"
+unit = "usage"
+
+[pack]
+targets = [
+    "integration",
+]

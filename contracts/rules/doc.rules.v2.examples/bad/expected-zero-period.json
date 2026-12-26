@@ -1,0 +1,15 @@
+{
+  "expected_work": {
+    "jobs": [
+      {
+        "repo": "demo",
+        "schedule": "triage",
+        "source": "triage",
+        "enabled": true,
+        "first_due": "20261226T060000Z",
+        "every_seconds": 0,
+        "grace_seconds": 300
+      }
+    ]
+  }
+}

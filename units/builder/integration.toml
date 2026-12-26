@@ -1,0 +1,13 @@
+repo = "hgl-ai"
+unit = "builder"
+
+[pack]
+targets = [
+    "integration_selection_env",
+    "integration_serve",
+    "integration_stamp",
+    "integration_ssh_commands",
+    "integration_installed",
+    "integration_engine",
+    "integration_recipes",
+]

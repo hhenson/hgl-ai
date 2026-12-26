@@ -621,7 +621,7 @@ pub(super) fn following(repos: &[&str]) -> ready::Rows {
     rows(repos).following(followed::Followed::of(repos))
 }
 
-fn table(rows: Vec<Value>) -> ready::Rows {
+pub(super) fn table(rows: Vec<Value>) -> ready::Rows {
     let rows = rows.into_iter().map(serde_json::from_value);
     let rows = rows.collect::<std::result::Result<Vec<_>, _>>();
     // The landing settings are named, as an installed adaptor has them.

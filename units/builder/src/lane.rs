@@ -8,12 +8,14 @@ pub(crate) mod pins;
 mod placement;
 mod releases;
 mod reviewed;
+#[cfg(test)]
+pub(crate) mod scripted;
 mod site;
 mod whole;
 use crate::{
     Recipe,
     admit::{Identity, LaneFacts},
-    build::{BuildStatus, Platform, Summary},
+    build::{BuildStatus, Platform, SlotUse, Summary},
     driver::{self, Meta, Options},
     exec::{
         Cancel, CargoPaths, Executor, Workspace,
@@ -44,6 +46,9 @@ const READY_POLICY: &str = "ready.v4";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) script: Option<Arc<scripted::Script>>,
     pub host: String,
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
@@ -291,6 +296,46 @@ impl Lane {
     pub async fn for_shell(cfg: Settings) -> Result<Self> {
         Self::open(cfg, true).await
     }
+    fn local(
+        cfg: &Settings,
+        shell: bool,
+        admission: &mut Option<Arc<driver::admission::Host>>,
+    ) -> Result<Arc<dyn Executor>> {
+        #[cfg(test)]
+        if let Some(script) = &cfg.script {
+            if cfg.resources.concurrency > 0 {
+                *admission = Some(driver::admission::Host::scripted(
+                    &cfg.resources,
+                    &cfg.root.join("ledger"),
+                )?);
+            }
+            return Ok(script.clone());
+        }
+        let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
+            .cxx_cache_gib(8)
+            .with_waits(cfg.waits.clone())
+            .on_host(&cfg.host)
+            .rust_default(cfg.rust_default.clone())
+            .programs([cfg.checks.clone()])
+            .require_seatbelt(cfg!(target_os = "macos"));
+        let local = if shell {
+            local.beside_service()
+        } else {
+            local.recorded()?
+        };
+        if cfg.resources.concurrency > 0 {
+            let pool = driver::admission::Host::native(
+                cfg!(target_os = "macos"),
+                #[cfg(target_os = "macos")]
+                crate::exec::record::Records::new(cfg.root.join("records")),
+                &cfg.resources,
+                &cfg.root.join("ledger"),
+            )?;
+            tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
+            *admission = Some(pool);
+        }
+        Ok(Arc::new(local))
+    }
     async fn open(cfg: Settings, shell: bool) -> Result<Self> {
         let mut ssh = None;
         let mut connection = None;
@@ -381,30 +426,7 @@ impl Lane {
             ssh = Some(lane.clone());
             lane
         } else {
-            let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
-                .cxx_cache_gib(8)
-                .with_waits(cfg.waits.clone())
-                .on_host(&cfg.host)
-                .rust_default(cfg.rust_default.clone())
-                .programs([cfg.checks.clone()])
-                .require_seatbelt(cfg!(target_os = "macos"));
-            let local = if shell {
-                local.beside_service()
-            } else {
-                local.recorded()?
-            };
-            if cfg.resources.concurrency > 0 {
-                let pool = driver::admission::Host::native(
-                    cfg!(target_os = "macos"),
-                    #[cfg(target_os = "macos")]
-                    crate::exec::record::Records::new(cfg.root.join("records")),
-                    &cfg.resources,
-                    &cfg.root.join("ledger"),
-                )?;
-                tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
-                admission = Some(pool);
-            }
-            Arc::new(local)
+            Self::local(&cfg, shell, &mut admission)?
         };
         let mut lane = Self {
             workspaces: Default::default(),
@@ -785,6 +807,15 @@ impl Lane {
     }
 
     pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
+        let (ws, key, _, _) = self.take_slot(record, cancel)?;
+        Ok((ws, key))
+    }
+
+    fn take_slot(
+        &self,
+        record: &Value,
+        cancel: &Cancel,
+    ) -> Result<(Workspace, String, SlotUse, Option<String>)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -894,11 +925,7 @@ impl Lane {
         let cold = request::asked_body(&record["asked"])["cold"] == true
             || request::asked_body(&record["asked"])["measurement"] == true
             || record["replaces"].is_string();
-        let build = if cold {
-            format!("{dir}/build/{id}")
-        } else {
-            format!("{dir}/build")
-        };
+        let (build, slot, slot_reason) = self.select_build_slot(&dir, id, cold)?;
         let tmp = format!("{dir}/tmp/{id}");
         self.prepare_tree(&build, &tmp)?;
         let ws = Workspace {
@@ -914,7 +941,7 @@ impl Lane {
             .lock()
             .unwrap()
             .insert(id.into(), ws.clone());
-        Ok((ws, expected))
+        Ok((ws, expected, slot, slot_reason))
     }
 
     pub(crate) fn version(&self, src: &str, dir: &str) -> Result<String> {
@@ -1044,14 +1071,10 @@ impl Lane {
         // An older builder accepted what a request is refused for now.
         request::check_tests(b)
             .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
-        let (mut ws, tree_key) = self.take(record, cancel)?;
-        let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
+        let (mut ws, tree_key, slot, slot_reason) = self.take_slot(record, cancel)?;
         let mut meta = Meta {
-            slot: Some(if cold {
-                crate::build::SlotUse::Cold
-            } else {
-                crate::build::SlotUse::Warm
-            }),
+            slot: Some(slot),
+            slot_reason,
             builder_job: true,
             id: id.into(),
             repo: repo.into(),
@@ -1082,7 +1105,7 @@ impl Lane {
         } else if matches!(purpose, "artifact" | "release") {
             head.to_owned()
         } else {
-            fetched_main
+            fetched_main.clone()
         };
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
@@ -1162,6 +1185,13 @@ impl Lane {
         if proof {
             self.pins_landed(&ws, &pins, cancel)?;
         }
+        let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
+        let current_recipe = eligible
+            && pins.is_empty()
+            && (main == fetched_main || {
+                let latest = self.landed_recipe(&ws.src, repo, unit, &fetched_main, false);
+                latest.is_ok_and(|active| active == recipe)
+            });
         let platform = self.exec.platform();
         let decisions: Vec<_> = recipe
             .left_out
@@ -1254,7 +1284,8 @@ impl Lane {
         if let Some(commit) = &stamp {
             env.push((driver::STAMP_ENV.into(), commit.clone()));
         }
-        if cold {
+        // An explicitly isolated run also bypasses shared build caches.
+        if slot == SlotUse::Cold && meta.slot_reason.is_none() {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
         if custom {
@@ -1300,6 +1331,13 @@ impl Lane {
                 .set_jobs(&mut recipe, platform, &self.arch, processors)
                 .map_err(anyhow::Error::msg)?;
         }
+        let cxx_active = cxx_active(
+            purpose,
+            !pins.is_empty(),
+            current_recipe,
+            without,
+            only.as_deref(),
+        );
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
@@ -1309,7 +1347,7 @@ impl Lane {
             main: known,
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),
-                active: matches!(purpose, "artifact" | "release"),
+                active: cxx_active,
             }),
             env,
             cargo: self.cargo_home(&ws)?,
@@ -1417,7 +1455,7 @@ impl Lane {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
         };
-        let driven = driver::drive(
+        let (driven, cxx_candidate) = driver::drive_for_pack(
             self.exec.as_ref(),
             &job.ws,
             &job.recipe,
@@ -1498,6 +1536,9 @@ impl Lane {
             if adds {
                 progress(&running(&summary));
             }
+        }
+        if let Some(candidate) = cxx_candidate {
+            candidate.finish(&job.ws, summary.status, cancel);
         }
         self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
@@ -1609,5 +1650,47 @@ impl Lane {
             self.install(&self.cfg.installed_recipes(repo), unit, text.as_bytes())?;
         }
         Ok(r)
+    }
+}
+
+/// Whether a build runs the unmodified active recipe of current `main` and may
+/// contribute a C++ cache candidate (hgl-ai#5707). Proofs (`gate`, `ready`) and
+/// main builds (`artifact`, `release`) run main's landed recipe; `iterate` and
+/// `custom` run the checkout's own recipe. Moved `[[git]]` pins, a recipe that
+/// differs from fetched `origin/main`, omitted steps (`without`), or explicit
+/// step subsets (`only`) disqualify publication.
+pub(crate) fn cxx_active(
+    purpose: &str,
+    pins_moved: bool,
+    current_recipe: bool,
+    without: Option<&str>,
+    only: Option<&[String]>,
+) -> bool {
+    matches!(purpose, "artifact" | "release" | "gate" | "ready")
+        && !pins_moved
+        && current_recipe
+        && without.is_none()
+        && only.is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cxx_active;
+
+    #[test]
+    fn only_unmodified_active_recipe_builds_can_publish_cxx_candidates() {
+        let omitted = Some("runtime-plain");
+        let one = [String::from("runtime-plain")];
+        let subset = Some(&one[..]);
+        for p in ["artifact", "release", "gate", "ready"] {
+            assert!(cxx_active(p, false, true, None, None), "{p}");
+            assert!(!cxx_active(p, true, true, None, None), "{p}");
+            assert!(!cxx_active(p, false, false, None, None), "{p}");
+            assert!(!cxx_active(p, false, true, omitted, None), "{p}");
+            assert!(!cxx_active(p, false, true, None, subset), "{p}");
+        }
+        for p in ["iterate", "custom"] {
+            assert!(!cxx_active(p, false, true, None, None), "{p}");
+        }
     }
 }

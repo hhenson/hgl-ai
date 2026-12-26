@@ -115,6 +115,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(states_a_stream(f)).await;
     stamps_the_envelope(f).await;
     publishes_once_for_an_id(f).await;
+    Box::pin(publishes_at_the_expected_events_tail(f)).await;
     gives_each_message_its_place(f).await;
     gives_again_what_is_not_acknowledged(f).await;
     Box::pin(keeps_the_time_of_a_message_set_aside(f)).await;
@@ -193,6 +194,42 @@ pub async fn publishes_once_for_an_id(f: &dyn Fixture) {
     let b = next(&mut d).await;
     assert_eq!(b.message.as_ref().unwrap().env.id, "e2");
     b.ack().await.unwrap();
+}
+
+async fn publishes_at_the_expected_events_tail(f: &dyn Fixture) {
+    let hub = f.connect("once").await;
+    let subject = "evt.once.checked";
+    let tail = hub.events_tail().await.unwrap();
+    let draft = event(subject, 1)
+        .id("checked-1")
+        .expected_events_tail(tail.seq);
+    let first = hub.publish(draft.clone()).await.unwrap();
+    assert!(!first.duplicate);
+
+    // An event on a different subject invalidates the stream-wide expectation.
+    let intervening = hub.publish(event("evt.once.other", 2)).await.unwrap();
+    let stale = event(subject, 3).id("checked-2");
+    assert_eq!(
+        hub.publish(stale.clone().expected_events_tail(first.place.seq))
+            .await
+            .unwrap_err(),
+        HubError::Conflict {
+            key: subject.into(),
+            expected: first.place.seq,
+        },
+    );
+
+    let duplicate = hub.publish(draft).await.unwrap();
+    assert!(duplicate.duplicate);
+    assert_eq!(duplicate.place, first.place);
+    assert_eq!(hub.events_tail().await.unwrap(), intervening.place);
+
+    let accepted = hub
+        .publish(stale.expected_events_tail(intervening.place.seq))
+        .await
+        .unwrap();
+    assert!(!accepted.duplicate);
+    assert_eq!(hub.events_tail().await.unwrap(), accepted.place);
 }
 
 pub async fn gives_each_message_its_place(f: &dyn Fixture) {

@@ -465,7 +465,7 @@ pub struct Host {
     /// Notified once the pool knows of a launch.
     #[cfg(test)]
     known: std::sync::Condvar,
-    #[cfg(feature = "integration")]
+    #[cfg(test)]
     pub(crate) blocked: tokio::sync::Notify,
 }
 
@@ -579,8 +579,8 @@ fn residency(
 }
 
 impl Rules {
-    /// A named host rule wins over the recipe. Only the implicit default
-    /// adapts to a one-processor host or a one-job recipe budget.
+    /// A named host rule wins over the recipe. The host default adapts to
+    /// the processor count and the step's memory budget.
     pub(crate) fn jobs_for(&self, step: &Step, processors: usize) -> Result<usize, String> {
         let explicit = self
             .jobs_by_step
@@ -596,7 +596,6 @@ impl Rules {
             .map_or(usize::MAX, |_| (budget / step.job_bytes()) as usize);
         let jobs = match explicit {
             Some(n) => n as usize,
-            None if self.configured_jobs => self.jobs,
             None => self.jobs.min(processors).min(limit.max(1)),
         };
         if jobs > processors {
@@ -743,6 +742,36 @@ impl Host {
         Ok(pool)
     }
 
+    /// Real admission and shared peak accounting, independent of the test host's load.
+    #[cfg(test)]
+    pub(crate) fn scripted(
+        cfg: &crate::config::Builder,
+        ledger: &std::path::Path,
+    ) -> std::io::Result<Arc<Self>> {
+        let ram = 128 << 30;
+        let rules = Rules::new(cfg, ram).map_err(std::io::Error::other)?;
+        let mut pool = Self::with_rules(
+            rules,
+            |rules| {
+                Ok(Capacity {
+                    idle_measured: false,
+                    since: None,
+                    bytes: rules.total,
+                    cores: usize::MAX,
+                })
+            },
+            true,
+            Some(Ledger::open(ledger)?),
+        );
+        let host = Arc::get_mut(&mut pool).unwrap();
+        host.ram = ram;
+        host.check = Some(crate::lane::largest_check());
+        let peaks = &mut host.state.get_mut().unwrap().peaks;
+        peaks.share(ledger.join(PEAKS));
+        peaks.kept = host.rules.get_mut().unwrap().peaks_kept;
+        host.clock = Some(Box::new(|_| Duration::ZERO));
+        Ok(pool)
+    }
     #[cfg(test)]
     pub fn new(total: u64, cores: usize, allows_slices: bool) -> Arc<Self> {
         let mut pool = Self::with_ledger(
@@ -772,7 +801,7 @@ impl Host {
 
     /// The wake of a release, without one.
     #[cfg(test)]
-    pub(super) fn wake_waiters(&self) {
+    pub(crate) fn wake_waiters(&self) {
         self.state.lock().unwrap().notify();
     }
 
@@ -841,7 +870,7 @@ impl Host {
             queued: Default::default(),
             #[cfg(test)]
             known: Default::default(),
-            #[cfg(feature = "integration")]
+            #[cfg(test)]
             blocked: Default::default(),
         })
     }
@@ -1074,10 +1103,19 @@ impl Host {
         Ok((free, view, peers.places, running))
     }
 
-    /// Whether a waiting build must look again on its own: another process's release
-    /// wakes no waiter here.
+    /// Whether the pool uses a ledger shared with other builders.
     pub(crate) fn shared(&self) -> bool {
         self.ledger.is_some()
+    }
+
+    /// A peer cannot notify us across processes. With a scripted clock the
+    /// test supplies that event explicitly, even for a shared ledger.
+    pub(super) fn polls_ledger(&self) -> bool {
+        #[cfg(test)]
+        if self.clock.is_some() {
+            return false;
+        }
+        self.shared()
     }
 
     /// Use the existing ledger wake to keep a recent CPU baseline even
@@ -1363,6 +1401,11 @@ impl BuildAdmission {
             }
             if let Some(why) = client.blocked() {
                 refused(why.report("SDK installation"));
+            }
+            #[cfg(test)]
+            if self.host.clock.is_some() {
+                wait.notified();
+                continue;
             }
             wait.again()?;
         }
@@ -1656,7 +1699,7 @@ impl Client {
                 state.wakes.remove(&self.id);
             }
         } else {
-            #[cfg(feature = "integration")]
+            #[cfg(test)]
             self.host.blocked.notify_one();
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
                 if waiter.ask != ask {
@@ -4736,41 +4779,7 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "integration")]
-    #[test]
-    fn stalled_usage_ledger_does_not_block_supervising_a_running_step() {
-        use crate::exec::{Cancel, launch::Launcher};
-        let dir = tempfile::tempdir().unwrap();
-        let pool = shared_pool(dir.path());
-        let client = pool.build().client(|| {});
-        let _permit = client.take(10, false).unwrap();
-        let launch = Launcher::unrecorded().start("step", &[], &[]).unwrap();
-        let fifo = dir.path().join("started");
-        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: a NUL-terminated path in this test's directory.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let cancel = Cancel::default();
-        // The shell opens the FIFO for writing to announce startup, then
-        // waits for input. Keep the ledger locked through cancellation AND reap.
-        let _gate = pool.ledger.as_ref().unwrap().gate().unwrap();
-        std::thread::scope(|s| {
-            let run = s.spawn(|| {
-                let mut cmd = std::process::Command::new("sh");
-                cmd.args(["-c", r#"exec 3>"$1"; read line <"$1""#, "step"])
-                    .arg(&fifo);
-                launch.run(
-                    &cmd,
-                    crate::cap::CapSpec::new(1 << 30).with_address_limit(false),
-                    &dir.path().join("log"),
-                    &cancel,
-                )
-            });
-            let _started = std::fs::File::open(&fifo).unwrap();
-            cancel.cancel();
-            let result = run.join().unwrap();
-            assert!(result.stopped, "{result:?}");
-        });
-    }
+    crate::integration_items!("src_driver_admission_tests.rs");
 
     /// hgl-ai#1530 r24: the registry's gate cannot be taken. No pool checks or writes
     /// without it, so none admits a step; once it can be taken again, they do.

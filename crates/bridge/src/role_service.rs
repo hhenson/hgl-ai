@@ -30,6 +30,8 @@ pub trait RoleService<B: BusApi>: Send + Sync + 'static {
     ) -> crate::Result<Option<TaskFile>>;
     fn read_task(&self, dir: &Path) -> Option<TaskFile>;
     fn read_removal(&self, dir: &Path) -> Option<TaskFile>;
+    /// True only for a directory left after checkout and marker deletion.
+    fn removal_remainder(&self, dir: &Path) -> bool;
     fn task_dir_name(&self, task: &TaskKey, review: bool) -> String;
     fn checkout_matches<'a>(
         &'a self,

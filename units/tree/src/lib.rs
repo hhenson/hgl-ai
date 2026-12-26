@@ -1,4 +1,3 @@
-//! Shared bare clones, worktrees, local task records and salvage.
 mod checkout;
 pub mod command;
 mod confined;
@@ -2373,9 +2372,11 @@ pub mod testing {
     }
 }
 
-#[cfg(all(test, feature = "integration"))]
-#[path = "tests.rs"]
-mod integration;
+crate::integration_items! {
+    #[cfg(all(test, feature = "integration"))]
+    #[path = "../integration/repository.rs"]
+    mod integration;
+}
 #[cfg(all(test, feature = "integration"))]
 mod legacy_fixture;
 #[cfg(all(test, feature = "integration"))]
@@ -2399,3 +2400,5 @@ mod tests {
         assert!(!held_open_or_age(Ok(false), None));
     }
 }
+
+include!("../../../ci/v3-unit.rs");

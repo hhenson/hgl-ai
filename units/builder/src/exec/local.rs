@@ -704,11 +704,20 @@ impl Local {
             .start("step", &paths(&roots), &paths(&readable))?;
         launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
-        Ok(if self.platform == Platform::Macos {
+        let run = if self.platform == Platform::Macos {
             launch.run_whole(&cmd, spec, log, cancel)
         } else {
             launch.run(&cmd, spec, log, cancel)
-        })
+        };
+        if run.launched.is_some()
+            && let Some(dir) = ws.job.as_deref().map(Path::new)
+            && Path::new(&ws.build) == dir.join("build").as_path()
+            && let Some(roots) = self.build_roots()
+            && let Err(e) = roots.record(dir)
+        {
+            tracing::warn!(%e, "could not record the build slot's roots");
+        }
+        Ok(run)
     }
 
     fn profiled_step(
@@ -1441,6 +1450,29 @@ fn gone(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Reclaim retired slot outputs after the build, while the checkout is still held.
+/// Try each retirement independently so an unopenable one cannot strand newer output.
+fn clean_retired_builds(dir: &Path) -> std::io::Result<()> {
+    let tmp = dir.join("tmp");
+    let scratch = match crate::cache::at::open_pinned(&tmp) {
+        Ok(scratch) => scratch,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in rustix::fs::Dir::read_from(&scratch)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_bytes()
+            .starts_with(super::RETIRED_BUILD_PREFIX.as_bytes())
+            && let Err(error) = crate::cache::remove_at_detailed(&scratch, name)
+        {
+            tracing::warn!(?name, %error, "could not reclaim retired build output");
+        }
+    }
+    Ok(())
+}
+
 /// Largest bundle a worktree job may name.
 const MAX_BUNDLE_BYTES: u64 = 4 << 30;
 
@@ -1602,6 +1634,17 @@ impl From<std::process::Output> for Out {
 impl Executor for Local {
     fn kind(&self) -> &'static str {
         "local"
+    }
+
+    fn build_roots(&self) -> Option<super::BuildRoots> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let generation = self.generation()?;
+        Some(super::BuildRoots {
+            root: hex::encode(Sha256::digest(self.root.as_os_str().as_bytes())),
+            generation,
+        })
     }
 
     fn platform(&self) -> Platform {
@@ -2103,6 +2146,14 @@ cargo fetch --offline --locked --target "$host""#;
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(build, _)| *build != ws.build);
+        if ws.slot
+            && ws.clone.is_none()
+            && self.generation().is_some()
+            && let Some(dir) = ws.job.as_deref().map(Path::new)
+            && let Err(error) = clean_retired_builds(dir)
+        {
+            tracing::warn!(%error, "could not scan for retired build output");
+        }
         remove_job(self, ws)
     }
 
@@ -3059,38 +3110,7 @@ mod tests {
         assert!(!lane_root.join("sources.2/sources").exists());
     }
 
-    /// hgl-ai#1530 (macOS run 20261210-152025-29c7dc): a cleanup retried beside builds
-    /// pruned a clone while a checkout added a worktree to it, removing the empty
-    /// `worktrees` directory under the add. The cleanup prunes a clone only under its lock,
-    /// and skips one a checkout holds.
-    #[test]
-    #[cfg(feature = "integration")]
-    fn a_cleanup_prunes_no_clone_a_checkout_holds() {
-        let fixture = tempfile::tempdir().unwrap();
-        let local = Local::new(
-            fixture.path().join("builder"),
-            BTreeMap::new(),
-            Git::default(),
-        )
-        .recorded_with(Method::Rlimit)
-        .unwrap();
-        let clone = local.clones_dir().join("demo");
-        std::fs::create_dir_all(&clone).unwrap();
-        let path = clone.display().to_string();
-        assert!(local.git(&path, &["init", "--quiet", "--bare"]).unwrap().ok);
-        // A worktree whose directory is gone: what a prune removes.
-        let stale = clone.join("worktrees/gone");
-        std::fs::create_dir_all(&stale).unwrap();
-        let gone = fixture.path().join("gone/.git");
-        std::fs::write(stale.join("gitdir"), format!("{}\n", gone.display())).unwrap();
-
-        let checkout = local.lock_clone(&path).unwrap();
-        local.clean_all(&Default::default()).unwrap();
-        assert!(stale.is_dir(), "pruned under a checkout's lock");
-        drop(checkout);
-        local.clean_all(&Default::default()).unwrap();
-        assert!(!clone.join("worktrees").exists(), "pruned once free");
-    }
+    crate::integration_items!("src_exec_local_tests.rs");
 
     /// hgl-ai#778 r3 F2: a replacing takeover beside an outgoing builder: the outgoing
     /// generation's roots (its clone, used by its slot-backed build between commands)
@@ -3167,50 +3187,6 @@ mod tests {
             )))
             .is_err()
         );
-    }
-
-    #[test]
-    #[cfg(feature = "integration")]
-    fn confined_steps_drop_credentials_and_preserve_explicit_environment() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
-        let tmp = cwd.join("tmp");
-        std::fs::create_dir(&tmp).unwrap();
-        let step = StepSpec {
-            cxx_seed: None,
-            limit_slice: false,
-            track_profile: false,
-            slice: Default::default(),
-            scratch: None,
-            name: "env".into(),
-            cwd: ".".into(),
-            env: vec![
-                ("RECIPE_VAR".into(), "kept".into()),
-                ("TMPDIR".into(), "wrong".into()),
-            ],
-            script: r#"set -e
-test -z "${HGL_AI_HUB_CREDENTIAL+x}"
-test -z "${CODEX_HOME+x}"
-test "$RECIPE_VAR" = kept
-test -n "$HOME"
-test "$TMPDIR" = "$PWD/tmp"
-test "$HGL_AI_RECORD" = 0123456789abcdef0123456789abcdef
-touch "$TMPDIR/proof""#
-                .into(),
-            mem_bytes: 1 << 30,
-            time: Duration::from_secs(10),
-            address_limit: true,
-            pooled: false,
-            macos_debug: false,
-            cargo: None,
-        };
-        // The recorded command's nonce reaches the step through `env -i` (BUILD-19).
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let mut cmd = inherited_step(&step, &cwd, &tmp, Some(nonce), None, None).unwrap();
-        cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
-            .env("CODEX_HOME", "fixture");
-        assert!(cmd.status().unwrap().success());
-        assert!(tmp.join("proof").is_file());
     }
 
     #[test]
@@ -3414,9 +3390,12 @@ touch "$TMPDIR/proof""#
             pooled: false,
             macos_debug: false,
         };
-        let mut cmd = Command::new("/usr/bin/env");
-        step_environment(&mut cmd, &step, &[], None, Some(&tools)).unwrap();
-        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let mut sdk_command = Command::new("/usr/bin/env");
+        step_environment(&mut sdk_command, &step, &[], None, Some(&tools)).unwrap();
+        let args: Vec<_> = sdk_command
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
         let sdks: Vec<_> = args.iter().filter(|a| a.starts_with("SDKROOT=")).collect();
         let own = format!("SDKROOT={}", tools.sdk.display());
         assert_eq!(sdks, [&own.as_str(), &"SDKROOT=recipe"]);

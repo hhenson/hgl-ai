@@ -282,8 +282,14 @@ async fn a_missing_site_count_is_retryable_and_does_not_refuse_the_rules() {
     let (accepted, (active, _)) = following.apply(section).await.unwrap();
     accepted.unwrap();
     assert_eq!(active["jobs_by_step"]["test"], 4);
-    let (refused, (kept, _)) = following
+    let (accepted, (active, _)) = following
         .apply(json!({"step_jobs":{"build-a":5}}))
+        .await
+        .unwrap();
+    accepted.unwrap();
+    assert_eq!(active["step_jobs"], 5);
+    let (refused, (kept, _)) = following
+        .apply(json!({"jobs_by_step":{"build-a":{"test":5}}}))
         .await
         .unwrap();
     assert!(refused.unwrap_err().contains("4 processors"));

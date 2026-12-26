@@ -34,10 +34,16 @@ fn builder_coverage() {
                 .iter()
                 .find(|s| s.name == name)
                 .unwrap_or_else(|| panic!("{platform} lacks {name}"));
+            // The integration programs run at night and before a release only (hgl-ai#5981).
+            let triggers = if name == "test-workspace" {
+                &[StepTrigger::Nightly, StepTrigger::Release][..]
+            } else {
+                &[StepTrigger::PullRequest]
+            };
+            let on = step.on.as_ref();
             assert!(
-                step.on
-                    .as_ref()
-                    .is_none_or(|on| on.contains(&StepTrigger::PullRequest))
+                triggers.iter().all(|t| on.is_none_or(|on| on.contains(t))),
+                "{name} on {platform:?}"
             );
             if matches!(name, "deployment-literals" | "structure") {
                 assert!(step.paths.is_none(), "{name} must cover every path");

@@ -17,6 +17,7 @@ case "$*" in
     args=$*
     printf '%s\n' "${args%% --bin *}" >>"$LOG.runner"
     exec "$REAL_CARGO" "$@" ;;
+  *'--bin v3-recipe') exec "$REAL_CARGO" "$@" ;;
   'test '*)
     echo "${PWD##*/}: cargo $*" >>"$LOG"
     [ -z "${REAL_TESTS:-}" ] || exec "$REAL_CARGO" "$@" ;;
@@ -24,7 +25,7 @@ case "$*" in
 esac
 STUB
 chmod +x "$work/bin/cargo"
-for tool in nats-server forgejo node npm; do ln -s cargo "$work/bin/$tool"; done
+for tool in nats-server forgejo node npm sqlite3; do ln -s cargo "$work/bin/$tool"; done
 export PATH="$work/bin:$PATH"
 # Only the attempt cases below are a build.
 unset HGL_AI_BUILD_ID HGL_AI_BUILD_DIR
@@ -50,6 +51,17 @@ env = { INPUT = "a b", VALUE = "base" }
 name = "prepare"
 run = 'test ! -f "\$HGL_AI_BUILD_DIR/marker" && echo "$unit" >>"\$LOG" && echo ready >"\$HGL_AI_BUILD_DIR/marker"'
 EOF_UNIT
+  cat >"units/$unit/integration.toml" <<EOF_UNIT
+$repo_line
+unit = "$unit"
+[[step]]
+name = "pack"
+run = 'touch "$unit".packed'
+[[step]]
+name = "integration"
+needs = ["step:pack"]
+run = 'test -f "$unit".packed && rm "$unit".packed && cargo test --locked --no-fail-fast --features integration'
+EOF_UNIT
 done
 commit() { git add -A && git commit -qm fixture; }
 commit
@@ -72,7 +84,6 @@ recipe=units/first/recipe.toml
 gate first
 diff - "$LOG" <<'EXPECTED'
 first
-first: cargo clippy --all-targets --all-features --locked -- -D warnings
 first: cargo test --locked
 EXPECTED
 # An identical manifest keeps its inode. A stale one must be replaced.
@@ -145,22 +156,88 @@ diff - "$LOG" <<'EXPECTED'
 first
 unique
 after
-first: cargo clippy --all-targets --all-features --locked -- -D warnings
 first: cargo test --locked
 EXPECTED
-# The integration tier runs no recipe and judges no change (#3362).
+# The integration tier runs the separate recipe and judges no change (#3362).
 (HGL_AI_V3_AT_ONCE=1 && export HGL_AI_V3_AT_ONCE && gate --integration)
 diff - "$LOG" <<'EXPECTED'
 kit: cargo test --locked --no-fail-fast --features integration
 first: cargo test --locked --no-fail-fast --features integration
 other: cargo test --locked --no-fail-fast --features integration
 EXPECTED
+# A unit's named programs are built and run by the same recipe expansion.
+cp units/first/integration.toml "$work/first.toml"
+cat >units/first/integration.toml <<EOF_RECIPE
+$repo_line
+unit = "first"
+[pack]
+targets = ["integration_one", "integration_two"]
+EOF_RECIPE
+gate --integration first
+diff - "$LOG" <<'EXPECTED'
+first: cargo clippy --test integration* --all-features --locked -- -D warnings
+first: cargo test --locked --features integration --no-run --message-format=json --test integration_one --test integration_two
+first: cargo test --locked --features integration --no-fail-fast --test integration_one --test integration_two
+EXPECTED
+# A runner override can turn a test invocation into a silent success.
+cat >units/first/integration.toml <<EOF_RECIPE
+$repo_line
+unit = "first"
+[[step]]
+name = "pack"
+run = "cargo test --no-run"
+[[step]]
+name = "integration"
+run = "cargo test"
+env = { CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER = "true" }
+EOF_RECIPE
+reject 'must use the unit directory and inherited environment' --integration first
+test ! -s "$LOG"
+# A recipe that only lints cannot report integration success.
+cat >units/first/integration.toml <<EOF_RECIPE
+$repo_line
+unit = "first"
+[[step]]
+name = "lint"
+run = "true"
+[[step]]
+name = "pack"
+on = ["nightly", "release"]
+run = "true"
+[[step]]
+name = "integration"
+on = ["nightly", "release"]
+run = "true"
+EOF_RECIPE
+reject 'must run both pack and integration' --integration first
+mv "$work/first.toml" units/first/integration.toml
+# The nightly recognises integration/landing even when the recipe runs in the root.
+mkdir -p integration/landing
+touch integration/landing/Cargo.toml
+cat >integration.toml <<'RECIPE'
+repo = "hgl-ai"
+unit = "repository"
+[[step]]
+name = "pack"
+run = "test -f integration/landing/Cargo.toml"
+[[step]]
+name = "integration"
+needs = ["step:pack"]
+run = """
+echo 'test silent_landing' >"$HGL_AI_V3_SILENT_FILE"
+echo 'test lands_a_change ... FAILED'
+exit 1
+"""
+RECIPE
+(HGL_AI_V3_TEST_SILENCE_SECONDS=300 && export HGL_AI_V3_TEST_SILENCE_SECONDS &&
+  reject 'FAIL integration/landing: test lands_a_change' --integration --hub landing)
+grep -F 'FAIL integration/landing: test silent_landing' "$work/out"
+rm integration.toml integration/landing/Cargo.toml
 gate --hub
 test ! -s "$LOG"
 gate --hub rules
 diff - "$LOG" <<'EXPECTED'
 rules
-rules: cargo clippy --all-targets --all-features --locked -- -D warnings
 rules: cargo test --locked
 EXPECTED
 
@@ -555,7 +632,7 @@ RUST
 for tier in '' --integration; do
   # shellcheck disable=SC2086 # No tier is no argument.
   (RUST_TEST_THREADS=1 && export RUST_TEST_THREADS &&
-    reject 'v3-gate: FAIL units/first: cargo test --locked' $tier first)
+    reject 'v3-gate: FAIL units/first:' $tier first)
   grep -x 'test src/lib.rs - a_exits (line 1) ... ok' "$work/out"
   grep -x 'test src/lib.rs - b_fails (line 5) ... FAILED' "$work/out"
   said

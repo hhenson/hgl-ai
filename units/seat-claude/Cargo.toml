@@ -14,11 +14,6 @@ publish = false
 name = "seat-claude"
 path = "src/main.rs"
 
-# The kit's process cases (#2605), run here from this unit's pack too.
-[[test]]
-name = "proc"
-path = "../../kit/tests/proc.rs"
-
 [features]
 # The integration tier: the built program with a stand-in for the `claude` CLI.
 integration = []
@@ -44,3 +39,13 @@ tokio = { version = "1", features = ["test-util"] }
 
 [lints.clippy]
 large_futures = "deny"
+
+[[test]]
+name = "integration_seat"
+path = "integration/seat.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_proc"
+path = "integration/proc.rs"
+required-features = ["integration"]
