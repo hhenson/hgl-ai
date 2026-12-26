@@ -30,6 +30,16 @@ pub struct GateUnit {
     pub platforms: Vec<String>,
 }
 
+/// One member as last staged. Only the order survives a restack.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Admission {
+    pub request: String,
+    pub after: u64,
+    pub staged: Staged,
+    /// Earlier PRs in this train that touched a path of this member.
+    pub overlaps: Vec<u64>,
+}
+
 /// The work that proved one target on one platform: its EVT places and the
 /// revision of each record behind them.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -609,7 +619,7 @@ struct Kept {
     gates: Vec<AskedOn>,
     /// Open requests in the order first admitted to the train. This grants
     /// no standing: every look proves each member again.
-    train_order: Vec<String>,
+    train: Vec<Admission>,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
     renewed: BTreeMap<String, Vec<String>>,
@@ -629,7 +639,7 @@ impl Kept {
             refusal: None,
             counted: Counted::default(),
             gates: Vec::new(),
-            train_order: Vec::new(),
+            train: Vec::new(),
             renewed: BTreeMap::new(),
             untold: None,
         })
@@ -657,8 +667,8 @@ impl Kept {
         if !self.gates.is_empty() {
             value["gates"] = json!(self.gates);
         }
-        if !self.train_order.is_empty() {
-            value["train_order"] = json!(self.train_order);
+        if !self.train.is_empty() {
+            value["train"] = json!(self.train);
         }
         if !self.renewed.is_empty() {
             value["renewed"] = json!(self.renewed);
@@ -1277,7 +1287,7 @@ impl Journal {
             refusal,
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
-            train_order: part(value, "train_order")?.unwrap_or_default(),
+            train: part(value, "train")?.unwrap_or_default(),
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
         })
@@ -1743,8 +1753,8 @@ impl Journal {
         let asks = kept.queue.asks();
         kept.gates
             .retain(|gate| asks.iter().any(|ask| ask.request == gate.request));
-        kept.train_order
-            .retain(|id| asks.iter().any(|ask| &ask.request == id));
+        kept.train
+            .retain(|m| asks.iter().any(|ask| ask.request == m.request));
         let pending = kept.queue.dropping().map(|ask| &ask.request);
         if kept.untold.as_ref() != pending {
             kept.untold = None;
@@ -1757,16 +1767,16 @@ impl Journal {
         &self.kept.gates
     }
 
-    pub(crate) fn train_order(&self) -> &[String] {
-        &self.kept.train_order
+    pub(crate) fn train(&self) -> &[Admission] {
+        &self.kept.train
     }
 
-    pub(crate) async fn save_train_order(&mut self, order: Vec<String>) -> Result<()> {
-        if self.kept.train_order == order {
+    pub(crate) async fn save_train(&mut self, train: Vec<Admission>) -> Result<()> {
+        if self.kept.train == train {
             return Ok(());
         }
         let mut kept = self.kept.clone();
-        kept.train_order = order;
+        kept.train = train;
         self.save(kept).await
     }
 

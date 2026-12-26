@@ -234,6 +234,8 @@ const WIDE_HELD: &str = "no build yet: kit/ and contracts/ landings are held (wi
 #[derive(Default)]
 struct Judged {
     standing: Standing,
+    /// EVT boundary of this member's gate, including the current visit.
+    after: u64,
     main: Option<String>,
     /// The change was judged against `main`, and both are in the workspace.
     fetched: bool,
@@ -2953,6 +2955,7 @@ impl Lander {
             for (target, recipe) in targets.iter().zip(recipes) {
                 required(&target.unit, recipe)?;
             }
+            j.after = after;
             j.stands = true;
             return Ok(());
         }

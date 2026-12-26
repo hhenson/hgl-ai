@@ -1,14 +1,36 @@
 //! Form a train without asking for work or authorizing a landing (#6010).
 //! Only the integration tier selects this path.
 use super::*;
+use crate::journal::Admission;
 use crate::landing::lander_identity;
 
 #[derive(Default)]
 pub(super) struct Train {
     members: Vec<Staged>,
+    paths: Vec<BTreeSet<String>>,
 }
 
 impl Train {
+    fn admit(&mut self, ask: &LandAsk, judged: &mut Judged) -> Result<Admission> {
+        let staged = judged.staged.take().context("missing train merge")?;
+        let paths = judged.change.take().context("missing member paths")?.paths;
+        let overlaps = self
+            .members
+            .iter()
+            .zip(&self.paths)
+            .filter(|(_, other)| !other.is_disjoint(&paths))
+            .map(|(m, _)| m.pr)
+            .collect();
+        self.paths.push(paths);
+        self.members.push(staged.clone());
+        Ok(Admission {
+            request: ask.request.clone(),
+            after: judged.after,
+            staged,
+            overlaps,
+        })
+    }
+
     /// Judge against the previous merge. Every fetch and ref check must
     /// still see the same published main.
     pub(super) async fn stage(
@@ -106,14 +128,11 @@ impl Lander {
         let (lease, order) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-            (
-                journal.lease_token().to_owned(),
-                journal.train_order().to_vec(),
-            )
+            (journal.lease_token().to_owned(), journal.train().to_vec())
         };
         // Preserve first admission through restarts. Queue order breaks
         // ties between changes first found ready in this look.
-        let places: BTreeMap<_, _> = order.iter().zip(0..).collect();
+        let places: BTreeMap<_, _> = order.iter().map(|m| &m.request).zip(0..).collect();
         asks.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
@@ -125,9 +144,8 @@ impl Lander {
             judged.standing.word = lane.words.get(&ask.request).cloned();
             if judged.stands && judged.standing.only_gate_open() && judged.standing.end().is_none()
             {
-                let staged = judged.staged.take().context("missing train merge")?;
-                lane.train.as_mut().expect("preview").members.push(staged);
-                ready.push(ask.request.clone());
+                let train = lane.train.as_mut().expect("preview");
+                ready.push(train.admit(ask, &mut judged)?);
             }
             statuses.push((ask, *place, judged));
         }
@@ -150,10 +168,10 @@ impl Lander {
             journal.lease_token() == lease
                 && queue.len() == asks.len()
                 && asks.iter().all(|(a, (i, _))| queue.get(i - 1) == Some(a))
-                && journal.train_order() == order,
+                && journal.train() == order,
             "train queue changed"
         );
-        journal.save_train_order(ready).await?;
+        journal.save_train(ready).await?;
         drop(slot);
         for (ask, place, mut judged) in statuses {
             train.describe(ask.pr, &mut judged);

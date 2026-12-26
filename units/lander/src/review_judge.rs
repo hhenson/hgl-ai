@@ -875,16 +875,22 @@ impl<'a> Search<'a> {
             }
         }
         match (&stage.main, &r.main) {
-            (MainNeed::Any, _)
-            | (MainNeed::Disjoint, MainFact::Current | MainFact::Disjoint)
-            | (MainNeed::Current, MainFact::Current) => {}
-            (need, MainFact::Disjoint) => {
+            (MainNeed::Any, _) | (_, MainFact::Current) => {}
+            (MainNeed::Disjoint, main) if main.carries() => {}
+            (MainNeed::Stacked, MainFact::Published { .. }) if r.carry == Carry::Exact => {}
+            (need, MainFact::Disjoint | MainFact::Published { not_disjoint: None }) => {
                 return Some(format!(
                     "main: reviewed an earlier main, needs {}",
                     need.as_str()
                 ));
             }
-            (need, MainFact::NotCarried(why)) => {
+            (
+                need,
+                MainFact::NotCarried(why)
+                | MainFact::Published {
+                    not_disjoint: Some(why),
+                },
+            ) => {
                 return Some(format!(
                     "main: not carried ({}), needs {}",
                     limits.reason(why),

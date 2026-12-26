@@ -796,6 +796,12 @@ mod train {
         let after = preview(&run, &[34, 36, 35]).await?;
         assert_eq!(after[0].main, new);
         assert_ne!(after[0].merge, before[0].merge);
+        let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        let record = &saved["train"];
+        assert_eq!(record[0]["overlaps"], json!([]));
+        assert_eq!(record[1]["overlaps"], json!([]));
+        assert_eq!(record[2]["overlaps"], json!([34]));
+        assert_eq!(record[2]["staged"], json!(after[2]));
         run.running.stop().await?;
         Ok(())
     }

@@ -501,7 +501,9 @@ impl Gate<'_> {
         let policy = PolicyDoc::read(hub, &self.limits).await;
         let rules = policy.as_ref().map_err(String::as_str);
         let facts = self
-            .facts(remote, target, names, &originals, after, &file, rules)
+            .facts(
+                remote, target, names, &originals, after, &file, rules, stage,
+            )
             .await;
         let mut facts = match facts {
             Ok(facts) => Some(facts),
@@ -718,6 +720,7 @@ impl Gate<'_> {
         after: u64,
         file: &Value,
         policy: Result<&PolicyDoc, &str>,
+        stage: Stage<'_>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
         let chain = Writers::trace(&target, originals).map_err(broken)?;
@@ -752,10 +755,14 @@ impl Gate<'_> {
                 reviews.clone(),
                 |s| on_main.contains(s),
                 |s| {
-                    mains
+                    let fact = mains
                         .get(s)
                         .cloned()
-                        .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
+                        .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()));
+                    match stage {
+                        Stage::Member { base, .. } if s == base => fact.published(),
+                        _ => fact,
+                    }
                 },
             )
         };

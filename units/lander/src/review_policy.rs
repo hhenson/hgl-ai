@@ -27,6 +27,8 @@ pub const MAX_GLOB: usize = 128;
 pub enum MainNeed {
     /// Whatever main it reviewed, carried or not.
     Any,
+    /// An exact review on published main may stand above clean train members.
+    Stacked,
     /// Current main, or an earlier one whose changes since git proves disjoint.
     Disjoint,
     /// Current main only.
@@ -37,6 +39,7 @@ impl MainNeed {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Any => "any",
+            Self::Stacked => "stacked",
             Self::Disjoint => "disjoint",
             Self::Current => "current",
         }
