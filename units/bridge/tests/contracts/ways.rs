@@ -4,6 +4,26 @@
 use super::*;
 use tokio::task::JoinHandle;
 
+/// Bound an event wait independently of the paused Tokio clock.
+async fn await_way<T>(operation: &str, event: impl std::future::Future<Output = T>) -> T {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+    let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
+    let (expired, watchdog) = tokio::sync::oneshot::channel();
+    let _ = std::thread::spawn(move || {
+        // test-sleeps: exception: real-time hang guard for a paused contract event wait
+        if cancelled.recv_timeout(LIMIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            let _ = expired.send(());
+        }
+    });
+    let result = tokio::select! {
+        biased;
+        value = event => value,
+        _ = watchdog => panic!("waiting for {operation} exceeded {LIMIT:?}"),
+    };
+    drop(cancel);
+    result
+}
+
 /// Notes for `to` from a unit whose notes an operator may move.
 async fn note(h: &H, to: &Seat, id: &str) -> Place {
     note_about(h, to, id, demo()).await
@@ -202,13 +222,18 @@ async fn deliver_takes_one_note_of_a_topic_past_its_hold() {
 /// life's sign-off pass it. Else all three wait for the end of the hold.
 async fn old_note_held_into_the_next_life(delivered: bool) {
     let mut w = W::new().await;
-    let running = w.start().await;
-    w.live_and_clear(here("impl", 1), "closed").await;
-    w.h.ack(&w.h.send_task("open").await).await;
+    let running = await_way("bridge startup", w.start()).await;
+    await_way(
+        "first worker life to clear",
+        w.live_and_clear(here("impl", 1), "closed"),
+    )
+    .await;
+    let open = w.h.send_task("open").await;
+    await_way("open note acknowledgement", w.h.ack(&open)).await;
     let mut held = worker_rules();
     held["dispatch_hold"] = json!({"holds":[hold()]});
     w.h.change(held).await;
-    w.h.state("held", None).await;
+    await_way("desk hold", w.h.state("held", None)).await;
     let ran = w.roles.runs().len();
     let old = w.h.send_task("old").await;
     let coordinator = w.h.p.connect("coordinator");
@@ -217,7 +242,7 @@ async fn old_note_held_into_the_next_life(delivered: bool) {
         coordinator.send_note("desk", note).await.unwrap().place
     };
     let closed = send("note.closed", "desk-closed").await;
-    w.h.state("held", Some(2)).await;
+    await_way("two held notes", w.h.state("held", Some(2))).await;
     if delivered {
         // The closure passes the hold and ends the topic, whose clearing drops it with
         // no turn: a `deliver` with no turn is answered as refused.
@@ -227,7 +252,7 @@ async fn old_note_held_into_the_next_life(delivered: bool) {
         w.h.ack(&closed).await;
         assert_eq!(w.h.doc(TOPIC).await["cleared"], true);
     }
-    let reply = w.ask(again(here("impl", 2))).await;
+    let reply = await_way("second worker binding", w.ask(again(here("impl", 2)))).await;
     assert_eq!(reply["state"], "done", "{reply}");
     let sign = send("note.signoff", "sign").await;
     if delivered {
@@ -239,12 +264,12 @@ async fn old_note_held_into_the_next_life(delivered: bool) {
         w.h.ack(&sign).await;
         assert!(!w.h.p.hub.events(&old).contains(&Ev::Ack));
     } else {
-        w.h.state("held", Some(3)).await;
+        await_way("three held notes", w.h.state("held", Some(3))).await;
         assert_eq!(w.roles.runs().len(), ran);
     }
     w.h.change(worker_rules()).await;
-    for place in [&old, &closed, &sign] {
-        w.h.ack(place).await;
+    for (id, place) in [("old", &old), ("desk-closed", &closed), ("sign", &sign)] {
+        await_way(&format!("{id} acknowledgement"), w.h.ack(place)).await;
     }
     // Only the sign-off is of the new life. The old note ran in its own, or not at all.
     let mut runs = w.roles.runs().split_off(ran);
@@ -265,7 +290,7 @@ async fn old_note_held_into_the_next_life(delivered: bool) {
     let doc = w.h.doc(TOPIC).await;
     assert_eq!(doc["life"], LIFE);
     assert!(doc.get("cleared").is_none() && doc.get("ended").is_none());
-    running.stop().await.unwrap();
+    await_way("bridge shutdown", running.stop()).await.unwrap();
     w.check();
 }
 
@@ -554,23 +579,23 @@ async fn move_gives_a_note_of_an_away_host_to_a_worker_of_its_task() {
 async fn a_note_moved_away_and_back_has_one_turn() {
     let mut h = H::new(json!([])).await;
     h.change(with_deputy(json!([hold_all()]))).await;
-    let running = h.start().await;
+    let running = await_way("bridge startup", h.start()).await;
     let place = note_about(&h, &seat("desk"), "one", Default::default()).await;
-    h.state("held", Some(1)).await;
+    await_way("one held note", h.state("held", Some(1))).await;
     let mut body = override_of("move", at("one", "none"));
     body["value"] = json!(seat("deputy"));
-    let changed = done(&h, "r1", body.clone()).await;
+    let changed = await_way("move to deputy", done(&h, "r1", body.clone())).await;
     body["item"]["at"] = changed["revision"].clone();
     body["value"] = json!(seat("desk"));
-    done(&h, "r2", body).await;
-    beat(&h).await;
+    await_way("move back to desk", done(&h, "r2", body)).await;
+    await_way("control seat lease write", beat(&h)).await;
     h.change(with_deputy(json!([]))).await;
-    h.ack(&place).await;
-    beat(&h).await;
+    await_way("moved note acknowledgement", h.ack(&place)).await;
+    await_way("control seat lease write", beat(&h)).await;
     let runs = h.roles.runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["request"]["seat"], json!(seat("desk")));
-    running.stop().await.unwrap();
+    await_way("bridge shutdown", running.stop()).await.unwrap();
     h.check();
 }
 
@@ -941,23 +966,27 @@ async fn another_notes_drop_ends_no_note() {
         "overrides":[{"request":"r9","way":"drop","outcome":"done"}]});
     let hub = h.p.connect(&h.p.identity("bridge"));
     let revision = hub.doc_create(&note_doc("one"), other).await.unwrap();
-    let running = h.start().await;
+    let running = await_way("bridge startup", h.start()).await;
     let place = h.send("one").await;
     let next = h.send("next").await;
-    h.ack(&next).await;
-    beat(&h).await;
-    beat(&h).await;
+    await_way("next note acknowledgement", h.ack(&next)).await;
+    await_way("control seat lease write", beat(&h)).await;
+    await_way("control seat lease write", beat(&h)).await;
     assert!(!h.p.hub.events(&place).contains(&Ev::Ack));
-    let row = listed(&h).await;
+    let row = await_way("operator listing", listed(&h)).await;
     assert!(
         row.contains(&format!("one --at {}", revision.0)) && row.contains("cannot be read"),
         "{row}"
     );
-    done(&h, "r1", override_of("drop", at("one", revision.0))).await;
-    beat(&h).await;
-    h.ack(&place).await;
+    await_way(
+        "drop override",
+        done(&h, "r1", override_of("drop", at("one", revision.0))),
+    )
+    .await;
+    await_way("control seat lease write", beat(&h)).await;
+    await_way("dropped note acknowledgement", h.ack(&place)).await;
     assert_eq!(h.roles.runs().len(), 1);
-    running.stop().await.unwrap();
+    await_way("bridge shutdown", running.stop()).await.unwrap();
 }
 
 /// What the operator read is not what is there, or the note is not one to move.
@@ -1132,22 +1161,24 @@ async fn a_tree_is_removed_only_after_the_turn_in_it() {
     w.h.opts.played_tree = Some(trees.played(false));
     w.roles.answers(quiet());
     w.roles.hold(1);
-    let running = w.start().await;
-    w.bind("impl", 1).await;
+    let running = await_way("bridge startup", w.start()).await;
+    await_way("worker binding", w.bind("impl", 1)).await;
     let place = w.assign("first").await;
-    let turn = w.until(DOC, |d| d["turn"]["id"].is_string()).await["turn"]["id"].clone();
+    let turn = await_way("worker turn to start", w.until(DOC, |d| d["turn"]["id"].is_string()))
+        .await["turn"]["id"]
+        .clone();
     let tree = format!("{PLAYED_HOST}=demo=12");
     let body = override_of("tree-remove", json!({"id":tree,"host":PLAYED_HOST}));
-    let why = refused(&w.h, "r1", body.clone()).await;
+    let why = await_way("tree removal refusal", refused(&w.h, "r1", body.clone())).await;
     let end = format!("`hgl-ai bridge end turn {} ", turn.as_str().unwrap());
     assert!(why.contains(&end), "{why}");
     assert!(trees.asked().is_empty());
-    w.end_turn(&turn).await;
-    w.h.ack(&place).await;
-    w.until(DOC, |d| d.get("turn").is_none()).await;
-    done(&w.h, "r2", body).await;
+    await_way("end-turn reply", w.end_turn(&turn)).await;
+    await_way("assignment acknowledgement", w.h.ack(&place)).await;
+    await_way("worker turn to clear", w.until(DOC, |d| d.get("turn").is_none())).await;
+    await_way("tree removal after the turn", done(&w.h, "r2", body)).await;
     assert_eq!(trees.asked(), [format!("remove {tree} --salvage --json")]);
-    running.stop().await.unwrap();
+    await_way("bridge shutdown", running.stop()).await.unwrap();
     w.check();
 }
 

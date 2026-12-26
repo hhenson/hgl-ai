@@ -10,6 +10,35 @@ parser = "cargo"
 needs = ["tool:tar"]
 time = "10m"
 
+# Run the four reported #5970 cases in separate harness processes so each
+# assertion or stalled wait is reported even if another case fails.
+[[step]]
+name = "ways-macos"
+run = '''
+cd units/bridge || exit 1
+listed=$(tests/contracts --list) || exit 1
+status=0
+for name in \
+  a_note_moved_away_and_back_has_one_turn \
+  a_note_ahead_of_a_held_closure_takes_no_later_life \
+  a_tree_is_removed_only_after_the_turn_in_it \
+  another_notes_drop_ends_no_note
+do
+    case_name=workers::ways::$name
+    if ! printf '%s\n' "$listed" | grep -Fxq "$case_name: test"; then
+        echo "Missing contract case $case_name" >&2
+        status=1
+        continue
+    fi
+    tests/contracts --exact "$case_name" --nocapture || status=1
+done
+exit "$status"
+'''
+parser = "cargo"
+needs = ["step:unit", "tool:bash"]
+platforms = ["macos"]
+time = "10m"
+
 [[step]]
 name = "contracts"
 run = "cd units/bridge && tests/contracts"
