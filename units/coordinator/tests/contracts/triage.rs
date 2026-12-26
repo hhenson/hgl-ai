@@ -1414,8 +1414,12 @@ async fn expected_slots_keep_two_gaps_across_a_denied_intervening_tick() {
         assert_eq!(r.check_without(&key).await["problem"], "evidence");
         assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
     }
+    two_recovered_gaps(&r, "completed").await;
+}
+
+async fn two_recovered_gaps(r: &Rig, state: &str) {
     for _ in 0..2 {
-        assert_eq!(r.check_job().await["state"], "completed");
+        assert_eq!(r.check_job().await["state"], state);
         assert_eq!(
             r.transitions("missing_tick"),
             ["open", "recovered", "open", "recovered"]
@@ -1423,15 +1427,83 @@ async fn expected_slots_keep_two_gaps_across_a_denied_intervening_tick() {
     }
 }
 
-#[tokio::test]
-async fn expected_slots_keep_one_gap_across_a_denied_absent_tick() {
+async fn missing_first_slot() -> (Rig, String) {
     let r = Rig::new().await;
     r.counts().await;
+    let key = tick_key(&r.tick("first"));
     r.p.clock.advance(chrono::Duration::seconds(180));
     assert_eq!(r.check_job().await["missing_tick"], true);
+    (r, key)
+}
+
+#[tokio::test]
+async fn expected_slots_keep_a_late_deadline_after_a_denied_recovery() {
+    for saw_recovery in [true, false] {
+        late_after_denial(saw_recovery).await;
+    }
+}
+
+async fn late_after_denial(saw_recovery: bool) {
+    let (r, _) = missing_first_slot().await;
+    r.p.clock.advance(chrono::Duration::seconds(3420));
+    let key = tick_key(&r.tick("between"));
+    r.counted("between", "passed", 0).await;
+    if saw_recovery {
+        assert_eq!(r.check_job().await["state"], "completed");
+        assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    }
+    r.p.clock.advance(chrono::Duration::seconds(3540));
+    let mut late = r.tick("late");
+    late.body["schedule"] = json!("counts");
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    r.play(&mut late).await;
+    assert_eq!(r.check_without(&key).await["problem"], "evidence");
+    two_recovered_gaps(&r, "overdue").await;
+}
+
+#[tokio::test]
+async fn expected_slots_break_a_gap_across_suspension() {
+    for sparse in [false, true] {
+        gap_after_suspension(sparse).await;
+    }
+}
+
+async fn gap_after_suspension(sparse: bool) {
+    let (r, _) = missing_first_slot().await;
+    if sparse {
+        // B and D are the sampled endpoints. Only C is suspended.
+        r.rules(|rules| rules["expected_work"]["jobs"][0]["grace_seconds"] = json!(7200))
+            .await;
+        r.p.clock.advance(chrono::Duration::seconds(3480));
+    }
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(false))
+        .await;
+    assert_eq!(r.check_job().await["state"], "off");
+    let pause = if sparse { 3600 } else { 3480 };
+    r.p.clock.advance(chrono::Duration::seconds(pause));
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(true))
+        .await;
+    assert_eq!(r.check_job().await["state"], "not_due");
+    assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    let until_last = if sparse { 10740 } else { 7140 };
+    r.p.clock.advance(chrono::Duration::seconds(until_last));
+    r.counted("last", "passed", 0).await;
+    two_recovered_gaps(&r, "completed").await;
+}
+
+#[tokio::test]
+async fn expected_slots_keep_one_gap_across_a_denied_absent_tick() {
+    let (r, _) = missing_first_slot().await;
     r.p.clock.advance(chrono::Duration::seconds(3420));
     let key = tick_key(&r.tick("absent"));
     r.p.clock.advance(chrono::Duration::hours(1));
+    current_during_denial(&r, &key).await;
+}
+
+#[tokio::test]
+async fn expected_slots_keep_one_gap_when_its_first_slot_stays_unreadable() {
+    let (r, key) = missing_first_slot().await;
+    r.p.clock.advance(chrono::Duration::seconds(7020));
     current_during_denial(&r, &key).await;
 }
 

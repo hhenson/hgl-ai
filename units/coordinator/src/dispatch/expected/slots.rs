@@ -11,6 +11,15 @@ enum Scan {
     Isolated(Option<Time>),
 }
 
+// A missing deadline continues the previous outage only if no tick
+// or suspension intervened. Retry a boundary we could not read.
+#[derive(Clone, Copy, PartialEq)]
+enum Gap {
+    Clear,
+    Missing,
+    Unresolved,
+}
+
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Cursor {
     through: Option<u64>,
@@ -122,19 +131,11 @@ impl Job {
         first: Time,
         start: u64,
         end: u64,
-        pauses: &[(u64, u64)],
     ) -> Result<BTreeSet<u64>> {
         if end.saturating_sub(start) < 2 {
             return Ok((start..=end).collect());
         }
         let mut slots = BTreeSet::from([start, end]);
-        // A gap that crosses a suspension needs a representative after
-        // it, even when there was no tick on either side.
-        for &(_, last) in pauses {
-            if (start..end).contains(&last) {
-                slots.insert(last + 1);
-            }
-        }
         let prefix = format!("{}.", observed(&self.schedule)?);
         for key in hub.doc_keys(&prefix).await? {
             let Some(due) = key.strip_prefix(&prefix).and_then(parse_stamp) else {
@@ -315,31 +316,43 @@ impl Job {
                 let start = checked.map_or(0, |n| n + 1);
                 // A readable tick between two gaps separates the openings,
                 // even if the previous gap itself cannot yet be read.
-                let mut slots = match self
-                    .outstanding(hub, first, start, end, &cursor.pauses)
-                    .await
-                {
+                let mut slots = match self.outstanding(hub, first, start, end).await {
                     Err(e) if isolated && e.is::<HubError>() => BTreeSet::from([start, end]),
                     result => result?,
                 };
                 slots.extend(&cursor.isolated_gaps);
+                // Sample both sides of the resume even in a long gap
+                // with no tick keys or when the listing failed.
+                for &(_, last) in &cursor.pauses {
+                    if (start..end).contains(&last) {
+                        slots.extend([last, last + 1]);
+                    }
+                }
                 // The previous deadline was checked, but a late tick may
                 // have brought a pass that neither scan has seen yet.
                 if cursor.awaiting_tick == checked {
                     slots.extend(checked);
                 }
-                // One opening covers consecutive missed deadlines. An
-                // unread tick inside that run may yet separate two outages.
-                let mut in_gap = false;
-                let mut unresolved = false;
+                let mut gap = Gap::Clear;
                 for i in slots {
                     if cursor.skips(i) {
+                        gap = Gap::Clear;
                         continue;
                     }
                     let due = slot(i);
                     let (mut past, tick) = match self.at(hub, row.clone(), due, now, true).await {
                         Err(e) if isolated && e.is::<HubError>() => {
-                            unresolved |= in_gap || scan == Scan::Isolated(Some(due));
+                            // The alert may already have closed against a
+                            // newer tick. The cursor still knows which slot
+                            // was missing and which tick broke the outage.
+                            if cursor.current_tick == Some(i) {
+                                gap = Gap::Clear;
+                            } else if gap != Gap::Clear
+                                || cursor.awaiting_tick == Some(i)
+                                || scan == Scan::Isolated(Some(due))
+                            {
+                                gap = Gap::Unresolved;
+                            }
                             if i == end {
                                 // A readable current tick can still supersede
                                 // this report during grace.
@@ -347,22 +360,22 @@ impl Job {
                                 unknown["due"] = json!(utc_stamp(due));
                                 unknown["state"] = json!("overdue");
                                 latest = Some(unknown);
-                                unresolved = true;
+                                gap = Gap::Unresolved;
                             }
                             continue;
                         }
                         result => result?,
                     };
                     let revisiting = Some(i) == checked;
-                    let tick_checked = in_gap
+                    let tick_checked = gap != Gap::Clear
                         || revisiting
                         || Some(i) <= cursor.ticks_through
                         || cursor.isolated_gaps.contains(&i);
-                    in_gap = tick.is_none();
-                    unresolved &= in_gap;
                     if isolated && !revisiting {
                         cursor.observe(&mut past);
-                        if !unresolved
+                        // A late tick ends the gap, but whether its own
+                        // deadline started a new outage can still be unknown.
+                        if gap != Gap::Unresolved
                             && tick.is_none_or(|at| {
                                 (at - due).num_seconds() > self.grace_seconds as i64
                             })
@@ -375,10 +388,12 @@ impl Job {
                     if i == end {
                         latest = Some(past.clone());
                     }
-                    // This may still be the same outage. Show the latest
-                    // deadline, but leave it for the ordered retry.
-                    if unresolved {
+                    if tick.is_some() {
+                        gap = Gap::Clear;
+                    } else if gap == Gap::Unresolved {
                         continue;
+                    } else {
+                        gap = Gap::Missing;
                     }
                     // A known gap with no tick has no new tick evidence.
                     // Only a pass scan catching up can have work left here.
@@ -400,7 +415,7 @@ impl Job {
                         Observation { row: past, scope },
                     );
                 }
-                if unresolved {
+                if gap == Gap::Unresolved {
                     history.unreadable_ticks.insert(self.schedule.clone());
                 }
                 cursor.advance(scan, end);
