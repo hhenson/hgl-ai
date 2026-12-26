@@ -49,6 +49,12 @@ struct Run {
     visible_from: DateTime<Utc>,
 }
 
+enum TagChange {
+    Unchanged,
+    Move(String),
+    Delete,
+}
+
 /// Scripted public provider: tags, runs on a tag's ref, dispatch and verification.
 struct ScriptedVersion {
     login: Mutex<String>,
@@ -59,6 +65,7 @@ struct ScriptedVersion {
     dispatch: Mutex<Dispatch>,
     dispatches: Mutex<Vec<(String, String, String)>>,
     verified: Mutex<Vec<String>>,
+    on_proof: TagChange,
 }
 
 impl ScriptedVersion {
@@ -72,6 +79,7 @@ impl ScriptedVersion {
             dispatch: Mutex::new(Dispatch::Runs),
             dispatches: Mutex::default(),
             verified: Mutex::default(),
+            on_proof: TagChange::Unchanged,
         }
     }
 
@@ -242,6 +250,15 @@ impl VersionPublicPort for ScriptedVersion {
                     )
                     .await
                     .map_err(|_| crate::Error::LandingStopped("incomplete tap landing".into()))?;
+            }
+            match &self.on_proof {
+                TagChange::Unchanged => {}
+                TagChange::Move(to) => {
+                    self.tags.lock().unwrap().insert(tag.clone(), to.clone());
+                }
+                TagChange::Delete => {
+                    self.tags.lock().unwrap().remove(tag);
+                }
             }
             Ok(PublicationProof {
                 assets: vec![format!("hgl-ai-{version}.tar.gz at {tag}")],
@@ -978,33 +995,59 @@ async fn resume_publication_without_replacing_tags_or_repeating_alerts() {
         now,
     };
     let unused = LocalGitProvider::new(OWNER.into(), String::new(), BTreeMap::new());
-    for wrong in [true, false] {
+    let r = "c".repeat(40);
+    let s = "d".repeat(40);
+    for (initial, on_proof, expected) in [
+        (&s, TagChange::Unchanged, Some(&s)),
+        (&r, TagChange::Move(s.clone()), Some(&s)),
+        (&r, TagChange::Delete, None),
+        (&r, TagChange::Unchanged, Some(&r)),
+    ] {
         let alerts = super::Alerts::default();
         let store = MemoryReleaseStore::new();
         let mut rec = version("2026.12.1", &"a".repeat(40));
         rec.tree = Some("b".repeat(40));
-        let r = "c".repeat(40);
         rec.release_commit = Some(r.clone());
         store.save_version("alpha", &rec, 0).await.unwrap();
-        let port = ScriptedVersion::new(now);
-        port.tags.lock().unwrap().insert(
-            rec.tag.clone(),
-            if wrong { "d".repeat(40) } else { r.clone() },
-        );
+        let mut port = ScriptedVersion::new(now);
+        port.on_proof = on_proof;
+        port.tags
+            .lock()
+            .unwrap()
+            .insert(rec.tag.clone(), initial.clone());
         port.add_run(&rec.tag, &r, "push", Some("success"), now);
         let resume = || publish_pass(&unused, &unused, &store, &port, &alerts, &opts);
         let first = resume().await.unwrap();
-        let second = resume().await.unwrap();
-        if wrong {
-            assert!(matches!(first, VersionOutcome::Stopped(_)));
-            assert!(matches!(second, VersionOutcome::Stopped(_)));
+        let saved = store.load_version("alpha").await.unwrap().unwrap().0;
+        let publication = saved.publication.as_ref().unwrap();
+        if expected != Some(&r) {
+            assert!(matches!(first, VersionOutcome::Stopped(_)), "{first:?}");
+            assert_eq!(alerts.deliveries(), 1);
+            assert_eq!(resume().await.unwrap(), first);
             assert_eq!((alerts.count(), alerts.deliveries()), (1, 1));
+            assert!(!saved.done);
+            assert!(publication.published_at.is_none());
+            assert!(publication.assets.is_empty() && publication.taps.is_empty());
         } else {
-            assert!(matches!(second, VersionOutcome::Nothing(_)));
-            assert!(store.load_version("alpha").await.unwrap().unwrap().0.done);
-            assert_eq!(port.verified.lock().unwrap().as_slice(), [r]);
+            assert!(matches!(first, VersionOutcome::Published { .. }));
+            assert!(matches!(
+                resume().await.unwrap(),
+                VersionOutcome::Nothing(_)
+            ));
+            assert!(saved.done && publication.published_at.is_some());
             assert_eq!(alerts.count(), 0);
         }
+        assert_eq!(store.load_version("alpha").await.unwrap().unwrap().0, saved);
+        if initial == &r {
+            assert_eq!(
+                port.verified.lock().unwrap().as_slice(),
+                std::slice::from_ref(&r)
+            );
+            assert_eq!(saved.rest["tap_progress.tap"]["confirmed"], true);
+        } else {
+            assert!(port.verified.lock().unwrap().is_empty());
+        }
+        assert_eq!(port.tags.lock().unwrap().get(&rec.tag), expected);
         assert_eq!(port.pushes.load(Ordering::SeqCst), 0);
         assert_eq!(port.dispatched(), 0);
     }
