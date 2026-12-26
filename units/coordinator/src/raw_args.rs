@@ -52,10 +52,8 @@ pub(super) fn check(
     if missing_host_file {
         return Err(usage("--host-file needs a file"));
     }
-    if reject_trailing_words {
-        if let Some(arg) = rest.first() {
-            return Err(usage(&format!("unexpected argument {arg:?}")));
-        }
+    if reject_trailing_words && let Some(arg) = rest.first() {
+        return Err(usage(&format!("unexpected argument {arg:?}")));
     }
     Ok(true)
 }
