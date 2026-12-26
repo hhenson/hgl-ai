@@ -157,7 +157,9 @@ impl Kept {
                             bad.push_str("; .keep_transcripts does not contain a duration");
                             None
                         }),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(KEEP_TRANSCRIPTS),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Some(KEEP_TRANSCRIPTS)
+                        }
                         Err(e) => {
                             bad.push_str(&format!("; cannot read .keep_transcripts: {e}"));
                             None

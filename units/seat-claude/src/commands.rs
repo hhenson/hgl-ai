@@ -470,9 +470,7 @@ fn expire(cfg: &Config, login: &Path, now: chrono::DateTime<chrono::Utc>) {
         tracing::warn!("transcript retention is unknown; skipping expiry");
         return;
     };
-    let gone = keep
-        .note()
-        .and_then(|()| session::expire(login, time, now));
+    let gone = keep.note().and_then(|()| session::expire(login, time, now));
     if let Err(e) = gone {
         tracing::warn!("deleting the old transcripts: {e}");
     }
