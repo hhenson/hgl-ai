@@ -71,13 +71,10 @@ fn progress_projects_steps_without_visiting_failures() {
     assert_eq!(final_result.tests.failures.len(), 20);
     assert_eq!(progress.steps, json!(final_result.steps));
     assert!(!progress.steps.to_string().contains("/fixture/private"));
-    for (row, field) in [
-        (&progress.steps[0], "log"),
-        (&progress.steps[0], "artifacts"),
-        (&progress.steps[0]["first_attempt"], "artifacts"),
-    ] {
-        assert!(row[field].is_null());
-    }
+    let suite = &progress.steps[0];
+    assert!(suite["log"].is_null());
+    assert!(suite["artifacts"].is_null());
+    assert_eq!(suite["first_attempt"]["artifacts"], json!([]));
 }
 
 /// Keep the record's rows at the driver's last ones. While the hub is slow a

@@ -47,7 +47,11 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
 /// Halve what the failed tests show of their output, but for the first line of each. False
 /// if there is no more to give. Then only the first tests stay.
 fn shorten_failures(run: &mut Value) -> bool {
-    let Some(rows) = run["tests"]["failures"].as_array_mut() else {
+    let Some(rows) = run
+        .get_mut("tests")
+        .and_then(|tests| tests.get_mut("failures"))
+        .and_then(Value::as_array_mut)
+    else {
         return false;
     };
     let mut shorter = false;
@@ -81,7 +85,7 @@ fn fit_result(run: &mut Value) -> Result<()> {
         run["steps"] = json!([]);
         run["status"] = "not-run".into();
         run["reason"] = "test result exceeds the hub message limit".into();
-        if let Some(tests) = run["tests"].as_object_mut() {
+        if let Some(tests) = run.get_mut("tests").and_then(Value::as_object_mut) {
             tests.remove("failures");
         }
         for field in ["errors", "warnings", "reused"] {
@@ -1729,6 +1733,7 @@ mod tests {
         let full = status(&run);
         assert!(full.contains("flaky (suite@first failed exit 124 in 5.0s)"));
         fit_result(&mut run).unwrap();
+        assert!(run.get("tests").is_none());
         let compact = status(&run);
         let suite = compact
             .lines()
