@@ -96,7 +96,6 @@ pub(crate) struct Rules {
     pub peaks_kept: usize,
     /// Default job count when the recipe omits it.
     pub jobs: usize,
-    pub configured_jobs: bool,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     /// The most jobs of an SDK installation, within its build's share of the cores.
     pub sdk_jobs: usize,
@@ -131,7 +130,6 @@ impl Rules {
             peak_runs: 10,
             peaks_kept: 50,
             jobs: 2,
-            configured_jobs: false,
             jobs_by_step: Default::default(),
             sdk_jobs: 4,
             parallel: 8,
@@ -147,7 +145,6 @@ impl Rules {
         let defaults = Self::of(0);
         Self {
             jobs_by_step: cfg.jobs_by_step.clone().into(),
-            configured_jobs: cfg.step_jobs.is_some(),
             jobs: cfg.step_jobs.map_or(defaults.jobs, |n| n as usize),
             ..defaults
         }
@@ -201,7 +198,6 @@ impl Rules {
             peak_runs,
             peaks_kept: runs(cfg.step_peaks_kept, was.peaks_kept).max(peak_runs),
             jobs_by_step: was.jobs_by_step,
-            configured_jobs: was.configured_jobs,
             jobs: was.jobs,
             sdk_jobs: most(cfg.step_sdk_jobs, was.sdk_jobs),
             parallel: most(cfg.step_max_parallel, was.parallel),
@@ -219,12 +215,6 @@ impl Rules {
 
     /// Reject impossible live settings before replacing the last good set.
     pub(crate) fn check_processors(&self, processors: usize) -> Result<(), String> {
-        if self.configured_jobs && self.jobs > processors {
-            return Err(format!(
-                "step_jobs requests {} jobs, host has {processors} processors",
-                self.jobs
-            ));
-        }
         for (name, &jobs) in self.jobs_by_step.iter() {
             if jobs as usize > processors {
                 return Err(format!(
@@ -467,22 +457,20 @@ mod tests {
     }
 
     #[test]
-    fn job_settings_must_fit_the_host() {
+    fn only_named_job_counts_must_fit_the_host() {
         let mut cfg = Builder {
             step_jobs: Some(9),
             ..Default::default()
         };
-        for field in ["step_jobs", "jobs_by_step.test"] {
-            let rules = Rules::new(&cfg, RAM).unwrap();
-            assert!(rules.check_processors(9).is_ok());
-            let error = rules.check_processors(8).unwrap_err();
-            assert!(
-                error.contains(field) && error.contains("8 processors"),
-                "{error}"
-            );
-            cfg.step_jobs = Some(8);
-            cfg.jobs_by_step.insert("test".into(), 9);
-        }
+        assert!(Rules::new(&cfg, RAM).unwrap().check_processors(8).is_ok());
+        cfg.jobs_by_step.insert("test".into(), 9);
+        let rules = Rules::new(&cfg, RAM).unwrap();
+        assert!(rules.check_processors(9).is_ok());
+        let error = rules.check_processors(8).unwrap_err();
+        assert!(
+            error.contains("jobs_by_step.test") && error.contains("8 processors"),
+            "{error}"
+        );
     }
 
     #[test]
