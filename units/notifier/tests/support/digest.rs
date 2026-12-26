@@ -1322,7 +1322,7 @@ async fn duplicate_landed_and_override_events_are_counted_once_in_digest() {
 }
 
 /// Even if the final `doc_get` in `DigestSend::Send` snapshots the old revision right before
-/// `prune_pending` persists the pruned mixed digest, `digest_epoch` makes the sender reload
+/// `prune_pending` persists the pruned mixed digest, the queue epoch makes the sender reload
 /// before calling the channel.
 #[tokio::test]
 async fn a_mixed_digest_catches_prune_after_final_get_snapshot() {
@@ -1428,4 +1428,173 @@ async fn a_deferred_digest_retains_work_when_wakes_write_fails() {
     let expected = "Digest: 1 landed\nLanded:\n- demo#97 (notifier)";
     assert_eq!(sent_b.title, expected);
     fleet.settled("tick-b", "sent", "").await;
+}
+
+/// If creating or claiming a deferred `instead` digest fails after `waker.take`, `Waker`
+/// waits for registration on retry before publishing `note.wake` so a timely deputy reply is
+/// not consumed and lost.
+#[tokio::test]
+async fn a_deferred_digest_waits_for_item_creation_and_claim_before_waking_deputy() {
+    let rows = json!([{
+        "event": "evt.scheduler.tick",
+        "stage": "instead",
+        "per_day": 10,
+        "minutes": 10,
+    }]);
+
+    // 1. Cut the first `doc_create` of `doc.notifier.item.tick-b`.
+    let mut fleet = Fleet::waking(rows.clone(), 0).await;
+    fleet.script.answers = Arc::new(Mutex::new([Some("HTTP 500")].into()));
+    let mut up = fleet.start().await;
+
+    let q = ask("p2", "Pending A");
+    fleet.question("ask-a", "q-00000371", q).await;
+    fleet.schedule_tick("tick-a", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-a").await, Handled::Done);
+    let note_a = fleet.noted(1).await[0].env.id.clone();
+    let body_a = json!({ "type": "message", "note": note_a, "text": "A clear." });
+    let about_a = About {
+        ask: Some("c-00000101".into()),
+        ..About::default()
+    };
+    let draft = Draft::new("evt.roles.question", body_a).id("dep-a");
+    let draft = draft.about(about_a).from_seat("deputy", "deputy");
+    let bridge = fleet.bus.connect("bridge.host-a");
+    bridge.publish(draft).await.unwrap();
+    assert_eq!(handled(&mut up, "dep-a").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-a", "unsent", "HTTP 500").await;
+
+    fleet
+        .landed("land-b", "demo", 98, "notifier", "rules")
+        .await;
+    fleet.schedule_tick("tick-b", "digest", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-b").await, Handled::Done);
+
+    let create_b = fleet.bus.gate("create:doc.notifier.item.tick-b");
+    fleet.bus.cut("doc.notifier.item.tick-b", 0);
+    fleet.after(30);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-a", "sent", "").await;
+    create_b.reached().await;
+    create_b.open();
+    fleet.check("delivery").await;
+    fleet.check("wakes").await;
+    assert!(fleet.item("tick-b").await.is_none());
+    assert_eq!(super::wakes::notes_of(&fleet.bus).len(), 1);
+
+    fleet.after(30);
+    let notes = fleet.noted(2).await;
+    assert!(fleet.attempts.try_recv().is_err(), "held after create");
+    let note_b = notes[1].env.id.clone();
+    let body_b = json!({ "type": "message", "note": note_b, "text": "After create retry." });
+    let about_b = About {
+        ask: Some("c-00000102".into()),
+        ..About::default()
+    };
+    let draft = Draft::new("evt.roles.question", body_b).id("dep-b");
+    let draft = draft.about(about_b).from_seat("deputy", "deputy");
+    bridge.publish(draft).await.unwrap();
+    assert_eq!(handled(&mut up, "dep-b").await, Handled::Done);
+
+    let sent_b = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent_b.said.as_deref(), Some("After create retry."));
+    let expected = "Digest: 1 landed\nLanded:\n- demo#98 (notifier)";
+    assert_eq!(sent_b.title, expected);
+    fleet.settled("tick-b", "sent", "").await;
+
+    // 2. Cut `claim_pending` on `doc.notifier.digest` after `doc_create` succeeds.
+    let mut fleet = Fleet::waking(rows, 0).await;
+    fleet.script.answers = Arc::new(Mutex::new([Some("HTTP 500")].into()));
+    let mut up = fleet.start().await;
+
+    let q = ask("p2", "Pending A");
+    fleet.question("ask-a", "q-00000372", q).await;
+    fleet.schedule_tick("tick-a", "digest", 1, 300).await;
+    assert_eq!(handled(&mut up, "tick-a").await, Handled::Done);
+    let note_a = fleet.noted(1).await[0].env.id.clone();
+    let body_a = json!({ "type": "message", "note": note_a, "text": "A clear." });
+    let about_a = About {
+        ask: Some("c-00000103".into()),
+        ..About::default()
+    };
+    let draft = Draft::new("evt.roles.question", body_a).id("dep-a");
+    let draft = draft.about(about_a).from_seat("deputy", "deputy");
+    let bridge = fleet.bus.connect("bridge.host-a");
+    bridge.publish(draft).await.unwrap();
+    assert_eq!(handled(&mut up, "dep-a").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-a", "unsent", "HTTP 500").await;
+
+    fleet
+        .landed("land-b", "demo", 99, "notifier", "rules")
+        .await;
+    fleet.schedule_tick("tick-b", "digest", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-b").await, Handled::Done);
+
+    let create_b = fleet.bus.gate("create:doc.notifier.item.tick-b");
+    fleet.after(30);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("tick-a", "sent", "").await;
+    create_b.reached().await;
+    let claim_failed = fleet.bus.gate("wrote:doc.notifier.digest");
+    fleet.bus.cut("doc.notifier.digest", 0);
+    create_b.open();
+    claim_failed.reached().await;
+    claim_failed.open();
+    fleet.check("delivery").await;
+    fleet.check("wakes").await;
+    assert!(fleet.item("tick-b").await.is_some());
+    assert_eq!(super::wakes::notes_of(&fleet.bus).len(), 1);
+
+    fleet.after(30);
+    let notes = fleet.noted(2).await;
+    assert!(fleet.attempts.try_recv().is_err(), "held after claim");
+    let note_b = notes[1].env.id.clone();
+    let body_b = json!({ "type": "message", "note": note_b, "text": "After claim retry." });
+    let about_b = About {
+        ask: Some("c-00000104".into()),
+        ..About::default()
+    };
+    let draft = Draft::new("evt.roles.question", body_b).id("dep-b");
+    let draft = draft.about(about_b).from_seat("deputy", "deputy");
+    bridge.publish(draft).await.unwrap();
+    assert_eq!(handled(&mut up, "dep-b").await, Handled::Done);
+
+    let sent_b = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent_b.said.as_deref(), Some("After claim retry."));
+    let expected = "Digest: 1 landed\nLanded:\n- demo#99 (notifier)";
+    assert_eq!(sent_b.title, expected);
+    fleet.settled("tick-b", "sent", "").await;
+}
+
+/// If the answer handler drops a standalone `ask` item while `Sender::one` is mid-check and
+/// the scan misses the answer, the queue epoch forces a reload before channel dispatch.
+#[tokio::test]
+async fn a_standalone_ask_catches_drop_after_thread_check_before_dispatch() {
+    let mut fleet = Fleet::new(&[Some("HTTP 500")]).await;
+    let mut up = fleet.start().await;
+
+    let q = ask("p1", "Dropped during thread check");
+    fleet.question("ask-1", "q-00000361", q).await;
+    assert_eq!(handled(&mut up, "ask-1").await, Handled::Done);
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("ask-1", "unsent", "HTTP 500").await;
+
+    let gate = fleet.bus.gate("get:doc.owner.thread.q-00000361");
+    fleet.after(30);
+    gate.reached().await;
+
+    fleet.answer("ans-1", "q-00000361").await;
+    assert_eq!(handled(&mut up, "ans-1").await, Handled::Done);
+    // Expire the answer event so `question_resolved`'s subsequent EVT scan returns `false`.
+    fleet.expired("ans-1");
+
+    let reload = fleet.bus.gate("get:doc.notifier.item.ask-1");
+    gate.open();
+    reload.reached().await;
+    reload.open();
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err(), "dropped ask not sent");
+    fleet.settled("ask-1", "dropped", "HTTP 500").await;
 }

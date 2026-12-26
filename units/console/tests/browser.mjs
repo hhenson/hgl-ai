@@ -77,8 +77,11 @@ async function serve(web, session, past, find, say) {
       return;
     }
     if (path === "/api/ways") {
-      response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ lines: past }));
+      Promise.resolve(typeof past === "function" ? past() : [200, { lines: past }]).then(([status, body]) => {
+        if (response.destroyed) return;
+        response.writeHead(status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(body));
+      });
       return;
     }
     // Unit owner has made the change, unless the test has another answer for it.

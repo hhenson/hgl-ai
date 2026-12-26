@@ -98,6 +98,7 @@ pub async fn start(
         live: live.clone(),
         stir: Arc::default(),
         hold_lock: tokio::sync::Mutex::new(()),
+        pending: std::sync::Mutex::default(),
     });
     restore(hub.as_ref(), &queue, from, &settings, &waker).await?;
     let unit = Notify {
@@ -315,6 +316,7 @@ impl Notify {
                 let value = to_value(&item).expect("an item is JSON");
                 match hub.doc_update(&name, value, doc.revision).await {
                     Ok(_) => {
+                        self.queue.bump_epoch();
                         self.queue.drop_entry(&name);
                         break;
                     }
@@ -338,8 +340,12 @@ impl Notify {
             Err(e) => return Handled::Stuck(e.to_string()),
         };
         match plan {
-            digest::TickPlan::Deferred => Handled::Done,
+            digest::TickPlan::Deferred => {
+                self.waker.finish_hold(&msg.env.id);
+                Handled::Done
+            }
             digest::TickPlan::Done { has_item } => {
+                self.waker.finish_hold(&msg.env.id);
                 let Some(rules) = rules else {
                     return Handled::Done;
                 };
@@ -352,6 +358,8 @@ impl Notify {
                 let waits = rules.as_ref().is_some_and(|r| wake::may_wait(r, msg));
                 if waits {
                     let rules = rules.as_ref().expect("waits needs rules");
+                    let guard = self.waker.hold_lock.lock().await;
+                    self.waker.defer_hold(&msg.env.id);
                     let taken = self.waker.take(rules, msg, true, true).await;
                     let hold = taken.as_ref().ok().cloned().flatten();
                     let h = hold.as_ref();
@@ -359,6 +367,8 @@ impl Notify {
                     if let Err(e) = created {
                         return Handled::Stuck(e.to_string());
                     }
+                    self.waker.finish_hold(&msg.env.id);
+                    drop(guard);
                     self.waker.stir.notify_one();
                     match taken {
                         Ok(_) => Handled::Done,
@@ -370,6 +380,7 @@ impl Notify {
                         Ok(has_item) => has_item,
                         Err(e) => return Handled::Stuck(e.to_string()),
                     };
+                    self.waker.finish_hold(&msg.env.id);
                     let Some(rules) = rules else {
                         return Handled::Done;
                     };

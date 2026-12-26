@@ -62,9 +62,9 @@ struct Took {
 pub struct Queue {
     entries: Mutex<BTreeMap<String, Entry>>,
     wake: tokio::sync::Notify,
-    /// Monotonic counter bumped whenever `prune_pending` persists a digest prune/drop so
-    /// `Sender::one` reloads if pruning finished before `channels.send` started.
-    digest_epoch: AtomicU64,
+    /// Monotonic counter bumped whenever a concurrent handler drops a standalone question or
+    /// persists a digest prune/drop so `Sender::one` reloads before `channels.send` starts.
+    epoch: AtomicU64,
 }
 
 impl Queue {
@@ -92,12 +92,12 @@ impl Queue {
         self.entries().remove(name);
     }
 
-    pub fn digest_epoch(&self) -> u64 {
-        self.digest_epoch.load(Ordering::SeqCst)
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
-    pub fn bump_digest_epoch(&self) {
-        self.digest_epoch.fetch_add(1, Ordering::SeqCst);
+    pub fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Remove a queued item only if no channel has already taken it in this process.
@@ -294,7 +294,7 @@ impl Sender {
         // Its time is over: from here on no message of the deputy joins it.
         self.queue.change(name, |e| e.held = None);
         loop {
-            let digest_epoch = self.queue.digest_epoch();
+            let epoch = self.queue.epoch();
             let Some(mut doc) = self.hub.doc_get(name).await? else {
                 self.queue.remove(name);
                 return Ok(());
@@ -370,7 +370,7 @@ impl Sender {
                         }
                     }
                 }
-                if item.digest.is_some() && self.queue.digest_epoch() != digest_epoch {
+                if self.queue.epoch() != epoch {
                     continue;
                 }
                 let sent = match channels {

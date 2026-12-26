@@ -6,8 +6,8 @@
 //! waits for the deputy. The item has that time too, and goes out by it alone.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use chrono::{Duration, NaiveDate, SubsecRound};
@@ -709,11 +709,34 @@ pub struct Waker {
     pub(crate) live: Arc<Live>,
     /// Told of each event taken: a note may be due sooner.
     pub(crate) stir: Arc<tokio::sync::Notify>,
-    /// Held while a deferred digest creates its held item before `send` dispatches the note.
+    /// Held while a digest registers its held item before `send` checks `pending`.
     pub(crate) hold_lock: tokio::sync::Mutex<()>,
+    /// Digest tick IDs whose `instead` wake may be persisted before their item is created,
+    /// claimed in `doc.notifier.digest`, and added to `Queue`. `Waker` waits to dispatch any
+    /// gathering holding one of these IDs until registration succeeds (or settles without one).
+    pub(crate) pending: Mutex<HashSet<String>>,
 }
 
 impl Waker {
+    fn pending(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn defer_hold(&self, id: &str) {
+        self.pending().insert(id.to_owned());
+    }
+
+    pub(crate) fn finish_hold(&self, id: &str) {
+        if self.pending().remove(id) {
+            self.stir.notify_one();
+        }
+    }
+
+    fn has_pending_hold(&self, events: &[String]) -> bool {
+        let pending = self.pending();
+        events.iter().any(|id| pending.contains(id))
+    }
+
     /// Take one event, by the rules as they are now. `item`: the owner has it as an item,
     /// which with `waits` may wait for the deputy. Where it is to, this says until when, and
     /// says so again of an event that was taken before.
@@ -812,6 +835,9 @@ impl Waker {
         let (record, _) = load(hub).await?;
         let now = hub.clock().now();
         for g in &record.open {
+            if self.has_pending_hold(&g.held) {
+                continue;
+            }
             if g.post == Post::Sending || (g.post == Post::Waits && g.due() <= now) {
                 self.send(&g.note).await?;
             }
@@ -840,18 +866,23 @@ impl Waker {
                 .await?;
             }
         }
-        let waits = record.open.iter().filter(|g| g.post == Post::Waits);
+        let waits = record
+            .open
+            .iter()
+            .filter(|g| g.post == Post::Waits && !self.has_pending_hold(&g.held));
         Ok(waits.map(Gathering::due).min())
     }
 
     /// Fix what the note `id` says, send it, and record that.
     async fn send(&self, id: &str) -> hub::Result<()> {
-        drop(self.hold_lock.lock().await);
+        let _guard = self.hold_lock.lock().await;
         let hub = self.hub.as_ref();
         let mut fixed = None;
         change(hub, |record| {
             let g = record.open.iter_mut().find(|g| g.note == id);
-            let Some(g) = g.filter(|g| matches!(g.post, Post::Waits | Post::Sending)) else {
+            let Some(g) = g.filter(|g| {
+                matches!(g.post, Post::Waits | Post::Sending) && !self.has_pending_hold(&g.held)
+            }) else {
                 fixed = None;
                 return false;
             };
@@ -861,6 +892,7 @@ impl Waker {
             first
         })
         .await?;
+        drop(_guard);
         let Some(g) = fixed else {
             return Ok(());
         };
