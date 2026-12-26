@@ -731,7 +731,11 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
     assert!(why.contains("both.txt already exists"), "{why}");
     assert_eq!(std::fs::read_to_string(&both).unwrap(), "mine\n");
-    assert!(added.exists() && !e.dir.join("undo").exists());
+    assert!(added.exists());
+    let undo = e.dir.join("undo");
+    assert!(!undo.exists());
+    assert!(!undo.join(aside::name_of(b"both.txt")).exists());
+    assert!(!undo.join(aside::name_of(b"added.txt")).exists());
     let mut rec = e.record();
     let merging = rec.merging.as_mut().unwrap();
     assert!(merging.restoring.is_some());
@@ -2507,4 +2511,535 @@ fn a_pin_staged_over_a_merged_one_is_a_change_to_the_ready_check() {
         .unwrap();
     let why = e.ready().unwrap_err();
     assert!(why.contains("1 uncommitted change"), "{why}");
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Concurrent edit injected before `checkout-index`, at `write-tree` (after building
+    // the labeled tree), and at `ls-tree` (right after `git merge`), both resolved and edited
+    // while keeping markers.
+    for (hook, edit) in [
+        ("checkout-index", "printf 'mine\\n' > 'FILE'\n"),
+        ("write-tree", "printf 'mine\\n' > 'FILE'\n"),
+        ("ls-tree", "printf 'mine\\n' > 'FILE'\n"),
+        (
+            "ls-tree",
+            "printf 'note\\n' > 'FILE.tmp' && cat 'FILE' >> 'FILE.tmp' && mv 'FILE.tmp' 'FILE'\n",
+        ),
+    ] {
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        let script = edit.replace("FILE", &target.display().to_string());
+        e.at(hook, &script);
+        let err = e
+            .trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap_err()
+            .to_string();
+        let end = "it was not undone: both.txt";
+        assert!(err.ends_with(end), "{hook}: {err}");
+        assert!(e.root.join(format!("at-{hook}.run")).exists());
+        let saved = std::fs::read_to_string(&target).unwrap();
+        if edit.contains("mine") {
+            assert_eq!(saved, "mine\n", "{hook}");
+        } else {
+            assert!(saved.starts_with("note\n"), "{hook}: {saved}");
+            let sep = format!("======= {base}");
+            assert!(!saved.contains(&sep), "{hook}: {saved}");
+        }
+        assert!(e.record().merging.is_some());
+        // Recovery drop_merge refuses to overwrite the concurrent edit too.
+        let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(why.ends_with(end), "{hook}: {why}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), saved);
+    }
+
+    // 2. Two conflicted files: editing `b.txt` preserves it even after `a.txt` is labeled.
+    {
+        let e = env();
+        commit(&e.git, &e.src(), "a.txt", "ours-a\n", "ours a");
+        commit(&e.git, &e.src(), "b.txt", "ours-b\n", "ours b");
+        commit(&e.git, &e.seed, "a.txt", "theirs-a\n", "theirs a");
+        commit(&e.git, &e.seed, "b.txt", "theirs-b\n", "theirs b");
+        let base = e.land(&[]);
+        let b_path = e.src().join("b.txt");
+        e.at(
+            "write-tree",
+            &format!("printf 'mine-b\\n' > '{}'\n", b_path.display()),
+        );
+        let err = e
+            .trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap_err()
+            .to_string();
+        assert!(err.ends_with("it was not undone: b.txt"), "{err}");
+        assert_eq!(std::fs::read_to_string(&b_path).unwrap(), "mine-b\n");
+    }
+
+    // 3. Smudge/clean filter: concurrent edit is detected and preserved too.
+    {
+        let e = env();
+        for (name, tr) in [("smudge", "tr '<>' '()'"), ("clean", "tr '()' '<>'")] {
+            let name = format!("filter.signs.{name}");
+            e.git.run(&e.src(), ["config", &name, tr]).unwrap();
+        }
+        commit(
+            &e.git,
+            &e.src(),
+            ".gitattributes",
+            "both.txt filter=signs conflict-marker-size=10\n",
+            "attributes",
+        );
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        e.at(
+            "checkout-index",
+            &format!("printf 'mine-filtered\\n' > '{}'\n", target.display()),
+        );
+        let err = e
+            .trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap_err()
+            .to_string();
+        assert!(err.ends_with("it was not undone: both.txt"), "{err}");
+        let got = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(got, "mine-filtered\n");
+    }
+
+    // 4. CRLF conversion on `text eol=lf`: detected and preserved through undo and drop_merge
+    // even though `git add` would normalize CRLF back to AUTO_MERGE.
+    {
+        let e = env();
+        commit(
+            &e.git,
+            &e.src(),
+            ".gitattributes",
+            "both.txt text eol=lf\n",
+            "attributes",
+        );
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        e.at(
+            "checkout-index",
+            &format!(
+                "awk '{{printf \"%s\\r\\n\", $0}}' '{p}' > '{p}.crlf' && mv '{p}.crlf' '{p}'\n",
+                p = target.display()
+            ),
+        );
+        let err = e
+            .trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap_err()
+            .to_string();
+        let end = "it was not undone: both.txt";
+        assert!(err.ends_with(end), "{err}");
+        let bytes = std::fs::read(&target).unwrap();
+        assert!(bytes.windows(2).any(|w| w == b"\r\n"));
+        let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(why.ends_with(end), "{why}");
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        // Restoring exact HEAD bytes and mode lets subsequent drop_merge undo cleanly.
+        std::fs::write(&target, b"ours\n").unwrap();
+        e.trees.drop_merge(&e.dir).unwrap();
+        assert_eq!(e.record().merging, None);
+        assert!(!e.git_dir().join("MERGE_HEAD").exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"ours\n");
+    }
+
+    // 5. `chmod +x` on a 100644 conflicted file is detected and preserved through undo and
+    // subsequent `drop_merge`, while restoring exact HEAD bytes and mode allows clean undo.
+    {
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        e.at(
+            "checkout-index",
+            &format!("chmod +x '{}'\n", target.display()),
+        );
+        let err = e
+            .trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap_err()
+            .to_string();
+        let end = "it was not undone: both.txt";
+        assert!(err.ends_with(end), "{err}");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0);
+        let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(why.ends_with(end), "{why}");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0);
+        // Restoring exact HEAD bytes and 0644 mode allows drop_merge to undo cleanly.
+        std::fs::write(&target, b"ours\n").unwrap();
+        let plain = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(&target, plain).unwrap();
+        e.trees.drop_merge(&e.dir).unwrap();
+        assert_eq!(e.record().merging, None);
+    }
+
+    // 6. Concurrent revert to exact HEAD bytes at `write-tree` cleanly undoes the merge,
+    // while CRLF of HEAD (`ours\r\n` on `text eol=lf`) is preserved.
+    {
+        let e = env();
+        commit(
+            &e.git,
+            &e.src(),
+            ".gitattributes",
+            "both.txt text eol=lf\n",
+            "attributes",
+        );
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        e.at(
+            "write-tree",
+            &format!("printf 'ours\\n' > '{}'\n", target.display()),
+        );
+        let merged = e.trees.merge_main(&e.dir, &base, MergeFor::SentBack);
+        let merged = merged.unwrap();
+        assert!(
+            matches!(&merged, Merged::No(why) if why.contains("both.txt")),
+            "{merged:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"ours\n");
+        assert_eq!(e.record().merging, None);
+        assert!(!e.git_dir().join("MERGE_HEAD").exists());
+
+        e.at(
+            "write-tree",
+            &format!("printf 'ours\\r\\n' > '{}'\n", target.display()),
+        );
+        let err = e
+            .trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap_err()
+            .to_string();
+        assert!(err.ends_with("it was not undone: both.txt"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"ours\r\n");
+    }
+
+    // 7. Interrupted labeling with CRLF edit (either in the held copy or recreated in the
+    // checkout slot while the held copy stays untouched) is preserved across uninterrupted
+    // recovery and a crash between `give_back` and `write_work`.
+    for mode in [0u8, 1, 2] {
+        let e = env();
+        commit(
+            &e.git,
+            &e.src(),
+            ".gitattributes",
+            "both.txt text eol=lf\n",
+            "attributes",
+        );
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        let target_hook = target.clone();
+        let held_copy = e.dir.join(aside::HELD).join(aside::name_of(b"both.txt"));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with_swap_hook(
+                move |pt| {
+                    if mode != 2 && pt == SwapPoint::BeforeMove(b"both.txt") {
+                        let text = std::fs::read_to_string(&target_hook).unwrap();
+                        let crlf = text.replace('\n', "\r\n");
+                        std::fs::write(&target_hook, crlf).unwrap();
+                    } else if pt == SwapPoint::AfterMove(b"both.txt") {
+                        if mode == 2 {
+                            let text = std::fs::read_to_string(&held_copy).unwrap();
+                            let crlf = text.replace('\n', "\r\n");
+                            std::fs::write(&target_hook, crlf).unwrap();
+                        }
+                        panic!("simulated stop after move-aside");
+                    }
+                },
+                || {
+                    let _ = e.trees.merge_main(&e.dir, &base, MergeFor::SentBack);
+                },
+            );
+        }));
+        if mode == 1 {
+            // Simulate stopping after `give_back` unlinked `undo` and before `write_work`.
+            let restoring = e.record().merging.unwrap().restoring;
+            let src = e.src();
+            let aside = Aside::new(&src, &e.dir, restoring).unwrap();
+            let touched = BTreeSet::from([b"both.txt".to_vec()]);
+            aside.give_back(&touched, &mut BTreeSet::new()).unwrap();
+            assert!(!e.dir.join(aside::HELD).exists());
+            let m = e.record().merging.unwrap();
+            assert!(m.restoring.is_some() && m.dirty.is_empty());
+        }
+        let end = "it was not undone: both.txt";
+        let err1 = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(err1.ends_with(end), "mode {mode}: {err1}");
+        let bytes = std::fs::read(&target).unwrap();
+        assert!(bytes.windows(2).any(|w| w == b"\r\n"), "mode {mode}");
+        let err2 = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(err2.ends_with(end), "mode {mode}: {err2}");
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        // Restoring exact HEAD allows clean recovery.
+        std::fs::write(&target, b"ours\n").unwrap();
+        e.trees.drop_merge(&e.dir).unwrap();
+        assert_eq!(e.record().merging, None);
+    }
+
+    // 8. Exact HEAD recovery renders HEAD with HEAD's own `.gitattributes`, not the
+    // checkout's merged `.gitattributes` (HEAD `text eol=lf`, main `text eol=crlf`).
+    {
+        let e = env();
+        commit(
+            &e.git,
+            &e.seed,
+            ".gitattributes",
+            "both.txt text eol=lf\n",
+            "base attributes",
+        );
+        let base0 = e.land(&[]);
+        let fetch = ["fetch", "--quiet", "origin", "main"];
+        e.git.run(&e.src(), fetch).unwrap();
+        let ff = ["merge", "--ff-only", &base0];
+        e.git.run(&e.src(), ff).unwrap();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(
+            &e.git,
+            &e.seed,
+            ".gitattributes",
+            "both.txt text eol=crlf\n",
+            "main attributes",
+        );
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        e.at(
+            "write-tree",
+            &format!("printf 'ours\\r\\n' > '{}'\n", target.display()),
+        );
+        let err = e
+            .trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap_err()
+            .to_string();
+        assert!(err.ends_with("it was not undone: both.txt"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"ours\r\n");
+        // Restoring exact pre-merge HEAD LF bytes succeeds despite checkout's `eol=crlf`.
+        std::fs::write(&target, b"ours\n").unwrap();
+        e.trees.drop_merge(&e.dir).unwrap();
+        assert_eq!(e.record().merging, None);
+        assert_eq!(std::fs::read(&target).unwrap(), b"ours\n");
+    }
+
+    // 9. Active writer held open across both labeling refusal and `drop_merge` recovery:
+    // neither labeling nor `Aside::give_back` unlinks `<dir>/undo/<name>` while the writer
+    // stays open, so writes made after `drop_merge` still land on disk.
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Seek as _, Write as _};
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        let holder = Arc::new(std::sync::Mutex::new(None::<std::fs::File>));
+        let holder_hook = Arc::clone(&holder);
+        let target_hook = target.clone();
+        let err = run_with_swap_hook(
+            move |pt| {
+                if pt == SwapPoint::BeforeMove(b"both.txt") {
+                    let f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&target_hook)
+                        .unwrap();
+                    *holder_hook.lock().unwrap() = Some(f);
+                }
+            },
+            || {
+                e.trees
+                    .merge_main(&e.dir, &base, MergeFor::SentBack)
+                    .unwrap_err()
+                    .to_string()
+            },
+        );
+        let held = e.dir.join(aside::HELD).join(aside::name_of(b"both.txt"));
+        let want = held.display().to_string();
+        assert!(err.contains(&want), "{err}");
+        // Run `drop_merge` BEFORE the open writer writes: `give_back` must still keep `held`.
+        let err_rec = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(err_rec.contains(&want), "{err_rec}");
+        assert!(held.exists());
+        let mut writer = holder.lock().unwrap().take().unwrap();
+        writer.set_len(0).unwrap();
+        writer.seek(std::io::SeekFrom::Start(0)).unwrap();
+        writer.write_all(b"after-drop-merge\n").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        assert_eq!(std::fs::read(&held).unwrap(), b"after-drop-merge\n");
+        let err_after = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(err_after.contains(&want), "{err_after}");
+        assert_eq!(std::fs::read(&held).unwrap(), b"after-drop-merge\n");
+    }
+
+    // 10. Non-lease fallback end-to-end through `merge_main` and `drop_merge`:
+    // Clean undo retains archives and still reconciles interrupted duplicate links.
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Seek as _, Write as _};
+        // (a) Clean undo retains every archived original.
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let merged = aside::run_without_lease(|| {
+            e.trees
+                .merge_main(&e.dir, &base, MergeFor::SentBack)
+                .unwrap()
+        });
+        assert_eq!(merged, Merged::Yes);
+        let archived = e.record().archived;
+        assert!(!archived.is_empty());
+        aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
+        assert_eq!(e.record().merging, None);
+        for (name, entry) in archived {
+            assert_eq!(e.record().archived.get(&name), Some(&entry));
+            assert!(e.dir.join(aside::ARCHIVES).join(name).is_file());
+        }
+
+        // (b) Recover an interrupted archive from the old layout. Moving its archive
+        // name to scratch preserves the inode and lets recovery retire the duplicate.
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let merged = aside::run_without_lease(|| {
+            e.trees
+                .merge_main(&e.dir, &base, MergeFor::SentBack)
+                .unwrap()
+        });
+        assert_eq!(merged, Merged::Yes);
+        let mut rec = e.record();
+        let (arch_name, arch_entry) = rec.archived.iter().next().unwrap();
+        let arch_path = e.dir.join(aside::ARCHIVES).join(arch_name);
+        let undo = e.dir.join(aside::HELD);
+        std::fs::create_dir(&undo).unwrap();
+        let legacy_archive = undo.join(arch_name);
+        std::fs::rename(&arch_path, &legacy_archive).unwrap();
+        let held_path = undo.join(aside::name_of(b"both.txt"));
+        std::fs::hard_link(&legacy_archive, &held_path).unwrap();
+        let mut restoring = Prints::new();
+        restoring.insert(path_key(b"both.txt"), arch_entry.print.clone());
+        rec.merging.as_mut().unwrap().restoring = Some(restoring);
+        write_work(&e.dir, &rec).unwrap();
+        aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
+        assert_eq!(e.record().merging, None);
+        assert!(e.record().archived.contains_key(arch_name));
+        assert!(arch_path.is_file());
+        assert!(!undo.exists());
+
+        // (c) An original open across recovery remains reachable for a later write.
+        let e = env();
+        commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+        commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+        let base = e.land(&[]);
+        let target = e.src().join("both.txt");
+        let holder = Arc::new(std::sync::Mutex::new(None::<std::fs::File>));
+        let holder_hook = Arc::clone(&holder);
+        let target_hook = target.clone();
+        let merged = aside::run_without_lease(|| {
+            run_with_swap_hook(
+                move |pt| {
+                    if pt == SwapPoint::BeforeMove(b"both.txt") {
+                        let f = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&target_hook)
+                            .unwrap();
+                        *holder_hook.lock().unwrap() = Some(f);
+                    }
+                },
+                || {
+                    e.trees
+                        .merge_main(&e.dir, &base, MergeFor::SentBack)
+                        .unwrap()
+                },
+            )
+        });
+        assert_eq!(merged, Merged::Yes);
+        let archived = e.record().archived;
+        assert_eq!(archived.len(), 1);
+        let (arch_name, _) = archived.iter().next().unwrap();
+        let arch_path = e.dir.join(aside::ARCHIVES).join(arch_name);
+        let mut writer = holder.lock().unwrap().take().unwrap();
+        aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
+        assert!(e.record().archived.contains_key(arch_name));
+        writer.set_len(0).unwrap();
+        writer.seek(std::io::SeekFrom::Start(0)).unwrap();
+        writer.write_all(b"late-fallback-edit\n").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        assert_eq!(std::fs::read(&arch_path).unwrap(), b"late-fallback-edit\n");
+        // A fresh commit checks the archive before moving HEAD or owing a commit.
+        let head_before = e.head();
+        std::fs::write(&target, b"resolved\n").unwrap();
+        let err = aside::run_without_lease(|| e.turn_end().unwrap_err());
+        let msg = format!("{err:?}");
+        assert!(msg.contains(&arch_path.display().to_string()), "{msg}");
+        assert_eq!(e.head(), head_before);
+        let after = e.record();
+        assert!(after.committing.is_none() && after.pending.is_none());
+        assert!(after.archived.contains_key(arch_name));
+    }
+}
+
+#[cfg(all(feature = "integration", target_os = "linux"))]
+#[test]
+fn a_journaled_commit_retry_stops_if_a_retained_conflict_original_changed() {
+    let e = env();
+    commit(&e.git, &e.src(), "both.txt", "ours\n", "ours");
+    commit(&e.git, &e.seed, "both.txt", "theirs\n", "theirs");
+    let base = e.land(&[]);
+    aside::run_without_lease(|| {
+        assert_eq!(
+            e.trees
+                .merge_main(&e.dir, &base, MergeFor::SentBack)
+                .unwrap(),
+            Merged::Yes
+        );
+        e.write("both.txt", "my resolution of the conflicting versions\n");
+        let parent = e.head();
+        e.stopped_at(Until::Journal);
+        let before = e.record();
+        assert!(before.committing.is_some());
+        assert_eq!(e.head(), parent);
+        let name = before.archived.keys().next().unwrap();
+        let archive = e.dir.join(aside::ARCHIVES).join(name);
+        std::fs::write(&archive, b"late edit to the original\n").unwrap();
+
+        let err = e
+            .trees
+            .work_turn_end(&e.dir, &e.file, &rules())
+            .now()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("modified archived originals"), "{err}");
+        assert!(err.contains(&archive.display().to_string()), "{err}");
+        assert_eq!(e.head(), parent);
+        let after = e.record();
+        assert_eq!(after.committing, before.committing);
+        assert_eq!(after.pending, before.pending);
+        assert_eq!(after.archived, before.archived);
+        assert_eq!(
+            std::fs::read(&archive).unwrap(),
+            b"late edit to the original\n"
+        );
+    });
 }
