@@ -35,3 +35,8 @@ toml = "0.8"
 
 [dev-dependencies]
 futures = "0.3"
+
+[[test]]
+name = "integration"
+path = "integration/integration.rs"
+required-features = ["integration"]
