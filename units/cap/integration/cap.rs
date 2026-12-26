@@ -259,6 +259,8 @@ fn status_passes_through() {
         for (script, want) in [
             ("exit 0", 0),
             ("exit 7", 7),
+            ("exit 137", STATUS_KILL),
+            ("kill -KILL $$", STATUS_KILL),
             ("kill -USR1 $$", 128 + libc_sigusr1()),
         ] {
             let o = quiet(spec, &sh(script), m).spawn().unwrap().wait().unwrap();
@@ -378,7 +380,7 @@ fn stopper_ends_the_tree() {
     }
 }
 
-/// A TERM forwarded before the scope's inner shell wrote `started` ends the run; it
+/// A TERM forwarded before the scope's reporter wrote `started` ends the run; it
 /// is not a reason to fall back to `Method::Rlimit` and rerun the command the user
 /// just interrupted (hgl-ai#1140). A stand-in `systemd-run` on the helper's `PATH`
 /// never writes the report; its marker file says the cap has spawned it.

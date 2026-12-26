@@ -5,7 +5,7 @@ use std::{
     io,
     os::{fd::AsFd, unix::process::ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{Command, ExitCode, ExitStatus, Stdio},
 };
 
 pub const ARG: &str = "--tester-exec-packed";
@@ -239,7 +239,7 @@ impl Boundary {
     }
 }
 
-fn execute() -> io::Result<u8> {
+fn execute() -> io::Result<ExitStatus> {
     use std::io::{Read, Write};
     // This helper only runs once cap has installed its signal handlers.
     // Wait for the owner to authorize the pack before launching any child.
@@ -309,22 +309,29 @@ fn execute() -> io::Result<u8> {
             if command[0] == "tar" {
                 return Err(io::Error::other("could not unpack tests"));
             }
-            return Ok(status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
-                as u8);
+            return Ok(status);
         }
         if command[0] == "tar" {
             boundary.check_links()?;
         }
     }
-    Ok(0)
+    Ok(ExitStatus::from_raw(0))
 }
 
 pub fn run() -> ExitCode {
     match execute() {
-        Ok(code) => {
+        Ok(status) => {
+            let code = status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
             eprintln!("{EXIT}{code}");
+            // Cap needs the real wait signal for its Linux peak fallback.
+            // Write the packed exit evidence before propagating it.
+            #[cfg(target_os = "linux")]
+            if status.signal() == Some(libc::SIGKILL) {
+                // SAFETY: raise targets only this launcher.
+                unsafe { libc::raise(libc::SIGKILL) };
+            }
             ExitCode::from(code)
         }
         Err(e) => {

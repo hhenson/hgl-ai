@@ -339,6 +339,9 @@ fn run_health(args: HealthArgs) -> ExitCode {
 
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if raw.first().is_some_and(|arg| arg == hgl_ai_cap::INNER) {
+        return ExitCode::from(hgl_ai_cap::scope_reporter(&raw[1..]) as u8);
+    }
     if let Some(health_args) = extract_health_args(&raw) {
         let args = match HealthArgs::try_parse_from(health_args) {
             Ok(args) => args,
