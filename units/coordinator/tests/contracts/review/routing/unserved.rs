@@ -6,14 +6,6 @@ use super::*;
 
 const IMPL: &str = "doc.bridge.seat.worker.impl.demo.12";
 
-/// A task whose worker is bound and has no pull request yet. The hub's own
-/// EVT places lie after those of the setup.
-async fn coding() -> (Player, UnitToml, Ctx) {
-    let (p, unit, ctx) = setup_unopened(19, true, None, Some(writer(3))).await;
-    upgrade(&p, 20);
-    (p, unit, ctx)
-}
-
 /// The worker's Ready, stored on the hub and folded.
 pub(super) async fn sent(p: &Player, ctx: &Ctx, id: &str) -> Message {
     let mut m = ready(0, HEAD, None);
@@ -463,26 +455,7 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
         assert_eq!(handed(&p).len(), 1, "{change}");
         assert!(all(&p, "note.escalate").is_empty(), "{change}");
-        revise(&p, "rules", "doc.rules.rules", |r| {
-            let list = r["seat"].as_array_mut().unwrap();
-            let seat = |name: &str| {
-                json!({
-                    "name": name,
-                    "role": "controller",
-                    "account": "claude-a",
-                    "model": "claude-opus-5-5"
-                })
-            };
-            match change {
-                "removed" => list.retain(|s| s["role"] != "controller"),
-                "two" => list.push(seat("controller-2")),
-                _ => {
-                    list.retain(|s| s["role"] != "controller");
-                    list.push(seat("controller-2"));
-                }
-            }
-        })
-        .await;
+        revise(&p, "rules", "doc.rules.rules", |r| change_controllers(r, change)).await;
         play(&ctx, &m).await;
         play(&ctx, &m).await;
         assert_eq!(handed(&p).len(), 1, "{change}");
@@ -492,19 +465,7 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
 
     for seats in [0usize, 2] {
         let (mut p, unit, ctx) = coding().await;
-        revise(&p, "rules", "doc.rules.rules", |r| {
-            let list = r["seat"].as_array_mut().unwrap();
-            list.retain(|s| s["role"] != "controller");
-            for n in 0..seats {
-                list.push(json!({
-                    "name": format!("controller-{n}"),
-                    "role": "controller",
-                    "account": "claude-a",
-                    "model": "claude-opus-5-5"
-                }));
-            }
-        })
-        .await;
+        revise(&p, "rules", "doc.rules.rules", |r| set_controllers(r, seats)).await;
         let ready = sent(&p, &ctx, "ready-1").await;
         play(&ctx, &refused(&p, &ready, "operator")).await;
         let said = handed(&p);
