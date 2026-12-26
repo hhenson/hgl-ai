@@ -753,7 +753,10 @@ mod tests {
         for parent in [&writable, &sub, &scratch] {
             let res = snapshot_host_file(&live, parent, true, HOST_FILE_MAX, check);
             let err = res.err().unwrap().to_string();
-            assert_eq!(err, "host file snapshot directory overlaps a writable directory");
+            assert_eq!(
+                err,
+                "host file snapshot directory overlaps a writable directory"
+            );
         }
         assert!(fs::read_dir(&sub).unwrap().next().is_none());
         assert!(fs::read_dir(&scratch).unwrap().next().is_none());
