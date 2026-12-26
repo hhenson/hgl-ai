@@ -319,6 +319,7 @@ async fn restart_fails_an_admitted_turn_once_without_another_command() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn final_event_ids_are_stable_across_a_rerun() {
+    let _tree = scope::shared(&contracts(), false);
     for after in [false, true] {
         let mut h = H::new(json!([])).await;
         let running = h.start().await;
@@ -841,6 +842,7 @@ async fn a_held_running_turn_finishes_before_the_drain_answer() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_retired_seat_recovers_admission_and_unpublished_ends_without_new_work() {
+    let _tree = scope::shared(&contracts(), false);
     for (decided, conflict) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut h = H::new(json!([])).await;
         let running = h.start().await;

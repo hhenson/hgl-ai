@@ -5,6 +5,7 @@
 //! the working fork and the public destination.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -415,27 +416,23 @@ impl ReleaseWorkspace {
         Ok(sha)
     }
 
-    /// Read the current `refs/release/epoch` commit SHA and parsed payload on `endpoint`, if any.
+    /// Read the current `refs/release/epoch` commit SHA and payload on `endpoint`.
+    /// A present ref with an unreadable or invalid payload returns an error.
     pub async fn read_fork_epoch(
         &self,
         endpoint: &GitEndpoint,
-    ) -> Result<Option<(String, Option<GitReleaseEpoch>)>> {
-        let Some(cur_sha) = self
+    ) -> Result<Option<(String, GitReleaseEpoch)>> {
+        let fetched = self
             .fetch_ref(
                 endpoint,
                 RELEASE_EPOCH_REF,
                 "refs/remotes/fork/release-epoch",
             )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let parsed = self
-            .read_commit_message(&cur_sha)
-            .await
-            .ok()
-            .and_then(|msg| serde_json::from_str::<GitReleaseEpoch>(msg.trim()).ok());
-        Ok(Some((cur_sha, parsed)))
+            .await?;
+        read_epoch_payload(fetched, |sha| async move {
+            self.read_commit_message(&sha).await
+        })
+        .await
     }
 
     /// Advance `refs/release/epoch` on `endpoint` to a strictly newer monotonic epoch
@@ -520,9 +517,9 @@ impl ReleaseWorkspace {
         locks: &str,
         claim_generation: u64,
         min_epoch: u64,
-        mut confirm_claim: C,
-        mut before_snapshot: S,
-        mut before_push: H,
+        confirm_claim: C,
+        before_snapshot: S,
+        before_push: H,
     ) -> Result<(String, u64)>
     where
         C: FnMut() -> CFut,
@@ -536,12 +533,59 @@ impl ReleaseWorkspace {
         let epoch_id = epoch_commit_identity();
         let epoch_time = DateTime::from_timestamp(0, 0).expect("valid unix epoch");
 
+        Self::advance_fork_epoch_inner(
+            holder,
+            locks,
+            claim_generation,
+            min_epoch,
+            confirm_claim,
+            before_snapshot,
+            before_push,
+            || self.read_fork_epoch(endpoint),
+            |payload| {
+                let tree = &tree;
+                let epoch_id = &epoch_id;
+                async move {
+                    self.commit_tree(tree, &[], &payload, epoch_id, epoch_time)
+                        .await
+                }
+            },
+            |sha, expected| async move {
+                self.push_ref(endpoint, &sha, RELEASE_EPOCH_REF, Some(&expected))
+                    .await?;
+                Ok(sha)
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn advance_fork_epoch_inner<Confirm, SnapshotHook, PushHook, Read, Commit, Push>(
+        holder: &str,
+        locks: &str,
+        claim_generation: u64,
+        min_epoch: u64,
+        mut confirm_claim: impl FnMut() -> Confirm,
+        mut before_snapshot: impl FnMut() -> SnapshotHook,
+        mut before_push: impl FnMut() -> PushHook,
+        mut read_current: impl FnMut() -> Read,
+        mut commit_epoch: impl FnMut(String) -> Commit,
+        mut push_epoch: impl FnMut(String, String) -> Push,
+    ) -> Result<(String, u64)>
+    where
+        Confirm: Future<Output = Result<()>>,
+        SnapshotHook: Future<Output = ()>,
+        PushHook: Future<Output = ()>,
+        Read: Future<Output = Result<Option<(String, GitReleaseEpoch)>>>,
+        Commit: Future<Output = Result<String>>,
+        Push: Future<Output = Result<String>>,
+    {
         for _ in 0..8 {
             confirm_claim().await?;
             before_snapshot().await;
 
-            let current = self.read_fork_epoch(endpoint).await?;
-            if let Some((_, Some(ref existing))) = current
+            let current = read_current().await?;
+            if let Some((_, ref existing)) = current
                 && existing.locks == locks
             {
                 if existing.claim_generation > claim_generation {
@@ -558,10 +602,7 @@ impl ReleaseWorkspace {
                     )));
                 }
             }
-            let current_num = current
-                .as_ref()
-                .and_then(|(_, parsed)| parsed.as_ref().map(|e| e.epoch))
-                .unwrap_or(0);
+            let current_num = current.as_ref().map_or(0, |(_, epoch)| epoch.epoch);
             let next_num = current_num.saturating_add(1).max(min_epoch.max(1));
             let payload = serde_json::to_string(&GitReleaseEpoch {
                 holder: holder.to_string(),
@@ -571,10 +612,8 @@ impl ReleaseWorkspace {
                 step: "fenced".into(),
             })
             .map_err(|_| invalid("cannot encode fork release epoch"))?;
-            let epoch_sha = self
-                .commit_tree(&tree, &[], &payload, &epoch_id, epoch_time)
-                .await?;
-            let expected_old = current.as_ref().map(|(sha, _)| sha.as_str()).unwrap_or("");
+            let epoch_sha = commit_epoch(payload).await?;
+            let expected_old = current.map(|(sha, _)| sha).unwrap_or_default();
 
             // Revalidate the transition claim (including `HGL_LOCKS` bucket identity) AFTER
             // taking the destination snapshot and BEFORE dispatching the conditional Git push,
@@ -582,11 +621,7 @@ impl ReleaseWorkspace {
             confirm_claim().await?;
             before_push().await;
 
-            if self
-                .push_ref(endpoint, &epoch_sha, RELEASE_EPOCH_REF, Some(expected_old))
-                .await
-                .is_ok()
-            {
+            if let Ok(epoch_sha) = push_epoch(epoch_sha, expected_old).await {
                 return Ok((epoch_sha, next_num));
             }
         }
@@ -610,7 +645,7 @@ impl ReleaseWorkspace {
 
         for _ in 0..4 {
             let current = self.read_fork_epoch(endpoint).await?;
-            if let Some((ref cur_sha, Some(ref existing))) = current {
+            if let Some((ref cur_sha, ref existing)) = current {
                 if existing.locks == owner.locks
                     && (existing.epoch > owner.epoch
                         || existing.claim_generation > owner.claim_generation)
@@ -822,6 +857,22 @@ fn parse_git_config_null_submodules(bytes: &[u8]) -> Result<BTreeMap<String, Str
     Ok(by_path)
 }
 
+async fn read_epoch_payload<Read>(
+    fetched: Option<String>,
+    read_message: impl FnOnce(String) -> Read,
+) -> Result<Option<(String, GitReleaseEpoch)>>
+where
+    Read: Future<Output = Result<String>>,
+{
+    let Some(sha) = fetched else {
+        return Ok(None);
+    };
+    let message = read_message(sha.clone()).await?;
+    let epoch = serde_json::from_str(message.trim())
+        .map_err(|_| invalid(format!("invalid payload for fork {RELEASE_EPOCH_REF}")))?;
+    Ok(Some((sha, epoch)))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fenced_push(
     url: &str,
@@ -863,6 +914,93 @@ async fn fenced_push(
                 )));
             }
             Err(push_err)
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fork_epoch_guard_preserves_an_existing_ref_on_read_or_decode_failure() {
+    use std::cell::Cell;
+
+    let winner = GitReleaseEpoch {
+        holder: "winner".into(),
+        epoch: 5,
+        locks: "locks-1".into(),
+        claim_generation: 5,
+        step: "fenced".into(),
+    };
+    let winner_message = serde_json::to_string(&winner).unwrap();
+    let created = GitReleaseEpoch {
+        holder: "stale".into(),
+        epoch: 1,
+        claim_generation: 4,
+        ..winner
+    };
+
+    for (initial_ref, message, expected_error) in [
+        (Some("E"), Err("git log failed"), "git log failed"),
+        (
+            Some("E"),
+            Ok("invalid JSON"),
+            "invalid payload for fork refs/release/epoch",
+        ),
+        (
+            Some("E"),
+            Ok(winner_message.as_str()),
+            "already owned by newer claim generation 5",
+        ),
+        (None, Ok(""), ""),
+    ] {
+        let fork_ref = Cell::new(initial_ref);
+        let pushes = Cell::new(0);
+        let result = ReleaseWorkspace::advance_fork_epoch_inner(
+            "stale",
+            "locks-1",
+            4,
+            1,
+            || async { Ok(()) },
+            || async {},
+            || async {},
+            || async {
+                read_epoch_payload(fork_ref.get().map(str::to_owned), |sha| async move {
+                    assert_eq!(sha, "E");
+                    message.map(str::to_owned).map_err(invalid)
+                })
+                .await
+            },
+            |payload| {
+                let created = &created;
+                async move {
+                    assert_eq!(
+                        serde_json::from_str::<GitReleaseEpoch>(&payload).unwrap(),
+                        *created
+                    );
+                    Ok("new".into())
+                }
+            },
+            |sha, expected| {
+                assert_eq!(sha, "new");
+                assert_eq!(expected, fork_ref.get().unwrap_or(""));
+                pushes.set(pushes.get() + 1);
+                fork_ref.set(Some("new"));
+                async { Ok(sha) }
+            },
+        )
+        .await;
+
+        if initial_ref.is_some() {
+            assert_eq!(fork_ref.get(), initial_ref);
+            assert_eq!(pushes.get(), 0);
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains(expected_error), "{err}");
+            if expected_error.starts_with("already owned") {
+                assert!(matches!(err, Error::LeaseLost(_)));
+            }
+        } else {
+            assert_eq!(result.unwrap(), ("new".into(), 1));
+            assert_eq!(pushes.get(), 1);
+            assert_eq!(fork_ref.get(), Some("new"));
         }
     }
 }

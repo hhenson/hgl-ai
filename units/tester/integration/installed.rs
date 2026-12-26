@@ -43,5 +43,29 @@ fn installed_program_reads_a_unit_recipe() {
     assert!(out.status.success(), "{out:?}");
     let recipe: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(recipe["unit"], "tester");
-    assert_eq!(recipe["step"][2]["name"], "parsers");
+    let steps = recipe["step"].as_array().unwrap();
+    let names: Vec<_> = steps
+        .iter()
+        .map(|step| step["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["engine", "contracts", "parsers"]);
+    assert_eq!(steps[0]["run"], "tests/hgl_ai_tester");
+
+    // The hub and integration harness now run from the separate checkout recipe.
+    let plan: toml::Value = toml::from_str(include_str!("../integration.toml")).unwrap();
+    let targets: Vec<_> = plan["pack"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|target| target.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "integration_cap",
+            "integration_hub",
+            "integration_installed",
+            "integration_engine"
+        ]
+    );
 }
