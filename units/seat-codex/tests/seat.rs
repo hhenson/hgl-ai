@@ -1448,7 +1448,9 @@ fn refused_calls_accept_broken_pipe_while_checking_exit_and_output() {
 
 /// #5692: each binding holds a private copy of `auth.json` (no symlink to `<login>/auth.json`).
 /// Renewing a Codex login while a turn runs keeps the binding readable and updates existing
-/// bindings cleanly under the per-login lock.
+/// bindings cleanly under the per-login lock, without writing into dated rollout directories,
+/// without clobbering newer binding-side refreshes on routine usage polls, and failing closed
+/// on ordinary permission errors while succeeding under real OS confinement.
 #[test]
 fn renewing_a_login_updates_bindings_while_a_turn_runs() {
     use std::io::BufRead as _;
@@ -1460,6 +1462,7 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
     let b1 = h.where_("codex-a", 1);
     let b2 = h.where_("codex-a", 2);
     let b3 = h.where_("codex-a", 3);
+    assert!(!login.join("sessions/2026/auth.json").exists());
 
     let assert_private_copy = |dir: &Path, expected: &[u8]| {
         let auth = dir.join("auth.json");
@@ -1478,35 +1481,26 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
     std::fs::remove_file(b3.join("auth.json")).unwrap();
     symlink(login.join("auth.json"), b3.join("auth.json")).unwrap();
 
+    // Routine usage poll must preserve a newer binding-side CLI refresh and never write
+    // credentials into the dated `sessions/2026` rollout directory.
+    let cli_refreshed = concat!(
+        r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"cli-newer"},"#,
+        r#""last_refresh":"2026-11-27T18:00:00Z"}"#,
+        "\n",
+    )
+    .as_bytes();
+    let b2_auth = b2.join("auth.json");
+    std::fs::write(&b2_auth, cli_refreshed).unwrap();
+    std::fs::set_permissions(&b2_auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let usage = h.call(&["usage", "--account", "codex-a", "--json"], b"");
+    assert_eq!(usage.code, 0, "{}{}", usage.stdout, usage.stderr);
+    assert_eq!(std::fs::read(b2.join("auth.json")).unwrap(), cli_refreshed);
+    assert!(!login.join("sessions/2026/auth.json").exists());
+
     let gate = b1.join("continue");
     fifo(&gate);
     let binding_file = h.binding_file(1);
-    let mut child = Command::new(binary())
-        .args([
-            "run",
-            "--account",
-            "codex-a",
-            "--serves",
-            "impl-demo#12",
-            "--binding",
-            binding_file.to_str().unwrap(),
-            "--cwd",
-            h.cwd.to_str().unwrap(),
-            "--model",
-            MODEL,
-            "--host-file",
-            h.host_file.to_str().unwrap(),
-        ])
-        .current_dir(&h.root)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", &h.root)
-        .envs(ENV)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = spawn_run(&h, &binding_file, &b1, false);
     child
         .stdin
         .take()
@@ -1534,6 +1528,7 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
     for dir in [&b1, &b2, &b3] {
         assert_private_copy(dir, renewed);
     }
+    assert!(!login.join("sessions/2026/auth.json").exists());
 
     // Unblock the running turn; it reads both the pre-renewal fd and the updated path.
     std::fs::write(&gate, "\n").unwrap();
@@ -1547,24 +1542,271 @@ fn renewing_a_login_updates_bindings_while_a_turn_runs() {
     assert_eq!(std::fs::read(b1.join("auth-before")).unwrap(), initial);
     assert_eq!(std::fs::read(b1.join("auth-after")).unwrap(), renewed);
 
-    // Health still passes after renewal (0600 auth.json and .auth.lock present).
+    // Health still passes cleanly after renewal.
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
 
-    // A confined run cannot open `<login>/auth.json` or `<login>/.auth.lock`, and still runs
-    // on the binding's private copy placed by `where`.
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         let mode = |path: &Path, m: u32| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
         };
+
+        // Incomplete propagation on a read-only binding fails `login`, warns in `health`,
+        // and recovers via retry on `usage` once permissions are restored.
+        let newer = concat!(
+            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"third-token"}}"#,
+            "\n",
+        )
+        .as_bytes();
+        std::fs::write(login.join("next-auth.json"), newer).unwrap();
+        mode(&b2, 0o500);
+        let partial = h.request("login", json!({"account": "codex-a", "by": "device"}));
+        assert_eq!(partial.code, 1, "{}{}", partial.stdout, partial.stderr);
+        assert_eq!(std::fs::read(login.join("auth.json")).unwrap(), newer);
+        assert_private_copy(&b1, newer);
+        assert_eq!(std::fs::read(b2.join("auth.json")).unwrap(), renewed);
+        let warned = h.call(&["health", "--json"], b"");
+        assert!(
+            warned.stdout.contains("login codex-a bindings"),
+            "{}",
+            warned.stdout
+        );
+        mode(&b2, 0o700);
+        let retried = h.call(&["usage", "--account", "codex-a", "--json"], b"");
+        assert_eq!(retried.code, 0, "{}{}", retried.stdout, retried.stderr);
+        assert_private_copy(&b2, newer);
+        assert!(!login.join(".auth.pending").exists());
+
+        // Ordinary mode-000 permission errors outside confinement must fail closed.
         let login_auth = login.join("auth.json");
         let login_lock = login.join(".auth.lock");
-        mode(&login_auth, 0o000);
         mode(&login_lock, 0o000);
-        let confined = h.run("codex-a", 1, MODEL, None, "do the task");
+        let bad_where = h.request(
+            "where",
+            json!({"account": "codex-a", "binding": binding(1)}),
+        );
+        assert_eq!(bad_where.code, 1, "{}", bad_where.stdout);
+        let bad_run = h.run("codex-a", 1, MODEL, None, "do the task");
+        assert_eq!(bad_run.code, 1, "{}", bad_run.stdout);
+        mode(&login_auth, 0o000);
+        let bad_both = h.run("codex-a", 1, MODEL, None, "do the task");
         mode(&login_auth, 0o600);
         mode(&login_lock, 0o600);
-        assert_eq!(confined.code, 0, "{}{}", confined.stdout, confined.stderr);
+        assert_eq!(bad_both.code, 1, "{}", bad_both.stdout);
     }
+
+    // Under real Linux Landlock confinement (granting `<binding>` and denying `<login>`),
+    // renewing the login while a turn runs succeeds and the confined turn reads the update.
+    #[cfg(target_os = "linux")]
+    if landlock_supported() {
+        let before_ll = std::fs::read(login.join("auth.json")).unwrap();
+        let after_ll = concat!(
+            r#"{"tokens":{"account_id":"acct-fixture-0001","access_token":"landlock-renewed"}}"#,
+            "\n",
+        )
+        .as_bytes();
+        let mut confined = spawn_run(&h, &binding_file, &b1, true);
+        confined
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"wait-renew")
+            .unwrap();
+        let mut out = std::io::BufReader::new(confined.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let started: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(started["line"], "started", "{line}");
+
+        std::fs::write(login.join("next-auth.json"), after_ll).unwrap();
+        let renewed = h.request("login", json!({"account": "codex-a", "by": "device"}));
+        assert_eq!(renewed.code, 0, "{}{}", renewed.stdout, renewed.stderr);
+
+        std::fs::write(&gate, "\n").unwrap();
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
+        let status = confined.wait().unwrap();
+        assert!(status.success(), "{line}{rest}");
+        let last: Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
+        assert_eq!(last["line"], "result", "{rest}");
+        assert_eq!(last["result_ok"], true, "{rest}");
+        assert_eq!(std::fs::read(b1.join("auth-before")).unwrap(), before_ll);
+        assert_eq!(std::fs::read(b1.join("auth-after")).unwrap(), after_ll);
+    }
+}
+
+fn spawn_run(
+    h: &Host,
+    binding_file: &Path,
+    binding_dir: &Path,
+    confine_landlock: bool,
+) -> std::process::Child {
+    let mut cmd = Command::new(binary());
+    cmd.args([
+        "run",
+        "--account",
+        "codex-a",
+        "--serves",
+        "impl-demo#12",
+        "--binding",
+        binding_file.to_str().unwrap(),
+        "--cwd",
+        h.cwd.to_str().unwrap(),
+        "--model",
+        MODEL,
+        "--host-file",
+        h.host_file.to_str().unwrap(),
+    ])
+    .current_dir(&h.root)
+    .env_clear()
+    .env("PATH", "/usr/bin:/bin")
+    .env("HOME", &h.root)
+    .envs(ENV)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    let _ruleset = if confine_landlock {
+        Some(apply_landlock(&mut cmd, h, binding_file, binding_dir))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = (binding_dir, confine_landlock);
+    cmd.spawn().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn landlock_supported() -> bool {
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    // SAFETY: NULL attr with size 0 queries the supported Landlock ABI version.
+    unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<u8>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION as libc::c_uint,
+        ) >= 1
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_landlock(
+    cmd: &mut Command,
+    h: &Host,
+    binding_file: &Path,
+    binding_dir: &Path,
+) -> std::os::fd::OwnedFd {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+    }
+    #[repr(C, packed)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+    const RULE_PATH_BENEATH: u32 = 1;
+    const EXEC: u64 = 1 << 0;
+    const WRITE_FILE: u64 = 1 << 1;
+    const READ_FILE: u64 = 1 << 2;
+    const READ_DIR: u64 = 1 << 3;
+    const ALL_V1: u64 = (1 << 13) - 1;
+    const READ: u64 = EXEC | READ_FILE | READ_DIR;
+
+    let attr = RulesetAttr {
+        handled_access_fs: ALL_V1,
+    };
+    // SAFETY: attr is initialized and matches Linux ABI v1 landlock_ruleset_attr.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attr,
+            std::mem::size_of::<RulesetAttr>(),
+            0,
+        )
+    };
+    assert!(
+        fd >= 0,
+        "landlock_create_ruleset: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: fd is a fresh descriptor returned by landlock_create_ruleset.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+
+    let grant = |path: &Path, access: u64| {
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(path)
+            .unwrap();
+        let rights = if file.metadata().unwrap().is_dir() {
+            access
+        } else {
+            access & (EXEC | WRITE_FILE | READ_FILE)
+        };
+        let rule = PathBeneathAttr {
+            allowed_access: rights,
+            parent_fd: file.as_raw_fd(),
+        };
+        // SAFETY: ruleset and file stay live during the syscall.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset.as_raw_fd(),
+                RULE_PATH_BENEATH,
+                &rule,
+                0,
+            )
+        };
+        assert_eq!(
+            r,
+            0,
+            "landlock_add_rule({}): {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    };
+
+    for sys in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc"] {
+        let p = Path::new(sys);
+        if p.is_dir() {
+            grant(p, READ);
+        }
+    }
+    for dev in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
+        let p = Path::new(dev);
+        if p.exists() {
+            grant(p, READ_FILE | WRITE_FILE);
+        }
+    }
+    let bin = binary().canonicalize().unwrap();
+    let cli = examples::data("codex").canonicalize().unwrap();
+    grant(&bin, READ);
+    grant(&cli, READ);
+    grant(&h.host_file, READ);
+    grant(binding_file, READ);
+    grant(&h.cwd, ALL_V1);
+    grant(binding_dir, ALL_V1);
+
+    let raw = ruleset.as_raw_fd();
+    // SAFETY: raw syscalls only in child before exec; ruleset outlives spawn().
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::syscall(libc::SYS_landlock_restrict_self, raw, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(raw);
+            Ok(())
+        });
+    }
+    ruleset
 }

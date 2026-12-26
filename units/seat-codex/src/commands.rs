@@ -401,20 +401,27 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-login"))?;
     // The bridge calls this at its own interval, for a signed-out login too.
     expire(cfg, &login);
-    if !crate::codex::auth::present(&login)
-        .map_err(|e| refuse(None, format!("reading auth.json: {e}")))?
-    {
+    if !auth::present(&login).map_err(|e| refuse(None, format!("reading auth.json: {e}")))? {
         return Err(refuse(
             Some("not-signed-in"),
             format!("the login {account} is not signed in"),
         ));
     }
+    let before = auth::read(&login.join(auth::FILE)).ok();
     let result = match runtime(crate::codex::usage::collect(cfg, &login, account))? {
         Ok(record) => Ok(serde_json::to_value(record)?),
         Err(why) => Err(refuse(None, why)),
     };
-    if let Err(e) = crate::codex::auth::sync_all(&login) {
-        tracing::warn!("syncing binding credentials: {e}");
+    let refreshed = result.is_ok()
+        && auth::read(&login.join(auth::FILE))
+            .ok()
+            .is_some_and(|after| before.as_deref() != Some(after.as_slice()));
+    if refreshed {
+        if let Err(e) = auth::sync_refreshed(&login) {
+            tracing::warn!("syncing refreshed binding credentials: {e}");
+        }
+    } else if let Err(e) = auth::retry_pending(&login) {
+        tracing::warn!("retrying pending binding credentials: {e}");
     }
     result
 }
@@ -534,6 +541,9 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let dir = session::prepare(&login, &b)
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
     debug_assert_eq!(dir, binding_dir(&login, &b));
+    if let Err(e) = auth::retry_pending(&login) {
+        tracing::warn!("retrying pending binding credentials: {e}");
+    }
     expire(cfg, &login);
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
@@ -544,6 +554,9 @@ fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let kept = cfg.keep_transcripts.time != Some(std::time::Duration::ZERO);
     let forgotten = session::forget(&login, &b, kept, chrono::Utc::now())
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+    if let Err(e) = auth::retry_pending(&login) {
+        tracing::warn!("retrying pending binding credentials: {e}");
+    }
     expire(cfg, &login);
     Ok(json!({ "forgotten": forgotten }))
 }
@@ -897,6 +910,24 @@ fn account_checks(
     // Inspect staging independently when the directory is owned and not group/other writable.
     if mode & 0o022 == 0 {
         ending_checks(dir_fd.as_fd(), account, uid, out);
+        pending_checks(dir_fd.as_fd(), account, out);
+    }
+}
+
+fn pending_checks(dir: BorrowedFd<'_>, account: &str, out: &mut Vec<Check>) {
+    let name = format!("login {account} bindings");
+    match auth::pending_at(dir) {
+        Ok(false) => {}
+        Ok(true) => out.push(Check::warn(
+            name,
+            "some bindings still hold older credentials from an incomplete login renewal",
+            "fix or forget broken bindings, then run seat-codex where, usage, or login",
+        )),
+        Err(e) => out.push(Check::warn(
+            name,
+            format!("cannot inspect .auth.pending: {e}"),
+            "check permissions on the account directory",
+        )),
     }
 }
 
@@ -1311,6 +1342,17 @@ mod tests {
             let mode600 = std::fs::Permissions::from_mode(0o600);
             std::fs::set_permissions(unread.join("auth.json"), mode600).unwrap();
         }
+
+        // Pending binding credential update warns without failing healthy logins.
+        let pending = cfg.logins.create("codex-pending").unwrap();
+        write_auth(&pending, r#"{"OPENAI_API_KEY":"fixture"}"#, 0o600);
+        std::fs::write(pending.join(".auth.pending"), "deadbeef").unwrap();
+        let got = checks(Ok(cfg.clone()));
+        assert_eq!(level_of(&got, "login codex-pending"), CheckLevel::Ok);
+        assert_eq!(
+            level_of(&got, "login codex-pending bindings"),
+            CheckLevel::Warn
+        );
     }
 
     #[test]

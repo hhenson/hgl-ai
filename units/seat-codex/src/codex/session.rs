@@ -115,6 +115,23 @@ pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Prepare a binding directory for `run`. Under OS confinement (Landlock or Seatbelt)
+/// where `<login>` itself is denied, accept the binding's pre-populated regular `auth.json`.
+/// Outside confinement, sync strictly under `<login>/.auth.lock` and fail closed on errors.
+pub fn prepare_for_run(login: &Path, b: &Binding) -> io::Result<PathBuf> {
+    let dir = checked_binding_dir(login, b)?;
+    private_dir(&dir)?;
+    if dir.join("sessions").is_symlink() || dir.join("captures").is_symlink() {
+        return Err(io::Error::other("unexpected session link"));
+    }
+    if super::auth::login_dir_confined(login) {
+        super::auth::check_confined_binding(login, &dir)?;
+    } else {
+        super::auth::sync_binding(login, &dir)?;
+    }
+    Ok(dir)
+}
+
 fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_file_name(uuid::Uuid::new_v4().to_string());
     let mut file = fs::OpenOptions::new()
