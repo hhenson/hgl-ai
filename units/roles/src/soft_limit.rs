@@ -19,7 +19,26 @@ use tokio::io::unix::AsyncFd;
 use tokio::{sync::mpsc, time::Instant};
 
 pub const HARD_SECS: u64 = 7200;
+pub const SOFT_MINS: u64 = 90;
 pub type Replies = mpsc::Receiver<Value>;
+
+/// A soft limit of cap's that the run passed.
+pub struct Passed {
+    progress: String,
+    /// Cap's hard deadline, which only its time line tells: both limits count from the
+    /// start of the command, and cap can start that long after the role spawned it.
+    hard_at: Option<Instant>,
+}
+impl Passed {
+    /// Reads a line of cap's as it arrives. None for any other than a soft line.
+    pub fn read(line: &Value) -> Option<Self> {
+        (line["cap"] == "soft").then(|| Self {
+            progress: format!("soft {} limit {} passed", line["limit"], line["soft"]),
+            hard_at: (line["limit"] == "time")
+                .then(|| Instant::now() + Duration::from_secs(HARD_SECS - SOFT_MINS * 60)),
+        })
+    }
+}
 
 // A scoped reader on the kit's input. Never block the current-thread
 // runtime on a live pipe, or leave a reader behind when the turn wins.
@@ -227,17 +246,22 @@ impl<'a> Control<'a> {
     pub async fn beside<T>(
         &mut self,
         turn: impl Future<Output = T>,
-        mut limits: mpsc::Receiver<String>,
+        mut limits: mpsc::Receiver<Passed>,
         out: &mut dyn Write,
         stop: impl FnOnce(),
     ) -> (T, Option<String>) {
+        // The earliest that it can be: the command has not started yet.
         self.hard_at = Instant::now() + Duration::from_secs(HARD_SECS);
         tokio::pin!(turn);
         loop {
             let event = tokio::select! {
                 biased;
                 done=&mut turn=>return (done,None),
-                Some(line)=limits.recv()=>self.event(&line),
+                Some(passed)=limits.recv()=>{
+                    // Never earlier: the command can write such a line too.
+                    self.hard_at=self.hard_at.max(passed.hard_at.unwrap_or(self.hard_at));
+                    self.event(&passed.progress)
+                }
                 _=tokio::time::sleep_until(self.next.unwrap_or(self.hard_at)),if self.next.is_some()=>self.event("still running after go-on"),
                 Some(answer)=self.replies.recv()=>{
                     if let Some(reason)=self.apply(&answer){
@@ -257,6 +281,45 @@ impl<'a> Control<'a> {
 mod tests {
     use super::*;
     use crate::job::example;
+    use std::{cell::Cell, pin::Pin, task::Poll};
+
+    /// Each line that the turn wrote.
+    struct Output(Vec<u8>, mpsc::UnboundedSender<Value>);
+    impl Write for Output {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.1
+                .send(serde_json::from_slice(&self.0).unwrap())
+                .unwrap();
+            self.0.clear();
+            Ok(())
+        }
+    }
+
+    fn passed(progress: String) -> Passed {
+        Passed {
+            progress,
+            hard_at: None,
+        }
+    }
+
+    /// One poll, so that a missing event fails a test and does not hang it.
+    async fn polled<F: Future>(mut run: Pin<&mut F>) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await
+    }
+
+    /// Moves the clock to `secs` after `from`.
+    async fn at(from: Instant, secs: u64) {
+        let to = from + Duration::from_secs(secs);
+        tokio::time::advance(to - Instant::now()).await;
+    }
+
+    fn answer(turn: &str, warning: &Value, decision: Value) -> Value {
+        json!({"turn":turn,"warning":warning["warning"]["id"],"reason":"as asked","decision":decision})
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_early_finish_wins_over_a_warning_and_a_late_end() {
@@ -266,7 +329,7 @@ mod tests {
         send.send(json!({"turn":j.turn_id,"reason":"stop","decision":{"action":"end"}}))
             .await
             .unwrap();
-        cross.send("over".to_string()).await.unwrap();
+        cross.send(passed("over".to_string())).await.unwrap();
         let mut lines = Vec::new();
         let mut control = Control::new(&j, replies);
         let result = control
@@ -299,20 +362,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn go_on_moves_only_the_soft_deadline_and_uses_a_fresh_warning() {
-        struct Output(Vec<u8>, mpsc::UnboundedSender<Value>);
-        impl Write for Output {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                self.1
-                    .send(serde_json::from_slice(&self.0).unwrap())
-                    .unwrap();
-                self.0.clear();
-                Ok(())
-            }
-        }
         let j = Job::parse(&example("assign")).unwrap();
         let (send, replies) = mpsc::channel(1);
         let (cross, limits) = mpsc::channel(1);
@@ -323,7 +372,7 @@ mod tests {
         let run = control.beside(done, limits, &mut output, || stop.send(()).unwrap());
         let answer = async {
             cross
-                .send(format!("password=hidden {}", "x".repeat(4500)))
+                .send(passed(format!("password=hidden {}", "x".repeat(4500))))
                 .await
                 .unwrap();
             let first = rx.recv().await.unwrap();
@@ -342,6 +391,132 @@ mod tests {
         let ((done, reason), ()) = tokio::join!(run, answer);
         done.unwrap();
         assert_eq!(reason.as_deref(), Some("stop"));
+    }
+
+    // Cap starts the command 60 seconds after the role spawned cap and began to watch: its
+    // soft line comes at 5460 and its hard limit at 7260.
+    const SOFT_AT: u64 = 60 + SOFT_MINS * 60;
+    const HARD_AT: u64 = 60 + HARD_SECS;
+
+    fn soft_line() -> Passed {
+        let soft = format!("{SOFT_MINS}m");
+        Passed::read(&json!({"cap":"soft","limit":"time","soft":soft,"text":"passed"})).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_go_on_before_the_late_hard_limit_of_cap_brings_one_more_warning() {
+        let j = Job::parse(&example("assign")).unwrap();
+        let (send, replies) = mpsc::channel(8);
+        let (cross, limits) = mpsc::channel(8);
+        let (tx, mut warnings) = mpsc::unbounded_channel();
+        let mut out = Output(vec![], tx);
+        let (exit, cap) = tokio::sync::oneshot::channel();
+        let mut control = Control::new(&j, replies);
+        let t0 = Instant::now();
+        let run = control.beside(cap, limits, &mut out, || panic!("stopped"));
+        tokio::pin!(run);
+        assert!(polled(run.as_mut()).await.is_pending());
+
+        at(t0, SOFT_AT).await;
+        cross.try_send(soft_line()).unwrap();
+        assert!(polled(run.as_mut()).await.is_pending());
+        let first = warnings.try_recv().unwrap();
+
+        at(t0, 7190).await;
+        let go_on = |secs| json!({"action":"go-on","after_secs":secs});
+        send.try_send(answer(&j.turn_id, &first, go_on(20)))
+            .unwrap();
+        assert!(polled(run.as_mut()).await.is_pending());
+        at(t0, 7209).await;
+        assert!(polled(run.as_mut()).await.is_pending());
+        assert!(warnings.try_recv().is_err());
+        at(t0, 7210).await;
+        assert!(polled(run.as_mut()).await.is_pending());
+        let second = warnings.try_recv().expect("the follow-up at 7210");
+        assert_ne!(first["warning"]["id"], second["warning"]["id"]);
+
+        // Answered already, of another turn, and a go-on that would reach the hard limit.
+        let end = json!({"action":"end"});
+        for refused in [
+            answer(&j.turn_id, &first, end.clone()),
+            answer(&j.turn_id, &first, go_on(10)),
+            answer("another", &second, end.clone()),
+            answer(&j.turn_id, &second, go_on(HARD_AT - 7210)),
+        ] {
+            send.try_send(refused).unwrap();
+        }
+        assert!(polled(run.as_mut()).await.is_pending());
+
+        at(t0, HARD_AT).await;
+        send.try_send(answer(&j.turn_id, &second, go_on(1)))
+            .unwrap();
+        send.try_send(answer(&j.turn_id, &second, end)).unwrap();
+        assert!(polled(run.as_mut()).await.is_pending());
+        at(t0, HARD_AT + 1).await;
+        assert!(polled(run.as_mut()).await.is_pending());
+        assert!(warnings.try_recv().is_err());
+        exit.send(143).unwrap();
+        assert_eq!(polled(run).await, Poll::Ready((Ok(143), None)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_end_before_the_late_hard_limit_of_cap_stops_the_run_once() {
+        // The last second of the run, and the first at which cap ends it.
+        for (secs, ends) in [(7210, true), (HARD_AT - 1, true), (HARD_AT, false)] {
+            let j = Job::parse(&example("assign")).unwrap();
+            let (send, replies) = mpsc::channel(8);
+            let (cross, limits) = mpsc::channel(8);
+            let (tx, mut warnings) = mpsc::unbounded_channel();
+            let mut out = Output(vec![], tx);
+            let (exit, cap) = tokio::sync::oneshot::channel();
+            let stops = Cell::new(0);
+            let mut control = Control::new(&j, replies);
+            let t0 = Instant::now();
+            let stop = || stops.set(stops.get() + 1);
+            let run = control.beside(cap, limits, &mut out, stop);
+            tokio::pin!(run);
+            assert!(polled(run.as_mut()).await.is_pending());
+            at(t0, SOFT_AT).await;
+            cross.try_send(soft_line()).unwrap();
+            assert!(polled(run.as_mut()).await.is_pending());
+            let warning = warnings.try_recv().unwrap();
+
+            at(t0, secs).await;
+            let end = answer(&j.turn_id, &warning, json!({"action":"end"}));
+            send.try_send(end.clone()).unwrap();
+            send.try_send(end).unwrap();
+            assert!(polled(run.as_mut()).await.is_pending());
+            assert_eq!(stops.get(), i32::from(ends), "{secs}");
+            exit.send(143).unwrap();
+            let reason = ends.then(|| "as asked".to_string());
+            assert_eq!(polled(run).await, Poll::Ready((Ok(143), reason)), "{secs}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_time_line_of_cap_moves_the_hard_limit_and_only_later() {
+        let j = Job::parse(&example("assign")).unwrap();
+        let line = |limit| Passed::read(&json!({"cap":"soft","limit":limit,"soft":"1"})).unwrap();
+        assert!(Passed::read(&json!({"cap":"result"})).is_none());
+        for (secs, limit, hard) in [
+            (0, "time", HARD_SECS),
+            (SOFT_AT, "memory", HARD_SECS),
+            (SOFT_AT, "time", HARD_AT),
+        ] {
+            let (cross, limits) = mpsc::channel(1);
+            let mut control = Control::new(&j, mpsc::channel(1).1);
+            let t0 = Instant::now();
+            {
+                let mut out = Vec::new();
+                let run = control.beside(std::future::pending::<()>(), limits, &mut out, || ());
+                tokio::pin!(run);
+                assert!(polled(run.as_mut()).await.is_pending());
+                at(t0, secs).await;
+                cross.try_send(line(limit)).unwrap();
+                assert!(polled(run.as_mut()).await.is_pending());
+            }
+            assert_eq!(control.hard_at - t0, Duration::from_secs(hard), "{limit}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

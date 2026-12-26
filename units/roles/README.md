@@ -11,7 +11,8 @@ deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
-from the bridge on stdin.
+from the bridge on stdin. An answer to a warning counts until cap's hard limit,
+which runs from the start of the command: cap's soft time line tells the role when that is.
 
 The role pairs each successful `tree make` with `tree free` for the same user.
 The turn request's `life`, which a task has once its issue was opened again,

@@ -168,7 +168,7 @@ fn cap(
         "--time",
         &soft_limit::HARD_SECS.to_string(),
         "--soft-time",
-        "90m",
+        &format!("{}m", soft_limit::SOFT_MINS),
         "--profile",
         profile,
     ]);
@@ -676,8 +676,8 @@ pub async fn launch(
                 }
                 return Ok(());
             };
-            if v["cap"] == "soft" {
-                let _ = tx.try_send(format!("soft {} limit {} passed", v["limit"], v["soft"]));
+            if let Some(passed) = soft_limit::Passed::read(&v) {
+                let _ = tx.try_send(passed);
             } else if v["cap"] == "result" {
                 ensure!(cap_result.is_null(), "duplicate cap result");
                 cap_result = v;
