@@ -18,6 +18,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::engine::ScheduleState;
 use crate::rules::{ScheduleDefsSnapshot, snapshot_from_rules};
@@ -426,12 +427,60 @@ fn decode_triggers(value: Value) -> hgl_ai_kit::hub::Result<Vec<TriggerRequest>>
     }
 }
 
+fn trigger_outcome_doc(id: &str) -> String {
+    format!("doc.scheduler.trigger-outcome.{:x}", Sha256::digest(id))
+}
+
+fn trigger_group_doc(state: &ScheduleState, req: &TriggerRequest) -> String {
+    format!(
+        "doc.scheduler.trigger-group.{}.{}.{}",
+        state.name, state.generation, req.at
+    )
+}
+
+pub async fn trigger_accepted(
+    hub: &dyn Hub,
+    name: &TimerName,
+    id: &str,
+) -> hgl_ai_kit::hub::Result<bool> {
+    // Completion writes the outcome before removing the request from the queue.
+    if let Some(doc) = hub.doc_get(&schedule_trigger_doc(name)).await?
+        && decode_triggers(doc.value)?.iter().any(|req| req.id == id)
+    {
+        return Ok(true);
+    }
+    Ok(hub.doc_get(&trigger_outcome_doc(id)).await?.is_some())
+}
+
+pub async fn trigger_group_taken(
+    hub: &dyn Hub,
+    state: &ScheduleState,
+    req: &TriggerRequest,
+) -> hgl_ai_kit::hub::Result<bool> {
+    Ok(hub.doc_get(&trigger_group_doc(state, req)).await?.is_some())
+}
+
+pub async fn record_trigger_group(
+    hub: &dyn Hub,
+    state: &ScheduleState,
+    req: &TriggerRequest,
+) -> hgl_ai_kit::hub::Result<()> {
+    create_marker(hub, &trigger_group_doc(state, req)).await
+}
+
+async fn create_marker(hub: &dyn Hub, key: &str) -> hgl_ai_kit::hub::Result<()> {
+    match hub.doc_create(key, serde_json::json!({})).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Queue each accepted id for the schedule, retaining earlier requests for coalescing.
 pub async fn put_trigger(
     hub: &dyn Hub,
     name: &TimerName,
     req: &TriggerRequest,
-) -> hgl_ai_kit::hub::Result<Revision> {
+) -> hgl_ai_kit::hub::Result<()> {
     req.check().map_err(HubError::Invalid)?;
     let key = schedule_trigger_doc(name);
     for _ in 0..8 {
@@ -440,10 +489,10 @@ pub async fn put_trigger(
             Some(doc) => (decode_triggers(doc.value)?, Some(doc.revision)),
             None => (Vec::new(), None),
         };
-        if let Some(rev) = revision
-            && requests.iter().any(|pending| pending.id == req.id)
+        if requests.iter().any(|pending| pending.id == req.id)
+            || hub.doc_get(&trigger_outcome_doc(&req.id)).await?.is_some()
         {
-            return Ok(rev);
+            return Ok(());
         }
         requests.push(req.clone());
         let value = encode_triggers(&requests)?;
@@ -453,7 +502,7 @@ pub async fn put_trigger(
         };
         match result {
             Err(HubError::Conflict { .. }) => continue,
-            result => return result,
+            result => return result.map(|_| ()),
         }
     }
     Err(HubError::Conflict { key, expected: 0 })
@@ -500,6 +549,7 @@ pub async fn delete_trigger_if_same(
     name: &TimerName,
     id: &str,
 ) -> hgl_ai_kit::hub::Result<()> {
+    create_marker(hub, &trigger_outcome_doc(id)).await?;
     let key = schedule_trigger_doc(name);
     for _ in 0..8 {
         let Some(doc) = hub.doc_get(&key).await? else {
@@ -605,13 +655,20 @@ mod tests {
             id: "second".into(),
             ..first.clone()
         };
-        put_trigger(&hub, &name, &first).await.unwrap();
+        let gate = memory.gate(&format!("wrote:{}", schedule_trigger_doc(&name)));
+        tokio::select! {
+            result = put_trigger(&hub, &name, &first) => panic!("unexpected queue reply: {result:?}"),
+            () = gate.reached() => {}
+        }
+        assert!(trigger_accepted(&hub, &name, &first.id).await.unwrap());
         put_trigger(&hub, &name, &second).await.unwrap();
         put_trigger(&hub, &name, &first).await.unwrap();
         assert_eq!(list_triggers(&hub).await.unwrap().len(), 2);
         delete_trigger_if_same(&hub, &name, &first.id)
             .await
             .unwrap();
+        assert!(trigger_accepted(&hub, &name, &first.id).await.unwrap());
+        put_trigger(&hub, &name, &first).await.unwrap();
         assert_eq!(list_triggers(&hub).await.unwrap(), vec![(name, second)]);
     }
 

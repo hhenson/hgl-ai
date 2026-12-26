@@ -14,8 +14,6 @@
 //! a crash between (2) and (3) republishes the exact same `id`, which JetStream
 //! deduplicates, then clears `pending_tick`.
 
-use std::collections::BTreeSet;
-
 use hgl_ai_kit::Draft;
 use hgl_ai_kit::clock::parse_stamp;
 use serde::{Deserialize, Serialize};
@@ -112,8 +110,6 @@ pub struct ScheduleState {
     /// Last manual trigger request id processed (idempotent across restarts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_trigger_id: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub taken_trigger_ids: BTreeSet<String>,
     /// Tick allocated and persisted, awaiting publish confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_tick: Option<PendingTick>,
@@ -121,7 +117,7 @@ pub struct ScheduleState {
 
 impl ScheduleState {
     pub fn took_trigger(&self, id: &str) -> bool {
-        self.last_trigger_id.as_deref() == Some(id) || self.taken_trigger_ids.contains(id)
+        self.last_trigger_id.as_deref() == Some(id)
     }
 
     /// True when the schedule has a due instant at or before `now`.
@@ -175,7 +171,6 @@ pub fn reconcile_schedule(
                 seq: 0,
                 misses: 0,
                 last_trigger_id: None,
-                taken_trigger_ids: BTreeSet::new(),
                 pending_tick: None,
             };
             (st, true)
@@ -184,6 +179,12 @@ pub fn reconcile_schedule(
             let mut changed = false;
             if st.generation == 0 {
                 st.generation = next_gen.max(1);
+                changed = true;
+            }
+            if let Some(registered_at) = desired.registered_at
+                && registered_at != st.created_at
+            {
+                st.created_at = registered_at;
                 changed = true;
             }
             if st.source != desired.source {
@@ -261,8 +262,7 @@ pub fn step_due(st: &mut ScheduleState, created: Created, now: Secs) -> DueOutco
 ///   pending, returns `None`.
 /// - Rejects stale requests whose `req.at` is unparseable or earlier than `st.created_at`.
 ///   The kit checks request expiry at intake.
-/// - Concurrent triggers delivered together coalesce
-///   into one tick.
+/// - The runner coalesces requests by their original timestamp.
 /// - A manual trigger does NOT shift `st.next`.
 pub fn step_manual_trigger(
     st: &mut ScheduleState,
@@ -280,13 +280,7 @@ pub fn step_manual_trigger(
     if st.created_at > 0 && req_at < st.created_at {
         return None;
     }
-    st.taken_trigger_ids.insert(req.id.clone());
-    if let Some(previous) = st.last_trigger_id.replace(req.id.clone()) {
-        st.taken_trigger_ids.insert(previous);
-    }
-    if st.last_manual == Some(req_at) || st.last_manual == Some(now) {
-        return None;
-    }
+    st.last_trigger_id = Some(req.id.clone());
     Some(allocate_tick(st, created, now, now, true))
 }
 

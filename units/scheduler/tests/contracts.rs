@@ -20,31 +20,24 @@ mod inputs;
 use inputs::CONTRACTS;
 
 const UNITS: [&str; 3] = ["common", "rules", "scheduler"];
-const BESIDE: [&str; 1] = ["bridge"];
+fn contract_inputs() -> (Option<OwnedDir>, Vec<PathBuf>, PathBuf) {
+    let root = contract::root();
+    let unit = root.join("units/scheduler/unit.toml");
+    let contracts = root.join("contracts");
+    if unit.is_file() && UNITS.iter().all(|name| contracts.join(name).is_dir()) {
+        return (None, UNITS.map(|name| contracts.join(name)).into(), unit);
+    }
 
-fn staged() -> OwnedDir {
     let dir = OwnedDir::new("scheduler-contracts").unwrap();
+    let root = dir.path().join("contracts");
     for (name, text) in CONTRACTS.iter() {
-        let unit = name.split('/').next().unwrap();
-        if !UNITS.contains(&unit) && !BESIDE.contains(&unit) {
-            continue;
-        }
-        let path = dir.path().join("contracts").join(name);
+        let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
-    dir
-}
-
-fn roots(staged: &Path) -> Vec<PathBuf> {
-    let root = contract::root().join("contracts");
-    let root = if UNITS.iter().all(|unit| root.join(unit).is_dir()) {
-        root
-    } else {
-        staged.join("contracts")
-    };
-    UNITS.map(|name| root.join(name)).into()
+    let unit = dir.path().join("unit.toml");
+    fs::write(&unit, include_str!("../unit.toml")).unwrap();
+    (Some(dir), UNITS.map(|name| root.join(name)).into(), unit)
 }
 
 fn example(path: &str) -> Value {
@@ -53,8 +46,7 @@ fn example(path: &str) -> Value {
 
 #[tokio::test]
 async fn service() {
-    let dir = staged();
-    let unit = dir.path().join("unit.toml");
+    let (_staged, roots, unit) = contract_inputs();
     // Seed fleet rules plus `precheck-harvest` so every ok trigger example finds its schedule.
     let mut rules_doc = example("rules/doc.rules.v2.examples/ok/fleet.json");
     rules_doc["schedules"]["precheck-harvest"] = json!({
@@ -70,7 +62,7 @@ async fn service() {
     let prepare = |player: &mut Player| {
         player.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules_doc);
     };
-    contract::service_with(&roots(dir.path()), &unit, prepare, |hub| async move {
+    contract::service_with(&roots, &unit, prepare, |hub| async move {
         hgl_ai_scheduler::start(hub).await
     })
     .await
@@ -79,9 +71,8 @@ async fn service() {
 
 #[tokio::test]
 async fn documents() {
-    let dir = staged();
-    let unit = dir.path().join("unit.toml");
-    contract::documents(&roots(dir.path()), &unit, |hub, name| async move {
+    let (_staged, roots, unit) = contract_inputs();
+    contract::documents(&roots, &unit, |hub, name| async move {
         let doc = hub
             .doc_get(&name)
             .await

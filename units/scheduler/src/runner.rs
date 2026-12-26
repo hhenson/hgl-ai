@@ -20,6 +20,7 @@ use crate::schedule::Secs;
 use crate::schema;
 use crate::store::{
     Result, StoreError, TimerStore, delete_trigger_if_same, list_triggers, read_rules_schedules,
+    record_trigger_group, trigger_group_taken,
 };
 use crate::wire::{Created, HB_EVERY, Hb, LEASE_REFRESH_EVERY, TimerName, TriggerRequest};
 
@@ -51,6 +52,12 @@ pub trait SchedulerBackend {
     async fn list_schedules(&mut self) -> Result<ScheduleDefsSnapshot>;
     async fn list_triggers(&mut self) -> Result<Vec<(TimerName, TriggerRequest)>>;
     async fn clear_trigger(&mut self, _name: &TimerName, _id: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn group_taken(&mut self, _state: &ScheduleState, _req: &TriggerRequest) -> Result<bool> {
+        Ok(false)
+    }
+    async fn record_group(&mut self, _state: &ScheduleState, _req: &TriggerRequest) -> Result<()> {
         Ok(())
     }
     async fn publish_tick(
@@ -127,6 +134,14 @@ impl SchedulerBackend for HubSchedulerBackend {
 
     async fn clear_trigger(&mut self, name: &TimerName, id: &str) -> Result<()> {
         Ok(delete_trigger_if_same(self.hub.as_ref(), name, id).await?)
+    }
+
+    async fn group_taken(&mut self, state: &ScheduleState, req: &TriggerRequest) -> Result<bool> {
+        Ok(trigger_group_taken(self.hub.as_ref(), state, req).await?)
+    }
+
+    async fn record_group(&mut self, state: &ScheduleState, req: &TriggerRequest) -> Result<()> {
+        Ok(record_trigger_group(self.hub.as_ref(), state, req).await?)
     }
 
     async fn publish_tick(
@@ -294,12 +309,12 @@ impl SchedulerEngine {
                 backend.clear_trigger(&name, &req.id).await?;
                 continue;
             };
-            let already_taken = st.took_trigger(&req.id);
-            let tick = step_manual_trigger(st, &req, created, now);
-            if !already_taken && st.took_trigger(&req.id) {
-                backend.put_state(st).await?;
+            if backend.group_taken(st, &req).await? {
+                backend.clear_trigger(&name, &req.id).await?;
+                continue;
             }
-            if let Some(tick) = tick {
+            if let Some(tick) = step_manual_trigger(st, &req, created, now) {
+                backend.put_state(st).await?;
                 let receipt = backend.publish_tick(&st.name, &tick).await?;
                 if receipt.duplicate {
                     return Err(StoreError::Invalid(format!(
@@ -310,6 +325,9 @@ impl SchedulerEngine {
                 st.pending_tick = None;
                 backend.put_state(st).await?;
                 summary.manual_ticks_published += 1;
+            }
+            if st.took_trigger(&req.id) {
+                backend.record_group(st, &req).await?;
             }
             backend.clear_trigger(&name, &req.id).await?;
         }

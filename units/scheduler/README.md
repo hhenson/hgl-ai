@@ -17,13 +17,14 @@ hgl-ai schedule trigger NAME
 - **Consumes:** `doc.rules.v2` (`schedules` rows).
 - **Private documents (rule 8):** `doc.scheduler.lease` (fenced generator lease
   and schedule vault read by `schedule list`), `doc.scheduler.schedule.<name>`
-  (per-schedule mirror and migration source), `doc.scheduler.trigger.<name>` (manual trigger queue).
+  (per-schedule mirror and migration source), `doc.scheduler.trigger.<name>`
+  (manual trigger queue), and separate outcome and coalescing records.
 
 A tick missed while the scheduler was down fires at most once if within the
 schedule's `grace` window; older slots are skipped and counted in `misses`.
 Manual triggers are requested through `req.scheduler.trigger.v1`: two triggers
-that arrive together coalesce into one manual tick, an id already taken emits
-no second tick, and the kit refuses a new request delivered after its envelope `until`. The
+for the same registration stamped in the same second coalesce into one
+manual tick, an ID already taken emits no second tick, and the kit refuses a new request delivered after its envelope `until`. The
 CLI sets that deadline 300 seconds ahead. A request taken in time can finish
 after its deadline.
 

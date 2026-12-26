@@ -12,10 +12,11 @@ use hgl_ai_kit::{
 };
 use tokio::sync::{Mutex, Notify, watch};
 
+use crate::rules::desired_from_def;
 use crate::runner::{HubSchedulerBackend, SchedulerBackend, SchedulerEngine};
 use crate::schedule::Secs;
 use crate::schema;
-use crate::store::{TimerStore, put_trigger, read_rules_schedules};
+use crate::store::{TimerStore, put_trigger, read_rules_schedules, trigger_accepted};
 use crate::wire::{
     LEASE_DOC, RULES_DOC, TRIGGER_DOC_PREFIX, TRIGGER_KIND, TriggerBody, TriggerRequest,
     normalize_instance, secs_to_stamp,
@@ -32,6 +33,18 @@ struct Shared {
     state: Mutex<Option<Active>>,
     wake: Notify,
     stop: watch::Sender<bool>,
+}
+
+impl Shared {
+    fn new(instance: String, active: Option<Active>) -> Arc<Self> {
+        let (stop, _) = watch::channel(false);
+        Arc::new(Self {
+            instance,
+            state: Mutex::new(active),
+            wake: Notify::new(),
+            stop,
+        })
+    }
 }
 
 struct SchedulerUnit {
@@ -93,70 +106,60 @@ impl Unit for SchedulerUnit {
         }
 
         let mut guard = self.shared.state.lock().await;
-        match read_rules_schedules(ctx.hub.as_ref()).await {
-            Ok(snapshot) if snapshot.valid.iter().any(|def| def.name == body.schedule) => {}
-            Ok(_) => return Reply::refused(format!("no such schedule `{}`", body.schedule)),
+        let hub = ctx.hub.as_ref();
+        let unknown = || {
+            let mut reply = Reply::accepted();
+            reply.value = Some(serde_json::json!({ "outcome": "unknown" }));
+            reply
+        };
+        match trigger_accepted(hub, &body.schedule, &req.id).await {
+            Ok(true) => return Reply::accepted().repeated(),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read trigger outcome");
+                return unknown();
+            }
+        }
+        let snapshot = match read_rules_schedules(hub).await {
+            Ok(snapshot) => snapshot,
             Err(e) => return Reply::refused(format!("reading schedules failed: {e}")),
+        };
+        let Some(def) = snapshot.valid.iter().find(|def| def.name == body.schedule) else {
+            return Reply::refused(format!("no such schedule `{}`", body.schedule));
+        };
+        if desired_from_def(def)
+            .registered_at
+            .is_some_and(|registered| req_at < registered)
+        {
+            return Reply::refused("stale: trigger predates schedule registration");
+        }
+        match put_trigger(hub, &body.schedule, &req).await {
+            Ok(_) => {}
+            Err(e @ HubError::Unreachable { .. }) => {
+                tracing::warn!(error = %e, "trigger queue write was unanswered");
+                self.shared.wake.notify_one();
+                return match trigger_accepted(hub, &body.schedule, &req.id).await {
+                    Ok(true) => Reply::accepted(),
+                    _ => unknown(),
+                };
+            }
+            Err(e) => return Reply::refused(format!("queueing trigger failed: {e}")),
         }
         if let Some(active) = guard.as_mut() {
-            let has_schedule = |a: &Active| {
-                a.backend
-                    .store()
-                    .states()
-                    .into_iter()
-                    .find(|s| s.name == body.schedule)
-            };
-            // Reconcile once if a newly added rule is not in state yet.
-            let mut st = has_schedule(active);
-            if st.is_none() {
-                match active.engine.step(&mut active.backend, now).await {
-                    Ok(summary) => {
-                        active.last_wakeup = summary.next_wakeup;
-                        st = has_schedule(active);
-                    }
-                    Err(e) if e.is_lease_lost() => {
-                        *guard = None;
-                        self.shared.wake.notify_one();
-                        return Reply::refused("scheduler lost generator lease");
-                    }
-                    Err(e) => return Reply::refused(format!("reconcile failed: {e}")),
-                }
-            }
-            let Some(st) = st else {
-                return Reply::refused(format!("no such schedule `{}`", body.schedule));
-            };
-            if st.took_trigger(&req.id) {
-                return Reply::accepted().repeated();
-            }
-            if st.created_at > 0 && req_at < st.created_at {
-                return Reply::refused("stale: trigger predates schedule registration");
-            }
-            if let Err(e) = put_trigger(ctx.hub.as_ref(), &body.schedule, &req).await {
-                return Reply::refused(format!("queueing trigger failed: {e}"));
-            }
             match active.engine.step(&mut active.backend, now).await {
-                Ok(summary) => {
-                    active.last_wakeup = summary.next_wakeup;
-                    Reply::accepted()
-                }
-                Err(e) if e.is_lease_lost() => {
-                    *guard = None;
-                    self.shared.wake.notify_one();
-                    Reply::accepted()
-                }
+                Ok(summary) => active.last_wakeup = summary.next_wakeup,
                 Err(e) => {
                     tracing::warn!(error = %e, "processing queued trigger failed");
+                    if e.is_lease_lost() {
+                        *guard = None;
+                    }
                     self.shared.wake.notify_one();
-                    Reply::accepted()
                 }
             }
         } else {
-            if let Err(e) = put_trigger(ctx.hub.as_ref(), &body.schedule, &req).await {
-                return Reply::refused(format!("queueing trigger failed: {e}"));
-            }
             self.shared.wake.notify_one();
-            Reply::accepted()
         }
+        Reply::accepted()
     }
 }
 
@@ -213,13 +216,7 @@ pub async fn start_with(hub: Arc<dyn Hub>, instance: String) -> hub::Result<(Run
         Err(e) => return Err(HubError::Invalid(e.to_string())),
     };
 
-    let (stop_tx, _) = watch::channel(false);
-    let shared = Arc::new(Shared {
-        instance,
-        state: Mutex::new(initial_active),
-        wake: Notify::new(),
-        stop: stop_tx,
-    });
+    let shared = Shared::new(instance, initial_active);
     let unit = SchedulerUnit {
         shared: shared.clone(),
     };
@@ -618,6 +615,82 @@ mod tests {
 
         running.stop().await.unwrap();
         driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delayed_standby_delivery_coalesces_and_removed_schedule_repeats_its_answer() {
+        let (memory, clock, reader, _) = seeded_hub().await;
+        let ctx = Ctx {
+            unit: "scheduler".into(),
+            hub: Arc::new(memory.connect("scheduler")),
+        };
+        let store = TimerStore::try_acquire(ctx.hub.clone(), "primary")
+            .await
+            .unwrap();
+        let active = SchedulerUnit {
+            shared: Shared::new(
+                "primary".into(),
+                Some(Active {
+                    backend: HubSchedulerBackend::new(ctx.hub.clone(), store),
+                    engine: SchedulerEngine::new("primary"),
+                    last_wakeup: None,
+                }),
+            ),
+        };
+        let standby = SchedulerUnit {
+            shared: Shared::new("standby".into(), None),
+        };
+        let request = |id: &str, seq| {
+            let (env, body) =
+                Draft::new(TRIGGER_KIND, json!({"schedule": "watch", "by": "operator"}))
+                    .id(id)
+                    .stamp("operator", &clock);
+            Message {
+                env,
+                body,
+                place: hub::Place::new("REQ", seq),
+            }
+        };
+        let first = request("first", 1);
+        let delayed = request("delayed", 2);
+        clock.advance(Duration::seconds(1));
+        assert_eq!(active.request(&ctx, &first).await.state, State::Accepted);
+        let next_second = request("next-second", 3);
+        clock.advance(Duration::seconds(1));
+        assert_eq!(standby.request(&ctx, &delayed).await.state, State::Accepted);
+        assert_eq!(
+            active.request(&ctx, &next_second).await.state,
+            State::Accepted
+        );
+
+        let watch = TimerName::new("watch").unwrap();
+        assert_eq!(schedule_get(&reader, &watch).await.unwrap().unwrap().seq, 2);
+
+        let rules = memory.connect("rules");
+        let mut doc = rules.doc_get(RULES_DOC).await.unwrap().unwrap();
+        doc.value["schedules"]
+            .as_object_mut()
+            .unwrap()
+            .remove("watch");
+        rules
+            .doc_update(RULES_DOC, doc.value, doc.revision)
+            .await
+            .unwrap();
+        {
+            let mut state = active.shared.state.lock().await;
+            let active = state.as_mut().unwrap();
+            active
+                .engine
+                .step(&mut active.backend, clock.now().timestamp())
+                .await
+                .unwrap();
+        }
+        assert!(schedule_get(&reader, &watch).await.unwrap().is_none());
+        for (unit, req) in [(&active, &first), (&standby, &delayed)] {
+            let reply = unit.request(&ctx, req).await;
+            assert_eq!(reply.state, State::Accepted);
+            assert!(reply.repeated);
+        }
     }
 
     #[tokio::test]

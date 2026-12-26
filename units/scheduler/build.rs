@@ -1,36 +1,42 @@
-//! Embed contract-test examples for release packs that contain only executables.
+//! Embed the fixtures needed by the contract tests in executable-only release packs.
 use std::{collections::BTreeMap, env, fs, path::Path};
 
-fn collect(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) {
-    for entry in fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        let kind = entry.file_type().unwrap();
-        if kind.is_dir() {
-            collect(root, &path, files);
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext == "json" || ext == "toml")
-        {
-            assert!(kind.is_file(), "{}: not a regular file", path.display());
-            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
-            files.insert(name.into(), fs::read_to_string(&path).unwrap());
-        }
-    }
-}
-
 fn main() {
-    println!("cargo:rerun-if-changed=unit.toml");
     let root = Path::new("../../contracts");
     println!("cargo:rerun-if-changed={}", root.display());
+
+    let example_dirs = [
+        "rules/doc.rules.v2.examples",
+        "scheduler/doc.scheduler.heartbeat.v1.examples",
+        "scheduler/evt.scheduler.tick.v1.examples",
+        "scheduler/req.scheduler.trigger.v1.examples",
+    ];
+    let dirs = example_dirs
+        .iter()
+        .flat_map(|dir| [format!("{dir}/ok"), format!("{dir}/bad")])
+        .chain(["common".into(), "scheduler".into()]);
     let mut files = BTreeMap::new();
-    for unit in ["bridge", "common", "rules", "scheduler"] {
-        collect(root, &root.join(unit), &mut files);
+    for dir in dirs {
+        for entry in fs::read_dir(root.join(dir)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                let path = entry.path();
+                let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+                files.insert(name.to_owned(), fs::read_to_string(&path).unwrap());
+            }
+        }
     }
+    for name in [
+        "bridge/seat-parts.v1.schema.json",
+        "rules/doc.rules.v2.schema.json",
+        "rules/hub.toml",
+    ] {
+        files.insert(name.into(), fs::read_to_string(root.join(name)).unwrap());
+    }
+
     let out = env::var_os("OUT_DIR").unwrap();
-    let out = Path::new(&out);
     fs::write(
-        out.join("contracts.json"),
+        Path::new(&out).join("contracts.json"),
         serde_json::to_vec(&files).unwrap(),
     )
     .unwrap();
