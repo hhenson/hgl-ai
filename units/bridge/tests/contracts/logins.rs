@@ -645,7 +645,10 @@ async fn per_login_files_add_renew_and_remove_while_a_turn_runs() {
         std::fs::write(&stage, text).unwrap();
         std::fs::rename(&stage, logins_dir.join(format!("{name}.toml"))).unwrap();
     };
-    let entry = format!("[login]\nruntime = 'codex'\nuser = '{}'\nlogin_dir = true\n", own());
+    let entry = format!(
+        "[login]\nruntime = 'codex'\nuser = '{}'\nlogin_dir = true\n",
+        own()
+    );
     write_login("login", &entry);
     w.h.opts.file = Some(host_file.clone());
     w.h.opts.logins.clear();
@@ -657,7 +660,11 @@ async fn per_login_files_add_renew_and_remove_while_a_turn_runs() {
     std::fs::write(w.h.opts.data_dir.join("usage.added"), added_fig.to_string()).unwrap();
     let mut legacy_fig = figures("665544332211", now);
     legacy_fig["login"] = json!("legacy");
-    std::fs::write(w.h.opts.data_dir.join("usage.legacy"), legacy_fig.to_string()).unwrap();
+    std::fs::write(
+        w.h.opts.data_dir.join("usage.legacy"),
+        legacy_fig.to_string(),
+    )
+    .unwrap();
 
     let receipt: Value = serde_json::from_slice(
         &std::fs::read(contracts().join("roles/evt.roles.receipt.v2.examples/ok/batch.json"))
@@ -677,8 +684,11 @@ async fn per_login_files_add_renew_and_remove_while_a_turn_runs() {
     w.read(1).await;
     w.bind("review", 1).await;
     let review_doc = "doc.bridge.seat.worker.review.demo.12";
-    let note = w.note("review", "r1", "note.assign", json!({"text": "review"})).await;
-    w.until(review_doc, |d| d["turn"]["prepared"].is_object()).await;
+    let note = w
+        .note("review", "r1", "note.assign", json!({"text": "review"}))
+        .await;
+    w.until(review_doc, |d| d["turn"]["prepared"].is_object())
+        .await;
 
     // While the turn runs: add a new login and renew `login` without touching host.toml.
     write_login("added", &entry);
@@ -728,16 +738,15 @@ async fn per_login_files_add_renew_and_remove_while_a_turn_runs() {
                 .any(|m| m.body["login"] == "login" && m.body["account"] == "9c5e1a3d4f66")
         })
         .await;
-    let health = w
-        .h
-        .p
-        .connect("operator")
-        .request(
-            Draft::new("req.bridge.health", json!({})),
-            w.h.p.clock.now() + chrono::Duration::seconds(60),
-        )
-        .await
-        .unwrap();
+    let health =
+        w.h.p
+            .connect("operator")
+            .request(
+                Draft::new("req.bridge.health", json!({})),
+                w.h.p.clock.now() + chrono::Duration::seconds(60),
+            )
+            .await
+            .unwrap();
     let Answer::Reply(reply) = health else {
         panic!("missing health reply");
     };

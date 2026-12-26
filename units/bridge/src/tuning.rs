@@ -308,7 +308,8 @@ impl Bridge {
             tracing::warn!("login files: {joined}");
             issues.push(joined);
         }
-        self.shown.set(self.state.tuning, logins::format_errors(&issues));
+        self.shown
+            .set(self.state.tuning, logins::format_errors(&issues));
     }
 }
 

@@ -1671,7 +1671,10 @@ async fn a_turn_goes_on_and_ends_with_its_receipt_while_logins_are_added_and_ren
         fs::write(&stage, text).unwrap();
         fs::rename(&stage, logins_dir.join(format!("{name}.toml"))).unwrap();
     };
-    let entry = format!("[login]\nruntime = 'codex'\nuser = '{}'\nlogin_dir = true\n", user());
+    let entry = format!(
+        "[login]\nruntime = 'codex'\nuser = '{}'\nlogin_dir = true\n",
+        user()
+    );
     put_login("login", &entry);
 
     let host_file = rig.dir.path().join("host.toml");
@@ -1706,11 +1709,16 @@ async fn a_turn_goes_on_and_ends_with_its_receipt_while_logins_are_added_and_ren
         ..Default::default()
     };
     let body = json!({"text":"review"});
-    let note = Draft::new("note.assign", body).id("gated-receipt").about(about);
+    let note = Draft::new("note.assign", body)
+        .id("gated-receipt")
+        .about(about);
     rig.coordinator.send_note_to(&review, note).await.unwrap();
     let turn_id = at_gate.await.unwrap();
     let turn_id = turn_id.trim().to_owned();
-    next(&mut turns, |b| b["phase"] == "started" && b["id"] == turn_id).await;
+    next(&mut turns, |b| {
+        b["phase"] == "started" && b["id"] == turn_id
+    })
+    .await;
 
     // While the turn is at its gate: add `added` and renew `login`.
     fs::write(rig.dir.path().join("fingerprint.added"), "112233445566").unwrap();

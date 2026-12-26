@@ -171,7 +171,9 @@ pub(super) fn load(data_dir: &Path) -> Loaded {
             Ok(entry) => names.push(entry.file_name()),
             Err(e) => {
                 loaded.dir_failed = true;
-                loaded.errors.push(format!("logins directory: {}", e.kind()));
+                loaded
+                    .errors
+                    .push(format!("logins directory: {}", e.kind()));
                 return loaded;
             }
         }
@@ -190,7 +192,9 @@ pub(super) fn load(data_dir: &Path) -> Loaded {
             continue;
         };
         if !account_ok(account) {
-            loaded.errors.push(format!("login file {name:?}: invalid account name"));
+            loaded
+                .errors
+                .push(format!("login file {name:?}: invalid account name"));
             continue;
         }
         let file = match open_entry(&dir_file, name) {
@@ -378,10 +382,22 @@ mod tests {
                 "[login]\nruntime = 'codex'\nuser = 'svc'\nlogin_dir = true\nextra = '{MARKER}'\n"
             ),
         );
-        write_login(tmp.path(), "broken", &format!("[login]\nruntime = '{MARKER}\n"));
-        write_login(tmp.path(), "tomb", "[login]\nremoved = true\nruntime = 'codex'\n");
+        write_login(
+            tmp.path(),
+            "broken",
+            &format!("[login]\nruntime = '{MARKER}\n"),
+        );
+        write_login(
+            tmp.path(),
+            "tomb",
+            "[login]\nremoved = true\nruntime = 'codex'\n",
+        );
         // Corrupt the previously good login file: its prior good entry stays in force.
-        write_login(tmp.path(), "good", &format!("[login]\nruntime = '{MARKER}\n"));
+        write_login(
+            tmp.path(),
+            "good",
+            &format!("[login]\nruntime = '{MARKER}\n"),
+        );
 
         let loaded = load(tmp.path());
         assert!(!loaded.dir_failed);
