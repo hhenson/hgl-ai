@@ -133,6 +133,17 @@ impl Repair {
         let (value, too_large) = match (picture.docs.get(key), &old) {
             (Some(v), _) => (Value::clone(v), FOLDED),
             // No event gives it, so a fault left it.
+            (None, Some(old)) if kind(key) == "task" => {
+                let task = Task::from_key(key).context("invalid task key")?;
+                // An earlier rebuild could have withdrawn a task without its identity.
+                ensure!(
+                    old.value["withdrawn"] != true
+                        || Task::read(&old.value).as_ref() != Some(&task),
+                    NO_EVENTS
+                );
+                let folded = marker(picture, &old.value)?;
+                (withdrawn("task", &task.value(), folded), STRAY)
+            }
             (None, Some(old)) if old.value["withdrawn"] != true => {
                 let folded = marker(picture, &old.value)?;
                 (withdrawn(kind(key), &old.value, folded), STRAY)
