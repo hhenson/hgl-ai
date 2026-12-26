@@ -319,6 +319,24 @@ mod tests {
     }
 
     #[test]
+    fn generic_commas_keep_the_second_assertion_operand_executable() {
+        for args in ["u8, u16, u32", "fn() -> u8, Result<u8, u16>, u32"] {
+            let bind = format!(
+                r#"use std::process::Command;
+                   fn f<A, B, C>() {{}}
+                   let mut c;
+                   assert_eq!(f::<{args}>(), c = Command::new("git"));"#
+            );
+            assert_eq!(paused(&bind), None, "{args}");
+            assert_eq!(
+                paused(&format!("{bind} c.spawn().unwrap();")),
+                Some(1),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
     fn a_less_than_comparison_keeps_the_next_format_argument_named() {
         let bind = r#"let mut c = Command::new("git"); println!("{} {c}", 1 < 2, c = 42);"#;
         assert_eq!(paused(bind), None);

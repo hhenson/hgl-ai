@@ -1264,8 +1264,8 @@ fn skip_closure_pipes(code: &str, open_pipe: usize, end: usize) -> Option<usize>
     None
 }
 
-/// Split `code[start..end]` on top-level commas (outside nested `()`, `[]`, `{}` and closure
-/// parameter lists `|...|`).
+/// Split expressions on commas outside delimiters, closure parameters and explicit
+/// generic arguments (`::<...>`).
 pub(crate) fn split_args(
     code: &str,
     no_comments: &str,
@@ -1276,11 +1276,19 @@ pub(crate) fn split_args(
     let mut parts = Vec::new();
     let mut cur = start;
     let mut depth = 0usize;
+    let mut angles = 0usize;
     let mut pos = start;
     while pos < end {
         match bytes[pos] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            // Only a turbofish begins type arguments in an expression. Nested
+            // types can use plain angles, and a function type can contain ->.
+            b'<' if depth == 0 && (angles != 0 || code[cur..pos].trim_end().ends_with("::")) => {
+                angles += 1;
+            }
+            b'>' if depth == 0 && angles != 0 && bytes[pos - 1] != b'-' => angles -= 1,
+            _ if angles != 0 => {}
             b'|' if depth == 0 && can_end_expr(no_comments, cur, pos) => {
                 if bytes.get(pos + 1) == Some(&b'|') {
                     pos += 2;
