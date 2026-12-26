@@ -1780,7 +1780,7 @@ async fn socket_mode_retries_quick_disconnects_with_growing_delays() {
 }
 
 #[tokio::test]
-async fn delivery_accepts_lower_revisions_from_a_recreated_bucket() {
+async fn delivery_recovers_a_recreated_bucket_while_the_backlog_is_full() {
     let (mem, _) = memory_hub();
     let slack = Arc::new(mem.connect("slack"));
     let owner = mem.connect("owner");
@@ -1789,32 +1789,58 @@ async fn delivery_accepts_lower_revisions_from_a_recreated_bucket() {
     let filter = "doc.owner.thread.>";
     let name = "doc.owner.thread.q-00000001";
     let original = owner.doc_create(name, json!("before")).await.unwrap();
-    owner
+    let old_head = owner
         .doc_update(name, json!("old"), original)
         .await
         .unwrap();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (pulled, mut pulls) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, mut delivered) = tokio::sync::mpsc::unbounded_channel();
     let drive = adapter.drive_deliveries(
         filter,
         THREAD_PREFIX,
-        || slack.doc_watch_all(THREAD_PREFIX),
+        || async {
+            let watch = slack.doc_watch_all(THREAD_PREFIX).await?;
+            let pulled = pulled.clone();
+            Ok(watch
+                .inspect(move |revision| {
+                    if let Ok(doc) = revision {
+                        pulled.send(doc.revision).unwrap();
+                    }
+                })
+                .boxed())
+        },
         async |doc| {
             sent.send(doc.clone()).unwrap();
-            Ok(())
+            if doc.value == "new" {
+                Ok(())
+            } else {
+                Err(RetryAfter(Duration::from_secs(90)).into())
+            }
         },
     );
     tokio::time::pause();
     let replace_bucket = async {
-        let old = received.recv().await.unwrap();
-        assert_eq!(old.value, "old");
+        assert_eq!(delivered.recv().await.unwrap().value, "old");
+        assert_eq!(pulls.recv().await.unwrap(), old_head);
+        let mut revision = old_head;
+        // 32 retained revisions, one handoff slot, then the blocked send.
+        for _ in 1..34 {
+            revision = owner
+                .doc_update(name, json!("queued"), revision)
+                .await
+                .unwrap();
+        }
+        for _ in 1..34 {
+            pulls.recv().await.unwrap();
+        }
         mem.remake_stream("KV_doc_owner");
         owner.doc_create(name, json!("new")).await.unwrap();
-        let new = received.recv().await.unwrap();
+        let new = delivered.recv().await.unwrap();
         assert_eq!(new.value, "new");
-        assert!(new.revision.0 < old.revision.0);
+        assert!(new.revision.0 < old_head.0);
     };
     tokio::select! {
-        // test-sleeps: exception: hang guard around deliveries before and after bucket replacement
+        // test-sleeps: exception: hang guard around recovery with a full delivery backlog
         result = timeout(GUARD, replace_bucket) => result.unwrap(),
         () = drive => panic!("the delivery driver stopped"),
     }
