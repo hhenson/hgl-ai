@@ -57,6 +57,7 @@ enum BindingGen {
     },
     Pending {
         id: String,
+        staged_tmp: String,
         target_dev: u64,
         target_ino: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -436,6 +437,10 @@ fn valid_gen_id(s: &str) -> bool {
     uuid::Uuid::parse_str(s).is_ok_and(|u| u.to_string() == s)
 }
 
+fn valid_tmp_name(s: &str) -> bool {
+    s.strip_prefix(TMP_PREFIX).is_some_and(valid_gen_id)
+}
+
 fn matching_gen<'a>(auth_gen: &'a AuthGen, digest: &str) -> Option<(&'a str, &'a str)> {
     if auth_gen.digest == digest {
         return Some((auth_gen.id.as_str(), auth_gen.digest.as_str()));
@@ -547,8 +552,15 @@ fn read_binding_gen_at(dir: BorrowedFd<'_>) -> io::Result<Option<BindingGen>> {
         .map_err(|_| io::Error::other("invalid binding auth generation"))?;
     let valid = match &parsed {
         BindingGen::Done { id } => valid_gen_id(id),
-        BindingGen::Pending { id, prev_id, .. } => {
-            valid_gen_id(id) && prev_id.as_deref().is_none_or(valid_gen_id)
+        BindingGen::Pending {
+            id,
+            staged_tmp,
+            prev_id,
+            ..
+        } => {
+            valid_gen_id(id)
+                && valid_tmp_name(staged_tmp)
+                && prev_id.as_deref().is_none_or(valid_gen_id)
         }
     };
     if !valid {
@@ -557,47 +569,84 @@ fn read_binding_gen_at(dir: BorrowedFd<'_>) -> io::Result<Option<BindingGen>> {
     Ok(Some(parsed))
 }
 
+struct ReconciledBinding {
+    applied: Option<String>,
+    needs_finalize: bool,
+    stale_tmp: Option<String>,
+}
+
 fn reconcile_binding_gen(
     dir: BorrowedFd<'_>,
     stamp: Option<&BindingGen>,
-) -> io::Result<(Option<String>, bool)> {
-    let (id, target_dev, target_ino, prev_id) = match stamp {
-        None => return Ok((None, false)),
-        Some(BindingGen::Done { id }) => return Ok((Some(id.clone()), false)),
+) -> io::Result<ReconciledBinding> {
+    let (id, staged_tmp, target_dev, target_ino, prev_id) = match stamp {
+        None => {
+            return Ok(ReconciledBinding {
+                applied: None,
+                needs_finalize: false,
+                stale_tmp: None,
+            });
+        }
+        Some(BindingGen::Done { id }) => {
+            return Ok(ReconciledBinding {
+                applied: Some(id.clone()),
+                needs_finalize: false,
+                stale_tmp: None,
+            });
+        }
         Some(BindingGen::Pending {
             id,
+            staged_tmp,
             target_dev,
             target_ino,
             prev_id,
-        }) => (id, *target_dev, *target_ino, prev_id),
+        }) => (id, staged_tmp, *target_dev, *target_ino, prev_id),
     };
-    match statat(dir, FILE, AtFlags::SYMLINK_NOFOLLOW) {
+    // POSIX `renameat(dir, staged_tmp, dir, "auth.json")` atomically removes `staged_tmp`.
+    // If `staged_tmp` still exists with its staged `(dev, ino)`, `auth.json` was never
+    // published; if `staged_tmp` is `ENOENT`, `auth.json` was published (even if the CLI
+    // later replaced `auth.json` via atomic rename to a new inode).
+    match statat(dir, staged_tmp.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => {
             #[allow(clippy::unnecessary_cast)]
-            let applied = FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile
+            let unpublished = FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile
                 && st.st_dev as u64 == target_dev
                 && st.st_ino as u64 == target_ino;
-            if applied {
-                Ok((Some(id.clone()), true))
+            if unpublished {
+                Ok(ReconciledBinding {
+                    applied: prev_id.clone(),
+                    needs_finalize: prev_id.is_some(),
+                    stale_tmp: Some(staged_tmp.clone()),
+                })
             } else {
-                Ok((prev_id.clone(), false))
+                Err(io::Error::other("invalid binding auth generation"))
             }
         }
-        Err(Errno::NOENT) => Ok((prev_id.clone(), false)),
+        Err(Errno::NOENT) => Ok(ReconciledBinding {
+            applied: Some(id.clone()),
+            needs_finalize: true,
+            stale_tmp: None,
+        }),
         Err(e) => Err(e.into()),
     }
 }
 
-fn restore_binding_gen(dir: BorrowedFd<'_>, prev: Option<StagedFile<'_>>) {
+fn restore_binding_gen(dir: BorrowedFd<'_>, prev: Option<StagedFile<'_>>) -> bool {
     match prev {
-        Some(rb) => {
-            if let Err(e) = rb.commit(BINDING_GEN) {
+        Some(rb) => match rb.commit(BINDING_GEN) {
+            Ok(()) => true,
+            Err(e) => {
                 tracing::warn!("restoring binding auth generation stamp: {e}");
+                false
             }
-        }
-        None => {
-            let _ = unlinkat(dir, BINDING_GEN, AtFlags::empty());
-        }
+        },
+        None => match unlinkat(dir, BINDING_GEN, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => true,
+            Err(e) => {
+                tracing::warn!("removing binding auth generation stamp: {e}");
+                false
+            }
+        },
     }
 }
 
@@ -672,7 +721,7 @@ struct StagedFile<'a> {
     tmp: String,
     dev: u64,
     ino: u64,
-    committed: bool,
+    unlink_on_drop: bool,
 }
 
 impl<'a> StagedFile<'a> {
@@ -686,7 +735,7 @@ impl<'a> StagedFile<'a> {
             tmp,
             dev: 0,
             ino: 0,
-            committed: false,
+            unlink_on_drop: true,
         };
         let mut file = File::from(fd);
         let meta = file.metadata()?;
@@ -698,16 +747,31 @@ impl<'a> StagedFile<'a> {
         Ok(staged)
     }
 
+    /// Keep the staged temp file on disk if dropped uncommitted once a `Pending`
+    /// stamp references its path for crash reconciliation.
+    fn disarm(&mut self) {
+        self.unlink_on_drop = false;
+    }
+
     fn commit(mut self, target: &str) -> io::Result<()> {
+        self.commit_in_place(target)
+    }
+
+    fn commit_in_place(&mut self, target: &str) -> io::Result<()> {
         renameat(self.dir, self.tmp.as_str(), self.dir, target)?;
-        self.committed = true;
+        self.unlink_on_drop = false;
         Ok(())
+    }
+
+    fn unlink(mut self) {
+        self.unlink_on_drop = false;
+        let _ = unlinkat(self.dir, self.tmp.as_str(), AtFlags::empty());
     }
 }
 
 impl Drop for StagedFile<'_> {
     fn drop(&mut self) {
-        if !self.committed {
+        if self.unlink_on_drop {
             let _ = unlinkat(self.dir, self.tmp.as_str(), AtFlags::empty());
         }
     }
@@ -892,30 +956,33 @@ fn begin_binding_update<'a>(
         Some(_) => read_binding_gen_at(dir)?,
         None => None,
     };
-    let (applied, needs_finalize) = reconcile_binding_gen(dir, existing_stamp.as_ref())?;
-    let stamp_id = target_id.filter(|&id| applied.as_deref() != Some(id));
+    let reconciled = reconcile_binding_gen(dir, existing_stamp.as_ref())?;
+    let stamp_id = target_id.filter(|&id| reconciled.applied.as_deref() != Some(id));
     let force_this = stamp_id.is_some();
     let unchanged = state == BindingAuth::Regular
         && read_private_copy(dir)
             .is_some_and(|ex| ex == bytes || (!force_this && binding_is_newer(&ex, bytes)));
 
     if unchanged {
-        let done_id = match (stamp_id, needs_finalize) {
+        let done_id = match (stamp_id, reconciled.needs_finalize) {
             (Some(id), _) => Some(id),
-            (None, true) => applied.as_deref(),
+            (None, true) => reconciled.applied.as_deref(),
             (None, false) => None,
         };
         if let Some(id) = done_id {
             let done_bytes = encode_binding_gen(&BindingGen::Done { id: id.to_owned() })?;
             StagedFile::new(dir, &done_bytes)?.commit(BINDING_GEN)?;
+            if let Some(old_tmp) = reconciled.stale_tmp {
+                let _ = unlinkat(dir, old_tmp.as_str(), AtFlags::empty());
+            }
         }
         return Ok(BindingUpdate::Done);
     }
 
     let Some(id) = stamp_id else {
         let staged_auth = StagedFile::new(dir, bytes)?;
-        let staged_done = if needs_finalize {
-            match applied.as_deref() {
+        let staged_done = if reconciled.needs_finalize {
+            match reconciled.applied.as_deref() {
                 Some(done_id) => {
                     let b = encode_binding_gen(&BindingGen::Done {
                         id: done_id.to_owned(),
@@ -930,28 +997,43 @@ fn begin_binding_update<'a>(
         staged_auth.commit(FILE)?;
         if let Some(done) = staged_done {
             done.commit(BINDING_GEN)?;
+            if let Some(old_tmp) = reconciled.stale_tmp {
+                let _ = unlinkat(dir, old_tmp.as_str(), AtFlags::empty());
+            }
         }
         return Ok(BindingUpdate::Done);
     };
 
-    // Stage auth.json, Pending{id, target_dev, target_ino, prev_id}, Done{id}, and rollback
-    // before committing anything, then commit Pending -> auth.json -> Done so crash recovery
-    // reconciles completion against the actual credential inode.
-    let staged_auth = StagedFile::new(dir, bytes)?;
+    // Stage auth.json, Pending{id, staged_tmp, target_dev, target_ino, prev_id}, Done{id},
+    // and rollback before committing anything, then commit Pending -> auth.json -> Done.
+    // Once Pending is committed, `staged_auth` is disarmed so an interruption before
+    // `auth.json` rename leaves `staged_tmp` on disk, distinguishing unpublished vs published
+    // updates even after a subsequent atomic CLI refresh of `auth.json`.
+    let mut staged_auth = StagedFile::new(dir, bytes)?;
     let pending_bytes = encode_binding_gen(&BindingGen::Pending {
         id: id.to_owned(),
+        staged_tmp: staged_auth.tmp.clone(),
         target_dev: staged_auth.dev,
         target_ino: staged_auth.ino,
-        prev_id: applied,
+        prev_id: reconciled.applied.clone(),
     })?;
     let done_bytes = encode_binding_gen(&BindingGen::Done { id: id.to_owned() })?;
     let staged_pending = StagedFile::new(dir, &pending_bytes)?;
     let staged_done = StagedFile::new(dir, &done_bytes)?;
-    let staged_rollback = match existing_stamp.as_ref() {
-        Some(prev) => Some(StagedFile::new(dir, &encode_binding_gen(prev)?)?),
+    let staged_rollback = match reconciled.applied.as_ref() {
+        Some(prev_id) => {
+            let b = encode_binding_gen(&BindingGen::Done {
+                id: prev_id.clone(),
+            })?;
+            Some(StagedFile::new(dir, &b)?)
+        }
         None => None,
     };
     staged_pending.commit(BINDING_GEN)?;
+    staged_auth.disarm();
+    if let Some(old_tmp) = reconciled.stale_tmp {
+        let _ = unlinkat(dir, old_tmp.as_str(), AtFlags::empty());
+    }
     Ok(BindingUpdate::Commit {
         staged_auth,
         staged_done,
@@ -966,15 +1048,17 @@ fn update_binding_at(
     target_id: Option<&str>,
 ) -> io::Result<()> {
     let BindingUpdate::Commit {
-        staged_auth,
+        mut staged_auth,
         staged_done,
         staged_rollback,
     } = begin_binding_update(dir, login, bytes, target_id)?
     else {
         return Ok(());
     };
-    if let Err(e) = staged_auth.commit(FILE) {
-        restore_binding_gen(dir, staged_rollback);
+    if let Err(e) = staged_auth.commit_in_place(FILE) {
+        if restore_binding_gen(dir, staged_rollback) {
+            staged_auth.unlink();
+        }
         return Err(e);
     }
     staged_done.commit(BINDING_GEN)
@@ -1784,7 +1868,8 @@ mod tests {
         assert!(!login.join(PENDING).exists());
 
         // 2. Interrupt a binding update after committing Pending stamp, before auth.json:
-        // retry must reconcile against the untouched inode and force `t18` over `t20`.
+        // the unpublished staged temp file remains on disk, so retry reconciles as unapplied,
+        // forces `t18` over `t20`, and cleans up the orphaned temp file.
         fs::write(&b2_auth, t20).unwrap();
         fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
@@ -1797,21 +1882,26 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        {
+        let staged_tmp_path = {
             let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
             let id = Some(target_id.as_str());
-            let pending = begin_binding_update(dir_fd.as_fd(), &login, t18, id).unwrap();
-            assert!(matches!(pending, BindingUpdate::Commit { .. }));
+            let update = begin_binding_update(dir_fd.as_fd(), &login, t18, id).unwrap();
+            let BindingUpdate::Commit { staged_auth, .. } = update else {
+                panic!("expected binding commit");
+            };
+            b2.join(&staged_auth.tmp)
             // Drop without committing `auth.json` or rolling back (simulating process exit).
-        }
+        };
+        assert!(staged_tmp_path.is_file());
         assert_eq!(fs::read(&b2_auth).unwrap(), t20);
         retry_pending(&login).unwrap();
         assert_eq!(fs::read(&b2_auth).unwrap(), t18);
+        assert!(!staged_tmp_path.exists());
         assert!(!login.join(PENDING).exists());
 
-        // 3. Interrupt after committing `auth.json`, before committing Done stamp:
-        // an in-place refresh to `t20` keeps the committed inode, so retry preserves `t20`
-        // and promotes `.hgl-auth-gen` to Done.
+        // 3a. Interrupt after committing `auth.json`, before committing Done stamp,
+        // followed by an IN-PLACE CLI refresh to `t20`: retry sees the staged file was
+        // published, preserves `t20`, and promotes `.hgl-auth-gen` to Done.
         let b1_auth = b1.join(FILE);
         fs::write(&b1_auth, t20).unwrap();
         fs::set_permissions(&b1_auth, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1841,6 +1931,47 @@ mod tests {
         assert_eq!(fs::read(&b1_auth).unwrap(), t20);
         assert!(!login.join(PENDING).exists());
         let dir_fd = openat(CWD, &b1, DIR, Mode::empty()).unwrap();
+        assert_eq!(
+            read_binding_gen_at(dir_fd.as_fd()).unwrap(),
+            Some(BindingGen::Done { id: target_id })
+        );
+
+        // 3b. Interrupt after committing `auth.json`, before committing Done stamp,
+        // followed by an ATOMIC RENAME CLI refresh to `t20` (new inode): retry still sees
+        // the staged file was published, preserves `t20`, and promotes `.hgl-auth-gen` to Done.
+        fs::write(&b2_auth, t20).unwrap();
+        fs::set_permissions(&b2_auth, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(install(&login, t18).is_err());
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o700)).unwrap();
+        let target_id = {
+            let held = lock(&login).unwrap();
+            let digest = sha256_hex(t18);
+            active_gen_id_at(held.login.as_fd(), &digest)
+                .unwrap()
+                .unwrap()
+        };
+        let committed_ino = {
+            let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
+            let id = Some(target_id.as_str());
+            let update = begin_binding_update(dir_fd.as_fd(), &login, t18, id).unwrap();
+            let BindingUpdate::Commit { staged_auth, .. } = update else {
+                panic!("expected binding commit");
+            };
+            let ino = staged_auth.ino;
+            staged_auth.commit(FILE).unwrap();
+            ino
+        };
+        let cli_tmp = b2.join("cli-refresh.tmp");
+        fs::write(&cli_tmp, t20).unwrap();
+        fs::set_permissions(&cli_tmp, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&cli_tmp, &b2_auth).unwrap();
+        let new_ino = fs::symlink_metadata(&b2_auth).unwrap().ino();
+        assert_ne!(new_ino, committed_ino);
+        retry_pending(&login).unwrap();
+        assert_eq!(fs::read(&b2_auth).unwrap(), t20);
+        assert!(!login.join(PENDING).exists());
+        let dir_fd = openat(CWD, &b2, DIR, Mode::empty()).unwrap();
         assert_eq!(
             read_binding_gen_at(dir_fd.as_fd()).unwrap(),
             Some(BindingGen::Done { id: target_id })
