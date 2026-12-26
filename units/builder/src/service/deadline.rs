@@ -100,6 +100,26 @@ pub(super) async fn blocking<T: Send + 'static>(
     .await
 }
 
+/// Runtime shutdown cancels timers while it waits for blocking threads.
+struct Escalate(Cancel);
+
+impl Drop for Escalate {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+fn escalate_after(
+    kill: Cancel,
+    grace: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let escalation = Escalate(kill);
+    tokio::spawn(async move {
+        grace.await;
+        drop(escalation);
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(super) struct Interrupted(String);
@@ -164,10 +184,9 @@ impl Worker {
         let ended = cancel.is_cancelled();
         let clock = h.clock();
         let kill_at = clock.now() + self.lane.cfg.waits.get().cap_grace;
-        tokio::spawn(async move {
-            clock.until(kill_at).await;
-            stop.kill.cancel();
-        });
+        drop(escalate_after(stop.kill, async move {
+            clock.until(kill_at).await
+        }));
         stop.stop.cancel();
         cancel.cancel();
         if ended {
@@ -251,6 +270,17 @@ async fn follower_wait_preserves_the_budget_and_the_cross_recipe_history() {
             assert_eq!(b.limit(Duration::ZERO).as_secs(), 1800);
         })
         .await;
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn dropping_the_timer_at_shutdown_still_escalates() {
+    let kill = Cancel::default();
+    let timer = escalate_after(kill.clone(), std::future::pending());
+    assert!(!kill.is_cancelled());
+    timer.abort();
+    assert!(timer.await.unwrap_err().is_cancelled());
+    assert!(kill.is_cancelled());
 }
 
 /// Also release the active entry on unwind in the supervisor's own settlement.

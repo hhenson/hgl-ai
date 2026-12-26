@@ -323,7 +323,17 @@ impl Lane {
                 Ok(file)
             })
             .transpose()?;
-        let out = crate::exec::launch::unit_output(&mut c)?;
+        // Only tree knows the path of a newly created checkout. Until it
+        // replies, an interrupted mutation can affect any checkout.
+        let launcher = self
+            .exec
+            .unit_launcher()
+            .context("missing local launcher")?;
+        let out = if cmd == "list" {
+            launcher.unit_output("tree list", &[], &mut c)?
+        } else {
+            launcher.unit_output("tree", &[Path::new("/")], &mut c)?
+        };
         drop(request);
         let result: Value = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
         Ok((out.status.code(), result))
@@ -360,7 +370,12 @@ impl Lane {
         } else {
             let mut command = Command::new(checks);
             command.args(["change", "--json", "--request"]).arg(&file);
-            let out = crate::exec::launch::unit_output(&mut command)?;
+            let root = Path::new(ws.job.as_ref().unwrap_or(&ws.src));
+            let launcher = self
+                .exec
+                .unit_launcher()
+                .context("missing local launcher")?;
+            let out = launcher.unit_output("checks", &[root], &mut command)?;
             (out.status.code(), out.stdout)
         };
         // Without a result it can judge nothing, whatever its exit.

@@ -147,6 +147,16 @@ except its steps, in `remote-commands` until their end is proven. So the
 builder and the shells end what any of them has lost. A shell needs a
 builder that has started on the remote, and is refused while one is still
 ending the commands of its predecessor.
+Local tree and checks requests also wait for a recorded launch permit.
+They run outside cap and synchronously wait for their helpers. A normal
+return and an empty process group release their record. If a request is
+interrupted, the builder keeps the record through restart. A bounded sweep
+cannot establish that a Git writer has exited. For checks the record covers
+its checkout. A tree mutation may have created a checkout whose path the
+builder never received, so it fences all checkouts on that host until
+the command is verified gone and the record settled (see [Past a stall](#past-a-stall))
+or the host restarts.
+
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
 command. A checkout is free again once cap has reported its result

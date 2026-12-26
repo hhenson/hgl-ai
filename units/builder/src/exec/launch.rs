@@ -1010,7 +1010,6 @@ impl Launch {
         mut r: StepRun,
     ) -> StepRun {
         use std::io::Write;
-        use std::os::unix::process::CommandExt;
         let build = super::build_stop();
         if build.stop.is_cancelled() {
             r.stopped = true;
@@ -1050,16 +1049,7 @@ impl Launch {
         }
         let mut gated = gate(&self.tag(&command));
         gated.stdin(Stdio::piped()).stdout(stdout);
-        // SAFETY: setsid is async signal safe and has no arguments.
-        unsafe {
-            gated.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
+        own_session(&mut gated);
         let mut cpu = None;
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
@@ -1378,24 +1368,9 @@ fn build_signals(
     ]
 }
 
-/// A local tree or checks request outside cap. Keep its session until it exits,
-/// sweeping its children on interruption before the checkout can be given back.
-pub(crate) fn unit_output(command: &mut Command) -> io::Result<Output> {
-    use std::io::{Read, Seek};
+fn own_session(command: &mut Command) {
     use std::os::unix::process::CommandExt;
-    let Ok(build) = super::BUILD_STOP.try_with(Clone::clone) else {
-        return command.stdin(Stdio::null()).output();
-    };
-    if build.stop.is_cancelled() {
-        return Err(io::Error::other("build stopped"));
-    }
-    let nonce = new_nonce()?;
-    let mut stdout = tempfile::tempfile()?;
-    command
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(Stdio::null());
-    // SAFETY: setsid is async signal safe.
+    // SAFETY: setsid is async signal safe and has no arguments.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -1405,33 +1380,9 @@ pub(crate) fn unit_output(command: &mut Command) -> io::Result<Output> {
             }
         });
     }
-    let mut child = command.spawn()?;
-    let pid = Arc::new(std::sync::Mutex::new(Some(child.id())));
-    let _signals = build_signals(&build, &pid);
-    let exit = wait_for_exit(&child);
-    *pid.lock().unwrap() = None;
-    if exit.is_ok() && build.stop.is_cancelled() {
-        let session = container::Session {
-            sid: child.id(),
-            leader: None,
-            nonce: &nonce,
-        };
-        container::empty_child_session(&session, &child, GRACE);
-    }
-    let status = child.wait()?;
-    exit?;
-    if build.stop.is_cancelled() {
-        return Err(io::Error::other("build stopped"));
-    }
-    stdout.rewind()?;
-    let mut bytes = Vec::new();
-    stdout.read_to_end(&mut bytes)?;
-    Ok(Output {
-        status,
-        stdout: bytes,
-        stderr: Vec::new(),
-    })
 }
+
+mod unit;
 
 fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
     loop {

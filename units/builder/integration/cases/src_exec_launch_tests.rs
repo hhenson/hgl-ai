@@ -1,3 +1,35 @@
+/// The unit runs only after the durable record identifies its session.
+#[cfg(feature = "integration")]
+#[test]
+fn a_local_tree_command_is_recorded_before_exec_and_fenced_after_signal_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let launcher = Launcher::recorded(records.clone(), Method::Rlimit);
+    let mut unit = Command::new("/bin/sh");
+    unit.arg("-c")
+        .arg(r#"test -s "$1/$HGL_AI_RECORD.json" && printf '%s' "$$""#)
+        .arg("unit")
+        .arg(&records);
+    let reply = launcher
+        .unit_output("tree", &[dir.path()], &mut unit)
+        .unwrap();
+    assert!(reply.status.success());
+    assert!(!reply.stdout.is_empty());
+    assert!(!launcher.unsettled());
+    let mut killed = Command::new("/bin/sh");
+    killed.args(["-c", "kill -TERM $$"]);
+    assert!(
+        launcher
+            .unit_output("tree", &[dir.path()], &mut killed)
+            .is_err()
+    );
+    assert!(launcher.settle_tree().is_err());
+    drop(launcher);
+    let next = Launcher::recorded(records, Method::Rlimit);
+    assert_eq!(next.take_over().unwrap().dead, 1);
+    assert!(next.settle_tree().is_err());
+}
+
 /// Git reads back every entry as it was, those of an included file too.
 #[cfg(feature = "integration")]
 #[test]

@@ -318,6 +318,9 @@ async fn a_build_that_waits_for_a_place_again_is_queued_once_none_is_given() {
     leader["published"] = true.into();
     h.doc_update(&key(THIRD), leader, revision).await.unwrap();
     slots.asked().await;
+    // The follower owns no slot while waiting to lead. Neither a long
+    // wait nor losing the places can turn it into a timeout fault.
+    site.clock.advance(chrono::Duration::hours(1));
     // Its checkout is free by now. A list of tree that fails must not cost it its place in
     // the queue.
     site.script.tree.lock().unwrap().list = None;
@@ -954,10 +957,83 @@ async fn overall_limit_ends_prepare_and_pack_even_with_live_host_beats() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_successor_cannot_free_a_tree_with_an_unproven_local_writer() {
+    use crate::exec::{
+        local::Local,
+        record::{Container, Record, Records},
+    };
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let mut row = site.ask(FIRST);
+    row["status"] = "running".into();
+    row["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), row).await.unwrap();
+    let root = site.worker.lane.cfg.root.clone();
+    let nonce = crate::exec::launch::new_nonce().unwrap();
+    let records = Records::new(root.join("records"));
+    drop(
+        records
+            .create(Record {
+                nonce: nonce.clone(),
+                what: "tree".into(),
+                owner: 1,
+                container: Container::Session {
+                    sid: Some(u32::MAX),
+                    leader: Some(1),
+                },
+                roots: vec!["/".into()],
+                boot: crate::procs::boot_id(),
+                slice: None,
+            })
+            .unwrap(),
+    );
+    let mut lane = Lane::new(site.worker.lane.cfg.clone()).await.unwrap();
+    lane.exec = Arc::new(
+        Local::new(root, Default::default(), Default::default())
+            .recorded_with(crate::cap::Method::Rlimit)
+            .unwrap(),
+    );
+    let next = Worker::new(lane);
+    next.lane.exec.unit_launcher().unwrap().take_over().unwrap();
+    next.reconcile_runs(site.h.clone()).await.unwrap();
+    let row = site.saved(FIRST).await;
+    assert_eq!(row["status"], "not-run");
+    assert_eq!(row["taking_tree"], true);
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    next.lane.exec.set_aside(&nonce).unwrap();
+    next.free_kept(site.h.as_ref(), None).await;
+    assert!(site.saved(FIRST).await["taking_tree"].is_null());
+    assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_writer_delays_root_replacement_without_using_a_slot() {
+    let places = queue::Places::new(1);
+    let slot = places.acquire().await.unwrap();
+    let writing = places.writer(FIRST, Some(None)).unwrap();
+    let paused = places.pause();
+    drop(slot);
+    assert_eq!(places.available_permits(), 1);
+    let mut idle = Box::pin(paused.idle());
+    assert!(idle.as_mut().now_or_never().is_none());
+    drop(writing);
+    idle.await;
+}
+
 /// Expiry gives the slot back before publication. The next user of this
 /// checkout must wait through both publication and the actual tree release.
 #[tokio::test(start_paused = true)]
 async fn expiry_keeps_a_queued_build_out_until_cleanup_returns() {
+    wait_for_checkout(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_keeps_a_queued_build_out_before_kept_registration() {
+    wait_for_checkout(true).await;
+}
+
+async fn wait_for_checkout(before_registration: bool) {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
     site.list_build();
     let make = site.hold_make().await;
@@ -981,14 +1057,44 @@ async fn expiry_keeps_a_queued_build_out_until_cleanup_returns() {
     drop(make);
     site.worker.slots.writer_done(FIRST).await;
     assert_eq!(site.worker.slots.available_permits(), 1);
-    assert!(next.as_mut().now_or_never().is_none());
+    if before_registration {
+        assert!(
+            next.as_mut().now_or_never().is_none(),
+            "claimed before registration"
+        );
+    }
     publish.open();
     freeing.await.unwrap();
-    assert!(next.as_mut().now_or_never().is_none());
+    assert!(
+        next.as_mut().now_or_never().is_none(),
+        "claimed during cleanup"
+    );
     assert_eq!(site.saved(SECOND).await["status"], "queued");
     drop(finish);
     let _claimed = next.await.unwrap().unwrap();
     assert_eq!(site.saved(SECOND).await["status"], "running");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_recipe_keeps_the_units_longer_limit_until_its_first_pass() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut previous = site.ask(FIRST);
+    previous["status"] = "pass".into();
+    previous["wall_ms"] = 180_000.into();
+    previous["recipe_rev"] = 1.into();
+    site.h.doc_create(&key(FIRST), previous).await.unwrap();
+    let (started, finish) = site.hold_step();
+    site.submit(SECOND).await;
+    tokio::select! {
+        result = started => result.unwrap(),
+        row = site.ended(SECOND) => panic!("ended before the step: {row}"),
+    }
+    assert!(site.saved(SECOND).await["usual_ms"].is_null());
+    site.clock.advance(chrono::Duration::minutes(16));
+    let _ = finish.send(());
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
     site.worker.drained().await;
 }
 

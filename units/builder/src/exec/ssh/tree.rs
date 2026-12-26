@@ -199,11 +199,14 @@ impl ShellExecutor {
         }
     }
     pub(crate) fn upload_tree(&self, src: &Path, dest: &str) -> Result<(), HostError> {
-        let stop = crate::exec::build_stop().stop;
+        let stopped = self.transfer_stopped();
+        if stopped() {
+            return Err(HostError::Failed("ended".into()));
+        }
         self.mkdirs(dest)?;
         let io = |e: std::io::Error| HostError::Failed(e.to_string());
         for entry in std::fs::read_dir(src).map_err(io)? {
-            if stop.is_cancelled() {
+            if stopped() {
                 return Err(HostError::Failed("ended".into()));
             }
             let entry = entry.map_err(io)?;

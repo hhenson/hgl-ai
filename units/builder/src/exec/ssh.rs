@@ -2469,8 +2469,16 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         }
     }
 
-    fn copy_file(&self, conn: &Conn, local: &Path, remote: &str) -> Result<(), HostError> {
+    fn transfer_stopped(&self) -> impl Fn() -> bool + '_ {
         let stop = super::build_stop().stop;
+        move || self.expired.load(Ordering::SeqCst) || stop.is_cancelled()
+    }
+
+    fn copy_file(&self, conn: &Conn, local: &Path, remote: &str) -> Result<(), HostError> {
+        let stopped = self.transfer_stopped();
+        if stopped() {
+            return Err(HostError::Failed("ended".into()));
+        }
         let generation = conn.generation();
         let mut cmd = Command::new(conn.program.with_file_name("scp"));
         cmd.arg("-s")
@@ -2482,10 +2490,12 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             .arg(local)
             .arg(format!("{}:{remote}", conn.alias()));
         let Captured { status, err, .. } =
-            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false, || {
-                self.expired.load(Ordering::SeqCst) || stop.is_cancelled()
-            })
-            .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
+            run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10, false, &stopped)
+                .map_err(|e| HostError::Failed(format!("transferring artifact: {e}")))?;
+        // An expired build must not block on a fresh connection probe.
+        if stopped() {
+            return Err(HostError::Failed("ended".into()));
+        }
         if status == Some(0) {
             return Ok(());
         }
@@ -4360,6 +4370,28 @@ mod tests {
             d.step_body("/w/src/.", &[("A".into(), "b c".into())], "make"),
             "export A='b c'\ncd '/w/src/.' || exit 1\nmake"
         );
+    }
+
+    #[test]
+    fn a_stopped_transfer_ends_without_launching_another_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = Conn::direct("r", "host", "ssh".into(), tmp.path(), Dialect::Posix).unwrap();
+        let ssh = Ssh::new(
+            Platform::Linux,
+            Dialect::Posix,
+            "/work",
+            BTreeMap::new(),
+            conn.clone(),
+        );
+        let build = crate::exec::BuildStop::default();
+        crate::exec::BUILD_STOP.sync_scope(build.clone(), || {
+            let stopped = ssh.transfer_stopped();
+            assert!(!stopped());
+            build.stop.cancel();
+            assert!(stopped());
+            assert!(matches!(ssh.copy_file(&conn, tmp.path(), "dest"), Err(HostError::Failed(s)) if s == "ended"));
+            assert!(matches!(ssh.upload_tree(tmp.path(), "dest"), Err(HostError::Failed(s)) if s == "ended"));
+        });
     }
 
     #[test]

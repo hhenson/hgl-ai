@@ -914,6 +914,10 @@ pub trait Executor: Send + Sync {
     fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
         Ok(())
     }
+    /// The local unit command launcher, absent on a proxy.
+    fn unit_launcher(&self) -> Option<&launch::Launcher> {
+        None
+    }
     /// The same for every command of tree, which may still take a checkout.
     fn settle_tree(&self) -> Result<(), HostError> {
         Ok(())

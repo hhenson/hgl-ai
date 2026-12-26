@@ -164,10 +164,13 @@ impl Drop for Hold {
 pub(super) struct Stopped(Places);
 
 impl Stopped {
-    /// Wait until no build of this builder has a place.
+    /// Replacing shared roots must also wait for writers whose slots expired.
     pub(super) async fn idle(&self) {
         let mut changes = self.0.0.subscribe();
-        let idle = changes.wait_for(|held| held.used == 0).await.map(drop);
+        let idle = changes
+            .wait_for(|held| held.used == 0 && held.writers.is_empty())
+            .await
+            .map(drop);
         idle.expect("the sender lives in self");
     }
 }
