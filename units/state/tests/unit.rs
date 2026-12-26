@@ -8414,6 +8414,73 @@ fn admission(cause: &str) -> Value {
     v
 }
 
+fn refused_at(cause: &str, trigger: u64) -> Value {
+    let mut event = admission(cause);
+    event["body"]["trigger"] = json!(trigger);
+    event
+}
+
+#[tokio::test]
+async fn admission_requires_a_trigger_from_this_time_in_the_queue() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, labelled(&[]), 2).await;
+    apply(&p, &c, labelled(&["ready"]), 3).await;
+    let restarted = Projector::default();
+    apply(&restarted, &c, refused_at("paused", 1), 4).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_eq!(task["state"]["name"], "QUEUED");
+    assert!(task["queue"].is_object());
+    apply(&restarted, &c, labelled(&["ready", "priority"]), 5).await;
+    apply(&restarted, &c, refused_at("room", 3), 6).await;
+    assert_waits(&get(&c, "task.demo.12").await, "room", "");
+}
+
+#[tokio::test]
+async fn admission_preserves_the_coordinators_owner_question_until_a_new_offer() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, refused_at("paused", 1), 2).await;
+    let mut question = refused_at("owner", 2);
+    question["body"]["rule"] = json!("owner-question");
+    question["body"]["reason"] = json!("waiting for q-0123abcd: no worker starts until then");
+    apply(&p, &c, question, 3).await;
+    let restarted = Projector::default();
+    apply(&restarted, &c, refused_at("room", 1), 4).await;
+    apply(&restarted, &c, labelled(&["needs-owner"]), 5).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_waits(&task, "owner", "q-0123abcd");
+    assert_eq!(task["state"]["place"], 3);
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    answer["body"]["id"] = json!("q-0123abcd");
+    apply(&restarted, &c, answer, 6).await;
+    apply(&restarted, &c, labelled(&["ready"]), 7).await;
+    apply(&restarted, &c, refused_at("room", 7), 8).await;
+    assert_waits(&get(&c, "task.demo.12").await, "room", "");
+}
+
+#[tokio::test]
+async fn admission_for_review_or_signoff_survives_a_changed_head() {
+    for cause in ["review", "signoff"] {
+        let (_, c) = context();
+        let p = Projector::saving_every(1);
+        apply(&p, &c, labelled(&["ready"]), 1).await;
+        let mut opened = forge_pr_at("opened", &"a".repeat(40));
+        opened["env"]["about"]["issue"] = json!(12);
+        apply(&p, &c, opened, 2).await;
+        apply(&p, &c, refused_at(cause, 1), 3).await;
+        let push = forge_pr_at("synchronized", &"b".repeat(40));
+        apply(&Projector::default(), &c, push, 4).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["pr"]["head"], "b".repeat(40));
+        assert_waits(&task, cause, "");
+        assert_eq!(task["state"]["place"], 3);
+    }
+}
+
 #[tokio::test]
 async fn status_and_timeline_distinguish_pause_hold_room_and_owner() {
     let (_, c) = context();

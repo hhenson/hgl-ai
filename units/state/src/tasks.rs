@@ -290,6 +290,10 @@ pub(super) struct Work {
     // issue is closed: a reopen with the same labels has no label event.
     #[serde(with = "saved::one")]
     claimable: Option<Value>,
+    // Earliest EVT trigger that can still speak for admission. Delivery
+    // of the decision itself can lag a withdrawal or a new owner hold.
+    #[serde(default)]
+    admit_from: u64,
     // The units that the issue's labels name.
     units: BTreeSet<String>,
     timeline: Vec<Value>,
@@ -684,12 +688,15 @@ impl Work {
                 // Admission checks the question list before picking a worker.
                 // A fresh refusal replaces an earlier unnamed park, never a
                 // separate question that still awaits its own answer.
+                let trigger = b["trigger"].as_u64().unwrap_or_default();
                 if self.row["queue"].is_object()
+                    && trigger >= self.admit_from
                     && !self
                         .waiting
                         .keys()
                         .any(|k| matches!(k, Wait::Owner { ask: Some(_), .. }))
                 {
+                    self.admit_from = trigger;
                     self.waiting.retain(|key, _| {
                         !matches!(key, Wait::Admission { .. } | Wait::Owner { ask: None, .. })
                     });
@@ -702,6 +709,14 @@ impl Work {
                 }
             }
             "block" | "park" | "escalate" => {
+                // The coordinator checks all questions before each offer.
+                // Its question park carries no ask. Only a later trigger
+                // can have seen the answer and refused for another cause.
+                if b["rule"] == "owner-question"
+                    && let Some(at) = b["trigger"].as_u64()
+                {
+                    self.admit_from = self.admit_from.max(at.saturating_add(1));
+                }
                 // The contract has `for` on a park alone.
                 let on = b["for"].as_str().unwrap_or("owner");
                 self.block(e, on, text(&b["reason"]), fleet)
@@ -966,6 +981,7 @@ impl Work {
                         remove(&mut self.row, &["landed"]);
                         if let Some(queue) = &self.claimable {
                             self.row["queue"] = queue.clone();
+                            self.admit_from = e.msg.place.seq;
                         }
                     }
                     remove(&mut self.row, &["closed_at"]);
@@ -990,7 +1006,12 @@ impl Work {
                         queue["bundle"] = json!(true);
                     }
                     match &self.claimable {
-                        Some(queue) if !self.done => self.row["queue"] = queue.clone(),
+                        Some(queue) if !self.done => {
+                            if !self.row["queue"].is_object() {
+                                self.admit_from = e.msg.place.seq;
+                            }
+                            self.row["queue"] = queue.clone();
+                        }
                         _ => {
                             remove(&mut self.row, &["queue"]);
                             self.waiting
@@ -1340,7 +1361,7 @@ impl Work {
                         | Wait::Ready
                         | Wait::Work { pr: Some(_), .. }
                         | Wait::Request { pr: Some(_), .. }
-                ) && (matches!(key, Wait::Owner { .. })
+                ) && (matches!(key, Wait::Owner { .. } | Wait::Admission { .. })
                     || !matches!(reason.as_str(), "review" | "signoff"))
             });
             remove(&mut self.row, &["pr", "round"]);

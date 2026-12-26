@@ -130,7 +130,9 @@ A `park` that states its cause in `for` gives that word to `state.for` and to
 `change.for` in the timeline. Without it the task waits for the owner. The
 same events end the wait whatever its cause (hgl-ai#3880). An automatic
 `queue-assign` park also ends when the labels remove the issue from the
-queue. This leaves separate owner questions alone. During a dispatch pause
+queue. On re-entry a park must come from the current stay in the queue.
+An owner question survives withdrawal. Only a newer offer can replace the
+coordinator’s question park. During a dispatch pause
 the task waits for `hold` with `state.paused` true. The timeline row marking
 that change carries `paused` too. Both forms of `status` say `paused`, distinct
 from an ordinary `hold`, a full pool (`room`) and an `owner` wait (#5874).
