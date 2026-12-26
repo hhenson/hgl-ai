@@ -673,14 +673,17 @@ async fn each_queued_volume_reply_is_judged_by_when_it_finished() {
             let seen = sample.await;
             let (_, _, first_name) = disks[first];
             let (second_path, _, second_name) = disks[second];
-            let timeout = |name, path| format!("the volume {name}: {path} gave no answer in 5 s");
+            let missing = |name, path| format!("the volume {name}: {path} gave no answer in 5 s");
             if first_at == 4 {
                 assert_eq!(seen.volumes.len(), 1);
                 assert_eq!(seen.volumes[0].0, first_name);
-                assert_eq!(seen.missing, [timeout(second_name, second_path)]);
+                assert_eq!(seen.missing, [missing(second_name, second_path)]);
             } else {
                 assert!(seen.volumes.is_empty());
-                assert_eq!(seen.missing, disks.map(|(path, _, name)| timeout(name, path)));
+                assert_eq!(
+                    seen.missing,
+                    disks.map(|(path, _, name)| missing(name, path))
+                );
             }
             drop(gates[second].0.take());
             gates[second].1.notified().await;
