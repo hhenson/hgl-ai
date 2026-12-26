@@ -177,22 +177,39 @@ async fn unpinned_legacy_supersession_still_excludes_the_version() {
 
 #[tokio::test]
 async fn a_restored_import_resumes_the_original_headless_intent() {
+    check_restored_import(false).await;
+}
+
+#[tokio::test]
+async fn a_restored_import_resumes_the_exact_staged_head() {
+    check_restored_import(true).await;
+}
+
+async fn check_restored_import(staged: bool) {
     let core = named("core", "core");
     let changed = core.replace("Ship", "Other");
     let s = settings();
     let gh = FakeGh::default().on(&format!("contents/release.toml?ref={MAIN}"), &file(&core));
     let forge = forge::for_repo(&gh, &s, "tool").unwrap();
     for (revision, text, active, race) in [
+        (3, &core, 3, false),
         (2, &changed, 2, false),
         (3, &core, 4, false),
         (3, &core, 3, true),
-        (3, &core, 3, false),
     ] {
-        let script = Script::new(false).await;
+        let script = if staged {
+            Script::staged(FakeGh::default()).await
+        } else {
+            Script::new(false).await
+        };
         let (mut original, rev) = script.read().await;
         let (mut checkpoint, expected) = script.checkpoint().await.unwrap();
         if race {
-            original.rest.insert("head".into(), json!("c".repeat(40)));
+            if staged {
+                original.rest.insert("pr".into(), json!(7));
+            } else {
+                original.rest.insert("head".into(), json!("c".repeat(40)));
+            }
             script
                 .store
                 .save_version("tool", &original, rev)
@@ -229,6 +246,11 @@ async fn a_restored_import_resumes_the_original_headless_intent() {
         } else {
             let intent = result.unwrap().as_ref().unwrap();
             assert_eq!(intent.revision, revision);
+            if staged {
+                intent.check_staged_head(&"c".repeat(40)).unwrap();
+                let err = intent.check_staged_head(&"d".repeat(40)).unwrap_err();
+                assert!(err.to_string().contains("differs from the recorded head"));
+            }
             let (resumed, written) = script.read().await;
             original.rest.insert("revision".into(), json!(revision));
             assert_eq!(resumed, original);
@@ -257,7 +279,17 @@ async fn enterprise_default_port_preserves_the_public_tag_namespace() {
     saved_target.web_base = "https://forge.example.test/Group".into();
     resolved_git_url(&saved_target).unwrap();
     let original = enterprise("", "/group", "/group");
+    let mut mixed_host = original.clone();
+    mixed_host.clone_url = "https://Forge.example.test/group/team/tool.git".into();
+    resolved_git_url(&mixed_host).unwrap();
     for (saved, port, prefix, api_prefix, excluded) in [
+        (&mixed_host, "", "/group", "/Group", true),
+        (&mixed_host, ":443", "/group", "/Group", true),
+        // The raw digest cannot prove a case-only path change when the
+        // original clone host spelling is unknown.
+        (&mixed_host, ":443", "/Group", "/Group", true),
+        (&mixed_host, ":443", "/other", "/other", false),
+        (&mixed_host, ":8443", "/group", "/Group", false),
         (&original, ":443", "/group", "/group", true),
         (&original, ":443", "/group", "/Group", true),
         (&original, ":443", "/Group", "/group", true),

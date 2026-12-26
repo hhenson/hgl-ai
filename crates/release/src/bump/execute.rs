@@ -145,10 +145,9 @@ impl Supersession {
         if let Some(saved) = &self.push_destination {
             return *saved == git_digest(current.as_str());
         }
-        // Earlier pins contain only the raw clone digest. Recover the bound
-        // origin from the provider, then check the exact case of the Git path
-        // against that digest even if the web prefix had different casing.
-        let repo = ResolvedRepo::new(
+        // Old pins have only a raw clone digest. The provider required the
+        // same origin and repository path, but allowed ASCII case changes.
+        let mut repo = ResolvedRepo::new(
             &pin.repo,
             pin.provider,
             &pin.owner,
@@ -156,19 +155,32 @@ impl Supersession {
             &pin.api_base,
             "",
         );
-        if pin.git_digest.is_empty() || pin.git_digest == git_digest("") {
-            return Self::push_url(&repo).as_ref() == Some(current);
+        let Some(bound) = Self::push_url(&repo) else {
+            return false;
+        };
+        if pin.git_digest == git_digest("") {
+            return &bound == current;
         }
-        let Ok(default) = forge::github::git::resolved_git_url(&repo) else {
+        if bound.origin() != current.origin() || !bound.path().eq_ignore_ascii_case(current.path())
+        {
             return false;
-        };
-        let Some(origin) = exec::https_origin_of(&default) else {
-            return false;
-        };
-        Url::parse(origin).is_ok_and(|old| old.origin() == current.origin())
-            && ["", ".git", "/", ".git/"].iter().any(|suffix| {
-                git_digest(&format!("{origin}{}{suffix}", current.path())) == pin.git_digest
-            })
+        }
+        // Either the web prefix or the API fallback may prove the exact path
+        // spelling. A digest miss alone proves nothing about the path, since
+        // the clone hostname could have been spelled differently.
+        let web = forge::github::git::resolved_git_url(&repo);
+        repo.web_base.clear();
+        let api = forge::github::git::resolved_git_url(&repo);
+        for candidate in [web, api].into_iter().flatten() {
+            let route = candidate.strip_suffix(".git").unwrap_or(&candidate);
+            if ["", ".git", "/", ".git/"]
+                .iter()
+                .any(|suffix| git_digest(&format!("{route}{suffix}")) == pin.git_digest)
+            {
+                return Url::parse(route).is_ok_and(|saved| &saved == current);
+            }
+        }
+        true
     }
 
     fn same_api(a: &str, b: &str) -> bool {
@@ -232,6 +244,13 @@ pub(super) struct Record {
     pub(super) extra: serde_json::Map<String, Value>,
 }
 impl Record {
+    pub(super) fn check_staged_head(&self, rebuilt: &str) -> Result<()> {
+        if self.head.as_deref().is_some_and(|head| head != rebuilt) {
+            return Err(invalid("rebuilt bump differs from the recorded head"));
+        }
+        Ok(())
+    }
+
     fn branch(&self) -> String {
         format!("release-bump/{}/{}/{}", self.name, self.next, self.base)
     }
@@ -389,15 +408,17 @@ impl Checkpoint {
             let stale = unlanded && r.base != latest;
             let removed =
                 stale && self.public.is_some() && opts.config.select(repo, Some(&r.name)).is_err();
-            // Restoring the exact file can give it a new import revision. Before
-            // staging, rebind only that revision under the original bump CAS.
+            // Restoring the exact file can give it a new import revision.
+            // Preserve any staged head for prepare's exact rebuild check.
             if unlanded
-                && r.head.is_none()
                 && self.public.is_some()
                 && r.base == latest
                 && r.name == name
                 && r.revision != opts.revision
             {
+                if let Some(head) = &r.head {
+                    hgl_ai_proto::check_head(head)?;
+                }
                 verify_import(forge, repo, latest, opts.revision, active().await?).await?;
                 r.revision = opts.revision;
                 save(r).await?;
@@ -1467,15 +1488,10 @@ async fn prepare<G: Gh>(
         .map_err(crate::redacted_gh_error(
             "could not stage version-only commit",
         ))?;
-    match &r.head {
-        Some(head) if head != staged.head() => {
-            return Err(invalid("rebuilt bump differs from the recorded head"));
-        }
-        Some(_) => {}
-        None => {
-            r.head = Some(staged.head().to_owned());
-            journal.save(r).await?;
-        }
+    r.check_staged_head(staged.head())?;
+    if r.head.is_none() {
+        r.head = Some(staged.head().to_owned());
+        journal.save(r).await?;
     }
     let branch = r.branch();
     fresh(forge, r, journal.bus, repo).await?;
