@@ -3038,6 +3038,12 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let r =
         Recipe::parse(&std::fs::read_to_string(dir.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    // Deleting a step needs a change here (the integration steps run at night only).
+    assert_eq!(
+        r.plan(Platform::Linux, None).unwrap().len(),
+        82,
+        "82 Linux steps in recipes/hgl-ai.toml"
+    );
     let s = step_of(&r, "package-x86_64-unknown-linux-musl");
     assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));
     assert_eq!(
