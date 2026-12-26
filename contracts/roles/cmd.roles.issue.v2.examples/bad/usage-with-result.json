@@ -1,0 +1,14 @@
+{
+  "args": [
+    "--title",
+    "Lost log",
+    "--body",
+    "A restart lost the build log.",
+    "--json",
+    "--host-file"
+  ],
+  "exit": 2,
+  "result": {
+    "error": "Missing file"
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.bridge v3 (#5189). The body of `req.bridge.override` retains all v2 ways and bounds. `seat-renew` keeps the v2 procedure and guard. Its key now admits 20-digit issue numbers and requires canonical seat parts.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "$ref": "./override.bridge.v2.schema.json#/properties/way"
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/0"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/1"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/2"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/3"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/4"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/5"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/6"
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "seat-renew"
+        },
+        "value": {
+          "enum": []
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "at",
+            "host"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "At most 256 characters. Use the canonical `Seat::key` form with `_5f` for underscore and `_2e` for dot. Require a positive u64 issue no greater than 18446744073709551615 in either form (reader check).",
+              "pattern": "^(control\\.[a-z0-9]([a-z0-9-]|_5f){0,31}|(worker\\.(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})|topic\\.[a-z0-9]([a-z0-9-]|_5f){0,31})\\.([A-Za-z0-9-]|_5f)([A-Za-z0-9-]|_5f|_2e){0,99}\\.[1-9][0-9]{0,19})$"
+            },
+            "seat": {
+              "$ref": "./override.bridge.v2.schema.json#/oneOf/7/properties/item/properties/seat"
+            },
+            "at": {
+              "$ref": "./override.bridge.v2.schema.json#/oneOf/7/properties/item/properties/at"
+            },
+            "host": {
+              "$ref": "./override.bridge.v2.schema.json#/oneOf/7/properties/item/properties/host"
+            }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "id"
+              ]
+            },
+            {
+              "required": [
+                "seat"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

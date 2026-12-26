@@ -8,7 +8,7 @@
       "description": "By day, `YYYYMMDD` in UTC: the day of a wake's first event, also for the events that joined it on the next.",
       "additionalProperties": {
         "type": "array",
-        "description": "The day's rows, in no order that says anything. One event, `when` and stage is there once.",
+        "description": "The day's rows, in no order that says anything. One event, `when` and stage is there once. Each recorded row has positive `wakes` and `events`, with zero `notes` at `count` (reader check).",
         "items": {
           "type": "object",
           "properties": {
@@ -25,7 +25,7 @@
                   "type": "string"
                 }
               },
-              "description": "The row's `when`, as in doc.rules.v2; absent where the row has none. Two values are the notifier's own and no field of an event. `{\"(rows)\": [\"others\"]}`: several rows of this event and stage counted together. A reader shows its figures as sums; a row of the same event and stage beside it, or missing, then has at least the figures it shows. `{\"(row)\": [\"sha256:<hex>\"]}`: one row of more than 1024 bytes as JSON, kept as its event and the digest of that JSON."
+              "description": "The row's `when`, as in doc.rules.v2. Omit where the row has none. Require a nonempty map and nonempty lists (reader check). Two values are the notifier's own and no field of an event. `{\"(rows)\": [\"others\"]}`: several rows of this event and stage counted together. A reader shows its figures as sums; a row of the same event and stage beside it, or missing, then has at least the figures it shows. `{\"(row)\": [\"sha256:<hex>\"]}`: one row of more than 1024 bytes as JSON, kept as its event and the digest of that JSON."
             },
             "stage": {
               "enum": [

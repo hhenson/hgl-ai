@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "renew-key-5",
+    "kind": "req.bridge.override",
+    "v": 3,
+    "time": "20261224T120000Z",
+    "sender": "operator",
+    "until": "20261224T120500Z",
+    "reply": "_INBOX.operator.renew-key-5"
+  },
+  "body": {
+    "way": "seat-renew",
+    "item": {
+      "id": "worker.FOO.demo.1",
+      "at": 7,
+      "host": "host-a"
+    },
+    "reason": "The seat document cannot be read."
+  }
+}

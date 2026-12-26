@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.roles.issue v2 for `hgl-ai issue new --json` (#5203). Same flags, layer selection and retry keys as v1. Require the JSON result except on a usage error in the common flags.",
+  "type": "object",
+  "required": [
+    "args",
+    "exit"
+  ],
+  "properties": {
+    "args": {
+      "$ref": "./cmd.roles.issue.v1.schema.json#/properties/args"
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "./cmd.roles.issue.v1.schema.json#/oneOf/0",
+      "properties": {
+        "result": {
+          "oneOf": [
+            {
+              "required": [
+                "op",
+                "key",
+                "created"
+              ],
+              "properties": {
+                "commented": {
+                  "enum": []
+                }
+              }
+            },
+            {
+              "required": [
+                "commented"
+              ],
+              "properties": {
+                "op": {
+                  "enum": []
+                },
+                "created": {
+                  "enum": []
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "$ref": "./cmd.roles.issue.v1.schema.json#/oneOf/1",
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "description": "Common flag usage error. The reason goes to stderr.",
+      "properties": {
+        "exit": {
+          "const": 2
+        },
+        "result": {
+          "enum": []
+        }
+      }
+    }
+  ]
+}
