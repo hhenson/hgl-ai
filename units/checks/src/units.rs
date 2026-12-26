@@ -72,7 +72,7 @@ fn name_ok(name: &str) -> bool {
 }
 
 /// A platform of a `unit.toml`, `linux-arm64`, as a recipe's step names its two parts.
-fn platform(p: &str) -> Option<(Platform, Arch)> {
+pub(crate) fn platform(p: &str) -> Option<(Platform, Arch)> {
     let (os, arch) = p.split_once('-')?;
     let arch = match arch {
         "x86_64" => Arch::X86_64,
@@ -942,7 +942,7 @@ fn has_integration(manifest: &str) -> bool {
 }
 
 /// The lint that a recipe must run, word for word.
-const LINT: &str = "cargo clippy --all-targets --all-features --locked -- -D warnings";
+const LINT: &str = crate::recipe::INTEGRATION_LINT;
 
 /// Whether `run`, a script of `sh -c`, runs [`LINT`] and fails where it fails. It reads
 /// only plain `cargo` commands joined by `&&` or on lines of their own, comment lines and
@@ -968,8 +968,10 @@ fn fails_with_the_lint(run: &str) -> bool {
         .map(|line| line.split("&&").map(words).collect())
         .collect();
     let plain = |word: &&str| {
-        word.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_=./,:+@".contains(c))
+        *word == "'integration*'"
+            || word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_=./,:+@".contains(c))
     };
     if !lists
         .iter()
@@ -991,7 +993,7 @@ fn fails_with_the_lint(run: &str) -> bool {
     })
 }
 
-/// Whether a build of a change on this platform fails where the integration tests do not
+/// Whether the separate recipe fails where the integration tests do not
 /// pass the lint.
 fn lints_every_feature(recipe: &Recipe, (os, arch): (Platform, Arch)) -> bool {
     // A variable can turn the lint off (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, a wrapper,
@@ -1019,7 +1021,10 @@ fn unit_scan_file(path: &str) -> Option<(&str, &str)> {
     let (unit, rel) = rest.split_once('/')?;
     let scanned = rel == "Cargo.toml"
         || rel == "build.rs"
-        || ((rel.starts_with("src/") || rel.starts_with("tests/")) && rel.ends_with(".rs"));
+        || ((rel.starts_with("src/")
+            || rel.starts_with("tests/")
+            || rel.starts_with("integration/"))
+            && rel.ends_with(".rs"));
     scanned.then_some((unit, rel))
 }
 
@@ -5921,6 +5926,7 @@ pub fn check(input: &Input) -> Result<Report> {
     let head = input.head.as_ref();
     let paths = head.paths()?;
     let mut out = Report::new("units");
+    crate::tiers::check(head, &paths, &mut out)?;
     let tracked: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
     let units: BTreeSet<&str> = paths
         .iter()
@@ -6094,8 +6100,7 @@ pub fn check(input: &Input) -> Result<Report> {
                 }
             }
         }
-        // Without it, a lint error in these tests lands and v2's gate then fails on main
-        // (hgl-ai#4320). A unit.toml that cannot be read has a finding of its own.
+        // Keep the integration lint (#4320) in the opt-in recipe (#5807).
         if let Some(toml) = parsed.get(unit)
             && head
                 .read(&format!("units/{unit}/Cargo.toml"))?
@@ -6108,6 +6113,18 @@ pub fn check(input: &Input) -> Result<Report> {
                     "`platforms` is empty: no build lints the integration tests",
                 ));
             }
+            let path = format!("units/{unit}/integration.toml");
+            let Some(integration) = head
+                .read(&path)?
+                .and_then(|s| Recipe::parse_integration(&s).ok())
+            else {
+                out.push(Finding::new(
+                    "recipe",
+                    path,
+                    "missing or invalid integration recipe",
+                ));
+                continue;
+            };
             let without: Vec<&str> = toml
                 .platforms
                 .iter()
@@ -6116,14 +6133,14 @@ pub fn check(input: &Input) -> Result<Report> {
                     !missing.contains(p)
                         && platform(p).is_some_and(|(os, arch)| {
                             has_pr_step(recipe, os, arch)
-                                && !lints_every_feature(recipe, (os, arch))
+                                && !lints_every_feature(&integration, (os, arch))
                         })
                 })
                 .collect();
             if !without.is_empty() {
                 out.push(Finding::new(
                     "recipe",
-                    format!("units/{unit}/recipe.toml"),
+                    path,
                     format!(
                         "no step lints the integration tests and fails with the lint on {}: \
                          run `{LINT}` in a step of its own, with no `env` in the step or the recipe",
@@ -6453,10 +6470,11 @@ mod tests {
     #[test]
     fn a_recipe_lints_the_integration_tests_of_its_unit() {
         const PLAIN: &str = "cargo clippy --all-targets --locked -- -D warnings";
-        const FULL: &str = "cargo clippy --all-targets --all-features --locked -- -D warnings";
+        const FULL: &str =
+            "cargo clippy --test 'integration*' --all-features --locked -- -D warnings";
         let judge = |manifest: &str, step: &str| {
             let recipe = format!("repo = \"r\"\n[[step]]\nname = \"clippy\"\n{step}\n");
-            let mut tree = with("units/tree/recipe.toml", Some(&recipe));
+            let mut tree = with("units/tree/integration.toml", Some(&recipe));
             tree.0
                 .insert("units/tree/Cargo.toml".into(), manifest.into());
             judged(tree)
@@ -6475,7 +6493,7 @@ mod tests {
         ] {
             assert_eq!(judge(tier, &step), [], "{step}");
         }
-        let found = [("recipe", "units/tree/recipe.toml".to_owned())];
+        let found = [("recipe", "units/tree/integration.toml".to_owned())];
         for step in [
             format!("run = \"{PLAIN}\""),
             format!("run = \"{FULL} || true\""),
@@ -6517,7 +6535,8 @@ mod tests {
     #[test]
     fn a_recipe_lints_the_integration_tests_on_each_platform_of_its_unit() {
         const PLAIN: &str = "cargo clippy --all-targets --locked -- -D warnings";
-        const FULL: &str = "cargo clippy --all-targets --all-features --locked -- -D warnings";
+        const FULL: &str =
+            "cargo clippy --test 'integration*' --all-features --locked -- -D warnings";
         // The messages of the findings, where each step after the first has the lint.
         let judge = |platforms: &str, steps: &[&str]| {
             let mut recipe =
@@ -6525,7 +6544,7 @@ mod tests {
             for (n, only) in steps.iter().enumerate() {
                 recipe += &format!("[[step]]\nname = \"full-{n}\"\nrun = \"{FULL}\"\n{only}\n");
             }
-            let mut tree = with("units/tree/recipe.toml", Some(&recipe));
+            let mut tree = with("units/tree/integration.toml", Some(&recipe));
             tree.0.insert(
                 "units/tree/Cargo.toml".into(),
                 "[package]\n[features]\nintegration = []\n".into(),
@@ -6770,7 +6789,12 @@ mod tests {
             "units/tree/Cargo.toml",
             "[package]\n[features]\nintegration = []\n",
         );
-        set(&mut integ, "units/tree/recipe.toml", &lint_left_out);
+        set(&mut integ, "units/tree/integration.toml", &lint_left_out);
+        set(
+            &mut integ,
+            "units/tree/recipe.toml",
+            &lint_left_out.replace(LINT, "cargo fmt"),
+        );
         assert_eq!(judged(integ.clone()), []);
         for bypass in [
             format!(
@@ -6793,10 +6817,14 @@ mod tests {
             ),
         ] {
             let mut mem = integ.clone();
-            set(&mut mem, "units/tree/recipe.toml", &bypass);
+            set(
+                &mut mem,
+                "units/tree/recipe.toml",
+                &bypass.replace(LINT, "cargo fmt"),
+            );
             assert_eq!(
                 judged(mem),
-                [("recipe", "units/tree/recipe.toml".to_owned())],
+                [("recipe", "units/tree/integration.toml".to_owned())],
                 "{bypass}"
             );
         }
@@ -6895,7 +6923,10 @@ mod tests {
                  {bad_step}\n{arm_left_out}"
             );
             assert_eq!(
-                judged(make(&recipe)),
+                judged(make(&recipe))
+                    .into_iter()
+                    .filter(|(rule, _)| *rule == "recipe")
+                    .collect::<Vec<_>>(),
                 [("recipe", "units/tree/recipe.toml".to_owned())],
                 "{bad_step}"
             );
@@ -7241,37 +7272,37 @@ mod tests {
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut c = std::process::Command::new(\"cat\"); let c = c.arg(\"../cap/unit.toml\"); let _ = c.status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut c = std::process::Command::new(\"cat\"); let alias = c.arg(\"local\"); let _ = alias.status(); let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut c = std::process::Command::new(\"cat\"); let alias = &mut c; alias.current_dir(\"..\"); let _ = c.arg(\"cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut c = std::process::Command::new(\"cat\"); let alias = c.arg(\"local\"); let c = 0; let _ = c; let _ = alias.arg(\"../cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t(flag: bool) { let mut c = std::process::Command::new(\"cat\"); if flag && c.current_dir(\"src\").status().is_ok() {} let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t(flag: bool) { let mut c = std::process::Command::new(\"cat\"); if (flag && c.current_dir(\"src\").status().is_ok()) {} let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t(flag: bool) { let mut c = std::process::Command::new(\"cat\"); if !(flag && c.current_dir(\"src\").status().is_ok()) {} let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
@@ -7371,72 +7402,72 @@ mod tests {
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let _ = std::fs::canonicalize(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let here = std::env::current_dir().unwrap(); let _ = here.join(\"../cap/helper\"); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let _ = std::fs::OpenOptions::new().read(true).open(&std::path::Path::new(\"../cap/unit.toml\")); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut opts = std::fs::OpenOptions::new(); { let opts = 0; let _ = opts; } opts.read(true); let _ = opts.open(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let _ = std::process::Command::new(\"cargo\").arg(&std::path::Path::new(\"../cap/Cargo.toml\")); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut cmd = std::process::Command::new(\"cat\"); if let cmd = cmd.arg(\"../cap/unit.toml\").status() { let _ = cmd; } }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t(flag: bool) { let mut cmd = std::process::Command::new(\"cat\"); if flag { cmd.current_dir(\"..\"); } else { cmd.current_dir(\"src\"); } let _ = cmd.arg(\"cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut cmd = std::process::Command::new(\"cat\"); if let cmd = 0 { let _ = cmd; } let _ = cmd.arg(\"../cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut cmd = std::process::Command::new(\"cat\"); cmd.arg(\"../cap/unit.toml\"); if false { cmd = std::process::Command::new(\"cat\"); } let _ = cmd.status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut cmd = std::process::Command::new(\"echo\"); cmd = std::process::Command::new(\"cat\"); let _ = cmd.arg(\"../cap/unit.toml\").status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let mut cmd = std::process::Command::new(\"cat\"); let _ = cmd.arg(\"cap/unit.toml\").status(); let _ = cmd.current_dir(\"..\").status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let p = std::path::Path::new(\"cap/unit.toml\"); let _ = std::process::Command::new(\"cat\").current_dir(\"..\").arg(p).status(); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let _ = std::process::Command::new(\"cat\").current_dir(\"src\").arg(std::path::Path::new(\"../cap/unit.toml\").canonicalize().unwrap()); }\n",
                 "`cap`",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 "fn t() { let _ = std::process::Command::new(\"cat\").current_dir(\"..\").arg(std::path::Path::new(\"cap/unit.toml\")); }\n",
                 "`cap`",
             ),
@@ -7534,27 +7565,27 @@ mod tests {
             ("units/tree/build.rs", overflow_first.as_str(), "`cap`"),
             ("units/tree/build.rs", overflow_last.as_str(), "limit"),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 cmd_overflow.as_str(),
                 "limit",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 cmd_overflow_scope.as_str(),
                 "limit",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 alias_overflow.as_str(),
                 "limit",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 alias_overflow_scope.as_str(),
                 "limit",
             ),
             (
-                "units/tree/tests/integration.rs",
+                "units/tree/integration/live.rs",
                 long_alias_chain.as_str(),
                 "`cap`",
             ),
@@ -7581,7 +7612,7 @@ mod tests {
             "    let _ = std::fs::read(\"../cap/unit.toml\"); let _ = c.arg(\"cap/unit.toml\").status();\n}\n",
         );
         let mut mem = with_unit_reads(None);
-        set(&mut mem, "units/tree/tests/integration.rs", &same_line);
+        set(&mut mem, "units/tree/integration/live.rs", &same_line);
         let found = findings(mem);
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().any(|f| f.2.contains("`cap`")), "{found:?}");
@@ -7614,7 +7645,7 @@ mod tests {
         );
         set(
             &mut declared,
-            "units/tree/tests/integration.rs",
+            "units/tree/integration/live.rs",
             "fn t() {\n\
              let here = std::env::current_dir().unwrap();\n\
              let _ = std::fs::canonicalize(\"../cap/unit.toml\");\n\

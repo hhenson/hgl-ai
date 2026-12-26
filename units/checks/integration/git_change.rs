@@ -3,6 +3,7 @@
 //! (`handles_bootstrap_and_stale_merge_bases`, the merge-base part) and the change rule of
 //! `crates/ci/tests/structure/v3_gate.rs`, moved.
 
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 use support::{Fixture, assert_output};

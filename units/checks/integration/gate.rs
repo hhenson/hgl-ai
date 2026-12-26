@@ -6,6 +6,7 @@
 //! `main`; a rule must reject it by its name and the file, and a clean control passes.
 //! Integration tier: it starts git, sh and the program.
 
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 use std::{
