@@ -9,8 +9,8 @@ use crate::{Result, TreeError, redact::single_line};
 use rustix::{
     fd::{AsFd, OwnedFd},
     fs::{
-        AtFlags, FileType, Mode, OFlags, linkat, mkdirat, open, openat, readlinkat, renameat,
-        statat, unlinkat,
+        AtFlags, FileType, Mode, OFlags, RenameFlags, linkat, mkdirat, open, openat, readlinkat,
+        renameat, renameat_with, statat, unlinkat,
     },
     io::Errno,
 };
@@ -24,7 +24,7 @@ use std::{
 
 /// The print of a directory.
 const DIRECTORY: &str = "directory";
-const HELD: &str = "undo";
+pub(super) const HELD: &str = "undo";
 
 pub(super) struct Aside<'a> {
     pub(super) src: &'a Path,
@@ -230,7 +230,7 @@ impl<'a> Aside<'a> {
             let path = os_path(p);
             let put = self.place(&path, true).and_then(|(dir, to)| {
                 if found == DIRECTORY {
-                    return renameat(held, &name, dir, to);
+                    return renameat_with(held, &name, dir, to, RenameFlags::NOREPLACE);
                 }
                 linkat(held, &name, dir, to, AtFlags::empty())?;
                 unlinkat(held, &name, AtFlags::empty())
@@ -296,7 +296,7 @@ fn made(made: rustix::io::Result<()>) -> rustix::io::Result<()> {
 }
 
 /// The name here of the file at `path`.
-fn name_of(path: &[u8]) -> String {
+pub(super) fn name_of(path: &[u8]) -> String {
     format!("{:x}", Sha256::digest(path))
 }
 

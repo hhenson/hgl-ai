@@ -83,10 +83,9 @@ pub(super) fn next_number(value: &Value) -> u64 {
         .filter_map(|b| b["number"].as_u64())
         .max()
         .unwrap_or(0);
-    let voided = list(value, "voided");
-    (last + 1..)
-        .find(|n| !voided.iter().any(|v| v == n))
-        .unwrap()
+    let voided = list(value, "voided").iter();
+    let voided: std::collections::BTreeSet<_> = voided.filter_map(Value::as_u64).collect();
+    (last + 1..).find(|n| !voided.contains(n)).unwrap()
 }
 
 /// Ends whose round end `host` owes, oldest first.

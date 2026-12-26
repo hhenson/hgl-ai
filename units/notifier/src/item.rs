@@ -13,6 +13,7 @@ use crate::{
     redact::bound,
     release,
     settings::Settings,
+    stall::{self, ActiveStall},
 };
 
 pub const PREFIX: &str = "doc.notifier.item.";
@@ -70,6 +71,49 @@ pub struct Said {
     pub text: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// For a stall reminder: which active stall it belongs to, its original event provenance,
+/// and the state target + reconciliation snapshot needed to reconcile or drop it
+/// independently of `doc.notifier.stalls`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StallRef {
+    pub key: String,
+    pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<u64>,
+    /// Latest observation id/seq used for rule reconciliation (kept separate from original
+    /// `event_id`/`event_seq` provenance when a suppressed report refreshes the reminder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs_event_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "stall::StateTarget::is_none")]
+    pub target: stall::StateTarget,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub state_backed: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub fields_complete: bool,
+    /// Content-addressed `doc.notifier.stall-rows.<id>` holding exact 16-hex tags of all
+    /// statically-matching rows when `fields` overflowed `MAX_FIELDS_BYTES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_ref: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
@@ -81,6 +125,9 @@ pub struct Item {
     /// Of a question: kept here, since its event can expire before a channel takes the item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Asked>,
+    /// Of a stall reminder: its stall key and originating stall event provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<StallRef>,
     pub state: ItemState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
@@ -106,14 +153,65 @@ impl Item {
     /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out is
     /// news and no alarm; every other event here is one that a row makes urgent.
     pub fn new(msg: &Message, settings: &Settings, now: Time) -> Self {
+        Self::build(msg, false, false, None, settings, now)
+    }
+
+    /// The item of a stall event; `repeat` marks a re-notification after its repeat wait.
+    pub fn new_stall(
+        msg: &Message,
+        repeat: bool,
+        state_backed: bool,
+        snap: Option<(stall::FieldSnapshot, Option<String>)>,
+        settings: &Settings,
+        now: Time,
+    ) -> Self {
+        Self::build(msg, repeat, state_backed, snap, settings, now)
+    }
+
+    fn build(
+        msg: &Message,
+        repeat: bool,
+        state_backed: bool,
+        snap: Option<(stall::FieldSnapshot, Option<String>)>,
+        settings: &Settings,
+        now: Time,
+    ) -> Self {
         let (title, priority, link) = if msg.env.kind == release::KIND {
             let (text, link) = release::message(msg, settings);
             (text, Priority::Normal, link)
+        } else if msg.env.kind == stall::KIND {
+            let target = stall::about(msg);
+            let on = about(target.as_ref());
+            let title = shown(
+                &stall::title(&on, &msg.body, repeat),
+                settings.tuning.title_chars as usize,
+            );
+            let link = settings.link(target.as_ref());
+            (title, Priority::Urgent, link)
         } else {
             let title = title(msg, settings.tuning.title_chars as usize);
             let link = settings.link(msg.env.about.as_ref());
             (title, Priority::Urgent, link)
         };
+        let stall = (msg.env.kind == stall::KIND && repeat).then(|| {
+            let (fields, fields_complete, rows_ref) = match snap {
+                Some((s, r)) => (s.fields, s.complete, r),
+                None => (BTreeMap::new(), true, None),
+            };
+            StallRef {
+                key: stall::key(&msg.body),
+                event_id: msg.env.id.clone(),
+                event_seq: Some(msg.place.seq),
+                obs_event_id: None,
+                obs_event_seq: None,
+                target: stall::state_target(&msg.body),
+                named_ids: stall::gate_ids(&msg.body),
+                state_backed,
+                fields,
+                fields_complete,
+                rows_ref,
+            }
+        });
         Self {
             id: msg.env.id.clone(),
             title,
@@ -125,6 +223,56 @@ impl Item {
                 seq: Some(msg.place.seq),
             }),
             asked: Asked::of(msg).filter(|_| msg.env.kind == QUESTION),
+            stall,
+            state: ItemState::Unsent,
+            channel: None,
+            failures: Vec::new(),
+            created_at: Some(now),
+            sent_at: None,
+            next_at: Some(now),
+            wake: None,
+            said: None,
+        }
+    }
+
+    /// A re-notification item for an active stall that is still open on `tick_id`.
+    /// Preserves the synthetic per-tick item id, leaves `source` absent so `source.id == id`
+    /// is never violated, and records the stall key and stall event provenance in `stall`.
+    pub fn stall_reminder(
+        tick_id: &str,
+        stall_key: &str,
+        entry: &ActiveStall,
+        refreshed_detail: Option<&str>,
+        settings: &Settings,
+        now: Time,
+    ) -> Self {
+        let id = stall::reminder_id(tick_id, stall_key);
+        let detail = refreshed_detail.unwrap_or(&entry.detail);
+        let title = shown(
+            &format!("stall still open: {detail}"),
+            settings.tuning.title_chars as usize,
+        );
+        let link = settings.link(entry.about.as_ref());
+        Self {
+            id,
+            title,
+            priority: Priority::Urgent,
+            link,
+            source: None,
+            asked: None,
+            stall: Some(StallRef {
+                key: stall_key.to_owned(),
+                event_id: entry.event_id.clone(),
+                event_seq: entry.event_seq,
+                obs_event_id: None,
+                obs_event_seq: None,
+                target: entry.target.clone(),
+                named_ids: entry.named_ids.clone(),
+                state_backed: entry.state_backed,
+                fields: entry.fields.clone(),
+                fields_complete: entry.fields_complete,
+                rows_ref: entry.rows_ref.clone(),
+            }),
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -145,6 +293,7 @@ impl Item {
             link: settings.link(None),
             source: None,
             asked: None,
+            stall: None,
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -204,6 +353,17 @@ pub struct Row {
 /// The longest text, or row as JSON, that the record of wakes keeps as it is, in bytes.
 const LONG: usize = 1024;
 
+/// Canonical representation of a field name or scalar value for bounded stall matching:
+/// tokens up to 64 bytes (not starting with `sha256:`) stay verbatim; longer tokens are
+/// stored as `sha256:<hex>` so arbitrarily long names and values match exactly within budget.
+pub fn canonical_token(raw: &str) -> String {
+    if raw.len() <= 64 && !raw.starts_with("sha256:") {
+        raw.to_owned()
+    } else {
+        format!("sha256:{}", sha256_hex(raw.as_bytes()))
+    }
+}
+
 /// `text`, or its digest where it is long: the same text always gives the same.
 pub(crate) fn short(text: String) -> String {
     match text.len() <= LONG {
@@ -248,6 +408,71 @@ impl Row {
         };
         self.event == kind && self.when.iter().all(has)
     }
+
+    /// Whether the row matches `body` on all non-live fields (ignoring `free_gb` and
+    /// `min_free_gb` for `disk` stalls, which `doc.state.host` can change while active).
+    pub fn matches_static(&self, kind: &str, body: &Value) -> bool {
+        let is_disk = kind == stall::KIND && body["kind"] == "disk";
+        let has = |(field, values): (&String, &Vec<String>)| {
+            if is_disk && matches!(field.as_str(), "free_gb" | "min_free_gb") {
+                return true;
+            }
+            let given = match &body[field] {
+                Value::String(s) => s.clone(),
+                v @ (Value::Bool(_) | Value::Number(_)) => v.to_string(),
+                _ => return false,
+            };
+            values.contains(&given)
+        };
+        self.event == kind && self.when.iter().all(has)
+    }
+
+    /// Match against pre-extracted canonical scalar fields (used for tracked stalls).
+    pub fn matches_fields(&self, kind: &str, fields: &BTreeMap<String, String>) -> bool {
+        self.event == kind
+            && self.when.iter().all(|(field, values)| {
+                let key = canonical_token(field);
+                fields.get(&key).is_some_and(|stored| {
+                    values.iter().any(|want| canonical_token(want) == *stored)
+                })
+            })
+    }
+
+    /// Stable 64-hex sha256 digest of this row's static (non-live) predicates, used for
+    /// exact matching-row tags when a stall's field projection overflows `MAX_FIELDS_BYTES`.
+    /// For `disk` stalls (`is_disk`), `free_gb` and `min_free_gb` are excluded so narrowing
+    /// or widening live disk thresholds preserves proof of the unchanged static fields.
+    pub fn static_digest_hex(&self, is_disk: bool) -> String {
+        let mut static_when: BTreeMap<&str, &[String]> = BTreeMap::new();
+        for (field, values) in &self.when {
+            if is_disk && matches!(field.as_str(), "free_gb" | "min_free_gb") {
+                continue;
+            }
+            static_when.insert(field.as_str(), values.as_slice());
+        }
+        let payload = (&self.event, static_when);
+        let json = serde_json::to_vec(&payload).expect("a row is JSON");
+        sha256_hex(&json)
+    }
+
+    /// Whether `field` with optional measured value `value` satisfies this row's `when`
+    /// constraint on `field`: if the row names `field`, a matching value MUST be present
+    /// (matching `Row::matches`); if the row does not name `field`, always `true`.
+    pub fn allows_opt_field(&self, field: &str, value: Option<&str>) -> bool {
+        let Some(values) = self.when.get(field) else {
+            return true;
+        };
+        let Some(value) = value else {
+            return false;
+        };
+        let canon = canonical_token(value);
+        values.iter().any(|want| canonical_token(want) == canon)
+    }
+
+    /// The body field names this row filters on under `when`.
+    pub fn when_fields(&self) -> impl Iterator<Item = &str> {
+        self.when.keys().map(String::as_str)
+    }
 }
 
 /// `evt.x.y field=a|b`.
@@ -272,7 +497,7 @@ pub fn rows(rules: &Value) -> Result<Vec<Row>, String> {
 }
 
 /// `demo#12`, with the pull request where there is one.
-fn about(about: Option<&About>) -> String {
+pub(crate) fn about(about: Option<&About>) -> String {
     let Some(a) = about else {
         return "the fleet".into();
     };
@@ -292,6 +517,9 @@ pub fn subject(msg: &Message) -> String {
     // One version put back on many hosts is one matter.
     if msg.env.kind == "evt.deploy.rolled_back" {
         return format!("unit {}", text("unit"));
+    }
+    if msg.env.kind == stall::KIND {
+        return format!("stall {}", stall::key(b));
     }
     let about = msg.env.about.as_ref();
     let repo = about.and_then(|a| a.repo.as_deref());

@@ -2,13 +2,14 @@
 //! (design/v3/3-contracts.md, "One command shape"): the operator's side of
 //! `req.bridge.override`. The words are read whole before the hub is reached.
 use super::*;
+use kit::hub::Seat;
 use kit::{
     Answer, Override, State,
     command::{Done, Usage, WithValue},
     hub::is_id,
     way::{SKIP, UNSKIP},
 };
-use ways::{DELIVER, DROP, MOVE, READY, TREE_REMOVE, TREE_SET_BRANCH, TURNS};
+use ways::{DELIVER, DROP, MOVE, READY, SEAT_RENEW, TREE_REMOVE, TREE_SET_BRANCH, TURNS};
 
 const TEXT: &str = "usage: hgl-ai bridge override WAY ITEM --reason REASON [--thread ID] [--id ID]
   deliver NOTE --at REVISION|none     start this note's turn though its seat is held or limited
@@ -20,6 +21,10 @@ const TEXT: &str = "usage: hgl-ai bridge override WAY ITEM --reason REASON [--th
   tree remove TREE                    remove the task's place on its host, its work saved first
   tree set-branch TREE BRANCH         register the branch of a task's tree
   turns REPO#ISSUE                    publish the ends of the task's writing turns again
+  seat renew SEAT --at REVISION --host HOST
+                                      rewrite a seat's document that cannot be read, with each
+                                      part that can (SEAT as the document is keyed:
+                                      worker.ROLE.REPO.ISSUE, control.NAME, topic.NAME.REPO.ISSUE)
   skip|unskip MESSAGE                 set a stuck message aside, or give it again";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
@@ -37,9 +42,14 @@ pub(super) fn list() -> Done {
 pub(super) struct Order {
     body: Value,
     id: Option<String>,
+    /// The version of `override.bridge` that has the way.
+    v: u32,
     /// The host whose bridge alone can do it.
     host: Option<String>,
 }
+
+/// The most characters of an item's `id`. A longer key goes as its parts.
+const LONGEST_ID: usize = 256;
 
 pub(super) fn task(text: &str) -> Result<Value> {
     let parts = text.rsplit_once('#');
@@ -77,6 +87,15 @@ pub(super) fn parse(args: &[&str], contracts: &mut Contracts) -> Result<Order> {
             (TREE_SET_BRANCH, json!({"id":tree,"host":host}))
         }
         [TURNS, of] => (TURNS, task(of)?),
+        ["seat", "renew", key] | [SEAT_RENEW, key] => {
+            let seat = Seat::from_key(key).map_err(|why| usage(format!("{key:?}: {why}")))?;
+            let item = if key.chars().count() > LONGEST_ID {
+                json!({ "seat": seat })
+            } else {
+                json!({ "id": key })
+            };
+            (SEAT_RENEW, item)
+        }
         [way @ (SKIP | UNSKIP), message] => (*way, json!({"id":message})),
         _ => return Err(usage("override needs a way and its item")),
     };
@@ -84,7 +103,8 @@ pub(super) fn parse(args: &[&str], contracts: &mut Contracts) -> Result<Order> {
     while let [flag, tail @ ..] = rest {
         let known = match *flag {
             "--reason" | "--thread" | "--id" => true,
-            "--at" => matches!(way, DELIVER | DROP | MOVE),
+            "--at" => matches!(way, DELIVER | DROP | MOVE | SEAT_RENEW),
+            "--host" => way == SEAT_RENEW,
             "--pr" => way == READY,
             _ => false,
         };
@@ -112,7 +132,22 @@ pub(super) fn parse(args: &[&str], contracts: &mut Contracts) -> Result<Order> {
                 "{way} needs --at, the revision of the note's document as you read it"
             )));
         }
+        None if way == SEAT_RENEW => {
+            return Err(usage(format!(
+                "{way} needs --at, the revision of the seat's document as you read it"
+            )));
+        }
         None => {}
+    }
+    if way == SEAT_RENEW {
+        let on = given.get("--host").ok_or_else(|| {
+            usage(format!(
+                "{way} needs --host, the host whose bridge does it: the seat's own, or another \
+                 where that bridge is away"
+            ))
+        })?;
+        item["host"] = json!(on);
+        host = Some((*on).to_owned());
     }
     if let Some(pr) = given.get("--pr") {
         let pr: u64 = pr
@@ -136,14 +171,13 @@ pub(super) fn parse(args: &[&str], contracts: &mut Contracts) -> Result<Order> {
     let read = serde_json::from_value::<Override>(body.clone()).map_err(usage)?;
     read.check().map_err(usage)?;
     let own = !matches!(way, SKIP | UNSKIP);
-    if own
-        && !contracts
-            .check_value("override.bridge.v1", &body)
-            .is_empty()
-    {
+    // An older bridge reads the ways of the first version alone.
+    let v = if way == SEAT_RENEW { 2 } else { 1 };
+    let contract = format!("override.bridge.v{v}");
+    if own && !contracts.check_value(&contract, &body).is_empty() {
         return Err(usage(format!("{way} takes no such item: {}", body["item"])));
     }
-    Ok(Order { body, id, host })
+    Ok(Order { body, id, v, host })
 }
 
 /// Ask a bridge as `hub`'s identity, and wait for the answer as long as `[bridge.tuning]
@@ -170,10 +204,18 @@ pub(super) async fn answer(
     }
 }
 
+/// The row of the request `id` in the seat's document. Null: it has none now.
+fn renewal(doc: Option<kit::Doc>, id: &str) -> Value {
+    let rows = doc.map(|doc| doc.value["renewed"].clone());
+    let rows = rows.as_ref().and_then(Value::as_array);
+    let row = rows.and_then(|rows| rows.iter().rev().find(|row| row["request"] == id));
+    row.cloned().unwrap_or_default()
+}
+
 impl Order {
     /// Send it as `hub`'s identity, which has to be the operator's.
     pub async fn send(&self, hub: &dyn Hub, tuning: &tuning::InForce) -> Result<Done> {
-        let mut draft = Draft::new("req.bridge.override", self.body.clone());
+        let mut draft = Draft::new("req.bridge.override", self.body.clone()).v(self.v);
         if let Some(id) = &self.id {
             draft = draft.id(id);
         }
@@ -182,17 +224,61 @@ impl Order {
         }
         let (id, reply) = answer(hub, draft, tuning).await?;
         let (way, item) = (self.body["way"].as_str().unwrap(), &self.body["item"]);
-        let item = match item["id"].as_str() {
-            Some(id) => id.to_owned(),
-            None => format!("{}#{}", item["repo"].as_str().unwrap_or(""), item["issue"]),
+        let seat = serde_json::from_value::<Seat>(item["seat"].clone());
+        let named = seat.as_ref().ok().cloned();
+        let item = match (item["id"].as_str(), seat) {
+            (Some(id), _) => id.to_owned(),
+            (None, Ok(seat)) => seat.key().map_err(anyhow::Error::msg)?,
+            (None, Err(_)) => {
+                format!("{}#{}", item["repo"].as_str().unwrap_or(""), item["issue"])
+            }
         };
-        let value = reply.body(&id);
+        let mut value = reply.body(&id);
         if reply.state == State::Refused {
             let reason = reply.with_reason().reason.unwrap_or_default();
             let why = format!("{way} {item} refused: {reason} ({id})");
             return Err(WithValue::new(anyhow::Error::msg(why), value).into());
         }
-        Ok(Done::new(value, format!("{way} {item} done ({id})\n")))
+        let mut text = format!("{way} {item} done ({id})\n");
+        if way == SEAT_RENEW {
+            // The kit's reply says only that it is done. The record says what was lost.
+            let record = format!("doc.bridge.override.{id}");
+            match hub.doc_get(&record).await {
+                Ok(Some(doc)) => {
+                    for line in bindings::list(&doc.value, "set_aside") {
+                        text += &format!("  {}\n", line.as_str().unwrap_or_default());
+                    }
+                    value["set_aside"] = json!(bindings::list(&doc.value, "set_aside"));
+                    let mut row = doc.value["after"]["renewed"].clone();
+                    if row.is_null()
+                        && let Some(seat) = named.or_else(|| Seat::from_key(&item).ok())
+                    {
+                        // Too large for the record: the seat's document has it.
+                        let key = seat::document(&seat::key(&seat)?);
+                        row = renewal(hub.doc_get(&key).await.ok().flatten(), &id);
+                    }
+                    value["renewed"] = row;
+                    // The lines above have bounds, and this has none.
+                    let lost = bindings::list(&value["renewed"], "lost").iter();
+                    let lost = lost.filter_map(Value::as_str).map(str::to_owned);
+                    let mut lost: Vec<_> = lost.collect();
+                    if lost.last().is_some_and(|last| last == "other") {
+                        // Not each name had room there, and then no part but the numbers stayed.
+                        let copy = format!("doc.bridge.before.{id}");
+                        match hub.doc_get(&copy).await {
+                            Ok(Some(old)) => lost = ways::every_part(&old.value),
+                            _ => text += &format!("  the list is not complete: {copy} has it\n"),
+                        }
+                    }
+                    if !lost.is_empty() {
+                        text += &format!("  dropped parts: {}\n", lost.join(", "));
+                        value["dropped"] = json!(lost);
+                    }
+                }
+                _ => text += &format!("  what it dropped could not be read: {record} has it\n"),
+            }
+        }
+        Ok(Done::new(value, text))
     }
 }
 
@@ -209,6 +295,9 @@ mod tests {
         let mut contracts = contracts();
         let head = "fa523356b2ef823f75069e9e779c685c9378be58";
         let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        // Each `_` takes three characters in a key.
+        let parts = json!({"kind":"worker","role":"impl","repo":"_".repeat(90),"issue":12});
+        let long = format!("worker.impl.{}.12", "_5f".repeat(90));
         for (args, body, host) in [
             (
                 "deliver n1 --at none",
@@ -251,6 +340,17 @@ mod tests {
                 json!({"way":TURNS,"item":{"repo":"demo","issue":12}}),
                 None,
             ),
+            (
+                "seat renew worker.impl.hgl-ai.2734 --at 118 --host host-a",
+                json!({"way":SEAT_RENEW,
+                    "item":{"id":"worker.impl.hgl-ai.2734","at":118,"host":"host-a"}}),
+                Some("host-a"),
+            ),
+            (
+                &format!("seat renew {long} --at 118 --host host-a"),
+                json!({"way":SEAT_RENEW,"item":{"seat":parts,"at":118,"host":"host-a"}}),
+                Some("host-a"),
+            ),
             ("skip m1", json!({"way":SKIP,"item":{"id":"m1"}}), None),
         ] {
             let mut args: Vec<_> = args.split(' ').collect();
@@ -261,6 +361,7 @@ mod tests {
             assert_eq!(order.body, body);
             assert_eq!(order.host.as_deref(), host, "{args:?}");
             assert_eq!(order.id.as_deref(), Some("r1"));
+            assert_eq!(order.v == 2, order.body["way"] == SEAT_RENEW);
         }
     }
 
@@ -308,6 +409,11 @@ mod tests {
             "turns demo#12 --reason",
             "turns demo#12 --reason r --id a.b",
             "resend n1 --reason r",
+            "seat renew desk --at 4 --host host-a --reason r",
+            "seat renew control.desk --host host-a --reason r",
+            "seat renew control.desk --at none --host host-a --reason r",
+            "seat renew control.desk --at 4 --reason r",
+            "drop n1 --at none --host host-a --reason r",
         ] {
             let args: Vec<_> = args.split(' ').collect();
             let error = parse(&args, &mut contracts).unwrap_err();
