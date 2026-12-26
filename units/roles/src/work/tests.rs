@@ -4438,8 +4438,6 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         assert!(err_rec.contains(&want), "{err_rec}");
         assert!(held.exists());
         let mut writer = holder.lock().unwrap().take().unwrap();
-        aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
-        assert!(e.record().archived.contains_key(arch_name));
         writer.set_len(0).unwrap();
         writer.seek(std::io::SeekFrom::Start(0)).unwrap();
         writer.write_all(b"after-drop-merge\n").unwrap();
@@ -4540,6 +4538,8 @@ fn a_concurrent_edit_to_a_conflicted_file_is_not_overwritten_when_labeling() {
         let (arch_name, _) = archived.iter().next().unwrap();
         let arch_path = e.dir.join(aside::ARCHIVES).join(arch_name);
         let mut writer = holder.lock().unwrap().take().unwrap();
+        aside::run_without_lease(|| e.trees.drop_merge(&e.dir).unwrap());
+        assert!(e.record().archived.contains_key(arch_name));
         writer.set_len(0).unwrap();
         writer.seek(std::io::SeekFrom::Start(0)).unwrap();
         writer.write_all(b"late-fallback-edit\n").unwrap();
