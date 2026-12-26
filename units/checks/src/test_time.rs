@@ -927,6 +927,75 @@ type Sites = BTreeMap<String, [Vec<usize>; KINDS.len()]>;
 type Tree = BTreeMap<String, String>;
 
 fn sites(files: &Tree, manifests: &Tree) -> Sites {
+    scan(files, manifests, false)
+}
+
+// Trace a request builder back through method calls and local bindings.
+// A channel's send or a map's get alone says nothing about the network.
+fn http_request(code: &str, mut end: usize, imports: &Imports) -> bool {
+    loop {
+        match extract_receiver(code, end) {
+            Some(Receiver::Type(pos, ty)) => {
+                return matches!(
+                    imports.resolve(pos, ty).as_str(),
+                    "reqwest::Client" | "reqwest::blocking::Client" | "ureq::Agent"
+                );
+            }
+            Some(Receiver::Var(pos, name)) => {
+                let Some(semi) = binding_let_pos(code, pos, name, imports)
+                    .and_then(|start| statement_semi(code, start))
+                    .filter(|&semi| semi < pos)
+                else {
+                    return false;
+                };
+                end = semi;
+            }
+            None => return false,
+        }
+    }
+}
+
+fn http_sites(code: &str, imports: &Imports, offsets: &mut BTreeSet<usize>) {
+    let mut names = BTreeSet::from(["get"]);
+    for (path, name) in imports.by_scope.values().flatten() {
+        if path.ends_with("::get") {
+            names.insert(name);
+        }
+    }
+    for call in re!(r"\b([a-zA-Z_]\w*)\s*\(").captures_iter(code) {
+        if names.contains(&call[1])
+            && let Some((start, path)) = extract_path_before(code, call.get(0).unwrap().end() - 1)
+            && !code[..start].trim_end().ends_with('.')
+            && matches!(
+                imports.resolve(start, path).as_str(),
+                "reqwest::get" | "reqwest::blocking::get" | "ureq::get"
+            )
+        {
+            offsets.insert(start);
+        }
+    }
+    for m in re!(r"\.\s*(?:send|execute|call)\s*\(").find_iter(code) {
+        if http_request(code, m.start(), imports) {
+            offsets.insert(m.start());
+        }
+    }
+}
+
+/// Absolute boundary of the change tier. The test-time ratchet's local
+/// exceptions apply only to the ratchet, never to this check.
+pub(crate) fn integration_sites(files: &Tree, manifests: &Tree) -> BTreeMap<String, Vec<usize>> {
+    scan(files, manifests, true)
+        .into_iter()
+        .filter_map(|(path, [_, mut process, servers])| {
+            process.extend(servers);
+            process.sort_unstable();
+            process.dedup();
+            (!process.is_empty()).then_some((path, process))
+        })
+        .collect()
+}
+
+fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
     let mut found = Sites::new();
     for (path, views) in unit_test_code(files, manifests) {
         let raw = &files[&path];
@@ -939,6 +1008,36 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
             let (_, code) = strip_comments(&test);
             let imports = Imports::parse(&full_code);
 
+            if boundary {
+                for m in
+                    re!(r"::\s*(bind|connect|serve|connect_with_options)\s*\(").find_iter(&code)
+                {
+                    if let Some((start, path)) = extract_path_before(&code, m.start()) {
+                        let path = imports.resolve(start, path);
+                        let ty = path.rsplit("::").next().unwrap_or_default();
+                        if matches!(
+                            ty,
+                            "TcpListener"
+                                | "TcpStream"
+                                | "UnixListener"
+                                | "UnixStream"
+                                | "PlayedRelay"
+                                | "NatsHub"
+                                | "async_nats"
+                                | "axum"
+                                | "Endpoint"
+                        ) {
+                            hub_offsets.insert(start);
+                        }
+                    }
+                }
+                if full_code.contains("reqwest") || full_code.contains("ureq") {
+                    http_sites(&code, &imports, &mut hub_offsets);
+                }
+                for m in re!(r"\b(?:nats_server|axum\s*::\s*serve)\s*\(").find_iter(&code) {
+                    hub_offsets.insert(m.start());
+                }
+            }
             for m in re!(r"::\s*now\s*\(").find_iter(&code) {
                 if let Some((start, raw_path)) = extract_path_before(&code, m.start())
                     && is_wall_clock(&imports.resolve(start, raw_path))
@@ -984,7 +1083,11 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
             lines(process_offsets),
             lines(hub_offsets),
         ];
-        let excepted = excepted(raw);
+        let excepted = if boundary {
+            BTreeSet::new()
+        } else {
+            excepted(raw)
+        };
         for lines in &mut at {
             lines.retain(|line| !excepted.contains(line));
             lines.sort_unstable();

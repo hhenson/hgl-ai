@@ -2,6 +2,7 @@
 //! change is read with git's own diff. v2's `validates_move_and_split_origins_for_tier_three`
 //! (crates/ci/tests/structure.rs), adapted: a moved file is a gone file and a new one.
 
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 use support::{Fixture, assert_output};

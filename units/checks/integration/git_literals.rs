@@ -3,6 +3,7 @@
 //! baseline, generated-asset and provenance tests are not carried (v2's, with the baseline
 //! they test); the others are, on the three v3 directories.
 
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 use support::{Fixture, assert_output};

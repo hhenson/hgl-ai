@@ -194,7 +194,8 @@ fn test_spans(code: &str, text: &str) -> Vec<Span> {
 
 /// A target's `tests/` and `benches/`, and the kit's shared test support.
 fn test_directory(path: &str) -> bool {
-    re!(r"^(?:units/[^/]+|kit)/(?:tests|benches)/|^kit/src/testing(?:/|\.rs$)").is_match(path)
+    re!(r"^(?:units/[^/]+|kit)/(?:tests|integration|benches)/|^kit/src/testing(?:/|\.rs$)")
+        .is_match(path)
 }
 
 fn parent(path: &str) -> &str {
@@ -313,6 +314,12 @@ fn modules(path: &str, text: &str, raw: &str, is_root: bool) -> Vec<String> {
     let (_, text_code) = strip_comments(text);
     let inline = inline_modules(&raw_text, &raw_code);
     let mut candidates = Vec::new();
+    // A crate wrapper can include its implementation at the crate root.
+    for m in re!(r#"\binclude!\s*\(\s*"([^"]+\.rs)"\s*\)"#).captures_iter(&raw_text) {
+        if text_code[m.get(0).unwrap().start()..].starts_with("include!") {
+            candidates.push(normalize_join(parent(path), &m[1]));
+        }
+    }
     for m in module_decls(&text_code) {
         let offset = m.get(0).map_or(0, |m| m.start());
         let enclosed = inline
@@ -385,17 +392,11 @@ struct TargetConfig {
     enabled_tests: BTreeSet<String>,
 }
 
-fn default_features(table: &toml::Table) -> BTreeSet<String> {
+pub(crate) fn features_from(table: &toml::Table, root: &str) -> BTreeSet<String> {
     let Some(features) = table.get("features").and_then(toml::Value::as_table) else {
         return BTreeSet::new();
     };
-    let mut pending: Vec<String> = features
-        .get("default")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
+    let mut pending = vec![root.to_owned()];
     let mut enabled = BTreeSet::new();
     while let Some(name) = pending.pop() {
         if !enabled.insert(name.clone()) {
@@ -450,7 +451,8 @@ fn target_config(
     let mut disabled_tests = BTreeSet::new();
 
     if let Some(table) = manifest.and_then(|text| toml::from_str::<toml::Table>(text).ok()) {
-        defaults = default_features(&table);
+        defaults = features_from(&table, "default");
+        defaults.remove("default");
         let package = table.get("package").and_then(toml::Value::as_table);
         let pkg_name = package
             .and_then(|p| p.get("name"))

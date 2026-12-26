@@ -1,6 +1,7 @@
 //! The `layers` command in git fixtures (integration tier): runs the compiled program on
 //! real checkouts with and without `--root`.
 
+#[path = "../tests/support/mod.rs"]
 mod support;
 
 use support::{Fixture, assert_output};

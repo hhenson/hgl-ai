@@ -36,31 +36,31 @@ name = "contracts"
 path = "tests/contracts.rs"
 
 [[test]]
-name = "git_change"
-path = "tests/git_change.rs"
+name = "integration_git_change"
+path = "integration/git_change.rs"
 required-features = ["integration"]
 
 [[test]]
-name = "git_contracts"
-path = "tests/git_contracts.rs"
+name = "integration_git_contracts"
+path = "integration/git_contracts.rs"
 required-features = ["integration"]
 
 [[test]]
-name = "git_units"
-path = "tests/git_units.rs"
+name = "integration_git_layers"
+path = "integration/git_layers.rs"
 required-features = ["integration"]
 
 [[test]]
-name = "git_literals"
-path = "tests/git_literals.rs"
+name = "integration_git_literals"
+path = "integration/git_literals.rs"
 required-features = ["integration"]
 
 [[test]]
-name = "git_layers"
-path = "tests/git_layers.rs"
+name = "integration_git_units"
+path = "integration/git_units.rs"
 required-features = ["integration"]
 
 [[test]]
-name = "gate"
-path = "tests/gate.rs"
+name = "integration_gate"
+path = "integration/gate.rs"
 required-features = ["integration"]
