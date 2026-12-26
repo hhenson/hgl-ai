@@ -382,7 +382,7 @@ impl Lane {
                 crate::exec::record::Records::new(records.clone()),
                 cfg.resources.concurrency,
                 &cfg.root.join("ledger"),
-                move || figures.read().rules,
+                move || figures.read().rules.clone(),
             )?)
         } else {
             None
@@ -473,7 +473,7 @@ impl Lane {
     }
     /// The step figures in force by name, and the bytes of the pool, if there is one.
     pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
-        let rules = self.in_force_now().rules;
+        let rules = self.in_force_now().rules.clone();
         let pool = self.admission.as_ref().map(|_| rules.total);
         (rules.report(), pool)
     }
@@ -539,6 +539,17 @@ impl Lane {
             Some(why) => bail!(why),
         }
     }
+    fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
+        if let Some(host) = &self.admission {
+            host.check_jobs(
+                recipe,
+                crate::build::Platform::current().context("unknown tester platform")?,
+            )
+            .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
         let mut text = Vec::new();
@@ -558,6 +569,7 @@ impl Lane {
             if text.len() as u64 == size {
                 let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
                 check_owner(&recipe, b)?;
+                self.check_jobs(&recipe)?;
                 return Ok(recipe);
             }
         }
@@ -815,6 +827,7 @@ impl Lane {
             crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
         let mut recipe = Recipe::parse(&text)?;
         check_owner(&recipe, r)?;
+        self.check_jobs(&recipe)?;
         let only = crate::plan::selectors(r)?;
         if let Some(names) = &only {
             for name in names {
@@ -1014,7 +1027,7 @@ fn a_build_is_judged_by_the_programs_own_contracts_not_by_a_named_directory() {
 }
 
 #[test]
-fn a_job_floor_out_of_range_stops_the_start_with_and_without_a_pool() {
+fn a_job_count_out_of_range_stops_the_start_with_and_without_a_pool() {
     let root = tempfile::tempdir().unwrap();
     let start = |resources: Value| {
         let cfg = json!({"host":"test-a","root":root.path(),
@@ -1022,14 +1035,14 @@ fn a_job_floor_out_of_range_stops_the_start_with_and_without_a_pool() {
         Lane::with_method(serde_json::from_value(cfg).unwrap(), Method::Rlimit)
     };
     for resources in [
-        json!({"step_min_jobs":1025}),
-        json!({"step_min_jobs":1025,"concurrency":0}),
-        json!({"step_min_jobs":1025,"concurrency":1}),
+        json!({"step_jobs":1025}),
+        json!({"step_jobs":1025,"concurrency":0}),
+        json!({"step_jobs":1025,"concurrency":1}),
     ] {
         let e = start(resources.clone()).err().unwrap().to_string();
-        assert!(e.contains("resources.step_min_jobs"), "{resources}: {e}");
+        assert!(e.contains("resources.step_jobs"), "{resources}: {e}");
     }
-    assert!(start(json!({"step_min_jobs":1024})).is_ok());
+    assert!(start(json!({"step_jobs":1024})).is_ok());
 }
 
 #[test]

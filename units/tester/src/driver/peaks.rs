@@ -113,7 +113,7 @@ mod tests {
             let clock = host.script_clock();
             let set = Arc::new(Mutex::new(Rules::of(gib * GIB)));
             let read = set.clone();
-            host.follow(move || *read.lock().unwrap());
+            host.follow(move || read.lock().unwrap().clone());
             (Self { host, set }, clock)
         }
         fn client(&self) -> Client {
@@ -166,7 +166,7 @@ mod tests {
     fn a_measured_peak_counts_with_the_jobs_of_its_run() {
         const MIB: u64 = 1 << 20;
         let (pool, _) = Pool::new(48);
-        let unit = step("unit", "memcap_gb=32\nmemory_per_job_mib=1024");
+        let unit = step("unit", "jobs=32\nmemcap_gb=32\nmemory_per_job_mib=1024");
         let client = pool.client();
         let grant = |step: &Step| {
             let permit = ask(&client, "gate", step).unwrap();
@@ -184,12 +184,12 @@ mod tests {
         assert_eq!(grant(&unit), (32, 32 * 1024));
         let few = step(
             "unit",
-            "memcap_gb=32\nmemory_per_job_mib=1024\njob_budget_mib=16384",
+            "jobs=16\nmemcap_gb=32\nmemory_per_job_mib=1024\njob_budget_mib=16384",
         );
         assert_eq!(grant(&few), (16, 2048 + 256 + 14 * 1024));
-        // With 10 GiB free, it gets as many as fit.
+        // With 10 GiB free, the full request waits.
         let held = pool.client().take(38 * GIB, false).unwrap();
-        assert_eq!(grant(&unit), (9, 2048 + 256 + 7 * 1024));
+        assert!(ask(&client, "gate", &unit).is_none());
         drop(held);
         // The run that asks for the most counts, whichever peak is the highest.
         ran("r02", Some(16), 4 * GIB);
@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(grant(&few), (16, 1024 + 256 + 16 * 1024));
         // Without an estimate the peak is all there is to go by.
         let plain = step("unit", "");
-        assert_eq!(grant(&plain), (32, 1024 + 256));
+        assert_eq!(grant(&plain), (2, 1024 + 256));
     }
 
     /// Its share of the cores is fixed, and what it reserves is not more than the pool.
@@ -211,7 +211,7 @@ mod tests {
     fn a_measured_step_of_a_session_reserves_for_the_jobs_it_gets() {
         let mut host = Host::new(24 * GIB, 32, false);
         host.session(8);
-        let unit = step("unit", "memcap_gb=20\nmemory_per_job_mib=2048");
+        let unit = step("unit", "jobs=8\nmemcap_gb=20\nmemory_per_job_mib=2048");
         let client = host.build().client(|| {});
         let mut row = StepSummary::new("unit", StepStatus::Pass);
         (row.peak_bytes, row.jobs) = (Some(2 * GIB), Some(4));
@@ -223,8 +223,7 @@ mod tests {
         assert_eq!((beside.jobs, beside.reserved), (8, 10 * GIB + (256 << 20)));
         drop(held);
         let _other = host.build().client(|| {}).take(8 * GIB, false).unwrap();
-        let few = ask(&client, "gate", &unit).unwrap();
-        assert_eq!((few.jobs, few.reserved), (5, 4 * GIB + (256 << 20)));
+        assert!(ask(&client, "gate", &unit).is_none());
     }
 
     #[test]
@@ -288,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_step_passes_a_waiting_large_one_which_still_gets_its_turn() {
+    fn a_small_step_waits_behind_the_earlier_large_one() {
         let (pool, at) = Pool::new(48);
         let (large, small) = (step("large", "memcap_gb=40"), step("small", "memcap_gb=4"));
         let (first, second, third) = (pool.client(), pool.client(), pool.client());
@@ -296,9 +295,7 @@ mod tests {
         at(1);
         assert!(ask(&second, "gate", &large).is_none());
         at(120);
-        // `step_backfill_seconds` after the large one began to wait, none passes it.
-        let passed = ask(&third, "gate", &small).unwrap();
-        drop(passed);
+        assert!(ask(&third, "gate", &small).is_none());
         at(121);
         assert!(ask(&third, "gate", &small).is_none());
         drop(held);
@@ -353,7 +350,7 @@ mod tests {
         );
         assert_eq!(pool.reserved(&scope, &step("night", "")), 32 * GIB);
         // The records have the jobs too.
-        let four = "memory_per_job_mib=1024\njob_budget_mib=4096";
+        let four = "jobs=4\nmemory_per_job_mib=1024\njob_budget_mib=4096";
         assert_eq!(
             pool.reserved(&scope, &step("unit", four)),
             4 * GIB + (256 << 20)

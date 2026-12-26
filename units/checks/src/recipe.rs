@@ -458,8 +458,10 @@ pub struct Step {
     /// Optional working budget for inner jobs, leaving room for other processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_budget_mib: Option<u32>,
-    /// Fewest inner jobs to grant while memory allows, however busy the host
-    /// is at dispatch: a grant never grows, so a long step keeps it for life.
+    /// Exact number of processors to reserve until the step ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u32>,
+    /// Older recipes use this spelling and require a memory estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_jobs: Option<u32>,
     /// Cargo output group for an audited concurrent recipe.
@@ -864,6 +866,19 @@ impl Recipe {
                     "job_budget_mib requires memory_per_job_mib and must fit one job",
                 ));
             }
+            if let Some(jobs) = s.jobs {
+                if jobs == 0 || s.min_jobs.is_some() {
+                    return Err(at("jobs must be positive and cannot accompany min_jobs"));
+                }
+                let budget = s
+                    .job_budget_mib
+                    .map_or(s.memcap_gb.unwrap_or(DEFAULT_MEMCAP_GB) << 10, u64::from);
+                if s.memory_per_job_mib
+                    .is_some_and(|mib| u64::from(mib) * u64::from(jobs) > budget)
+                {
+                    return Err(at("jobs must fit the job budget"));
+                }
+            }
             if let Some(jobs) = s.min_jobs {
                 let budget = s
                     .job_budget_mib
@@ -1216,6 +1231,10 @@ time = "40m"
         assert!(parse("memory_per_job_mib=1\njob_budget_mib=1025\nmemcap_gb=1").is_err());
         assert!(parse("memory_per_job_mib=2\njob_budget_mib=1").is_err());
         for (fields, ok) in [
+            ("jobs=12", true),
+            ("jobs=0", false),
+            ("jobs=4\nmemory_per_job_mib=512\njob_budget_mib=1024", false),
+            ("jobs=2\nmin_jobs=2\nmemory_per_job_mib=512", false),
             ("min_jobs=2", false),
             ("min_jobs=0\nmemory_per_job_mib=512", false),
             (

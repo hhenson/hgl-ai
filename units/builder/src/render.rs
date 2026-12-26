@@ -127,9 +127,10 @@ pub(crate) fn waiting(w: &AdmissionWait) -> String {
         format!("{n} idle cores")
     });
     format!(
-        "waiting: step {} asks {}, held by {}{ahead}; {pool}; {available}; {cores}",
+        "waiting: step {} asks {}{}, held by {}{ahead}; {pool}; {available}; {cores}",
         cut(&w.step, 60),
         size(w.request_bytes),
+        w.jobs.map(|n| format!(" and {n} jobs")).unwrap_or_default(),
         w.reason.as_str(),
     )
 }
@@ -426,7 +427,7 @@ const RESOURCE_COLUMNS: [(&str, bool); 9] = [
     ("POOL", true),
     ("RESERVE", true),
     ("PARALLEL", true),
-    ("MIN_JOBS", true),
+    ("JOBS_SET", true),
     ("SDK_JOBS", true),
     ("ARTIFACTS", true),
     ("REV", false),
@@ -498,7 +499,7 @@ pub fn resources(rows: &[Value]) -> String {
             let par = fig("step_max_parallel")
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), limit_or_unlimited);
-            let min = fig("step_min_jobs")
+            let jobs = fig("step_jobs")
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), |n| n.to_string());
             let sdk = fig("step_sdk_jobs")
@@ -512,7 +513,7 @@ pub fn resources(rows: &[Value]) -> String {
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), |r| format!("r{r}"));
             let status = resource_status(row, in_force.is_some());
-            [host, pool, res, par, min, sdk, art, rev, status]
+            [host, pool, res, par, jobs, sdk, art, rev, status]
         })
         .collect();
     format_table(&RESOURCE_COLUMNS, &cells)
@@ -1341,6 +1342,10 @@ mod tests {
                     request; pool charged 150G of 159G (48G resident); MemAvailable allows 62G; \
                     77 idle cores\n";
         assert!(super::render(&s).contains(line), "{}", super::render(&s));
+        let w = s.admission.as_mut().unwrap();
+        (w.reason, w.jobs, w.ahead_bytes) = (crate::build::AdmissionBlock::Jobs, Some(12), None);
+        assert!(super::render(&s).contains("12 jobs, held by processors in use"));
+        s.admission.as_mut().unwrap().jobs = None;
         // A macOS pool: no MemAvailable, a fixed CPU share, no cgroup RSS.
         let w = s.admission.as_mut().unwrap();
         (w.reason, w.ahead_bytes) = (crate::build::AdmissionBlock::MemoryPool, None);
@@ -1421,7 +1426,7 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
                     "figures": {
                         "step_reserve_gib": 12.5,
                         "step_max_parallel": 0,
-                        "step_min_jobs": 0,
+                        "step_jobs": 2,
                         "step_sdk_jobs": 0,
                         "step_artifacts_mib": 0
                     },
@@ -1436,11 +1441,11 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
             }),
         ];
         let want = "\
-HOST     POOL  RESERVE   PARALLEL  MIN_JOBS   SDK_JOBS  ARTIFACTS  REV   STATUS
+HOST     POOL  RESERVE   PARALLEL  JOBS_SET   SDK_JOBS  ARTIFACTS  REV   STATUS
 build-1     -        -          -         -          -          -  -     refused: the step pool cannot be read
 build-2  116G      12G          8         2          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
 build-3     -        -          -         -          -       256M  -     ok
-build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
+build-4   64G    12.5G  unlimited         2  unlimited  unlimited  r9    ok
 ";
         assert_eq!(super::resources(&rows), want);
     }

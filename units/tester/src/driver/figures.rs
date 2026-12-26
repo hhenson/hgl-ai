@@ -15,7 +15,7 @@ pub(crate) const FIGURES: [(&str, u32, u32); 8] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
-    ("step_min_jobs", 0, 1024),
+    ("step_jobs", 1, 1024),
     ("step_peak_runs", 0, MOST_PEAK_RUNS),
     // The contract allows more, and leaves this limit to the tester.
     ("step_peak_margin_percent", 0, 1000),
@@ -58,7 +58,7 @@ impl Default for Times {
 }
 
 /// The figures in force, as admission uses them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rules {
     /// The pool's size, and the setting that caps it (0: only the reserve does).
     pub total: u64,
@@ -67,8 +67,10 @@ pub(crate) struct Rules {
     pub reserve: u64,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
     pub backfill: Duration,
-    /// The least jobs of a step without `min_jobs`.
-    pub min_jobs: usize,
+    /// Default job count when the recipe omits it.
+    pub jobs: usize,
+    pub configured_jobs: bool,
+    pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     /// How many of a step's last measured runs count.
     pub peak_runs: u32,
     /// Added to the highest peak of those runs, in percent of it.
@@ -88,7 +90,9 @@ impl Rules {
             pool_gib: 0,
             reserve: 0,
             backfill: Duration::from_secs(120),
-            min_jobs: 2,
+            jobs: 2,
+            configured_jobs: false,
+            jobs_by_step: Default::default(),
             peak_runs: 10,
             margin: 10,
             least_margin: 256 << 20,
@@ -120,7 +124,9 @@ impl Rules {
                 Some(0) => Duration::MAX,
                 set => set.map_or(was.backfill, |n| Duration::from_secs(n.into())),
             },
-            min_jobs: cfg.step_min_jobs.map_or(was.min_jobs, |n| n as usize),
+            jobs_by_step: cfg.jobs_by_step.clone().into(),
+            configured_jobs: cfg.step_jobs.is_some(),
+            jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
             peak_runs: cfg.step_peak_runs.unwrap_or(was.peak_runs),
             margin: cfg.step_peak_margin_percent.unwrap_or(was.margin),
             least_margin: (cfg.step_peak_margin_mib)
@@ -166,11 +172,11 @@ impl Rules {
             Duration::MAX => 0,
             bound => bound.as_secs(),
         };
-        json!({
+        let mut report = json!({
             "step_pool_gib": self.pool_gib,
             "step_reserve_gib": gib(self.reserve),
             "step_backfill_seconds": backfill,
-            "step_min_jobs": self.min_jobs,
+            "step_jobs": self.jobs,
             "step_peak_runs": self.peak_runs,
             "step_peak_margin_percent": self.margin,
             "step_peak_margin_mib": self.least_margin >> 20,
@@ -178,7 +184,11 @@ impl Rules {
             "step_cpu_sample_ms": self.times.average.as_millis() as u64,
             "step_cpu_burst_ms": self.times.recent.as_millis() as u64,
             "step_poll_ms": self.times.poll.as_millis() as u64,
-        })
+        });
+        if !self.jobs_by_step.is_empty() {
+            report["jobs_by_step"] = json!(&*self.jobs_by_step);
+        }
+        report
     }
 }
 
@@ -205,6 +215,13 @@ fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u64 {
 }
 
 fn check(cfg: &Builder) -> Result<(), String> {
+    if cfg
+        .jobs_by_step
+        .iter()
+        .any(|(name, n)| name.is_empty() || !(1..=1024).contains(n))
+    {
+        return Err("jobs_by_step requires step names and counts from 1 to 1024".into());
+    }
     let set = json!(cfg);
     for (name, low, high) in all() {
         // Host files that were good before these figures had a range must stay so. More
@@ -250,6 +267,15 @@ pub(crate) fn of_host(section: Option<&Value>, host: &str) -> Result<(Value, Vec
         ));
     };
     for (name, hosts) in rows {
+        if name == "jobs_by_step" {
+            let hosts = hosts
+                .as_object()
+                .ok_or("jobs_by_step must be a table by host")?;
+            if let Some(value) = hosts.get(host) {
+                set[name] = value.clone();
+            }
+            continue;
+        }
         let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) else {
             if !hosts[host].is_null() {
                 unknown.push(crate::redact::single_line(name, 40));
@@ -273,6 +299,9 @@ pub(crate) fn of_host(section: Option<&Value>, host: &str) -> Result<(Value, Vec
 /// `file`, the host file's figures, with those of `set` in their place.
 pub(crate) fn over(file: &Builder, set: &Value) -> Result<Builder, String> {
     let mut both = json!(file);
+    if let Some(value) = set.get("jobs_by_step") {
+        both["jobs_by_step"] = value.clone();
+    }
     for (name, ..) in FIGURES {
         if let Some(value) = set.get(name) {
             both[name] = value.clone();
@@ -288,6 +317,16 @@ mod tests {
 
     fn read(text: &str) -> Builder {
         toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn named_job_counts_are_selected_by_host() {
+        let section = json!({"jobs_by_step":{"a":{"test":12},"b":{"test":4}}});
+        let (set, unknown) = of_host(Some(&section), "a").unwrap();
+        let cfg = over(&Builder::default(), &set).unwrap();
+        assert!(unknown.is_empty());
+        let rules = Rules::new(&cfg, RAM).unwrap();
+        assert_eq!(rules.report()["jobs_by_step"]["test"], 12);
     }
 
     #[test]
@@ -312,7 +351,7 @@ mod tests {
             rules.to_string(),
             format!(
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
-                 step_min_jobs=2 step_peak_runs=10 step_peak_margin_percent=10 \
+                 step_jobs=2 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
                  step_cpu_sample_ms={sample} step_cpu_burst_ms=250 step_poll_ms=1000"
             )
@@ -330,7 +369,7 @@ mod tests {
         .unwrap();
         let rows = schema["properties"]["tester"]["properties"].as_object();
         let rows = rows.unwrap();
-        assert_eq!(rows.len(), FIGURES.len());
+        assert_eq!(rows.len(), FIGURES.len() + 2);
         for (name, low, high) in FIGURES {
             let row = &rows[name]["additionalProperties"];
             assert_eq!(row["minimum"], low, "{name}");
@@ -394,8 +433,8 @@ mod tests {
     #[test]
     fn a_bad_value_names_its_figure_and_an_unknown_one_is_told() {
         for bad in [json!(1025), json!(-1), json!("2"), json!(2.5), json!(null)] {
-            let why = of_host(Some(&json!({"step_min_jobs":{"h":bad}})), "h").unwrap_err();
-            assert!(why.starts_with("step_min_jobs must be from 0 to 1024, not "));
+            let why = of_host(Some(&json!({"step_jobs":{"h":bad}})), "h").unwrap_err();
+            assert!(why.starts_with("step_jobs must be from 1 to 1024, not "));
         }
         // Another shape is not the same as no value, which would bring the file's back.
         for bad in [
@@ -407,7 +446,7 @@ mod tests {
             assert!(of_host(Some(&bad), "h").is_err(), "{bad}");
         }
         let section = json!({"step_later":{"h":1},"step_small_mib":{"x":1},
-            "step_min_jobs":{"x":7}});
+            "step_jobs":{"x":7}});
         let (set, unknown) = of_host(Some(&section), "h").unwrap();
         assert_eq!((set, unknown), (json!({}), vec!["step_later".to_owned()]));
         assert_eq!(of_host(None, "h").unwrap().0, json!({}));

@@ -43,6 +43,7 @@ struct Schedule<'a> {
     unreachable: bool,
     /// How many rows had ended at the last progress.
     stated: usize,
+    shown_jobs: std::collections::BTreeMap<String, usize>,
 }
 
 impl<'a> Schedule<'a> {
@@ -110,6 +111,7 @@ impl<'a> Schedule<'a> {
             stop_rest: None,
             unreachable: false,
             stated: 0,
+            shown_jobs: Default::default(),
         }
     }
 
@@ -249,6 +251,8 @@ impl<'a> Schedule<'a> {
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
+        } else if let Some(jobs) = slot.step.jobs.or(slot.step.min_jobs) {
+            st.jobs = Some(jobs as usize);
         }
         slot.summary = Some(st.clone());
         Dispatch {
@@ -276,6 +280,7 @@ impl<'a> Schedule<'a> {
         running: usize,
         width: usize,
     ) -> Result<Dispatch, Idle> {
+        self.summary.waiting_jobs.clear();
         if self.unreachable || running >= width {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
@@ -291,30 +296,6 @@ impl<'a> Schedule<'a> {
             }
             groups.push(slot.group());
         }
-        // Share this look's idle cores among distinct ready groups. Recompute
-        // after each dispatch with the preceding grant already charged.
-        let ready = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped() && s.missing.is_none())
-            .take_while(|(_, s)| s.step.parallel_safe)
-            .filter(|(_, s)| {
-                s.deps.iter().all(|&dep| {
-                    self.slots[dep]
-                        .summary
-                        .as_ref()
-                        .is_some_and(|st| st.status == StepStatus::Pass)
-                })
-            })
-            .filter(|(_, s)| !groups.contains(&s.group()))
-            .map(|(_, s)| s.step)
-            .collect::<Vec<_>>();
-        let initial = ready
-            .iter()
-            .map(|s| s.cargo_group.as_deref().unwrap_or("default"))
-            .collect::<std::collections::HashSet<_>>();
-        let starting = initial.len().min(width - running).max(1);
         let mut blocked = false;
         let mut earlier_pending = false;
         for i in 0..self.slots.len() {
@@ -347,12 +328,17 @@ impl<'a> Schedule<'a> {
                 }
                 return Err(Idle::Retry);
             }
-            let Some((_, client)) = admission else {
+            let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            match client.admit_ready(i, &ctx.opts.measured_as, step, starting, &ready) {
+            match client.admit_ready(i, &ctx.opts.measured_as, step) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
-                Ok(None) => blocked = true,
+                Ok(None) => {
+                    blocked = true;
+                    if let Ok(jobs) = policy.host.jobs(step) {
+                        self.summary.waiting_jobs.insert(step.name.clone(), jobs);
+                    }
+                }
                 Err(HostError::Unreachable(reason)) => {
                     self.summary.reason = Some(reason);
                     self.unreachable = true;
@@ -384,6 +370,7 @@ impl<'a> Schedule<'a> {
     }
 
     fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
+        self.shown_jobs.clone_from(&self.summary.waiting_jobs);
         self.stated = self.ended();
         self.snapshot();
         progress(&self.summary);
@@ -396,7 +383,9 @@ impl<'a> Schedule<'a> {
 
     /// No start or end of a program states a row that ended without one.
     fn publish_unstarted(&mut self, progress: &mut dyn FnMut(&Summary)) {
-        if !self.unreachable && self.ended() != self.stated {
+        if !self.unreachable
+            && (self.ended() != self.stated || self.shown_jobs != self.summary.waiting_jobs)
+        {
             self.publish(progress);
         }
     }
@@ -659,6 +648,7 @@ pub(super) fn run(
             }
         }
     });
+    state.summary.waiting_jobs.clear();
     state.snapshot();
     if !state.unreachable {
         state.summary.status = if state.summary.reason.as_deref() == Some(HOST_OOM) {

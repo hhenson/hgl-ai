@@ -223,6 +223,8 @@ impl<'a> Schedule<'a> {
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
             spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
+        } else if let Some(jobs) = slot.step.jobs.or(slot.step.min_jobs) {
+            st.jobs = Some(jobs as usize);
         }
         slot.summary = Some(st.clone());
         Dispatch {
@@ -269,30 +271,6 @@ impl<'a> Schedule<'a> {
             }
             groups.push(slot.group());
         }
-        // Share this look's idle cores among distinct ready groups. Recompute
-        // after each dispatch with the preceding grant already charged.
-        let ready = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped())
-            .take_while(|(_, s)| s.step.parallel_safe)
-            .filter(|(_, s)| {
-                s.deps.iter().all(|&dep| {
-                    self.slots[dep]
-                        .summary
-                        .as_ref()
-                        .is_some_and(|st| st.status == StepStatus::Pass)
-                })
-            })
-            .filter(|(_, s)| !groups.contains(&s.group()))
-            .map(|(_, s)| s.step)
-            .collect::<Vec<_>>();
-        let initial = ready
-            .iter()
-            .map(|s| s.cargo_group.as_deref().unwrap_or("default"))
-            .collect::<std::collections::HashSet<_>>();
-        let starting = initial.len().min(width - running).max(1);
         let mut blocked = false;
         let mut earlier_pending = false;
         for i in 0..self.slots.len() {
@@ -328,7 +306,7 @@ impl<'a> Schedule<'a> {
             let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            match client.admit_ready(i, &ctx.opts.measured_as, step, starting, &ready, width) {
+            match client.admit_ready(i, &ctx.opts.measured_as, step, width) {
                 Ok(Some(permit)) => {
                     // The start's snapshot shows an earlier step that waits on (hgl-ai#3247).
                     if !self.still_waits(i, running, width) {
@@ -687,6 +665,7 @@ mod tests {
                 unread_steps: 0,
                 available_bytes: None,
                 idle_cores: Some(cores),
+                jobs: None,
             });
             state.wait_changed(rules)
         };

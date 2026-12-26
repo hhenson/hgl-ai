@@ -2081,10 +2081,10 @@ mod flakes_and_resources {
         assert_eq!(none.text, "no tester has shown its figures");
 
         let a = json!({"host":"test-a","in_force":{"figures":{"step_pool_gib":96,
-            "step_reserve_gib":24,"step_backfill_seconds":120,"step_min_jobs":4,
+            "step_reserve_gib":24,"step_backfill_seconds":120,"step_jobs":4,
             "step_peak_runs":10,"step_peak_margin_percent":10,"step_peak_margin_mib":256,
             "step_unmeasured_gib":32,"step_poll_ms":1000},"pool_bytes":64u64 << 30,
-            "since":"20261218T100000Z","rules_revision":3,"set":{"step_min_jobs":4}},
+            "since":"20261218T100000Z","rules_revision":3,"set":{"step_jobs":4}},
             "refused":{"rules_revision":5,"error":"too many"},"unknown":[]});
         let b = json!({"host":"test-b","in_force":null,"refused":null,"unknown":["later"]});
         for row in [&a, &b] {

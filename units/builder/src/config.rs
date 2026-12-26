@@ -21,7 +21,9 @@ pub struct Builder {
     pub step_unmeasured_gib: Option<u32>,
     pub step_peak_runs: Option<u32>,
     pub step_peaks_kept: Option<u32>,
-    pub step_min_jobs: Option<u32>,
+    pub step_jobs: Option<u32>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub jobs_by_step: std::collections::BTreeMap<String, u32>,
     pub step_sdk_jobs: Option<u32>,
     pub step_max_parallel: Option<u32>,
     pub step_cpu_sample_ms: Option<u32>,

@@ -123,19 +123,6 @@ pub(super) struct Sizing {
     pub starting: usize,
 }
 
-impl Sizing {
-    pub fn new(step: &Step, starting: usize) -> Self {
-        Self {
-            job_bytes: step.memory_per_job_mib.map(|_| step.job_bytes()),
-            budget: step
-                .job_budget_mib
-                .map_or(step.memcap_bytes(), |mib| u64::from(mib) << 20),
-            min_jobs: step.min_jobs,
-            starting,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Capacity {
     pub bytes: u64,
@@ -172,16 +159,7 @@ impl Capacity {
         self.cores = self.cores.saturating_sub(jobs);
     }
 
-    /// The idle cores at dispatch, shared by the groups `starting` together.
-    /// The grant is fixed for the step's life, so `min_jobs` keeps a long step
-    /// from holding the busy moment's share after its siblings end
-    /// (hgl-ai#3076), and `least` does so for a step without it. Memory still
-    /// bounds it.
-    pub fn jobs(self, step: &Step, starting: usize, least: usize) -> usize {
-        self.sized(&Sizing::new(step, starting), least)
-    }
-
-    /// As [`Self::jobs`], for a step known by its sizing.
+    /// Interpret the sizing record published by older peers.
     pub fn sized(self, step: &Sizing, least: usize) -> usize {
         let floor = step.min_jobs.map_or(least, |n| n as usize).max(1);
         let cores = (self.cores / step.starting.max(1)).max(floor);
@@ -275,27 +253,32 @@ impl Growth {
 
 /// Return the CMake limit exported to native build scripts.
 pub(super) fn bound_jobs(max: usize, env: &mut Vec<(String, String)>) -> usize {
-    let mut bound = |name: &str| {
-        let jobs = env
-            .iter()
-            .rev()
-            .find(|(k, _)| k == name)
-            .and_then(|(_, v)| v.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(max)
-            .min(max);
-        env.retain(|(k, _)| k != name);
-        env.push((name.into(), jobs.to_string()));
-        jobs
-    };
-    bound("CARGO_BUILD_JOBS");
-    bound("RUST_TEST_THREADS");
-    bound("CMAKE_BUILD_PARALLEL_LEVEL")
+    // The processor grant sets Cargo and the test runner. A narrower
+    // CMake limit for native build scripts is reported separately.
+    env.retain(|(key, _)| !matches!(key.as_str(), "CARGO_BUILD_JOBS" | "RUST_TEST_THREADS"));
+    env.push(("CARGO_BUILD_JOBS".into(), max.to_string()));
+    env.push(("RUST_TEST_THREADS".into(), max.to_string()));
+    let name = "CMAKE_BUILD_PARALLEL_LEVEL";
+    let jobs = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == name)
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(max)
+        .min(max);
+    env.retain(|(k, _)| k != name);
+    env.push((name.into(), jobs.to_string()));
+    jobs
 }
 
 /// Remote executors keep their defaults. Only the CMake invocations which
 /// consume a concrete job budget need a fallback on those lanes.
 pub(super) fn unpooled(step: &Step, local: bool, env: &mut Vec<(String, String)>) {
+    if let Some(jobs) = step.jobs.or(step.min_jobs) {
+        bound_jobs(jobs as usize, env);
+        return;
+    }
     let Some(mib) = step.job_budget_mib else {
         return;
     };
@@ -428,42 +411,6 @@ mod tests {
             0
         );
         assert!(Capacity::linux(8, 0, "MemFree: 99 kB").is_err());
-    }
-
-    #[test]
-    fn a_step_keeps_its_fewest_jobs_on_a_busy_host_while_memory_allows() {
-        let step = |fields: &str| {
-            crate::recipe::Recipe::parse(&format!(
-                "repo='demo'\n[[step]]\nname='test'\nrun='true'\nmemcap_gb=8\n{fields}"
-            ))
-            .unwrap()
-            .steps
-            .remove(0)
-        };
-        let jobs = |step: &Step, cores, gib: u64, starting| {
-            let free = Capacity {
-                idle_measured: true,
-                bytes: gib << 30,
-                cores,
-                since: None,
-            };
-            free.jobs(step, starting, 2)
-        };
-        let plain = step("memory_per_job_mib=512\njob_budget_mib=6144");
-        let long = step("memory_per_job_mib=512\njob_budget_mib=6144\nmin_jobs=8");
-        for (cores, starting, before, after) in [
-            (17, 8, 2, 8),    // the measured mac192 gate
-            (0, 1, 2, 8),     // no idle core at all
-            (80, 8, 10, 10),  // the idle share is already larger
-            (128, 1, 12, 12), // the job budget still bounds it
-        ] {
-            assert_eq!(jobs(&plain, cores, 64, starting), before, "{cores}");
-            assert_eq!(jobs(&long, cores, 64, starting), after, "{cores}");
-        }
-        // Free memory wins over the setting, down to the one job admission needs.
-        for (gib, granted) in [(4, 8), (3, 6), (1, 2), (0, 1)] {
-            assert_eq!(jobs(&long, 0, gib, 8), granted, "{gib} GiB");
-        }
     }
 
     #[test]

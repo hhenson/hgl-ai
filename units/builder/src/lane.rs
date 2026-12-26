@@ -1089,6 +1089,10 @@ impl Lane {
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
+        if let Some(host) = &self.admission {
+            host.check_jobs(&candidate, self.exec.platform())
+                .map_err(anyhow::Error::msg)?;
+        }
         // A proof reads the change's, so that none lands which no artifact could be built by.
         if stamped(repo, purpose) || proof && repo == crate::unit::HOME {
             self.keeps_stamp(&ws.src, unit, &candidate)?;

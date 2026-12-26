@@ -178,18 +178,34 @@ Otherwise first make sure that the command is gone, then settle the record
 (see [Past a stall](#past-a-stall)).
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
+Set `jobs = 12` on a recipe step to reserve twelve processors until it ends.
+A native step waits in arrival order for its full count and memory. The host
+rejects a request above its processor count before running any recipe step.
+Older recipes can still use `min_jobs` with their memory estimate. Its value
+becomes the exact count. Use only one spelling.
+
+The host's `jobs_by_step` map overrides the recipe by step name. Otherwise
+`step_jobs` supplies the count for steps without one. Its built-in default is
+two, or one on a single processor or with a one-job memory budget. An explicit
+count must fit. To replace the map for a host while the service runs, use
+
+    hgl-ai rules set builder.jobs_by_step.HOST '{"test":12,"fmt":1}' --reason TEXT
+
+Waiting steps use the new settings. Running steps keep their original counts.
+`build status` shows the wait and the jobs held by running steps.
+
 For local step admission set `resources.concurrency`, the builds at a time.
 Each figure of the admission rules is a setting, named as in v2 (whose
 `step_memory_gib` is `step_pool_gib` here). 0 switches its rule off, except for
-the three times in milliseconds, which are never off.
+the times in milliseconds and the positive job count.
 
 | Figure | Default | Rule |
 | --- | --- | --- |
 | `step_pool_gib` | 0 | The pool's size, at most what the reserve leaves. |
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | Memory the host keeps outside the pool. |
-| `step_backfill_seconds` | 120 | How long smaller requests may pass a waiting one. 0: always. |
-| `step_small_mib` | 1024 | A step that asks at most this with its least jobs may pass it after that too, while it does not fit. It then gets no more jobs than fit in this. |
-| `step_small_total_mib` | 4096 | What the steps that passed one this way hold together, over both builders in a handover. 0: none passes. |
+| `step_backfill_seconds` | 120 | Backfill window for legacy requests. |
+| `step_small_mib` | 1024 | Size limit for passing a legacy request. |
+| `step_small_total_mib` | 4096 | Combined limit for passing a legacy request. |
 | `step_growth_percent` | 25 | Linux: the pool and `MemAvailable` each hold back this share of the growth still expected of all running steps. |
 | `step_growth_largest_percent` | 100 | The least held back, as a share of the largest growth of one step. |
 | `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it reserves, in percent of the peak. |
@@ -197,7 +213,7 @@ the three times in milliseconds, which are never off.
 | `step_unmeasured_gib` | 32 | What a step without a measured run reserves if its recipe sets no `memcap_gb`: 1 to 32. |
 | `step_peak_runs` | 10 | The measured runs that count as recent, at most 1000. A very high peak drops out after that many. 0: each step reserves as before its first run. |
 | `step_peaks_kept` | 50 | The measured runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
-| `step_min_jobs` | 2 | The least jobs of a step whose recipe sets no `min_jobs`. |
+| `step_jobs` | 2 | Default processor count for a step. |
 | `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
@@ -221,8 +237,8 @@ purpose on this host, passed or failed. A step that was stopped does not count.
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead.
 - A peak counts with the jobs of its run: with that estimate, each job that a step gets
-  beyond those of a measured run adds it to that run's figure (hgl-ai#4461). It gets no
-  more jobs than fit in what is free.
+  beyond those of a measured run adds it to that run's figure (hgl-ai#4461). The step waits
+  for that reservation.
 - A step whose peak is above the pool reserves the whole pool. On Linux with
   `step_pool_gib` 0 that much is never free, so such a step starts with what is free
   once no other step runs in either builder of a handover (#4491).
@@ -257,7 +273,7 @@ The host file's `resources` holds the figures at the start. It is install's,
 so only the owner changes it. The owner's channels and the operator change a
 figure while the builder runs, with one command:
 
-    hgl-ai rules set builder.step_backfill_seconds.HOST 60 --reason TEXT
+    hgl-ai rules set builder.step_jobs.HOST 4 --reason TEXT
 
 `null` in place of the value brings the host file's figure back, and `hgl-ai
 rules revert` undoes a change. The builder follows `doc.rules.rules` and
@@ -290,21 +306,17 @@ A start reads the peaks from the hub's records of this host's builds. The builde
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover
 loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
-process ends. Their waiting steps form one line, by the time each joined, with
-gates first (see below): an earlier step that fits goes before a small step
-that would pass a protected request, in either process. What an earlier step
-asks for follows from the peaks and the figures at the time of each check.
+process ends. Recipe steps share one queue across handover.
 
-While the first ready step of a running build waits for memory, the build's
+While the first ready step of a running build waits for memory or jobs, the build's
 `status.json` in its log directory has `admission`: the step, what holds it
-(`memory-pool`, `mem-available`, `backfill`, or `paused` during a handover
+(`jobs`, `memory-pool`, `mem-available`, `backfill`, or `paused` during a handover
 or after a failed check), what it asks for and the pool's figures. A figure that was
 not measured is left out. The builder logs the same as one `waiting:` line.
 Both change only when the step or the reason changes or a figure moves by
 `step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
 waits for memory before the first step shows the same, as the step
-`SDK installation`. `build status` reads the hub's record, which has no live
-step state, so it does not show the wait.
+`SDK installation`. `build status` reads the wait from the hub.
 
 ## Gates go first
 
@@ -312,10 +324,7 @@ A build gets its checkout and its place on the host together, so a waiting build
 neither. The next free place goes to the first waiting build whose checkout is free: a
 build with purpose `gate` before those with purpose `iterate`, `custom` or `ready`
 (#3139), and else in the order asked. A gate whose checkout is in use changes the order
-of no other build. The steps of a gate go before theirs in the pool in the same way, over
-both builders of a handover, but not before a step that has waited for
-`step_backfill_seconds`. Gates keep the order in which they were asked, and a gate passes
-no `artifact` or `release` build. No running build is stopped for one.
+of no other build. This priority applies to checkout placement. Recipe steps enter the processor queue in arrival order.
 
 ## What a pending record states
 

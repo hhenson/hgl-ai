@@ -246,6 +246,9 @@ fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
+    for (name, jobs) in &s.waiting_jobs {
+        let _ = writeln!(o, "  waiting: step {} asks for {jobs} jobs", cut(name, 60));
+    }
     if !s.steps.is_empty() {
         let (passed, failed, skipped) = step_counts(s);
         let _ = write!(
@@ -552,7 +555,7 @@ const FIGURES: [(&str, &str); 8] = [
     ("POOL GIB", "step_pool_gib"),
     ("RESERVE GIB", "step_reserve_gib"),
     ("BACKFILL S", "step_backfill_seconds"),
-    ("MIN JOBS", "step_min_jobs"),
+    ("JOBS SET", "step_jobs"),
     ("PEAK RUNS", "step_peak_runs"),
     ("MARGIN %", "step_peak_margin_percent"),
     ("MARGIN MIB", "step_peak_margin_mib"),
@@ -690,10 +693,12 @@ mod status_text {
         let t = text(
             json!({"status": "running", "wall_ms": 61_000, "steps": [
                 {"name": "unit", "status": "pass", "wall_ms": 8000},
-                {"name": "contract", "status": "running"}]}),
+                {"name": "contract", "status": "running", "jobs": 8}], "waiting_jobs": {"suite": 12}}),
             None,
         );
         assert!(t.starts_with(&format!("{HEAD}RUNNING in 61s\n")), "{t}");
+        assert!(t.contains("waiting: step suite asks for 12 jobs"), "{t}");
+        assert!(t.contains("jobs 8"), "{t}");
         let steps = "  steps: 1 passed, 0 failed, 0 skipped, 1 running\n";
         assert!(t.contains(steps), "{t}");
     }

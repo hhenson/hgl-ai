@@ -1173,6 +1173,16 @@
             "maximum": 1000
           }
         },
+        "step_jobs": {
+          "type": "object",
+          "description": "Default jobs per step by host.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
+        },
+        "jobs_by_step": {
+          "type": "object",
+          "description": "Exact job counts by host, then step name. Overrides the recipe.",
+          "additionalProperties": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}}
+        },
         "step_min_jobs": {
           "type": "object",
           "description": "The least jobs of a step whose recipe sets no min_jobs. Where the recipe has `memory_per_job_mib`, free memory can still give fewer, at least one.",
@@ -1295,6 +1305,16 @@
             "minimum": 0,
             "maximum": 4294967295
           }
+        },
+        "step_jobs": {
+          "type": "object",
+          "description": "Default jobs per step by host.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
+        },
+        "jobs_by_step": {
+          "type": "object",
+          "description": "Exact job counts by host, then step name. Overrides the recipe.",
+          "additionalProperties": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}}
         },
         "step_min_jobs": {
           "type": "object",

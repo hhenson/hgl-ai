@@ -109,6 +109,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         ended_at: None,
         wall_ms: 0,
         log_dir: log_dir.display().to_string(),
+        waiting_jobs: Default::default(),
         steps: Vec::new(),
         total_steps: None,
         errors: Vec::new(),
@@ -198,6 +199,33 @@ fn drive_at_width<const WIDTH: usize>(
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    if let Some(policy) = &opts.admission
+        && let Err(why) = policy.host.check_jobs(recipe, exec.platform())
+    {
+        return Driven {
+            summary: not_run(s, why),
+            unreachable: false,
+        };
+    }
+    if opts.admission.is_none() && exec.kind() == "local" {
+        let processors = std::thread::available_parallelism().map_or(1, usize::from);
+        for step in &recipe.steps {
+            if step.applies(exec.platform())
+                && step.on_arch(Some(std::env::consts::ARCH))
+                && let Some(jobs) = step.jobs.or(step.min_jobs)
+                && jobs as usize > processors
+            {
+                let why = format!(
+                    "step {} requests {jobs} jobs, host has {processors} processors",
+                    step.name
+                );
+                return Driven {
+                    summary: not_run(s, why),
+                    unreachable: false,
+                };
+            }
+        }
+    }
     let failed = |s, why: String| Driven {
         summary: not_run(s, why),
         unreachable: false,

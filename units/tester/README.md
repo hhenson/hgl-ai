@@ -31,7 +31,7 @@ Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
 Routing by host and the owner of an automatic test are new in v3 (#2678).
 The shared run path uses the landed #2406 port of v2
 `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`. See #2405 for the split.
-A step's `min_jobs` is v2's too (#3076, PR #3099).
+Older step recipes with `min_jobs` remain readable.
 
 | v2 source | Tester |
 | --- | --- |
@@ -414,8 +414,7 @@ platform and processor, passed or failed. A step that was stopped does not count
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead (Linux).
 - A peak counts with the jobs that its run had. With `memory_per_job_mib` each job more
-  than those adds that much (hgl-ai#4461), and the step gets no more jobs than fit in
-  the free memory.
+  than those adds that much (hgl-ai#4461), and the step waits for that reservation.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
   more than it reserved goes on, and its new peak counts from the next run.
 - The peaks come from the hub's records of the runs, read at the start, and then from
@@ -428,8 +427,8 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | --- | --- | --- | --- |
 | `step_pool_gib` | 0 | 0 to 65536 | The pool's size, at most what the reserve leaves. 0: only the reserve bounds it. |
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | 0 to 65536 | Memory that the host keeps outside the pool. |
-| `step_backfill_seconds` | 120 | 0 to 4294967295 | How long smaller steps may pass a waiting one. 0: always. |
-| `step_min_jobs` | 2 | 0 to 1024 | The least jobs of a step whose recipe sets no `min_jobs`, while memory allows. On macOS a step gets its session's fixed share of the cores, or its recipe's `min_jobs` where that is more. |
+| `step_backfill_seconds` | 120 | 0 to 4294967295 | Backfill window for legacy requests. |
+| `step_jobs` | 2 | 1 to 1024 | Default processor count for a step. |
 | `step_peak_runs` | 10 | 0 to 1000 | How many of the last measured runs count. A very high peak drops out after that many. 0: each step reserves as before its first run. |
 | `step_peak_margin_percent` | 10 | 0 to 1000 | The margin, in percent of the peak. |
 | `step_peak_margin_mib` | 256 | 0 to 1048576 | The least margin. |
@@ -448,7 +447,7 @@ settings under Running. A misspelt name there is refused, and so is a file whose
 not good without those of the rules. A change that is read wakes the waiting steps too. The
 owner's channels and the operator change one with a command, and that goes over the host file's figure:
 
-    hgl-ai rules set tester.step_backfill_seconds.HOST 60 --reason TEXT
+    hgl-ai rules set tester.step_jobs.HOST 4 --reason TEXT
 
 `null` in place of the value brings the host file's figure back. The tester follows
 `doc.rules.rules` and applies a change to waiting steps at once, with no restart. A running
@@ -467,11 +466,6 @@ was refused of the rules and why, and the names there that this version does not
 that the hub does not take is written again after `rules_retry_seconds`, and the figures
 change all the same. `health` shows the figures too, and whether the host file is refused.
 
-Steps that wait for memory stand in one line. A smaller one that fits passes a larger one
-that does not, until the larger one has waited `step_backfill_seconds`. From then on none
-passes it. This is on purpose: otherwise small steps could keep the pool too full for the
-large one for ever.
-
 On Linux less than the pool may be free also when no step runs. A step that is alone in
 the pool therefore waits for no more than comes free (hgl-ai#4604):
 
@@ -481,7 +475,7 @@ the pool therefore waits for no more than comes free (hgl-ai#4604):
   of the reserve begins this anew.
 - The step waits for its measured peak if that comes free, and else for seven eighths of
   what does, but at least half of the pool. If it asked for more than is free, it gets
-  what is free, with the jobs for that, and no other step starts beside it, also when the
+  what is free, with its full job count, and no other step starts beside it, also when the
   pool is made larger meanwhile.
 - If less than half of the pool was free in those 30 minutes, and never enough for the
   step, it does not run, and its reason says so. The steps behind it go on.
