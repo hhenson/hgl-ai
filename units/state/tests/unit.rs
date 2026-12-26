@@ -8403,6 +8403,95 @@ fn park_for(cause: &str) -> Value {
     v
 }
 
+fn admission(cause: &str) -> Value {
+    let mut v = example("evt.coordinator.decision.v2", "paused");
+    v["env"]["about"]["issue"] = json!(12);
+    if cause != "paused" {
+        v["body"].as_object_mut().unwrap().remove("paused");
+        v["body"]["for"] = json!(cause);
+        v["body"]["reason"] = json!("dispatch refused");
+    }
+    v
+}
+
+#[tokio::test]
+async fn status_and_timeline_distinguish_pause_hold_room_and_owner() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    for (seq, cause) in [
+        (2, "hold"),
+        (3, "paused"),
+        (4, "hold"),
+        (5, "room"),
+        (6, "owner"),
+    ] {
+        let event = if cause == "owner" {
+            park_for(cause)
+        } else {
+            admission(cause)
+        };
+        apply(&p, &c, event, seq).await;
+        let task = get(&c, "task.demo.12").await;
+        let timeline = get(&c, "timeline.demo.12").await;
+        let row = timeline["rows"].as_array().unwrap().last().unwrap();
+        let paused = cause == "paused";
+        let on = if paused { "hold" } else { cause };
+        assert_waits(&task, on, "");
+        assert_eq!(task["state"]["place"], seq);
+        assert_eq!(
+            task["state"].get("paused"),
+            paused.then_some(&Value::Bool(true))
+        );
+        assert_eq!(row.get("paused"), task["state"].get("paused"));
+        assert_eq!(row["change"]["for"], on);
+        for opts in [&[][..], &["demo#12"]] {
+            let shown = status(&c, opts).await.unwrap();
+            let line = shown
+                .text
+                .lines()
+                .find(|l| l.starts_with("demo#12 "))
+                .unwrap();
+            assert!(line.split_whitespace().any(|s| s == cause), "{line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn losing_ready_retires_only_admission_waits_even_after_restart() {
+    for cause in ["room", "paused", "owner", "allowance"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, labelled(&["ready"]), 1).await;
+        apply(&p, &c, admission(cause), 2).await;
+        let restarted = Projector::default();
+        apply(&restarted, &c, labelled(&["blocked"]), 3).await;
+        for seq in 3..=5 {
+            if seq == 4 {
+                apply(&restarted, &c, admission(cause), seq).await;
+            } else if seq == 5 {
+                apply(&restarted, &c, labelled(&["ready"]), seq).await;
+            }
+            let t = get(&c, "task.demo.12").await;
+            assert_eq!(t["state"]["name"], "QUEUED", "{t}");
+            assert!(t.get("waits").is_none());
+            assert_eq!(t.get("queue").is_some(), seq == 5);
+        }
+    }
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    let mut question = park_for("owner");
+    question["env"]["about"]["ask"] = json!("q-1234abcd");
+    apply(&p, &c, question, 2).await;
+    apply(&p, &c, admission("paused"), 3).await;
+    apply(&Projector::default(), &c, labelled(&["needs-owner"]), 4).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_waits(&task, "owner", "dependency");
+    assert_eq!(task["state"]["place"], 2);
+    assert!(task.get("queue").is_none());
+}
+
 // hgl-ai#3880: a task that waits for a free place asks the owner nothing.
 #[tokio::test]
 async fn a_park_waits_for_the_cause_that_it_states() {

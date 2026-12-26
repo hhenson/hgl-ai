@@ -241,6 +241,11 @@ enum Wait {
         place: u64,
         ask: Option<String>,
     },
+    // Only an automatic queue park expires when the issue loses eligibility.
+    Admission {
+        place: u64,
+        paused: bool,
+    },
     // A refused commit, by its turn. A block for another cause stands beside
     // it and is shown first. What unblocks the task ends both.
     Refused {
@@ -559,8 +564,10 @@ impl Work {
         if ask.as_ref().is_some_and(closed) {
             return;
         }
-        self.waiting
-            .retain(|key, _| !matches!(key, Wait::Owner { place: at, .. } if *at < place));
+        self.waiting.retain(|key, _| match key {
+            Wait::Owner { place: at, .. } | Wait::Admission { place: at, .. } => *at >= place,
+            _ => true,
+        });
         self.wait(Wait::Owner { place, ask }, on, detail);
     }
     // The same tree is refused again, so only a change of the files helps.
@@ -591,7 +598,9 @@ impl Work {
     }
     fn unblock(&mut self, origin: u64) {
         self.waiting.retain(|key, _| match key {
-            Wait::Owner { place, .. } | Wait::Refused { place, .. } => *place >= origin,
+            Wait::Owner { place, .. }
+            | Wait::Admission { place, .. }
+            | Wait::Refused { place, .. } => *place >= origin,
             _ => true,
         });
     }
@@ -666,6 +675,32 @@ impl Work {
                 if b["trigger"]
                     .as_u64()
                     .is_some_and(|at| self.refused_commits.contains(&at)) => {}
+            "park"
+                if b["rule"] == "queue-assign"
+                    && b.get("asked").is_none()
+                    && e.about.get("ask").is_none() =>
+            {
+                // A delayed refusal cannot put a withdrawn task back in the queue.
+                // Admission checks the question list before picking a worker.
+                // A fresh refusal replaces an earlier unnamed park, never a
+                // separate question that still awaits its own answer.
+                if self.row["queue"].is_object()
+                    && !self
+                        .waiting
+                        .keys()
+                        .any(|k| matches!(k, Wait::Owner { ask: Some(_), .. }))
+                {
+                    self.waiting.retain(|key, _| {
+                        !matches!(key, Wait::Admission { .. } | Wait::Owner { ask: None, .. })
+                    });
+                    let paused = b["paused"] == true;
+                    self.wait(
+                        Wait::Admission { place, paused },
+                        b["for"].as_str().unwrap_or("owner"),
+                        text(&b["reason"]),
+                    );
+                }
+            }
             "block" | "park" | "escalate" => {
                 // The contract has `for` on a park alone.
                 let on = b["for"].as_str().unwrap_or("owner");
@@ -956,7 +991,11 @@ impl Work {
                     }
                     match &self.claimable {
                         Some(queue) if !self.done => self.row["queue"] = queue.clone(),
-                        _ => remove(&mut self.row, &["queue"]),
+                        _ => {
+                            remove(&mut self.row, &["queue"]);
+                            self.waiting
+                                .retain(|key, _| !matches!(key, Wait::Admission { .. }));
+                        }
                     }
                 }
                 _ => {}
@@ -1208,12 +1247,12 @@ impl Work {
                 && matches!(key, Wait::Note(_, address) if fleet.awaits(t, address))
         })
     }
-    fn state(&self) -> (&str, &str, &str) {
+    fn state(&self) -> (&str, &str, &str, bool) {
         if self.done {
-            return ("DONE", "", "");
+            return ("DONE", "", "", false);
         }
         if self.landing {
-            return ("LANDING", "", "");
+            return ("LANDING", "", "", false);
         }
         for state in ["CODING", "FIXING", "REVIEWING", "DEBUGGING", "TESTING"] {
             if self.turns.values().any(|turn| turn.state == state) {
@@ -1225,17 +1264,18 @@ impl Work {
                     },
                     "",
                     "",
+                    false,
                 );
             }
         }
         if self.progress.values().any(|p| p["unit"] == "builder") {
-            return ("BUILDING", "", "");
+            return ("BUILDING", "", "", false);
         }
         if !self.tests.is_empty() || !self.progress.is_empty() {
-            return ("TESTING", "", "");
+            return ("TESTING", "", "", false);
         }
         if !self.holds.is_empty() {
-            return ("WAITING", "hold", "");
+            return ("WAITING", "hold", "", false);
         }
         if let Some((key, (on, detail))) = self.waiting.iter().min_by_key(|(key, (on, _))| match on
             .as_str()
@@ -1254,11 +1294,16 @@ impl Work {
                 && self.not_run.values().any(|known| *known == Wait::Landing)
                 && let Some((_, detail)) = self.waiting.get(&Wait::Landing)
             {
-                return ("WAITING", on, detail);
+                return ("WAITING", on, detail, false);
             }
-            return ("WAITING", on, detail);
+            return (
+                "WAITING",
+                on,
+                detail,
+                matches!(key, Wait::Admission { paused: true, .. }),
+            );
         }
-        ("QUEUED", "", "")
+        ("QUEUED", "", "", false)
     }
     fn update_pr(&mut self, t: &Task, e: &Event, table: &Table) -> bool {
         let current = table.task_pr(t);
@@ -1443,7 +1488,7 @@ impl Work {
         self.waiting.retain(
             |k, _| !matches!(k, Wait::Request { key, .. } if fleet.requests.get(key).is_none()),
         );
-        let (name, on, detail) = self.state();
+        let (name, on, detail, paused) = self.state();
         let held = matches!(on, "build" | "test" | "turn") && self.holds_assign(t, fleet);
         let prev = &self.row["state"];
         let mut ended = None;
@@ -1455,15 +1500,23 @@ impl Work {
         if describe && let Some(summary) = summary(e) {
             row["summary"] = json!(single_line(&summary, 200));
         }
-        if prev["name"] != name || text(&prev["for"]) != on || text(&prev["detail"]) != detail {
-            let from = prev["name"].as_str().unwrap_or("QUEUED");
+        let from = prev["name"].as_str().unwrap_or("QUEUED");
+        let changed =
+            name != from || text(&prev["for"]) != on || (prev["paused"] == true) != paused;
+        if changed || prev["name"].is_null() || text(&prev["detail"]) != detail {
             let mut state = json!({"name":name,"since":e.at,"place":e.msg.place.seq});
-            if prev["name"] == name && text(&prev["for"]) == on {
+            if paused {
+                state["paused"] = json!(true);
+            }
+            if !changed && !prev["name"].is_null() {
                 // Only the detail differs: the same wait goes on, and the
                 // timeline has no change to point at.
                 extend(&mut state, pick(prev, &["since", "place"]));
-            } else if name != from || text(&prev["for"]) != on {
+            } else if changed {
                 row["change"] = json!({"from":from,"to":name});
+                if paused {
+                    row["paused"] = json!(true);
+                }
                 if !on.is_empty() {
                     row["change"]["for"] = json!(on);
                 }
