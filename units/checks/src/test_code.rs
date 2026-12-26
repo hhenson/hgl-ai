@@ -120,11 +120,6 @@ fn excluded_in_unit_tests(expr: &str, defaults: &[&str], os: &str, arch: &str) -
     eval_cfg(expr, true, defaults, os, arch) == Some(false)
 }
 
-/// Whether `expr` disables the item in default non-test builds on `(os, arch)`.
-fn excluded_in_production(expr: &str, defaults: &[&str], os: &str, arch: &str) -> bool {
-    eval_cfg(expr, false, defaults, os, arch) == Some(false)
-}
-
 /// Whether the item is test code: it needs a test configuration, or some supported target
 /// compiles it only in one.
 fn test_gated(expression: &str) -> bool {
@@ -594,74 +589,49 @@ fn unit_test_code_for_target_platform(
     os: &str,
     arch: &str,
 ) -> BTreeMap<String, UnitTestView> {
-    let mut production = BTreeSet::new();
-    let mut prod_pending: Vec<String> = cfg.prod_roots.iter().cloned().collect();
-    while let Some(path) = prod_pending.pop() {
+    let mut pending: Vec<_> = cfg
+        .prod_roots
+        .iter()
+        .map(|path| (path.clone(), false))
+        .collect();
+    pending.extend(cfg.enabled_tests.iter().map(|path| (path.clone(), true)));
+    let mut found = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    while let Some((path, whole)) = pending.pop() {
         let Some(raw) = files.get(&path) else {
             continue;
         };
-        if !production.insert(path.clone()) {
+        if !seen.insert((path.clone(), whole)) || (!whole && seen.contains(&(path.clone(), true))) {
             continue;
         }
-        let (text, code) = strip_comments(raw);
-        let non_prod_cfg = |expr: &str| excluded_in_production(expr, defaults, os, arch);
-        if file_cfg(&code, &text, non_prod_cfg) {
-            continue;
-        }
-        let mut non_prod = cfg_spans_in(&code, &text, non_prod_cfg);
-        non_prod.extend(test_fn_spans(&code));
-        let prod_only = mask(&code, &non_prod);
-        for child in modules(&path, &prod_only, raw, cfg.prod_roots.contains(&path)) {
-            if files.contains_key(&child) {
-                prod_pending.push(child);
-            }
-        }
-    }
-
-    let mut found = BTreeMap::new();
-    let mut whole: Vec<String> = cfg.enabled_tests.iter().cloned().collect();
-    for path in &production {
-        if cfg.enabled_tests.contains(path) {
-            continue;
-        }
-        let raw = &files[path];
         let (text, code) = strip_comments(raw);
         let excluded = excluded_unit_spans(&code, &text, defaults, os, arch);
+        let active_full = mask(raw, &excluded);
+        if active_full.trim().is_empty() {
+            continue;
+        }
         let unit_cfg = |expr: &str| {
             compiled_under_test(expr, &[], os, arch)
                 || compiled_under_test(expr, defaults, os, arch)
         };
-        let selected = if file_cfg(&code, &text, unit_cfg) {
-            raw.clone()
+        let whole = whole || file_cfg(&code, &text, unit_cfg);
+        let test = if whole {
+            active_full.clone()
         } else {
             let mut spans = cfg_spans_in(&code, &text, unit_cfg);
             spans.extend(test_fn_spans(&code));
-            retain_spans(raw, spans)
+            mask(&retain_spans(raw, spans), &excluded)
         };
-        // Mask inactive gates from the original so stacked attributes stay intact.
-        let test = mask(&selected, &excluded);
-        if !test.trim().is_empty() {
-            whole.extend(modules(path, &test, raw, cfg.prod_roots.contains(path)));
-            let active_full = mask(raw, &excluded);
-            found.insert(path.clone(), (test, active_full));
+        let is_root = cfg.enabled_tests.contains(&path) || cfg.prod_roots.contains(&path);
+        let test_children: BTreeSet<_> = modules(&path, &test, raw, is_root).into_iter().collect();
+        // Walk only declarations active for this unit build. A file declared in
+        // test code inherits that designation from its parent.
+        for child in modules(&path, &active_full, raw, is_root) {
+            let whole = test_children.contains(&child);
+            pending.push((child, whole));
         }
-    }
-
-    let mut seen = BTreeSet::new();
-    while let Some(path) = whole.pop() {
-        let Some(raw) = files.get(&path) else {
-            continue;
-        };
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let (text, code) = strip_comments(raw);
-        let excluded = excluded_unit_spans(&code, &text, defaults, os, arch);
-        let test = mask(raw, &excluded);
         if !test.trim().is_empty() {
-            let is_root = cfg.enabled_tests.contains(&path) || cfg.prod_roots.contains(&path);
-            whole.extend(modules(&path, &test, raw, is_root));
-            found.insert(path, (test.clone(), test));
+            found.insert(path, (test, active_full));
         }
     }
     found

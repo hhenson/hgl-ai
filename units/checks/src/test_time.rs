@@ -1155,6 +1155,35 @@ mod tests {
     }
 
     #[test]
+    fn test_files_require_active_ancestor_modules() {
+        let lib = "units/demo/src/lib.rs";
+        let child = "units/demo/src/outer/timing.rs";
+        let before = "#[test]\nfn check() {}\n";
+        let after = "#[test]\nfn check() {\n    std::time::Instant::now();\n}\n";
+        let production = "#[cfg(not(test))]\nmod outer { mod timing; }\n";
+        let shared = "mod outer { mod timing; }\n";
+
+        assert_eq!(
+            judged(
+                &[(lib, production), (child, before)],
+                &[(lib, production), (child, after)]
+            ),
+            []
+        );
+        let found = judged(
+            &[(lib, shared), (child, before)],
+            &[(lib, shared), (child, after)],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].0.as_str(), found[0].1), (child, 3));
+        assert!(
+            found[0]
+                .2
+                .starts_with("clock: 1 in this file, 0 at the base")
+        );
+    }
+
+    #[test]
     fn wall_clock_reads_respect_grouped_aliased_and_scoped_imports() {
         let wall = r#"
 use std::time::{Instant as Wall, SystemTime as Sys};
