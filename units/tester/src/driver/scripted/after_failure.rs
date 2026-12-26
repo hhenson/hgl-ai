@@ -455,13 +455,12 @@ fn policy_flip_to_go_on_cannot_bypass_prerequisites_or_barrier() {
     let armed_reads = Arc::new(AtomicUsize::new(0));
     let reads_ref = armed_reads.clone();
     build.opts.after_failure = Some(FailureSource::live(move || {
-        let mode = if armed_read.load(Ordering::SeqCst)
-            && reads_ref.fetch_add(1, Ordering::SeqCst) >= 1
-        {
-            AfterFailure::GoOn
-        } else {
-            AfterFailure::FinishRunning
-        };
+        let mode =
+            if armed_read.load(Ordering::SeqCst) && reads_ref.fetch_add(1, Ordering::SeqCst) >= 1 {
+                AfterFailure::GoOn
+            } else {
+                AfterFailure::FinishRunning
+            };
         FailurePolicy { mode, minutes: 5 }
     }));
 
