@@ -155,6 +155,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "running turn's soft deadline and its event's hub retry backoff",
     ),
     (
+        "crates/roles/src/silence.rs",
+        "observe",
+        "agent inactivity deadline and operator alert retry backoff (#5672)",
+    ),
+    (
         "crates/bridge/src/inbox_record.rs",
         "sync_release_tries",
         "durable release nak retry backoff",
