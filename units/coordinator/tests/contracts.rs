@@ -11,7 +11,7 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 // Cargo runs a test in its package's directory, and pack.sh keeps the same
@@ -46,14 +46,14 @@ fn example(path: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn labelled() -> Value {
-    example("forge/evt.forge.issue.v1.examples/ok/labelled.json")
-}
+static LABELLED: LazyLock<Value> =
+    LazyLock::new(|| example("forge/evt.forge.issue.v1.examples/ok/labelled.json"));
+static UNIT: LazyLock<UnitToml> = LazyLock::new(|| UnitToml::load(&manifest()).unwrap());
+static FIXTURES: LazyLock<Fixtures> = LazyLock::new(fixed_fixtures);
 
-fn fixtures(player: &mut Player) {
-    let event = labelled();
+fn fixed_fixtures() -> Fixtures {
     let mut ready = example("state/doc.state.task.v1.examples/ok/ready.json");
-    ready["issue"] = event["body"]["number"].clone();
+    ready["issue"] = LABELLED["body"]["number"].clone();
     let mut rules = example("rules/doc.rules.v2.examples/ok/v3-mix-with-model-families.json");
     rules["mix"][0]["class"] = json!("complex");
     let mut f = Fixtures::new()
@@ -77,9 +77,10 @@ fn fixtures(player: &mut Player) {
             "other-repo",
             example("lander/doc.lander.queue.v1.examples/ok/empty.json"),
         );
+    let usage_example =
+        example("usage/doc.usage.account.v1.examples/ok/v3-login-under-a-second-user.json");
     for (i, (name, a)) in rules["accounts"].as_object().unwrap().iter().enumerate() {
-        let mut usage =
-            example("usage/doc.usage.account.v1.examples/ok/v3-login-under-a-second-user.json");
+        let mut usage = usage_example.clone();
         usage["login"] = json!(name);
         usage["account"] = json!(format!("{i:012x}"));
         for field in ["host", "runtime", "user"] {
@@ -88,7 +89,11 @@ fn fixtures(player: &mut Player) {
         let key = format!("{}.{i:012x}", a["runtime"].as_str().unwrap());
         f = f.doc("doc.usage.account.v1", &key, usage);
     }
-    player.fixtures = f;
+    f
+}
+
+fn fixtures(player: &mut Player) {
+    player.fixtures = (*FIXTURES).clone();
 }
 
 const IMPL_INBOX: &str = "note.worker.impl.hgl-ai.2385";
@@ -205,7 +210,7 @@ const IMPL_DOC: &str = "doc.bridge.seat.worker.impl.hgl-ai.2385";
 
 async fn setup() -> (Player, UnitToml, Ctx, Message) {
     let mut p = Player::new(&contracts()).unwrap();
-    let unit = UnitToml::load(&manifest()).unwrap();
+    let unit = (*UNIT).clone();
     p.limit_reads(&unit);
     p.hub.reads("coordinator", &["note.>".into()]);
     fixtures(&mut p);
@@ -215,7 +220,7 @@ async fn setup() -> (Player, UnitToml, Ctx, Message) {
         unit: "coordinator".into(),
     };
     let message = Message::decode(
-        &serde_json::to_vec(&labelled()).unwrap(),
+        &serde_json::to_vec(&*LABELLED).unwrap(),
         Place::new("EVT", 1),
     )
     .unwrap();

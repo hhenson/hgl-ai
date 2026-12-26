@@ -143,6 +143,45 @@ enum Slot {
     Review,
 }
 
+impl Row {
+    fn prospective_receipt(
+        &self,
+        key: &str,
+        worker: &Worker,
+        binding: &Binding,
+        model: &str,
+        family: &str,
+        snapshot: &Snapshot,
+    ) -> Receipt {
+        Receipt {
+            seq: u64::MAX,
+            seat: key.into(),
+            family: family.into(),
+            model: model.into(),
+            effort: self.proofs.effort(worker, binding, family, snapshot),
+            runtime: KnownFact::Unknown("not recorded by receipt".into()),
+            proof: ProofFact::Proven {
+                kind: Proof::Bridge,
+                note: None,
+            },
+            main: MainFact::Current,
+            carry: Carry::Exact,
+            verdict: "clean".into(),
+        }
+    }
+
+    fn restore_review_proofs(&self, snapshot: &mut Snapshot) {
+        self.proofs.restore(snapshot);
+        // A retry competes for its own reservation, never against it.
+        if let Some(order) = &self.routing.review
+            && let Some((w, b)) = &order.intent.reviewer
+            && snapshot.pending.get(w) == Some(b)
+        {
+            snapshot.pending.remove(w);
+        }
+    }
+}
+
 impl Routing {
     /// Whether a review or a takeover waits for a place on an account.
     pub(super) fn waits_for_room(&self) -> bool {
@@ -568,21 +607,7 @@ fn plan_item(
                 let model = b.model.as_deref().ok_or("no reviewer model")?;
                 let family = pool.rules.family(model)?;
                 b.account.as_ref().ok_or("no reviewer account")?;
-                let prospective = Receipt {
-                    seq: u64::MAX,
-                    seat: key.clone(),
-                    family: family.into(),
-                    model: model.into(),
-                    effort: row.proofs.effort(&w, b, family, pool.snapshot),
-                    runtime: KnownFact::Unknown("not recorded by receipt".into()),
-                    proof: ProofFact::Proven {
-                        kind: Proof::Bridge,
-                        note: None,
-                    },
-                    main: MainFact::Current,
-                    carry: Carry::Exact,
-                    verdict: "clean".into(),
-                };
+                let prospective = row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
                 refuses(&prospective).map_or(Ok(()), Err)
             })?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
@@ -1014,14 +1039,7 @@ impl Handling<'_> {
                 .as_ref()
                 .and_then(|s| s.key().ok())
                 .is_some_and(|key| contributors.as_ref().is_ok_and(|a| !a.contains(&key)));
-            j.row.proofs.restore(&mut snapshot);
-            // A retry competes for its own reservation, never against it.
-            if let Some(order) = &j.row.routing.review
-                && let Some((w, b)) = &order.intent.reviewer
-                && snapshot.pending.get(w) == Some(b)
-            {
-                snapshot.pending.remove(w);
-            }
+            j.row.restore_review_proofs(&mut snapshot);
             let mut work = j.row.work.clone();
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
