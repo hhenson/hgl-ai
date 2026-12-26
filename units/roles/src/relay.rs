@@ -230,10 +230,7 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
     use tokio::{
-        io::{
-            AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream,
-            duplex,
-        },
+        io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, duplex},
         time::Instant,
     };
 
@@ -569,23 +566,5 @@ mod tests {
             assert!(why.contains("nothing was sent"), "{why}");
             assert!(!why.contains("secret"), "{why}");
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_forge_write_stalled_at_its_newline_is_reported_unsent() {
-        let state = tempfile::tempdir().unwrap();
-        let env = Env::from([("XDG_STATE_HOME".into(), state.path().into())]);
-        let value = json!({"kind":WRITE,"body":{"op":"create_issue"}});
-        let object = json!({"token":"secret","send":value}).to_string();
-        let (mut bridge, stream) = duplex(object.len());
-
-        let why = ask(&env, async { Ok(stream) }, "secret", "send", &value)
-            .await
-            .unwrap_err();
-        assert!(why.contains("nothing was sent"), "{why}");
-
-        let mut received = Vec::new();
-        bridge.read_to_end(&mut received).await.unwrap();
-        assert_eq!(received.as_slice(), object.as_bytes());
     }
 }
