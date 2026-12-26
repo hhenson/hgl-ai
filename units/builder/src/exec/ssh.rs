@@ -1987,6 +1987,21 @@ impl ShellExecutor {
         self.dialect
     }
 
+    /// Recipe limits refer to the execution host, even on a proxy lane.
+    pub(crate) fn processors(&self) -> Result<usize, HostError> {
+        let script = match self.dialect {
+            Dialect::Posix => "nproc",
+            Dialect::PowerShell => "[Environment]::ProcessorCount",
+        };
+        let out = self.exec(script, SHORT)?;
+        out.stdout
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&n| out.ok && n > 0)
+            .ok_or_else(|| HostError::Failed("cannot read remote processor count".into()))
+    }
+
     /// Run `script` on the remote (read-only or unrecorded).
     fn exec(&self, script: &str, timeout: Duration) -> Result<Out, HostError> {
         let cmdline = self.dialect.command(script).map_err(HostError::Failed)?;

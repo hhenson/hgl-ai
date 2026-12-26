@@ -38,7 +38,7 @@
           "properties": {
             "figures": {
               "type": "object",
-              "description": "Each figure by its name, with its value in force, from the host's own file, the rules or the default. On a lane without a step pool only `step_artifacts_mib`."
+              "description": "Each figure by its name, with its value in force, from the host's own file, the rules or the default. A lane without a step pool reports its artifact limit and job settings."
             },
             "pool_bytes": {
               "type": [
