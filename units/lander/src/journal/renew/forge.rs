@@ -2,9 +2,9 @@
 use crate::{
     attempt::{Attempt, Land},
     git::full_head,
-    landing::{Allowed, MAIN, MARK, Remotes},
+    landing::{Allowed, MARK, Remotes},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hgl_ai_kit::{Message, hub};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,16 +12,8 @@ impl Remotes {
     /// The last landing here: what the newest mark that states one says, and its merge,
     /// if `main` holds that. `main` and the mark move in one push.
     pub(in crate::journal) async fn last_landing(&self) -> Result<Option<(Attempt, String)>> {
-        let main = self
-            .ws
-            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
-            .await?
-            .context("main is absent")?;
-        let mark = self
-            .ws
-            .fetch_ref_history(&self.forge, MARK, "refs/hgl/mark")
-            .await?;
-        let Some(mark) = mark else {
+        let main = self.required_main().await?;
+        let Some(mark) = self.current_mark().await? else {
             return Ok(None);
         };
         // As [Attempt::message] writes it.
@@ -58,11 +50,7 @@ impl Remotes {
 
     /// The merges on `main`, by each head that they joined to it.
     pub(in crate::journal) async fn merges(&self) -> Result<BTreeMap<String, Vec<String>>> {
-        let main = self
-            .ws
-            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
-            .await?
-            .context("main is absent")?;
+        let main = self.required_main().await?;
         let args = ["rev-list", "--merges", "--parents", &main];
         let rows = self.ws.run_checked(&args, None, None).await?;
         let mut merges = BTreeMap::<String, Vec<String>>::new();
@@ -86,11 +74,7 @@ impl Remotes {
         receiver: &str,
         allowed: &Allowed<'_>,
     ) -> Result<()> {
-        let previous = self
-            .ws
-            .fetch_ref_history(&self.forge, MARK, "refs/hgl/mark")
-            .await?
-            .unwrap_or_default();
+        let previous = self.current_mark().await?.unwrap_or_default();
         let fence = Attempt::new(receiver, &hub::new_id(), None);
         let next = self.mark(&previous, &fence).await?;
         allowed()?;

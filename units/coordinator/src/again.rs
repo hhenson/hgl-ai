@@ -163,19 +163,19 @@ impl Asks {
         later: Option<Later>,
         now: Time,
         step_after: Option<Revision>,
-    ) {
+    ) -> Option<&mut Ask> {
         let old = self.asks.iter().position(|a| a.task == *task);
         if let Some(pool) = step_after
             && let Some(after) = old.and_then(|i| self.asks[i].step_after)
             && (after > pool || (after == pool && later.is_none()))
         {
-            return;
+            return None;
         }
         let Some(later) = later else {
             if let Some(i) = old {
                 self.asks.remove(i);
             }
-            return;
+            return None;
         };
         let (at, unanswered, failing) = match later {
             Later::Unanswered(at) => {
@@ -200,8 +200,14 @@ impl Asks {
             host: None,
         };
         match old {
-            Some(i) => self.asks[i] = ask,
-            None => self.asks.push(ask),
+            Some(i) => {
+                self.asks[i] = ask;
+                Some(&mut self.asks[i])
+            }
+            None => {
+                self.asks.push(ask);
+                self.asks.last_mut()
+            }
         }
     }
 
@@ -209,7 +215,12 @@ impl Asks {
     /// next one.
     async fn wake(&self, list: &List, hub: &dyn Hub) -> Result<Option<Time>> {
         let now = hub.clock().now();
-        for a in self.asks.iter().filter(|a| a.at <= now) {
+        let mut next = None;
+        for a in &self.asks {
+            if a.at > now {
+                next = Some(next.map_or(a.at, |at: Time| at.min(a.at)));
+                continue;
+            }
             // A delivery that comes again lists its task under the same event.
             // The time gives that try a wake of its own.
             let id = format!(
@@ -227,7 +238,7 @@ impl Asks {
             let why = why.into();
             crate::wake::once(hub, &a.task, id, a.trigger, list.rule, "again", why).await?;
         }
-        Ok(self.asks.iter().map(|a| a.at).filter(|at| *at > now).min())
+        Ok(next)
     }
 }
 
@@ -246,7 +257,10 @@ pub(crate) async fn set(
     later: Option<Later>,
 ) -> Result<()> {
     let now = hub.clock().now();
-    update(list, hub, |asks| asks.set(task, trigger, later, now, None)).await
+    update(list, hub, |asks| {
+        let _ = asks.set(task, trigger, later, now, None);
+    })
+    .await
 }
 
 /// A step is listed before its pool save. A completion at revision R
@@ -261,7 +275,7 @@ pub(crate) async fn step(
 ) -> Result<()> {
     let now = hub.clock().now();
     update(&STEP, hub, |asks| {
-        asks.set(task, trigger, later, now, Some(pool));
+        let _ = asks.set(task, trigger, later, now, Some(pool));
     })
     .await
 }
@@ -288,8 +302,7 @@ pub(crate) async fn unanswered(
         } else if let Some(known) = asks.asks.iter_mut().filter(on_host).map(|a| a.at).max() {
             at = known;
         }
-        asks.set(task, trigger, Some(Later::Unanswered(at)), now, None);
-        if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
+        if let Some(ask) = asks.set(task, trigger, Some(Later::Unanswered(at)), now, None) {
             ask.reason = Some(reason.to_owned());
             ask.host = Some(host.to_owned());
         }
@@ -308,8 +321,7 @@ pub(crate) async fn unread(
 ) -> Result<()> {
     let now = hub.clock().now();
     update(&BIND, hub, |asks| {
-        asks.set(task, trigger, Some(Later::Record(at)), now, None);
-        if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
+        if let Some(ask) = asks.set(task, trigger, Some(Later::Record(at)), now, None) {
             ask.reason = Some(reason.to_owned());
         }
     })

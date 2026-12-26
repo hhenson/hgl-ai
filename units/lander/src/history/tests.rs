@@ -1285,9 +1285,7 @@ async fn evidence_head_pages_index_rows_and_caches_follow_figures() {
     assert_eq!((h.head.pages.len(), h.head.indexed), (2, 8));
     for w in hub.writes() {
         if w.name.starts_with("doc.lander.evidence.index.") {
-            let rows = w.value["rows"].as_object().map(|r| r.len());
-            let parts = w.value["parts"].as_array().map(Vec::len);
-            assert!(rows.or(parts).is_some_and(|n| (1..=3).contains(&n)));
+            index::assert_node_size(&w.value, 3);
         }
     }
     assert_eq!(seen(&mut h, 1).await.0, (1..=10).collect::<Vec<_>>());
@@ -1332,9 +1330,7 @@ async fn rebuilt_evidence_honors_page_bytes_head_pages_index_rows_and_missing_ra
     assert_eq!((h.head.pages.len(), h.head.indexed), (3, 7));
     for w in hub.writes().into_iter().skip(before) {
         if w.name.starts_with("doc.lander.evidence.index.") {
-            let rows = w.value["rows"].as_object().map(|r| r.len());
-            let parts = w.value["parts"].as_array().map(Vec::len);
-            assert!(rows.or(parts).is_some_and(|n| (1..=3).contains(&n)));
+            index::assert_node_size(&w.value, 3);
         }
     }
     assert_eq!(seen(&mut h, 1).await.0, (1..=10).collect::<Vec<_>>());

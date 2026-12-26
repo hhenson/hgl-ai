@@ -725,14 +725,7 @@ async fn returning_to_the_same_head_requires_new_originals_but_allows_restatemen
         copy(&mut peers, original);
     }
     let check = async |journal: &mut Journal, peers: &Peers, why: &str| {
-        let err = journal
-            .attempt(
-                &r.remote,
-                r.staged.clone(),
-                r.mark.clone(),
-                &peers.gate(),
-                async || Ok(peers.events.len() as u64),
-            )
+        let err = dispatch(journal, &r, peers, peers.events.len() as u64)
             .await
             .unwrap_err();
         assert!(err.to_string().contains(why), "{err}");
@@ -781,15 +774,7 @@ async fn returning_to_the_same_head_requires_new_originals_but_allows_restatemen
     copy(&mut peers, 10).body["evidence"] = json!("reviewed the returning head");
     copy(&mut peers, 12); // Same push comparison again, not a further visit.
     peers.events.reverse();
-    journal
-        .attempt(
-            &r.remote,
-            r.staged.clone(),
-            r.mark.clone(),
-            &peers.gate(),
-            async || Ok(peers.events.len() as u64),
-        )
-        .await?;
+    dispatch(&mut journal, &r, &peers, peers.events.len() as u64).await?;
     let id = journal.record().unwrap().landed_id();
     journal.finish(&r.remote).await?;
     let landed = hub.connect("lander").fetch(&id).await?.unwrap();
