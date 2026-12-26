@@ -709,9 +709,8 @@ Coordinator routes on published `main` using the stage's `main`. Only Lander
 applies `train_main` above a predecessor (#6023). A wait on the batch line
 leaves the ask queued. The receipt line still reports the review on published
 main. Each landed event ends its own task and records the shared
-`resulting_main`. For an intermediate rules merge, Coordinator skips that
-repository's review pass on this event. The tip or ordinary reconciliation
-can then pick up the remaining asks.
+`resulting_main`. Even a late rules landing that names a newer main offers
+the freed place to reviews waiting for room in the same repository.
 
 ### A seat's state that comes again
 

@@ -124,7 +124,7 @@ struct Handling<'a> {
 
 enum Repositories<'a> {
     Only(&'a str),
-    Except(&'a str),
+    RoomOnlyIn(&'a str),
 }
 
 impl<'a> Handling<'a> {
@@ -1385,7 +1385,11 @@ impl Handling<'_> {
             let included = match repos {
                 None => true,
                 Some(Repositories::Only(r)) => r == task.repo,
-                Some(Repositories::Except(r)) => r != task.repo,
+                // A late rules landing can free the only reviewer slot
+                // without another landing to offer it again.
+                Some(Repositories::RoomOnlyIn(r)) => {
+                    r != task.repo || self.reading.row(hub, task).await?.routing.waits_for_room()
+                }
             };
             if !included || past == Some(task) {
                 continue;
@@ -2256,15 +2260,14 @@ impl Handling<'_> {
             let closing = task.as_ref().filter(|_| landed);
             // A train publishes its members in order, all naming the tip.
             // Rerouting here could review the next member just before its
-            // landing arrives. Skip only this event's pass for this repo:
-            // a late report can also name a newer main with no tip to follow.
+            // landing arrives. Still offer the room just freed.
             let merge = &m.body["merge"];
             let prefix = landed
                 && matches!(m.body["mark"].as_str(), None | Some("rules"))
                 && merge["merge_commit"] != merge["resulting_main"];
             let repos = match (repo.as_deref(), closing) {
                 (Some(_), None) if prefix => return Ok(result),
-                (Some(r), Some(_)) if prefix => Some(Repositories::Except(r)),
+                (Some(r), Some(_)) if prefix => Some(Repositories::RoomOnlyIn(r)),
                 (Some(r), None) => Some(Repositories::Only(r)),
                 _ => None,
             };
