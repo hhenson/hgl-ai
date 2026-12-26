@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use crate::clock::utc_stamp;
 use crate::hub::memory::MemoryHub;
 use crate::hub::{
-    Answer, Deliveries, Delivery, Doc, Draft, Held, Hub, HubError, Result, Revision, Revisions,
-    SendReceipt,
+    About, Answer, Deliveries, Delivery, Doc, Draft, Held, Hub, HubError, ReplyTarget, Result,
+    Revision, Revisions, SendReceipt,
 };
 use crate::testing::layout::DUPLICATE_WINDOW;
 use crate::{
@@ -131,6 +131,7 @@ pub async fn run(f: &dyn Fixture) {
     refuses_bad_seat_stamps(f).await;
     answers_a_request(f).await;
     answers_first_only_where_none(f).await;
+    Box::pin(saved_reply_targets_outlive_their_requests(f)).await;
     Box::pin(keeps_request_intake(f)).await;
     Box::pin(requests_by_host(f)).await;
     Box::pin(moves_a_request_from_a_host_that_is_away(f)).await;
@@ -1106,14 +1107,23 @@ pub async fn answers_first_only_where_none(f: &dyn Fixture) {
     let until = f.clock().now() + chrono::Duration::seconds(30);
     let mut taken = unit.requests("answerer").await.unwrap();
     let late = || Reply::refused(crate::way::LATE);
-    for (id, first) in [("late-first", late()), ("done-first", Reply::done())] {
+    for (id, first) in [
+        ("late-first", late()),
+        ("done-first", Reply::done()),
+        ("conditional-first", Reply::value(json!("first data"))),
+    ] {
         let draft = || Draft::new("req.answerer.add", json!({ "a": 7 })).id(id);
         let ask = asker.request(draft(), until);
         let serve = async {
             let got = next(&mut taken).await;
             let m = got.message.as_ref().unwrap().clone();
-            // The subject holds none: stored, also a late refusal.
-            unit.answer(&m, first.body(id)).await.unwrap();
+            if id == "conditional-first" {
+                unit.answer_if_empty(&m, first.body(id)).await.unwrap();
+                // Always give the asker a reply, even if the conditional write is broken.
+                unit.answer(&m, late().body(id)).await.unwrap();
+            } else {
+                unit.answer(&m, first.body(id)).await.unwrap();
+            }
             (m, got)
         };
         let (answer, (m, got)) = tokio::join!(ask, serve);
@@ -1133,7 +1143,7 @@ pub async fn answers_first_only_where_none(f: &dyn Fixture) {
             let want = if kept { before } else { next.body(id) };
             assert_eq!(after, want, "{next:?}");
         }
-        // `answer_first` is the same, for a wrapper that passes it on.
+        // Both conditional forms preserve the answer that is there.
         let before = reply(asker.request(draft(), until).await).body;
         assert!(unit.answer_first(&m, late().body(id)).await.unwrap());
         let after = reply(asker.request(draft(), until).await).body;
@@ -1142,8 +1152,100 @@ pub async fn answers_first_only_where_none(f: &dyn Fixture) {
             .await
             .unwrap();
         assert_eq!(reply(asker.request(draft(), until).await).body, before);
+        let replacement = Reply::value(json!("replacement")).body(id);
+        unit.replace_reply(&m.reply_target().unwrap(), replacement.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply(asker.request(draft(), until).await).body, replacement);
         // Kept until now: a retry joins a request that is not yet acknowledged.
         got.ack().await.unwrap();
+    }
+}
+
+pub async fn saved_reply_targets_outlive_their_requests(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let stranger = f.connect("stranger").await;
+    let mut about = About {
+        repo: Some("demo".into()),
+        issue: Some(7),
+        ..Default::default()
+    };
+    about
+        .extra
+        .insert("extension".into(), json!("request only"));
+    for (forward, id, kind, reader) in [
+        (false, "saved-direct", "req.answerer.add", "answerer"),
+        (
+            true,
+            "saved-forwarded",
+            "req.per-host.work.item",
+            "per-host.host-a",
+        ),
+    ] {
+        let first = f.connect(reader).await;
+        let mut requests = first
+            .requests(crate::hub::unit_of(kind).unwrap())
+            .await
+            .unwrap();
+        let draft = Draft::new(kind, json!({ "a": 3 }))
+            .id(id)
+            .about(about.clone());
+        let ask = asker.request(draft, f.clock().now() + chrono::Duration::seconds(30));
+        let replace = async {
+            let direct = next(&mut requests).await;
+            let (unit, delivery) = if forward {
+                let host = "host-b";
+                let sent = first
+                    .pass(direct.message.as_ref().unwrap(), host)
+                    .await
+                    .unwrap();
+                direct.ack().await.unwrap();
+                let unit = f.connect("per-host.host-b").await;
+                let mut forwarded = unit.requests("per-host").await.unwrap();
+                let delivery = next(&mut forwarded).await;
+                assert_eq!(delivery.place(), &sent.place);
+                (unit, delivery)
+            } else {
+                (first, direct)
+            };
+            let request = delivery.message.as_ref().unwrap();
+            assert_eq!(request.env.about.as_ref(), Some(&about));
+            let mut no_route = request.clone();
+            no_route.env.reply = None;
+            assert!(matches!(no_route.reply_target(), Err(HubError::NoRoute(_))));
+            let saved = request.reply_target().unwrap();
+            let bytes = serde_json::to_vec(&saved).unwrap();
+            let target: ReplyTarget = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(target.id(), id);
+            assert_eq!(Some(target.subject()), request.env.reply.as_deref());
+            f.remove(delivery.place()).await;
+
+            let body = Reply::value(json!("saved reply")).body(id);
+            assert!(matches!(
+                unit.replace_reply(&target, Reply::done().body("other"))
+                    .await,
+                Err(HubError::Invalid(_))
+            ));
+            assert!(matches!(
+                stranger.replace_reply(&target, body.clone()).await,
+                Err(HubError::Denied { .. })
+            ));
+            let mut forged = target.clone();
+            forged.subject.push_str(".wrong");
+            assert!(matches!(
+                unit.replace_reply(&forged, body.clone()).await,
+                Err(HubError::Invalid(_))
+            ));
+            unit.replace_reply(&target, body.clone()).await.unwrap();
+            body
+        };
+        let (answer, expected) = tokio::join!(ask, replace);
+        let answer = reply(answer);
+        assert_eq!(answer.body, expected);
+        let shown = answer.env.about.unwrap();
+        assert_eq!(shown.repo, about.repo);
+        assert_eq!(shown.issue, about.issue);
+        assert!(shown.extra.is_empty());
     }
 }
 

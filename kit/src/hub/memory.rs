@@ -139,6 +139,8 @@ struct State {
     messages: Vec<Stored>,
     /// (stream, seq) → order, also of a record since removed: a settlement outlives it.
     orders: HashMap<(&'static str, u64), u64>,
+    /// Saved reply targets still name their original request after it leaves REQ.
+    removed_reply_routes: HashMap<Place, (ReplyTarget, String)>,
     /// (stream, id) → (place, order): of a request, once for an id; of an event or a note,
     /// the first of an id, which a fetch finds.
     ids: HashMap<(&'static str, String), (Place, u64)>,
@@ -604,11 +606,21 @@ impl MemoryHub {
         {
             let mut state = self.lock();
             let state = &mut *state;
-            let gone: Vec<u64> = (state.messages.iter())
-                .filter(|m| m.place == *place)
-                .map(|m| m.order)
-                .collect();
-            state.messages.retain(|m| m.place != *place);
+            let mut gone = Vec::new();
+            let routes = &mut state.removed_reply_routes;
+            state.messages.retain(|m| {
+                if m.place != *place {
+                    return true;
+                }
+                gone.push(m.order);
+                if m.place.stream == REQUESTS
+                    && let Ok(request) = m.decode()
+                    && let Ok(target) = request.reply_target()
+                {
+                    routes.insert(m.place.clone(), (target, m.subject.clone()));
+                }
+                false
+            });
             for c in state.consumers.values_mut() {
                 for order in &gone {
                     c.pending_notes.remove(order);
@@ -1575,13 +1587,20 @@ impl Hub for MemoryClient {
     }
 
     async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
-        let routed = self.hub.lock().messages.iter().find_map(|m| {
-            let same = m.place == target.place
-                && m.decode().is_ok_and(|request| {
-                    request.reply_target().is_ok_and(|saved| saved == *target)
-                });
-            same.then(|| m.subject.clone())
-        });
+        let routed = {
+            let state = self.hub.lock();
+            if let Some((saved, subject)) = state.removed_reply_routes.get(&target.place) {
+                (saved == target).then(|| subject.clone())
+            } else {
+                state.messages.iter().find_map(|m| {
+                    let same = m.place == target.place
+                        && m.decode().is_ok_and(|request| {
+                            request.reply_target().is_ok_and(|saved| saved == *target)
+                        });
+                    same.then(|| m.subject.clone())
+                })
+            }
+        };
         self.answer_target(target, routed, body, false).await
     }
 
@@ -1828,6 +1847,77 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_request_accepts_only_its_saved_reply_target() {
+        let (hub, clock) = MemoryHub::scripted();
+        let (mut env, body) = Draft::new("req.a.x", json!({})).id("r").stamp("op", &clock);
+        env.reply = Some("_INBOX.op.saved".into());
+        let request = Message {
+            env,
+            body,
+            place: Place::new(REQUESTS, 0),
+        };
+        let place = hub.inject(&request.env.kind, request.encode());
+        let unit = hub.connect("a");
+        let mut requests = unit.requests("a").await.unwrap();
+        let got = requests.next().await.unwrap().unwrap();
+        let request = got.message.as_ref().unwrap();
+        let target = request.reply_target().unwrap();
+        let old = json!({"id": "r", "state": "done", "value": "old"});
+        unit.answer(request, old.clone()).await.unwrap();
+        hub.remove(&place);
+        assert!(hub.stored().iter().all(|saved| saved.place != place));
+
+        let mut wrong_binding = target.clone();
+        wrong_binding.binding.push('0');
+        let mut wrong_place = target.clone();
+        wrong_place.place = Place::new(REQUESTS, place.seq + 1);
+        for forged in [wrong_binding, wrong_place] {
+            assert!(matches!(
+                unit.replace_reply(&forged, old.clone()).await,
+                Err(HubError::Invalid(_))
+            ));
+        }
+        let new = json!({"id": "r", "state": "done", "value": "new"});
+        unit.replace_reply(&target, new.clone()).await.unwrap();
+        assert_eq!(hub.take_reply(target.subject()).unwrap().body, new);
+    }
+
+    #[tokio::test]
+    async fn an_ack_gate_holds_settlement_until_it_opens() {
+        let (hub, _) = MemoryHub::scripted();
+        let unit = hub.connect("worker");
+        let mut events = unit
+            .consume("worker", &["evt.worker.x".into()])
+            .await
+            .unwrap();
+        let event = unit
+            .publish(Draft::new("evt.worker.x", json!({})))
+            .await
+            .unwrap();
+        let delivery = events.next().await.unwrap().unwrap();
+        assert_eq!(delivery.place(), &event.place);
+        let gate = hub.gate(&format!("ack:{}", event.place));
+        let mut ack = std::pin::pin!(delivery.ack());
+        assert!(futures::poll!(&mut ack).is_pending());
+        gate.reached().await;
+        assert!(hub.events(&event.place).is_empty());
+        assert!(
+            !unit
+                .settled("worker", "worker", &event.place)
+                .await
+                .unwrap()
+        );
+        gate.open();
+        ack.await.unwrap();
+        assert_eq!(hub.events(&event.place), [Ev::Ack]);
+        assert!(
+            unit.settled("worker", "worker", &event.place)
+                .await
+                .unwrap()
+        );
     }
 
     /// A held set tells one write from another by the write alone (hgl-ai#4938): not by the

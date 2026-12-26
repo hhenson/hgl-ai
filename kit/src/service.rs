@@ -26,8 +26,8 @@ use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
 use crate::hub::predecessor::Former;
 use crate::hub::returns::Returns;
 use crate::hub::{
-    self, Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result,
-    Revision, Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
+    self, Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, ReplyTarget,
+    Result, Revision, Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
 };
 use crate::settings;
 use crate::way::{
@@ -2371,6 +2371,16 @@ impl Hub for Fence {
         self.hub.answer(request, body).await
     }
 
+    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
+        self.open(&request.env.kind)?;
+        self.hub.answer_if_empty(request, body).await
+    }
+
+    async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
+        self.open(&target.kind)?;
+        self.hub.replace_reply(target, body).await
+    }
+
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
     }
@@ -2485,6 +2495,187 @@ mod tests {
     use futures::FutureExt as _;
 
     use super::*;
+    use crate::hub::memory::{Ev, MemoryHub};
+
+    fn inject_worker_request(
+        hub: &MemoryHub,
+        clock: &dyn Clock,
+        id: &str,
+        until: crate::Time,
+    ) -> (Place, String) {
+        let (mut env, body) = Draft::new("req.worker.work", Value::Null)
+            .id(id)
+            .stamp("operator", clock);
+        let subject = format!("_INBOX.operator.{id}");
+        env.until = Some(until);
+        env.reply = Some(subject.clone());
+        let request = Message {
+            env,
+            body,
+            place: Place::new("REQ", 0),
+        };
+        (hub.inject(&request.env.kind, request.encode()), subject)
+    }
+
+    #[tokio::test]
+    async fn only_an_open_fence_allows_conditional_and_replacement_replies() {
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let fence = Fence {
+            hub: Arc::new(hub.connect("worker")),
+            until: std::sync::Mutex::new(Some(until)),
+        };
+        let mut requests = fence.requests("worker").await.unwrap();
+        let (_, subject) = inject_worker_request(&hub, &clock, "fenced", until);
+        let delivery = requests.next().await.unwrap().unwrap();
+        let request = delivery.message.as_ref().unwrap();
+        let target = request.reply_target().unwrap();
+        let body = |value: &str| Reply::value(value.into()).body(&request.env.id);
+        fence.answer_if_empty(request, body("first")).await.unwrap();
+        fence
+            .answer_if_empty(request, body("ignored"))
+            .await
+            .unwrap();
+        assert_eq!(hub.replies().len(), 1);
+        assert_eq!(hub.replies()[0].1.body, body("first"));
+        fence
+            .replace_reply(&target, body("replacement"))
+            .await
+            .unwrap();
+        assert_eq!(hub.take_reply(&subject).unwrap().body, body("replacement"));
+
+        fence.close();
+        for refused in [
+            fence.answer_if_empty(request, body("closed")).await,
+            fence.replace_reply(&target, body("closed")).await,
+        ] {
+            assert!(matches!(refused, Err(HubError::Invalid(reason)) if reason.contains("unskip")));
+        }
+        assert!(hub.take_reply(&subject).is_none());
+        delivery.ack().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_unit_answer_hook_publishes_the_reply() {
+        struct CustomAnswer;
+
+        #[async_trait]
+        impl Unit for CustomAnswer {
+            async fn request(&self, _: &Ctx, _: &Message) -> Reply {
+                Reply::value("request".into())
+            }
+
+            async fn answer(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> Result<()> {
+                assert_eq!(reply, Reply::value("request".into()));
+                ctx.hub
+                    .answer(msg, Reply::value("answer".into()).body(&msg.env.id))
+                    .await
+            }
+        }
+
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let (place, subject) = inject_worker_request(&hub, &clock, "custom", until);
+        let mut running = Service::new("worker", "v1", Arc::new(hub.connect("worker")))
+            .boot(clock.now(), None)
+            .read_only(&["work"])
+            .start(CustomAnswer)
+            .await
+            .unwrap();
+        running.wait(|s| s.settled.contains(&place)).await;
+        let reply = hub.take_reply(&subject).unwrap();
+        assert_eq!(reply.body, Reply::value("answer".into()).body("custom"));
+    }
+
+    #[tokio::test]
+    async fn deferring_a_reply_returns_only_its_delivery_until_retry() {
+        #[derive(Default)]
+        struct DeferOnce(std::sync::atomic::AtomicBool);
+
+        #[async_trait]
+        impl Unit for DeferOnce {
+            async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
+                Reply::value(msg.env.id.clone().into())
+            }
+
+            async fn answer_or_later(
+                &self,
+                ctx: &Ctx,
+                msg: &Message,
+                reply: Reply,
+            ) -> Result<bool> {
+                use std::sync::atomic::Ordering;
+                if msg.env.id == "defer" && !self.0.swap(true, Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                self.answer(ctx, msg, reply).await.map(|()| true)
+            }
+        }
+
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let (deferred, first) = inject_worker_request(&hub, &clock, "defer", until);
+        let (fresh, second) = inject_worker_request(&hub, &clock, "fresh", until);
+        let retry = chrono::Duration::seconds(9);
+        let mut running = Service::new("worker", "v1", Arc::new(hub.connect("worker")))
+            .boot(clock.now(), None)
+            .read_only(&["work"])
+            .retry(retry)
+            .start(DeferOnce::default())
+            .await
+            .unwrap();
+        let status = running.wait(|s| s.settled.contains(&fresh)).await;
+        assert_eq!(status.deferred, ["defer"]);
+        assert_eq!(status.settled, [fresh]);
+        let nak = Ev::Nak(retry.to_std().unwrap());
+        assert_eq!(hub.events(&deferred), [nak.clone()]);
+        assert!(hub.take_reply(&first).is_none());
+        assert_eq!(hub.take_reply(&second).unwrap().body["value"], "fresh");
+        clock.advance(retry);
+        let status = running.wait(|s| s.settled.contains(&deferred)).await;
+        assert_eq!(status.answered, ["fresh", "defer"]);
+        hub.until(|m| m.events(&deferred).contains(&Ev::Ack)).await;
+        assert_eq!(hub.events(&deferred), [nak, Ev::Ack]);
+        assert_eq!(hub.take_reply(&first).unwrap().body["value"], "defer");
+    }
+
+    #[tokio::test]
+    async fn a_late_read_only_request_can_override_the_late_refusal() {
+        struct Late;
+
+        #[async_trait]
+        impl Unit for Late {
+            async fn request(&self, _: &Ctx, _: &Message) -> Reply {
+                Reply::value("in time".into())
+            }
+
+            fn late_request(&self, msg: &Message) -> Option<Reply> {
+                (msg.env.id == "override-late").then(|| Reply::value("late hook".into()))
+            }
+        }
+
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::seconds(1);
+        let (_, custom) = inject_worker_request(&hub, &clock, "override-late", until);
+        let (_, default) = inject_worker_request(&hub, &clock, "default-late", until);
+        clock.set(until);
+        let (last, on_time) = inject_worker_request(
+            &hub,
+            &clock,
+            "on-time",
+            until + chrono::Duration::seconds(1),
+        );
+        let mut running = Service::new("worker", "v1", Arc::new(hub.connect("worker")))
+            .boot(clock.now(), None)
+            .read_only(&["work"])
+            .start(Late)
+            .await
+            .unwrap();
+        running.wait(|s| s.settled.contains(&last)).await;
+        assert_eq!(hub.take_reply(&custom).unwrap().body["value"], "late hook");
+        assert_eq!(hub.take_reply(&default).unwrap().body["reason"], LATE);
+        assert_eq!(hub.take_reply(&on_time).unwrap().body["value"], "in time");
+    }
 
     #[tokio::test]
     async fn only_an_open_fence_allows_deletion() {
