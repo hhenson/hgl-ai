@@ -268,6 +268,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screen_restores_unattended_settings_before_starting_the_model() {
+        let model = Resolved {
+            runtime: Runtime::Claude,
+            family: hgl_ai_proto::Family::Claude,
+            model: "test".into(),
+            profile: None,
+            effort: None,
+        };
+        let bin = Path::new("scripted-claude");
+        let spec = command(bin, &model, "", Path::new("."), "marker", None);
+        assert_eq!(spec.program, Path::new("env"));
+        assert_eq!(spec.args[0], "-i");
+        let end = spec.args.iter().position(|arg| arg == bin).unwrap();
+        for (key, value) in hgl_ai_usage::unattended::ENV {
+            let assignment = OsString::from(format!("{key}={value}"));
+            assert!(spec.args[1..end].contains(&assignment), "{key}");
+        }
+    }
+
+    #[test]
     fn accepts_only_a_single_json_proposal_with_an_optional_fence() {
         let valid = r#"{"rule":"ack","action":"close","reply":""}"#;
         for text in [

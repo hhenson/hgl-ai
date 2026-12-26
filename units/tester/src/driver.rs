@@ -56,6 +56,8 @@ pub struct Options {
     pub times: u32,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
+    /// The same host limit that the serial lane used when reading the recipe.
+    pub serial_processors: Option<usize>,
     /// The runs whose measured peaks count for the steps of this one ([`peaks::scope`]).
     pub measured_as: String,
     /// Only these steps.
@@ -204,13 +206,14 @@ fn drive_at_width<const WIDTH: usize>(
     let mut recipe = recipe;
     let checked = match &opts.admission {
         Some(policy) => policy.host.check_jobs(recipe, exec.platform()),
-        None if exec.kind() == "local" => {
+        None if opts.serial_processors.is_some() || exec.kind() == "local" => {
             serial = recipe.clone();
             let result = figures::Rules::of(0).set_jobs(
                 &mut serial,
                 exec.platform(),
                 std::env::consts::ARCH,
-                std::thread::available_parallelism().map_or(1, usize::from),
+                opts.serial_processors
+                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
             );
             recipe = &serial;
             result

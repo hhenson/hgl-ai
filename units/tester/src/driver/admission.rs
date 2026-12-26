@@ -163,7 +163,8 @@ impl State {
                 w.watch = Some((now, free));
                 if most >= total / 2 {
                     reach = most;
-                } else if need.alone(reach, total / 2) > most {
+                }
+                if need.alone(reach, total / 2) > most {
                     // The host's memory is in use, which says nothing of what comes free.
                     // The step does not run in what is left, nor hold up the line for ever.
                     w.starved = Some(most);
@@ -1893,6 +1894,24 @@ mod tests {
         assert_eq!((ask(), ask()), (None, None));
         at(REACH_WATCH.as_secs());
         assert_eq!(ask(), Some((2, 28)));
+    }
+
+    #[test]
+    fn a_job_estimate_above_idle_memory_releases_the_line_after_a_watch() {
+        let (host, at, free) = sampled(32);
+        let (head, next) = (host.build().client(|| {}), host.build().client(|| {}));
+        let big = step("jobs=24\nmemory_per_job_mib=1024");
+        let small = step("jobs=1\nmemory_per_job_mib=1024");
+        free(20);
+        assert!(head.admit(0, "demo", &big, 1).unwrap().is_none());
+        assert!(head.admit(0, "demo", &big, 1).unwrap().is_none());
+        assert!(next.admit(0, "demo", &small, 1).unwrap().is_none());
+        at(REACH_WATCH.as_secs());
+        let Err(HostError::Failed(why)) = head.admit(0, "demo", &big, 1) else {
+            panic!("the idle pool never had room for all jobs");
+        };
+        assert!(why.contains(&(20_u64 << 30).to_string()), "{why}");
+        assert_eq!(next.admit(0, "demo", &small, 1).unwrap().unwrap().jobs, 1);
     }
 
     /// Each watch of a nearly full host ends in a result, and the line goes on.

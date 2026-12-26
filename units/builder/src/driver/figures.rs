@@ -9,9 +9,11 @@ use std::time::Duration;
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 21] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 23] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
+    ("step_idle_min_percent", 1, 100),
+    ("step_idle_wait_seconds", 1, u32::MAX),
     ("step_backfill_seconds", 0, u32::MAX),
     ("step_small_mib", 0, 1 << 20),
     ("step_small_total_mib", 0, 1 << 20),
@@ -65,6 +67,10 @@ pub(crate) struct Rules {
     pub pool_gib: u32,
     /// Memory the host keeps outside the pool.
     pub reserve: u64,
+    /// How long a fixed request may wait only on MemAvailable in an idle pool.
+    pub idle_wait: Duration,
+    /// Required fraction of a whole-pool job estimate for exclusive admission.
+    pub idle_min_percent: u32,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
     pub backfill: Duration,
     /// A step that asks at most `small` may pass a request that does not fit after
@@ -112,6 +118,8 @@ impl Rules {
             total,
             pool_gib: 0,
             reserve: 0,
+            idle_min_percent: 50,
+            idle_wait: Duration::from_secs(30 * 60),
             backfill: Duration::from_secs(120),
             small: 1 << 30,
             passed: 4 << 30,
@@ -175,6 +183,10 @@ impl Rules {
             total,
             pool_gib,
             reserve,
+            idle_min_percent: cfg.step_idle_min_percent.unwrap_or(was.idle_min_percent),
+            idle_wait: cfg
+                .step_idle_wait_seconds
+                .map_or(was.idle_wait, |n| Duration::from_secs(n.into())),
             backfill: match cfg.step_backfill_seconds {
                 Some(0) => Duration::MAX,
                 set => set.map_or(was.backfill, |n| Duration::from_secs(n.into())),
@@ -274,6 +286,8 @@ impl Rules {
         let mut report = json!({
             "step_pool_gib": self.pool_gib,
             "step_reserve_gib": whole(self.reserve, 1 << 30),
+            "step_idle_min_percent": self.idle_min_percent,
+            "step_idle_wait_seconds": self.idle_wait.as_secs(),
             "step_backfill_seconds": backfill,
             "step_small_mib": self.small >> 20,
             "step_small_total_mib": self.passed >> 20,
@@ -516,7 +530,7 @@ mod tests {
         assert_eq!(rules.total, (128 - reserve) << 30);
         assert_eq!(
             rules.report(),
-            json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,
+            json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,"step_idle_wait_seconds":1800,"step_idle_min_percent":50,
                 "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
                 "step_growth_largest_percent":100,
                 "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,

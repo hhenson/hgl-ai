@@ -139,6 +139,8 @@ pub struct Lane {
     /// See [`Lane::free_at`].
     releases: releases::Releases,
     admission: Option<Arc<driver::admission::Host>>,
+    // Set only after the execution site has answered its startup probes.
+    pub(crate) site_processors: Option<usize>,
     pub(crate) serial_jobs: std::sync::RwLock<driver::figures::Rules>,
     /// At the last look a former command kept this host from making a new checkout.
     refuses: tokio::sync::watch::Sender<bool>,
@@ -404,12 +406,13 @@ impl Lane {
             }
             Arc::new(local)
         };
-        let lane = Self {
+        let mut lane = Self {
             workspaces: Default::default(),
             taking: Default::default(),
             releases: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
+            site_processors: None,
             serial_jobs: std::sync::RwLock::new(driver::figures::Rules::unpooled(&cfg.resources)),
             cfg,
             exec,
@@ -990,10 +993,8 @@ impl Lane {
     }
 
     pub(crate) fn processors(&self) -> Result<usize> {
-        match &self.ssh {
-            Some(ssh) => ssh.processors().map_err(|e| anyhow::anyhow!("{e:?}")),
-            None => Ok(std::thread::available_parallelism()?.get()),
-        }
+        self.site_processors
+            .context("execution site processor count unavailable")
     }
 
     fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
@@ -1579,12 +1580,25 @@ impl Lane {
             self.install(&dir, &object, text.as_bytes())?;
             text
         };
-        let r = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
+        self.placement_recipe(src, repo, unit, rev, refresh, &text)
+    }
+
+    /// Install metadata for every routing peer. Only the execution host
+    /// checks the processor count when it prepares the selected recipe.
+    fn placement_recipe(
+        &self,
+        src: &str,
+        repo: &str,
+        unit: &str,
+        rev: &str,
+        refresh: bool,
+        text: &str,
+    ) -> Result<Recipe> {
+        let r = Recipe::parse(text).map_err(crate::recipe::RecipeError::told)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
         // Its approvals to leave a step out count for the repository that it names.
         ensure!(r.repo == repo, "recipe names another repository");
         if refresh {
-            self.check_jobs(&r)?;
             let snapshot = self.cfg.root.join("placement").join(rev);
             crate::check_head(rev)?;
             if unit == "release" {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use hgl_ai_bridge::children::{KillChild, Request};
 use hgl_ai_bridge::{Bridge, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::{Config, SeatConfig};
@@ -40,6 +41,25 @@ enum Cmd {
     Run(RunArgs),
     /// Show the fleet's bridges, their seats and any handover in progress.
     Status,
+    /// Ask the bridge to send the live turn and child PID/start pairs to operator.
+    Children {
+        #[arg(long)]
+        seat: Seat,
+    },
+    /// Record a request to end one child. Use the operator NKey trusted by
+    /// bridge.turn_operator_keys and the identifiers from the operator note.
+    KillChild {
+        #[arg(long)]
+        seat: Seat,
+        #[arg(long)]
+        turn: String,
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        start: u64,
+        #[arg(long)]
+        reason: String,
+    },
     /// Start the standby bridge and hand over each seat as it becomes idle.
     Handover {
         /// Print the service steps without applying them.
@@ -92,8 +112,47 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
     match args.cmd {
         Cmd::Run(a) => Box::pin(serve(ctx, a, notify_socket)).await,
         Cmd::Status => super::state::bridge_status(ctx).await,
+        Cmd::Children { seat } => child_request(ctx, seat, Request::List).await,
+        Cmd::KillChild {
+            seat,
+            turn,
+            pid,
+            start,
+            reason,
+        } => {
+            child_request(
+                ctx,
+                seat,
+                Request::Kill(KillChild {
+                    turn,
+                    pid,
+                    start,
+                    reason,
+                }),
+            )
+            .await
+        }
         Cmd::Handover { dry_run } => handover(ctx, dry_run),
     }
+}
+
+async fn child_request(ctx: &Ctx, seat: Seat, request: Request) -> anyhow::Result<i32> {
+    let note = request.note(seat).map_err(anyhow::Error::msg)?;
+    let cfg = ctx.load_config()?;
+    let bus = Bus::connect(&cfg).await?;
+    anyhow::ensure!(
+        bus.nkey_public()
+            .is_some_and(|key| cfg.bridge.turn_operator_keys.contains(&key)),
+        "use the operator credential and configure its public NKey in bridge.turn_operator_keys on the client and target bridge"
+    );
+    // Consecutive listings have identical bodies but need fresh observations.
+    let id = format!("turn-child/{}", hgl_ai_bridge::holder::random_id());
+    let receipt = bus.send_with_id(&note, &id).await?;
+    println!(
+        "Recorded request {}. The bridge reports the outcome to operator.",
+        receipt.seq
+    );
+    Ok(EXIT_OK)
 }
 
 fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
@@ -957,10 +1016,21 @@ impl IssueTitle for GhTitle {
 }
 
 impl hgl_ai_roles::TaskPulls for GhTitle {
-    fn branch_merged(&self, repo: &str, branch: &str) -> std::result::Result<bool, String> {
-        self.lookup(repo, async |forge, owner| {
-            merged_branch(forge, owner, repo, branch).await
-        })
+    fn branch_merged(
+        &self,
+        trees: &Trees,
+        repo: &str,
+        base: &str,
+        branch: &str,
+    ) -> std::result::Result<bool, String> {
+        trees
+            .branch_merged(repo, base, branch, || {
+                self.lookup(repo, async |forge, owner| {
+                    merged_branch(forge, owner, repo, base, branch).await
+                })
+                .map_err(hgl_ai_tree::TreeError::Invalid)
+            })
+            .map_err(|e| e.to_string())
     }
 
     fn task_branch_head(
@@ -1075,6 +1145,44 @@ pub async fn issue_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kill_child_requires_the_process_identity_and_a_reason() {
+        use clap::Parser as _;
+        let args = [
+            "hgl-ai",
+            "bridge",
+            "kill-child",
+            "--seat",
+            "controller",
+            "--turn",
+            "20261226T051100Z-test-controller-3-1",
+            "--pid",
+            "42",
+            "--start",
+            "73",
+        ];
+        assert!(crate::Cli::try_parse_from(args).is_err());
+        let parsed =
+            crate::Cli::try_parse_from(args.into_iter().chain(["--reason", "stuck"])).unwrap();
+        let crate::Command::Bridge(Args {
+            cmd:
+                Cmd::KillChild {
+                    seat,
+                    pid,
+                    start,
+                    reason,
+                    ..
+                },
+        }) = parsed.command
+        else {
+            panic!("wrong command")
+        };
+        assert_eq!(
+            (seat.as_str(), pid, start, reason.as_str()),
+            ("controller", 42, 73, "stuck")
+        );
+    }
 
     #[test]
     fn launchd_readiness_replaces_the_pid_file_and_checks_retirement() {
@@ -1330,7 +1438,7 @@ mod tests {
             r#"echo '[{"number":5,"merged_at":"2026-01-01T00:00:00Z","head":{"ref":"codex/q328-old","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}}]'"#,
         );
         assert!(
-            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "codex/q328-old")
+            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "main", "codex/q328-old")
                 .await
                 .unwrap()
         );
@@ -1341,26 +1449,38 @@ mod tests {
         assert!(!args.contains("-X"));
         let closed = fake_gh(d.path(), r#"echo '[{"number":5,"merged_at":null}]'"#);
         assert!(
-            !merged_branch(&forge_of(&closed, "o", "r"), "o", "r", "codex/q328-old")
-                .await
-                .unwrap()
+            !merged_branch(
+                &forge_of(&closed, "o", "r"),
+                "o",
+                "r",
+                "main",
+                "codex/q328-old"
+            )
+            .await
+            .unwrap()
         );
         let missing = fake_gh(d.path(), r#"echo '[{}]'"#);
         assert!(
-            merged_branch(&forge_of(&missing, "o", "r"), "o", "r", "codex/q328-old")
-                .await
-                .is_err()
+            merged_branch(
+                &forge_of(&missing, "o", "r"),
+                "o",
+                "r",
+                "main",
+                "codex/q328-old"
+            )
+            .await
+            .is_err()
         );
         let gh = fake_gh(d.path(), "echo secret-token >&2; exit 1");
         assert!(
-            !merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "codex/q328-old")
+            !merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "main", "codex/q328-old")
                 .await
                 .unwrap_err()
                 .contains("secret-token")
         );
         let gh = fake_gh(d.path(), "echo invalid");
         assert!(
-            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "codex/q328-old")
+            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "main", "codex/q328-old")
                 .await
                 .is_err()
         );
@@ -1375,7 +1495,7 @@ mod tests {
             r#"echo '[{"number":5,"merged_at":"2026-01-01T00:00:00Z","head":{"ref":"codex/q328-old","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}},{"number":6,"merged_at":"2026-01-01T00:00:00Z","head":{"ref":"codex/q328-old","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":{"full_name":"o/r"}}}]'"#,
         );
         assert!(
-            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "codex/q328-old")
+            merged_branch(&forge_of(&gh, "o", "r"), "o", "r", "main", "codex/q328-old")
                 .await
                 .unwrap()
         );
@@ -1832,6 +1952,8 @@ mod tests {
                         r#"[{"number":8,"head":{"ref":"codex/q7-ready","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/alpha"}}}]"#
                     } else if head.contains("/issues/8/comments") {
                         r#"[{"id":1,"user":{"login":"bot"},"created_at":"2026-12-13T01:00:00Z","body":"[codex] (w1) Ready: alpha#8 at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#
+                    } else if head.contains("/pulls/main/codex%2Fq7-fix") {
+                        r#"{"state":"closed","merged":false,"base":{"ref":"main","repo":{"full_name":"o/alpha"}},"head":{"ref":"codex/q7-fix","repo":{"full_name":"o/alpha"}}}"#
                     } else if head.contains("/pulls") {
                         "[]"
                     } else {
@@ -1922,7 +2044,9 @@ mod tests {
             use hgl_ai_roles::TaskPulls as _;
             (
                 (
-                    forge_side.branch_merged("alpha", "codex/q7-fix"),
+                    forge_side.lookup("alpha", async |forge, owner| {
+                        merged_branch(forge, owner, "alpha", "main", "codex/q7-fix").await
+                    }),
                     forge_side.open_branch_head("alpha", "codex/q7-fix"),
                     forge_side.task_pr("alpha", 7),
                 ),

@@ -530,6 +530,7 @@ impl<B: BusApi> Bridge<B> {
         drop(lost);
         drop(state);
         Some(Running {
+            signalled: Default::default(),
             tick_batch,
             turn_id,
             target,

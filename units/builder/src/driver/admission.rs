@@ -374,6 +374,8 @@ struct Waiting {
     turn: Turn,
     since: Duration,
     prior: WaitTime,
+    /// Continuous MemAvailable shortfall while first in an otherwise idle pool.
+    idle_since: Option<Duration>,
 }
 
 impl Waiting {
@@ -890,6 +892,14 @@ impl Host {
         }
         self.largest.fetch_max(rules.total, Ordering::SeqCst);
         state.peaks.kept = rules.peaks_kept;
+        if old.total != rules.total
+            || old.reserve != rules.reserve
+            || old.idle_min_percent != rules.idle_min_percent
+        {
+            for waiter in &mut state.queue {
+                waiter.idle_since = None;
+            }
+        }
         // The deadlines that a peer reads move with the backfill bound.
         state.waiter_dirty = true;
         self.publish_dirty_waiter(&mut state);
@@ -1356,7 +1366,7 @@ impl BuildAdmission {
                     jobs,
                     ..bytes.into()
                 };
-                client.request(&mut state, 0, ask, monotonic, true)
+                client.request_fixed(&mut state, 0, ask)?
             };
             drop(state);
             if let Some(permit) = permit {
@@ -1537,7 +1547,9 @@ impl Client {
             jobs,
             need: Some(need),
         };
-        let permit = self.request(&mut state, index, ask, monotonic, true);
+        let permit = self
+            .request_fixed(&mut state, index, ask)
+            .map_err(HostError::Failed)?;
         drop(state);
         match self.host.fence.get() {
             Some(reason) => Err(HostError::Unreachable(reason.clone())),
@@ -1554,6 +1566,42 @@ impl Client {
             || Duration::ZERO,
             queue,
         )
+    }
+
+    /// An empty Linux pool can have permanently less available memory than its
+    /// nominal size. End such a request and release its place, also for peers.
+    fn request_fixed(
+        &self,
+        state: &mut State,
+        index: usize,
+        ask: Ask,
+    ) -> Result<Option<Permit>, String> {
+        let key = (self.id, index);
+        let minimum = ask.minimum;
+        if let Some(grant) = self.request(state, index, ask, monotonic, true) {
+            return Ok(Some(grant));
+        }
+        let why = self.blocked().expect("refused request");
+        let waiter = state
+            .queue
+            .iter_mut()
+            .find(|w| w.key == key)
+            .expect("queued request");
+        if why.reason != AdmissionBlock::MemAvailable || !why.view.is_some_and(|v| v.idle()) {
+            waiter.idle_since = None;
+            return Ok(None);
+        }
+        let now = self.host.now(monotonic);
+        let since = *waiter.idle_since.get_or_insert(now);
+        let bound = self.host.rules().idle_wait;
+        if now.saturating_sub(since) < bound {
+            return Ok(None);
+        }
+        self.host.remove_waiters(state, |k| k == key);
+        Err(format!(
+            "requests {minimum} bytes, insufficient available memory for {} seconds in the idle pool",
+            bound.as_secs()
+        ))
     }
 
     /// Keep one queue entry per waiting step, including siblings in a busy
@@ -1623,12 +1671,16 @@ impl Client {
             #[cfg(feature = "integration")]
             self.host.blocked.notify_one();
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
+                if waiter.ask != ask {
+                    waiter.idle_since = None;
+                }
                 waiter.ask = ask;
             } else if queue {
                 state.queue.push_back(Waiting {
                     key,
                     ask,
                     turn: self.turn,
+                    idle_since: None,
                     since: requested,
                     prior: state.paused.remove(&key).unwrap_or_default(),
                 });
@@ -1688,18 +1740,6 @@ impl Client {
         if jobs > free.cores {
             return refused(AdmissionBlock::Paused, minimum, None);
         }
-        // An exclusive peak can consume the pool alone, but the memory
-        // needed for the requested jobs still has to be free.
-        let estimate = ask
-            .need
-            .as_ref()
-            .and_then(|n| n.job_bytes)
-            .unwrap_or(0)
-            .saturating_mul(jobs as u64)
-            .min(minimum);
-        if estimate > free.bytes || !view.holds(minimum, free.bytes) {
-            return refused(view.refuses(minimum), minimum, None);
-        }
         // A protected request that does not fit holds back all but small steps
         // (hgl-ai#3155). What it holds back does not in turn stop a small one.
         let may_pass =
@@ -1713,16 +1753,34 @@ impl Client {
             .partition(|(path, p)| since.is_none_or(|ours| (p.since, *path) < (ours, own)));
         // Recipe steps retain arrival order across handover, including
         // when a smaller step could fit beside the current holders.
-        if earlier.iter().any(|(_, p)| p.ask.fixed()) {
+        if earlier
+            .iter()
+            .any(|(_, p)| p.ask.fixed() && p.ask.minimum <= total)
+        {
             return refused(AdmissionBlock::Paused, minimum, None);
         }
         if let Some(w) = state
             .queue
             .iter()
             .take_while(|w| w.key != key)
-            .find(|w| w.ask.fixed())
+            .find(|w| w.ask.fixed() && w.ask.minimum <= total)
         {
             return refused(AdmissionBlock::Backfill, minimum, Some(w.ask.minimum));
+        }
+        // Apply #4491 to whole-pool estimates as well as peaks. A low
+        // MemAvailable reading even with no steps indicates other memory use.
+        let estimate = ask
+            .need
+            .as_ref()
+            .and_then(|n| n.job_bytes)
+            .unwrap_or(0)
+            .saturating_mul(jobs as u64)
+            .min(minimum);
+        let whole_estimate = estimate == total
+            && u128::from(free.bytes) * 100
+                >= u128::from(total) * u128::from(rules.idle_min_percent);
+        if !view.holds(minimum, free.bytes) || (estimate > free.bytes && !whole_estimate) {
+            return refused(view.refuses(minimum), minimum, None);
         }
         let mut mine = state.queue.iter().map(|w| (w.key, w.place(rules.backfill)));
         let before = mine.by_ref().take_while(|(k, _)| *k != key);
@@ -3315,7 +3373,7 @@ mod tests {
             assert!(small.take(G, false).is_none());
             // In a pool below that it cannot start, and holds nothing back.
             host.rules.write().unwrap().total = 30 * G;
-            assert!(small.take(2 * G, false).is_none());
+            assert!(small.take(2 * G, false).is_some());
             host.rules.write().unwrap().total = 100 * G;
             assert!(small.take(2 * G, false).is_none());
             let mut run = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
@@ -3710,6 +3768,60 @@ mod tests {
             (recipe.steps[0].jobs, recipe.steps[1].jobs),
             (Some(8), Some(2))
         );
+    }
+
+    #[test]
+    fn a_whole_pool_job_estimate_runs_exclusively_with_idle_linux_overhead() {
+        const G: u64 = 1 << 30;
+        let host = measured_pool(16 * G, Arc::new(Mutex::new(15 * G)), None);
+        let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
+        let full = step("jobs=16\nmemory_per_job_mib=1024");
+        let held = b.take(G, false).unwrap();
+        assert!(a.admit(0, "demo", &full, 1).unwrap().is_none());
+        drop(held);
+        host.rules.write().unwrap().idle_min_percent = 100;
+        assert!(a.admit(0, "demo", &full, 1).unwrap().is_none());
+        host.rules.write().unwrap().idle_min_percent = 90;
+        let grant = a.admit(0, "demo", &full, 1).unwrap().unwrap();
+        assert_eq!((grant.jobs, grant.reserved), (16, 16 * G));
+        assert!(b.take(G, false).is_none());
+    }
+
+    #[test]
+    fn an_idle_memory_shortfall_releases_the_fifo_across_handover() {
+        const G: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(Mutex::new(14 * G));
+        let pool = || {
+            measured_pool(
+                16 * G,
+                free.clone(),
+                Some(Ledger::open(dir.path()).unwrap()),
+            )
+        };
+        let (mut a, mut b) = (pool(), pool());
+        let at = a.script_clock();
+        let later = b.script_clock();
+        let head = a.build().client(|| {});
+        let next = b.build().client(|| {});
+        let large = step("jobs=15\nmemory_per_job_mib=1024");
+        let small = step("jobs=1\nmemory_per_job_mib=1024");
+        let bound = a.rules().idle_wait.as_secs();
+        let held = next.take(G, false).unwrap();
+        assert!(head.admit(0, "demo", &large, 1).unwrap().is_none());
+        at(bound);
+        drop(held);
+        assert!(head.admit(0, "demo", &large, 1).unwrap().is_none());
+        later(bound + 1);
+        assert!(next.admit(0, "demo", &small, 1).unwrap().is_none());
+        at(2 * bound - 1);
+        assert!(head.admit(0, "demo", &large, 1).unwrap().is_none());
+        at(2 * bound);
+        let Err(HostError::Failed(why)) = head.admit(0, "demo", &large, 1) else {
+            panic!("idle memory shortfall must end the request");
+        };
+        assert!(why.contains("idle pool"), "{why}");
+        assert_eq!(next.admit(0, "demo", &small, 1).unwrap().unwrap().jobs, 1);
     }
 
     #[test]

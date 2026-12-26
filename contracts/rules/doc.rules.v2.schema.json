@@ -1083,6 +1083,16 @@
             "maximum": 65536
           }
         },
+        "step_idle_min_percent": {
+          "type": "object",
+          "description": "Percentage that must be free for an exclusive whole-pool job estimate.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 100}
+        },
+        "step_idle_wait_seconds": {
+          "type": "object",
+          "description": "Seconds a fixed request can wait solely for available memory while the builder pool is idle.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+        },
         "step_backfill_seconds": {
           "type": "object",
           "description": "Backfill window for legacy requests. Fixed job requests always wait in arrival order.",
@@ -1181,7 +1191,11 @@
         "jobs_by_step": {
           "type": "object",
           "description": "Exact job counts by host, then step name. Overrides the recipe.",
-          "additionalProperties": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}}
+          "additionalProperties": {
+            "type": "object",
+            "description": "Keys must be valid step names matching ^[a-z0-9][a-z0-9_.-]{0,39}$.",
+            "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
+          }
         },
         "step_min_jobs": {
           "type": "object",
@@ -1314,7 +1328,11 @@
         "jobs_by_step": {
           "type": "object",
           "description": "Exact job counts by host, then step name. Overrides the recipe.",
-          "additionalProperties": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}}
+          "additionalProperties": {
+            "type": "object",
+            "description": "Keys must be valid step names matching ^[a-z0-9][a-z0-9_.-]{0,39}$.",
+            "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
+          }
         },
         "step_min_jobs": {
           "type": "object",

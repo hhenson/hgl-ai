@@ -580,7 +580,7 @@ impl Lane {
             if text.len() as u64 == size {
                 let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
                 check_owner(&recipe, b)?;
-                self.check_jobs(&recipe)?;
+                // Nightly selection reads metadata. Prepare validates the execution host.
                 return Ok(recipe);
             }
         }
@@ -887,6 +887,7 @@ impl Lane {
         };
         let opts = driver::Options {
             admission: self.admission.as_ref().map(|h| h.build()),
+            serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
             release: r["kind"] == "release",
             times: crate::plan::times(&r["times"])?,
@@ -1220,6 +1221,44 @@ mod piece_tests {
 
     const BUILD: &str = "20261219-110000-abcdef";
     const PATH: &str = "artifacts/build/tests.tar";
+
+    #[tokio::test(start_paused = true)]
+    async fn nightly_inspection_can_skip_an_oversized_daytime_test() {
+        let (memory, _) = MemoryHub::scripted();
+        memory
+            .rights(&toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap());
+        let builder = memory.connect(&memory.identity_of("builder", "test-a"));
+        let h = memory.connect(&memory.identity_of("tester", "test-a"));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = json!({"host":"test-a","root":dir.path()});
+        let lane =
+            Lane::with_processors(serde_json::from_value(cfg).unwrap(), Method::Rlimit, 2).unwrap();
+        let build = json!({"id":BUILD,"host":"test-a","repo":"demo"});
+        let mut asks = builder.requests("builder").await.unwrap();
+        let serve = async {
+            let d = asks.next().await.unwrap().unwrap();
+            let m = d.message.clone().unwrap();
+            let text = "repo='demo'\n[[step]]\nname='day'\nrun='test'\njobs=3";
+            let value = json!({"size":text.len(),"mode":0o644,"data":STANDARD.encode(text)});
+            builder
+                .answer(&m, Reply::value(value).body(&m.env.id))
+                .await
+                .unwrap();
+            d.ack().await.unwrap();
+        };
+        let (read, ()) = tokio::join!(lane.recipe(&h, &build), serve);
+        let recipe = read.unwrap();
+        assert!(!driver::has_night_tests(
+            &recipe,
+            crate::build::Platform::current().unwrap()
+        ));
+        assert!(
+            lane.check_jobs(&recipe)
+                .unwrap_err()
+                .to_string()
+                .contains("2 processors")
+        );
+    }
 
     /// hgl-ai#3940
     #[tokio::test(start_paused = true)]

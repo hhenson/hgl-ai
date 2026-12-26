@@ -211,6 +211,8 @@ the times in milliseconds and the positive job count.
 | --- | --- | --- |
 | `step_pool_gib` | 0 | The pool's size, at most what the reserve leaves. |
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | Memory the host keeps outside the pool. |
+| `step_idle_wait_seconds` | 1800 | How long the first step may wait solely for available memory in an idle Linux pool. |
+| `step_idle_min_percent` | 50 | Percentage that must be free for a job estimate equal to the whole pool to start alone. |
 | `step_backfill_seconds` | 120 | Backfill window for legacy requests. |
 | `step_small_mib` | 1024 | Size limit for passing a legacy request. |
 | `step_small_total_mib` | 4096 | Combined limit for passing a legacy request. |
@@ -249,8 +251,12 @@ purpose on this host, passed or failed. A step that was stopped does not count.
   for that reservation.
 - A step whose peak is above the pool reserves the whole pool. On Linux with
   `step_pool_gib` 0 that much is never free, so such a step starts with what is free
-  once no other step runs in either builder of a handover (#4491). The
-  memory needed for the requested jobs must still be free.
+  once no other step runs in either builder of a handover (#4491). A job
+  estimate equal to the whole pool can also start alone if at least
+  `step_idle_min_percent` is free. It reserves the full pool and all its
+  jobs. Smaller estimates must fit in full. If an idle pool remains short
+  of memory for `step_idle_wait_seconds`, the request ends as not-run and
+  releases its place in both builders.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
@@ -282,7 +288,11 @@ The host file's `resources` holds the figures at the start. It is install's,
 so only the owner changes it. The owner's channels and the operator change a
 figure while the builder runs, with one command:
 
-    hgl-ai rules set builder.step_jobs.HOST 4 --reason TEXT
+    hgl-ai rules set builder.step_jobs.HOST 2 --reason TEXT
+
+Check every step budget before raising that default. For example, the
+compiler's `fmt` has a 256 MiB budget at 128 MiB per job and can take at
+most two. Give it a separate override if the host default is higher.
 
 `null` in place of the value brings the host file's figure back, and `hgl-ai
 rules revert` undoes a change. The builder follows `doc.rules.rules` and

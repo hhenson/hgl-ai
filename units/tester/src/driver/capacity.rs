@@ -160,9 +160,10 @@ pub(super) fn bound_jobs(max: usize, env: &mut Vec<(String, String)>) -> usize {
 }
 
 /// Service lanes have already resolved the recipe against the host.
-pub(super) fn unpooled(step: &Step, env: &mut Vec<(String, String)>) {
+pub(super) fn unpooled(step: &Step, env: &mut Vec<(String, String)>) -> Option<usize> {
     if let Some(jobs) = step.jobs.or(step.min_jobs) {
-        bound_jobs(jobs as usize, env);
+        let cmake = bound_jobs(jobs as usize, env);
+        return (cmake < jobs as usize).then_some(cmake);
     } else if let Some(mib) = step.job_budget_mib
         && !env.iter().any(|(k, _)| k == "CMAKE_BUILD_PARALLEL_LEVEL")
     {
@@ -170,6 +171,7 @@ pub(super) fn unpooled(step: &Step, env: &mut Vec<(String, String)>) {
         let jobs = (u64::from(mib) << 20) / step.job_bytes();
         env.push(("CMAKE_BUILD_PARALLEL_LEVEL".into(), jobs.to_string()));
     }
+    None
 }
 
 #[cfg(test)]
