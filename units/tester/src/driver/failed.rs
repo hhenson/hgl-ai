@@ -12,11 +12,20 @@ use crate::parse::{self, Outcome, TestCase};
 /// Name the failed tests of a failed step, whatever its recipe says of its output. One that
 /// names none counts as one failure under the step's own name: 0 would say that none failed.
 pub(super) fn tell(opts: &Options, log: &Path, done: &mut Completion) {
+    tell_with(opts, log, done, read_log);
+}
+
+fn tell_with(opts: &Options, log: &Path, done: &mut Completion, read: impl Fn(&Path) -> Vec<u8>) {
     let (row, parsed) = (&done.summary, &mut done.parsed);
     // Without a name in the row, the file is not this result's output.
-    let text = row.log.as_ref().map(|_| read_log(log)).unwrap_or_default();
+    let saved = std::cell::OnceCell::new();
+    let text = || {
+        saved
+            .get_or_init(|| row.log.as_ref().map(|_| read(log)).unwrap_or_default())
+            .as_slice()
+    };
     if !parsed.has_failed()
-        && let Some(found) = failed_in_child(&text, &done.child_ranges, opts.times)
+        && let Some(found) = failed_in_child(text(), &done.child_ranges, opts.times)
     {
         parsed.tests = found.tests;
         parsed.unnamed = found.unnamed;
@@ -36,7 +45,7 @@ pub(super) fn tell(opts: &Options, log: &Path, done: &mut Completion) {
                 None => format!("{why}; its output was not saved"),
             },
             start: 0,
-            end: text.len() as u64,
+            end: text().len() as u64,
             source: None,
             group: None,
         });
@@ -53,8 +62,8 @@ pub(super) fn tell(opts: &Options, log: &Path, done: &mut Completion) {
     }
     for (source, tests) in by_file {
         match source {
-            None => show(&opts.failed, &text, tests),
-            Some(report) => show(&opts.failed, &read_log(&opts.log_dir.join(report)), tests),
+            None => show(&opts.failed, text(), tests),
+            Some(report) => show(&opts.failed, &read(&opts.log_dir.join(report)), tests),
         }
     }
 }
@@ -119,4 +128,81 @@ fn failed_in_child(text: &[u8], ranges: &[Range<u64>], times: u32) -> Option<par
         return None;
     }
     parse::failed_tests_in_slices(&slices, times)
+}
+
+#[test]
+fn reporting_reads_only_the_logs_it_uses() {
+    use crate::build::{StepStatus, StepSummary};
+    use crate::parse::{Parsed, Reports};
+    use crate::recipe::ParserKind;
+    use std::cell::RefCell;
+
+    let opts = Options::default();
+    let log = Path::new("suite.log");
+    let report = "artifacts/suite/result.xml";
+    let xml = br#"<testsuite><testcase name="report"><failure>report failure</failure></testcase></testsuite>"#;
+    let raw = b"password=hunter2\nlast line\n";
+    let mut parsed = parse::parse(
+        ParserKind::Junit,
+        b"",
+        None,
+        &Reports {
+            files: vec![(report.into(), xml)],
+        },
+    );
+    let report_case = parsed.tests.pop().unwrap();
+    let mut row = StepSummary::new("suite", StepStatus::Fail);
+    row.log = Some("suite.log".into());
+    for (with_report, with_inline, log_reads) in
+        [(true, false, 0), (false, false, 1), (true, true, 1)]
+    {
+        let mut done = Completion {
+            summary: row.clone(),
+            parsed: Parsed::default(),
+            unreachable: false,
+            host_oom: false,
+            child_ranges: std::iter::once(0..raw.len() as u64).collect(),
+        };
+        if with_report {
+            done.parsed.tests.push(report_case.clone());
+        }
+        if with_inline {
+            done.parsed.tests.push(TestCase {
+                name: "inline".into(),
+                start: 0,
+                end: raw.len() as u64,
+                source: None,
+                ..report_case.clone()
+            });
+        }
+        let reads = RefCell::new(Vec::new());
+        tell_with(&opts, log, &mut done, |path| {
+            reads.borrow_mut().push(path.to_path_buf());
+            if path == log {
+                raw.to_vec()
+            } else {
+                xml.to_vec()
+            }
+        });
+        let reads = reads.into_inner();
+        assert_eq!(
+            reads.iter().filter(|path| path.as_path() == log).count(),
+            log_reads
+        );
+        assert_eq!(reads.len(), log_reads + usize::from(with_report));
+        if with_report {
+            assert!(reads.contains(&opts.log_dir.join(report)));
+            let test = &done.parsed.tests[0];
+            assert_eq!((test.start, test.end), (report_case.start, report_case.end));
+            assert_eq!(test.source.as_deref(), Some(report));
+            assert!(test.message.contains("report failure"));
+        }
+        if !with_report || with_inline {
+            let test = done.parsed.tests.last().unwrap();
+            assert_eq!((test.start, test.end), (0, raw.len() as u64));
+            assert!(test.message.contains("[redacted]"));
+            assert!(test.message.ends_with("last line"));
+            assert!(!test.message.contains("hunter2"));
+        }
+    }
 }
