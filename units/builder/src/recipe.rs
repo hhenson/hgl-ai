@@ -377,7 +377,7 @@ pub struct Step {
     /// Opt in to sharing this checkout with other opted-in steps.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parallel_safe: bool,
-    /// Expected memory for one job, also the minimum needed to start.
+    /// Expected memory per processor reserved for this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_per_job_mib: Option<u32>,
     /// Optional working budget for inner jobs, leaving room for other processes.
@@ -838,30 +838,24 @@ impl Recipe {
                     "job_budget_mib requires memory_per_job_mib and must fit one job",
                 ));
             }
-            if let Some(jobs) = s.jobs {
-                if jobs == 0 || s.min_jobs.is_some() {
-                    return Err(at("jobs must be positive and cannot accompany min_jobs"));
-                }
+            if s.jobs.is_some() && s.min_jobs.is_some() {
+                return Err(at("jobs cannot accompany min_jobs"));
+            }
+            if let Some(jobs) = s.jobs.or(s.min_jobs) {
                 let budget = s
                     .job_budget_mib
                     .map_or(s.memcap_gb.unwrap_or(DEFAULT_MEMCAP_GB) << 10, u64::from);
-                if s.memory_per_job_mib
-                    .is_some_and(|mib| u64::from(mib) * u64::from(jobs) > budget)
-                {
-                    return Err(at("jobs must fit the job budget"));
-                }
-            }
-            if let Some(jobs) = s.min_jobs {
-                let budget = s
-                    .job_budget_mib
-                    .map_or(s.memcap_bytes(), |mib| u64::from(mib) << 20);
-                if jobs == 0
-                    || s.memory_per_job_mib.is_none()
-                    || u64::from(jobs) > budget / s.job_bytes()
+                let too_many = s
+                    .memory_per_job_mib
+                    .is_some_and(|mib| u64::from(mib) * u64::from(jobs) > budget);
+                if s.min_jobs.is_some() && (jobs == 0 || s.memory_per_job_mib.is_none() || too_many)
                 {
                     return Err(at(
                         "min_jobs must be at least 1, requires memory_per_job_mib and must fit the job budget",
                     ));
+                }
+                if jobs == 0 || too_many {
+                    return Err(at("jobs must be positive and fit the job budget"));
                 }
             }
             if let Some(t) = &s.time
@@ -1317,6 +1311,9 @@ time = "40m"
         assert!(parse("memory_per_job_mib=2\njob_budget_mib=1").is_err());
         for (fields, ok) in [
             ("jobs=12", true),
+            ("jobs=2\nmemory_per_job_mib=512\nmemcap_gb=1", true),
+            ("jobs=3\nmemory_per_job_mib=512\nmemcap_gb=1", false),
+            ("jobs=4294967296", false),
             ("jobs=0", false),
             ("jobs=4\nmemory_per_job_mib=512\njob_budget_mib=1024", false),
             ("jobs=2\nmin_jobs=2\nmemory_per_job_mib=512", false),

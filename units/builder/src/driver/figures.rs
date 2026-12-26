@@ -213,6 +213,7 @@ impl Rules {
         let bytes = |a, b| far(a, b, self.report_bytes);
         let cores = |w: &AdmissionWait| w.idle_cores.map(u64::from);
         new.jobs != old.jobs
+            || new.other_jobs != old.other_jobs
             || new.free_jobs != old.free_jobs
             || new.step != old.step
             || new.reason != old.reason
@@ -298,7 +299,7 @@ fn check(cfg: &Builder) -> Result<(), String> {
     if cfg
         .jobs_by_step
         .iter()
-        .any(|(name, n)| name.is_empty() || !(1..=1024).contains(n))
+        .any(|(name, n)| !crate::recipe::name_ok(name) || !(1..=1024).contains(n))
     {
         return Err("jobs_by_step requires step names and counts from 1 to 1024".into());
     }
@@ -349,6 +350,9 @@ pub(crate) fn live(
         ));
     }
     for (name, hosts) in section.as_object().into_iter().flatten() {
+        if name == "step_min_jobs" {
+            continue;
+        }
         if name == "jobs_by_step" {
             let hosts = hosts
                 .as_object()
@@ -404,6 +408,26 @@ pub(crate) fn section_of(set: &Value, host: &str) -> Value {
 mod tests {
     use super::*;
     const RAM: u64 = 128 << 30;
+
+    #[test]
+    fn retired_job_floor_is_read_but_never_applied() {
+        let file: Builder = toml::from_str("step_min_jobs=16").unwrap();
+        assert!(json!(file).get("step_min_jobs").is_none());
+        let section = json!({"step_min_jobs":{"a":8}});
+        let (cfg, unknown) = live(&file, &section, "a").unwrap();
+        assert!(unknown.is_empty());
+        assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 2);
+    }
+
+    #[test]
+    fn invalid_step_overrides_are_refused() {
+        for (name, count) in [("bad name", 4), ("compile", 0), ("compile", 1025)] {
+            let mut cfg = Builder::default();
+            cfg.jobs_by_step.insert(name.into(), count);
+            let error = Rules::new(&cfg, RAM).unwrap_err();
+            assert!(error.contains("jobs_by_step"), "{error}");
+        }
+    }
 
     #[test]
     fn named_job_counts_are_selected_by_host() {

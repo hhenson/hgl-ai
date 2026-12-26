@@ -1984,6 +1984,7 @@ fn a_smaller_step_waits_behind_an_earlier_request() {
             assert!(s.steps.is_empty());
             let wait = s.admission.as_ref().unwrap();
             assert_eq!((wait.step.as_str(), wait.jobs), ("large", Some(1)));
+            assert_eq!(wait.other_jobs.get("small"), Some(&1));
             drop(held.take());
         }
     });
@@ -2464,6 +2465,8 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     build.opts.gate = true;
     for step in &mut build.recipe.steps {
         match step.name.as_str() {
+            "test" | "clippy" => step.jobs = Some(12),
+            "core-cases" => step.jobs = Some(9),
             "sdk-plain" | "sdk-sanitize" => step.jobs = Some(20),
             "core-doc-examples" => step.jobs = Some(4),
             _ => {}
@@ -2502,9 +2505,9 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         assert_eq!(n, jobs("CMAKE_BUILD_PARALLEL_LEVEL"));
         assert_eq!(n, jobs("RUST_TEST_THREADS"));
         match step.name.as_str() {
-            "test" | "clippy" => assert!((1..=12).contains(&n)),
+            "test" | "clippy" => assert_eq!(n, 12),
             "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
-            "core-cases" => assert!((1..=9).contains(&n)),
+            "core-cases" => assert_eq!(n, 9),
             "core-doc-examples" => assert_eq!(n, 4),
             _ => {}
         }

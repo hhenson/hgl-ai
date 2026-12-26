@@ -161,8 +161,10 @@ impl Capacity {
 
     /// Interpret the sizing record published by older peers.
     pub fn sized(self, step: &Sizing, least: usize) -> usize {
-        let floor = step.min_jobs.map_or(least, |n| n as usize).max(1);
-        let cores = (self.cores / step.starting.max(1)).max(floor);
+        if let Some(jobs) = step.min_jobs {
+            return jobs as usize;
+        }
+        let cores = (self.cores / step.starting.max(1)).max(least.max(1));
         let Some(job_bytes) = step.job_bytes else {
             return cores;
         };

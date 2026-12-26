@@ -145,6 +145,7 @@ impl Blocked {
     pub fn report(self, step: &str) -> AdmissionWait {
         let view = self.view;
         AdmissionWait {
+            other_jobs: Default::default(),
             step: step.to_owned(),
             jobs: self.jobs,
             free_jobs: self.free_jobs,
@@ -603,6 +604,27 @@ fn residency(
     }
     let sums = sums.into_iter().zip(hidden);
     sums.map(|(sum, hidden)| sum.filter(|_| !hidden)).collect()
+}
+
+/// Validate local recipes even on a lane without a shared admission pool.
+pub(crate) fn check_local_jobs(
+    recipe: &crate::Recipe,
+    platform: crate::build::Platform,
+) -> Result<(), String> {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    for step in &recipe.steps {
+        if step.applies(platform)
+            && step.on_arch(Some(std::env::consts::ARCH))
+            && let Some(jobs) = step.jobs.or(step.min_jobs)
+            && jobs as usize > processors
+        {
+            return Err(format!(
+                "step {} requests {jobs} jobs, host has {processors} processors",
+                step.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Host {
@@ -4395,6 +4417,24 @@ mod tests {
         host.adjust(&cfg).unwrap();
         let next = b.admit(0, "demo", &work, 1).unwrap().unwrap();
         assert_eq!((held.jobs, next.jobs), (12, 4));
+    }
+
+    #[test]
+    fn a_smaller_step_cannot_pass_a_waiter_for_processors() {
+        let host = Host::new(64 << 30, 16, true);
+        let holding = host.build().client(|| {});
+        let first = host.build().client(|| {});
+        let later = host.build().client(|| {});
+        let large = step("jobs=12\nmemory_per_job_mib=128");
+        let small = step("jobs=4\nmemory_per_job_mib=128");
+        let grant = holding.admit(0, "demo", &large, 1).unwrap().unwrap();
+        assert!(first.admit(0, "demo", &large, 1).unwrap().is_none());
+        assert!(later.admit(0, "demo", &small, 1).unwrap().is_none());
+        drop(grant);
+        assert!(later.admit(0, "demo", &small, 1).unwrap().is_none());
+        let a = first.admit(0, "demo", &large, 1).unwrap().unwrap();
+        let b = later.admit(0, "demo", &small, 1).unwrap().unwrap();
+        assert_eq!((a.jobs, b.jobs), (12, 4));
     }
 
     #[test]

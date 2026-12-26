@@ -540,13 +540,13 @@ impl Lane {
         }
     }
     fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
+        let platform = crate::build::Platform::current().context("unknown tester platform")?;
         if let Some(host) = &self.admission {
-            host.check_jobs(
-                recipe,
-                crate::build::Platform::current().context("unknown tester platform")?,
-            )
-            .map_err(anyhow::Error::msg)?;
+            host.check_jobs(recipe, platform)
+        } else {
+            driver::admission::check_local_jobs(recipe, platform)
         }
+        .map_err(anyhow::Error::msg)?;
         Ok(())
     }
 

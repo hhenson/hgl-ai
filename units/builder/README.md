@@ -182,7 +182,9 @@ Set `jobs = 12` on a recipe step to reserve twelve processors until it ends.
 A native step waits in arrival order for its full count and memory. The host
 rejects a request above its processor count before running any recipe step.
 Older recipes can still use `min_jobs` with their memory estimate. Its value
-becomes the exact count. Use only one spelling.
+becomes the exact count. Use only one spelling. Remove `step_min_jobs` from
+host files and live rules. The builder ignores it. Upgrade all recipe readers
+to schema 10 before switching recipes to `jobs`.
 
 The host's `jobs_by_step` map overrides the recipe by step name. Otherwise
 `step_jobs` supplies the count for steps without one. Its built-in default is
@@ -308,13 +310,14 @@ loses none. The newest runs are those whose step ended last; its time is in the 
 write that fails is tried again at each admission check and before the
 process ends. Recipe steps share one queue across handover.
 
-While the first ready step of a running build waits for memory or jobs, the build's
-`status.json` in its log directory has `admission`: the step, what holds it
-(`jobs`, `memory-pool`, `mem-available`, `backfill`, or `paused` during a handover
-or after a failed check), what it asks for and the pool's figures. A figure that was
-not measured is left out. The builder logs the same as one `waiting:` line.
-Both change only when the step or the reason changes or a figure moves by
-`step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
+While a ready step waits, the build's `status.json` records the first such
+step under `admission`. It includes the requested `jobs`, the reason
+(`memory-pool`, `mem-available`, `backfill` or `paused`) and the measured
+pool figures. A pause for processors includes `free_jobs`. The `other_jobs`
+map lists the counts for additional waiting steps by name. The builder logs
+the first wait. A change to the requests, reason or free processor count
+updates the report. Memory and idle-core readings use the thresholds
+`step_wait_report_gib` and `step_wait_report_cores`. An SDK installation that
 waits for memory before the first step shows the same, as the step
 `SDK installation`. `build status` reads the wait from the hub.
 

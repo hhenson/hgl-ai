@@ -1185,7 +1185,7 @@
         },
         "step_min_jobs": {
           "type": "object",
-          "description": "The least jobs of a step whose recipe sets no min_jobs. Where the recipe has `memory_per_job_mib`, free memory can still give fewer, at least one.",
+          "description": "Retired host setting accepted for older documents. Ignored by fixed-job readers. Use step_jobs or jobs_by_step.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1318,7 +1318,7 @@
         },
         "step_min_jobs": {
           "type": "object",
-          "description": "The least jobs of a step whose recipe sets no min_jobs.",
+          "description": "Retired host setting accepted for older documents. Ignored by fixed-job readers. Use step_jobs or jobs_by_step.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,

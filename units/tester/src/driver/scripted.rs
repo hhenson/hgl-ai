@@ -1323,6 +1323,7 @@ fn an_earlier_waiter_goes_first_even_across_groups() {
         let mut observed = None;
         let result = build.run::<1>(&exec, &Cancel::default(), |s| {
             if held.is_some() && s.waiting_jobs.get("large") == Some(&1) {
+                assert_eq!(s.waiting_jobs.get("backfill"), Some(&1));
                 assert!(!s.steps.iter().any(|st| st.name == "backfill"));
                 // The large step now fits, but can it actually dispatch?
                 drop(held.take());
@@ -1766,6 +1767,8 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     build.opts.gate = true;
     for step in &mut build.recipe.steps {
         match step.name.as_str() {
+            "test" | "clippy" => step.jobs = Some(12),
+            "core-cases" => step.jobs = Some(9),
             "sdk-plain" | "sdk-sanitize" => step.jobs = Some(20),
             "core-doc-examples" => step.jobs = Some(4),
             _ => {}
@@ -1804,9 +1807,9 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         assert_eq!(n, jobs("CMAKE_BUILD_PARALLEL_LEVEL"));
         assert_eq!(n, jobs("RUST_TEST_THREADS"));
         match step.name.as_str() {
-            "test" | "clippy" => assert!((1..=12).contains(&n)),
+            "test" | "clippy" => assert_eq!(n, 12),
             "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
-            "core-cases" => assert!((1..=9).contains(&n)),
+            "core-cases" => assert_eq!(n, 9),
             "core-doc-examples" => assert_eq!(n, 4),
             _ => {}
         }

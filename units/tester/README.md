@@ -402,6 +402,25 @@ refusal names it too. For a run that waits for another one that is the other's.
   latest of these changes nothing, also when `unskip` gives it late (hgl-ai#4642).
 - `override skip MESSAGE` sets aside a message that the tester cannot get past.
 
+## Jobs for a test step
+
+Set `jobs = 12` on a step in `tests.toml` to run with twelve processors.
+Older recipes with `min_jobs` and `memory_per_job_mib` keep that count as
+an exact request. Use only one spelling. Remove `step_min_jobs` from host
+files and live rules. The tester ignores it.
+
+With positive `[tester.resources] concurrency`, the tester queues steps in
+arrival order for their full count and memory. A host override for the step
+name takes precedence over the recipe. Without either, `step_jobs` applies.
+The built-in default is two, reduced to one on a single processor or with
+a one-job budget. Explicit counts must fit the host and the job budget.
+To replace a host's overrides while it runs, use
+
+    hgl-ai rules set tester.jobs_by_step.HOST '{"test":12,"lint":1}' --reason TEXT
+
+Waiting steps pick up the change. Running steps keep their count through
+completion. `test status` shows waiting requests and running grants.
+
 ## The memory that a step reserves
 
 With `[tester.resources] concurrency` set, a step reserves memory in the host's pool

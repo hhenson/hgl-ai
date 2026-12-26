@@ -587,6 +587,9 @@ impl AdmissionBlock {
 /// limit and may give a fixed CPU share), or no running step's RSS could be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionWait {
+    /// Other ready steps in this build waiting for admission, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub other_jobs: BTreeMap<String, usize>,
     /// Unassigned processors when a shortage of jobs pauses admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_jobs: Option<usize>,

@@ -1092,6 +1092,9 @@ impl Lane {
         if let Some(host) = &self.admission {
             host.check_jobs(&candidate, self.exec.platform())
                 .map_err(anyhow::Error::msg)?;
+        } else if self.exec.kind() == "local" {
+            driver::admission::check_local_jobs(&candidate, self.exec.platform())
+                .map_err(anyhow::Error::msg)?;
         }
         // A proof reads the change's, so that none lands which no artifact could be built by.
         if stamped(repo, purpose) || proof && repo == crate::unit::HOME {

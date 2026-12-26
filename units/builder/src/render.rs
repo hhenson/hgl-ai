@@ -224,6 +224,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         .filter(|_| s.status == BuildStatus::Running)
     {
         let _ = writeln!(o, "  {}", waiting(w));
+        for (name, jobs) in &w.other_jobs {
+            let _ = writeln!(o, "  waiting: step {} asks for {jobs} jobs", cut(name, 60));
+        }
     }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
@@ -897,6 +900,9 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
         let text = waiting(&wait);
         let rest = text.strip_prefix("waiting: ").unwrap_or(&text);
         let _ = writeln!(out, "waiting:  {}", clean(rest, 320));
+        for (name, jobs) in &wait.other_jobs {
+            let _ = writeln!(out, "waiting:  step {} asks for {jobs} jobs", clean(name, 60));
+        }
     }
     if let Some(reason) = opt_str(row, "reason") {
         let _ = writeln!(out, "reason:   {}", clean(reason, 240));
@@ -1349,10 +1355,13 @@ mod tests {
         let w = s.admission.as_mut().unwrap();
         (w.reason, w.jobs, w.ahead_bytes) = (crate::build::AdmissionBlock::Paused, Some(12), None);
         w.free_jobs = Some(2);
+        w.other_jobs.insert("lint".into(), 4);
         let wire = serde_json::to_value(&*w).unwrap();
         assert_eq!(wire["reason"], "paused");
         assert_eq!(wire["free_jobs"], 2);
         assert!(super::render(&s).contains("12 jobs, held by processors in use"));
+        assert!(super::render(&s).contains("step lint asks for 4 jobs"));
+        s.admission.as_mut().unwrap().other_jobs.clear();
         s.admission.as_mut().unwrap().jobs = None;
         s.admission.as_mut().unwrap().free_jobs = None;
         // A macOS pool: no MemAvailable, a fixed CPU share, no cgroup RSS.

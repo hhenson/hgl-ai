@@ -318,8 +318,14 @@ impl<'a> Schedule<'a> {
                 Ok(None) if policy.width() != width => return Err(Idle::Retry),
                 Ok(None) => {
                     blocked = true;
-                    if self.waiting.is_none() {
-                        self.waiting = client.blocked().map(|b| b.report(&step.name));
+                    if let Some(why) = client.blocked() {
+                        if let Some(first) = &mut self.waiting {
+                            if let Some(jobs) = why.jobs {
+                                first.other_jobs.insert(step.name.clone(), jobs);
+                            }
+                        } else {
+                            self.waiting = Some(why.report(&step.name));
+                        }
                     }
                 }
                 Err(HostError::Unreachable(reason)) => {
@@ -655,6 +661,7 @@ mod tests {
         let mut rules = Rules::of(64 << 30);
         let look = |state: &mut Schedule<'_>, rules: &Rules, pool: u64, charged, cores| {
             state.waiting = Some(AdmissionWait {
+                other_jobs: Default::default(),
                 free_jobs: None,
                 step: "large".into(),
                 reason: crate::build::AdmissionBlock::MemoryPool,

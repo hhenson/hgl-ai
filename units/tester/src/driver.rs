@@ -207,24 +207,14 @@ fn drive_at_width<const WIDTH: usize>(
             unreachable: false,
         };
     }
-    if opts.admission.is_none() && exec.kind() == "local" {
-        let processors = std::thread::available_parallelism().map_or(1, usize::from);
-        for step in &recipe.steps {
-            if step.applies(exec.platform())
-                && step.on_arch(Some(std::env::consts::ARCH))
-                && let Some(jobs) = step.jobs.or(step.min_jobs)
-                && jobs as usize > processors
-            {
-                let why = format!(
-                    "step {} requests {jobs} jobs, host has {processors} processors",
-                    step.name
-                );
-                return Driven {
-                    summary: not_run(s, why),
-                    unreachable: false,
-                };
-            }
-        }
+    if opts.admission.is_none()
+        && exec.kind() == "local"
+        && let Err(why) = admission::check_local_jobs(recipe, exec.platform())
+    {
+        return Driven {
+            summary: not_run(s, why),
+            unreachable: false,
+        };
     }
     let failed = |s, why: String| Driven {
         summary: not_run(s, why),
