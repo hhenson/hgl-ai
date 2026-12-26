@@ -713,7 +713,7 @@ fn recover(f: &Fixture, base: &str, main: &str) {
 }
 
 /// Killed before each of its lasting changes in turn, with and without a restart of the
-/// host. Never do two versions stay, or none, and the next roll works.
+/// host for managed workers. Never do two versions stay, or none, and the next roll works.
 #[test]
 fn a_roll_that_is_cut_off_anywhere_ends_with_one_worker_and_can_be_followed() {
     for kind in [
@@ -721,7 +721,8 @@ fn a_roll_that_is_cut_off_anywhere_ends_with_one_worker_and_can_be_followed() {
         "manager launchd-pair\n",
         "manager launchd-pair\nhands_over yes\n",
     ] {
-        for reboot in [false, true] {
+        let reboots: &[bool] = if kind.is_empty() { &[false] } else { &[false, true] };
+        for &reboot in reboots {
             let mut cuts = 0;
             loop {
                 let f = Fixture::new(kind);
@@ -735,7 +736,7 @@ fn a_roll_that_is_cut_off_anywhere_ends_with_one_worker_and_can_be_followed() {
                 }
                 let whole = calls.iter().all(|args| f.call(args).is_ok());
                 f.sys.steps.set(None);
-                if reboot && !kind.is_empty() {
+                if reboot {
                     f.sys.reboot();
                     assert_eq!(f.sys.active().len(), 1, "{kind} cut {cuts}");
                 }
