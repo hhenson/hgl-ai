@@ -736,8 +736,8 @@ fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
                     re!(r"::\s*(bind|connect|serve|connect_with_options)\s*\(").find_iter(&code)
                 {
                     if let Some((start, path)) = extract_path_before(&code, m.start()) {
-                        let path = imports.resolve(start, path);
-                        let ty = path.rsplit("::").next().unwrap_or_default();
+                        let resolved = imports.resolve(start, path);
+                        let ty = resolved.rsplit("::").next().unwrap_or_default();
                         if matches!(
                             ty,
                             "TcpListener"
@@ -749,7 +749,12 @@ fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
                                 | "async_nats"
                                 | "axum"
                                 | "Endpoint"
-                        ) {
+                        ) || (resolved.is_empty()
+                            && matches!(
+                                imports.resolve_type_name(start, path).rsplit("::").next(),
+                                Some("NatsHub" | "PlayedRelay")
+                            ))
+                        {
                             hub_offsets.insert(start);
                         }
                     }
@@ -1120,6 +1125,49 @@ mod other {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn clock_qualifiers_skip_value_only_imports() {
+        let at = "units/demo/src/lib.rs";
+        let actual = [
+            "use std::mem::drop as clock;",
+            "mod inner { pub fn clock(_: std::time::Instant) {} } use inner::clock;",
+        ].map(|import| {
+            let source = format!(
+                "use std::time as clock; {import}\n#[test]\nfn check() {{ clock(clock::Instant::now()); }}"
+            );
+            counted(&[(at, &source)])
+        });
+        assert_eq!(actual, [["clock units/demo/src/lib.rs 1"]; 2]);
+    }
+
+    #[test]
+    fn a_clock_without_a_compatible_explicit_import_keeps_its_name() {
+        let at = "units/demo/src/lib.rs";
+        let source = "use std::time::*; use std::thread::sleep as SystemTime;\n#[test]\nfn check() { SystemTime::now(); }";
+        assert_eq!(counted(&[(at, source)]), ["clock units/demo/src/lib.rs 1"]);
+    }
+
+    #[test]
+    fn local_repo_types_still_trigger_the_integration_boundary() {
+        let hub = "kit/src/hub/nats.rs";
+        let relay = "kit/src/testing/relay.rs";
+        let (files, manifests) = tree(&[
+            ("kit/src/lib.rs", "mod hub; mod testing;"),
+            ("kit/src/hub.rs", "mod nats;"),
+            ("kit/src/testing.rs", "mod relay;"),
+            (
+                hub,
+                "pub struct NatsHub;\n#[cfg(test)] mod tests { use super::*; #[test] fn check() { NatsHub::connect(settings); } }",
+            ),
+            (
+                relay,
+                "pub struct PlayedRelay;\nstruct TcpListener;\n#[test] fn check() {\n    PlayedRelay::serve(settings);\n    TcpListener::bind(settings);\n}",
+            ),
+        ]);
+        let expected = BTreeMap::from([(hub.to_owned(), vec![2]), (relay.to_owned(), vec![4])]);
+        assert_eq!(integration_sites(&files, &manifests), expected);
     }
 
     #[test]

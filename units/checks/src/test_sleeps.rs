@@ -1126,6 +1126,34 @@ use tokio::test as check;
     }
 
     #[test]
+    fn type_only_imports_leave_the_outer_wait_visible() {
+        let at = "units/demo/src/lib.rs";
+        let actual = [
+            ("", "std::time::Duration as wait"),
+            ("", "std::fs as wait"),
+            ("mod inner { pub type wait = std::time::Duration; }", "inner::wait"),
+        ].map(|(module, import)| {
+            let source = format!(
+                "use std::thread::SLEEP as wait; {module}\n#[test]\nfn example() {{ use {import}; wait(std::time::Duration::ZERO); }}"
+            );
+            counted(&[(at, &source)])
+        });
+        assert_eq!(actual, [["sleep units/demo/src/lib.rs 1"]; 3]);
+    }
+
+    #[test]
+    fn kit_library_recognizes_a_test_macro_sharing_a_value_import() {
+        let source = r#"
+#[cfg(not(test))] use std::thread::SLEEP as wait;
+#[cfg(test)] use std::mem::drop as wait;
+use tokio::test as check;
+use tokio::time::pause as check;
+#[check] async fn sample() { wait(tick); }
+"#;
+        assert!(counted(&[("kit/src/testing.rs", source)]).is_empty());
+    }
+
+    #[test]
     fn local_is_a_valid_wait_alias() {
         let at = "units/demo/src/lib.rs";
         let source = "use std::thread::SLEEP as local;\n#[test]\nfn check() { local(tick); }";

@@ -716,6 +716,26 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_test_macro_survives_value_imports_of_checked_functions() {
+        let values = [
+            "tokio::time::pause",
+            "std::mem::drop",
+            "std::thread::park_timeout",
+            "std::thread::yield_now",
+            "tokio::task::yield_now",
+            "std::hint::spin_loop",
+            "tokio::time::interval",
+            "tokio::time::interval_at",
+        ];
+        let actual = values.map(|function| {
+            violation(&format!(
+                "use tokio::test as check;\nuse {function} as check;\n#[check(start_paused = true)] async fn runs() {{ std::process::Command::new(tool).status(); }}"
+            ))
+        });
+        assert_eq!(actual, [Some(3); 8], "{values:?}");
+    }
+
+    #[test]
     fn process_and_paused_time_must_be_in_the_same_test() {
         let test = "#[tokio::test(\n start_paused = true,\n)] async fn case()";
         assert_eq!(

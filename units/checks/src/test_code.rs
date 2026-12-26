@@ -210,18 +210,72 @@ pub(crate) mod imports {
         }
     }
 
-    /// Namespace information for standard paths used by the checks.
+    /// Namespace information for standard modules and the APIs inspected by the checks.
     fn external_namespace(path: &str) -> Option<Namespace> {
-        match path {
-            "std" | "core" | "tokio" | "std::time" | "tokio::time" | "std::process"
-            | "tokio::process" | "std::thread" | "std::mem" | "core::mem" | "tokio::runtime"
-            | "std::net" | "tokio::net" | "tokio::task" => Some(Namespace::Type),
-            "tokio::test" => Some(Namespace::Macro),
-            "std::thread::sleep"
-            | "tokio::time::sleep"
-            | "tokio::time::sleep_until"
-            | "tokio::time::timeout"
-            | "tokio::time::timeout_at" => Some(Namespace::Value),
+        let (root, item) = path.split_once("::").unwrap_or((path, ""));
+        match (root, item) {
+            ("std" | "core" | "tokio" | "reqwest" | "ureq" | "axum" | "async_nats", "")
+            | (
+                "std" | "core",
+                "alloc" | "any" | "arch" | "array" | "ascii" | "borrow" | "cell" | "char" | "clone"
+                | "cmp" | "convert" | "default" | "error" | "f32" | "f64" | "ffi" | "fmt"
+                | "future" | "hash" | "hint" | "iter" | "marker" | "mem" | "net" | "num" | "ops"
+                | "option" | "panic" | "pin" | "prelude" | "primitive" | "ptr" | "result" | "slice"
+                | "str" | "sync" | "task" | "time" | "time::Duration",
+            )
+            | (
+                "std",
+                "backtrace"
+                | "boxed"
+                | "collections"
+                | "env"
+                | "fs"
+                | "fs::File"
+                | "io"
+                | "os"
+                | "path"
+                | "process"
+                | "process::Command"
+                | "rc"
+                | "string"
+                | "thread"
+                | "vec"
+                | "time::Instant"
+                | "time::SystemTime"
+                | "net::TcpListener"
+                | "net::TcpStream"
+                | "os::unix::net"
+                | "os::unix::net::UnixListener"
+                | "os::unix::net::UnixStream",
+            )
+            | (
+                "tokio",
+                "fs" | "io" | "net" | "net::TcpListener" | "net::TcpStream" | "net::UnixListener"
+                | "net::UnixStream" | "process" | "process::Command" | "runtime"
+                | "runtime::Builder" | "sync" | "task" | "time" | "time::Duration"
+                | "time::Instant" | "time::Sleep" | "time::Interval",
+            )
+            | ("reqwest", "blocking" | "Client" | "blocking::Client")
+            | ("ureq", "Agent") => Some(Namespace::Type),
+            ("tokio", "test") => Some(Namespace::Macro),
+            (
+                "std",
+                "thread::sleep"
+                | "thread::park_timeout"
+                | "thread::yield_now"
+                | "hint::spin_loop"
+                | "mem::drop",
+            )
+            | ("core", "hint::spin_loop" | "mem::drop")
+            | (
+                "tokio",
+                "task::yield_now" | "time::pause" | "time::sleep" | "time::sleep_until"
+                | "time::timeout" | "time::timeout_at" | "time::interval" | "time::interval_at",
+            )
+            | ("reqwest", "get" | "blocking::get")
+            | ("ureq", "get")
+            | ("axum", "serve")
+            | ("async_nats", "connect" | "connect_with_options") => Some(Namespace::Value),
             _ => None,
         }
     }
@@ -283,16 +337,15 @@ pub(crate) mod imports {
                 .split_once("::")
                 .map_or((path, None), |(first, rest)| (first, Some(rest)));
             let depth = depth + 1;
+            if let Some(kind) = external_namespace(path) {
+                return Some(if kind == namespace {
+                    Resolution::Path(path.to_owned())
+                } else {
+                    Resolution::OtherNamespace
+                });
+            }
             match first {
-                "std" | "tokio" | "core" => {
-                    return Some(
-                        if external_namespace(path).is_some_and(|kind| kind != namespace) {
-                            Resolution::OtherNamespace
-                        } else {
-                            Resolution::Path(path.to_owned())
-                        },
-                    );
-                }
+                "std" | "tokio" | "core" => return Some(Resolution::Path(path.to_owned())),
                 "self" => return self.module().resolve(rest?, depth, namespace, local),
                 "crate" => {
                     let root =
@@ -320,18 +373,18 @@ pub(crate) mod imports {
                     .get(&scope.block)
                     .map_or(&[][..], Vec::as_slice);
                 let declared = scope.imports.items.get(&scope.block);
-                let alias = match first_namespace {
-                    Namespace::Type => match declared.and_then(|items| items.types.get(first)) {
-                        Some(Some(target)) => Some(target.as_str()),
-                        Some(None) => return Some(Resolution::LocalType(path.to_owned())),
-                        None => None,
-                    },
-                    Namespace::Value
-                        if declared.is_some_and(|items| items.values.contains(first)) =>
-                    {
-                        return Some(Resolution::Local);
+                let ty = declared.and_then(|items| items.types.get(first));
+                let value = declared.is_some_and(|items| items.values.contains(first));
+                let alias = match (first_namespace, ty, value) {
+                    (Namespace::Type, Some(Some(target)), _) => Some(target.as_str()),
+                    (Namespace::Type, Some(None), _) => {
+                        return Some(Resolution::LocalType(path.to_owned()));
                     }
-                    _ => None,
+                    (Namespace::Value, _, true) => return Some(Resolution::Local),
+                    _ => {
+                        other_namespace |= ty.is_some() || value;
+                        None
+                    }
                 };
                 let named_imports = items
                     .iter()
@@ -551,13 +604,14 @@ pub(crate) mod imports {
                 block: self.immediate_scope(offset),
             };
             // The caller's scope indexes belong only to this file.
-            scope
-                .resolve(&cleaned, 0, namespace, &|scope, path| {
-                    std::ptr::eq(scope.imports, self)
-                        .then(|| local(scope.block, path))
-                        .flatten()
-                })
-                .unwrap_or(Resolution::Path(cleaned))
+            match scope.resolve(&cleaned, 0, namespace, &|scope, path| {
+                std::ptr::eq(scope.imports, self)
+                    .then(|| local(scope.block, path))
+                    .flatten()
+            }) {
+                None | Some(Resolution::OtherNamespace) => Resolution::Path(cleaned),
+                Some(resolved) => resolved,
+            }
         }
     }
 }
