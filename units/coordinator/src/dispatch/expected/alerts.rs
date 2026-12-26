@@ -179,11 +179,12 @@ impl Ledger {
         mut self,
         hub: &dyn Hub,
         old: Option<Revision>,
-        history: slots::History,
+        mut history: slots::History,
         mut current: Causes,
     ) -> Result<()> {
         // Replay each deadline in order. Only the jobs in that observation
         // can close earlier causes. Other jobs and queue alerts stand.
+        history.join_gaps();
         let mut advanced = false;
         let mut earlier_misses = BTreeSet::new();
         for ((due, phase), rows) in history.past {
