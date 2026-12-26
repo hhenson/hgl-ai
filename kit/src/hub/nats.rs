@@ -1920,7 +1920,11 @@ impl Hub for NatsHub {
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         let msg = request.to_host(host)?;
-        let key = format!("pass:{}:{}", msg.env.kind, msg.env.id);
+        // The first pass has the key that an earlier kit gives it.
+        let key = match msg.env.moves {
+            0 => format!("pass:{}:{}", msg.env.kind, msg.env.id),
+            n => format!("pass-{n}:{}:{}", msg.env.kind, msg.env.id),
+        };
         self.put_once(&msg.env.request_subject(), &key, &msg).await
     }
 

@@ -203,6 +203,14 @@ impl Visits {
         Ok(after)
     }
 
+    /// The EVT place after which evidence counts for `pr`'s noted visit, if `made` matches.
+    pub fn after(&self, pr: u64, made: Time) -> Option<u64> {
+        self.seen
+            .get(&pr)
+            .filter(|s| s.made == made)
+            .map(|s| s.after)
+    }
+
     /// The first EVT place that is proved to be of the noted visit. The lander
     /// saw another visit end by `after`, and cannot tell when: a push that was told
     /// of by then can be of a visit between the two. Of the first visit that it

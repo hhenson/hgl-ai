@@ -174,6 +174,11 @@ impl Fixture for Nats {
         js.create_stream(config).await.unwrap();
     }
 
+    async fn window(&self, stream: &str) -> std::time::Duration {
+        let stream = self.hub.admin().get_stream(stream).await.unwrap();
+        stream.cached_info().config.duplicate_window
+    }
+
     async fn check_request_time(&self, message: &Message) {
         // Work-queue retention removes the record on ack. Read it directly
         // before returning it for replay through the service.

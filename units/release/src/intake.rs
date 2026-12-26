@@ -14,12 +14,20 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use chrono::{Duration, SecondsFormat};
-use hgl_ai_kit::{Hub, Time, clock::utc_stamp, hub::Revision, key_token, way::Check};
+use hgl_ai_kit::{
+    Hub, HubError, Time,
+    clock::utc_stamp,
+    command::{Done, WithValue},
+    hub::Revision,
+    key_token, read_key_token,
+    way::Check,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -307,6 +315,79 @@ impl Held {
         });
         Ok(())
     }
+}
+
+// --- Showing it -------------------------------------------------------------------------------
+
+/// `hgl-ai release intake [REPO]`: what was filed and what is begun and not filed yet, by what
+/// is written down. It only reads. Without `only` it is each repository that has something
+/// written down. One that cannot be read is named with the others shown, and the command fails.
+pub async fn show(hub: &dyn Hub, list: &List, only: Option<&str>) -> Result<Done> {
+    let repos: Vec<Result<String, String>> = match only {
+        Some(repo) => vec![Ok(repo.to_owned())],
+        None => {
+            let keys = hub.doc_keys(PREFIX).await?.into_iter();
+            keys.map(|key| read_key_token(&key[PREFIX.len()..]).map_err(|_| key))
+                .collect()
+        }
+    };
+    let (mut rows, mut text, mut unread) = (Vec::new(), String::new(), Vec::new());
+    for repo in repos {
+        let repo = match repo {
+            Ok(repo) => repo,
+            Err(key) => {
+                writeln!(text, "{}: not the key of a repository", line(&key)).unwrap();
+                rows.push(json!({ "key": key, "error": "not the key of a repository" }));
+                unread.push(line(&key));
+                continue;
+            }
+        };
+        let name = line(&repo);
+        let held = match Held::read(hub, &repo).await {
+            Ok(held) => held,
+            Err(e) if e.is::<HubError>() => return Err(e),
+            Err(e) => {
+                writeln!(text, "{name}: {e:#}").unwrap();
+                rows.push(json!({ "repo": repo, "error": format!("{e:#}") }));
+                unread.push(name);
+                continue;
+            }
+        };
+        ensure!(
+            held.revision.is_some() || list.to_github(&repo),
+            "the release list does not send {name} to GitHub, and nothing was taken in for it"
+        );
+        let Book { pending, taken } = &held.book;
+        let (filed, begun) = (taken.len(), pending.len());
+        writeln!(text, "{name}: {filed} filed, {begun} pending").unwrap();
+        for (number, asked) in pending {
+            let (since, title) = (utc_stamp(asked.first), line(&asked.title));
+            writeln!(text, "  {number} pending since {since}: {title}").unwrap();
+        }
+        for (number, issue) in taken {
+            writeln!(text, "  {number} filed as {name}#{issue}").unwrap();
+        }
+        let pending = pending.iter().map(|(number, asked)| {
+            let (since, title) = (utc_stamp(asked.first), line(&asked.title));
+            json!({ "number": number, "title": title, "since": since })
+        });
+        let filed = taken.iter();
+        let filed = filed.map(|(number, issue)| json!({ "number": number, "issue": issue }));
+        rows.push(json!({
+            "repo": repo,
+            "pending": pending.collect::<Vec<_>>(),
+            "filed": filed.collect::<Vec<_>>(),
+        }));
+    }
+    if rows.is_empty() {
+        text.push_str("nothing was taken in from GitHub yet\n");
+    }
+    let value = json!({ "intake": rows });
+    if unread.is_empty() {
+        return Ok(Done::new(value, text));
+    }
+    let error = anyhow!("what was taken in cannot be read: {}", unread.join(", "));
+    Err(WithValue::new(error, value).text(text).into())
 }
 
 // --- Doing it --------------------------------------------------------------------------------

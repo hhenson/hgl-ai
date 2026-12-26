@@ -96,10 +96,13 @@ pub fn stale(r: &UsageRecord, now: Time) -> Option<Stale> {
 /// until a reading replaces it.
 fn spent(r: &UsageRecord, now: Time) -> Vec<String> {
     let open = |resets_at: &str| parse_stamp(resets_at).is_none_or(|end| now < end);
-    let noted = r.exhaustion.iter().filter(|e| open(&e.resets_at));
-    let mut out: Vec<_> = noted
-        .map(|e| format!("{} {} until {}", e.scope, e.window, e.resets_at))
-        .collect();
+    let mut out = Vec::new();
+    for e in r.exhaustion.iter().filter(|e| open(&e.resets_at)) {
+        let line = format!("{} {} until {}", e.scope, e.window, e.resets_at);
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
     for b in r.buckets.iter().filter(|b| b.used_pct >= 100.0) {
         let line = match &b.resets_at {
             Some(end) if !open(end) => format!(

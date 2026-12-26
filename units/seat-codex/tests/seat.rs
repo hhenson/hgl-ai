@@ -146,18 +146,24 @@ impl Host {
     /// The login of `account`, signed in as `login` leaves it (written directly: the
     /// sign-in itself has its own test).
     fn signed_in(&self, account: &str) -> PathBuf {
-        use std::os::unix::fs::DirBuilderExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
         let dir = self.root.join("logins").join(account);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)
             .unwrap();
-        std::fs::write(
-            dir.join("auth.json"),
-            include_bytes!("../fixtures/codex-auth.synthetic.json"),
-        )
-        .unwrap();
+        let auth = dir.join("auth.json");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&auth)
+            .unwrap()
+            .write_all(include_bytes!("../fixtures/codex-auth.synthetic.json"))
+            .unwrap();
+        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
         let day = dir.join("sessions/2026/11/27");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(
@@ -890,8 +896,10 @@ fn describe_and_health_read_the_cli() {
 
 #[test]
 fn bad_or_zero_cleanup_and_drain_timeouts_keep_last_good_and_never_stop_turns() {
+    use std::os::unix::fs::PermissionsExt as _;
     let h = Host::new();
-    h.signed_in("codex-a");
+    let auth = h.signed_in("codex-a").join("auth.json");
+    assert_eq!(auth.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let base = std::fs::read_to_string(&h.host_file).unwrap();
     let set = |extra: &str| {
         std::fs::write(&h.host_file, format!("{base}{extra}\n")).unwrap();

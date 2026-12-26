@@ -775,7 +775,8 @@ impl Player {
     }
 
     /// Give one example of the contract `id` on that contract's subject, whatever its
-    /// kind says. An `ok` one gets a fresh id; a request, an `until` ahead of the clock
+    /// kind says. An `ok` one gets a fresh id, also as its `about.ask` where that was its own
+    /// id; a request, an `until` ahead of the clock
     /// and a reply to the player; a note, the seat; and the envelope gains a field that
     /// the reader does not know, as does the body where its schema allows it. A `bad`
     /// one keeps all it has, so the field under test stays as it is: it gains only a
@@ -799,7 +800,13 @@ impl Player {
         };
         let request = subject.starts_with("req.");
         if good {
-            env.insert("id".into(), fresh.clone().into());
+            let id = env.insert("id".into(), fresh.clone().into());
+            // An event that opens an ask names itself there: no other reference is one to it.
+            if let Some(ask) = env.get_mut("about").and_then(|about| about.get_mut("ask"))
+                && Some(&*ask) == id.as_ref()
+            {
+                *ask = fresh.clone().into();
+            }
             env.insert(UNKNOWN.into(), json!({ "later": true }));
             if subject.starts_with("note.") {
                 address(&self.seat, env)?;
@@ -1322,6 +1329,43 @@ mod tests {
         }
         // No examples is an answer that a test must not take for an empty set.
         assert!(own.examples("envelope.v1").is_err());
+    }
+
+    /// An event that opens an ask names itself in `about.ask`, and still does under a fresh
+    /// id, at each play. Any other reference stays, one that is absent too, and so does all
+    /// of a bad example.
+    #[test]
+    fn a_fresh_id_keeps_a_self_reference() {
+        const ID: &str = "evt.roles.asked.v1";
+        let mut player = Player::new(&[crate::testing::data::contracts()]).unwrap();
+        let (ok, _) = player.contracts.examples(ID).unwrap();
+        let mut own = ok[0].value.clone();
+        let id = own["env"]["id"].clone();
+        own["env"]["about"]["ask"] = id.clone();
+        own["env"]["about"]["repo"] = id.clone();
+        let mut other = own.clone();
+        other["env"]["about"]["ask"] = json!("another-ask");
+        let mut none = own.clone();
+        let about = none["env"]["about"].as_object_mut().unwrap();
+        about.remove("ask");
+        let mut given = |example: &Value, good: bool| {
+            let place = player.give_example(ID, example, good).unwrap().place;
+            let stored = player.hub.stored();
+            let sent = stored.iter().find(|s| s.place == place).unwrap();
+            let sent: Value = serde_json::from_slice(&sent.bytes).unwrap();
+            assert_eq!(sent["env"]["about"]["repo"], id, "the same text elsewhere");
+            (
+                sent["env"]["id"].clone(),
+                sent["env"]["about"].get("ask").cloned(),
+            )
+        };
+        let (first, second) = (given(&own, true), given(&own, true));
+        assert_eq!(first.1.as_ref(), Some(&first.0));
+        assert_eq!(second.1.as_ref(), Some(&second.0));
+        assert!(first.0 != second.0 && first.0 != id && second.0 != id);
+        assert_eq!(given(&other, true).1, Some(json!("another-ask")));
+        assert_eq!(given(&none, true).1, None);
+        assert_eq!(given(&own, false), (id.clone(), Some(id.clone())));
     }
 
     #[test]

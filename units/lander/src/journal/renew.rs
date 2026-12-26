@@ -1573,6 +1573,7 @@ mod tests {
             platform: "linux-x86_64".into(),
             main: main.repeat(40),
             on: Vec::new(),
+            pending: false,
         };
         let mut dropped = Vec::new();
         let rows = vec![gate("a", "1"), gate("b", "1"), gate("a", "2")];

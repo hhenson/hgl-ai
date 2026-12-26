@@ -517,6 +517,7 @@ dependencies = [
  "futures",
  "hgl-ai-kit",
  "reqwest",
+ "rustix",
  "rustls",
  "serde_json",
  "sha2",

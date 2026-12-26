@@ -433,6 +433,8 @@ const RESOURCE_COLUMNS: [(&str, bool); 9] = [
     ("STATUS", false),
 ];
 
+const WAITS_COLUMNS: [(&str, bool); 2] = [("WAIT", false), ("DURATION", false)];
+
 /// One group's summary row for the human-readable `build speed` table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpeedRow {
@@ -1238,6 +1240,85 @@ fn status_extras(out: &mut String, row: &Value) {
     }
 }
 
+fn format_wait_duration(secs: u64) -> String {
+    if secs == 0 {
+        "0s".into()
+    } else if secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else if secs.is_multiple_of(3_600) {
+        format!("{}h", secs / 3_600)
+    } else if secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn wait_duration_cell(value: &Value) -> String {
+    match value {
+        Value::Null => "-".to_owned(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "-".to_owned()
+            } else if !s.chars().any(char::is_control)
+                && let Some(d) = hgl_ai_kit::settings::parse_duration(trimmed)
+            {
+                format_wait_duration(d.as_secs())
+            } else {
+                clean(s, 80)
+            }
+        }
+        other => clean(&other.to_string(), 80),
+    }
+}
+
+/// Concise human-readable summary for `hgl-ai build waits [--host HOST]`.
+pub fn waits(host: &str, doc: &Value) -> String {
+    let mut out = String::new();
+    let host = if host.trim().is_empty() {
+        "-".to_owned()
+    } else {
+        clean(host, 80)
+    };
+    let owner = doc.get("owner");
+    let owner = owner
+        .and_then(Value::as_i64)
+        .map(i128::from)
+        .or_else(|| owner.and_then(Value::as_u64).map(i128::from));
+    if let Some(owner) = owner {
+        let _ = writeln!(out, "waits on {host} (owner {owner})");
+    } else {
+        let _ = writeln!(out, "waits on {host}");
+    }
+    if let Some(refused) = opt_str(doc, "refused") {
+        let _ = writeln!(out, "refused: {}", clean(refused, 240));
+    }
+    let Some(in_force) = doc
+        .get("in_force")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    else {
+        out.push_str("no waits in force\n");
+        return out;
+    };
+    let mut entries: Vec<_> = in_force.iter().collect();
+    entries.sort_by_key(|(k, _)| k.as_str());
+    let cells: Vec<[String; 2]> = entries
+        .into_iter()
+        .map(|(k, v)| {
+            let key = if k.trim().is_empty() {
+                "-".to_owned()
+            } else {
+                clean(k, 80)
+            };
+            [key, wait_duration_cell(v)]
+        })
+        .collect();
+    out.push_str(&format_table(&WAITS_COLUMNS, &cells));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use crate::build::{BuildStatus, Summary};
@@ -1691,5 +1772,107 @@ build-4   64G    12.5G  unlimited         0  unlimited  unlimited  r9    ok
             out.contains(r"way_out:  hgl-ai build again 20261218-160000-000003\nrm -rf"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn waits_renders_empty_populated_and_refused_summaries() {
+        use serde_json::json;
+
+        assert_eq!(
+            super::waits("host-a", &json!({})),
+            "waits on host-a\nno waits in force\n"
+        );
+        assert_eq!(
+            super::waits("", &json!({"in_force": {}})),
+            "waits on -\nno waits in force\n"
+        );
+        let empty = json!({
+            "owner": 42,
+            "in_force": {},
+            "refused": "the host file is not TOML"
+        });
+        assert_eq!(
+            super::waits("host-a", &empty),
+            "waits on host-a (owner 42)\nrefused: the host file is not TOML\nno waits in force\n"
+        );
+
+        let mut doc = serde_json::to_value(crate::waits::Shown::default()).unwrap();
+        doc["owner"] = json!(1_734_540_000_000_000_000i64);
+        let want = "\
+waits on host-a (owner 1734540000000000000)
+WAIT            DURATION
+alive_every     30s
+alive_for       2m
+artifact_copy   1m
+artifact_retry  5s
+cap_grace       25s
+fault_known     7d
+fetch_main      10m
+kept_retry      30s
+look_retry      30s
+owner_retry     30s
+remote_grace    10s
+reply_kept      30s
+reread          30s
+result_retry    15s
+rules_retry     30s
+standby_return  2s
+step_output     5s
+";
+        assert_eq!(super::waits("host-a", &doc), want);
+
+        let refused = json!({
+            "owner": 7,
+            "in_force": {
+                "artifact_copy": "0s",
+                "fetch_main": "3600s",
+                "kept_retry": "90s"
+            },
+            "refused": "waits.kept_retry is not from 1s to 3600s"
+        });
+        let want = "\
+waits on host-b (owner 7)
+refused: waits.kept_retry is not from 1s to 3600s
+WAIT           DURATION
+artifact_copy  0s
+fetch_main     1h
+kept_retry     90s
+";
+        assert_eq!(super::waits("host-b", &refused), want);
+    }
+
+    #[test]
+    fn waits_sanitizes_control_characters_and_sensitive_text() {
+        use serde_json::json;
+
+        let secret_path = ["/", "home", "/alice/secret"].concat();
+        let doc = json!({
+            "owner": 9,
+            "in_force": {
+                "bad\nkey\x1b[31m": "30s\nforged\x1b[0m",
+                "empty_val": "",
+                "null_val": null
+            },
+            "refused": format!("bad\tline\r\n\x1b[31m\0 token=supersecret123 at {secret_path}")
+        });
+        let out = super::waits("host-a\nforged\x1b[31m", &doc);
+        let no_ctrl = out.chars().all(|c| c == '\n' || !c.is_control());
+        assert!(no_ctrl, "{out:?}");
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(!out.contains('\r'), "{out:?}");
+        assert!(!out.contains('\t'), "{out:?}");
+        assert!(!out.contains('\0'), "{out:?}");
+        assert!(!out.contains("supersecret123"), "{out}");
+        assert!(!out.contains(&secret_path), "{out}");
+        assert!(
+            out.starts_with("waits on host-a\\nforged\\u{1b}[31m (owner 9)\n"),
+            "{out}"
+        );
+        assert!(out.contains(r"bad\nkey\u{1b}[31m"), "{out}");
+        assert!(out.contains(r"30s\nforged\u{1b}[0m"), "{out}");
+        assert!(out.contains("[redacted]"), "{out}");
+        let row = |name: &str| out.lines().find(|l| l.starts_with(name)).unwrap();
+        assert!(row("empty_val").ends_with("  -"), "{out}");
+        assert!(row("null_val").ends_with("  -"), "{out}");
     }
 }

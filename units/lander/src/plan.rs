@@ -239,6 +239,7 @@ pub fn asked_on(
         platform,
         main,
         on,
+        pending: false,
     })
 }
 
@@ -256,6 +257,9 @@ pub struct Gate<'a> {
     pub asked: &'a Asked,
     /// The gates on earlier `main`s. `None`: only one on the staged main counts.
     pub past: Option<&'a Past<'a>>,
+    /// Pre-fetched recorded build IDs for `ask`'s `asked_at` stamp (shared across targets
+    /// of a wide ask so the builder bucket is not scanned per target or for ordinary gates).
+    pub recorded: Option<&'a BTreeSet<String>>,
 }
 
 pub enum State {
@@ -297,23 +301,8 @@ impl Gate<'_> {
     }
 
     fn request(&self, main: &str, platform: &str, after: &str) -> Result<Draft> {
-        let key = [
-            self.ask.request.as_str(),
-            &self.ask.head,
-            main,
-            self.unit,
-            platform,
-            after,
-            // A head that returns needs work of its own.
-            &self.after.to_string(),
-        ]
-        .join("\0");
-        let digest = format!("{:x}", Sha256::digest(key));
-        let id = format!(
-            "{}-{}",
-            self.ask.asked_at.format("%Y%m%d-%H%M%S"),
-            &digest[..6]
-        );
+        let digest = request_digest(self.ask, main, self.unit, platform, after, self.after);
+        let id = build_id_of(self.ask, &digest);
         let (os, arch) = platform.split_once('-').context("invalid platform")?;
         let arch = if arch == "arm64" { "aarch64" } else { arch };
         let body = json!({
@@ -330,9 +319,10 @@ impl Gate<'_> {
             "platform":os,
             "arch":arch
         });
+        let tag = ask_tag(self.ask, self.after);
         Ok(Draft::new("req.builder.run", body)
             .v(2)
-            .id(format!("gate-{}", &digest[..24]))
+            .id(format!("gate-{tag}-{}", &digest[..24]))
             .about(self.ask.about()))
     }
 
@@ -517,10 +507,44 @@ impl Gate<'_> {
         let mut seen = BTreeSet::new();
         let mut refused = false;
         let mut held = None;
+        let mut no_more_retries = false;
         loop {
-            let request = self.request(main, platform, &after)?;
-            let id = request.body["id"].as_str().expect("build id").to_owned();
+            let mut request = self.request(main, platform, &after)?;
+            let mut id = request.body["id"].as_str().expect("build id").to_owned();
             ensure!(seen.insert(id.clone()), "gate work replaced in a circle");
+            let has_event = |id: &str| {
+                let mut not_run = self.statements("builder", "evt.builder.not_run");
+                let mut built = self.statements("builder", "evt.builder.built");
+                not_run.any(|b| b["id"] == id) || built.any(|b| b["id"] == id)
+            };
+            let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
+            if let Some(recorded_ids) = self.recorded
+                && sent.is_none()
+                && !has_event(&id)
+                && !recorded(hub, &id).await?
+                && !no_more_retries
+            {
+                let found = find_recorded_retry(
+                    hub,
+                    recorded_ids,
+                    self.ask,
+                    main,
+                    (self.unit, platform),
+                    (self.after, &seen),
+                )
+                .await?;
+                match found {
+                    Some((retry_id, retry_req)) => {
+                        ensure!(
+                            seen.insert(retry_id.clone()),
+                            "gate work replaced in a circle"
+                        );
+                        id = retry_id;
+                        request = retry_req;
+                    }
+                    None => no_more_retries = true,
+                }
+            }
             if let Some(b) = self
                 .statements("builder", "evt.builder.not_run")
                 .find(|b| b["id"] == id)
@@ -600,7 +624,268 @@ impl Gate<'_> {
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
 
-async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {
+fn request_digest(
+    ask: &LandAsk,
+    main: &str,
+    unit: &str,
+    platform: &str,
+    after: &str,
+    visit_after: u64,
+) -> String {
+    let key = [
+        ask.request.as_str(),
+        &ask.head,
+        main,
+        unit,
+        platform,
+        after,
+        // A head that returns needs work of its own.
+        &visit_after.to_string(),
+    ]
+    .join("\0");
+    format!("{:x}", Sha256::digest(key))
+}
+
+/// The `YYYYMMDD-HHMMSS` prefix of build IDs for `ask`.
+pub(crate) fn ask_stamp(ask: &LandAsk) -> String {
+    ask.asked_at.format("%Y%m%d-%H%M%S").to_string()
+}
+
+fn build_id_of(ask: &LandAsk, digest: &str) -> String {
+    format!("{}-{}", ask_stamp(ask), &digest[..6])
+}
+
+/// Stable prefix in `req.builder.run`'s envelope `id` binding every attempt and retry of
+/// `(ask.request, visit_after)` without changing `env.about`.
+fn ask_tag(ask: &LandAsk, visit_after: u64) -> String {
+    let key = format!("{}\0{visit_after}", ask.request);
+    format!("{:x}", Sha256::digest(key))[..16].to_owned()
+}
+
+/// Build IDs recorded on the hub with `ask`'s `asked_at` timestamp prefix.
+pub(crate) async fn recorded_for(hub: &dyn Hub, ask: &LandAsk) -> Result<BTreeSet<String>> {
+    let stem = format!("{BUILD}.");
+    let prefix = format!("{stem}{}-", ask_stamp(ask));
+    let keys = hub.doc_keys(&prefix).await?;
+    Ok(keys
+        .into_iter()
+        .filter_map(|key| key.strip_prefix(&stem).map(str::to_owned))
+        .collect())
+}
+
+async fn doc_replaced(hub: &dyn Hub, value: &Value) -> Result<bool> {
+    if !value["replaced"].is_null() {
+        return Ok(true);
+    }
+    if let Some(from) = value["reused"]["from"].as_str()
+        && let Some(old) = hub.doc_get(&format!("{BUILD}.{from}")).await?
+    {
+        return Ok(!old.value["replaced"].is_null());
+    }
+    Ok(false)
+}
+
+async fn is_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
+    match hub.doc_get(&format!("{BUILD}.{id}")).await? {
+        Some(doc) => doc_replaced(hub, &doc.value).await,
+        None => Ok(false),
+    }
+}
+
+const LEGACY_RETRY_CHAIN: usize = 1024;
+
+/// Find a recorded non-replaced build of `(ask, main, unit, platform)` from a retry request
+/// whose earlier attempt was late or refused and left no build record. First matches the
+/// recorded request identity (`gate-<ask_tag>-...` in `asked.request.env.id`) with no retry
+/// count cap; falls back to the pre-upgrade `gate-<digest>` retry chain for in-flight
+/// builds recorded before an upgrade.
+async fn find_recorded_retry(
+    hub: &dyn Hub,
+    recorded_ids: &BTreeSet<String>,
+    ask: &LandAsk,
+    main: &str,
+    (unit, platform): (&str, &str),
+    (visit_after, skip): (u64, &BTreeSet<String>),
+) -> Result<Option<(String, Draft)>> {
+    if recorded_ids.is_empty() {
+        return Ok(None);
+    }
+    let req_prefix = format!("gate-{}-", ask_tag(ask, visit_after));
+    let mut legacy = BTreeMap::new();
+    for id in recorded_ids {
+        if skip.contains(id) {
+            continue;
+        }
+        let Some(doc) = hub.doc_get(&format!("{BUILD}.{id}")).await? else {
+            continue;
+        };
+        if doc.value["asked"]["event"].is_object() {
+            continue;
+        }
+        if doc.value["purpose"].as_str().is_some_and(|p| p != "gate") {
+            continue;
+        }
+        let req = &doc.value["asked"]["request"];
+        let env = &req["env"];
+        let body = &req["body"];
+        let body_matches = body["id"] == *id
+            && body["repo"] == ask.repo
+            && body["head"] == ask.head
+            && body["base"] == main
+            && body["unit"] == unit
+            && stated(body) == platform
+            && body["purpose"].as_str().is_none_or(|p| p == "gate");
+        if let Some(req_id) = env["id"].as_str().filter(|s| s.starts_with(&req_prefix)) {
+            if !body_matches || doc_replaced(hub, &doc.value).await? {
+                continue;
+            }
+            let draft = Draft::new("req.builder.run", body.clone())
+                .v(2)
+                .id(req_id)
+                .about(ask.about());
+            return Ok(Some((id.clone(), draft)));
+        }
+        let has_legacy_env_id = env["id"]
+            .as_str()
+            .is_some_and(|s| s.strip_prefix("gate-").is_some_and(|r| !r.contains('-')));
+        let is_legacy_id = env["id"].is_null() || has_legacy_env_id;
+        if is_legacy_id
+            && (!body.is_object() || body_matches)
+            && !doc_replaced(hub, &doc.value).await?
+        {
+            let verified = req.is_object() && has_legacy_env_id && body.is_object();
+            legacy.insert(id.clone(), (doc.value, verified));
+        }
+    }
+    if legacy.is_empty() {
+        return Ok(None);
+    }
+    // Compatibility fallback for in-flight retries recorded with pre-upgrade `gate-<digest>`.
+    let mut after = String::new();
+    let mut walked = BTreeSet::new();
+    for _ in 0..LEGACY_RETRY_CHAIN {
+        let digest = request_digest(ask, main, unit, platform, &after, visit_after);
+        let id = build_id_of(ask, &digest);
+        if !walked.insert(id.clone()) {
+            break;
+        }
+        if let Some((value, _)) = legacy.get(&id) {
+            let req = &value["asked"]["request"];
+            let legacy_id = format!("gate-{}", &digest[..24]);
+            let env_id = req["env"]["id"].as_str();
+            if env_id.is_none_or(|found| found == legacy_id) {
+                let body = match req["body"].is_object() {
+                    true => req["body"].clone(),
+                    false => {
+                        let (os, arch) = platform.split_once('-').context("invalid platform")?;
+                        let arch = if arch == "arm64" { "aarch64" } else { arch };
+                        json!({
+                            "id":id,
+                            "repo":ask.repo,
+                            "head":ask.head,
+                            "base":main,
+                            "issue":ask.pr,
+                            "full":unit != REPOSITORY,
+                            "requester":"lander",
+                            "purpose":"gate",
+                            "unit":unit,
+                            "platform":os,
+                            "arch":arch
+                        })
+                    }
+                };
+                let draft = Draft::new("req.builder.run", body)
+                    .v(2)
+                    .id(legacy_id)
+                    .about(ask.about());
+                return Ok(Some((id, draft)));
+            }
+        }
+        after = id;
+    }
+    if let Some((id, _)) = legacy.iter().find(|(_, (value, verified))| {
+        *verified
+            && matches!(
+                value["status"].as_str(),
+                Some("queued" | "running" | "pass") | None
+            )
+    }) {
+        anyhow::bail!("cannot verify legacy build {id} beyond {LEGACY_RETRY_CHAIN} retries");
+    }
+    Ok(None)
+}
+
+/// Whether the builder already recorded or stated non-replaced work attributable to `ask`'s
+/// own gate request (including retries after late or refused replies) for `(unit, platform)`
+/// on `main` in this visit (`visit_after`). Used to reconcile accepted wide gates before
+/// ordering after a crash between acceptance and journal persistence.
+pub(crate) async fn started_on(
+    hub: &dyn Hub,
+    (originals, recorded_ids): (&[&Message], &BTreeSet<String>),
+    ask: &LandAsk,
+    main: &str,
+    (unit, platform): (&str, &str),
+    visit_after: u64,
+) -> Result<bool> {
+    let event_for = |id: &str| {
+        originals.iter().copied().find(|m| {
+            is_service(&m.env.sender, "builder")
+                && matches!(
+                    m.env.kind.as_str(),
+                    "evt.builder.built" | "evt.builder.not_run"
+                )
+                && m.body["id"] == id
+                && m.body["repo"] == ask.repo
+                && m.body["head"] == ask.head
+                && m.body["unit"] == unit
+                && current_visit(m, originals, visit_after)
+        })
+    };
+    let mut after = String::new();
+    let mut seen = BTreeSet::new();
+    loop {
+        let digest = request_digest(ask, main, unit, platform, &after, visit_after);
+        let mut id = build_id_of(ask, &digest);
+        if !seen.insert(id.clone()) {
+            return Ok(false);
+        }
+        if event_for(&id).is_none() && !recorded_ids.contains(&id) {
+            let found = find_recorded_retry(
+                hub,
+                recorded_ids,
+                ask,
+                main,
+                (unit, platform),
+                (visit_after, &seen),
+            )
+            .await?;
+            let Some((retry_id, _)) = found else {
+                return Ok(false);
+            };
+            if !seen.insert(retry_id.clone()) {
+                return Ok(false);
+            }
+            id = retry_id;
+        }
+        if let Some(m) = event_for(&id) {
+            if m.env.kind == "evt.builder.not_run" {
+                return Ok(false);
+            }
+            if is_replaced(hub, &id).await? {
+                after = id;
+                continue;
+            }
+            return Ok(m.body["status"] == "pass");
+        }
+        if is_replaced(hub, &id).await? {
+            after = id;
+            continue;
+        }
+        return Ok(true);
+    }
+}
+
+pub(crate) async fn recorded(hub: &dyn Hub, build: &str) -> Result<bool> {
     Ok(hub.doc_get(&format!("{BUILD}.{build}")).await?.is_some())
 }
 
@@ -939,6 +1224,7 @@ mod tests {
                 after: visit,
                 asked: &Asked::new(),
                 past: None,
+                recorded: None,
             }
             .request(&staged(main).main, platform, after)
             .unwrap()
@@ -999,6 +1285,7 @@ mod tests {
                 after,
                 asked: &Asked::new(),
                 past: None,
+                recorded: None,
             };
             gate.earlier(&platform)
         };
@@ -1042,6 +1329,7 @@ mod tests {
                 after: 0,
                 asked,
                 past: None,
+                recorded: None,
             };
             gate.state(&hub, "linux-x86_64").await
         };
@@ -1119,6 +1407,7 @@ mod tests {
                 after: 0,
                 asked: &asked,
                 past: None,
+                recorded: None,
             };
             let State::Open(first) = gate.state(&hub.connect("lander"), "linux-x86_64").await?
             else {
@@ -1185,6 +1474,141 @@ mod tests {
                 Ok(_) => panic!("{gone}: no new request"),
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_retry_beyond_chain_errors_instead_of_treating_gate_fresh() -> Result<()> {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.unit("builder", "builder", false);
+        let ask: LandAsk = serde_json::from_value(json!({
+            "repo":"demo","pr":34,"issue":12,
+            "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
+            "revision":1
+        }))?;
+        let main = "b".repeat(40);
+        let staged = Staged {
+            pr: 34,
+            main: main.clone(),
+            head: ask.head.clone(),
+            tree: "c".repeat(40),
+            merge: "d".repeat(40),
+        };
+        let mut after = String::new();
+        let mut digest = String::new();
+        for _ in 0..=LEGACY_RETRY_CHAIN {
+            digest = request_digest(&ask, &main, "contracts", "linux-x86_64", &after, 0);
+            after = build_id_of(&ask, &digest);
+        }
+        let build_id = after;
+        let legacy_env_id = format!("gate-{}", &digest[..24]);
+        let key = format!("{BUILD}.{build_id}");
+        let builder = hub.connect("builder");
+        let lander = hub.connect("lander");
+        let pair = ("contracts", "linux-x86_64");
+        let asked = Asked::new();
+
+        // Same-second event-triggered artifact builds in another repo do not trigger
+        // legacy retry exhaustion.
+        for (art_id, status) in [
+            ("20261218-000000-000001", "pass"),
+            ("20261218-000000-000002", "queued"),
+        ] {
+            let art = json!({
+                "id": art_id,
+                "status": status,
+                "purpose": "artifact",
+                "asked": {
+                    "event": {
+                        "kind": "evt.lander.landed",
+                        "id": format!("landed-{art_id}"),
+                        "body": {
+                            "id": art_id,
+                            "repo": "other",
+                            "head": "e".repeat(40),
+                            "unit": "builder",
+                            "purpose": "artifact",
+                            "platform": "linux",
+                            "arch": "x86_64"
+                        }
+                    }
+                }
+            });
+            builder
+                .doc_create(&format!("{BUILD}.{art_id}"), art)
+                .await?;
+        }
+        let recorded = recorded_for(&lander, &ask).await?;
+        assert!(recorded.contains("20261218-000000-000001"));
+        assert!(recorded.contains("20261218-000000-000002"));
+        let known = (&[][..], &recorded);
+        assert!(!started_on(&lander, known, &ask, &main, pair, 0).await?);
+        let gate = Gate {
+            ask: &ask,
+            staged: &staged,
+            unit: "contracts",
+            test_recipe: 1,
+            change: None,
+            originals: &[],
+            after: 0,
+            asked: &asked,
+            past: None,
+            recorded: Some(&recorded),
+        };
+        let state = gate.state(&lander, "linux-x86_64").await?;
+        assert!(matches!(state, State::Open(_)));
+
+        let doc = |status: &str| {
+            json!({
+                "id": build_id,
+                "status": status,
+                "purpose": "gate",
+                "asked": {
+                    "request": {
+                        "env": {"id": legacy_env_id},
+                        "body": {
+                            "id": build_id,
+                            "repo": ask.repo,
+                            "head": ask.head,
+                            "base": main,
+                            "unit": "contracts",
+                            "purpose": "gate",
+                            "platform": "linux",
+                            "arch": "x86_64"
+                        }
+                    }
+                }
+            })
+        };
+        let rev = builder.doc_create(&key, doc("queued")).await?;
+        let recorded = recorded_for(&lander, &ask).await?;
+        assert!(recorded.contains(&build_id));
+
+        let gate = Gate {
+            ask: &ask,
+            staged: &staged,
+            unit: "contracts",
+            test_recipe: 1,
+            change: None,
+            originals: &[],
+            after: 0,
+            asked: &asked,
+            past: None,
+            recorded: Some(&recorded),
+        };
+        let e = gate.state(&lander, "linux-x86_64").await.err().unwrap();
+        assert!(e.to_string().contains("cannot verify legacy"), "{e}");
+        let known = (&[][..], &recorded);
+        let e = started_on(&lander, known, &ask, &main, pair, 0)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("cannot verify legacy"), "{e}");
+
+        // A failed legacy build beyond the chain cutoff does not block a fresh gate.
+        builder.doc_update(&key, doc("fail"), rev).await?;
+        assert!(!started_on(&lander, known, &ask, &main, pair, 0).await?);
+        let state = gate.state(&lander, "linux-x86_64").await?;
+        assert!(matches!(state, State::Open(_)));
         Ok(())
     }
 }

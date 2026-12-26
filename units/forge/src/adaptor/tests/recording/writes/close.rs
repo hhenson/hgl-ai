@@ -296,6 +296,7 @@ async fn only_the_operator_and_a_bridge_for_triage_close_an_issue() {
         ("bridge", Some("triage")),
         ("release", Some("triage")),
         ("owner", Some("triage")),
+        ("integration", Some("triage")),
         ("coordinator", Some("triage")),
     ] {
         let mut msg = rig.v3("a", &close("k"));

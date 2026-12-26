@@ -1046,11 +1046,11 @@ pub(super) mod tests {
         stack.apply(&s)?;
         assert_eq!(stack.mac.asked(), "enable bootstrap kickstart");
         // Another definition than ours is replaced, with a restart.
+        let tester = fs::read_to_string(stack.login.file("tester"))?;
+        assert!(tester.contains("<integer>63"), "{tester}");
         put(
             &stack.login.file("tester"),
-            &text
-                .replace("builder", "tester")
-                .replace("<integer>63", "<integer>18"),
+            &tester.replace("<integer>63", "<integer>18"),
             0o600,
         )?;
         stack.apply(&s)?;

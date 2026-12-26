@@ -229,12 +229,14 @@ impl Lane {
     }
 
     /// The plan that `main` holds for `unit`, once it is one that proves the whole unit.
+    /// `for_host`: require the plan to cover this builder's platform and CPU.
     pub(super) fn reviewed(
         &self,
         src: &str,
         repo: &str,
         unit: &str,
         main: &str,
+        for_host: bool,
     ) -> Result<Reviewed> {
         let dir = unit::plan(repo, unit);
         let files = self.commit_files(src, main, &dir)?;
@@ -282,26 +284,33 @@ impl Lane {
                 manifest["name"] == unit,
                 "{dir}/unit.toml names another unit"
             );
-            ensure!(
-                manifest["platforms"]
-                    .as_array()
-                    .is_some_and(|all| all.iter().any(|p| *p == self.platform())),
-                "{dir}/unit.toml does not list {}",
-                self.platform()
-            );
+            let listed = manifest["platforms"].as_array();
+            if for_host {
+                ensure!(
+                    listed.is_some_and(|all| all.iter().any(|p| *p == self.platform())),
+                    "{dir}/unit.toml does not list {}",
+                    self.platform()
+                );
+            } else {
+                let any = listed.is_some_and(|all| !all.is_empty());
+                let strings = listed.is_some_and(|all| all.iter().all(Value::is_string));
+                ensure!(any && strings, "{dir}/unit.toml lists no platforms");
+            }
         }
         let (_, recipe) = read("recipe.toml")?;
         let (tests, release) = read("tests.toml")?;
-        for (name, recipe) in [("recipe.toml", &recipe), ("tests.toml", &release)] {
-            let platform = self.exec.platform();
-            ensure!(
-                recipe
-                    .steps
-                    .iter()
-                    .any(|s| s.applies(platform) && s.on_arch(Some(&self.arch))),
-                "{dir}/{name} has no step for {}",
-                self.platform()
-            );
+        if for_host {
+            for (name, recipe) in [("recipe.toml", &recipe), ("tests.toml", &release)] {
+                let platform = self.exec.platform();
+                ensure!(
+                    recipe
+                        .steps
+                        .iter()
+                        .any(|s| s.applies(platform) && s.on_arch(Some(&self.arch))),
+                    "{dir}/{name} has no step for {}",
+                    self.platform()
+                );
+            }
         }
         Ok(Reviewed {
             recipe,
