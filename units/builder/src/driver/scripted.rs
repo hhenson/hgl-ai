@@ -476,7 +476,7 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
 /// and log why.
 #[tokio::test(start_paused = true)]
 async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::MetadataExt as _;
 
     #[derive(Clone, Default)]
     struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
