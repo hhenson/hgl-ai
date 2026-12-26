@@ -7,15 +7,20 @@ mod integration {
     #[cfg(target_os = "linux")]
     #[test]
     fn scope_keeps_child_stderr_without_shell_signal_diagnostics() {
-        for (signal, code) in [("TERM", STATUS_TERM), ("KILL", STATUS_KILL)] {
+        for (script, code, signal) in [
+            ("kill -TERM $$", STATUS_TERM, None),
+            ("kill -KILL $$", STATUS_KILL, Some(libc::SIGKILL)),
+            ("exit 137", STATUS_KILL, None),
+        ] {
             let report = tempfile::NamedTempFile::new().unwrap();
-            let out = Command::new("/bin/sh")
-                .args(["-c", INNER, PREFIX, "/bin/sh", "-c"])
-                .arg(format!("echo child >&2; kill -{signal} $$"))
+            let out = Command::new(crate::support::binary())
+                .args([INNER, "/bin/sh", "-c"])
+                .arg(format!("echo child >&2; {script}"))
                 .env(REPORT_ENV, report.path())
                 .output()
                 .unwrap();
-            assert_eq!(out.status.code(), Some(code));
+            assert_eq!(status_code(out.status), code);
+            assert_eq!(out.status.signal(), signal);
             assert_eq!(out.stderr, b"child\n");
             let text = std::fs::read_to_string(report.path()).unwrap();
             assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
@@ -75,8 +80,8 @@ mod integration {
     fn the_scope_does_not_run_a_command_whose_start_it_cannot_record() {
         let dir = tempfile::tempdir().unwrap();
         for report in [Path::new("/dev/full"), &dir.path().join("none/report")] {
-            let out = Command::new("/bin/sh")
-                .args(["-c", INNER, PREFIX, "/bin/echo", "ran"])
+            let out = Command::new(crate::support::binary())
+                .args(["cap", INNER, "/bin/echo", "ran"])
                 .env(REPORT_ENV, report)
                 .output()
                 .unwrap();

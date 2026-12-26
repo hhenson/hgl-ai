@@ -857,12 +857,14 @@ impl Handling<'_> {
             request: request.into(),
             what,
         }));
+        j.row.renewal = j.row.awaits.map(|_| step.id());
         j.row.pending = None;
         j.row.deferred = None;
         if asked {
             j.row.stepped = None;
         }
         *rev = j.save(hub, Some(*rev)).await?;
+        j.row.renew_wait(hub).await?;
         let task = &j.row.task;
         again::step(hub, task, *rev, 0, None).await?;
         self.bind_over(hub, task).await?;

@@ -358,6 +358,9 @@ impl Row {
     /// What an operator's `assign` gives the worker to merge, whether the forge
     /// or the lander found the conflict.
     pub(in crate::dispatch) fn conflicted(&self, main: Option<(u64, &str)>) -> Option<Conflicted> {
+        if self.review.awaits_push() {
+            return None;
+        }
         let Some(clash) = self.clash(main) else {
             let now = self.review.visit()?;
             return self.refusals.conflicted(&now, self.task.issue);
@@ -634,7 +637,7 @@ impl Handling<'_> {
         else {
             return Ok(());
         };
-        let current = j.row.visits(&order);
+        let current = !j.row.review.awaits_push() && j.row.visits(&order);
         if order.told_first() {
             if !self.record_told(hub, &j.row.task, &order).await? && current {
                 return Ok(());

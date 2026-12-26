@@ -1,0 +1,8 @@
+{
+  "args": ["--title", "Lost log", "--body", "A restart lost the build log.", "--json", "--layer", "core"],
+  "exit": 0,
+  "result": {
+    "number": 13,
+    "commented": 13
+  }
+}

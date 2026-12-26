@@ -56,43 +56,35 @@ impl<B: BusApi> Bridge<B> {
                     if self.cfg.power.can_sleep {
                         self.salvage_power(seat.name()).await?;
                     }
-                    let lease = self.acquire_seat_lease(&key, &holder).await?;
-                    if self.cfg.power.can_sleep
-                        && let Err(e) = self.salvage_power(seat.name()).await
-                    {
-                        lease.release().await?;
-                        return Err(e);
+                    let mut lease = self.acquire_seat_lease(&key, &holder).await?;
+                    match self.confirm_admission(seat.name(), &mut lease).await {
+                        Ok(ok_at) => Ok((lease, ok_at)),
+                        Err(e) => {
+                            if let Err(err) = lease.release().await {
+                                tracing::warn!(seat = %seat.name(), "releasing unconfirmed lease: {err}");
+                            }
+                            Err(e)
+                        }
                     }
-                    Ok(lease)
                 }
                 .await
                 {
-                    Ok(lease) => match self.bus.bridge_host(seat.name()).await {
-                        Ok(Some(h)) if h != self.cfg.host => {
-                            if let Err(e) = lease.release().await {
-                                tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), "releasing the seat lease: {e}");
-                            }
-                            format!("the bridge of host {h} still advertises this seat")
+                    Ok((lease, ok_at)) => {
+                        seat.lost.send_replace(false);
+                        lock(&self.leases).insert(
+                            seat.name().clone(),
+                            HeldLease {
+                                claim: lease.claim(),
+                                lease: Arc::new(tokio::sync::Mutex::new(Some(lease))),
+                                seat: seat.clone(),
+                                ok_at,
+                            },
+                        );
+                        if told.is_some() {
+                            tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), "seat lock and lease taken; serving");
                         }
-                        advertised => {
-                            seat.lost.send_replace(false);
-                            self.leases.lock().await.insert(
-                                seat.name().clone(),
-                                HeldLease {
-                                    lease,
-                                    seat: seat.clone(),
-                                    ok_at: Instant::now(),
-                                },
-                            );
-                            if matches!(advertised, Ok(Some(_))) {
-                                self.retire_dead_heartbeats().await;
-                            }
-                            if told.is_some() {
-                                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), "seat lock and lease taken; serving");
-                            }
-                            return Some(l);
-                        }
-                    },
+                        return Some(l);
+                    }
                     Err(BusError::Held { holder, since, .. }) => {
                         // The local file lock protects the journal while the
                         // successor owns all delivery and acknowledgement.
@@ -166,127 +158,156 @@ impl<B: BusApi> Bridge<B> {
         }).await
     }
 
-    /// Refresh every held seat lease (with the heartbeat), all at once: a round takes at
-    /// most `every` at any seat count. A lease no longer ours stops its seat; so does one the
-    /// hub has not confirmed for the deadline ([`LeaseTiming`]): in a partition no answer says
-    /// it is lost, and it expires on its own while the seat would still run.
+    pub(super) async fn read_lease_timing(&self) -> LeaseTiming {
+        loop {
+            match self.bus.lease_max_age().await {
+                Ok(age) => {
+                    let t = LeaseTiming::of(age, self.opts.heartbeat_every);
+                    tracing::info!(?age, refresh = ?t.every, deadline = ?t.deadline, "seat leases");
+                    return t;
+                }
+                Err(e) => tracing::warn!("reading the leases' max_age: {e}; deferring service"),
+            }
+            tokio::time::sleep(self.opts.hub_retry).await;
+        }
+    }
+
+    pub(super) fn lease_timing(&self) -> LeaseTiming {
+        lock(&self.lease_timing).expect("lifetime read before serving seats")
+    }
+
+    /// Salvage and host discovery can take longer than the entire lifetime.
+    /// Fence admission on a fresh write after both, before advertising.
+    async fn confirm_admission(
+        &self,
+        seat: &Seat,
+        lease: &mut B::Lease,
+    ) -> hgl_ai_bus::Result<Instant> {
+        if self.cfg.power.can_sleep {
+            self.salvage_power(seat).await?;
+        }
+        if let Some(host) = self.bus.bridge_host(seat).await? {
+            if host != self.cfg.host {
+                return Err(BusError::Nats(format!(
+                    "the bridge of host {host} still advertises this seat"
+                )));
+            }
+            self.retire_dead_heartbeats().await;
+        }
+        let started = Instant::now();
+        tokio::time::timeout(self.lease_timing().every, lease.refresh())
+            .await
+            .map_err(|_| BusError::Nats("seat lease confirmation timed out".into()))??;
+        Ok(started)
+    }
+
+    /// Snapshot only the acquisition handles. Each renewal applies its own
+    /// result immediately, including while a peer is still waiting on the hub.
     pub(crate) async fn refresh_leases(&self) {
-        let t = *lock(&self.lease_timing);
         let confirmed = if self.cfg.power.can_sleep {
-            match self
-                .power_event(hgl_ai_bus::power::PowerEvent::Heartbeat)
-                .await
-            {
-                Ok(power) if !power.awake() => return,
-                Ok(_) => true,
-                Err(_) => false,
+            let power = self.power_event(hgl_ai_bus::power::PowerEvent::Heartbeat);
+            match tokio::time::timeout(self.lease_timing().every, power).await {
+                Ok(Ok(power)) if !power.awake() => return,
+                Ok(Ok(_)) => true,
+                _ => false,
             }
         } else {
             true
         };
-        let mut leases = self.leases.lock().await;
-        let rounds = leases.iter_mut().map(|(seat, held)| async move {
-            let r = if confirmed { tokio::time::timeout(t.every, held.lease.refresh()).await }
-                else { Ok(Err(BusError::Nats("power claim unconfirmed".into()))) };
-            let failed = match r {
-                Ok(Ok(())) => {
-                    held.ok_at = Instant::now();
-                    return None;
-                }
-                Ok(Err(BusError::LeaseLost { .. })) => {
-                    return Some((
-                        seat.clone(),
-                        "is no longer ours (it expired or another bridge took it)".to_string(),
-                    ));
-                }
-                Ok(Err(e)) => e.to_string(),
-                Err(_) => format!("no answer within {:?}", t.every),
-            };
-            let since = held.ok_at.elapsed();
-            if since >= t.deadline {
-                Some((
-                    seat.clone(),
-                    format!(
-                        "was not refreshed for {since:?} ({failed}), so it could expire and another host take the seat"
-                    ),
-                ))
-            } else {
-                tracing::warn!(target: "hgl_ai_bridge", %seat, "refreshing the seat lease: {failed}; trying again (unrefreshed for {since:?} of {:?})", t.deadline);
-                None
-            }
-        });
-        let lost: Vec<_> = futures::future::join_all(rounds)
-            .await
-            .into_iter()
-            .flatten()
+        let round: Vec<_> = lock(&self.leases)
+            .values()
+            .map(|held| (held.seat.clone(), held.lease.clone()))
             .collect();
-        for (seat, why) in lost {
-            if let Some(held) = leases.remove(&seat) {
-                tracing::error!(
-                    target: "hgl_ai_bridge",
-                    %seat, "the seat lease {why}; stopping the seat"
-                );
-                *lock(&held.seat.lost_why) = why;
-                held.seat.lost.send_replace(true);
-            }
-        }
+        futures::future::join_all(round.into_iter().map(|(seat, slot)| async move {
+            let _ = self.renew(&seat, &slot, confirmed).await;
+        }))
+        .await;
     }
 
-    /// How often the seat leases are refreshed.
-    pub(crate) fn lease_every(&self) -> Duration {
-        lock(&self.lease_timing).every
-    }
-
-    /// Confirm this bridge still holds `seat`'s lease on the hub, returning its unique
-    /// acquisition token. Marks `seat.lost` if the lease is gone or taken over.
-    pub async fn confirm_seat_lease(&self, seat: &Arc<SeatRt>) -> hgl_ai_bus::Result<String> {
-        let name = seat_lock_key(seat.name());
-        if *seat.lost.borrow() {
-            return Err(BusError::LeaseLost { name });
-        }
-        let mut leases = self.leases.lock().await;
-        let Some(held) = leases.get_mut(seat.name()) else {
-            drop(leases);
-            self.mark_seat_displaced(seat, "seat lease is no longer held".into())
-                .await;
-            return Err(BusError::LeaseLost { name });
+    /// Bound both queueing behind a direct confirmation and the write itself.
+    /// Time from request start, since the write can precede its reply.
+    async fn renew(
+        &self,
+        seat: &SeatRt,
+        slot: &LeaseSlot<B::Lease>,
+        confirmed: bool,
+    ) -> hgl_ai_bus::Result<String> {
+        let t = self.lease_timing();
+        let lost = || BusError::LeaseLost {
+            name: seat_lock_key(seat.name()),
         };
-        match held.lease.refresh().await {
-            Ok(()) => {
-                held.ok_at = Instant::now();
-                Ok(held.lease.claim().record.token)
+        let attempt = async {
+            if !confirmed {
+                return Err(BusError::Nats("power claim unconfirmed".into()));
+            }
+            let mut guard = slot.lock().await;
+            let lease = guard.as_mut().ok_or_else(lost)?;
+            let started = Instant::now();
+            lease.refresh().await?;
+            Ok(started)
+        };
+        let result = tokio::time::timeout(t.every, attempt)
+            .await
+            .unwrap_or_else(|_| Err(BusError::Nats(format!("no answer within {:?}", t.every))));
+        let mut leases = lock(&self.leases);
+        // A stopped seat may already have reacquired under the same name.
+        let held = leases
+            .get_mut(seat.name())
+            .filter(|h| Arc::ptr_eq(&h.lease, slot) && !*seat.lost.borrow())
+            .ok_or_else(lost)?;
+        let why = match result {
+            Ok(at) => {
+                held.ok_at = held.ok_at.max(at);
+                return Ok(held.claim.record.token.clone());
             }
             Err(BusError::LeaseLost { .. }) => {
-                let held = leases.remove(seat.name()).expect("held lease");
-                drop(leases);
-                let why = "is no longer ours (it expired or another bridge took it)".to_string();
-                tracing::error!(
-                    target: "hgl_ai_bridge",
-                    seat = %seat.name(),
-                    "the seat lease {why}; stopping the seat"
-                );
-                *lock(&held.seat.lost_why) = why;
-                held.seat.lost.send_replace(true);
-                Err(BusError::LeaseLost { name })
+                "is no longer ours (it expired or another bridge took it)".into()
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                let since = held.ok_at.elapsed();
+                if since < t.deadline {
+                    tracing::warn!(seat = %seat.name(), "refreshing the seat lease: {e}; trying again (unrefreshed for {since:?} of {:?})", t.deadline);
+                    return Err(e);
+                }
+                format!(
+                    "was not refreshed for {since:?} ({e}), so it could expire and another host take the seat"
+                )
+            }
+        };
+        leases.remove(seat.name());
+        seat.displaced(why);
+        Err(lost())
+    }
+
+    /// Confirm this bridge still holds the seat on the hub and return its acquisition token.
+    pub async fn confirm_seat_lease(&self, seat: &Arc<SeatRt>) -> hgl_ai_bus::Result<String> {
+        let slot = lock(&self.leases)
+            .get(seat.name())
+            .filter(|h| Arc::ptr_eq(&h.seat, seat))
+            .map(|h| h.lease.clone());
+        if let Some(slot) = slot
+            && !*seat.lost.borrow()
+        {
+            return self.renew(seat, &slot, true).await;
         }
+        if !*seat.lost.borrow() {
+            seat.displaced("seat lease is no longer held".into());
+        }
+        Err(BusError::LeaseLost {
+            name: seat_lock_key(seat.name()),
+        })
     }
 
-    /// Stop `seat` immediately after detecting that another bridge took over its lease or
-    /// release fence.
-    pub(crate) async fn mark_seat_displaced(&self, seat: &Arc<SeatRt>, why: String) {
-        self.leases.lock().await.remove(seat.name());
-        tracing::error!(
-            target: "hgl_ai_bridge",
-            seat = %seat.name(),
-            "stopping displaced seat: {why}"
-        );
-        *lock(&seat.lost_why) = why;
-        seat.lost.send_replace(true);
+    pub(crate) fn mark_seat_displaced(&self, seat: &Arc<SeatRt>, why: String) {
+        lock(&self.leases).remove(seat.name());
+        seat.displaced(why);
     }
 
-    pub(super) async fn keep_alive(&self, st: &SeatState<B::Delivery>) {
+    pub(super) async fn keep_alive(
+        &self,
+        st: &SeatState<B::Delivery>,
+        lost: &mut watch::Receiver<bool>,
+    ) {
         let mut all: Vec<Arc<B::Delivery>> = st.pending.to_vec();
         all.extend(st.tick_batch.values().cloned());
         all.extend(st.releasing.iter().map(|r| r.delivery.clone()));
@@ -299,17 +320,29 @@ impl<B: BusApi> Bridge<B> {
         if let Some(r) = &st.running {
             all.extend(lock(&r.deliveries).iter().cloned());
         }
-        // Bounded: with the hub gone, the seat loop must still see a lost lease.
+        // Even one flush can outlast a short lease. Drop it on loss so the
+        // seat loop can stop the turn and return its original deliveries.
         let sent = tokio::time::timeout(self.opts.in_progress_every / 2, async {
             for d in all {
                 if let Err(e) = d.in_progress().await {
                     tracing::warn!(target: "hgl_ai_bridge", seq = d.seq(), "in_progress: {e}");
                 }
             }
-        })
-        .await;
-        if sent.is_err() {
-            tracing::warn!(target: "hgl_ai_bridge", "in_progress: the hub did not answer in time");
+        });
+        tokio::select! {
+            biased;
+            _ = down(lost) => {}
+            result = sent => if result.is_err() {
+                tracing::warn!(target: "hgl_ai_bridge", "in_progress: the hub did not answer in time");
+            }
         }
+    }
+}
+
+impl SeatRt {
+    fn displaced(&self, why: String) {
+        tracing::error!(seat = %self.name(), "stopping displaced seat: {why}");
+        *lock(&self.lost_why) = why;
+        self.lost.send_replace(true);
     }
 }

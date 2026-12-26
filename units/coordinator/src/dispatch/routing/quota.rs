@@ -63,6 +63,18 @@ impl Routing {
         unread.is_some_and(|(q, o)| q.order == o.id)
     }
 
+    /// Delivery settles the predecessor, while this order can already owe a retry.
+    pub(super) fn retire_review_retry(&mut self) -> bool {
+        let Some(sent) = self
+            .review
+            .as_ref()
+            .filter(|o| o.sent && o.intent.action == "review")
+        else {
+            return false;
+        };
+        self.quota.take_if(|q| q.order != sent.id).is_some()
+    }
+
     /// Whether a review request is kept that an allowance can be short for.
     pub(super) fn waits_for_account(&self) -> bool {
         self.quota.is_some() || self.review_short.is_some()
@@ -99,7 +111,16 @@ fn went_on(doc: &Value, turn: &Value) -> bool {
     if now["id"].is_string() && now["id"] != *turn && !round_end_alone(now) {
         return true;
     }
-    took_notes_after(doc, turn)
+    if took_notes_after(doc, turn) {
+        return true;
+    }
+    doc["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .skip_while(|t| t["body"]["id"] != *turn)
+        .skip(1)
+        .any(|t| !t["body"]["override"].is_null())
 }
 
 /// Whether a later turn that is over took up notes.
@@ -291,6 +312,11 @@ impl Handling<'_> {
         let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
             return Ok(());
         };
+        if spent.request.kind == "note.sendback" && j.row.review.awaits_record() {
+            j.row.spent = None;
+            *rev = j.save(hub, Some(*rev)).await?;
+            return Ok(());
+        }
         let task = j.row.task.clone();
         let worker = task.worker("impl");
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {
@@ -343,7 +369,11 @@ impl Handling<'_> {
         // Its session is there, so the account it has goes first. A failed
         // turn or commit was not the account's fault, and binds no other.
         let direct = spent.request.again.is_some() || spent.request.refused;
-        if direct || own.is_some_and(|o| rules.usable(&o, &usage, &signed_out, now)) {
+        if direct
+            || own
+                .as_ref()
+                .is_some_and(|o| rules.usable(o, &usage, &signed_out, now))
+        {
             if !j.fresh() {
                 return self.fail_over_anew(hub, j, rev, trigger).await;
             }
@@ -366,7 +396,9 @@ impl Handling<'_> {
         let first = spent.tried == 0;
         spent.tried = trigger;
         // Also for a pick: the bridge can refuse its bind.
-        spent.short = listed(trigger, rules.spent(&usage, &signed_out, now));
+        let mut stopped = rules.spent(&usage, &signed_out, now);
+        stopped.extend(own);
+        spent.short = listed(trigger, stopped);
         match pool.recommend(&worker, class, Request::Failover, None) {
             Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {

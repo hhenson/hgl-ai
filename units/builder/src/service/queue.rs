@@ -31,9 +31,10 @@ enum Ask {
 }
 
 /// The places of the host, the checkouts in use and the builds that wait.
-struct Held {
+pub(super) struct Held {
     /// Below 0 while the builders beside this one run more builds than there are places.
     free: isize,
+    limit: isize,
     /// The places that the builds of this builder have.
     used: usize,
     /// By how many it is stopped: no build may start while any does. See [`Places::pause`].
@@ -307,6 +308,7 @@ impl Places {
     pub(super) fn new(free: usize) -> Self {
         Self(Arc::new(watch::Sender::new(Held {
             free: free.try_into().unwrap_or(isize::MAX),
+            limit: free.try_into().unwrap_or(isize::MAX),
             used: 0,
             stopped: 0,
             closed: false,
@@ -315,6 +317,35 @@ impl Places {
             last: 0,
             line: Default::default(),
         })))
+    }
+
+    pub(super) fn resize(&self, slots: u32) {
+        self.0.send_if_modified(|held| {
+            let limit = slots as isize;
+            if limit == held.limit {
+                return false;
+            }
+            held.free += limit - held.limit;
+            held.limit = limit;
+            true
+        });
+    }
+
+    pub(super) fn counts(&self) -> (u32, usize, usize) {
+        let held = self.0.borrow();
+        (
+            held.limit as u32,
+            (held.limit - held.free) as usize,
+            held.line.len(),
+        )
+    }
+
+    pub(super) fn changes(&self) -> watch::Receiver<Held> {
+        self.0.subscribe()
+    }
+
+    pub(super) fn limit(&self) -> u32 {
+        self.0.borrow().limit as u32
     }
 
     /// The number of a build that is asked now. It keeps it however often it waits.
@@ -533,7 +564,7 @@ impl Worker {
             None => "main".into(),
         };
         // `input` is the build that replaces an input, if it waits for that.
-        match (what, self.lane.cfg.resources.concurrency.max(1)) {
+        match (what, self.slots.limit()) {
             (For::Resume, _) => format!(
                 "waits until {host} starts builds again: it is drained, and \
                  `hgl-ai build override resume {host} --reason TEXT` ends that"

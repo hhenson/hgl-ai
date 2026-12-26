@@ -115,7 +115,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread."
+          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread. A supplied `thread` must contain a non-whitespace character (reader check)."
         }
       },
       "required": [
@@ -157,7 +157,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread."
+          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread. A supplied `thread` must contain a non-whitespace character (reader check)."
         }
       },
       "required": [

@@ -1,0 +1,4 @@
+{
+  "builder": {"slots": {"build-1": 4}},
+  "tester": {"slots": {"test-1": 2}}
+}

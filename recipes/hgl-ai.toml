@@ -1557,7 +1557,7 @@ on = ["nightly", "release"]
 # nats-server.
 run = """
 if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
-cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli
+cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli -- --show-output
 """
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]

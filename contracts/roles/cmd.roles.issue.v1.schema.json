@@ -7,7 +7,7 @@
       "items": {
         "type": "string"
       },
-      "description": "The arguments after the command's name, `issue new`."
+      "description": "The arguments after `issue new`. `--unit NAME` takes a file.unit.v1 name matching `^[a-z][a-z0-9-]{0,31}$` (reader check)."
     },
     "exit": {
       "type": "integer",
@@ -30,7 +30,7 @@
         },
         "result": {
           "type": "object",
-          "description": "For an issue the adaptor's answer: `CreatedIssue` of forge-write-result.v1. For a comment on the open task of a layer, which the adaptor answers with no number (`CommentOutcome`, `posted`), the role's own: `number` and `commented`, both the task that took it, and the write's `key` where it is given.",
+          "description": "For an issue require `op`, `key`, `number` and `created` as in `CreatedIssue` of forge-write-result.v1 (reader check). For a comment on the open task of a layer, which the adaptor answers with no number (`CommentOutcome`, `posted`), the role's own: `number` and `commented`, both the task that took it, and the write's `key`. For either outcome require the same key as the request (reader check).",
           "properties": {
             "op": {
               "const": "create_issue"
@@ -93,7 +93,7 @@
           "required": [
             "error"
           ],
-          "description": "What went wrong, for a person and a reader. Exit 1: the forge adaptor refused, or the forge declined the comment, and `error` has the reason whole. That does not say that no issue was made: the reason can be that the issue was made without its label, and then names it, or that the write was not confirmed in time. Exit 10: no answer came, and whether the issue was made is not known. After either the same command again in the turn never makes a second issue, so do not file it again in other words."
+          "description": "What went wrong, for a person and a reader. With `--json`, exits 1 and 10 require `result` (reader check). Exit 1 covers local flag or turn checks, bridge or adaptor refusal and a declined comment. `error` gives the reason. That does not say that no issue was made: the reason can be that the issue was made without its label, and then names it, or that the write was not confirmed in time. Exit 10: no answer came, and whether the issue was made is not known. After either the same command again in the turn never makes a second issue, so do not file it again in other words."
         }
       }
     }

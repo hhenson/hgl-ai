@@ -2262,7 +2262,7 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             ("build_cli", "--test build_cli"),
             (
                 "hgl-ai-cli-integration",
-                "--test bridge_cli --test build_cli --test bus_cli",
+                "--test bridge_cli --test build_cli --test bus_cli -- --show-output",
             ),
         ] {
             let run = step_of(&recipe, name).run_for(platform).unwrap();
