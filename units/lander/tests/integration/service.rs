@@ -170,11 +170,12 @@ pub(super) enum Work {
     LateThenLost(&'static str),
     /// Requests for this unit receive no reply and record no build; other units pass.
     SilentUnit(&'static str),
-    /// First unit receives no reply and records no build; second unit records as queued
-    /// and does not end.
+    /// First unit receives no reply and records no build; second unit's first request records
+    /// as queued and does not end, while later requests pass.
     SilentAndSlow(&'static str, &'static str),
     /// First two requests for the first unit receive no reply and record no build; later
-    /// retries of the first unit and requests for the second record as queued and do not end.
+    /// retries of the first unit and the second unit's first request record as queued and do
+    /// not end, while later requests for the second unit pass.
     DelayedReply(&'static str, &'static str),
     /// Holds this unit's requests (no reply, no record yet) until another unit's request
     /// arrives, then finishes recording the held builds as queued after answering the other.
@@ -488,6 +489,7 @@ async fn play_gate(
     let mut waiting = Vec::new();
     let mut delayed: Vec<Message> = Vec::new();
     let mut dropped = 0usize;
+    let mut slowed = false;
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
@@ -555,13 +557,19 @@ async fn play_gate(
         let slow = match work {
             Work::Slow(unit)
             | Work::LateAndSlow(_, unit)
-            | Work::SilentAndSlow(_, unit)
             | Work::Lost(unit, _)
             | Work::LateAndLost(unit)
             | Work::LateThenLost(unit)
             | Work::DelayedRecord(unit) => m.body["unit"] == unit,
+            Work::SilentAndSlow(_, second) => {
+                let first_second = m.body["unit"] == second && !slowed;
+                slowed |= first_second;
+                first_second
+            }
             Work::DelayedReply(first, second) => {
-                m.body["unit"] == first || m.body["unit"] == second
+                let first_second = m.body["unit"] == second && !slowed;
+                slowed |= first_second;
+                m.body["unit"] == first || first_second
             }
             _ => false,
         };

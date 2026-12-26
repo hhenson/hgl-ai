@@ -1494,6 +1494,17 @@ async fn delayed_admission_for_contracts_gate_keeps_order_ahead_of_release() -> 
     Ok(())
 }
 
+async fn wait_for(run: &Run, done: impl Fn(&MemoryHub) -> bool) -> Result<()> {
+    for _ in 0..50 {
+        tokio::select! {
+            biased;
+            () = run.hub.until(&done) => return Ok(()),
+            () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
+        }
+    }
+    anyhow::bail!("not done: landings={:?}", landings(&run.hub))
+}
+
 /// With `stack_ahead > 0`, #34's `contracts` requests time out with no build records (writing
 /// `pending: true` rows ahead of #35 `release`), and are later confirmed through an accepted
 /// retry reply rather than `reconcile_wide_gates`. The reply path promotes #34's `pending`
@@ -1579,13 +1590,7 @@ async fn pending_contracts_confirmed_by_retry_reply_keeps_order_ahead_of_release
             .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
     };
     let act = async {
-        loop {
-            tokio::select! {
-                biased;
-                () = run.hub.until(promoted_34) => break,
-                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
-            }
-        }
+        wait_for(&run, promoted_34).await?;
         let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
         let saved_gates = saved["gates"].as_array().unwrap();
         let pos_34 = saved_gates
@@ -1605,23 +1610,11 @@ async fn pending_contracts_confirmed_by_retry_reply_keeps_order_ahead_of_release
         );
 
         finish_unit(&run, 35, "release").await?;
-        loop {
-            tokio::select! {
-                biased;
-                () = run.hub.until(held_35) => break,
-                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
-            }
-        }
+        wait_for(&run, held_35).await?;
         assert!(landings(&run.hub).is_empty());
 
         finish_unit(&run, 34, "contracts").await?;
-        loop {
-            tokio::select! {
-                biased;
-                () = run.hub.until(|hub| landings(hub).len() == 2) => break,
-                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
-            }
-        }
+        wait_for(&run, |hub| landings(hub).len() == 2).await?;
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
@@ -1710,13 +1703,7 @@ async fn delayed_admission_after_window_close_clears_wide_idle_ahead_of_release(
             .any(|m| row(m, 1).1.contains("#34 is ahead") && row(m, 5).0 == "holds")
     };
     let act = async {
-        loop {
-            tokio::select! {
-                biased;
-                () = run.hub.until(deferred_34) => break,
-                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
-            }
-        }
+        wait_for(&run, deferred_34).await?;
         // Record delayed admission for #34's Round 1 requests while #34 is in `lane.wide_idle`.
         let builder = run.fleet.hub("builder");
         let mut seen = std::collections::BTreeSet::new();
@@ -1735,13 +1722,7 @@ async fn delayed_admission_after_window_close_clears_wide_idle_ahead_of_release(
 
         // Finishing #35 triggers the next round on the same live Lane while still past hours.
         finish_unit(&run, 35, "release").await?;
-        loop {
-            tokio::select! {
-                biased;
-                () = run.hub.until(held_35) => break,
-                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
-            }
-        }
+        wait_for(&run, held_35).await?;
         assert!(landings(&run.hub).is_empty());
         let saved = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
         let saved_gates = saved["gates"].as_array().unwrap();
@@ -1762,13 +1743,7 @@ async fn delayed_admission_after_window_close_clears_wide_idle_ahead_of_release(
         );
 
         finish_unit(&run, 34, "contracts").await?;
-        loop {
-            tokio::select! {
-                biased;
-                () = run.hub.until(|hub| landings(hub).len() == 2) => break,
-                () = run.idle.notified() => run.fleet.clock.advance(seconds(RETRY)),
-            }
-        }
+        wait_for(&run, |hub| landings(hub).len() == 2).await?;
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
