@@ -1276,7 +1276,13 @@ fn split_args(code: &str, no_comments: &str, start: usize, end: usize) -> Vec<(u
         match bytes[pos] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'|' if depth == 0 && !can_end_expr(no_comments, cur, pos) => {
+            b'|' if depth == 0 && can_end_expr(no_comments, cur, pos) => {
+                if bytes.get(pos + 1) == Some(&b'|') {
+                    pos += 2;
+                    continue;
+                }
+            }
+            b'|' if depth == 0 => {
                 if let Some(after) = skip_closure_pipes(code, pos, end) {
                     pos = after;
                     continue;
@@ -2884,21 +2890,12 @@ fn can_end_expr(no_comments: &str, start: usize, pos: usize) -> bool {
         let before = trimmed.as_bytes()[..trimmed.len() - 1].last();
         return before.is_some_and(u8::is_ascii_digit);
     }
-    if last.is_alphanumeric() || last == '_' {
-        let mut w_start = trimmed.len();
-        for (idx, ch) in trimmed.char_indices().rev() {
-            if ch.is_alphanumeric() || ch == '_' {
-                w_start = idx;
-            } else {
-                break;
-            }
-        }
-        if trimmed[..w_start].ends_with("r#") {
+    if let Some(m) = re!(r"[\p{XID_Continue}_]+$").find(trimmed) {
+        if trimmed[..m.start()].ends_with("r#") {
             return true;
         }
-        let word = &trimmed[w_start..];
         return !matches!(
-            word,
+            m.as_str(),
             "as" | "async"
                 | "break"
                 | "const"
@@ -7330,6 +7327,11 @@ mod tests {
             ),
             (
                 "units/tree/build.rs",
+                "fn t(x\u{0301}: bool) -> bool { let _ = x\u{0301} && { return false; }; let _ = std::fs::read(\"../cap/unit.toml\"); true }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
                 "fn t(s: &str) -> bool { let _ = s == r#\"ok\"# && { return false; }; let _ = std::fs::read(\"../cap/unit.toml\"); true }\n",
                 "`cap`",
             ),
@@ -7346,6 +7348,11 @@ mod tests {
             (
                 "units/tree/build.rs",
                 "fn main() { let _ = Some(|a: i32, b: i32| { return; }); let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main(flag: bool) { let _ = Some((flag || false, |a: i32, b: i32| { return; })); let _ = std::fs::read(\"../cap/unit.toml\"); }\n",
                 "`cap`",
             ),
             (
