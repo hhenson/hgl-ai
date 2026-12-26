@@ -1043,10 +1043,9 @@ mod train {
         Ok((run, all[1].merge.clone()))
     }
 
-    #[tokio::test]
-    async fn identical_edit_survives_mark_only_repair() -> Result<()> {
+    async fn repair_overlap(run: Run) -> Result<Run> {
         use super::super::queue_renew::{done, edit, renewal};
-        let (run, tip) = identical_edit().await?;
+        assert!(landings(&run.hub).is_empty());
         let (at, _) = edit(&run.fleet, |raw| {
             raw["attempt"]
                 .as_object_mut()
@@ -1058,6 +1057,13 @@ mod train {
         let run = run.restarted().await?;
         done(renewal(&run.fleet, at).await?);
         assert_eq!(landings(&run.hub), [34, 35]);
+        Ok(run)
+    }
+
+    #[tokio::test]
+    async fn identical_edit_survives_mark_only_repair() -> Result<()> {
+        let (run, tip) = identical_edit().await?;
+        let run = repair_overlap(run).await?;
         let key = format!("doc.lander.overlaps.demo.{tip}");
         let proof = run.fleet.hub("lander").doc_get(&key).await?.unwrap().value;
         assert_eq!(proof["pairs"], json!([[34, 35]]));
@@ -1099,22 +1105,9 @@ mod train {
         assert_eq!(all.len(), 2);
         pass_tip(&run, &all[1]).await?;
         let run = if repair {
-            use super::super::queue_renew::{done, edit, renewal};
             run.hub.cut(LANDED, 0);
             assert!(run.lander.exercise_train("demo").await.is_err());
-            assert!(landings(&run.hub).is_empty());
-            let (at, _) = edit(&run.fleet, |raw| {
-                raw["attempt"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("train")
-                    .unwrap();
-            })
-            .await?;
-            let run = run.restarted().await?;
-            done(renewal(&run.fleet, at).await?);
-            assert_eq!(landings(&run.hub), [34, 35]);
-            run
+            repair_overlap(run).await?
         } else {
             assert!(run.lander.exercise_train("demo").await?);
             run
@@ -2292,8 +2285,7 @@ mod train {
         bound["after"] = json!(bound["after"].as_u64().unwrap() - 1);
     }
 
-    async fn on_replacement(inherit: bool) -> Result<(Run, Journal)> {
-        let (run, _) = dispatched(true).await?;
+    async fn replace_primary(run: &Run, inherit: bool) -> Result<String> {
         if !inherit {
             run.fleet
                 .rig
@@ -2301,7 +2293,12 @@ mod train {
                 .run_checked(&["update-ref", "-d", MARK], None, None)
                 .await?;
         }
-        let receiver = super::super::renew::renew(&run.fleet)?;
+        super::super::renew::renew(&run.fleet)
+    }
+
+    async fn on_replacement(inherit: bool) -> Result<(Run, Journal)> {
+        let (run, _) = dispatched(true).await?;
+        let receiver = replace_primary(&run, inherit).await?;
         let journal = decide_train(&run, receiver, true).await?;
         Ok((run, journal))
     }
@@ -2313,12 +2310,35 @@ mod train {
         run.fleet.clock.advance(TTL);
         super::super::queue_renew::edit(&run.fleet, lower_bound).await?;
         let mut again = Journal::acquire(run.fleet.hub("lander"), "demo", "again", TTL).await?;
-        let err = again
-            .finish(&run.fleet.rig.restart().await?)
-            .await
-            .unwrap_err();
+        let remote = run.fleet.rig.restart().await?;
+        let err = again.finish(&remote).await.unwrap_err();
         assert!(err.to_string().contains("set-aside"), "{err:#}");
         assert!(landings(&run.hub).is_empty());
+
+        let receiver = remote.identity().await?;
+        let fence = run.fleet.on(MARK).await?;
+        let second = set_train_aside(&run, &mut again, "second", &receiver, &receiver, true).await;
+        let finish = again.finish(&remote).await;
+        assert_eq!(landings(&run.hub), Vec::<u64>::new());
+        assert_eq!(run.fleet.on(MARK).await?, fence);
+        for err in [second.unwrap_err(), finish.unwrap_err()] {
+            assert!(err.to_string().contains("set-aside"), "{err:#}");
+        }
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_aside_accepts_the_same_decision_on_a_new_primary() -> Result<()> {
+        let (run, mut journal) = on_replacement(false).await?;
+        let remote = run.fleet.rig.restart().await?;
+        let was = remote.identity().await?;
+        let receiver = replace_primary(&run, false).await?;
+        set_train_aside(&run, &mut journal, "second", &was, &receiver, true).await?;
+        journal.finish(&remote).await?;
+        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        suffixes(&run, true);
+        assert!(journal.queue().asks().is_empty());
         run.running.stop().await?;
         Ok(())
     }
@@ -2370,18 +2390,38 @@ mod train {
     }
 
     async fn decide_train(run: &Run, receiver: String, pushed: bool) -> Result<Journal> {
+        let mut journal = Journal::acquire(run.fleet.hub("lander"), "demo", "restart", TTL).await?;
+        set_train_aside(
+            run,
+            &mut journal,
+            "aside",
+            &run.fleet.rig.receiver,
+            &receiver,
+            pushed,
+        )
+        .await?;
+        Ok(journal)
+    }
+
+    async fn set_train_aside(
+        run: &Run,
+        journal: &mut Journal,
+        by: &str,
+        was: &str,
+        receiver: &str,
+        pushed: bool,
+    ) -> Result<()> {
         use hgl_ai_lander::overrides::{Aside, Outcome};
         let h = run.fleet.hub("lander");
         let remote = run.fleet.rig.restart().await?;
-        let mut journal = Journal::acquire(h.clone(), "demo", "restart", TTL).await?;
         let record = journal.record().unwrap();
         let ask = &record.ask;
         let item =
             json!({"repo":"demo","id":ask.request,"at":ask.revision,"pr":ask.pr,"head":ask.head});
         let named = Aside {
             attempt: record.nonce.clone(),
-            was: run.fleet.rig.receiver.clone(),
-            receiver,
+            was: was.into(),
+            receiver: receiver.into(),
             outcome: Some(if pushed {
                 Outcome::Landed
             } else {
@@ -2390,10 +2430,10 @@ mod train {
         };
         let tail = h.stream_state("evt.>").await?;
         let (_, aside) = journal
-            .set_aside("aside", &item, &tail, &remote, &named, &|| Ok(()))
+            .set_aside(by, &item, &tail, &remote, &named, &|| Ok(()))
             .await?;
         assert_eq!(aside["members"], json!([34, 35, 36]));
-        Ok(journal)
+        Ok(())
     }
 
     #[tokio::test]

@@ -2224,6 +2224,13 @@ impl Journal {
             open || named.outcome.is_none(),
             "that attempt is over, so it takes no outcome"
         );
+        // A fresh override may replace the primary and its fence only
+        // after verifying the decision that the previous one confirmed.
+        if open && let Some(prior) = record.train.as_ref().and_then(|t| t.aside.as_deref()) {
+            record
+                .verify_aside(prior, &self.kept, self.hub.as_ref())
+                .await?;
+        }
         // Before main is read: no push of it can land after this.
         let mark = match named.outcome {
             Some(_) => Some(remote.advance_mark_if(allowed).await?),

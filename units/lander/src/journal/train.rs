@@ -308,6 +308,26 @@ impl Record {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
     }
 
+    /// Independent of the current primary. Its predecessor's fence need
+    /// not be present on a replacement, but its decision still binds.
+    pub(super) async fn verify_aside(&self, by: &str, kept: &Kept, hub: &dyn Hub) -> Result<()> {
+        let drop = kept
+            .dropped(hub, &self.ask.repo, by)
+            .await?
+            .context("missing train set-aside")?;
+        let decision = drop.aside.context("missing train set-aside outcome")?;
+        ensure!(
+            drop.ask == self.ask
+                && decision["outcome"] == Said::Landed.word()
+                && decision["attempt"] == self.nonce
+                && decision["receiver"] == self.primary
+                && decision["merge"] == self.staged.merge
+                && decision["decision"] == self.decision_digest()?,
+            "different train set-aside"
+        );
+        Ok(())
+    }
+
     /// Both normal replay and queue repair need the same evidence before
     /// publishing even one member on a replacement primary.
     pub(super) async fn verify_landed(
@@ -320,20 +340,7 @@ impl Record {
         let current = remote.bound(&self.mark).await?;
         if let Some(saved) = &self.train {
             if let Some(by) = &saved.aside {
-                let drop = kept
-                    .dropped(hub, &self.ask.repo, by)
-                    .await?
-                    .context("missing train set-aside")?;
-                let decision = drop.aside.context("missing train set-aside outcome")?;
-                ensure!(
-                    drop.ask == self.ask
-                        && decision["outcome"] == Said::Landed.word()
-                        && decision["attempt"] == self.nonce
-                        && decision["receiver"] == self.primary
-                        && decision["merge"] == self.staged.merge
-                        && decision["decision"] == self.decision_digest()?,
-                    "different train set-aside"
-                );
+                self.verify_aside(by, kept, hub).await?;
             } else {
                 ensure!(
                     remote
