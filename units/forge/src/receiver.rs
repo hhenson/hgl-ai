@@ -383,7 +383,11 @@ fn parents(commit: &str) -> Result<Vec<String>> {
         commit,
         "--",
     ])?;
-    Ok(line.split_whitespace().skip(1).map(Into::into).collect())
+    // A blob can show the same message as a root mark, but rev-list
+    // emits no commit for it. A peeled tag names a different object.
+    let mut fields = line.split_whitespace();
+    ensure!(fields.next() == Some(commit), "expected a commit object");
+    Ok(fields.map(Into::into).collect())
 }
 
 fn attempt(place: &Place, mark: &str) -> Result<Mark> {
