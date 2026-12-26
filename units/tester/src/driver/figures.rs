@@ -369,7 +369,8 @@ mod tests {
         .unwrap();
         let rows = schema["properties"]["tester"]["properties"].as_object();
         let rows = rows.unwrap();
-        assert_eq!(rows.len(), FIGURES.len() + 2);
+        // The contract can add settings before this reader implements them.
+        // Check the bounds of every figure we consume.
         for (name, low, high) in FIGURES {
             let row = &rows[name]["additionalProperties"];
             assert_eq!(row["minimum"], low, "{name}");

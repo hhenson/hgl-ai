@@ -213,6 +213,7 @@ impl Rules {
         let bytes = |a, b| far(a, b, self.report_bytes);
         let cores = |w: &AdmissionWait| w.idle_cores.map(u64::from);
         new.jobs != old.jobs
+            || new.free_jobs != old.free_jobs
             || new.step != old.step
             || new.reason != old.reason
             || new.request_bytes != old.request_bytes

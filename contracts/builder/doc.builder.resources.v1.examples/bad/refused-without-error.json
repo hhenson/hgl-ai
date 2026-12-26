@@ -15,7 +15,7 @@
       "step_unmeasured_gib": 32,
       "step_peak_runs": 10,
       "step_peaks_kept": 50,
-      "step_jobs": 2,
+      "step_min_jobs": 2,
       "step_sdk_jobs": 4,
       "step_max_parallel": 8,
       "step_cpu_sample_ms": 2000,

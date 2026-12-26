@@ -131,7 +131,11 @@ pub(crate) fn waiting(w: &AdmissionWait) -> String {
         cut(&w.step, 60),
         size(w.request_bytes),
         w.jobs.map(|n| format!(" and {n} jobs")).unwrap_or_default(),
-        w.reason.as_str(),
+        if w.free_jobs.is_some() {
+            "processors in use"
+        } else {
+            w.reason.as_str()
+        },
     )
 }
 
@@ -1343,9 +1347,14 @@ mod tests {
                     77 idle cores\n";
         assert!(super::render(&s).contains(line), "{}", super::render(&s));
         let w = s.admission.as_mut().unwrap();
-        (w.reason, w.jobs, w.ahead_bytes) = (crate::build::AdmissionBlock::Jobs, Some(12), None);
+        (w.reason, w.jobs, w.ahead_bytes) = (crate::build::AdmissionBlock::Paused, Some(12), None);
+        w.free_jobs = Some(2);
+        let wire = serde_json::to_value(&*w).unwrap();
+        assert_eq!(wire["reason"], "paused");
+        assert_eq!(wire["free_jobs"], 2);
         assert!(super::render(&s).contains("12 jobs, held by processors in use"));
         s.admission.as_mut().unwrap().jobs = None;
+        s.admission.as_mut().unwrap().free_jobs = None;
         // A macOS pool: no MemAvailable, a fixed CPU share, no cgroup RSS.
         let w = s.admission.as_mut().unwrap();
         (w.reason, w.ahead_bytes) = (crate::build::AdmissionBlock::MemoryPool, None);
@@ -1443,7 +1452,7 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         let want = "\
 HOST     POOL  RESERVE   PARALLEL  JOBS_SET   SDK_JOBS  ARTIFACTS  REV   STATUS
 build-1     -        -          -         -          -          -  -     refused: the step pool cannot be read
-build-2  116G      12G          8         2          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
+build-2  116G      12G          8         -          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
 build-3     -        -          -         -          -       256M  -     ok
 build-4   64G    12.5G  unlimited         2  unlimited  unlimited  r9    ok
 ";

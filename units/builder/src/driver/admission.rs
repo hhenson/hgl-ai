@@ -127,6 +127,7 @@ struct Measures {
 /// Why a step's last request was refused, and the pool it saw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Blocked {
+    free_jobs: Option<usize>,
     pub jobs: Option<usize>,
     pub reason: AdmissionBlock,
     pub request: u64,
@@ -146,6 +147,7 @@ impl Blocked {
         AdmissionWait {
             step: step.to_owned(),
             jobs: self.jobs,
+            free_jobs: self.free_jobs,
             reason: self.reason,
             request_bytes: self.request,
             ahead_bytes: self.ahead,
@@ -1421,6 +1423,7 @@ impl Client {
             return false;
         }
         *self.blocked.lock().unwrap() = Some(Blocked {
+            free_jobs: None,
             jobs: None,
             reason: AdmissionBlock::MemoryPool,
             request: bytes,
@@ -1540,6 +1543,7 @@ impl Client {
         let ledger = self.host.ledger.as_ref();
         let gate = ledger.map(Ledger::gate).transpose();
         let paused = Blocked {
+            free_jobs: None,
             jobs: None,
             reason: AdmissionBlock::Paused,
             request: minimum,
@@ -1636,6 +1640,7 @@ impl Client {
         let total = rules.total;
         let refused = |reason, request, ahead| {
             Ok(Err(Blocked {
+                free_jobs: (requested_jobs > free.cores).then_some(free.cores),
                 jobs: (requested_jobs > 0).then_some(requested_jobs),
                 reason,
                 request,
@@ -1645,7 +1650,7 @@ impl Client {
             }))
         };
         if requested_jobs > free.cores {
-            return refused(AdmissionBlock::Jobs, minimum, None);
+            return refused(AdmissionBlock::Paused, minimum, None);
         }
         if !view.holds(minimum, free.bytes) {
             return refused(view.refuses(minimum), minimum, None);

@@ -558,7 +558,6 @@ pub struct Summary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AdmissionBlock {
-    Jobs,
     /// What the running steps are charged leaves too little of the pool.
     MemoryPool,
     /// MemAvailable, less the host reserve and the share of the running steps'
@@ -574,7 +573,6 @@ pub enum AdmissionBlock {
 impl AdmissionBlock {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Jobs => "processors in use",
             Self::MemoryPool => "memory pool",
             Self::MemAvailable => "MemAvailable",
             Self::Backfill => "backfill block",
@@ -589,6 +587,9 @@ impl AdmissionBlock {
 /// limit and may give a fixed CPU share), or no running step's RSS could be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionWait {
+    /// Unassigned processors when a shortage of jobs pauses admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_jobs: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<usize>,
     pub step: String,

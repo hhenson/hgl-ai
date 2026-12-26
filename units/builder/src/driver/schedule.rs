@@ -655,6 +655,7 @@ mod tests {
         let mut rules = Rules::of(64 << 30);
         let look = |state: &mut Schedule<'_>, rules: &Rules, pool: u64, charged, cores| {
             state.waiting = Some(AdmissionWait {
+                free_jobs: None,
                 step: "large".into(),
                 reason: crate::build::AdmissionBlock::MemoryPool,
                 request_bytes: 32 << 30,
