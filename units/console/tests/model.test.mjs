@@ -467,6 +467,27 @@ const event = (clock, kind, to, reason, summary) => ({
 const told = (steps) => steps.map((s) => [s.says, s.outcome, s.took === null ? null : model.length(s.took),
   s.waits.map((w) => `${model.length(w.ms)} ${w.for}`).join(", ")]);
 
+test("a saved link shows completed history outside the feed until the task returns", () => {
+  const key = "demo.1";
+  const landing = { ...event("09:00", "bridge.turn", "LANDING"), place: 1, state: "LANDING" };
+  const done = { ...event("10:00", "lander.landed", "DONE"), place: 2, state: "DONE" };
+  const history = { rows: [landing, done], reviews: [] };
+  const saved = { key, place: model.folded({}, key), told: history, again: NOW };
+  const read = (all, held) => model.taskTimeline(all, key, held);
+  const past = read({}, saved);
+  assert.equal(past.told, history);
+  assert.equal(model.story(past.told.rows, [], NOW).rounds[0].steps.at(-1).says, "Landed");
+
+  const wait = { ...event("11:00", "coordinator.decision", "WAITING", "room"), place: 3, state: "WAITING" };
+  const latest = { rows: [...history.rows, wait], reviews: [] };
+  assert.ok(read({}, { ...saved, told: latest }).why);
+  const live = docs(task(1, { name: "WAITING", for: "room" }, { folded: { place: 3 } }));
+  assert.equal(read(live, saved), null);
+  const refresh = { ...saved, place: 3 };
+  assert.ok(read(live, refresh).why);
+  assert.equal(read(live, { ...refresh, told: latest }).told, latest);
+});
+
 test("a refresh cannot lend a pause's start to a new wait or keep it live after withdrawal", () => {
   const key = "demo.1";
   const pause = { ...event("10:00", "coordinator.decision", "WAITING", "hold"), paused: true, place: 1 };

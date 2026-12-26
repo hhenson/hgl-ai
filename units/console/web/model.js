@@ -361,7 +361,10 @@ export function taskTimeline(docs, key, held) {
   const place = folded(docs, key);
   if (held?.key !== key || held.place !== place) return null;
   if (held.why) return { why: held.why, again: held.again };
-  if (held.told && held.told.rows.at(-1)?.place !== place) {
+  const last = held.told?.rows.at(-1);
+  // The initial feed omits old DONE tasks before their timelines expire.
+  const history = !docs[TASK + key] && last?.state === "DONE";
+  if (held.told && !history && last?.place !== place) {
     return { why: "The timeline and task are out of sync. Trying again.", again: held.again };
   }
   return held;

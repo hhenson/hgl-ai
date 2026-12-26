@@ -66,6 +66,7 @@ a search of the threads, which changes nothing.
   went. The lengths are between the hub's own times.
   The raw events are one click further. The page reads the timeline again when the task
   changes and waits for its last event to match the task before showing the story.
+  A saved link still shows a timeline ending in `DONE` after the task leaves the feed.
   Of the task's thread the page is given the title and, for this, the reviews of the pull
   request; no comment and no issue text.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
