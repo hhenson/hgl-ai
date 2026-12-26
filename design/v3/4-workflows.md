@@ -576,21 +576,23 @@ sequenceDiagram
     Bu->>D: evt.builder.built (artifact of the unit at its version)
     Bu->>Te: evt.builder.built (the same, with the release tests to follow)
     Te-->>D: evt.tester.verdict (the artifact, at the landed commit)
-    D->>Te: req.tester.run (rehearsal, the release set with the new version, each unit by its build, the build of deploy that carries the recipe)
-    Te-->>D: evt.tester.verdict (the rehearsal)
-    D->>I: runs install rights (the files of each version in use)
-    I-->>D: the hub has the rights that this version needs
-    D->>H: req.deploy.roll (unit, version)
-    H->>X: installs the version, starts it beside the old process
-    X-->>H: health (version, checks)
-    alt healthy
-        H->>X: tells the old process to stop
-        H->>D: evt.deploy.rolled
-    else not healthy
-        H->>X: installs the version before, stops the new process
-        H->>D: evt.deploy.rolled_back
-        D->>D: pins the unit at what was put back, by version and build (req.rules.set, with the reason)
-        H->>N: evt.deploy.rolled_back, which the notifier pushes to the owner
+    opt unit is rolled by deploy (not install or integration)
+        D->>Te: req.tester.run (rehearsal, the release set with the new version, each unit by its build, the build of deploy that carries the recipe)
+        Te-->>D: evt.tester.verdict (the rehearsal)
+        D->>I: runs install rights (the files of each version in use)
+        I-->>D: the hub has the rights that this version needs
+        D->>H: req.deploy.roll (unit, version)
+        H->>X: installs the version, starts it beside the old process
+        X-->>H: health (version, checks)
+        alt healthy
+            H->>X: tells the old process to stop
+            H->>D: evt.deploy.rolled
+        else not healthy
+            H->>X: installs the version before, stops the new process
+            H->>D: evt.deploy.rolled_back
+            D->>D: pins the unit at what was put back, by version and build (req.rules.set, with the reason)
+            H->>N: evt.deploy.rolled_back, which the notifier pushes to the owner
+        end
     end
 ```
 
@@ -610,8 +612,9 @@ sequenceDiagram
   platforms of that unit's gate, and each artifact is built on each of them. By the rules
   a landing touches one unit. One by an override can touch more: each is proven so, they
   are rehearsed together, and they are rolled one at a time.
-- Deploy rolls what runs: services and commands, but for **install**, which a person
-  renews ([its card](3-contracts.md#install)). A change to **contracts** or the **kit**
+- Deploy rolls what runs: services and commands, but for **install** and **integration**,
+  which a person renews as root (`install integration FILE` for **integration**,
+  [install's card](3-contracts.md#install)). A change to **contracts** or the **kit**
   has nothing to roll. It reaches a host inside the next unit built with it. So a newer
   kit reaches a unit by a landing of that unit: one line in its directory names the kit's
   commit. For an urgent fix the operator orders those landings.
