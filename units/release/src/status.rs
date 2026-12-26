@@ -16,11 +16,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    cut, intake,
+    cut,
+    figures::Approval,
+    intake,
     list::{List, Names},
-    prepare::{IDLE, START, on_github, waits_of},
+    prepare::{IDLE, START, waits_of},
     redact::line,
-    run::{self, Doc, Need, ProofState, Run, State, Step, StepState},
+    run::{self, Doc, Need, ProofState, Run, State, StepState},
     sync::CHECK,
     waits::Waits,
     way::typed,
@@ -158,6 +160,65 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
         }));
     }
     if run.state != State::Preparing {
+        if let Err(why) = waits {
+            let ends = match run.step("tag").is_some() {
+                true => {
+                    let version = run.version.as_deref().unwrap_or("VERSION");
+                    format!("hgl-ai release abandon {} {version}", run.repo)
+                }
+                false => format!("hgl-ai release withdraw {}", run.repo),
+            };
+            if run.stop.as_ref().and_then(|stop| stop.command.as_ref()) != Some(&ends) {
+                let what = format!(
+                    "What the run waits for is not known: {why:#}. The command ends the run, and \
+                     the next `prepare` begins anew."
+                );
+                let stall = Stall::new("waits", what, Some(ends));
+                out.push(stall.alert(Some(Alert::Unread("waits"))));
+            }
+            return out;
+        }
+        let retrying = run
+            .steps
+            .iter()
+            .any(|s| matches!(s.state, StepState::Open | StepState::Stopped));
+        if run.state == State::Publishing
+            && run.step("tag").is_none()
+            && !retrying
+            && let Some(recheck) = run.step("recheck").filter(|s| s.state == StepState::Done)
+            && out.is_empty()
+        {
+            let looked = recheck.at.as_deref().unwrap_or("a time that is not known");
+            let waived = run.override_id.is_some()
+                || !run.missing.is_empty()
+                || run.steps.iter().any(|s| s.state == StepState::SetAside);
+            let has_yes = run
+                .answer
+                .as_ref()
+                .is_some_and(|a| a.choice == crate::run::Choice::Yes);
+            let lead = if waived {
+                format!("The recheck passed with waived items at {looked} (after the owner's yes)")
+            } else {
+                let how = match (has_yes, run.approval) {
+                    (true, _) | (false, Some(Approval::Owner)) => " (after the owner's yes)",
+                    (false, Some(Approval::None)) => " (with `approval` `none`)",
+                    (false, None) => "",
+                };
+                format!("Every check held at {looked}{how}")
+            };
+            let what = format!(
+                "{lead}, and the run is ready to publish. This version does not tag or publish yet \
+                 (hgl-ai#4355 to hgl-ai#4356); release by hand (hgl-ai#4340) and then end the run \
+                 with the command."
+            );
+            let alert = Alert::Other {
+                cause: "not_served".into(),
+                of: "tag".into(),
+                kept: false,
+            };
+            let ends = format!("hgl-ai release withdraw {}", run.repo);
+            out.push(Stall::new("tag", what, Some(ends)).alert(Some(alert)));
+        }
         return out;
     }
     let none = Waits::default();
@@ -262,48 +323,6 @@ pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
         let alert = alert.map(|(cause, of)| Alert::Other { cause, of, kept });
         Stall::new(&note.step, &note.reason, None).alert(alert)
     }));
-    let mut steps = vec!["version", "needs", "proof", "reviews", "blockers"];
-    steps.extend(list.release(&run.repo).map(on_github).unwrap_or_default());
-    let later = |step: &Step| !steps.contains(&step.name.as_str());
-    let further = run.question.is_some() || run.steps.iter().any(later);
-    if out.is_empty() && steps.iter().all(|step| run.done(step)) && !further {
-        // Until the unit asks and publishes, a run comes no further. Only the reviews are
-        // looked at again before hgl-ai#4354. The look that found the last of the three done
-        // looked at all three.
-        let looked = ["proof", "reviews", "blockers"].iter();
-        let looked = looked
-            .filter_map(|step| run.step(step)?.at.as_deref())
-            .max();
-        let repo = &run.repo;
-        // As `proof::by_status` and `is_p1` of the look have them.
-        let names = run.proofs.iter().filter_map(|p| p.status.as_ref());
-        let names: Vec<_> = names.map(|name| format!("`{name}`")).collect();
-        let statuses = match (&run.commit, names.is_empty()) {
-            (Some(cut), false) => format!(
-                " Each of these commit statuses of {} is `success`, set by a login that \
-                 `status_by` of [release.prepare] names: {}.",
-                short(cut),
-                names.join(", ")
-            ),
-            _ => String::new(),
-        };
-        let what = format!(
-            "Every check held at {}, and the unit has not looked at the proofs and the blockers \
-             since. This version does not publish yet (hgl-ai#4354 to hgl-ai#4356). First see \
-             that they hold now. No build or test run of the proofs was replaced or has failed \
-             since.{statuses} No open issue of {repo} has the label `release-blocker`, or the \
-             label `bug` and a title that starts with `[P1]`, or with `P1` and no letter or \
-             digit right after it. Then release it by the owner's own command (hgl-ai#4340). The command here then ends the run.",
-            looked.unwrap_or("a time that is not known"),
-        );
-        let command = format!("hgl-ai release withdraw {}", run.repo);
-        let alert = Alert::Other {
-            cause: "not_served".into(),
-            of: "question".into(),
-            kept: false,
-        };
-        out.push(Stall::new("question", what, Some(command)).alert(Some(alert)));
-    }
     out
 }
 
@@ -407,6 +426,32 @@ pub async fn synced(hub: &dyn Hub, wait: Duration) -> Synced {
     };
     ask.await
         .map_err(|e: anyhow::Error| line(&format!("{e:#}")))
+}
+
+/// The repository's `approval` setting in force, from the service's `prepare` check.
+fn approval_of(repo: &str, synced: &Synced) -> Option<(String, Option<&'static str>)> {
+    let checks = synced.as_ref().ok()?;
+    let check = checks.iter().find(|c| c.name == "prepare")?;
+    if check.detail.contains("No table has been read yet") {
+        return Some((
+            "not known: no [release.prepare] has been read yet".into(),
+            None,
+        ));
+    }
+    let rest = check.detail.split_once("approval: ")?.1;
+    let part = rest.split_once(';').map_or(rest, |(part, _)| part);
+    for item in part.split(", ") {
+        if let Some((name, mode)) = item.split_once(' ')
+            && name == repo
+        {
+            return match mode {
+                "none" => Some(("none".into(), Some("none"))),
+                "owner" => Some(("owner".into(), Some("owner"))),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 /// The line of one repository, its row, and the stop where it has one.
@@ -580,6 +625,10 @@ pub async fn narrowed(
         text.push_str(&render(&stops));
         let shown = row["stops"].as_array_mut().expect("an array");
         shown.extend(stops.iter().map(|stop| json!(stop)));
+        if released && let Some((said, mode)) = approval_of(&repo, synced) {
+            writeln!(text, "  approval: {}", line(&said)).unwrap();
+            row["approval"] = mode.map_or(Value::Null, |m| json!(m));
+        }
         if listed {
             let (said, sync, stall) = sync_of(&repo, synced);
             writeln!(text, "  sync: {said}").unwrap();

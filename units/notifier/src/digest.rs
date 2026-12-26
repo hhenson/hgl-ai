@@ -1086,7 +1086,13 @@ async fn assemble_omitted(
         });
     }
     // Discard asks already resolved in EVT before assembly (including within `through`).
-    prune_questions_evt(hub, &mut questions, meta.omitted_through, meta.assembled_tail).await?;
+    prune_questions_evt(
+        hub,
+        &mut questions,
+        meta.omitted_through,
+        meta.assembled_tail,
+    )
+    .await?;
     let mut remaining = Vec::with_capacity(questions.len());
     let mut resolved = HashSet::new();
     for q in questions {
