@@ -415,9 +415,7 @@ fn a_tree_that_the_dead_turn_is_not_known_to_have_is_left_alone() {
 fn a_tree_that_is_not_given_back_leaves_the_round_end_owed() {
     let req = of_run();
     let user = json!({"kind":"turn","seat":req["seat"],"turn":req["turn_id"]});
-    let busy = |holder: Value| {
-        json!({"code":"in-use","error":"another user holds the tree","holder":holder})
-    };
+    let busy = |holder: Value| json!({"code":"in-use","error":"another user holds the tree","holder":holder});
     let unconfirmed = format!("tree free did not confirm release of {KEY}");
     for (answer, refusal) in [
         (
