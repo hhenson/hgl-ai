@@ -377,13 +377,13 @@ pub struct Step {
     /// Opt in to sharing this checkout with other opted-in steps.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parallel_safe: bool,
-    /// Expected memory per processor reserved for this step.
+    /// Expected memory for each job of this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_per_job_mib: Option<u32>,
     /// Optional working budget for inner jobs, leaving room for other processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_budget_mib: Option<u32>,
-    /// Exact number of processors to reserve until the step ends.
+    /// CPU ceiling for the step. The operating system shares the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<u32>,
     /// Older recipes use this spelling and require a memory estimate.

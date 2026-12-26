@@ -97,6 +97,36 @@ mod tests {
     }
 
     #[test]
+    fn dropping_registration_unlocks_even_with_a_duplicate_descriptor() {
+        let run = Run::new();
+        let record = prepare(&mut run.command()).unwrap().unwrap();
+        let duplicate = record._lock.0.try_clone().unwrap();
+        let temporary = record._temporary.to_path_buf();
+        drop(record);
+        assert!(!temporary.exists());
+        File::open(run.groups.with_extension("register"))
+            .unwrap()
+            .try_lock()
+            .unwrap();
+        drop(duplicate);
+    }
+
+    #[test]
+    fn missing_run_files_report_registration_failure() {
+        for extension in ["lock", "groups"] {
+            let run = Run::new();
+            fs::remove_file(run.groups.with_extension(extension)).unwrap();
+            let Err(error) = run.cap().spawn() else {
+                panic!("launched without the run {extension} file");
+            };
+            let (code, message) = crate::exec_error(&error);
+            assert_eq!(code, 126);
+            assert!(message.contains("cannot register run groups"), "{message}");
+            assert!(!run.dir.path().join("started").exists());
+        }
+    }
+
+    #[test]
     fn recovery_lock_excludes_launch() {
         let run = Run::new();
         let lock = File::create(run.groups.with_extension("register")).unwrap();

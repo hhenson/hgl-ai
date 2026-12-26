@@ -21,10 +21,20 @@ struct Kept {
     groups: BTreeMap<i32, Vec<serde_json::Value>>,
 }
 
+struct RegistrationLock(File);
+
+impl Drop for RegistrationLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(super) struct Registration {
-    _lock: File,
     file: File,
     _temporary: TempPath,
+    // Drop after the temporary path, including when spawn failed before rename.
+    _lock: RegistrationLock,
     source: CString,
     destination: CString,
     offset: libc::off_t,
@@ -59,7 +69,9 @@ pub(super) fn prepare(cmd: &mut Command) -> io::Result<Option<Registration>> {
     let run = environment(cmd, RUN)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| io::Error::other("missing run id"))?;
-    prepare_record(&path, run.as_bytes()).map(Some)
+    prepare_record(&path, run.as_bytes())
+        .map(Some)
+        .map_err(|e| io::Error::other(format!("cannot register run groups: {e}")))
 }
 
 fn prepare_record(path: &Path, run: &[u8]) -> io::Result<Registration> {
@@ -89,6 +101,7 @@ fn prepare_record(path: &Path, run: &[u8]) -> io::Result<Registration> {
         return Err(io::Error::other("invalid registration lock"));
     }
     lock.try_lock()?;
+    let lock = RegistrationLock(lock);
     check_run()?;
     let kept: Kept = serde_json::from_slice(&read(path)?)?;
     // SAFETY: getpgrp takes no arguments.

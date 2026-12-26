@@ -781,15 +781,19 @@ function read({ x, y } = { x: -1, y: -1 }) {
   on.parentElement.querySelector("[data-says]").textContent = at(model.nearest(found.points, (x - left) / width));
 }
 
-const silence = (m) => h("small", { class: "warn" }, `▲ Silent since ${clock(m.at)}`);
+const silence = (m) => h("small", { class: "warn" }, m.at ? `▲ Silent since ${clock(m.at)}` : "No load reading");
 
 /** Below the figure of the hub's store: its level, and its time where it is old. */
 const storeSays = (s) => [h("small", { class: s.mark || null }, s.level), s.old ? h("small", { class: "warn" }, `▲ Old, read ${clock(s.old)}`) : null];
+
+const slots = (m) => m.resources.map((r) =>
+  h("div", null, `${r.unit} ${r.used ?? "–"}/${r.slots ?? "–"} slots in use · ${r.waiting ?? "–"} waiting · ${r.jobs ?? "–"} CPUs/step`));
 
 const machine = (m) => {
   const used = (name, x) => x ? h("div", null, h("div", { class: "ends" }, h("small", null, name, x.says ? ` ${x.says}` : ""), figure("span", share(x.share))), bar(x.share, null, false)) : null;
   const figures = [used("CPU", m.cpu), used("Memory", m.memory), ...m.disks.map((d) => used(d.name, d.used))].filter(Boolean);
   return h("li", { class: "card", "data-row": m.host }, h("b", null, m.host),
+    slots(m), m.loads ? h("small", null, "Load (1, 5, 15 min) ", m.loads) : null,
     m.silent ? silence(m) : figures.length || m.store ? figures : h("small", null, "It states no figure."),
     m.store ? [h("div", { class: "ends" }, h("small", null, `Hub's store ${m.store.says}`), figure("span", share(m.store.share))),
       bar(m.store.share, null, m.store.mark === "bad"), storeSays(m.store)] : null);
@@ -813,8 +817,9 @@ const machineRow = (m, stores) => {
     each("disk", (d) => d.used ? [says(d.used), m.named ? bar(d.used.share, null, false) : null] : quiet()),
     each("disk busy", (d) => [d.busy === null ? "" : share(d.busy), d.rate ? h("small", null, d.rate) : null]),
     stores ? cell("hub's store", null, m.store ? [share(m.store.share), h("small", null, m.store.says), storeSays(m.store)] : "") : null,
+    cell("slots", null, slots(m)),
     cell("load of 1, 5, 15 min", null, m.loads),
-    cell("read", { class: "nowrap" }, clock(m.at)));
+    cell("read", { class: "nowrap" }, m.at ? clock(m.at) : "–"));
 };
 
 function loadView() {
@@ -822,7 +827,7 @@ function loadView() {
   // Only the hub's machine has it: no column where none states it.
   const stores = all.some((m) => m.store);
   return h("section", null, h("h2", null, "Machines"),
-    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", ...(stores ? ["Hub's store"] : []), "Load of 1, 5, 15 min", "Read"], all.map((m) => machineRow(m, stores)), "machines")
+    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", ...(stores ? ["Hub's store"] : []), "Slots", "Load of 1, 5, 15 min", "Read"], all.map((m) => machineRow(m, stores)), "machines")
       : h("p", { class: "empty card" }, "No machine has stated its load."),
     all.filter((m) => m.past.length).map((m) => h("div", { class: "pasts", "data-part": m.host }, h("h3", null, m.host, " ", h("small", null, "each line from 0 to 100%")),
       h("div", { class: "strip" }, m.past.map((x) => line(m.host, x))))));
