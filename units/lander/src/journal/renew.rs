@@ -626,9 +626,8 @@ impl Journal {
                 return lease.map(|_| done);
             }
             if lease.is_ok() {
-                return Err(
-                    NotRenewed(format!("the lander can read {name} at revision {now}")).into(),
-                );
+                let reason = NotRenewed(format!("the lander can read {name} at revision {now}"));
+                return Err(anyhow::Error::msg(reason));
             }
         }
         // Taking the lease moves the revision, so a repeat goes by the copy.
