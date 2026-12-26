@@ -369,7 +369,7 @@ impl Standing {
                     end: None,
                     lacked: None,
                 },
-                9 => Row {
+                9 if !self.rows.contains_key(&9) => Row {
                     status: Status::Holds,
                     record: "land singly".into(),
                     end: None,

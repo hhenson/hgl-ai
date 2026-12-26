@@ -705,3 +705,186 @@ async fn two_asks_of_one_unit_land_with_one_gate_more() -> Result<()> {
     run.running.stop().await?;
     Ok(())
 }
+
+mod train {
+    //! The first train slice: use the real judge and Git, with no gate or push.
+    use super::*;
+
+    async fn caught_up(run: &Run) -> Result<()> {
+        let tail = run.fleet.hub("lander").events_tail().await?.seq;
+        run.hub
+            .until(|hub| {
+                hub.writes()
+                    .iter()
+                    .any(|w| w.name == EVIDENCE && w.value["through"].as_u64() >= Some(tail))
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn preview(run: &Run, expected: &[u64]) -> Result<Vec<Staged>> {
+        caught_up(run).await?;
+        let main = run.fleet.on(MAIN).await?;
+        let members = run.lander.preview_train("demo").await?;
+        let prs: Vec<_> = members.iter().map(|m| m.pr).collect();
+        assert_eq!(
+            prs,
+            expected,
+            "{:?}",
+            stated(&run.hub, STATUS)
+                .iter()
+                .map(|m| &m.body)
+                .collect::<Vec<_>>()
+        );
+        let rig = &run.fleet.rig;
+        assert!(gates(&run.hub).is_empty());
+        assert!(attempts(&rig.primary).is_empty());
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        assert!(landings(&run.hub).is_empty());
+        assert_eq!(run.fleet.on(MAIN).await?, main);
+        let mut parent = &main;
+        let who = CommitIdentity {
+            name: "hgl-ai lander".into(),
+            email: "lander@hgl-ai.invalid".into(),
+        };
+        for (i, m) in members.iter().enumerate() {
+            let head = run.fleet.on(&format!("refs/pull/{}/head", m.pr)).await?;
+            assert_eq!((&m.main, &m.head), (parent, &head));
+            let args = [
+                &format!("--attr-source={parent}")[..],
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                parent,
+                &head,
+            ];
+            let tree = rig.primary.run_checked(&args, None, None).await?;
+            assert_eq!(m.tree, tree.trim());
+            let subject = format!("Batch: merge #{} at {head}\n", m.pr);
+            let merge = rig
+                .primary
+                .commit_tree(&m.tree, &[parent, &head], &subject, &who, Time::UNIX_EPOCH)
+                .await?;
+            assert_eq!(m.merge, merge);
+            parent = &m.merge;
+            let status = told(&run.hub, m.pr).pop().unwrap();
+            assert_eq!(status.body["main"], main);
+            assert_eq!(status.body["outcome"], "not_ready");
+            assert_eq!(row(&status, 5), ("missing", "waiting for the train gate"));
+            let tip = &members.last().unwrap().merge;
+            let line = format!(
+                "train member {} of {} on {}, tip {tip}",
+                i + 1,
+                members.len(),
+                m.main
+            );
+            assert_eq!(row(&status, 9), ("holds", line.as_str()));
+        }
+        Ok(members)
+    }
+
+    #[tokio::test]
+    async fn a_manual_move_rebuilds_the_train_with_the_new_first_parents_attributes() -> Result<()>
+    {
+        let run = asked(Work::Pass, [THREE[0], THREE[0], THREE[2]], 6).await?;
+        let before = preview(&run, &[34, 36]).await?;
+        let ws = &run.fleet.rig.primary;
+        let attributes = format!("{} merge=union\n", THREE[0]);
+        let new = with_text(ws, &before[0].main, ".gitattributes", &attributes).await?;
+        ws.run_checked(&["update-ref", MAIN, &new], None, None)
+            .await?;
+        let after = preview(&run, &[34, 36, 35]).await?;
+        assert_eq!(after[0].main, new);
+        assert_ne!(after[0].merge, before[0].merge);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_conflict_waits_beside_the_five_clean_merges_and_names_its_member() -> Result<()> {
+        let files = [
+            THREE[0],
+            THREE[1],
+            THREE[2],
+            THREE[1],
+            "units/demo/src/b",
+            "units/next/src/b",
+        ];
+        let rig = rig_with(&CHECKS, &[(files[0], "2\n")]).await?;
+        let run = asked_of(set_up(rig, Work::Pass, 6).await?, &files, "").await?;
+        let order = [34, 35, 36, 38, 39];
+        let train = preview(&run, &order).await?;
+        let conflict = told(&run.hub, 37).pop().unwrap();
+        assert_eq!(
+            row(&conflict, 6),
+            ("missing", "conflicts with #35 in the train")
+        );
+        assert_eq!(row(&conflict, 9).0, "missing");
+        let run = run.restarted().await?;
+        assert_eq!(preview(&run, &order).await?, train);
+        stack::leaves(&run, 35).await?;
+        preview(&run, &[34, 36, 38, 39, 37]).await?;
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_receipt_keeps_one_out_then_it_joins_last_even_after_restart() -> Result<()> {
+        let files = ["src/a", "src/b", "src/c"];
+        let rig = super::super::repository::change("", None, &[files[0]]).await?;
+        let set = set_up(rig, Work::Pass, 6).await?;
+        let rows = "[github.gate.demo.units.repository]\nverdicts=['linux-x86_64','macos-arm64']\n";
+        Fleet::rows(set.0.dir.path(), rows)?;
+        let late = "evt.roles.receipt";
+        let run = asked_of(set, &files, late).await?;
+        let one = preview(&run, &[35]).await?;
+        let first = told(&run.hub, 34).pop().unwrap();
+        assert_eq!(row(&first, 2).0, "missing");
+        // This policy needs the exact first parent. The receipt for the
+        // published main cannot admit a change above #35.
+        let third = told(&run.hub, 36).pop().unwrap();
+        assert!(row(&third, 2).1.contains("needs current"));
+        assert!(row(&third, 9).1.contains(&one[0].merge));
+        let mut facts = run.fleet.facts().await?;
+        facts.retain(|m| m.env.kind == late);
+        let review = |m: &mut Message, main: &str, request| {
+            m.env.id = format!("review-{request}");
+            m.body["main"] = json!(main);
+            m.body["receipt_checkout"]["main"] = json!(main);
+            m.body["receipt_checkout"]["request"] = json!(request);
+        };
+        let head = run.fleet.on("refs/pull/36/head").await?;
+        let mut third = for_other(&facts, &run.fleet.rig.staged.head, &head, 2);
+        review(&mut third[0], &one[0].merge, 101);
+        run.fleet.publish(&third).await?;
+        let early = preview(&run, &[35, 36]).await?;
+        review(&mut facts[0], &early[1].merge, 102);
+        run.fleet.publish(&facts).await?;
+        caught_up(&run).await?;
+        let run = run.restarted().await?;
+        let all = preview(&run, &[35, 36, 34]).await?;
+        assert_eq!(&all[..2], early);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_drop_during_judgement_invalidates_the_whole_preview() -> Result<()> {
+        let run = asked(Work::Pass, THREE, 6).await?;
+        caught_up(&run).await?;
+        let judging = run.hub.gate("get:doc.rules.rules");
+        let drop = async {
+            judging.reached().await;
+            stack::leaves(&run, 34).await?;
+            judging.open();
+            Ok::<_, anyhow::Error>(())
+        };
+        let (dropped, result) = tokio::join!(drop, run.lander.preview_train("demo"));
+        dropped?;
+        assert!(result.unwrap_err().to_string().contains("queue changed"));
+        assert!(stated(&run.hub, STATUS).is_empty());
+        preview(&run, &[35, 36]).await?;
+        run.running.stop().await?;
+        Ok(())
+    }
+}

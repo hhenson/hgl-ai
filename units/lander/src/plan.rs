@@ -62,7 +62,10 @@ pub fn out_of_date(repo: &str, unit: &str) -> anyhow::Error {
 /// The release test recipe of a target, as a Git object name. A change of the
 /// kit or the contracts is tested by the plan of `main`, never by its own.
 pub fn tests_file(repo: &str, unit: &str, staged: &Staged) -> String {
-    let (main, merge) = (&staged.main, &staged.merge);
+    tests_file_at(repo, unit, &staged.main, &staged.merge)
+}
+
+pub fn tests_file_at(repo: &str, unit: &str, main: &str, merge: &str) -> String {
     match unit {
         REPOSITORY => format!("{merge}:tests.toml"),
         KIT | CONTRACTS => format!("{main}:units/builder/plans/{repo}/{unit}/tests.toml"),

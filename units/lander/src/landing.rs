@@ -33,6 +33,14 @@ pub struct Staged {
     pub merge: String,
 }
 
+/// Where the judge can verify a staged merge. Only singles use the mirror's
+/// per-PR ref. In a train the member's first parent can differ from live main.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage<'a> {
+    Single,
+    Member { base: &'a str, merge: &'a str },
+}
+
 /// The staged merge of pull request `number` on the second host (FORGE-15).
 pub(crate) fn landing_ref(number: u64) -> String {
     format!("refs/landing/{number}")
@@ -52,7 +60,7 @@ pub(crate) fn ahead_ref(base: &str) -> String {
 }
 
 /// The merge commit's author and committer.
-fn lander_identity() -> CommitIdentity {
+pub(crate) fn lander_identity() -> CommitIdentity {
     CommitIdentity {
         name: "hgl-ai lander".into(),
         email: "lander@hgl-ai.invalid".into(),

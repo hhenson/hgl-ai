@@ -11,6 +11,7 @@ use crate::{
     follow,
     git::full_head,
     history,
+    landing::Stage,
     past::{Base, Past},
     plan,
     required::Source,
@@ -401,6 +402,7 @@ impl Gate<'_> {
                 ask,
                 staged,
                 Some(mark),
+                Stage::Single,
                 Some(proof),
                 current_evt,
             )
@@ -421,9 +423,10 @@ impl Gate<'_> {
         ask: &LandAsk,
         staged: &Staged,
         mark: Option<&str>,
+        stage: Stage<'_>,
     ) -> Standing {
         let through = crate::tier::covered(self.events, self.passed);
-        self.weigh(hub, remote, ask, staged, mark, None, async || {
+        self.weigh(hub, remote, ask, staged, mark, stage, None, async || {
             through.context("no EVT history")
         })
         .await
@@ -441,6 +444,7 @@ impl Gate<'_> {
         ask: &'a LandAsk,
         staged: &'a Staged,
         mark: Option<&str>,
+        stage: Stage<'_>,
         proof: Option<&risk::Proof>,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> (Standing, Option<(Decision, Checked<'a>)>) {
@@ -515,7 +519,7 @@ impl Gate<'_> {
         let contract = self.unit == plan::CONTRACTS;
         let needed = match contract {
             true => Ok(true),
-            false => Box::pin(read_needed(remote, target, staged, &file)).await,
+            false => Box::pin(read_needed(remote, target, staged, &file, stage)).await,
         };
         let read = match st.take(1, needed) {
             Some(true) => {
@@ -538,7 +542,7 @@ impl Gate<'_> {
         let tier = match &risk {
             Some((_, labels)) => Some(
                 remote
-                    .landing_tier_snapshot(target, mark, labels, self.settings, self.scope)
+                    .landing_tier_snapshot(target, mark, labels, self.settings, self.scope, stage)
                     .await,
             ),
             None => None,
@@ -595,9 +599,13 @@ impl Gate<'_> {
             Err(why) => Err(anyhow::anyhow!("holds unread: {why}")),
         };
         st.take(7, unfrozen);
-        let gate = self
-            .passes(hub, remote, target, staged, &originals, after, &file)
-            .await;
+        let gate = match stage {
+            Stage::Single => {
+                self.passes(hub, remote, target, staged, &originals, after, &file)
+                    .await
+            }
+            Stage::Member { .. } => Err(on(5, "waiting for the train gate")),
+        };
         let gate = st.take(5, gate);
         let bases = gate.iter().flat_map(|(_, _, bases)| bases.iter().flatten());
         let mains: BTreeSet<_> = bases.map(Base::name).collect();
@@ -642,7 +650,7 @@ impl Gate<'_> {
         }
         let merge = async {
             ensure!(
-                remote.verify_target(target, mark).await? == staged.merge,
+                remote.verify_target(target, mark, stage).await? == staged.merge,
                 "staged merge changed"
             );
             Ok(())
@@ -913,12 +921,13 @@ async fn read_needed(
     target: Target<'_>,
     staged: &Staged,
     file: &Value,
+    stage: Stage<'_>,
 ) -> Result<bool> {
     let listed = crate::tier::read_paths(file, target.repo)?;
     if listed.is_empty() {
         return Ok(false);
     }
-    let paths = remote.landing_paths(target, &staged.merge).await?;
+    let paths = remote.landing_paths(target, &staged.merge, stage).await?;
     Ok(crate::tier::touches(&paths, &listed))
 }
 

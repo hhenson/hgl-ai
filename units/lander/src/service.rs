@@ -15,7 +15,7 @@ use crate::{
         Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread,
         UnreadDrop, Works, left,
     },
-    landing::{MAIN, Remotes, Staged, pull_ref},
+    landing::{MAIN, Remotes, Stage, Staged, pull_ref},
     loss::{self, Lost},
     overrides::{self, Aside, QUEUE_RENEW, SET_ASIDE, SKIP_MERGE},
     past::{AskedOn, Past, same_inputs},
@@ -47,6 +47,7 @@ use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, watch};
 
 mod cancel;
 mod merge;
+mod train;
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
 /// forge a landing needs the receiver's answer (#2962).
@@ -149,6 +150,8 @@ struct Lane {
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
     stack: Stack,
+    /// A preview has no gate or landing. No live setting selects it.
+    train: Option<train::Train>,
     /// The staged merges that the forge keeps for gates. `None`: not known.
     kept: Option<BTreeSet<String>>,
     /// The landed merge that the second host is still to have on `main`, with the forge's
@@ -183,6 +186,7 @@ impl Lane {
             wide_recorded: std::sync::Mutex::new(BTreeMap::new()),
             changes: BTreeMap::new(),
             stack: Stack::default(),
+            train: None,
             kept: None,
             owed: None,
             mirrored: None,
@@ -1623,6 +1627,15 @@ impl Lander {
                 (false, Some(why))
             }
         };
+        if lane.train.is_some() {
+            unseen?;
+            ensure!(
+                trouble.is_none() && unrecorded.is_none(),
+                "cannot form a train while settlement or merge recording is incomplete"
+            );
+            Box::pin(self.form_train(lane, &r, &s, asks)).await?;
+            return Ok((more || lane.unread, behind));
+        }
         self.bases(lane, &r, s.figures.stack_ahead).await?;
         self.flush_pending_wide(lane, &r, &s).await?;
         let asks = self.in_order(lane, &r, &s, asks).await?;
@@ -2586,6 +2599,7 @@ impl Lander {
             }
         }
         let staged = match ends {
+            Ok(()) if let Some(train) = &lane.train => train.stage(ws, &main, ask).await,
             Ok(()) => {
                 let now = self.now();
                 remotes.stage_fetched(ask.pr, &main, &ask.head, now).await
@@ -2600,9 +2614,17 @@ impl Lander {
             }
             Err(e) => return Err(e),
         };
+        let stage = match &lane.train {
+            Some(_) => Stage::Member {
+                base: &main,
+                merge: &staged.merge,
+            },
+            None => Stage::Single,
+        };
+        let main = &staged.main;
         // The push brings these commits to `main`, and the forge acts on their
         // closing keywords then.
-        let commits = match ws.commit_messages(&main, &ask.head).await {
+        let commits = match ws.commit_messages(main, &ask.head).await {
             Ok(commits) => commits,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(1, Err(e));
@@ -2629,9 +2651,9 @@ impl Lander {
             issue: ask.task(),
             pr: ask.pr,
             head: &ask.head,
-            main: &main,
+            main,
         };
-        let paths = match remotes.landing_paths(target, &staged.merge).await {
+        let paths = match remotes.landing_paths(target, &staged.merge, stage).await {
             Ok(paths) => paths,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(1, Err(e));
@@ -2640,7 +2662,7 @@ impl Lander {
             Err(e) => return Err(e),
         };
         let chosen = match landing_file(s) {
-            Ok(file) => choose(ws, &ask.repo, &file, &paths, [&main, &staged.merge])
+            Ok(file) => choose(ws, &ask.repo, &file, &paths, [main, &staged.merge])
                 .await?
                 .map(|unit| (unit, file)),
             Err(e) => Err(on(5, e.to_string())),
@@ -2704,6 +2726,7 @@ impl Lander {
                 ask,
                 &staged,
                 lane.mark.as_deref(),
+                stage,
             )
             .await;
         if let Err(e) = gate {
@@ -2903,9 +2926,12 @@ impl Lander {
         let after = crate::tier::from_originals(target, &originals)?.after;
         let after = after.max(asked.map_or(0, |a| a.after));
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        // Area plans are trusted only on published main, never on a
+        // preceding member's unlanded change of the builder.
+        let main = j.main.as_deref().context("missing main")?;
         let files: Vec<_> = targets
             .iter()
-            .map(|t| plan::tests_file(&ask.repo, &t.unit, staged))
+            .map(|t| plan::tests_file_at(&ask.repo, &t.unit, main, &staged.merge))
             .collect();
         let recipes = remotes.ws.texts(&files).await?;
         // Without it no pass of a whole repository counts, so none is asked for.
@@ -2917,16 +2943,26 @@ impl Lander {
             true => Some(self.recorded_for_ask(lane, ask).await?),
             false => None,
         };
+        let required = |unit: &str, recipe: Option<String>| {
+            recipe.with_context(|| match plan::is_area(unit) {
+                true => format!("main has no reviewed plan of the tests of {unit}"),
+                false => "missing tests.toml in the merge".into(),
+            })
+        };
+        if lane.train.is_some() {
+            for (target, recipe) in targets.iter().zip(recipes) {
+                required(&target.unit, recipe)?;
+            }
+            j.stands = true;
+            return Ok(());
+        }
         let many = targets.len() > 1;
         let (mut waits, mut whole) = (Vec::new(), true);
         let mut ended = None;
         let settings = self.settings.current();
         for (target, recipe) in targets.iter().zip(recipes) {
             let unit = target.unit.as_str();
-            let recipe = recipe.with_context(|| match plan::is_area(unit) {
-                true => format!("main has no reviewed plan of the tests of {unit}"),
-                false => "missing tests.toml in the merge".into(),
-            })?;
+            let recipe = required(unit, recipe)?;
             let gate = plan::Gate {
                 ask,
                 staged,
@@ -3619,7 +3655,7 @@ async fn changed(remotes: &Remotes, s: &Settings, ask: &LandAsk, main: &str) -> 
         .fetch_ref_history(&remotes.forge, &name, "refs/hgl/head")
         .await?;
     ensure!(head.as_ref() == Some(&ask.head), "the head moved");
-    let (tree, paths) = remotes.merged_paths(main, &ask.head).await?;
+    let (tree, paths) = remotes.merged_paths(main, &ask.head, Stage::Single).await?;
     let file = landing_file(s)?;
     let unit = choose(ws, &ask.repo, &file, &paths, [main, &tree]).await??;
     Ok(Changes { unit, paths })
