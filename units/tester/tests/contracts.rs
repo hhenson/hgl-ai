@@ -268,5 +268,53 @@ fn installed_program_reads_a_unit_recipe() {
     assert!(out.status.success(), "{out:?}");
     let recipe: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(recipe["unit"], "tester");
-    assert_eq!(recipe["step"][2]["name"], "parsers");
+    let steps = recipe["step"].as_array().unwrap();
+    let names: Vec<_> = steps
+        .iter()
+        .map(|step| step["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "engine",
+            "contracts",
+            "parsers",
+            "hub",
+            "integration-library"
+        ]
+    );
+    assert_eq!(steps[0]["run"], "tests/hgl_ai_tester --skip integration::");
+    assert_eq!(steps[4]["run"], "tests/hgl_ai_tester integration::");
+
+    // The installed release pack also contains the integration-enabled library harness.
+    if std::path::Path::new("bin/hgl-ai-tester").is_file() {
+        let list = |run: &str| {
+            let mut words = run.split_whitespace();
+            let out = std::process::Command::new(words.next().unwrap())
+                .args(words)
+                .arg("--list")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{run}: {out:?}");
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_suffix(": test"))
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let all = list("tests/hgl_ai_tester");
+        let engine = list(steps[0]["run"].as_str().unwrap());
+        let integration = list(steps[4]["run"].as_str().unwrap());
+        assert!(!engine.is_empty());
+        assert!(!integration.is_empty());
+        assert!(engine.is_disjoint(&integration));
+        assert_eq!(
+            engine
+                .union(&integration)
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            all
+        );
+    }
 }
