@@ -632,7 +632,7 @@ impl Pool<'_> {
                             return Err(Refusal::plain("worker already bound elsewhere").into());
                         }
                         if request == Request::Failover {
-                            if old.account.as_ref() == Some(login) {
+                            if old.host == *host && old.account.as_ref() == Some(login) {
                                 return Err(Refusal::plain("spent binding").into());
                             }
                             let runtime = old

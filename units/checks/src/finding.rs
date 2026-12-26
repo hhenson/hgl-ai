@@ -106,7 +106,13 @@ impl Report {
     pub fn only(mut self, rules: &[String]) -> Self {
         if !rules.is_empty() {
             self.findings.retain(|f| rules.iter().any(|r| r == f.rule));
-            self.label = format!("{} (only {})", self.label, rules.join(", "));
+            let mut seen = std::collections::BTreeSet::new();
+            let distinct: Vec<_> = rules
+                .iter()
+                .map(String::as_str)
+                .filter(|rule| seen.insert(*rule))
+                .collect();
+            self.label = format!("{} (only {})", self.label, distinct.join(", "));
         }
         self
     }
@@ -222,7 +228,10 @@ mod tests {
             "units/a/recipe.toml: recipe: y\nunits (only recipe): 1 finding(s)"
         );
 
-        let (value, _) = failed(only(&["tests", "recipe"]));
+        assert_eq!(failed(only(&["recipe", "recipe"])), (value, text));
+
+        let (value, text) = failed(only(&["tests", "recipe", "tests"]));
+        assert!(text.ends_with("units (only tests, recipe): 2 finding(s)"));
         assert_eq!(value["rules"], json!(["recipe", "tests"]));
         assert_eq!(value["findings"].as_array().unwrap().len(), 2);
     }

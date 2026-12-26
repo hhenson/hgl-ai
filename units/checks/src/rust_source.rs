@@ -116,6 +116,12 @@ fn comments_and_literals(text: &str) -> Vec<(usize, usize, bool)> {
                         .next_back()
                         .is_some_and(|c| c.is_alphanumeric() || c == '_') =>
             {
+                if let Some(identifier) =
+                    re!(r"^r#(?:_|\p{XID_Start})\p{XID_Continue}*").find(&text[i..])
+                {
+                    i += identifier.end();
+                    continue;
+                }
                 if let Some(raw) = re!(r#"^(?:[bc]?r)(#*)""#).captures(&text[i..]) {
                     let opening = i + raw[0].len();
                     let delimiter = format!("\"{}", &raw[1]);
@@ -167,6 +173,21 @@ pub fn line_comments(text: &str) -> Vec<(usize, &str)> {
 
 /// Each string literal as its offset and the text it denotes.
 pub fn string_literals(text: &str) -> Vec<(usize, String)> {
+    string_spans(text)
+        .map(|((start, _), body, raw)| {
+            (
+                start,
+                if raw {
+                    body.to_owned()
+                } else {
+                    unescape(body, |_, _| {})
+                },
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn string_spans(text: &str) -> impl Iterator<Item = (Span, &str, bool)> {
     comments_and_literals(text)
         .into_iter()
         .filter(|&(_, _, comment)| !comment)
@@ -183,31 +204,33 @@ pub fn string_literals(text: &str) -> Vec<(usize, String)> {
             let body = body
                 .get(..body.len().checked_sub(hashes + 1)?)
                 .unwrap_or(body);
-            Some((
-                start,
-                if prefix.contains('r') {
-                    body.to_owned()
-                } else {
-                    unescape(body)
-                },
-            ))
+            Some(((start, end), body, prefix.contains('r')))
         })
-        .collect()
 }
 
-fn unescape(body: &str) -> String {
+pub(crate) fn unescape(body: &str, mut new_line: impl FnMut(usize, usize)) -> String {
     let mut text = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
             text.push(c);
+            if c == '\n' {
+                new_line(text.len(), 1);
+            }
             continue;
         }
         match chars.next() {
-            Some('n' | 'r') => text.push('\n'),
+            Some('n') => text.push('\n'),
+            Some('r') => text.push('\r'),
             Some('t') => text.push('\t'),
             // A continued line drops the break and the next line's indentation.
-            Some('\n') => while chars.next_if(|c| c.is_whitespace()).is_some() {},
+            Some(c) if c == '\n' || (c == '\r' && chars.next_if_eq(&'\n').is_some()) => {
+                let mut lines = 1;
+                while let Some(space) = chars.next_if(|&c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+                    lines += usize::from(space == '\n');
+                }
+                new_line(text.len(), lines);
+            }
             Some(other @ ('"' | '\'' | '\\')) => text.push(other),
             Some('x') => {
                 let hex: String = chars.by_ref().take(2).collect();
@@ -382,6 +405,9 @@ mod tests {
     fn masks_nested_comments_raw_literals_and_chars_at_the_same_byte_offsets() {
         let source = r###"// comment "... é
 /* outside /* nested */ tail */
+const RAW: &str = r#"interior " quote"#;
+tokens!(r#r"\"");
+// retained comment
 fn sample<'a>(x: &'a str) {
     let _ = br#"💡 // not a comment }"#;
     let _ = '\u{00a9}';
@@ -389,6 +415,21 @@ fn sample<'a>(x: &'a str) {
 }
 "###;
         let (no_comments, code) = strip_comments(source);
+        let invocation = source.find(r#""\"""#).unwrap();
+        assert_eq!(source.find("fn sample"), code.find("fn sample"));
+        assert_eq!(
+            line_comments(source),
+            [
+                (0, "// comment \"... é"),
+                (
+                    source.find("// retained comment").unwrap(),
+                    "// retained comment"
+                ),
+            ],
+        );
+        let strings = string_literals(source);
+        assert_eq!(strings[0].1, "interior \" quote");
+        assert_eq!(strings[1], (invocation, "\"".to_owned()));
         assert_eq!(source.len(), no_comments.len());
         assert_eq!(source.len(), code.len());
         assert!(no_comments.contains("// not a comment }"));

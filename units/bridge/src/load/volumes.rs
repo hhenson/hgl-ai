@@ -71,18 +71,31 @@ pub fn shown(all: &[Named]) -> String {
     all.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
-type Answer = oneshot::Receiver<Option<Volume>>;
+// Allow a full replacement of the list and work root while the old paths
+// are blocked, but bound the threads even if every reload names new paths.
+const MAX_PENDING: usize = 2 * (MOST + 1);
 
-#[derive(Default)]
-struct One {
-    /// A look that has not answered yet.
-    asked: Option<Answer>,
-    last: Option<Volume>,
+// A whole pool and a work directory can have different space figures and
+// block on different filesystem calls, even when their paths are identical.
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum Probe {
+    Volume(PathBuf),
+    Work(PathBuf),
 }
+
+enum Reply {
+    Volume(Volume),
+    Work(Work),
+    Missing,
+}
+
+type Answer = oneshot::Receiver<Reply>;
 
 /// What a sample found.
 #[derive(Default)]
 pub struct Seen {
+    pub work: Work,
+    pub work_error: Option<String>,
     /// The figures of each, by name.
     pub volumes: Vec<(String, Figures)>,
     /// Why others have none.
@@ -90,73 +103,117 @@ pub struct Seen {
 }
 
 #[derive(Default)]
-pub struct Volumes(BTreeMap<Named, One>);
+pub struct Volumes {
+    // A reload can forget a name, but cannot cancel a filesystem call.
+    pending: BTreeMap<Probe, Answer>,
+    last: BTreeMap<Named, Volume>,
+}
 
 impl Volumes {
     /// Look at each of `all`, for at most `wait_s` seconds together.
     pub async fn sample(
         &mut self,
         all: &[Named],
+        work: Option<&Path>,
         machine: &Arc<dyn Machine>,
         clock: &dyn Clock,
         wait_s: u32,
     ) -> Seen {
-        self.0.retain(|named, _| all.contains(named));
-        let mut new = Vec::new();
-        for named in all {
-            let one = self.0.entry(named.clone()).or_default();
-            let away = one.asked.as_mut().map(Answer::try_recv);
-            // An answer that came after its time is of then, not of now.
-            if !matches!(away, Some(Err(TryRecvError::Empty))) {
-                one.asked = Some(ask(machine.clone(), named.path.clone()));
-                new.push(named);
+        self.last.retain(|named, _| all.contains(named));
+        // Discard late replies, including those for paths no longer configured.
+        self.pending
+            .retain(|_, asked| matches!(asked.try_recv(), Err(TryRecvError::Empty)));
+        let until = clock.now() + chrono::Duration::seconds(wait_s.into());
+        let mut queue = Vec::new();
+        let disk = work.map(|path| Probe::Work(path.to_owned()));
+        let probes = all
+            .iter()
+            .map(|n| Probe::Volume(n.path.clone()))
+            .chain(disk.clone());
+        for probe in probes {
+            if !self.pending.contains_key(&probe) && !queue.contains(&probe) {
+                queue.push(probe);
             }
         }
-        let until = clock.now() + chrono::Duration::seconds(wait_s.into());
+        let mut queue = queue.into_iter();
+        let mut active = Vec::new();
+        let mut replies = BTreeMap::new();
+        // Reuse a slot as soon as any new read finishes. Reads from previous
+        // samples still count toward the bound but never hold up this sample.
+        loop {
+            while self.pending.len() + active.len() < MAX_PENDING && clock.now() < until {
+                let Some(probe) = queue.next() else { break };
+                let asked = ask(machine.clone(), probe.clone());
+                active.push((probe, asked));
+            }
+            if active.is_empty() {
+                break;
+            }
+            let next = futures::future::select_all(active.iter_mut().map(|(_, asked)| asked));
+            let (answer, index, _) = tokio::select! {
+                biased;
+                answer = next => answer,
+                () = clock.until(until) => break,
+            };
+            let (probe, _) = active.swap_remove(index);
+            replies.insert(probe, answer.unwrap_or(Reply::Missing));
+        }
+        self.pending.extend(active);
+
         let mut seen = Seen::default();
-        let mut ids = Vec::new();
-        for named in all {
-            let one = self.0.get_mut(named).expect("it was put there above");
-            let answer = match &mut one.asked {
-                Some(asked) if new.contains(&named) => tokio::select! {
-                    biased;
-                    answer = asked => Some(answer.ok().flatten()),
-                    () = clock.until(until) => None,
-                },
-                _ => None,
-            };
-            let Named { name, path } = named;
-            let mut missing = |why: &str| {
-                let path = path.display();
-                seen.missing
-                    .push(format!("the volume {name}: {path} {why}"));
-            };
-            match answer {
-                None => missing(&format!("gave no answer in {wait_s} s")),
-                Some(None) => {
-                    one.asked = None;
-                    missing("is not there or cannot be read");
-                }
-                Some(Some(is)) => {
-                    one.asked = None;
-                    // Of two paths on one volume, the first.
-                    if !ids.contains(&is.id) {
-                        ids.push(is.id.clone());
-                        let was = one.last.as_ref().filter(|was| was.id == is.id);
-                        seen.volumes.push((name.clone(), figures(was, &is)));
-                    }
-                    one.last = Some(is);
+        let why = |probe: &Probe, answered: bool| {
+            if self.pending.contains_key(probe) {
+                format!("gave no answer in {wait_s} s")
+            } else if answered {
+                "is not there or cannot be read".into()
+            } else if self.pending.len() == MAX_PENDING {
+                "could not be checked while too many reads are pending".into()
+            } else {
+                format!("was not checked before the {wait_s} s deadline")
+            }
+        };
+        if let (Some(path), Some(probe)) = (work, disk) {
+            match replies.remove(&probe) {
+                Some(Reply::Work(disk)) => seen.work = disk,
+                other => {
+                    let reason = why(&probe, other.is_some());
+                    seen.work_error = Some(format!("the work root {} {reason}", path.display()));
                 }
             }
+        }
+        let mut ids = Vec::new();
+        for named in all {
+            let Named { name, path } = named;
+            let probe = Probe::Volume(path.clone());
+            let Some(Reply::Volume(is)) = replies.get(&probe) else {
+                let reason = why(&probe, replies.contains_key(&probe));
+                let path = path.display();
+                seen.missing
+                    .push(format!("the volume {name}: {path} {reason}"));
+                continue;
+            };
+            // Of two paths on one volume, the first.
+            if !ids.contains(&is.id) {
+                ids.push(is.id.clone());
+                let was = self.last.get(named).filter(|was| was.id == is.id);
+                seen.volumes.push((name.clone(), figures(was, is)));
+            }
+            self.last.insert(named.clone(), is.clone());
         }
         seen
     }
 }
 
-fn ask(machine: Arc<dyn Machine>, path: PathBuf) -> Answer {
+fn ask(machine: Arc<dyn Machine>, probe: Probe) -> Answer {
     let (answer, asked) = oneshot::channel();
     // Not on the runtime's threads: it ends only once each of those has.
-    let look = move || drop(answer.send(machine.volume(&path)));
+    let look = move || {
+        let reply = match probe {
+            Probe::Volume(path) => machine.volume(&path).map_or(Reply::Missing, Reply::Volume),
+            Probe::Work(path) => Reply::Work(machine.work(&path)),
+        };
+        drop(answer.send(reply));
+    };
     if let Err(error) = std::thread::Builder::new()
         .name("volume".into())
         .spawn(look)
@@ -182,6 +239,84 @@ fn figures(was: Option<&Volume>, is: &Volume) -> Figures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_can_pass_before_dispatch_with_slots_free() {
+        // Set the deadline at 5 s, dispatch the named read at 3 s and
+        // reach the work directory at 6 s, regardless of worker scheduling.
+        struct Steps(hgl_ai_kit::ScriptedClock);
+
+        #[async_trait::async_trait]
+        impl Clock for Steps {
+            fn now(&self) -> hgl_ai_kit::Time {
+                let at = self.0.now();
+                self.0.advance(chrono::Duration::seconds(3));
+                at
+            }
+
+            async fn until(&self, time: hgl_ai_kit::Time) {
+                self.0.until(time).await;
+            }
+        }
+
+        let clock = Steps(hgl_ai_kit::ScriptedClock::at_epoch());
+        let machine: Arc<dyn Machine> = Arc::new(super::super::tests::Play::default());
+        let named = [Named {
+            name: "system".into(),
+            path: "/".into(),
+        }];
+        let mut volumes = Volumes::default();
+        let work = Some(Path::new("/work"));
+        let seen = volumes.sample(&named, work, &machine, &clock, 5).await;
+        assert!(volumes.pending.len() < MAX_PENDING);
+        assert_eq!(
+            seen.work_error.as_deref(),
+            Some("the work root /work was not checked before the 5 s deadline")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_paths_wait_for_capacity_until_old_reads_end() {
+        let mut volumes = Volumes::default();
+        let mut held = Vec::new();
+        for n in 0..MAX_PENDING {
+            let (send, recv) = oneshot::channel();
+            volumes
+                .pending
+                .insert(Probe::Volume(format!("/old-{n}").into()), recv);
+            held.push(send);
+        }
+        let clock = hgl_ai_kit::ScriptedClock::at_epoch();
+        let play = Arc::new(super::super::tests::Play::default());
+        play.has("/", "system", 100);
+        let machine: Arc<dyn Machine> = play;
+        let work = Some(Path::new("/work"));
+        let seen = volumes.sample(&[], work, &machine, &clock, 5).await;
+        assert!(seen.work_error.unwrap().contains("too many reads"));
+        assert_eq!(volumes.pending.len(), MAX_PENDING);
+
+        // With only one slot free, both healthy probes must run each time.
+        drop(held.pop());
+        let named = [Named {
+            name: "system".into(),
+            path: "/".into(),
+        }];
+        for _ in 0..2 {
+            let seen = volumes.sample(&named, work, &machine, &clock, 5).await;
+            assert!(seen.missing.is_empty());
+            assert_eq!(seen.volumes[0].1["used_bytes"], 100);
+            assert!(seen.work_error.is_none());
+            assert_eq!(seen.work.disk.unwrap().used, 70);
+            assert_eq!(volumes.pending.len(), MAX_PENDING - 1);
+            clock.advance(chrono::Duration::seconds(30));
+        }
+
+        drop(held);
+        let seen = volumes.sample(&[], work, &machine, &clock, 5).await;
+        assert!(seen.work_error.is_none());
+        assert_eq!(seen.work.disk.unwrap().used, 70);
+        assert!(volumes.pending.is_empty());
+    }
 
     #[test]
     fn a_list_that_is_not_whole_and_valid_is_refused() {
