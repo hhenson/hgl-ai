@@ -438,8 +438,7 @@ fn is_binding_key(name: &str) -> bool {
             .next()
             .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
             && s.len() <= 32
-            && chars
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
     };
     let role_ok = |s: &str| {
         matches!(s, "impl" | "review" | "debug" | "test" | "pin")
@@ -453,9 +452,7 @@ fn is_binding_key(name: &str) -> bool {
     let repo_ok = |s: &str| {
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
         let mut chars = s.chars();
-        chars.next().is_some_and(word)
-            && s.len() <= 100
-            && chars.all(|c| word(c) || c == '.')
+        chars.next().is_some_and(word) && s.len() <= 100 && chars.all(|c| word(c) || c == '.')
     };
 
     if let Some(rest) = name.strip_prefix("control.") {
@@ -814,7 +811,10 @@ mod tests {
         }
 
         let err = install(&login, new).unwrap_err();
-        assert!(err.to_string().contains("incomplete binding update"), "{err}");
+        assert!(
+            err.to_string().contains("incomplete binding update"),
+            "{err}"
+        );
         assert!(login.join(PENDING).is_file());
 
         let login_meta = fs::symlink_metadata(login.join(FILE)).unwrap();
