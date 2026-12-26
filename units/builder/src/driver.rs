@@ -51,6 +51,7 @@ pub struct Meta {
     pub recipe_rev: Option<u64>,
     /// A builder job's start, warm or cold (hgl-ai#1065).
     pub slot: Option<crate::build::SlotUse>,
+    pub slot_reason: Option<String>,
     /// A worktree build (hgl-ai#1321): a snapshot of a role's worktree, no verdict.
     pub worktree: bool,
     pub reoffered_from: Option<String>,
@@ -201,6 +202,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         reused: None,
         builder_job: meta.builder_job,
         slot: meta.slot,
+        slot_reason: meta.slot_reason.clone(),
         worktree: meta.worktree,
         reoffered_from: meta.reoffered_from.clone(),
         queued_ms: meta.queued_ms,

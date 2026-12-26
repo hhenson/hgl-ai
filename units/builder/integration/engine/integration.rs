@@ -1858,6 +1858,7 @@ async fn the_next_build_of_a_checkout_uses_no_settings_or_sources_that_a_step_le
         lane.prepare(&record, &[], &Default::default()).unwrap()
     };
     let first = prepare("20261218-163500-4c2a30");
+    assert_eq!(first.meta.slot, Some(crate::build::SlotUse::Cold));
     let home = Path::new(&first.ws.build).join("cargo-home");
     let left = [
         "config.toml",
@@ -1871,7 +1872,17 @@ async fn the_next_build_of_a_checkout_uses_no_settings_or_sources_that_a_step_le
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "left").unwrap();
     }
+    // The fixture writes the files a step would leave. Record the roots as the
+    // executor would after launching that step.
+    fixture
+        .lane
+        .exec
+        .build_roots()
+        .unwrap()
+        .record(src.parent().unwrap())
+        .unwrap();
     let second = prepare("20261218-163500-4c2a31");
+    assert_eq!(second.meta.slot, Some(crate::build::SlotUse::Warm));
     assert_eq!(second.ws.build, first.ws.build);
     for path in left {
         assert!(!home.join(path).exists(), "{path}");

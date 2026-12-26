@@ -829,6 +829,49 @@ fi
 
 #[cfg(all(test, feature = "integration"))]
 #[test]
+fn truncated_first_cargo_log_survives_a_silent_retry_as_incomplete() {
+    let recipe =
+        Recipe::parse("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='cargo'")
+            .unwrap();
+    let prefix = "ordinary output\n";
+    for (tail, expected, reason) in [
+        ("", StepStatus::Pass, None),
+        (
+            "echo 'test x ... FAILED'",
+            StepStatus::NotRun,
+            Some(INCOMPLETE_OUTPUT),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+if mkdir "$MARK" 2>/dev/null; then
+  printf '%s' '{prefix}'
+  {tail}
+  exit 1
+fi
+exit 0
+"#
+        );
+        let result = packed_suite(root.clone(), &recipe, &script, 1, prefix.len() as u64);
+        assert_eq!(result.status, expected, "{result:?}");
+        assert_eq!(result.exit, Some(0));
+        assert_eq!(result.flaky, expected == StepStatus::Pass);
+        assert_eq!(result.reason.as_deref(), reason);
+        let first = result.first_attempt.unwrap();
+        assert_eq!(first.exit, Some(1));
+        assert_eq!(first.reason.as_deref(), reason);
+        assert_eq!(first.log_bytes, prefix.len() as u64);
+        assert_eq!(
+            std::fs::read_to_string(root.join("suite@first.log")).unwrap(),
+            prefix
+        );
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
 fn a_failed_setup_reports_nothing_from_the_shared_pack() {
     let recipe = Recipe::parse("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='junit'\nartifacts=['report.xml']").unwrap();
     let dir = tempfile::tempdir().unwrap();
