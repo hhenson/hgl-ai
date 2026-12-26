@@ -651,7 +651,173 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
         let seed = step.cxx_cache.as_ref().unwrap().seed.as_deref();
         assert_eq!(seed, Some(landed_main.as_str()));
     }
+    let _ = sink.take();
 
+    // A second passing gate for the already-seeded tree on unchanged main renews
+    // the seed to a new folder, while stale history still refuses rollback.
+    let first_seed = crate::exec::CxxStore::new(lane.path(), "demo", 1 << 20)
+        .select(&history_after)
+        .unwrap()
+        .unwrap();
+    let (renewed, cache_kept) = run_gate(true, None, false, true);
+    assert_eq!(renewed.status, BuildStatus::Pass);
+    assert!(!cache_kept);
+    let log = sink.take();
+    assert!(log.contains("published C++ cache candidate"), "{log}");
+    let second_seed = crate::exec::CxxStore::new(lane.path(), "demo", 1 << 20)
+        .select(&history_after)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_seed.commit, landed_main);
+    assert_ne!(second_seed.path, first_seed.path);
+    assert!(
+        crate::exec::CxxStore::new(lane.path(), "demo", 1 << 20)
+            .select(&history_before)
+            .unwrap()
+            .is_none()
+    );
+    drop((first_seed, second_seed));
+
+    // Pre-store skips (unavailable tool, all cache steps skipped, cold build)
+    // still log why no candidate was published.
+    {
+        let mut unavailable = recipe.clone();
+        unavailable.sources[0].name = "unavailable".into();
+        for step in &mut unavailable.steps {
+            if let Some(c) = &mut step.cxx_cache {
+                c.source = "unavailable".into();
+            }
+        }
+        let mut b = Build::from_recipe(unavailable);
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active: true,
+        });
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        let log = sink.take();
+        assert!(log.contains("skipping C++ cache candidate"), "{log}");
+        assert!(log.contains("ccache unavailable"), "{log}");
+    }
+    {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active: true,
+        });
+        let skipped = crate::selection::StepPlan {
+            omitted: true,
+            ..Default::default()
+        };
+        b.opts.plan = Some(std::collections::BTreeMap::from([
+            ("runtime-plain".into(), skipped),
+            ("sdk-sanitize".into(), skipped),
+        ]));
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        let log = sink.take();
+        assert!(log.contains("skipping C++ cache candidate"), "{log}");
+        assert!(log.contains("no C++ cache steps selected"), "{log}");
+    }
+    {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active: true,
+        });
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        let log = sink.take();
+        assert!(log.contains("skipping C++ cache candidate"), "{log}");
+        assert!(log.contains("cold build"), "{log}");
+    }
+
+    // Deferred publication (`drive_for_pack`): packing failure skips publication
+    // and logs why; only a final Pass publishes.
+    let deferred_lane = tempfile::tempdir().unwrap();
+    std::fs::write(deferred_lane.path().join("history"), &history_before).unwrap();
+    for final_status in [BuildStatus::Fail, BuildStatus::NotRun, BuildStatus::Pass] {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: deferred_lane.path().display().to_string(),
+            active: true,
+        });
+        let path = b.tmp.path().display().to_string();
+        let cache = b.tmp.path().join("ccache");
+        let ws = Workspace {
+            src: path.clone(),
+            build: path.clone(),
+            job: Some(path.clone()),
+            tmp: path,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let meta = Meta {
+            builder_job: true,
+            head: Some("a".repeat(40)),
+            ..Default::default()
+        };
+        let stats_body = clean_stats.clone();
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name != "post-check" {
+                let shard = cache.join("0");
+                std::fs::create_dir_all(&shard).unwrap();
+                std::fs::write(shard.join("stats"), &stats_body).unwrap();
+                std::fs::write(cache.join("object"), "packed").unwrap();
+            }
+            pass()
+        });
+        let cancel = Cancel::default();
+        let (driven, pending) =
+            super::drive_for_pack(&ex, &ws, &b.recipe, &meta, &b.opts, &cancel, &mut |_| {});
+        assert_eq!(driven.summary.status, BuildStatus::Pass);
+        let pending = pending.expect("deferred candidate");
+        // Not indexed before packing finishes.
+        assert!(cache.exists());
+        assert!(
+            crate::exec::CxxStore::new(deferred_lane.path(), "demo", 1 << 20)
+                .select(&history_after)
+                .unwrap()
+                .is_none()
+        );
+        pending.finish(&ws, final_status, &cancel);
+        let log = sink.take();
+        if final_status == BuildStatus::Pass {
+            assert!(!cache.exists());
+            assert!(log.contains("published C++ cache candidate"), "{log}");
+            let seed = crate::exec::CxxStore::new(deferred_lane.path(), "demo", 1 << 20)
+                .select(&history_after)
+                .unwrap();
+            assert!(seed.is_some());
+        } else {
+            assert!(cache.exists());
+            assert!(log.contains("skipping C++ cache candidate"), "{log}");
+            assert!(log.contains("packing did not pass"), "{log}");
+            assert!(
+                crate::exec::CxxStore::new(deferred_lane.path(), "demo", 1 << 20)
+                    .select(&history_after)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    crate::exec::CxxStore::new(deferred_lane.path(), "demo", 0)
+        .select(&history_after)
+        .unwrap();
     crate::exec::CxxStore::new(lane.path(), "demo", 0)
         .select(&history_after)
         .unwrap();

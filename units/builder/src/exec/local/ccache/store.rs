@@ -269,16 +269,6 @@ impl CxxStore {
             if crate::check_head(commit).is_err() || crate::check_head(tree).is_err() {
                 return Ok(None);
             }
-            if let Some(i) = current
-                && records[i].main.as_deref() == Some(commit)
-            {
-                if records[i].tree != tree {
-                    return Ok(None);
-                }
-                chosen.get_or_insert((i, commit));
-                found_current = true;
-                break;
-            }
             if chosen.is_none()
                 && let Some(i) = records
                     .iter()
@@ -288,6 +278,16 @@ impl CxxStore {
                 if current.is_none() {
                     break;
                 }
+            }
+            if let Some(i) = current
+                && records[i].main.as_deref() == Some(commit)
+            {
+                if records[i].tree != tree {
+                    return Ok(None);
+                }
+                chosen.get_or_insert((i, commit));
+                found_current = true;
+                break;
             }
         }
         if let Some(i) = current {

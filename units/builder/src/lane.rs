@@ -1057,7 +1057,7 @@ impl Lane {
         } else if matches!(purpose, "artifact" | "release") {
             head.to_owned()
         } else {
-            fetched_main
+            fetched_main.clone()
         };
         let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
@@ -1133,6 +1133,13 @@ impl Lane {
         if proof {
             self.pins_landed(&ws, &pins, cancel)?;
         }
+        let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
+        let current_recipe = eligible
+            && pins.is_empty()
+            && (main == fetched_main || {
+                let latest = self.landed_recipe(&ws.src, repo, unit, &fetched_main, false);
+                latest.is_ok_and(|active| active == recipe)
+            });
         let platform = self.exec.platform();
         let decisions: Vec<_> = recipe
             .left_out
@@ -1263,7 +1270,13 @@ impl Lane {
             without.is_none_or(|n| n == "pack" || recipe.steps.iter().any(|s| s.name == n)),
             "unknown omitted step"
         );
-        let cxx_active = cxx_active(purpose, !pins.is_empty(), without, only.as_deref());
+        let cxx_active = cxx_active(
+            purpose,
+            !pins.is_empty(),
+            current_recipe,
+            without,
+            only.as_deref(),
+        );
         let opts = Options {
             left_out,
             without: without.map(str::to_owned),
@@ -1381,7 +1394,7 @@ impl Lane {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
         };
-        let driven = driver::drive(
+        let (driven, cxx_candidate) = driver::drive_for_pack(
             self.exec.as_ref(),
             &job.ws,
             &job.recipe,
@@ -1462,6 +1475,9 @@ impl Lane {
             if adds {
                 progress(&running(&summary));
             }
+        }
+        if let Some(candidate) = cxx_candidate {
+            candidate.finish(&job.ws, summary.status, cancel);
         }
         self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
@@ -1562,19 +1578,22 @@ impl Lane {
     }
 }
 
-/// Whether a build runs the unmodified active recipe and may contribute a C++
-/// cache candidate (hgl-ai#5707). Proofs (`gate`, `ready`) and main builds
-/// (`artifact`, `release`) run main's landed recipe; `iterate` and `custom` run
-/// the checkout's own recipe. Moved `[[git]]` pins, omitted steps (`without`),
-/// or explicit step subsets (`only`) alter what runs and disqualify publication.
+/// Whether a build runs the unmodified active recipe of current `main` and may
+/// contribute a C++ cache candidate (hgl-ai#5707). Proofs (`gate`, `ready`) and
+/// main builds (`artifact`, `release`) run main's landed recipe; `iterate` and
+/// `custom` run the checkout's own recipe. Moved `[[git]]` pins, a recipe that
+/// differs from fetched `origin/main`, omitted steps (`without`), or explicit
+/// step subsets (`only`) disqualify publication.
 pub(crate) fn cxx_active(
     purpose: &str,
     pins_moved: bool,
+    current_recipe: bool,
     without: Option<&str>,
     only: Option<&[String]>,
 ) -> bool {
     matches!(purpose, "artifact" | "release" | "gate" | "ready")
         && !pins_moved
+        && current_recipe
         && without.is_none()
         && only.is_none()
 }
@@ -1587,14 +1606,16 @@ mod tests {
     fn only_unmodified_active_recipe_builds_can_publish_cxx_candidates() {
         let omitted = Some("runtime-plain");
         let one = [String::from("runtime-plain")];
-        for purpose in ["artifact", "release", "gate", "ready"] {
-            assert!(cxx_active(purpose, false, None, None), "{purpose}");
-            assert!(!cxx_active(purpose, true, None, None), "{purpose}");
-            assert!(!cxx_active(purpose, false, omitted, None), "{purpose}");
-            assert!(!cxx_active(purpose, false, None, Some(&one)), "{purpose}");
+        let subset = Some(&one[..]);
+        for p in ["artifact", "release", "gate", "ready"] {
+            assert!(cxx_active(p, false, true, None, None), "{p}");
+            assert!(!cxx_active(p, true, true, None, None), "{p}");
+            assert!(!cxx_active(p, false, false, None, None), "{p}");
+            assert!(!cxx_active(p, false, true, omitted, None), "{p}");
+            assert!(!cxx_active(p, false, true, None, subset), "{p}");
         }
-        for purpose in ["iterate", "custom"] {
-            assert!(!cxx_active(purpose, false, None, None), "{purpose}");
+        for p in ["iterate", "custom"] {
+            assert!(!cxx_active(p, false, true, None, None), "{p}");
         }
     }
 }
