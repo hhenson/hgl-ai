@@ -486,6 +486,8 @@ struct H {
     /// First, so that it goes while the directory is there.
     _reasons: Reasons,
     _dir: tempfile::TempDir,
+    /// The trees in use, held until the test ends.
+    trees: Vec<std::sync::Arc<scope::Shared>>,
     p: Player,
     roles: CommandPlayer,
     opts: Options,
@@ -503,7 +505,8 @@ impl H {
     async fn new(holds: Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // One identity for each service. The tests of the change to the hosts' cut over.
-        let single = scope::scoped(&contracts(), dir.path().join("single"), false);
+        let shared = scope::shared(&contracts(), false);
+        let single = shared.path();
         let mut p = Player::new(std::slice::from_ref(&single)).unwrap();
         p.limit_reads(&unit());
         p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules(holds));
@@ -530,6 +533,7 @@ impl H {
         Self {
             _reasons: reasons,
             _dir: dir,
+            trees: vec![shared],
             p,
             roles,
             opts,
@@ -765,6 +769,7 @@ async fn a_stopped_answer_holds_in_its_boot_after_the_clock_was_set() {
 /// The id tells the boot. Where the stored answer or the host has none, the time does.
 #[tokio::test(start_paused = true)]
 async fn a_stored_answer_is_matched_by_id_and_without_one_by_time() {
+    let _tree = scope::shared(&contracts(), false);
     for (stored, own, same_time, state) in [
         (Some(BOOT_ID), Some(BOOT_ID), false, "stopped"),
         (Some("boot-before"), Some(BOOT_ID), true, "idle"),
@@ -797,6 +802,7 @@ async fn a_stored_answer_is_matched_by_id_and_without_one_by_time() {
 /// that boot's id.
 #[tokio::test(start_paused = true)]
 async fn an_answer_does_not_keep_the_id_of_the_boot_before() {
+    let _tree = scope::shared(&contracts(), false);
     for own in [Some(BOOT_ID), None] {
         let mut h = H::new(json!([restart()])).await;
         let body = json!({"hold":7,"host":PLAYED_HOST,"boot":"20250101T000000Z",
@@ -860,6 +866,7 @@ async fn a_drain_record_that_cannot_be_read_is_kept_and_written_again() {
 /// again, and no turn starts. One of the boot before stops nothing.
 #[tokio::test(start_paused = true)]
 async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
+    let _tree = scope::shared(&contracts(), false);
     // Each has a row that JSON reads: an answer with no boot, and one still to give
     // that names no host.
     let bad = [
@@ -1050,6 +1057,7 @@ async fn an_ending_note_waits_and_keeps_its_place() {
 
 #[tokio::test(start_paused = true)]
 async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
+    let _tree = scope::shared(&contracts(), false);
     for count in [1, 3, 20] {
         let mut h = H::new(json!([])).await;
         let mut config = rules(json!([]));
@@ -2137,6 +2145,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn an_end_decided_or_published_as_v2_is_not_published_again_as_v3_after_a_restart() {
+    let _tree = scope::shared(&contracts(), false);
     for prior in [None, Some(2), Some(3)] {
         let mut h = H::new(json!([])).await;
         let bridge = h.p.connect(&h.p.identity("bridge"));

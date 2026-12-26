@@ -49,6 +49,11 @@ pub(super) async fn read_again(p: &Player, ctx: &Ctx, login: &str) {
 /// As the bridge states it: the turn `ended`, and only a failed one has an
 /// `ending`.
 pub(super) fn on_quota(m: &mut Message, account: &str) {
+    // The reviewer runs on host-b. The example turn is on host-a.
+    if account == "codex-b" {
+        m.env.sender = "bridge.host-b".into();
+        m.body["host"] = json!("host-b");
+    }
     let b = &mut m.body;
     b["phase"] = json!("ended");
     b["outcome"] = json!("quota");
@@ -336,6 +341,49 @@ async fn an_implementor_that_ran_out_goes_on_under_the_next_account() {
     assert!(told(&p).is_empty());
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_moved_login_needs_a_new_binding_before_the_repeated_note() {
+    let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["claude-a"]["host"] = json!("host-b");
+    })
+    .await;
+    // The new account is less used than claude-b. The old reading stays on A.
+    let (_, mut new) = reading(&ctx, "claude-a").await;
+    new["host"] = json!("host-b");
+    new["account"] = json!("00000000000f");
+    new["observed_at"] = json!(ENDED);
+    new["collected_at"] = json!(ENDED);
+    new["buckets"] = json!([{"scope":"all","window":"5h","used_pct":10}]);
+    p.connect("usage")
+        .doc_create("doc.usage.account.claude.00000000000f", new)
+        .await
+        .unwrap();
+
+    let answering = p.answer_requests(&unit).await;
+    let end = author_ran_out(&p);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        let mut sent =
+            sent.filter(|m| matches!(m.env.kind.as_str(), "req.bridge.bind" | "note.assign"));
+        let bind = sent.next().unwrap();
+        assert_eq!(bind.env.kind, "req.bridge.bind");
+        assert_eq!(bind.body["host"], "host-b");
+        assert_eq!(bind.body["account"], "claude-a");
+        assert_eq!(bind.body["number"], 2);
+        let note = sent.next().unwrap();
+        assert_eq!(note.env.kind, "note.assign");
+        assert_eq!(
+            note.env.about.unwrap().step.as_deref(),
+            bind.body["step"].as_str()
+        );
+        assert!(sent.next().is_none());
+    }
+    assert_eq!(waiting(&ctx).await, 0);
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
