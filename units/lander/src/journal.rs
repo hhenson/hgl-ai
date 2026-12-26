@@ -242,7 +242,7 @@ impl Dropped {
 
     /// Whether it lacks nothing of what a `set-aside` answered.
     fn is_whole(&self) -> bool {
-        self.aside.as_ref().is_none_or(decides)
+        self.says() != 1
     }
 
     /// The drop of a whole ask that this is, also where the answer to it does not read.
@@ -253,11 +253,7 @@ impl Dropped {
 
     /// How much it says of what a `set-aside` answered: nothing, a part, or all.
     fn says(&self) -> u8 {
-        match &self.aside {
-            None => 0,
-            Some(aside) if !decides(aside) => 1,
-            Some(_) => 2,
-        }
+        self.aside.as_ref().map_or(0, says)
     }
 
     /// What this row makes of the document that it moves to. Only of the same ask can one be
@@ -265,10 +261,10 @@ impl Dropped {
     fn beside(&self, old: &Value, repo: &str) -> Beside {
         let Some(known) = Self::known(old, repo, &self.by) else {
             let mut new = self.clone();
-            // The ask is damaged there, and the answer can be all the same.
-            if self.says() < 2
-                && old["by"] == self.by
-                && decides(&old["aside"])
+            // The ask is damaged there. The answer can be all the same, and a part of one
+            // still shows that this was a `set-aside`.
+            if old["by"] == self.by
+                && says(&old["aside"]) > self.says()
                 && !names_another(&old["ask"], &self.ask)
             {
                 new.aside = Some(old["aside"].clone());
@@ -288,6 +284,58 @@ impl Dropped {
         }
     }
 
+    /// With what another record of the same override says. An error: that is of another ask, or
+    /// decided something else.
+    fn with(mut self, other: &Value, repo: &str) -> Result<Self, String> {
+        let conflict = || format!("another record of {} says something else", self.by);
+        let more = match Self::known(other, repo, &self.by) {
+            Some(known) => match known.beside(&json!(self), repo) {
+                Beside::Enough => false,
+                Beside::Other => return Err(conflict()),
+                Beside::Less(_) => true,
+            },
+            None => {
+                let more = other["by"] == self.by && says(&other["aside"]) > self.says();
+                if more && names_another(&other["ask"], &self.ask) {
+                    return Err(conflict());
+                }
+                more
+            }
+        };
+        if more {
+            self.aside = Some(other["aside"].clone());
+        }
+        Ok(self)
+    }
+
+    /// The answer, with what was kept beside the document of this override: a `queue-renew`
+    /// keeps a row there that says something else. Where that is not settled, the override
+    /// waits.
+    async fn settled(mut self, hub: &dyn Hub, repo: &str) -> Result<Self> {
+        let key = Self::key(repo, &self.by)?;
+        for name in hub.doc_keys(&unread::kept_under(&key)?).await? {
+            let copy = match hub.doc_get(&name).await {
+                Ok(None) => continue,
+                Ok(Some(doc)) => Some(doc.value).filter(|v| unread::is_kept(&name, &key, v)),
+                Err(HubError::Invalid(_)) => None,
+                Err(e) => return Err(e.into()),
+            };
+            match copy {
+                Some(copy) => {
+                    let with = self.with(&copy, repo);
+                    self = with.map_err(|why| UnreadDrop(format!("{key}: {why}: {name}")))?;
+                }
+                // It can have had the answer.
+                None if self.says() < 2 => {
+                    return Err(UnreadDrop(format!("{name} cannot be read")).into());
+                }
+                None => {}
+            }
+        }
+        let read = Self::read(&json!(self), repo, &self.by);
+        Ok(read.map_err(|why| UnreadDrop(format!("{key} {why}")))?)
+    }
+
     /// One that has left the dispatch document.
     async fn archived(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Self>> {
         let key = Self::key(repo, by)?;
@@ -297,6 +345,9 @@ impl Dropped {
             Err(HubError::Invalid(why)) => return Err(UnreadDrop(why).into()),
             Err(e) => return Err(e.into()),
         };
+        if let Some(known) = Self::known(&doc.value, repo, by) {
+            return Ok(Some(known.settled(hub, repo).await?));
+        }
         let read = Self::read(&doc.value, repo, by);
         Ok(Some(
             read.map_err(|why| UnreadDrop(format!("{key} {why}")))?,
@@ -332,6 +383,15 @@ impl Dropped {
         let (ask, action) = self.answer(queue);
         let after = left(&ask, action);
         (ask, after)
+    }
+}
+
+/// How much this says of what a `set-aside` answered: nothing, a part, or all.
+fn says(aside: &Value) -> u8 {
+    match aside {
+        Value::Null => 0,
+        aside if !decides(aside) => 1,
+        _ => 2,
     }
 }
 
@@ -580,7 +640,7 @@ impl Kept {
 
     /// What this override dropped. An older drop has a document of its own,
     /// written before it left this one. Where the row has no answer of a `set-aside`, that
-    /// document can have it: this is what the next save would leave there.
+    /// document can have it, or a value that was kept beside that.
     async fn dropped(&self, hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Dropped>> {
         let Some(row) = self.drops.iter().find(|d| d.by == by) else {
             return Dropped::archived(hub, repo, by).await;
@@ -588,23 +648,18 @@ impl Kept {
         if row.says() == 2 {
             return Ok(Some(row.clone()));
         }
-        let old = match hub.doc_get(&Dropped::key(repo, by)?).await {
-            Ok(old) => old.map(|old| old.value),
+        let key = Dropped::key(repo, by)?;
+        let mut row = row.clone();
+        match hub.doc_get(&key).await {
+            Ok(None) => {}
+            Ok(Some(old)) => {
+                let with = row.with(&old.value, repo);
+                row = with.map_err(|why| UnreadDrop(format!("{key}: {why}")))?;
+            }
             Err(HubError::Invalid(why)) => return Err(UnreadDrop(why).into()),
             Err(e) => return Err(e.into()),
-        };
-        let left = match old {
-            None => json!(row),
-            Some(old) => match row.beside(&old, repo) {
-                Beside::Enough => old,
-                Beside::Less(new) => new,
-                Beside::Other => json!(row),
-            },
-        };
-        let read = Dropped::read(&left, repo, by);
-        Ok(Some(read.map_err(|why| {
-            UnreadDrop(format!("the saved drop of {by} {why}"))
-        })?))
+        }
+        Ok(Some(row.settled(hub, repo).await?))
     }
 }
 

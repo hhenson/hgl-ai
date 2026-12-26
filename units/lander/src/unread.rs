@@ -32,6 +32,12 @@ pub(crate) fn is_kept(key: &str, name: &str, value: &Value) -> bool {
     kept_name(name, value).is_ok_and(|first| (0..=SPARES).any(|n| spare(&first, n) == key))
 }
 
+/// What the name of each value begins with that [keep] has of the own document `name`.
+pub(crate) fn kept_under(name: &str) -> Result<String> {
+    let of = name.strip_prefix(OWN).context("not an own document")?;
+    Ok(format!("{KEPT}{of}."))
+}
+
 fn spare(first: &str, n: usize) -> String {
     match n {
         0 => first.to_owned(),
@@ -40,9 +46,8 @@ fn spare(first: &str, n: usize) -> String {
 }
 
 fn kept_name(name: &str, value: &Value) -> Result<String> {
-    let of = name.strip_prefix(OWN).context("not an own document")?;
     let digest = format!("{:x}", Sha256::digest(value.to_string()));
-    Ok(format!("{KEPT}{of}.{}", &digest[..16]))
+    Ok(format!("{}{}", kept_under(name)?, &digest[..16]))
 }
 
 /// [keep] of a value that was to be in the own document of this name.

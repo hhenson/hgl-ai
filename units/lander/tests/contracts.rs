@@ -1564,9 +1564,11 @@ async fn a_set_aside_keeps_its_answer_in_the_document_that_it_moves_to() -> anyh
         (&undone, &whole, &same, true),
         (&none, &whole, &damaged, true),
         (&none, &undone, &same, false),
+        (&none, &undone, &damaged, false),
         (&undone, &none, &same, false),
         (&whole, &none, &another, true),
         (&whole, &undone, &another, true),
+        (&none, &whole, &another, false),
     ] {
         let case = format!("{row:?} {saved:?} {part}");
         let mut old = Queue::new("hgl-ai")?;

@@ -949,11 +949,13 @@ impl Sorter<'_> {
                     }
                     Beside::Other => {}
                 },
-                // One that lacks the decision gives a wrong answer or none, so it gets that,
+                // One that says less gives a wrong answer or none, so it gets the row's,
                 // unless what still reads of the row is of another ask.
-                (Some(old), None) if decides(&row["aside"]) => {
+                (Some(old), None) => {
                     let drop = Dropped::known(&old.value, self.repo, by);
-                    let less = |d: &Dropped| d.says() < 2 && !names_another(&row["ask"], &d.ask);
+                    let less = |d: &Dropped| {
+                        says(&row["aside"]) > d.says() && !names_another(&row["ask"], &d.ask)
+                    };
                     if let Some(mut drop) = drop.filter(less) {
                         drop.aside = Some(row["aside"].clone());
                         unread::mend(hub, self.r.mended, &old, Some(json!(drop)), how).await?;

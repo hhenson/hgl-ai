@@ -7,6 +7,7 @@ use super::skip::shown;
 use super::unread::{rebuilt, spoil};
 use super::*;
 use hgl_ai_kit::LockRecord;
+use hgl_ai_lander::journal::UnreadDrop;
 use std::pin::Pin;
 
 mod owed;
@@ -1088,6 +1089,24 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
             assert_eq!(spare.value, copied, "{case}");
             assert_eq!(own.doc_get(&copy).await?.unwrap().value, 7);
         }
+        // The override has its own answer, or waits where the ask does not read or the document
+        // is of another one.
+        let waits = with == "other" || ["revision", "row", "thin"].contains(&left);
+        let answered = async || -> Result<()> {
+            let read = Journal::dropped(own.as_ref(), "demo", "aside").await;
+            if waits {
+                let e = read.unwrap_err();
+                assert!(e.is::<UnreadDrop>(), "{case}: {e:#}");
+            } else {
+                let (ask, after) = read?.unwrap();
+                assert_eq!(
+                    (json!(ask), &after),
+                    (sound["ask"].clone(), &sound["aside"])
+                );
+            }
+            Ok(())
+        };
+        answered().await?;
         // The decision outlives the renewal, also where the new queue loses its rows.
         fleet.clock.advance(seconds(600));
         let (at, _) = edit(&fleet, |value| {
@@ -1100,6 +1119,7 @@ async fn an_older_landing_that_is_not_stated_is_not_that_of_a_lost_attempt() -> 
         assert!(stated(&hub, LANDED).is_empty(), "{case}");
         assert!(refused(&hub).is_empty(), "{case}");
         running.stop().await?;
+        answered().await?;
     }
     Ok(())
 }
