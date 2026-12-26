@@ -2238,7 +2238,7 @@ fn only_audited_comparisons_follow_the_bases_tree() {
 
 #[test]
 fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
-    use hgl_ai_proto::build::{Platform, Trigger};
+    use hgl_ai_proto::build::Platform;
     let recipe = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
     let group = |name| {
         step_of(&recipe, name)
@@ -2292,23 +2292,6 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
         assert_eq!(group("test-schedule"), group("git-fixtures-integration"));
         assert_eq!(group("release-profile-override-integration"), "checks");
         let plan = recipe.plan(platform, None).unwrap();
-        let pr = Trigger::PullRequest {
-            base: None,
-            full: true,
-        };
-        for (trigger, expected) in [
-            (pr, false),
-            (Trigger::Full, false),
-            (Trigger::Nightly, true),
-            (Trigger::ReleaseTag, true),
-        ] {
-            assert_eq!(
-                plan.iter()
-                    .any(|s| s.name == "test-schedule" && s.trigger_skip(&trigger).is_none()),
-                expected,
-                "test-schedule on {platform} for {trigger:?}"
-            );
-        }
         assert!(
             plan.iter()
                 .take_while(|s| s.parallel_safe)
@@ -2365,6 +2348,55 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
                 run.contains("CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target"),
                 name == "build_cli"
             );
+        }
+    }
+}
+
+#[test]
+fn hgl_ai_v2_integration_steps_run_on_nightly_release_and_request() {
+    use hgl_ai_build_client::selection::plan_by;
+    use hgl_ai_proto::build::{Platform, StepSelection, Trigger};
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
+    let pr = Trigger::PullRequest {
+        base: None,
+        full: true,
+    };
+    let ordinary = [
+        "test",
+        "clippy",
+        "web",
+        "fmt",
+        "deployment-literals",
+        "structure",
+        "test-time",
+        "test-sleeps",
+        "timer-loops",
+        "release-profile-override-integration",
+    ];
+    for platform in [Platform::Linux, Platform::Macos] {
+        let plan = recipe.plan(platform, None).unwrap();
+        let v2_tests: Vec<_> = plan
+            .into_iter()
+            .filter(|step| {
+                !step.name.starts_with("v3") && step.name != "package-x86_64-unknown-linux-musl"
+            })
+            .collect();
+        for trigger in [&pr, &Trigger::Full, &Trigger::WorkflowDispatch] {
+            let selected: Vec<_> = plan_by(v2_tests.clone(), trigger, |_| StepSelection::Matched)
+                .into_iter()
+                .filter(|(_, plan)| !plan.is_skipped())
+                .map(|(step, _)| step.name.as_str())
+                .collect();
+            assert_eq!(selected, ordinary, "{platform:?} on {trigger:?}");
+        }
+        for trigger in [Trigger::Nightly, Trigger::ReleaseTag, Trigger::Manual] {
+            for (step, plan) in plan_by(v2_tests.clone(), &trigger, |_| StepSelection::Unrelated) {
+                assert!(
+                    !plan.is_skipped(),
+                    "{} on {platform:?} for {trigger:?}",
+                    step.name
+                );
+            }
         }
     }
 }
@@ -3006,36 +3038,6 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let r =
         Recipe::parse(&std::fs::read_to_string(dir.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
-    let linux_plan = r.plan(Platform::Linux, None).unwrap();
-    assert_eq!(
-        linux_plan.len(),
-        81,
-        "81 Linux steps in recipes/hgl-ai.toml"
-    );
-    let pr_applicable: Vec<_> = linux_plan
-        .iter()
-        .filter(|step| {
-            step.on
-                .as_ref()
-                .is_none_or(|on| on.contains(&StepTrigger::PullRequest))
-        })
-        .collect();
-    assert_eq!(
-        pr_applicable.len(),
-        74,
-        "74 applicable Linux steps for PR builds (excluding musl, test-schedule and v3's integration steps)"
-    );
-    for name in [
-        "release-back-credentials",
-        "git-fixtures-integration",
-        "process-fixtures-integration",
-        "server-install-pty-integration",
-    ] {
-        assert!(
-            pr_applicable.iter().any(|step| step.name == name),
-            "missing {name} in the Linux PR plan"
-        );
-    }
     let s = step_of(&r, "package-x86_64-unknown-linux-musl");
     assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));
     assert_eq!(
