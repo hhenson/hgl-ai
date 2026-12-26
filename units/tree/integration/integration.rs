@@ -20,6 +20,8 @@ mod life;
 mod recover;
 #[path = "live/submodules.rs"]
 mod submodules;
+#[path = "live/train.rs"]
+mod train;
 #[path = "live/ways.rs"]
 mod ways;
 
@@ -701,8 +703,7 @@ fn make_and_gate_merge_only_full_commits_for_builds() {
     let mut gate = f.gate();
     gate["merge"]["base"] = "main".into();
     f.err(&["copy"], gate, "bad-request");
-    // Only a replay checks ancestry on main. A builder pinning a gate
-    // supplies the two commits itself.
+    // An ordinary pushed gate head still permits a base off main.
     let mut gate = f.gate();
     gate["merge"] = json!({"head":f.base,"base":f.head});
     f.ok(&["copy"], gate);
@@ -1992,11 +1993,12 @@ fn a_base_that_only_the_clone_has_is_refused() {
     assert_eq!(f.head(&worker), f.head);
 }
 
-/// Only the base of a gate: its head needs a branch, and a replay a base on `main`.
+/// An arbitrary served id is neither a staged gate head nor a replay base.
 #[test]
 fn a_served_commit_is_no_head_and_no_replay_base() {
     let f = Fixture::new();
     let base = staged(&f);
+    drop_staged(&f, &base);
     let mut gate = f.gate();
     gate["merge"] = json!({"head":base,"base":f.base});
     f.err(&["copy"], gate, "not-clean");

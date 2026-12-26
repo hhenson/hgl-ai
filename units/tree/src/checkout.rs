@@ -396,11 +396,14 @@ impl Trees {
             }
             let head = self.clean_head(&place.dir, &place.repo)?;
             let src = place.dir.join("src");
-            let (_, tips) = self.pushed_heads(&src, &place.repo, "")?;
-            if !self.partial_pushed(&src, &place.repo, &head, &tips)? {
-                return Err(TreeError::BranchBlocked(
-                    "unpushed HEAD in partial tree".into(),
-                ));
+            // Only the primary can have saved a train tip before task.json.
+            if place.suffix.is_some() || !place.kept_head(&head) {
+                let (_, tips) = self.pushed_heads(&src, &place.repo, "")?;
+                if !self.partial_pushed(&src, &place.repo, &head, &tips)? {
+                    return Err(TreeError::BranchBlocked(
+                        "unpushed HEAD in partial tree".into(),
+                    ));
+                }
             }
             self.keep_submodule_work(&src)?;
         }
@@ -733,10 +736,22 @@ impl Trees {
         let replay = ask.merge.is_some() && matches!(p.suffix, Some("test" | "debug"));
         let (main, tips) =
             self.pushed_heads(&clone, &task.repo, if replay { "main" } else { "" })?;
-        self.prove_pushed(&clone, head, &tips, "requested head is not pushed")?;
+        // Validation permits only a builder to merge in the primary or gate
+        // place. A replay or an `at` always needs a branch, even on reuse.
+        let gate = ask.merge.is_some()
+            && !replay
+            && ask.from_build.is_none()
+            && matches!(ask.purpose.as_deref(), None | Some("gate"));
+        let staged =
+            gate && !(self.commit_object(&clone, head)? && self.is_pushed(&clone, head, &tips)?);
+        if staged {
+            self.take_staged_head(&clone, &task.repo, head, base)?;
+        } else if !gate {
+            self.prove_pushed(&clone, head, &tips, "requested head is not pushed")?;
+        }
         if replay {
             self.prove_pushed(&clone, base, &[main], "gate replay base is not on main")?;
-        } else if base != head
+        } else if !staged && base != head
             // Every tip is in the clone now, and so is what a branch holds.
             && !(self.has_commit(&clone, base)? && self.is_pushed(&clone, base, &tips)?)
         {
@@ -804,6 +819,7 @@ impl Trees {
                     head,
                     base: Some(base),
                     stamp: None,
+                    staged: staged.then_some(p),
                 },
             )?;
             if !f.conflicts.is_empty() {
@@ -820,7 +836,8 @@ impl Trees {
             // The branch can go before the user frees the tree, when its pull
             // request closes (hgl-ai#2634). A hook may have changed the merge:
             // keep only a pushed commit or the exact merge of the named commits.
-            if p.suffix != Some("gate")
+            if !staged
+                && p.suffix != Some("gate")
                 && self.start_pushed(&dir.join("src"), &f, &f.start, &tips)?
             {
                 p.keep_head(&f.start)?;
@@ -832,7 +849,28 @@ impl Trees {
             let _ = self.remove_dir(dir);
             let _ = self.git.output(&clone, ["worktree", "prune"]);
         }
-        result
+        let file = result?;
+        // A hook can move HEAD or change the index. Leave such work for
+        // inspection. The submodules themselves are filled after checkout.
+        if staged
+            && (file.start != *head
+                || !self.git.check(
+                    &dir.join("src"),
+                    [
+                        "--no-replace-objects",
+                        "diff-index",
+                        "--cached",
+                        "--quiet",
+                        head,
+                        "--",
+                    ],
+                )?)
+        {
+            return Err(TreeError::BranchBlocked(
+                "checkout moved from the staged head".into(),
+            ));
+        }
+        Ok(file)
     }
 
     fn main_tree(&self, p: &Place, at: Option<&str>, reused: bool) -> Result<()> {
