@@ -1,13 +1,13 @@
 #![cfg(feature = "integration")]
-#[path = "integration/backup.rs"]
+#[path = "live/backup.rs"]
 mod backup;
-#[path = "integration/forge.rs"]
+#[path = "live/forge.rs"]
 mod forge;
 #[cfg(target_os = "linux")]
-#[path = "integration/kept.rs"]
+#[path = "live/kept.rs"]
 mod kept;
 #[cfg(target_os = "linux")]
-#[path = "integration/pairs.rs"]
+#[path = "live/pairs.rs"]
 mod pairs;
 use hgl_ai_kit::{hub::cred::Credential, testing::hub_process::OwnedDir};
 use serde_json::Value;
@@ -199,7 +199,7 @@ impl Fixture {
                 .unwrap();
             write(
                 &units.join("hgl-v3-bridge.service"),
-                include_str!("bridge.service"),
+                include_str!("../tests/bridge.service"),
             );
             write(
                 &file,
@@ -805,7 +805,7 @@ cat "$root/$VERSION/tree/unit.toml"
         write(
             &f.home
                 .join(format!(".config/systemd/user/hgl-v3-{app}.service")),
-            &include_str!("bridge.service")
+            &include_str!("../tests/bridge.service")
                 .replace(
                     "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n",
                     "",
