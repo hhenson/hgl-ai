@@ -374,19 +374,29 @@ impl CxxStore {
             }
         };
         index.records.push(Record {
-            id,
+            id: id.clone(),
             repo: self.repo.clone(),
             tree: tree.into(),
             bytes,
             main: None,
         });
         self.save(&mut index.records)?;
-        tracing::info!(
-            repo = %self.repo,
-            %tree,
-            bytes,
-            "published C++ cache candidate"
-        );
+        if index.records.iter().any(|r| r.id == id) {
+            tracing::info!(
+                repo = %self.repo,
+                %tree,
+                bytes,
+                "published C++ cache candidate"
+            );
+        } else {
+            tracing::warn!(
+                repo = %self.repo,
+                %tree,
+                bytes,
+                reason = "C++ cache evicted on publication",
+                "skipping C++ cache candidate"
+            );
+        }
         Ok(())
     }
 }

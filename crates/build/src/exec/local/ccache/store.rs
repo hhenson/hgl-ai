@@ -310,17 +310,18 @@ impl CxxStore {
         }))
     }
 
+    /// Return the reason if collection skipped or evicted this candidate.
     pub(crate) fn publish(
         mut self,
         ws: &Workspace,
         tree: &str,
         tracked_profiles: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<&'static str>> {
         self.seed.take();
         let build = artifact_directory(ws, Path::new(&ws.build))?;
         let mut index = self.index()?;
         if index.collection_blocked {
-            return Ok(());
+            return Ok(Some("unreclaimed C++ cache entry"));
         }
         // A surviving macOS descendant can retain a pathname grant after
         // the reader lock is gone. Never derive a new path from index state.
@@ -353,17 +354,19 @@ impl CxxStore {
             Ok(bytes) if bytes <= self.limit => bytes,
             other => {
                 discard_unindexed(&path);
-                return other.map(|_| ());
+                return other.map(|_| Some("C++ cache exceeds store limit"));
             }
         };
         index.records.push(Record {
-            id,
+            id: id.clone(),
             repo: self.repo.clone(),
             tree: tree.into(),
             bytes,
             main: None,
         });
-        self.save(&mut index.records)
+        self.save(&mut index.records)?;
+        Ok((!index.records.iter().any(|r| r.id == id))
+            .then_some("C++ cache evicted on publication"))
     }
 }
 
