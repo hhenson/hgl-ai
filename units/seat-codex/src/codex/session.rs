@@ -1,6 +1,6 @@
 //! A binding is one CODEX_HOME. Codex stores its rollout under sessions/YYYY/MM/DD.
-//! Its auth.json links only to this login's file. A tag maps the model-level
-//! session name to the current thread id, including after import.
+//! Its auth.json is a private copy of this login's file (never a symlink). A tag maps
+//! the model-level session name to the current thread id, including after import.
 //!
 //! Of a forgotten binding the rollouts alone are kept for a time (hgl-ai#4125), apart from
 //! the bindings, so that a person can read them and no run continues them.
@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, symlink};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -78,15 +78,23 @@ pub fn id_ok(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn checked_binding_dir(login: &Path, b: &Binding) -> io::Result<PathBuf> {
+    let dir = binding_dir(login, b);
+    for path in [login.join("sessions"), dir.clone()] {
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("invalid session directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(dir)
+}
+
 // Never let a substituted binding or sessions directory redirect an operation.
 fn checked_dir(login: &Path, b: &Binding) -> io::Result<PathBuf> {
-    let dir = binding_dir(login, b);
-    for path in [
-        login.join("sessions"),
-        dir.clone(),
-        login.join("sessions/.forgotten"),
-        ended_dir(login),
-    ] {
+    let dir = checked_binding_dir(login, b)?;
+    for path in [login.join("sessions/.forgotten"), ended_dir(login)] {
         match path.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
             Ok(_) => return Err(io::Error::other("invalid session directory")),
@@ -98,21 +106,12 @@ fn checked_dir(login: &Path, b: &Binding) -> io::Result<PathBuf> {
 }
 
 pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
-    let dir = checked_dir(login, b)?;
+    let dir = checked_binding_dir(login, b)?;
     private_dir(&dir)?;
     if dir.join("sessions").is_symlink() || dir.join("captures").is_symlink() {
         return Err(io::Error::other("unexpected session link"));
     }
-    let link = dir.join("auth.json");
-    let source = login.join("auth.json");
-    if source.symlink_metadata().is_ok_and(|m| !m.is_file()) {
-        return Err(io::Error::other("invalid login file"));
-    }
-    if let Err(e) = symlink(&source, &link)
-        && (e.kind() != io::ErrorKind::AlreadyExists || link.read_link()? != source)
-    {
-        return Err(io::Error::other("unexpected binding credentials"));
-    }
+    super::auth::sync_binding(login, &dir)?;
     Ok(dir)
 }
 
@@ -234,7 +233,7 @@ pub fn resume(
     session: &str,
     model: &str,
 ) -> Result<String, Refusal> {
-    let checked = checked_dir(login, b).map_err(|e| Refusal::io("binding", e))?;
+    let checked = checked_binding_dir(login, b).map_err(|e| Refusal::io("binding", e))?;
     if dir == checked
         && let Some(tag) = read_tag(dir)
         && tag.model == model
@@ -847,6 +846,9 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
     if kept {
         keep(&sessions, &ending, &home, b, now)?;
     }
+    // Serialize binding removal with login/prepare writing `<binding>/auth.json`.
+    // Lock order is strictly `sessions/.ending` -> `.auth.lock`.
+    let _auth = super::auth::lock(login)?;
     remove(&sessions, key.as_str())?;
     Ok(true)
 }
@@ -854,7 +856,7 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     const BUNDLE: &[u8] = include_bytes!("../../fixtures/codex-rollout.jsonl");
 
@@ -1353,15 +1355,35 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
         let b = binding();
+        let source = login.join("auth.json");
+        fs::write(&source, r#"{"tokens":{"access_token":"fixture"}}"#).unwrap();
         let dir = prepare(login, &b).unwrap();
-        let link = dir.join("auth.json");
-        assert_eq!(link.read_link().unwrap(), login.join("auth.json"));
+        let copy = dir.join("auth.json");
+        let meta = fs::symlink_metadata(&copy).unwrap();
+        assert!(meta.is_file());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_ne!(meta.ino(), fs::symlink_metadata(&source).unwrap().ino());
+        assert_eq!(fs::read(&copy).unwrap(), fs::read(&source).unwrap());
+
+        // A legacy symlink to `<login>/auth.json` is replaced by a private copy.
+        fs::remove_file(&copy).unwrap();
+        symlink(&source, &copy).unwrap();
+        prepare(login, &b).unwrap();
+        let upgraded = fs::symlink_metadata(&copy).unwrap();
+        assert!(upgraded.is_file());
+        assert!(!upgraded.file_type().is_symlink());
+        assert_eq!(upgraded.permissions().mode() & 0o777, 0o600);
+
         let other = login.join("sessions/other");
         private_dir(&other).unwrap();
-        fs::remove_file(&link).unwrap();
-        symlink(other.join("auth.json"), &link).unwrap();
+        fs::remove_file(&copy).unwrap();
+        symlink(other.join("auth.json"), &copy).unwrap();
         assert!(prepare(login, &b).is_err());
-        fs::remove_file(link).unwrap();
+        fs::remove_file(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        assert!(prepare(login, &b).is_err());
+        fs::remove_dir(&copy).unwrap();
         symlink(&other, dir.join("sessions")).unwrap();
         assert!(prepare(login, &b).is_err());
         assert!(import(login, &b, BUNDLE, Level::Full, "m", "1", "m").is_err());

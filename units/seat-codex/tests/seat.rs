@@ -1445,3 +1445,121 @@ fn refused_calls_accept_broken_pipe_while_checking_exit_and_output() {
     assert!(forget.stdout.is_empty(), "{}", forget.stdout);
     assert!(forget.stderr.contains("usage"), "{}", forget.stderr);
 }
+
+/// #5692: each binding holds a private copy of `auth.json` (no symlink to `<login>/auth.json`).
+/// Renewing a Codex login while a turn runs keeps the binding readable and updates existing
+/// bindings cleanly under the per-login lock.
+#[test]
+fn renewing_a_login_updates_bindings_while_a_turn_runs() {
+    use std::io::BufRead as _;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+    let h = Host::new();
+    let login = h.signed_in("codex-a");
+    let initial = std::fs::read(login.join("auth.json")).unwrap();
+    let b1 = h.where_("codex-a", 1);
+    let b2 = h.where_("codex-a", 2);
+    let b3 = h.where_("codex-a", 3);
+
+    let assert_private_copy = |dir: &Path, expected: &[u8]| {
+        let auth = dir.join("auth.json");
+        let meta = std::fs::symlink_metadata(&auth).unwrap();
+        assert!(meta.is_file(), "{}", auth.display());
+        assert!(!meta.file_type().is_symlink(), "{}", auth.display());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let login_meta = std::fs::symlink_metadata(login.join("auth.json")).unwrap();
+        assert_ne!(meta.ino(), login_meta.ino());
+        assert_eq!(std::fs::read(&auth).unwrap(), expected);
+    };
+
+    assert_private_copy(&b1, &initial);
+    assert_private_copy(&b2, &initial);
+    // Simulate a legacy binding from before private copies.
+    std::fs::remove_file(b3.join("auth.json")).unwrap();
+    symlink(login.join("auth.json"), b3.join("auth.json")).unwrap();
+
+    let gate = b1.join("continue");
+    fifo(&gate);
+    let binding_file = h.binding_file(1);
+    let mut child = Command::new(binary())
+        .args([
+            "run",
+            "--account",
+            "codex-a",
+            "--serves",
+            "impl-demo#12",
+            "--binding",
+            binding_file.to_str().unwrap(),
+            "--cwd",
+            h.cwd.to_str().unwrap(),
+            "--model",
+            MODEL,
+            "--host-file",
+            h.host_file.to_str().unwrap(),
+        ])
+        .current_dir(&h.root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &h.root)
+        .envs(ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"wait-renew").unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    let started: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(started["line"], "started", "{first}");
+
+    // Renew the login while binding 1's turn is in progress.
+    let renewed =
+        b"{\"tokens\":{\"account_id\":\"acct-fixture-0001\",\"access_token\":\"renewed-token\"}}\n";
+    std::fs::write(login.join("next-auth.json"), renewed).unwrap();
+    let out = h.request("login", json!({"account": "codex-a", "by": "device"}));
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+
+    let login_meta = std::fs::symlink_metadata(login.join("auth.json")).unwrap();
+    assert!(login_meta.is_file());
+    assert!(!login_meta.file_type().is_symlink());
+    assert_eq!(login_meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read(login.join("auth.json")).unwrap(), renewed);
+    for dir in [&b1, &b2, &b3] {
+        assert_private_copy(dir, renewed);
+    }
+
+    // Unblock the running turn; it reads both the pre-renewal fd and the updated path.
+    std::fs::write(&gate, "\n").unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{first}{rest}");
+    let last: Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
+    assert_eq!(last["line"], "result", "{rest}");
+    assert_eq!(last["result_ok"], true, "{rest}");
+    assert_eq!(std::fs::read(b1.join("auth-before")).unwrap(), initial);
+    assert_eq!(std::fs::read(b1.join("auth-after")).unwrap(), renewed);
+
+    // Health still passes after renewal (0600 auth.json and .auth.lock present).
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+
+    // A confined run cannot open `<login>/auth.json` or `<login>/.auth.lock`, and still runs
+    // on the binding's private copy placed by `where`.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        let mode = |path: &Path, m: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let login_auth = login.join("auth.json");
+        let login_lock = login.join(".auth.lock");
+        mode(&login_auth, 0o000);
+        mode(&login_lock, 0o000);
+        let confined = h.run("codex-a", 1, MODEL, None, "do the task");
+        mode(&login_auth, 0o600);
+        mode(&login_lock, 0o600);
+        assert_eq!(confined.code, 0, "{}{}", confined.stdout, confined.stderr);
+    }
+}

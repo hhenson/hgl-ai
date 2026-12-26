@@ -409,10 +409,14 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
             format!("the login {account} is not signed in"),
         ));
     }
-    match runtime(crate::codex::usage::collect(cfg, &login, account))? {
+    let result = match runtime(crate::codex::usage::collect(cfg, &login, account))? {
         Ok(record) => Ok(serde_json::to_value(record)?),
         Err(why) => Err(refuse(None, why)),
+    };
+    if let Err(e) = crate::codex::auth::sync_all(&login) {
+        tracing::warn!("syncing binding credentials: {e}");
     }
+    result
 }
 
 /// Delete the transcripts of ended tasks whose time is up; nothing waits for it.

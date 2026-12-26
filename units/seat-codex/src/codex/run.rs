@@ -135,7 +135,8 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         Err(LoginError::Missing(_)) => return Err(format!("no login for the account {account}")),
         Err(e) => return Err(format!("the login of {account}: {e}")),
     };
-    if !super::auth::present(&login).map_err(|e| format!("reading auth.json: {e}"))? {
+    let dir = binding_dir(&login, &binding);
+    if !signed_in(&login, &dir).map_err(|e| format!("reading auth.json: {e}"))? {
         return Err(format!("the login of {account} is not signed in"));
     }
     Ok(Ready {
@@ -147,6 +148,22 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         resume: a.resume.clone(),
         capture: a.capture,
     })
+}
+
+/// Whether a run in the binding's directory `dir` has a sign-in. Outside a sandbox,
+/// `<login>/auth.json` is authoritative. Inside `cap`'s sandbox, `<login>/auth.json` is
+/// not granted (`PermissionDenied`), so the binding's own private copy placed by `where`
+/// counts instead.
+fn signed_in(login: &Path, dir: &Path) -> std::io::Result<bool> {
+    signed_in_with(super::auth::present(login), dir)
+}
+
+fn signed_in_with(login: std::io::Result<bool>, dir: &Path) -> std::io::Result<bool> {
+    match login {
+        Ok(present) => Ok(present),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => super::auth::present(dir),
+        Err(e) => Err(e),
+    }
 }
 
 /// The binding of `--binding FILE`, as `where` and `forget` take it.
@@ -470,6 +487,29 @@ mod tests {
         std::fs::remove_file(cfg.logins.dir("codex-a").join("auth.json")).unwrap();
         let err = check(&cfg, &Args::parse(&full(d.path(), &binding)).unwrap()).unwrap_err();
         assert!(err.contains("not signed in"), "{err}");
+    }
+
+    /// Under cap, `<login>/auth.json` is not granted (`PermissionDenied`), so the binding's
+    /// private copy placed by `where` authorizes the run; a visibly missing login does not.
+    #[test]
+    fn a_login_hidden_by_sandbox_runs_on_the_bindings_copy() {
+        use std::io::{Error, ErrorKind};
+
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("binding");
+        std::fs::create_dir(&dir).unwrap();
+        let denied = || Err(Error::from(ErrorKind::PermissionDenied));
+        assert!(!signed_in_with(denied(), &dir).unwrap());
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"tokens":{"access_token":"a-token-for-tests"}}"#,
+        )
+        .unwrap();
+        assert!(signed_in_with(denied(), &dir).unwrap());
+        assert!(signed_in_with(Ok(true), &dir).unwrap());
+        assert!(!signed_in_with(Ok(false), &dir).unwrap());
+        let invalid = Err(Error::new(ErrorKind::InvalidData, "bad"));
+        assert_eq!(signed_in_with(invalid, &dir).unwrap_err().kind(), ErrorKind::InvalidData);
     }
 
     /// A refusal is a result line of its own, the contract's `cannot-start`.

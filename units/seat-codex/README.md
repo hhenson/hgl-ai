@@ -24,10 +24,12 @@ older value never replaces a newer one.
 
 Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
 Only a successful challenge with a new valid file replaces the account's
-`auth.json`. Login, exec and resume select file storage. For a run, `CODEX_HOME`
-is the binding directory returned by `where`, under that login's `sessions/`.
-Its `auth.json` links to the selected login's regular file. Confined runs
-need cap's checked read of that file (#2724). No wider grant or fallback.
+`auth.json`, under a per-login lock (`.auth.lock`), and updates every existing
+binding's copy. Login, exec and resume select file storage. For a run,
+`CODEX_HOME` is the binding directory returned by `where`, under that login's
+`sessions/`. Each binding holds its own private (`0600`) regular copy of
+`auth.json` (no symlink to `<login>/auth.json`), so renewing a login never
+invalidates a running turn's Landlock grant (#5692).
 
 cap alone confines a run, on Linux and macOS. The adaptor passes
 `--dangerously-bypass-approvals-and-sandbox`, fresh and resumed, because Codex's own
@@ -56,9 +58,9 @@ Each binding keeps its own dated rollouts, session tag and captures.
 ## The transcript of an ended task
 
 `forget` copies the binding's rollouts to
-`<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, the link
-to the sign-in too (#4125). A person reads the `.jsonl` files there. No run continues them,
-and links and other files that a turn left among them are not kept: a rollout has its
+`<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, its
+private copy of `auth.json` too (#4125, #5692). A person reads the `.jsonl` files there.
+No run continues them, and links and other files that a turn left among them are not kept: a rollout has its
 session's id in its name and first line, and its date in both name and directory. `usage`
 still reads the limits in the kept ones.
 
