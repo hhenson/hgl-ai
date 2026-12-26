@@ -293,7 +293,7 @@ echo confined
     fn a_seat_stages_the_build_and_test_commands_without_worker_services() -> Result<()> {
         let seat = Fixture::new(SEAT_DIRS)?;
         let layout = crate::hub::workers(true)?;
-        let code = "#!/bin/sh\nexit 0\n";
+        let code = "#!/bin/sh\ncase \"$*\" in\n    'status example'|'log example') exit 0 ;;\n    *) exit 1 ;;\nesac\n";
         let tables = seat.table("builder", code, "")? + &seat.table("tester", code, "")?;
         seat.stage(&layout, &tables, false)?;
 
@@ -302,7 +302,22 @@ echo confined
         let groups = settings.command_groups(&host)?;
         for (group, unit) in [("build", "builder"), ("test", "tester")] {
             assert_eq!(groups.get(group).map(String::as_str), Some(unit));
-            assert!(settings.staged_command(&host, unit).unwrap().is_file());
+            let command = settings.staged_command(&host, unit).context("missing CLI")?;
+            for operation in ["status", "log"] {
+                assert!(
+                    Command::new(&command)
+                        .args([group, operation, "example"])
+                        .run()?
+                        .success()
+                );
+            }
+            for operation in ["serve", "run", "again", "override", "list"] {
+                assert_eq!(
+                    Command::new(&command).args([group, operation]).run()?.code(),
+                    Some(2),
+                    "{group} {operation}"
+                );
+            }
             assert!(!settings.program.contains_key(unit));
             assert!(!host.base.join("services/bin").join(unit).exists());
         }

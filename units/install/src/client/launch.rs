@@ -326,7 +326,38 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         let root = host.commands();
         let unit = root.join("units").join(name);
         let exe = unit.join(format!("bin/hgl-ai-{name}"));
-        if name == "tree" && crate::places::shared(host) {
+        if host.role == Role::Seat && crate::requests::WORKERS.contains(&name) {
+            let program = unit.join("bin").join(name);
+            self.program(program.clone(), p)?;
+            let groups = if name == "builder" {
+                "build|builder"
+            } else {
+                "test"
+            };
+            self.add(
+                exe.clone(),
+                Input::Script(format!(
+                    r#"#!/bin/sh
+set -eu
+json=
+if [ "${{1:-}}" = --json ]; then json=--json; shift; fi
+if [ "${{1:-}}" = help ]; then
+    shift
+    set -- "${{1:-}}" --help
+fi
+case ${{1:-}} in
+    {groups}) shift ;;
+esac
+case ${{1:---help}} in
+    status|log) exec {} ${{json:+"$json"}} "$@" ;;
+    -h|--help) echo 'Available on this seat: status ID, log ID [--step STEP]' ;;
+    *) echo 'Only status and log are available on this seat' >&2; exit 2 ;;
+esac
+"#,
+                    arg(&program)?
+                )),
+            )?;
+        } else if name == "tree" && crate::places::shared(host) {
             let program = unit.join("bin/tree");
             self.program(program.clone(), p)?;
             self.add(
