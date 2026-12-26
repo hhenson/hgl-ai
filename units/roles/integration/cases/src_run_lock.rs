@@ -59,36 +59,183 @@ mod tests {
         assert!(bound.gone());
     }
 
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::process::{Child, ChildStdin, ChildStdout};
+
+    struct Writer {
+        holder: Child,
+        input: ChildStdin,
+        output: BufReader<ChildStdout>,
+        pid: i32,
+    }
+
+    impl Writer {
+        async fn start(runs: &RunLock) -> Self {
+            let idle = runs.settle().await.unwrap();
+            let fd = idle.0.as_raw_fd();
+            // Give the background cat a pipe even in a non-interactive shell.
+            let input = if fd == 9 { 8 } else { 9 };
+            let child = format!("trap '' TERM; exec {fd}>&-; exec cat");
+            let script = format!("exec {input}<&0; ({child}) <&{input} & echo $!; wait");
+            let mut cmd = tokio::process::Command::new("bash");
+            cmd.args(["-c", &script])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .process_group(0)
+                .kill_on_drop(true);
+            idle.give(&mut cmd).unwrap();
+            let mut holder = cmd.spawn().unwrap();
+            drop(cmd);
+            let input = holder.stdin.take().unwrap();
+            let mut output = BufReader::new(holder.stdout.take().unwrap());
+            let mut line = String::new();
+            output.read_line(&mut line).await.unwrap();
+            let pid = line.trim().parse().unwrap();
+            let mut writer = Self {
+                holder,
+                input,
+                output,
+                pid,
+            };
+            // Only cat, after closing the lock and completing exec, can answer.
+            writer.echo().await;
+            writer
+        }
+
+        async fn echo(&mut self) {
+            self.input.write_all(b"up\n").await.unwrap();
+            let mut line = String::new();
+            self.output.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "up\n");
+        }
+
+        async fn orphan(&mut self) {
+            self.holder.kill().await.unwrap();
+            self.holder.wait().await.unwrap();
+            self.echo().await;
+        }
+
+        async fn eof(&mut self) {
+            assert_eq!(self.output.read(&mut [0]).await.unwrap(), 0);
+        }
+    }
+
     /// hgl-ai#4880: the holder ends at TERM, and its child neither ends nor has the lock.
     #[tokio::test(start_paused = true)]
     async fn a_child_that_closed_the_lock_is_ended_after_its_holder() {
         if !alone("a_child_that_closed_the_lock_is_ended_after_its_holder") {
             return;
         }
-        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
         let dir = tempfile::tempdir().unwrap();
         let runs = lock(&dir);
-        let idle = runs.settle().await.unwrap();
-        let fd = idle.0.as_raw_fd();
-        // `sh` may take no descriptor of two digits.
-        let mut cmd = tokio::process::Command::new("bash");
-        let child = format!("trap '' TERM; exec {fd}>&-; echo up; exec cat");
-        cmd.args(["-c", &format!("({child}) <&0 & wait")])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
-        idle.give(&mut cmd).unwrap();
-        let mut holder = cmd.spawn().unwrap();
-        drop(cmd);
-        let _open = holder.stdin.take().unwrap();
-        let mut out = BufReader::new(holder.stdout.take().unwrap());
-        let mut text = String::new();
-        out.read_line(&mut text).await.unwrap();
-        assert_eq!(text, "up\n");
+        let mut writer = Writer::start(&runs).await;
         runs.settle().await.unwrap();
-        // The pipe ends with the last process that has it.
-        out.read_to_string(&mut text).await.unwrap();
-        assert_eq!(text, "up\n");
+        writer.eof().await;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test(start_paused = true)]
+    async fn the_last_holder_ended_before_the_first_look() {
+        if !alone("the_last_holder_ended_before_the_first_look") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let mut writer = Writer::start(&runs).await;
+        writer.orphan().await;
+        assert!(!runs.kept().exists());
+        let marker = std::fs::read(&runs.path).unwrap();
+        for _ in 0..2 {
+            assert_eq!(runs.settle().await.err().unwrap().to_string(), "in-use");
+            assert_eq!(std::fs::read(&runs.path).unwrap(), marker);
+            assert!(imp::of(writer.pid).is_some());
+            writer.echo().await;
+        }
+        writer.input.shutdown().await.unwrap();
+        drop(writer.input);
+        assert_eq!(writer.output.read(&mut [0]).await.unwrap(), 0);
+        runs.settle().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_live_writer_keeps_the_run_id() {
+        if !alone("an_unreadable_live_writer_keeps_the_run_id") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let mut writer = Writer::start(&runs).await;
+        writer.orphan().await;
+        let pid = writer.pid;
+        let bound = imp::bind(pid).unwrap().unwrap();
+        let marker = std::fs::read(&runs.path).unwrap();
+        assert!(!marker.is_empty());
+        let target = PathBuf::from(format!("/proc/{pid}/environ"));
+        for fail_stat in [true, false] {
+            let failed = std::cell::Cell::new(false);
+            let started = |p| {
+                if fail_stat && p == pid {
+                    failed.set(true);
+                    // The kit returns None for EMFILE as well as a vanished pid.
+                    None
+                } else {
+                    hgl_ai_kit::adaptor::proc::started(p)
+                }
+            };
+            let environ = |path: &std::path::Path| {
+                if !fail_stat && path == target {
+                    failed.set(true);
+                    Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+                } else {
+                    std::fs::read(path)
+                }
+            };
+            let result = runs
+                .settle_with(|_, file, run, _| imp::scan(file, run, started, environ))
+                .await;
+            assert!(failed.get());
+            assert_eq!(result.err().unwrap().to_string(), "in-use");
+            assert_eq!(std::fs::read(&runs.path).unwrap(), marker);
+            writer.echo().await;
+        }
+        runs.settle().await.unwrap();
+        assert!(bound.exited());
+        writer.eof().await;
+        assert!(std::fs::read(&runs.path).unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_process_reaped_between_bind_and_stat_is_gone() {
+        if !alone("a_process_reaped_between_bind_and_stat_is_gone") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        std::fs::write(&runs.path, b"previous-run").unwrap();
+        let child = std::process::Command::new("cat")
+            .env(RUN_ENV, "previous-run")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let child = std::cell::RefCell::new(Some(child));
+        let started = |p| {
+            if p == pid {
+                let mut cat = child.borrow_mut().take().unwrap();
+                cat.kill().unwrap();
+                cat.wait().unwrap();
+                None
+            } else {
+                hgl_ai_kit::adaptor::proc::started(p)
+            }
+        };
+        runs.settle_with(|_, file, run, _| {
+            imp::scan(file, run, started, |path| std::fs::read(path))
+        })
+        .await
+        .unwrap();
+        assert!(child.borrow().is_none());
     }
 }

@@ -1,10 +1,9 @@
 //! The lock that a capped run inherits, and the end of a run that outlived its role
 //! (hgl-ai#2989). v2's agent held the turn lock this way (`crates/bridge/src/lock.rs`).
 //!
-//! The role gives its lock to the run at launch and keeps no copy. So the lock is held for
-//! exactly as long as a process of the run lives, even when the role is killed. Whoever
-//! holds the task's claim takes the lock before tree or git touches the checkout, and first
-//! ends the processes that still hold it.
+//! The role gives its lock to the run at launch and keeps no copy. The lock is held
+//! until the last holder exits or closes it. Before tree or git touches the checkout,
+//! the claimant also checks for children that closed their copy.
 use crate::{
     Env,
     limits::{Limits, RUN_GRACE, RUN_KILL_WAIT, RUN_POLL_MS},
@@ -63,7 +62,7 @@ struct Now {
     gone: bool,
 }
 
-/// The process groups that holders of the lock were seen in, each with the processes known
+/// The launch group and groups that holders were seen in, each with the processes known
 /// to be of the run. A child that closed the lock is found by its group alone where there
 /// is no `/proc`, also once the holder is gone.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,26 +166,53 @@ impl RunLock {
     /// Take the lock, ending what is left of an earlier run. `in-use` where a process
     /// survives or cannot be found: nothing may read or commit the tree then.
     pub async fn settle(&self) -> Result<Idle> {
+        self.settle_with(imp::members).await
+    }
+
+    async fn settle_with(
+        &self,
+        members: impl Fn(&std::path::Path, &File, Option<&str>, &mut Groups) -> Result<Found>,
+    ) -> Result<Idle> {
         let mut file = crate::turn::open_lock(&self.path)?;
-        let mut run = String::new();
-        (&file).take(64).read_to_string(&mut run)?;
-        let run = Some(run).filter(|r| !r.is_empty());
         let mut groups = self.load()?;
         let mut saved = groups.clone();
+        #[cfg(not(target_os = "linux"))]
+        let mut seeded = false;
         // The processes left that may be signalled, or none once this role has the lock. A
         // lock that is held with no holder found is never taken for free.
         let mut left = || -> Result<Option<Found>> {
             let taken = taken(&file)?;
+            // A forked child may still be recording its group when recovery starts.
+            // Read after trying the lock, including on the first look that takes it.
+            file.rewind()?;
+            let mut marker = String::new();
+            (&file).take(128).read_to_string(&mut marker)?;
+            let run = (!marker.is_empty()).then_some(marker.as_str());
             if taken && run.is_none() && groups.0.is_empty() {
                 return Ok(None);
             }
-            let found = imp::members(&self.path, &file, run.as_deref(), &mut groups);
+            // Do not put a group back after proving its number was reused.
+            #[cfg(not(target_os = "linux"))]
+            if !seeded && let Some(group) = imp::launch_group(&marker)? {
+                groups.hold(group, None);
+                seeded = true;
+            }
+            let found = members(&self.path, &file, run, &mut groups);
             // Before any signal, and also where the look failed: a later try goes on from it.
             if groups != saved {
                 self.keep(&groups)?;
                 saved = groups.clone();
             }
             let found = found?;
+            // Without a known member there is nobody to signal or wait on
+            // for TERM/KILL. Leave the unproven group for the next claim.
+            if taken
+                && found.is_empty()
+                && !groups.0.is_empty()
+                && groups.0.values().all(BTreeSet::is_empty)
+            {
+                bail!("in-use");
+            }
             let some = !found.is_empty() || !groups.0.is_empty();
             Ok((!taken || some).then_some(found))
         };
@@ -242,10 +268,19 @@ impl Idle {
         let Self(mut file) = self;
         let run = uuid::Uuid::new_v4().simple().to_string();
         file.write_all(run.as_bytes())?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Write the group before exec, even if the role dies during spawn. No
+            // earlier scan of a holder is needed to find a child in this group.
+            write!(file, ":{}:", imp::boot()?)?;
+            cmd.process_group(0);
+        }
         cmd.env(RUN_ENV, run);
         // SAFETY: fcntl(2) is async-signal-safe, and the closure keeps the file open.
         unsafe {
             cmd.pre_exec(move || {
+                #[cfg(not(target_os = "linux"))]
+                imp::record_group(file.as_raw_fd())?;
                 // Only the child's copy of the descriptor stays open across its exec.
                 if libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
@@ -296,6 +331,19 @@ mod imp {
                 .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
         }
 
+        /// A pidfd becomes readable on exit, including before the parent reaps
+        /// the zombie. Signal zero alone can still succeed in that interval.
+        pub(super) fn exited(&self) -> bool {
+            let mut fd = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd is one initialized pollfd, borrowed for this call.
+            let n = unsafe { libc::poll(&mut fd, 1, 0) };
+            n == 1 && fd.revents & (libc::POLLIN | libc::POLLHUP) != 0
+        }
+
         fn send(&self, signal: libc::c_int) -> std::io::Result<()> {
             let info = std::ptr::null::<libc::siginfo_t>();
             // SAFETY: pidfd_send_signal(2) with a null siginfo only sends the signal.
@@ -335,11 +383,6 @@ mod imp {
         })))
     }
 
-    pub fn of(pid: i32) -> Option<Proc> {
-        let token = hgl_ai_kit::adaptor::proc::started(pid)?;
-        Some(Proc { pid, token })
-    }
-
     /// The live processes of the run, never this one: those that hold the lock's file, and
     /// those that carry the run's name.
     pub fn members(
@@ -348,11 +391,24 @@ mod imp {
         run: Option<&str>,
         _groups: &mut Groups,
     ) -> Result<Found> {
+        scan(file, run, hgl_ai_kit::adaptor::proc::started, |path| {
+            std::fs::read(path)
+        })
+    }
+
+    pub(super) fn scan(
+        file: &File,
+        run: Option<&str>,
+        started: impl Fn(i32) -> Option<u64>,
+        environ: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Found> {
         use std::os::unix::fs::MetadataExt as _;
         let id = |m: std::fs::Metadata| (m.dev(), m.ino());
         let lock = id(file.metadata()?);
         let name = run.map(|r| format!("{RUN_ENV}={r}").into_bytes());
         let me = std::process::id() as i32;
+        // SAFETY: geteuid only returns the effective user ID.
+        let uid = unsafe { libc::geteuid() };
         let mut found = Found::new();
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
@@ -366,23 +422,42 @@ mod imp {
             let Some(bound) = bind(pid)? else {
                 continue;
             };
-            let Some(proc) = of(pid) else {
-                continue;
+            let Some(token) = started(pid) else {
+                if bound.exited() {
+                    continue;
+                }
+                anyhow::bail!("in-use");
             };
-            // Another user's process, a zombie and one that just ended read as empty.
+            let proc = Proc { pid, token };
             let holds = std::fs::read_dir(entry.path().join("fd")).is_ok_and(|fds| {
                 fds.flatten()
                     .any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| id(m) == lock))
             });
-            let named = || {
-                name.as_ref().is_some_and(|name| {
-                    std::fs::read(entry.path().join("environ"))
-                        .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == name))
-                })
-            };
+            if !holds {
+                let Some(name) = &name else { continue };
+                let env = match environ(&entry.path().join("environ")) {
+                    Ok(env) => env,
+                    // The run belongs to this account. A permission refusal for
+                    // another account is routine, unlike a failed read of our own.
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            && entry.metadata().is_ok_and(|m| m.uid() != uid)
+                        {
+                            continue;
+                        }
+                        if bound.exited() {
+                            continue;
+                        }
+                        return Err(anyhow::Error::new(e).context("in-use"));
+                    }
+                };
+                if !env.split(|b| *b == 0).any(|v| v == name) {
+                    continue;
+                }
+            }
             // Still there after the reads, so they were of the process that is bound. One that
             // no signal can reach counts too: the run is not gone then.
-            if (holds || named()) && !bound.gone() {
+            if !bound.gone() {
                 found.insert(proc, bound);
             }
         }
@@ -397,6 +472,30 @@ mod imp {
     use super::{Found, Groups, Member, Now, Proc};
     use anyhow::Result;
     use std::{collections::BTreeSet, ffi::c_int, ffi::c_void, fs::File, path::Path};
+
+    /// Called after fork. Only stack arithmetic and async-signal-safe calls here.
+    fn group_digits(mut group: i32) -> [u8; 10] {
+        let mut digits = [0; 10];
+        for digit in digits.iter_mut().rev() {
+            *digit = b'0' + (group % 10) as u8;
+            group /= 10;
+        }
+        digits
+    }
+
+    pub(super) fn record_group(fd: c_int) -> std::io::Result<()> {
+        // SAFETY: getpid and write are async-signal-safe. The child leads its group
+        // and the inherited file offset follows the run and boot IDs.
+        let digits = group_digits(unsafe { libc::getpid() });
+        let n = unsafe { libc::write(fd, digits.as_ptr().cast(), digits.len()) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n as usize != digits.len() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
 
     /// `PROC_PIDUNIQIDENTIFIERINFO` and its struct, from xnu's `bsd/sys/proc_info.h`.
     const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
@@ -556,6 +655,20 @@ mod imp {
             listed(group)?.iter().all(|pid| ended.contains(pid))
         };
         Ok(Now { live, steady, gone })
+    }
+
+    /// A bare number proves no identity. Until a holder proves membership,
+    /// the group can block checkout but nobody in it may be signalled.
+    pub(super) fn launch_group(marker: &str) -> Result<Option<i32>> {
+        // A legacy run only wrote its ID. A partial write cannot reach exec.
+        if let Some((_, launch)) = marker.split_once(':')
+            && let Some((session, digits)) = launch.split_once(':')
+            && digits.len() == 10
+            && session == boot()?
+        {
+            return Ok(Some(digits.parse()?));
+        }
+        Ok(None)
     }
 
     /// The live processes of the run, never this one: the holders of the lock's file, and
