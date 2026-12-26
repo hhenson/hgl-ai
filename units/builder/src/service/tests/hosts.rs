@@ -31,7 +31,6 @@ struct Site {
     h: Bus,
     worker: Worker,
     root: tempfile::TempDir,
-    examples: examples::Examples,
 }
 
 impl Site {
@@ -65,18 +64,15 @@ impl Site {
             h,
             worker: Worker::new(lane),
             root,
-            examples: examples::Examples::new(),
         }
     }
 
     async fn serve(&self) -> Running {
-        let examples = &self.examples;
-        assert!(examples.manifest().is_file());
         Builder::service(self.h.clone())
             .boot(self.h.clock().now(), Some("Display-Name"))
             .started(self.h.clock().now())
             .start(Builder::new(
-                Contracts::open(&examples.roots()).unwrap(),
+                Contracts::built().unwrap(),
                 self.worker.clone(),
             ))
             .await

@@ -612,7 +612,7 @@ async fn a_start_gives_the_name_of_its_old_sign_to_the_kit() {
             .boot(clock.now(), Some(LINUX))
             .started(clock.now())
             .start(Builder::new(
-                Contracts::open(&site.examples.roots()).unwrap(),
+                Contracts::built().unwrap(),
                 site.worker.clone(),
             ))
             .await
