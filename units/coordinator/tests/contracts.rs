@@ -1,4 +1,4 @@
-//! Exercise the unit and each of its neighbours on the kit's hub in memory.
+// Exercise the unit and each of its neighbours on the kit's hub in memory.
 use hgl_ai_coordinator::{Dispatch, Inbox, Live, NotInMix, Notes, Worker};
 use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Message, Place, Reply, Service, Unit,
@@ -2021,3 +2021,5 @@ async fn retained_closed_and_landed_pulls_take_no_slot_and_an_open_pull_takes_on
     );
     assert!(answering.findings().is_empty());
 }
+
+include!("../../../ci/v3-unit.rs");
