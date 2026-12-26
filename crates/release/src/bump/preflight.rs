@@ -26,30 +26,63 @@ pub(crate) fn requirements(workflow: &str) -> Result<Vec<Requirement>> {
     let document = serde_yaml_ng::from_str(workflow)
         .map_err(|_| invalid("could not parse release workflow YAML for preflight"))?;
     let mut found = Vec::new();
-    collect(&document, &mut found);
+    collect(&document, Field::Workflow, &mut found);
     Ok(found)
 }
 
-fn collect(value: &Value, found: &mut Vec<Requirement>) {
+/// Only job and step conditions implicitly evaluate bare expressions. An input
+/// or environment variable named `if` is an ordinary template.
+#[derive(Clone, Copy)]
+enum Field {
+    Workflow,
+    Jobs,
+    Job,
+    Steps,
+    Step,
+    Condition,
+    Other,
+}
+
+fn collect(value: &Value, field: Field, found: &mut Vec<Requirement>) {
     match value {
         Value::Mapping(map) => {
             for (key, value) in map {
-                collect(key, found);
-                collect(value, found);
+                let child = match (field, key.as_str()) {
+                    (Field::Workflow, Some("jobs")) => Field::Jobs,
+                    (Field::Jobs, _) => Field::Job,
+                    (Field::Job, Some("steps")) => Field::Steps,
+                    (Field::Job | Field::Step, Some("if")) => Field::Condition,
+                    _ => Field::Other,
+                };
+                collect(key, Field::Other, found);
+                collect(value, child, found);
             }
         }
         Value::Sequence(items) => {
+            let child = match field {
+                Field::Steps => Field::Step,
+                _ => Field::Other,
+            };
             for item in items {
-                collect(item, found);
+                collect(item, child, found);
             }
         }
-        Value::Tagged(tag) => collect(&tag.value, found),
-        Value::String(text) => scan_expressions(text, found),
+        Value::Tagged(tag) => collect(&tag.value, field, found),
+        Value::String(text) => {
+            let mut rest = text.as_str();
+            if matches!(field, Field::Condition) && !rest.contains("${{") {
+                scan_expression(rest, found);
+            }
+            while let Some((_, expression)) = rest.split_once("${{") {
+                rest = scan_expression(expression, found);
+            }
+        }
         _ => {}
     }
 }
 
-fn scan_expressions(mut text: &str, found: &mut Vec<Requirement>) {
+/// Scan one expression and return the text after its closing delimiter, if any.
+fn scan_expression<'a>(expression: &'a str, found: &mut Vec<Requirement>) -> &'a str {
     // Only root context references capture. Consume literals and other names
     // whole so e.g. steps.secrets.TOKEN never counts as a secret.
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -64,31 +97,28 @@ fn scan_expressions(mut text: &str, found: &mut Vec<Requirement>) {
         )
         .expect("static workflow token pattern")
     });
-    while let Some((_, expression)) = text.split_once("${{") {
-        text = "";
-        for capture in TOKEN.captures_iter(expression) {
-            if &capture[0] == "}}" {
-                text = &expression[capture.get(0).unwrap().end()..];
-                break;
-            }
-            let Some(context) = capture.get(1) else {
-                continue;
-            };
-            let kind = if context.as_str().eq_ignore_ascii_case("vars") {
-                "variable"
-            } else {
-                "secret"
-            };
-            let name = capture[2].to_ascii_uppercase();
-            if kind == "secret" && name == "GITHUB_TOKEN" {
-                continue;
-            }
-            let requirement = Requirement { kind, name };
-            if !found.contains(&requirement) {
-                found.push(requirement);
-            }
+    for capture in TOKEN.captures_iter(expression) {
+        if &capture[0] == "}}" {
+            return &expression[capture.get(0).unwrap().end()..];
+        }
+        let Some(context) = capture.get(1) else {
+            continue;
+        };
+        let kind = if context.as_str().eq_ignore_ascii_case("vars") {
+            "variable"
+        } else {
+            "secret"
+        };
+        let name = capture[2].to_ascii_uppercase();
+        if kind == "secret" && name == "GITHUB_TOKEN" {
+            continue;
+        }
+        let requirement = Requirement { kind, name };
+        if !found.contains(&requirement) {
+            found.push(requirement);
         }
     }
+    ""
 }
 
 /// The owner steps for the tag workflows' variables and secrets
@@ -189,6 +219,29 @@ jobs:
                     name: "PRIVATE_KEY".into(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn only_job_and_step_if_fields_imply_expressions() {
+        let found = requirements(
+            r#"jobs:
+  tap:
+    if: "contains(Vars.channels, 'vars.LITERAL')"
+    env:
+      if: vars.ENV_TEXT
+    steps:
+      - if: ${{ vars.ENABLED }} && ${{ vars.OTHER }}
+        with:
+          if: vars.INPUT_TEXT
+      - if: contains(steps.vars.outputs.text, vars.channels) # vars.COMMENT
+        run: echo vars.SCRIPT
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            found.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["CHANNELS", "ENABLED", "OTHER"]
         );
     }
 

@@ -576,15 +576,16 @@ mod tests {
     /// The preflight's GitHub answers, with the tap App's variable and secret
     /// present unless `missing` (hgl-ai#1198).
     fn scripted(missing: bool) -> FakeGh {
-        scripted_workflow(WORKFLOW, missing, missing)
+        let names: &[&str] = if missing { &[] } else { &["TAP_APP_ID"] };
+        scripted_workflow(WORKFLOW, names, missing)
     }
 
-    fn scripted_workflow(workflow: &str, missing_id: bool, missing_key: bool) -> FakeGh {
-        let variables = if missing_id {
-            json!({"total_count":0,"variables":[]})
-        } else {
-            json!({"total_count":1,"variables":[{"name":"TAP_APP_ID"}]})
-        };
+    fn scripted_workflow(workflow: &str, names: &[&str], missing_key: bool) -> FakeGh {
+        let variables = names
+            .iter()
+            .map(|name| json!({"name":name}))
+            .collect::<Vec<_>>();
+        let variables = json!({"total_count":names.len(),"variables":variables});
         let secrets = if missing_key {
             json!({"total_count":1,"secrets":[{"name":"TAP_TOKEN"}]})
         } else {
@@ -764,6 +765,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preflight_checks_bare_job_and_step_conditions_only_as_expressions() {
+        let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
+        let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
+            panic!("expected explicit version sources")
+        };
+        let api = "repos/hhenson/hgl-ai";
+        let workflow = r#"jobs:
+  tap:
+    if: JOB_CONDITION
+    env:
+      TAP_APP_ID: ${{ vars.TAP_APP_ID }}
+      TAP_APP_PRIVATE_KEY: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+    steps:
+      - if: >-
+          STEP_CONDITION
+        run: echo 'contains(vars.TAP_CHANNELS, github.ref_name)'
+"#;
+        let literal = "contains('vars.TAP_CHANNELS', github.ref_name)";
+        let condition = "contains(vars.TAP_CHANNELS, github.ref_name)";
+        let inputs = |job: &str, step: &str, names: &[&str]| {
+            let text = workflow
+                .replace("JOB_CONDITION", job)
+                .replace("STEP_CONDITION", step);
+            scripted_workflow(&text, names, false)
+        };
+        for (job, step) in [(condition, literal), (literal, condition)] {
+            let absent = inputs(job, step, &["TAP_APP_ID"]);
+            let error = preflight(&absent, api, release, MAIN)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("variable TAP_CHANNELS"), "{error}");
+            let supplied = inputs(job, step, &["TAP_APP_ID", "TAP_CHANNELS"]);
+            preflight(&supplied, api, release, MAIN).await.unwrap();
+        }
+        let literals = inputs(literal, literal, &["TAP_APP_ID"]);
+        preflight(&literals, api, release, MAIN).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn preflight_checks_nested_inputs_and_ignores_retired_comments() {
         let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
         let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
@@ -781,7 +822,7 @@ mod tests {
             "secrets.tap_app_private_key",
         ] {
             let text = workflow.replace("secrets.TAP_APP_PRIVATE_KEY", reference);
-            let missing = scripted_workflow(&text, false, true);
+            let missing = scripted_workflow(&text, &["TAP_APP_ID"], true);
             let error = preflight(&missing, api, release, MAIN)
                 .await
                 .unwrap_err()
@@ -792,11 +833,12 @@ mod tests {
             );
             assert!(error.contains("tap App"), "{error}");
             assert!(!error.contains("TAP_APP_ID"), "{error}");
-            let present = scripted_workflow(&text, false, false);
+            let present = scripted_workflow(&text, &["TAP_APP_ID"], false);
             preflight(&present, api, release, MAIN).await.unwrap();
         }
         let live = workflow.replace("# old input:", "TOKEN:");
-        let error = preflight(&scripted_workflow(&live, false, false), api, release, MAIN)
+        let retired = scripted_workflow(&live, &["TAP_APP_ID"], false);
+        let error = preflight(&retired, api, release, MAIN)
             .await
             .unwrap_err()
             .to_string();
