@@ -101,7 +101,7 @@ impl Ready<'_> {
         claim.begun = std::mem::take(&mut intent.begun);
         claim.since = std::mem::take(&mut intent.since);
         if !intent.unsent && intent.pr.is_none() {
-            self.previous = Some(Box::new(intent));
+            self.previous = Some((Box::new(intent), last.map(|(pr, _)| pr)));
         }
         claim.adopt(life, &self.work.worker);
         Ok((claim, revision, true))

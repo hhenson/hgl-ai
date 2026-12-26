@@ -360,8 +360,8 @@ struct Ready<'a> {
     settle_s: u32,
     /// The pull requests of the task's ended lives. A closed one of them is not looked at.
     past: Vec<u64>,
-    /// Keep the ended life's marker through the last list read before replacement.
-    previous: Option<Box<Intent>>,
+    /// The ended life's marker and the closed PR it proved, if any.
+    previous: Option<(Box<Intent>, Option<u64>)>,
 }
 
 struct Tracking<'a> {

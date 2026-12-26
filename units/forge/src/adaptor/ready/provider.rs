@@ -342,17 +342,18 @@ impl Ready<'_> {
     /// now. A closed one is refused: after a lost response it still spent the claim.
     fn own(&self, pull: &Value) -> Result<Option<u64>> {
         let unusable = || unread("the branch's pull request");
-        // The list can catch up between recovery and preflight. Check the old
-        // marker before filtering on the new branch, even for a newly seen
-        // closed PR: recovery must put that number in the claim's history.
-        if let Some(previous) = &self.previous
+        // Before filtering on the new branch, check both directions. The
+        // marker can surface late, or disappear from a PR it already proved.
+        if let Some((previous, recovered)) = &self.previous
             && let Some(number) = pull["number"].as_u64()
-            && previous.matches_identity(number, pull)
-            && (pull["state"] != "closed" || !self.past.contains(&number))
         {
-            return Err(retry(
-                "the pull request of the ended life appeared during preflight",
-            ));
+            let expected = *recovered == Some(number);
+            let matches = previous.matches_identity(number, pull);
+            if expected != matches || (expected && pull["state"] != "closed") {
+                return Err(retry(
+                    "the ended life's pull request changed during preflight",
+                ));
+            }
         }
         let branch = &self.work.branch;
         if pull["head"]["ref"].as_str().ok_or_else(unusable)? != branch {
