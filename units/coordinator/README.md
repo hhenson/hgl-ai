@@ -1135,12 +1135,13 @@ the count starts anew. The lander's refusal alone starts a wait.
 
 A worker's work is asked for again only while `doc.state.seat` still shows a
 wait that was not run, and no newer build or run of the same ask is on record.
-The document shows the newest such wait alone. For an older wait, the
-coordinator also checks the bridge's outstanding asks, since an admitted
-assignment can end an ask. A test retry's predecessor link keeps a delayed
-stop from replacing that retry. Exhaustion is reported only while the work
-still needs a retry. The request's ID comes from the build or run, so a restart or the
-same event again starts nothing twice. Tries count by the worker's first ask,
+The document shows the newest such wait alone. The bridge's outstanding asks
+can show that an assignment ended a wait before state folds its turn start.
+The coordinator follows the test retry chain in producer records, so a delayed
+stop from an earlier attempt cannot replace the current retry. Exhaustion
+waits until the coordinator can establish that the wait still stands.
+The request's ID comes from the build or run, so a restart or the same event
+again starts nothing twice. Tries count by the worker's first ask,
 also one that starts after the wait for its reply is over.
 An invalid request, or one that the builder or the tester refuses, goes to the
 controller at once. A Ready that was refused for its change does not (below).

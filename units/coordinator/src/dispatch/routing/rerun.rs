@@ -149,7 +149,10 @@ impl Handling<'_> {
         let mut done = 0;
         if let Some(old) = old {
             let r = &row.reruns[old];
-            if r.id == work.id || r.trigger >= trigger || r.retry_of.as_ref() == Some(&work.id) {
+            if r.id == work.id || r.trigger >= trigger {
+                return Ok(());
+            }
+            if r.test && r.predecessors(hub).await?.contains(&work.id) {
                 return Ok(());
             }
             // After the last word on it, only a hand began it.
@@ -205,18 +208,21 @@ impl Handling<'_> {
         };
         match why {
             Ok(due) => rerun.next = Next::Due(due),
-            Err(_)
-                if !invalid
-                    && in_a_row.is_none()
-                    && rerun.ask.is_some()
-                    && matches!(rerun.wait(hub).await?, Wait::Over) =>
-            {
-                rerun.runs();
-            }
             Err(why) => {
-                let report = rerun.give_up(&why, control(&rules, "controller"), &tuning);
-                if hub.fetch(&report.id()).await?.is_none() {
-                    row.reports.push(report);
+                let wait = if !invalid && in_a_row.is_none() && rerun.ask.is_some() {
+                    rerun.wait(hub).await?
+                } else {
+                    Wait::Stands
+                };
+                match wait {
+                    Wait::Over => rerun.runs(),
+                    Wait::Hidden => rerun.next = Next::Due(hub.clock().now()),
+                    Wait::Stands => {
+                        let report = rerun.give_up(&why, control(&rules, "controller"), &tuning);
+                        if hub.fetch(&report.id()).await?.is_none() {
+                            row.reports.push(report);
+                        }
+                    }
                 }
             }
         }
@@ -385,33 +391,59 @@ async fn tell(
     Ok(())
 }
 
+const RUNS: &str = "doc.tester.run.";
+
 impl Rerun {
+    /// Follow the test retry chain. Saved rows can predate the retry link
+    /// field, so recover the first link from the producer too.
+    async fn predecessors(&self, hub: &dyn Hub) -> Result<BTreeSet<String>> {
+        let mut seen = BTreeSet::from([self.id.clone()]);
+        let mut previous = self.retry_of.clone();
+        let mut id = self.id.clone();
+        loop {
+            if previous.is_none() {
+                previous = hub.doc_get(&format!("{RUNS}{id}")).await?.and_then(|doc| {
+                    doc.value["retry_of"]
+                        .as_str()
+                        .filter(|id| hgl_ai_kit::hub::is_id(id))
+                        .map(str::to_owned)
+                });
+            }
+            let Some(old) = previous.take() else {
+                break;
+            };
+            if !seen.insert(old.clone()) {
+                break;
+            }
+            id = old;
+        }
+        seen.remove(&self.id);
+        Ok(seen)
+    }
+
     /// Whether the worker still waits for this very work. State shows one wait
     /// of a seat, the newest that was not run, and shows it until a result
     /// comes. The bridge records which asks are still open, and the
     /// producer records which work has taken over.
     async fn wait(&self, hub: &dyn Hub) -> Result<Wait> {
+        // The bridge can settle the ask before state folds the turn start.
+        if let Some(ask) = self.ask.as_deref()
+            && let Some(bridge) = closing::worker_doc(hub, &self.worker).await?
+            && let Some(asks) = bridge["asks"].as_array()
+            && !asks.iter().any(|a| a["id"] == ask)
+        {
+            return Ok(Wait::Over);
+        }
         let seat = self.worker.seat().key().map_err(anyhow::Error::msg)?;
         let doc = hub.doc_get(&format!("doc.state.seat.{seat}")).await?;
         let folded = doc.filter(|doc| {
             let place = doc.value["folded"]["place"].as_u64();
             place.is_some_and(|place| place >= self.trigger)
         });
-        if let Some(doc) = &folded {
-            let wait = &doc.value["waits"];
-            if wait["result"] != "not-run" {
-                return Ok(Wait::Over);
-            }
-            // State projects one wait. For a different ask, check the bridge's
-            // outstanding asks, which an admitted assign can have cleared.
-            if let Some(ask) = self.ask.as_deref()
-                && wait["ask"] != ask
-                && let Some(bridge) = closing::worker_doc(hub, &self.worker).await?
-                && let Some(asks) = bridge["asks"].as_array()
-                && !asks.iter().any(|a| a["id"] == ask)
-            {
-                return Ok(Wait::Over);
-            }
+        if let Some(doc) = &folded
+            && doc.value["waits"]["result"] != "not-run"
+        {
+            return Ok(Wait::Over);
         }
         if self.replaced(hub).await? {
             return Ok(Wait::Over);
@@ -423,11 +455,15 @@ impl Rerun {
     /// test run a newer build, whose own tests follow it.
     async fn replaced(&self, hub: &dyn Hub) -> Result<bool> {
         const BUILDS: &str = "doc.builder.build.";
-        const RUNS: &str = "doc.tester.run.";
         let prefixes: &[&str] = if self.test {
             &[RUNS, BUILDS]
         } else {
             &[BUILDS]
+        };
+        let predecessors = if self.test {
+            self.predecessors(hub).await?
+        } else {
+            BTreeSet::new()
         };
         for &prefix in prefixes {
             let same_kind = self.test == (prefix == RUNS);
@@ -437,7 +473,7 @@ impl Rerun {
                 let id = key.strip_prefix(prefix).unwrap_or_default();
                 let (made, ours) = (id.get(..15), self.id.get(..15));
                 // The retry link orders attempts made in the same second.
-                if same_kind && self.retry_of.as_deref() == Some(id) {
+                if same_kind && predecessors.contains(id) {
                     continue;
                 }
                 let newer = made > ours || (same_kind && made == ours && id != self.id);

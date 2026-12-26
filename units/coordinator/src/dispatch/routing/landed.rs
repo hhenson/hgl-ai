@@ -706,14 +706,7 @@ impl Handling<'_> {
         let revision = rules_doc.revision;
         let rules: Rules = serde_json::from_value(rules_doc.value)?;
         let mut snapshot = j.snapshot(hub).await?;
-        j.row.proofs.restore(&mut snapshot);
-        // A retry competes for its own reservation, never against it.
-        if let Some(order) = &j.row.routing.review
-            && let Some((w, b)) = &order.intent.reviewer
-            && snapshot.pending.get(w) == Some(b)
-        {
-            snapshot.pending.remove(w);
-        }
+        j.row.restore_review_proofs(&mut snapshot);
         let mut work = j.row.work.clone();
         work.writers.extend(landed.writers.iter().cloned());
         work.class = Some(landed.class.complexity);
@@ -776,21 +769,8 @@ impl Handling<'_> {
                     if landed.writers.contains(family) {
                         return Err(format!("{family} wrote the change"));
                     }
-                    let prospective = Receipt {
-                        seq: u64::MAX,
-                        seat: key.clone(),
-                        family: family.into(),
-                        model: model.into(),
-                        effort: row.proofs.effort(&w, b, family, pool.snapshot),
-                        runtime: KnownFact::Unknown("not recorded by receipt".into()),
-                        proof: ProofFact::Proven {
-                            kind: Proof::Bridge,
-                            note: None,
-                        },
-                        main: MainFact::Current,
-                        carry: Carry::Exact,
-                        verdict: "clean".into(),
-                    };
+                    let prospective =
+                        row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
                     refuses(&prospective).map_or(Ok(()), Err)
                 })?;
                 let reason = format!(
