@@ -1935,10 +1935,12 @@ impl Handling<'_> {
                     tried(&j.row);
                     continue;
                 }
-                // The wake can have parked this task before losing its ack.
-                // Even if room opened since, only a new wake may offer it
-                // again. A pending step above still needs its own finish.
-                if recovery && let Some(m) = hub.fetch(&Step::offer_id(trigger, &task)).await? {
+                // A rules change or monitor wake can lose its ack after
+                // parking this task. Parking leaves resume unchanged, so check
+                // its decision before reserving newly available room.
+                if offer.is_some()
+                    && let Some(m) = hub.fetch(&Step::offer_id(trigger, &task)).await?
+                {
                     ensure!(
                         m.env.sender == hub.identity()
                             && m.env.kind == "evt.coordinator.decision"
@@ -1993,7 +1995,7 @@ impl Handling<'_> {
                 let told = word == j.row.parked;
                 if let Some(step) = refused
                     && ((j.row.closing.replayed != trigger && told)
-                        || (!recovery && hub.fetch(&step.id()).await?.is_some()))
+                        || (offer.is_none() && hub.fetch(&step.id()).await?.is_some()))
                 {
                     // Its refusal is on record. Say nothing new, but keep what
                     // it waits for now.

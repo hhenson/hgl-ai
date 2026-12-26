@@ -905,8 +905,24 @@ async fn resuming_offers_each_eligible_task_once_and_keeps_owner_questions() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+async fn current_rules_change(ctx: &Ctx, seq: u64) -> Message {
+    let doc = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    let mut rules = super::start_labels::rules_changed(seq);
+    rules.body["revision"] = json!(doc.revision.0);
+    rules
+}
+
 #[tokio::test]
 async fn replaying_a_resume_preserves_its_park_even_when_room_opens() {
+    replay_resume(false).await;
+}
+
+#[tokio::test]
+async fn replaying_a_rules_change_preserves_its_park_even_when_room_opens() {
+    replay_resume(true).await;
+}
+
+async fn replay_resume(by_rules: bool) {
     let (mut p, unit, ctx, m) = setup().await;
     roomy(&p, 0).await;
     let answering = p.answer_requests(&unit).await;
@@ -917,8 +933,14 @@ async fn replaying_a_resume_preserves_its_park_even_when_room_opens() {
     let mut monitor = Monitor::default();
     check_queue(&mut monitor, &ctx).await;
     roomy(&p, 1).await;
-    check_queue(&mut monitor, &ctx).await;
-    let wake = work_events(&p, "evt.coordinator.decision").remove(0);
+    let wake = if by_rules {
+        let mut rules = current_rules_change(&ctx, 3).await;
+        inject(&p, &mut rules);
+        rules
+    } else {
+        check_queue(&mut monitor, &ctx).await;
+        work_events(&p, "evt.coordinator.decision").remove(0)
+    };
     // The decision is published but its note is still due on this delivery.
     let mut interrupted = dispatch();
     interrupted.notes = Arc::new(CutDelivery);
@@ -938,9 +960,10 @@ async fn replaying_a_resume_preserves_its_park_even_when_room_opens() {
     assert_eq!(parked(&p), 3);
 
     check_queue(&mut Monitor::default(), &ctx).await;
-    let wakes = work_events(&p, "evt.coordinator.decision");
-    assert_eq!(wakes.len(), 2);
-    assert_eq!(dispatch().handle(&ctx, &wakes[1]).await, Handled::Done);
+    let mut wakes = work_events(&p, "evt.coordinator.decision");
+    assert_eq!(wakes.len(), if by_rules { 1 } else { 2 });
+    let next = wakes.pop().unwrap();
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
     assert_eq!(assigned(&p), [66, 77]);
     assert_eq!(bind_requests(&p).len(), 2);
     assert!(answering.findings().is_empty());
@@ -1049,16 +1072,7 @@ async fn recheck_and_rules_share_one_resume_even_on_a_refused_bind() {
         let mut monitor = Monitor::default();
         check_queue(&mut monitor, &ctx).await;
         roomy(&p, 1).await;
-        let revision = ctx
-            .hub
-            .doc_get("doc.rules.rules")
-            .await
-            .unwrap()
-            .unwrap()
-            .revision
-            .0;
-        let mut rules = super::start_labels::rules_changed(2);
-        rules.body["revision"] = json!(revision);
+        let mut rules = current_rules_change(&ctx, 2).await;
         if !watch_first {
             inject(&p, &mut rules);
         }
