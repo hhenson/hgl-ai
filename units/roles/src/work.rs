@@ -2637,7 +2637,7 @@ impl Trees {
             }
         };
         drop(lock);
-        self.undo_merge(dir, rec)?;
+        self.undo_merge(dir, rec, true)?;
         Ok(not)
     }
 
@@ -2663,7 +2663,7 @@ impl Trees {
     }
 
     /// Undo the role's merge where nobody has worked on it: before a run was shown it, or
-    /// with the work tree as the merge left it and no run that accepted that. A merge
+    /// with its own paths still as the merge left them and no run that accepted that. A merge
     /// whose commit is in the journal stays: the next step finishes that commit, and can do
     /// so only in this merge ([`Trees::finish_journal`]).
     pub(crate) fn drop_merge(&self, dir: &Path) -> Result<()> {
@@ -2672,19 +2672,9 @@ impl Trees {
         let Some(m) = rec.merging.as_ref().filter(|_| rec.committing.is_none()) else {
             return Ok(());
         };
-        let untouched = || -> Result<bool> {
-            let Some(git_dir) = self.git.checkout_git_dir(&self.checkout)? else {
-                return Ok(false);
-            };
-            Ok(
-                merge_heads(&git_dir)?.as_deref() == Some(std::slice::from_ref(&m.base))
-                    && m.tree.as_deref()
-                        == Some(&self.work_tree(&self.checkout, &git_dir, &rec.behind)?),
-            )
-        };
-        let begun = m.undoing || m.restoring.is_some();
-        if !m.shown || begun || (!m.accepted && untouched()?) {
-            self.undo_merge(dir, &mut rec)?;
+        let must = !m.shown || m.undoing || m.restoring.is_some();
+        if must || !m.accepted {
+            self.undo_merge(dir, &mut rec, must)?;
         }
         Ok(())
     }
@@ -2729,7 +2719,7 @@ impl Trees {
         if let Some(merging) = &mut rec.merging {
             merging.undoing = true;
         }
-        self.undo_merge(dir, &mut rec)?;
+        self.undo_merge(dir, &mut rec, true)?;
         let not = match self.merge_locked(dir, &mut rec, &base, MergeFor::SentBack, &|_| None) {
             Ok(Merged::Yes) => None,
             Ok(Merged::No(why) | Merged::Stale(why)) => Some(why),
@@ -2800,9 +2790,10 @@ impl Trees {
     }
 
     /// Undo the role's merge. Only its own files go ([`Trees::undo_files`]), but for a model
-    /// that asked for the merge afresh. One that nobody was shown is left as it is where the
-    /// branch moved since it began.
-    fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord) -> Result<()> {
+    /// that asked for the merge afresh. With `must`, a merge that nobody was shown is left as
+    /// it is where the branch moved since it began; without `must`, a shown merge that was
+    /// touched or moved stays untouched.
+    fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord, must: bool) -> Result<()> {
         let src = &self.checkout;
         let Some(git_dir) = self.git.checkout_git_dir(src)? else {
             return Err(TreeError::Invalid("the tree has no checkout".into()));
@@ -2816,6 +2807,14 @@ impl Trees {
         let Some(m) = &mut rec.merging else {
             return Ok(());
         };
+        if !must {
+            let same_merge = m.tree.is_some()
+                && merge_heads(&git_dir)?.as_deref() == Some(std::slice::from_ref(&m.base))
+                && m.head.as_deref().is_none_or(|head| head == now);
+            if !same_merge {
+                return Ok(());
+            }
+        }
         if !m.shown
             && let Some(began) = m.head.as_ref().filter(|head| **head != now)
         {
@@ -2829,13 +2828,17 @@ impl Trees {
             rec.merging = None;
             return write_work(dir, rec);
         }
-        if m.undoing {
+        let undone = if m.undoing {
             write_work(dir, rec)?;
             self.git
                 .run(src, args(&["read-tree", "--reset", "-u", "HEAD"]))?;
             self.git.run(src, args(&["clean", "--quiet", "-ffd"]))?;
+            true
         } else {
-            self.undo_files(dir, &git_dir, rec)?;
+            self.undo_files(dir, &git_dir, rec, must)?
+        };
+        if !undone {
+            return Ok(());
         }
         for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
             match std::fs::remove_file(git_dir.join(f)) {
@@ -2849,16 +2852,24 @@ impl Trees {
         write_work(dir, rec)
     }
 
-    /// Put back what the merge that waits changes, and nothing else. A file of it
+    /// Put back what the merge that waits changes, and nothing else. With `must`, a file of it
     /// that is neither as HEAD has it nor as the merge wrote it, in the checkout or in the
-    /// index, is somebody's, and so is one where a file to put back belongs: then nothing is
-    /// changed. The index is locked from the first check until the new one is in its place.
-    /// Nobody can lock the checkout, so each file is moved aside and looked at again before
-    /// it goes ([`Aside`]), and none is written over.
-    fn undo_files(&self, dir: &Path, git_dir: &Path, rec: &mut WorkRecord) -> Result<()> {
+    /// index, or an obstacle where a file to put back belongs, is an error. Without `must`,
+    /// the merge goes only while every path of it is still as the merge left it, with no
+    /// obstacle in its way; otherwise it stays and `Ok(false)` is returned. The index is
+    /// locked from the first check until the new one is in its place. Nobody can lock the
+    /// checkout, so each file is moved aside and looked at again before it goes ([`Aside`]),
+    /// and none is written over.
+    fn undo_files(
+        &self,
+        dir: &Path,
+        git_dir: &Path,
+        rec: &mut WorkRecord,
+        must: bool,
+    ) -> Result<bool> {
         let src = self.checkout.as_path();
         let Some(m) = &rec.merging else {
-            return Ok(());
+            return Ok(false);
         };
         let (base, behind) = (m.base.as_str(), &rec.behind);
         let Some(_index) = MarkedLock::take(git_dir, "index.lock")? else {
@@ -2888,7 +2899,6 @@ impl Trees {
         aside.look(&touched)?;
         let pins: Vec<_> = pins.into_iter().collect();
         let now = self.work_tree_at(src, git_dir, behind, &pins)?;
-        tracing::warn!(%base, "a merge is undone: the files before it are tree {now}");
         let mut changed = self.changed_paths(src, &["HEAD", &now])?;
         changed.retain(|p| touched.contains(p));
         let mut edited = match (&m.labeled, &m.tree) {
@@ -2901,16 +2911,25 @@ impl Trees {
             }
             (None, _) => self.changed_paths(src, &[&merged, &now])?,
         };
-        edited.retain(|p| changed.contains(p));
+        if must {
+            edited.retain(|p| changed.contains(p));
+        } else {
+            edited.retain(|p| touched.contains(p));
+        }
         // The index can hold another version than the checkout. Its unmerged entries are the
         // merge's.
         let staged = |tree: &str| self.changed_paths(src, &["--cached", "--diff-filter=u", tree]);
-        let (ours, theirs) = (staged("HEAD")?, staged(&merged)?);
-        edited.extend(
-            ours.intersection(&theirs)
-                .filter(|p| touched.contains(*p))
-                .cloned(),
-        );
+        let theirs = staged(&merged)?;
+        if must {
+            let ours = staged("HEAD")?;
+            edited.extend(
+                ours.intersection(&theirs)
+                    .filter(|p| touched.contains(*p))
+                    .cloned(),
+            );
+        } else {
+            edited.extend(theirs.into_iter().filter(|p| touched.contains(p)));
+        }
         // What HEAD has of the merge's files: `<mode> <type> <object>\t<path>`.
         let mut home = BTreeMap::new();
         let listed = args(&["ls-tree", "-r", "-z", "HEAD"]);
@@ -2944,8 +2963,13 @@ impl Trees {
             );
         }
         if !edited.is_empty() {
-            return Err(not_undone(&edited));
+            return if must {
+                Err(not_undone(&edited))
+            } else {
+                Ok(false)
+            };
         }
+        tracing::warn!(%base, "a merge is undone: the files before it are tree {now}");
 
         let new = private_index(git_dir, "undo");
         let undone = (|| -> Result<()> {
@@ -2987,7 +3011,7 @@ impl Trees {
         if undone.is_err() {
             let _ = std::fs::remove_file(&new);
         }
-        undone
+        undone.map(|()| true)
     }
 
     /// Set the paths `touched`, and no other, in the private index `index` to what HEAD has

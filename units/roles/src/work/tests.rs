@@ -1155,13 +1155,33 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     assert!(!e.git_dir().join("index.lock").exists());
     assert!(!e.dir.join("undo").exists());
 
-    // A run was given the merge, and the role died before it changed anything.
+    // A run was given the merge, and the role died after only an unrelated edit.
     e.at("merge", &edit);
     e.shown(&base);
+    e.write("own.txt", "own\n");
     e.trees.drop_merge(&e.dir).unwrap();
     gone();
     kept();
+    assert_eq!(
+        std::fs::read_to_string(src.join("own.txt")).unwrap(),
+        "own\n"
+    );
     clear();
+
+    // Settling a merge path back to HEAD's version still keeps a shown merge.
+    e.shown(&base);
+    e.write("both.txt", "ours\n");
+    e.trees.drop_merge(&e.dir).unwrap();
+    assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
+    assert_eq!(
+        std::fs::read_to_string(src.join("both.txt")).unwrap(),
+        "ours\n"
+    );
+    clear();
+    e.trees.drop_merge(&e.dir).unwrap();
+    let mut rec = e.record();
+    rec.merging = None;
+    write_work(&e.dir, &rec).unwrap();
 
     // The branch moved before the next role.
     e.at("merge", &edit);

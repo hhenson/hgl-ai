@@ -347,6 +347,98 @@ fn a_role_killed_with_an_untouched_merge_commits_it_only_after_a_run_that_ended_
     }
 }
 
+/// hgl-ai#4879: an unrelated edit after the prompt is shown does not accept an untouched
+/// markerless conflict when the run fails or is killed, while settling it keeps the merge.
+#[test]
+fn an_unrelated_edit_after_launch_does_not_keep_an_unaccepted_merge() {
+    for mode in ["failed", "killed", "settled"] {
+        let f = Fixture::new();
+        let main = f.conflicting();
+        f.only_gone();
+        match mode {
+            "failed" => {
+                script(
+                    &f.root.join("bin/seat-claude"),
+                    "if [ \"$1\" = where ]; then exec location/program \"$@\"; fi\n\
+                     cat >prompt\n\
+                     echo own >\"$9/own\"\n\
+                     echo '{\"line\":\"result\",\"result_ok\":false,\"ended\":{\"kind\":\"exited\",\"status\":1}}'\n\
+                     exit 1",
+                );
+                let r = f.turn(&f.sent_back(&main));
+                assert_eq!(r["outcome"], "failed", "{r}");
+                f.pushed(&r);
+                assert_eq!(
+                    (f.rev("HEAD^2"), f.show("HEAD:own")),
+                    (None, "own\n".into())
+                );
+                assert!(f.rev("MERGE_HEAD").is_none() && !f.src.join("gone").exists());
+            }
+            "killed" => {
+                f.fifo("started");
+                f.fifo("hold");
+                script(
+                    &f.root.join("bin/seat-claude"),
+                    &format!(
+                        "if [ \"$1\" = where ]; then exec location/program \"$@\"; fi\n\
+                         cat >prompt\n\
+                         echo own >\"$9/own\"\n\
+                         echo ready >'{root}/started'\n\
+                         exec cat '{root}/hold'",
+                        root = f.root.display()
+                    ),
+                );
+                let mut child = f
+                    .command(&f.sent_back(&main))
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut started = BufReader::new(fs::File::open(f.root.join("started")).unwrap());
+                let mut line = String::new();
+                started.read_line(&mut line).unwrap();
+                assert_eq!(line, "ready\n");
+                child.kill().unwrap();
+                let status = child.wait().unwrap();
+                assert!(!status.success());
+                fs::write(f.root.join("hold"), "").unwrap();
+                assert_eq!(f.rev("MERGE_HEAD"), Some(main.clone()));
+
+                f.model("");
+                let mut next = main_moved::said();
+                next["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+                next["owed"] = json!({"turn":"evt-killed"});
+                let r = f.turn(&next);
+                assert_eq!(r["outcome"], "clean", "{r}");
+                f.pushed(&r);
+                assert_eq!(r["owed_end"]["head"], json!(f.head()), "{r}");
+                assert_eq!(
+                    (f.rev("HEAD^2"), f.show("HEAD:own")),
+                    (None, "own\n".into())
+                );
+                assert!(f.rev("MERGE_HEAD").is_none() && !f.src.join("gone").exists());
+            }
+            _ => {
+                // Deleting `gone` matches HEAD's absence, yet settles the merge path and keeps
+                // the merge.
+                script(
+                    &f.root.join("bin/seat-claude"),
+                    "if [ \"$1\" = where ]; then exec location/program \"$@\"; fi\n\
+                     cat >prompt\n\
+                     rm \"$9/gone\"\n\
+                     echo '{\"line\":\"result\",\"result_ok\":false,\"ended\":{\"kind\":\"exited\",\"status\":1}}'\n\
+                     exit 1",
+                );
+                let r = f.turn(&f.sent_back(&main));
+                assert_eq!(r["outcome"], "failed", "{r}");
+                f.pushed(&r);
+                assert_eq!(f.rev("HEAD^2"), Some(main));
+                assert!(f.rev("HEAD:gone").is_none() && f.rev("MERGE_HEAD").is_none());
+            }
+        }
+    }
+}
+
 /// hgl-ai#4879: a start that failed, in cap or in the adaptor, shows nobody the merge,
 /// whatever else changed or ended the run.
 #[test]
