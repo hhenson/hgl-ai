@@ -622,9 +622,16 @@ async fn clear(p: &Player, seq: u64, worker: &Value) -> Message {
     m
 }
 
+async fn capacity(p: &Player, n: u64) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(n)
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
-    for cleared_first in [true, false] {
+    for (cleared_first, pause) in [(true, false), (false, false), (false, true)] {
         let (p, unit, ctx, labelled) = setup().await;
         let answering = p.answer_requests(&unit).await;
         let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
@@ -646,8 +653,29 @@ async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
             play(&ctx, &rules).await;
             assert_eq!(binds().len(), 1);
             let cleared = clear(&p, 25, &impl_).await;
-            play(&ctx, &cleared).await;
-            play(&ctx, &cleared).await;
+            if pause {
+                capacity(&p, 0).await;
+                play(&ctx, &cleared).await;
+                let park = decisions(&p, "park").pop().unwrap();
+                assert_eq!(park.body["trigger"], 25);
+                assert_eq!(park.body["paused"], true);
+                // Lose the ack. Only a new trigger may take the place.
+                capacity(&p, 1).await;
+                play(&ctx, &cleared).await;
+                assert_eq!(binds().len(), 1);
+                let resume = event("rules/evt.rules.changed.v1.examples/ok/set", 26);
+                play(&ctx, &resume).await;
+            } else {
+                // A published assignment still owes its note after a cut.
+                let mut interrupted = service();
+                interrupted.notes = Arc::new(CutDelivery);
+                let cut = interrupted.handle(&ctx, &cleared).await;
+                assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+                assert_eq!(binds().len(), 2);
+                assert_eq!(all(&p, "note.assign").len(), 1);
+                play(&ctx, &cleared).await;
+                play(&ctx, &cleared).await;
+            }
         }
         play(&ctx, &again).await;
         assert_eq!(binds().len(), 2, "{cleared_first}");
@@ -776,10 +804,7 @@ async fn an_operators_step_binds_the_cleared_worker_of_a_task_opened_again() {
     let (p, unit, ctx, labelled) = setup().await;
     let answering = p.answer_requests(&unit).await;
     let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
-    revise(&p, "rules", "doc.rules.rules", |r| {
-        r["tasks_in_hand"] = json!(0)
-    })
-    .await;
+    capacity(&p, 0).await;
     play(&ctx, &at(22, "issue-opened")).await;
     let again = at(23, "labelled");
     fold(&p, &again).await;

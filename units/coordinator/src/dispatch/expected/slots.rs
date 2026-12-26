@@ -6,6 +6,9 @@ use super::*;
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Cursor {
     through: Option<u64>,
+    // While a pass is unreadable, tick deadlines can advance on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ticks_through: Option<u64>,
     started: bool,
     #[serde(default)]
     suspended: bool,
@@ -21,11 +24,24 @@ pub(super) struct Cursor {
     running: BTreeSet<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Scope {
+    Tick,
+    Pass,
+    Both,
+}
+
+#[derive(Clone)]
+pub(super) struct Observation {
+    pub(super) row: Value,
+    pub(super) scope: Scope,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     previous: BTreeMap<String, Cursor>,
     pub(super) checked: BTreeMap<String, Cursor>,
-    pub(super) past: BTreeMap<(Time, bool), Vec<Value>>,
+    pub(super) past: BTreeMap<(Time, bool), Vec<Observation>>,
     pub(super) unreadable: BTreeSet<(String, String)>,
     pub(super) unreadable_ticks: BTreeSet<String>,
 }
@@ -53,17 +69,19 @@ impl History {
         }
     }
 
-    fn record(&mut self, due: Time, grace: u64, tick: Option<Time>, row: &Value) {
+    fn record(&mut self, due: Time, grace: u64, tick: Option<Time>, observation: Observation) {
         // Both records can be present by the first check after a deadline.
         let late = |at: Time| (at - due).num_seconds() > grace as i64;
         let missed = tick.is_some_and(late);
-        if missed || stamp(&row["ended_at"]).is_some_and(late) {
-            let mut deadline = row.clone();
-            deadline["missing_tick"] = json!(missed);
-            deadline["state"] = json!("overdue");
+        if missed && observation.scope != Scope::Pass
+            || !missed && stamp(&observation.row["ended_at"]).is_some_and(late)
+        {
+            let mut deadline = observation.clone();
+            deadline.row["missing_tick"] = json!(missed);
+            deadline.row["state"] = json!("overdue");
             self.past.entry((due, false)).or_default().push(deadline);
         }
-        self.past.entry((due, true)).or_default().push(row.clone());
+        self.past.entry((due, true)).or_default().push(observation);
     }
 }
 
@@ -148,11 +166,15 @@ impl Job {
             row["state"] = json!("never_started");
             return Ok(row);
         };
+        before.resume(first, now, self.every_seconds.max(1));
         if now < first {
+            // A later disable must only skip slots due after that change.
+            if let Some(h) = history {
+                h.checked.insert(key, before);
+            }
             row["state"] = json!("not_due");
             return Ok(row);
         }
-        before.resume(first, now, self.every_seconds.max(1));
         let mut cursor = before.clone();
         // Stage this job alone. If its evidence cannot be read, publish a
         // warning and retry from its old cursor without losing other jobs.
@@ -163,22 +185,23 @@ impl Job {
         let result = match result {
             Ok(result) => result,
             Err(e) if e.is::<HubError>() => {
-                cursor = before;
-                staged = None;
+                cursor = before.clone();
+                staged = history.as_ref().map(|_| History::default());
                 if let Some(h) = &mut history {
                     h.unreadable
                         .insert((self.repo.clone(), self.schedule.clone()));
                 }
-                // The tick is independent of the pass. With a problem set,
-                // inspect only the current tick and its fallback, without
-                // advancing the cursor or retrying any pass reads.
+                // Replay only tick deadlines. Keep the unchecked passes
+                // and their suspension boundaries for the next reading.
                 row["problem"] = json!("evidence");
                 match self
-                    .inspect(hub, row.clone(), first, now, &mut cursor.clone(), None)
+                    .inspect(hub, row.clone(), first, now, &mut cursor, staged.as_mut())
                     .await
                 {
                     Ok(report) => report,
                     Err(e) if e.is::<HubError>() => {
+                        cursor = before;
+                        staged = None;
                         if let Some(h) = &mut history {
                             h.unreadable_ticks.insert(self.schedule.clone());
                         }
@@ -214,24 +237,46 @@ impl Job {
         let period = self.every_seconds.max(1);
         let slot = |index: u64| first + Duration::seconds((index * period) as i64);
         let current = elapsed / period;
-        let expired = elapsed.checked_sub(self.grace_seconds).map(|n| n / period);
+        let expired = elapsed
+            .checked_sub(self.grace_seconds)
+            .map(|n| n / period)
+            .max(cursor.through)
+            .max(cursor.ticks_through);
+        let ticks_only = row["problem"] == "evidence";
         let mut latest = None;
         if let Some(history) = history {
             // A deadline can pass while the worker is still running. Its
             // eventual failure is separate evidence, even if a newer pass
             // already succeeded. Never replay the deadline itself.
-            for i in std::mem::take(&mut cursor.running) {
+            let running = if ticks_only {
+                BTreeSet::new()
+            } else {
+                std::mem::take(&mut cursor.running)
+            };
+            for i in running {
                 let due = slot(i);
-                let (result, _) = self.at(hub, row.clone(), due, now).await?;
+                let (result, _) = self.at(hub, row.clone(), due, now, true).await?;
                 cursor.started |= result["started_at"].is_string();
                 if result["ended_at"].is_null() {
                     cursor.running.insert(i);
                 } else {
-                    history.past.entry((due, true)).or_default().push(result);
+                    history
+                        .past
+                        .entry((due, true))
+                        .or_default()
+                        .push(Observation {
+                            row: result,
+                            scope: Scope::Pass,
+                        });
                 }
             }
-            if let Some(end) = expired.filter(|end| Some(*end) > cursor.through) {
-                let start = cursor.through.map_or(0, |n| n + 1);
+            let checked = if ticks_only {
+                cursor.ticks_through.max(cursor.through)
+            } else {
+                cursor.through
+            };
+            if let Some(end) = expired.filter(|end| Some(*end) > checked) {
+                let start = checked.map_or(0, |n| n + 1);
                 let mut slots = self.outstanding(hub, first, start, end).await?;
                 // A gap that crosses a suspension needs a representative
                 // after it, even when there was no tick on either side.
@@ -245,18 +290,38 @@ impl Job {
                         continue;
                     }
                     let due = slot(i);
-                    let (mut past, tick) = self.at(hub, row.clone(), due, now).await?;
+                    let (mut past, tick) = self.at(hub, row.clone(), due, now, true).await?;
                     cursor.track(i, tick, &mut past);
-                    history.record(due, self.grace_seconds, tick, &past);
+                    let scope = if ticks_only {
+                        Scope::Tick
+                    } else if Some(i) <= cursor.ticks_through {
+                        Scope::Pass
+                    } else {
+                        Scope::Both
+                    };
+                    history.record(
+                        due,
+                        self.grace_seconds,
+                        tick,
+                        Observation {
+                            row: past.clone(),
+                            scope,
+                        },
+                    );
                     latest = Some(past);
                 }
-                cursor.through = Some(end);
-                cursor.pauses.retain(|&(_, last)| last >= end);
+                if ticks_only {
+                    cursor.ticks_through = Some(end);
+                } else {
+                    cursor.through = Some(end);
+                    cursor.ticks_through = None;
+                    cursor.pauses.retain(|&(_, last)| last >= end);
+                }
             }
         }
         // Continue checking the last expired slot for recovery until a new
         // automatic tick arrives. Grace alone never closes an alarm.
-        let fallback = expired.max(cursor.through).filter(|&i| !cursor.skips(i));
+        let fallback = expired.filter(|&i| !cursor.skips(i));
         if cursor.skips(current) {
             let mut idle = row;
             idle["due"] = json!(utc_stamp(slot(current)));
@@ -264,7 +329,7 @@ impl Job {
             return Ok(idle);
         }
         if fallback != Some(current) {
-            let (mut present, tick) = self.at(hub, row.clone(), slot(current), now).await?;
+            let (mut present, tick) = self.at(hub, row.clone(), slot(current), now, false).await?;
             if tick.is_some() || fallback.is_none() {
                 cursor.observe(&mut present);
                 return Ok(present);
@@ -274,7 +339,12 @@ impl Job {
             return Ok(latest);
         }
         let index = fallback.unwrap_or(current);
-        let (mut latest, tick) = self.at(hub, row, slot(index), now).await?;
+        let (mut latest, tick) = self.at(hub, row, slot(index), now, true).await?;
+        if ticks_only && tick.is_some() && Some(index) <= cursor.through {
+            // Its tick arrived after the deadline scan. That scan will not
+            // visit the slot again, so retry the pass with unfinished work.
+            cursor.running.insert(index);
+        }
         cursor.track(index, tick, &mut latest);
         Ok(latest)
     }
@@ -285,12 +355,12 @@ impl Job {
         mut row: Value,
         due: Time,
         now: Time,
+        late: bool,
     ) -> Result<(Value, Option<Time>)> {
         let key = format!("{}.{}", observed(&self.schedule)?, utc_stamp(due));
         let tick = read(hub, &key).await?;
         row["due"] = json!(utc_stamp(due));
         let seen = stamp(&tick["due"]) == Some(due);
-        let late = (now - due).num_seconds() as u64 >= self.grace_seconds;
         row["missing_tick"] = json!(!seen && late);
         let pass = if seen && row["problem"].is_null() {
             match self.pass(hub, &tick).await {

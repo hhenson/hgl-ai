@@ -1,6 +1,7 @@
 //! One durable opening per cause. Save both the open set and its outgoing
 //! changes before publishing anything. A lost acknowledgement reuses the ID.
 use super::*;
+use slots::Scope;
 
 const KEY: &str = "doc.coordinator.alerts";
 
@@ -36,17 +37,24 @@ pub(super) enum Alert {
 pub(super) type Causes = BTreeMap<Alert, Option<Time>>;
 
 pub(super) fn job(row: &Value, open: &mut Causes) {
+    observe(row, open, Scope::Both);
+}
+
+fn observe(row: &Value, open: &mut Causes, scope: Scope) {
     let due = stamp(&row["due"]);
     let schedule = row["schedule"].as_str().unwrap().to_owned();
     let repo = row["repo"].as_str().unwrap().to_owned();
     // A schedule can be missing ticks independently of job faults.
-    if row["missing_tick"] == true && row["problem"] != "schedule" {
+    if scope != Scope::Pass && row["missing_tick"] == true && row["problem"] != "schedule" {
         open.insert(
             Alert::MissingTick {
                 schedule: schedule.clone(),
             },
             due,
         );
+    }
+    if scope == Scope::Tick {
+        return;
     }
     let cause = if let Some(problem) = row["problem"].as_str() {
         problem
@@ -163,18 +171,21 @@ impl Ledger {
                 .collect();
             then.retain(|cause, at| {
                 *at > Some(due)
-                    || !rows.iter().any(|r| match cause {
+                    || !rows.iter().any(|observation| match cause {
                         Alert::Job { repo, schedule, .. } => {
-                            r["repo"] == *repo && r["schedule"] == *schedule
+                            observation.scope != Scope::Tick
+                                && observation.row["repo"] == *repo
+                                && observation.row["schedule"] == *schedule
                         }
                         Alert::MissingTick { schedule } | Alert::Schedule { schedule } => {
-                            r["schedule"] == *schedule
+                            observation.scope != Scope::Pass
+                                && observation.row["schedule"] == *schedule
                         }
                         _ => false,
                     })
             });
-            for r in rows {
-                job(&r, &mut then);
+            for observation in rows {
+                observe(&observation.row, &mut then, observation.scope);
             }
             advanced |= self.update(then);
         }

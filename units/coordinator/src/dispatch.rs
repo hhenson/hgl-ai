@@ -1938,27 +1938,14 @@ impl Handling<'_> {
                     tried(&j.row);
                     continue;
                 }
-                // Any trigger can lose its ack after parking this task. Its
-                // decision ID cannot be reused when a place opens on replay.
-                // A pending step still needs to finish below.
-                if let Some(m) = hub.fetch(&Step::offer_id(trigger, &task)).await? {
-                    ensure!(
-                        m.env.sender == hub.identity()
-                            && m.env.kind == "evt.coordinator.decision"
-                            && m.env.v == 2
-                            && m.env.about.as_ref().is_some_and(|a| {
-                                a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue)
-                            })
-                            && m.body["rule"] == "queue-assign"
-                            && m.body["trigger"] == trigger,
-                        "decision id already used"
-                    );
-                    tried(&j.row);
-                    continue;
-                }
                 let class = j.row.work.class;
                 let before = j.row.short.is_some();
-                let in_hand = Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?;
+                let Some(in_hand) =
+                    Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?
+                else {
+                    tried(&j.row);
+                    continue;
+                };
                 if event.is_some()
                     && j.row
                         .pending
@@ -2048,14 +2035,33 @@ impl Handling<'_> {
         allowance::replace(hub, &short).await
     }
 
-    /// Pick a worker for the task, if it is due one. Gives the tasks in hand.
+    /// Pick a worker for the task, if it is due one. Gives the tasks in hand,
+    /// or None for an offer already decided on an earlier delivery.
     async fn admit(
         &self,
         hub: &dyn Hub,
         journal: &mut Journal,
         (trigger, freed): (u64, bool),
         previous_class: Option<Complexity>,
-    ) -> Result<usize> {
+    ) -> Result<Option<usize>> {
+        // Room offers, state wakes and cleared workers all use a scoped ID.
+        // A park leaves the task waiting, but losing its ack cannot give the
+        // same offer a new outcome. Pending steps go straight to finish.
+        let task = &journal.row.task;
+        if freed && let Some(m) = hub.fetch(&Step::offer_id(trigger, task)).await? {
+            ensure!(
+                m.env.sender == hub.identity()
+                    && m.env.kind == "evt.coordinator.decision"
+                    && m.env.v == 2
+                    && m.env.about.as_ref().is_some_and(|a| {
+                        a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue)
+                    })
+                    && m.body["rule"] == "queue-assign"
+                    && m.body["trigger"] == trigger,
+                "decision id already used"
+            );
+            return Ok(None);
+        }
         loop {
             let mut snapshot = journal.taken(hub).await?;
             let unread = journal.unread(&snapshot);
@@ -2091,7 +2097,7 @@ impl Handling<'_> {
                     journal.reserve(&worker, &binding)?;
                 }
             }
-            return Ok(snapshot.in_hand().len());
+            return Ok(Some(snapshot.in_hand().len()));
         }
     }
 
@@ -2589,7 +2595,7 @@ impl Handling<'_> {
         // under an old trigger if the rules have changed in the meantime.
         let mut changed = false;
         let mut woken = false;
-        let attempt = match fact {
+        let mut attempt = match fact {
             Fact::Seat(_) => {
                 self.judge_or_keep(hub, row, m).await?;
                 false
@@ -2832,7 +2838,9 @@ impl Handling<'_> {
             // The room is offered once, when all is folded.
             journal.row.wants_room = true;
         } else if attempt {
-            Box::pin(self.admit(hub, &mut journal, (trigger, woken), previous_class)).await?;
+            attempt = Box::pin(self.admit(hub, &mut journal, (trigger, woken), previous_class))
+                .await?
+                .is_some();
         }
         let row = &mut journal.row;
         if (changed || attempt) && !replay && !row.work.ended && row.review.active() {

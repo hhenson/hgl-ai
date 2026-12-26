@@ -1206,6 +1206,11 @@ async fn expected_slots_keep_an_overdue_start_until_its_terminal_result() {
 
 #[tokio::test]
 async fn expected_slots_follow_a_tick_first_seen_after_expiry() {
+    late_tick(false).await;
+    late_tick(true).await;
+}
+
+async fn late_tick(deny_pass: bool) {
     let r = Rig::new().await;
     r.counts().await;
     let mut tick = r.tick("unfinished");
@@ -1214,12 +1219,73 @@ async fn expected_slots_follow_a_tick_first_seen_after_expiry() {
     assert_eq!(r.check_job().await["missing_tick"], true);
     r.play(&mut tick).await;
     let key = r.start_pass().await;
-    assert_eq!(r.check_job().await["state"], "overdue");
+    if deny_pass {
+        assert_eq!(r.check_without(key).await["problem"], "evidence");
+    } else {
+        assert_eq!(r.check_job().await["state"], "overdue");
+    }
     r.finish_pass(key, "failed").await;
     r.p.clock.advance(chrono::Duration::seconds(3360));
     r.counted("later", "passed", 1).await;
     r.p.clock.advance(chrono::Duration::seconds(120));
     assert_eq!(r.check_job().await["state"], "completed");
+    assert_eq!(r.transitions("failed"), ["open", "recovered"]);
+}
+
+#[tokio::test]
+async fn expected_slots_remember_a_job_enabled_before_its_first_slot() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let first = r.ctx.hub.clock().now() + chrono::Duration::seconds(1);
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["first_due"] = json!(utc_stamp(first)))
+        .await;
+    assert_eq!(r.check_job().await["state"], "not_due");
+    r.p.clock.set(first);
+    r.counted("first", "failed", 1).await;
+    r.p.clock.advance(chrono::Duration::seconds(1));
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(false))
+        .await;
+    assert_eq!(r.check_job().await["state"], "off");
+    r.p.clock.advance(chrono::Duration::seconds(120));
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["enabled"] = json!(true))
+        .await;
+    assert_eq!(r.check_job().await["state"], "failed");
+    assert_eq!(r.transitions("failed"), ["open"]);
+}
+
+#[tokio::test]
+async fn expected_slots_larger_grace_does_not_recover_a_missing_tick() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.counted("first", "passed", 1).await;
+    r.p.clock.advance(chrono::Duration::seconds(3720));
+    assert_eq!(r.check_job().await["missing_tick"], true);
+    r.p.clock.advance(chrono::Duration::seconds(3480));
+    r.rules(|rules| rules["expected_work"]["jobs"][0]["grace_seconds"] = json!(3700))
+        .await;
+    for _ in 0..2 {
+        assert_eq!(r.check_job().await["missing_tick"], true);
+        assert_eq!(r.transitions("missing_tick"), ["open"]);
+        r.p.clock.advance(chrono::Duration::seconds(40));
+    }
+}
+
+#[tokio::test]
+async fn expected_slots_retry_a_pass_without_repeating_a_later_tick_gap() {
+    let r = Rig::new().await;
+    let key = r.unfinished(false).await;
+    assert_eq!(r.check_job().await["state"], "overdue");
+    r.p.clock.advance(chrono::Duration::seconds(3419));
+    let mut tick = r.tick("later");
+    tick.body["schedule"] = json!("counts");
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    assert_eq!(r.check_without(key).await["missing_tick"], true);
+    r.play(&mut tick).await;
+    assert_eq!(r.check_without(key).await["missing_tick"], false);
+    assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
+    r.finish_pass(key, "failed").await;
+    r.check_job().await;
+    assert_eq!(r.transitions("missing_tick"), ["open", "recovered"]);
     assert_eq!(r.transitions("failed"), ["open", "recovered"]);
 }
 
