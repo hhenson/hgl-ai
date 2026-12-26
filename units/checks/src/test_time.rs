@@ -752,7 +752,7 @@ fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
                         ) || (resolved.is_empty()
                             && matches!(
                                 imports.resolve_type_name(start, path).rsplit("::").next(),
-                                Some("NatsHub" | "PlayedRelay")
+                                Some("NatsHub" | "PlayedRelay" | "Endpoint")
                             ))
                         {
                             hub_offsets.insert(start);
@@ -1153,10 +1153,12 @@ mod other {
     fn local_repo_types_still_trigger_the_integration_boundary() {
         let hub = "kit/src/hub/nats.rs";
         let relay = "kit/src/testing/relay.rs";
+        let endpoint = "units/bridge/src/note_send.rs";
         let (files, manifests) = tree(&[
             ("kit/src/lib.rs", "mod hub; mod testing;"),
             ("kit/src/hub.rs", "mod nats;"),
             ("kit/src/testing.rs", "mod relay;"),
+            ("units/bridge/src/lib.rs", "mod note_send;"),
             (
                 hub,
                 "pub struct NatsHub;\n#[cfg(test)] mod tests { use super::*; #[test] fn check() { NatsHub::connect(settings); } }",
@@ -1165,8 +1167,16 @@ mod other {
                 relay,
                 "pub struct PlayedRelay;\nstruct TcpListener;\n#[test] fn check() {\n    PlayedRelay::serve(settings);\n    TcpListener::bind(settings);\n}",
             ),
+            (
+                endpoint,
+                "pub struct Endpoint;\n#[cfg(test)] mod tests { use super::*; #[test] fn check() { Endpoint::bind(); } }",
+            ),
         ]);
-        let expected = BTreeMap::from([(hub.to_owned(), vec![2]), (relay.to_owned(), vec![4])]);
+        let expected = BTreeMap::from([
+            (hub.to_owned(), vec![2]),
+            (relay.to_owned(), vec![4]),
+            (endpoint.to_owned(), vec![2]),
+        ]);
         assert_eq!(integration_sites(&files, &manifests), expected);
     }
 
