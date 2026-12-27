@@ -712,6 +712,177 @@ async fn a_builder_that_ends_its_last_builds_is_not_absent() {
     assert!(gone().await);
 }
 
+const SIGN: &str = "doc.builder.sign.host-a";
+
+/// A builder that has handed over and still runs FIRST. Its last sign is one interval old.
+async fn handed_over(memory: &MemoryHub, clock: &ScriptedClock) -> Site {
+    let site = Site::new(memory, LINUX).await;
+    let (worker, h) = (&site.worker, site.h.as_ref());
+    assert!(worker.live.take(FIRST).unwrap());
+    let running = (FIRST.to_owned(), Cancel::default());
+    worker.active.lock().unwrap().extend([running]);
+    worker.withdraw(h).await.unwrap();
+    let mut task = tokio::spawn(std::future::pending());
+    assert!(worker.hand_over(h, &mut task).await);
+    clock.advance(every());
+    site
+}
+
+fn every() -> chrono::Duration {
+    chrono::Duration::from_std(Waits::default().alive_every).unwrap()
+}
+
+/// The same once `builder.lock` is free: the task that gave the signs has ended.
+#[tokio::test(start_paused = true)]
+async fn a_builder_that_ends_its_last_builds_after_a_handover_is_not_absent() {
+    let (memory, clock) = fleet();
+    let site = handed_over(&memory, &clock).await;
+    let (worker, h) = (&site.worker, site.h.as_ref());
+    let sign = async || h.doc_get(SIGN).await.unwrap().unwrap();
+    let finish = worker.finish_held(h);
+    tokio::pin!(finish);
+    // At once, and then each time.
+    for _ in 0..2 {
+        assert!(finish.as_mut().now_or_never().is_none());
+        let sign = sign().await;
+        assert_eq!(sign.created, clock.now());
+        assert_eq!(sign.value["keeps_secs"], 120);
+        clock.advance(every());
+    }
+
+    // The next builder gives a sign of its own and is killed. That one stays while it holds.
+    let beat = async || {
+        let holds = Waits::default().alive_for;
+        alive::beat(h, LINUX, 1, holds, true).await.unwrap();
+        sign().await.revision
+    };
+    let next = beat().await;
+    for _ in 0..4 {
+        assert!(finish.as_mut().now_or_never().is_none());
+        assert_eq!(sign().await.revision, next);
+        clock.advance(every());
+    }
+    assert!(finish.as_mut().now_or_never().is_none());
+    let last = sign().await;
+    assert_eq!(last.created, clock.now());
+    let kept = json!({"host":LINUX,"owner":1,"holds_secs":0,"runs":false,"keeps_secs":120});
+    assert_eq!(last.value, kept);
+
+    // Another sign comes just before the write that would replace an expired one.
+    beat().await;
+    assert!(finish.as_mut().now_or_never().is_none());
+    let put = memory.gate(&format!("put:{SIGN}"));
+    clock.advance(holds());
+    assert!(finish.as_mut().now_or_never().is_none());
+    assert!(put.reached().now_or_never().is_some());
+    let fresh = beat().await;
+    put.open();
+    assert!(finish.as_mut().now_or_never().is_none());
+    assert_eq!(sign().await.revision, fresh);
+
+    worker.active.lock().unwrap().clear();
+    worker.finished.send_replace(());
+    finish.await;
+}
+
+/// The old one has just seen the sign of the next, and looks again after a whole interval.
+#[tokio::test(start_paused = true)]
+async fn a_next_builder_that_stops_leaves_no_gap_for_the_builds_of_the_old_one() {
+    let (memory, clock) = fleet();
+    let site = handed_over(&memory, &clock).await;
+    let h = site.h.as_ref();
+    let lane = Lane::for_shell(site.worker.lane.cfg.clone()).await.unwrap();
+    let next = Worker::new(lane);
+    next.signs.lock().await.owner = 1;
+    let _beside = next.look_beside(h).await.unwrap();
+    assert!(next.held_beside(FIRST));
+    next.admit();
+    next.beat(h).await.unwrap();
+    let finish = site.worker.finish_held(h);
+    tokio::pin!(finish);
+    assert!(finish.as_mut().now_or_never().is_none());
+    next.withdraw(h).await.unwrap();
+
+    let peer = memory.connect("builder.host-b");
+    let grace = std::time::Duration::from_secs(5);
+    for _ in 0..30 {
+        clock.advance(chrono::Duration::seconds(10));
+        let gone = alive::is_absent(&peer, MAC, LINUX, grace).await;
+        assert!(!gone.unwrap(), "{}", clock.now());
+        assert!(finish.as_mut().now_or_never().is_none());
+    }
+}
+
+/// The next builder reads shorter waits just after the old one has looked, which knows nothing
+/// of them. Then it is killed, or it stops. The old one's watch of the signs can have failed.
+#[tokio::test(start_paused = true)]
+async fn a_shorter_sign_of_the_next_builder_leaves_no_gap_for_the_builds_of_the_old_one() {
+    let faults = [Fault::No, Fault::Away, Fault::Lost];
+    for (stops, fault) in [false, true]
+        .into_iter()
+        .flat_map(|s| faults.map(|f| (s, f)))
+    {
+        let (memory, clock) = fleet();
+        let site = handed_over(&memory, &clock).await;
+        let h = site.h.as_ref();
+        let mut cfg = site.worker.lane.cfg.clone();
+        cfg.waits = Default::default();
+        let next = Worker::new(Lane::for_shell(cfg).await.unwrap());
+        next.signs.lock().await.owner = 1;
+        let _beside = next.look_beside(h).await.unwrap();
+        next.admit();
+        next.beat(h).await.unwrap();
+        let faulty = Faulty::at(&site.h, "watch", SIGN, fault, 1);
+        let finish = site.worker.finish_held(faulty.as_ref());
+        tokio::pin!(finish);
+        assert!(finish.as_mut().now_or_never().is_none());
+
+        let second = chrono::Duration::seconds(1);
+        clock.advance(second);
+        next.lane.cfg.waits.set(Waits {
+            alive_every: std::time::Duration::from_secs(1),
+            alive_for: std::time::Duration::from_secs(2),
+            ..Waits::default()
+        });
+        next.beat(h).await.unwrap();
+        if stops {
+            next.withdraw(h).await.unwrap();
+        }
+        let peer = memory.connect("builder.host-b");
+        let grace = std::time::Duration::from_secs(5);
+        for _ in 0..12 {
+            assert!(finish.as_mut().now_or_never().is_none());
+            clock.advance(second);
+            let gone = alive::is_absent(&peer, MAC, LINUX, grace).await;
+            assert!(!gone.unwrap(), "{stops} {}", clock.now());
+        }
+        let sign = doc(h, SIGN).await;
+        assert_eq!(
+            (&sign["owner"], &sign["keeps_secs"]),
+            (&json!(1), &json!(120))
+        );
+    }
+}
+
+/// The builds here must still be ended and waited for meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_first_sign_after_a_handover_that_fails_is_given_after_an_interval() {
+    let (memory, clock) = fleet();
+    let site = handed_over(&memory, &clock).await;
+    let sign = async || site.h.doc_get(SIGN).await.unwrap().unwrap();
+    let before = sign().await.revision;
+    let away = Faulty::at(&site.h, "get", SIGN, Fault::Away, 2);
+    let finish = site.worker.finish_held(away.as_ref());
+    tokio::pin!(finish);
+    for _ in 0..2 {
+        assert!(finish.as_mut().now_or_never().is_none());
+        assert_eq!(sign().await.revision, before);
+        clock.advance(every());
+    }
+    assert!(finish.as_mut().now_or_never().is_none());
+    assert_eq!(sign().await.created, clock.now());
+}
+
 /// The host is one of the inputs, so a build that moved away does other work from then on.
 #[tokio::test(start_paused = true)]
 async fn a_build_follows_no_leader_that_has_moved_away() {

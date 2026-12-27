@@ -18,6 +18,8 @@ pub(super) struct Known {
     ended: tokio::sync::watch::Sender<BTreeMap<String, Time>>,
     /// One at a time ends what a process left.
     pub(super) leaving: Arc<tokio::sync::Mutex<()>>,
+    /// This builder has begun to follow them: from then on it sees when one lets a build go.
+    followed: std::sync::atomic::AtomicBool,
     /// Nobody here follows them any more.
     left: std::sync::atomic::AtomicBool,
     /// How often this builder has begun to wait for the end of a process.
@@ -91,9 +93,20 @@ impl Worker {
         self.beside.builds.lock().unwrap().contains(id)
     }
 
+    /// Whether another process of this host runs any build.
+    pub(super) fn any_beside(&self) -> bool {
+        !self.beside.builds.lock().unwrap().is_empty()
+    }
+
     /// Whether a build in [`Worker::held_beside`] is still looked at once it is free.
     pub(super) fn follows_beside(&self) -> bool {
         !self.beside.left.load(SeqCst)
+    }
+
+    /// Whether a wait for the build `id` would hold up the start, which follows the others
+    /// only once it is done.
+    pub(super) fn not_followed_yet(&self, id: &str) -> bool {
+        self.held_beside(id) && !self.beside.followed.load(SeqCst)
     }
 
     /// The commands of the processes that were gone at the look `beside` are ended.
@@ -103,9 +116,12 @@ impl Worker {
         }
     }
 
-    /// Wait until no thread ends what another builder left. Only once nobody follows them.
+    /// Wait until no thread ends what another builder left or works on a checkout for no
+    /// build. Only once nobody follows the others, looks at the landings or answers requests
+    /// any more.
     pub(crate) async fn recovery_ended(&self) {
         drop(self.beside.leaving.lock().await);
+        drop(self.checkouts.write().await);
     }
 
     /// Look who else is here, and count their builds against the places and the checkouts.
@@ -150,6 +166,7 @@ impl Worker {
 
     /// Take up what the others leave. Returns only with an error.
     pub(super) async fn follow_beside(&self, h: &Bus, beside: Beside) -> Result<()> {
+        self.beside.followed.store(true, SeqCst);
         let mut all = FuturesUnordered::<BoxFuture<'_, Result<()>>>::new();
         let Beside {
             end,
@@ -174,11 +191,16 @@ impl Worker {
     /// Some of its commands and checkouts belong to no build that it still held.
     async fn follow_process(&self, h: &Bus, process: String) -> Result<()> {
         self.end_left(h.as_ref(), &process).await?;
-        while let Err(error) = self.free_left(h.as_ref()).await {
-            tracing::warn!(%error, "cannot free the checkouts of another builder yet");
-            self.kept_pause(h.as_ref()).await;
-        }
+        self.sweep_left(h.as_ref()).await;
         Ok(())
+    }
+
+    /// [`Worker::free_left`], again until tree and the hub have said what is left.
+    async fn sweep_left(&self, h: &dyn Hub) {
+        while let Err(error) = self.free_left(h).await {
+            tracing::warn!(%error, "cannot free the checkouts of another builder yet");
+            self.kept_pause(h).await;
+        }
     }
 
     async fn follow_build(&self, h: &Bus, held: Held, place: queue::Hold) -> Result<()> {
@@ -262,13 +284,22 @@ impl Worker {
             return Ok(());
         };
         if d.value["host"] != self.lane.cfg.host {
+            // A peer took it over, but not the checkout that it had here. Its place is let go
+            // after this, and the process that had it can go on for hours.
+            if had(&d.value, &self.lane.cfg.host) {
+                self.sweep_left(h.as_ref()).await;
+            }
             return Ok(());
         }
         let (queued, place) = (d.value["status"] == "queued", owner::place(&d.value));
         let mut later = Later::default();
         self.reconcile_run(h, d, &mut later).await?;
         self.submit_later(h, later).await?;
+        // The faults of main that it met are this builder's to tell.
+        self.faults.notify_one();
         if !queued {
+            // An `end` may have come too late for it, or its builder was killed first.
+            self.forget_end(h.as_ref(), id).await?;
             self.free_kept(h.as_ref(), Some(&place)).await;
             // Its builder may have been killed before it did.
             self.artifact_ended(h.as_ref(), id).await?;
