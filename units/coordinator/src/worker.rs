@@ -1058,8 +1058,8 @@ impl Pool<'_> {
         Err(cause::any(refused).expect("all candidates refused"))
     }
 
-    /// A task with no configured independent reviewer cannot reserve future
-    /// reviews or release its bindings in another task's landing plan.
+    /// A task blocked on reviewer independence cannot reserve future reviews
+    /// or release its bindings in another task's landing plan.
     fn reviewable(&self, active: BTreeSet<Task>, worker: &Worker) -> BTreeSet<Task> {
         let mut active = self.snapshot.readable(active);
         active.retain(|task| {
@@ -1072,6 +1072,9 @@ impl Pool<'_> {
             let Ok(reviews) = self.reviews(task, class, worker, None) else {
                 return true;
             };
+            if reviews.conflict.is_some() {
+                return false;
+            }
             !reviews.stages.iter().any(|stage| {
                 let mut offers = self.rules.offers(stage, class).filter(|offer| {
                     offer
@@ -1135,8 +1138,9 @@ impl Pool<'_> {
             if replacement.is_some() && w == *worker {
                 continue; // pick already checked this reviewer.
             }
-            let mut needs_review = true;
+            let mut bound = false;
             for b in s.bindings(&w) {
+                bound = true;
                 let model = b.model.as_deref();
                 let model = model.ok_or_else(|| Refusal::wrong("missing review model"))?;
                 if let Some(family) = self.barred(&w, class, &writers, model)? {
@@ -1148,11 +1152,9 @@ impl Pool<'_> {
                         return Err(why);
                     }
                     conflict = Some(why);
-                } else {
-                    needs_review = false;
                 }
             }
-            if needs_review {
+            if !bound {
                 stages.push(w);
             }
         }
@@ -1160,10 +1162,7 @@ impl Pool<'_> {
         // Workflow 12 requires an independent account for every unbound
         // stage even when temporary limits leave the landing count unchanged.
         if new_family {
-            for stage in stages
-                .iter()
-                .filter(|stage| s.bindings(stage).next().is_none())
-            {
+            for stage in &stages {
                 let independent = self.rules.offers(stage, class).any(|offer| {
                     self.barred(stage, class, &writers, &offer.model)
                         .is_ok_and(|family| family.is_none())
