@@ -1,15 +1,13 @@
 use crate::build::Summary;
 use crate::parse::xml;
-use crate::redact::{redact_range, sensitive_ranges};
-use std::borrow::Cow;
+use crate::pieces::{byte_range, masked};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Component, Path};
 
-pub const MAX: u64 = 64 << 10;
+pub use crate::pieces::MAX;
 // Redaction needs the complete source, including the start of a multiline match.
 const MAX_REDACTION_LINE: u64 = 4 << 20;
-pub(crate) const MAX_STATUS: u64 = 4 << 20;
 pub fn read(
     dir: &Path,
     summary: &Summary,
@@ -241,7 +239,7 @@ fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
                     output.push(b'\n');
                 }
             } else {
-                output.extend(redacted_excerpt(text, start..stop));
+                output.extend(masked(text).excerpt(start..stop));
             }
         }
         long = continued;
@@ -250,31 +248,6 @@ fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
     output.truncate(MAX as usize);
     Ok(output)
 }
-fn redacted_excerpt(source: &str, range: Range<usize>) -> Vec<u8> {
-    // XML reports can be artifacts or can appear inside a step's log.
-    let Cow::Owned(decoded) = xml::unescape(source) else {
-        return redact_range(source, range, std::iter::empty());
-    };
-    let mut original_offset = xml::original_offsets(source);
-    let end = range.end;
-    let decoded_masks = sensitive_ranges(&decoded)
-        .map(|m| original_offset(m.start)..original_offset(m.end))
-        .take_while(|m| m.start < end);
-    redact_range(source, range, decoded_masks)
-}
-
-fn byte_range(bytes: Option<&str>, len: u64) -> Result<Range<u64>, String> {
-    let (start, end) = if let Some(r) = bytes {
-        let (a, b) = r.split_once('-').ok_or("--bytes START-END")?;
-        let a: u64 = a.parse().map_err(|_| "--bytes START-END")?;
-        let b: u64 = b.parse().map_err(|_| "--bytes START-END")?;
-        (a.min(len), b.min(len).max(a.min(len)))
-    } else {
-        (len.saturating_sub(MAX), len)
-    };
-    Ok(start..end.min(start.saturating_add(MAX)))
-}
-
 fn is_dependency_log(name: &str) -> bool {
     let log_name =
         |name| crate::exec::fetch::is_fetch_log(name) || crate::exec::toolchain::is_log(name);
@@ -305,19 +278,11 @@ fn optional_file(file: io::Result<std::fs::File>) -> io::Result<Option<std::fs::
 }
 
 fn read_status(dir: &std::fs::File) -> io::Result<Option<Summary>> {
-    let Some(file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))? else {
+    let Some(mut file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))?
+    else {
         return Ok(None);
     };
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_STATUS {
-        return Ok(None);
-    }
-    let mut data = Vec::new();
-    file.take(MAX_STATUS + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_STATUS {
-        return Ok(None);
-    }
-    Ok(serde_json::from_slice(&data).ok())
+    crate::pieces::read_status(&mut file)
 }
 
 fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
@@ -370,7 +335,6 @@ pub fn artifact(
     step: &str,
     bytes: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     use std::os::unix::fs::PermissionsExt;
     anyhow::ensure!(
         s.status == crate::build::BuildStatus::Pass
@@ -386,16 +350,9 @@ pub fn artifact(
         path.split('/').all(|s| !matches!(s, "" | "." | "..")),
         "invalid artifact"
     );
-    let mut file = open_file(&open_dir(root)?, Path::new(path))?;
-    let meta = file.metadata()?;
-    anyhow::ensure!(meta.is_file(), "not a file");
-    let range = byte_range(bytes, meta.len()).map_err(anyhow::Error::msg)?;
-    file.seek(SeekFrom::Start(range.start))?;
-    let mut data = Vec::new();
-    file.take(range.end - range.start).read_to_end(&mut data)?;
-    Ok(
-        serde_json::json!({"data":STANDARD.encode(data),"size":meta.len(),"mode":meta.permissions().mode()&0o777}),
-    )
+    let file = open_file(&open_dir(root)?, Path::new(path))?;
+    let mode = file.metadata()?.permissions().mode() & 0o777;
+    crate::pieces::reply(file, bytes, Some(mode))
 }
 #[cfg(test)]
 mod tests {
@@ -643,7 +600,7 @@ mod tests {
         std::os::unix::fs::symlink(&other, &status).unwrap();
         assert!(read_status(&fd).is_err());
         std::fs::remove_file(&status).unwrap();
-        std::fs::write(&status, vec![b' '; MAX_STATUS as usize + 1]).unwrap();
+        std::fs::write(&status, vec![b' '; crate::pieces::MAX_STATUS as usize + 1]).unwrap();
         assert!(read_status(&fd).unwrap().is_none());
         std::fs::write(&status, serde_json::to_vec(&summary()).unwrap()).unwrap();
         assert!(read_status(&fd).unwrap().is_some());

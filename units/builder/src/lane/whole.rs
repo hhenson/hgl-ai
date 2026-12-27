@@ -22,6 +22,17 @@ pub struct Whole {
     pub input: Option<Value>,
 }
 
+impl Whole {
+    pub(super) fn bind_proof(&self, inputs: &mut Value, base: Option<&str>, id: &str) {
+        let mut proof = json!({"base_sha":base,"compared":self.compared});
+        let compared = self.compared.as_deref();
+        if compared.is_none() || (base.is_some() && base != compared) {
+            proof["unshared"] = id.into();
+        }
+        inputs["repository_proof"] = proof;
+    }
+}
+
 /// Only a gate or Ready build of the unit `repository` has a plan of both files.
 pub(super) fn planned(unit: &str, purpose: &str) -> bool {
     unit == crate::unit::REPOSITORY && matches!(purpose, "gate" | "ready")
@@ -357,11 +368,6 @@ run = 'true'
             assert_eq!(w.compared, base());
             w.input
         };
-        let plain = |name: &str| {
-            format!(
-                "repo='demo'\n[[step]]\nname='{name}'\nrun='true'\non=['nightly','pull-request']\n"
-            )
-        };
         let (build, tests) = (plain("build"), plain("test"));
         let input = Some(json!({"compared":base(),"full":false}));
         assert_eq!(files(&build, &tests), None);
@@ -369,6 +375,19 @@ run = 'true'
         assert_eq!(files(&build, &format!("{tests}paths=['a']\n")), input);
         let release = "[release]\npaths=['releases']\nsteps=['test']\n";
         assert_eq!(files(&build, &format!("{tests}{release}")), input);
+
+        let unavailable = whole(TESTS, &change(&["src/a.rs"]), None, false);
+        let mut first = json!({});
+        let mut second = json!({});
+        unavailable.bind_proof(&mut first, None, "first");
+        unavailable.bind_proof(&mut second, None, "second");
+        assert_ne!(first, second);
+    }
+
+    fn plain(name: &str) -> String {
+        let step =
+            "repo='demo'\n[[step]]\nname='STEP'\nrun='true'\non=['nightly','pull-request']\n";
+        step.replace("STEP", name)
     }
 
     #[test]

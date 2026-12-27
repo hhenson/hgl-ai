@@ -13,6 +13,14 @@ use std::time::Duration;
 
 // Unlike an Instant relative to service startup this epoch is shared by
 // the incoming and outgoing process on the same host.
+#[cfg(windows)]
+pub(super) fn monotonic() -> Duration {
+    // SAFETY: system uptime, no arguments or memory access.
+    Duration::from_millis(unsafe {
+        windows_sys::Win32::System::SystemInformation::GetTickCount64()
+    })
+}
+#[cfg(unix)]
 pub(super) fn monotonic() -> Duration {
     let mut t = libc::timespec {
         tv_sec: 0,
@@ -340,6 +348,20 @@ pub struct Host {
 }
 
 /// The host's memory, which bounds the pool.
+#[cfg(windows)]
+pub(crate) fn physical_memory() -> std::io::Result<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut info = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: initialized, sized output buffer.
+    if unsafe { GlobalMemoryStatusEx(&mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.ullTotalPhys)
+}
+#[cfg(unix)]
 pub(crate) fn physical_memory() -> std::io::Result<u64> {
     // SAFETY: sysconf reads immutable host properties and takes no pointers.
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
