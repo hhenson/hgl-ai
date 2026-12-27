@@ -160,7 +160,9 @@ impl Fake {
             }
             ["bootout", target] => {
                 let mut jobs = self.jobs.borrow_mut();
-                let job = jobs.get_mut(&label(target)).unwrap();
+                let Some(job) = jobs.get_mut(&label(target)) else {
+                    return (113, String::new());
+                };
                 if self.crash_at_stop.take() {
                     self.spawn(job);
                 }
@@ -282,56 +284,10 @@ impl Fixture {
     fn new(more: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        // SAFETY: the call has no condition.
-        let owner = unsafe { libc::geteuid() };
-        let paired = !more.is_empty();
-        for (name, mode) in [
-            ("bin", 0o755),
-            ("boot", 0o755),
-            ("unit", 0o755),
-            ("stage", 0o700),
-            ("unit/private", 0o700),
-            ("unit/private/a", 0o700),
-            ("unit/private/a/new", 0o700),
-        ] {
-            fs::create_dir(root.join(name)).unwrap();
-            chmod(&root.join(name), mode);
-        }
-        let base = root.join("unit");
-        let binary = root.join("bin/program");
-        let write = |path: &Path, text: &[u8], mode: u32| {
-            fs::write(path, text).unwrap();
-            chmod(path, mode);
-        };
-        let profile = format!(
-            "deploy_user _deploy\nstage {}\nbinary {}\n{more}",
-            root.join("stage").display(),
-            binary.display()
-        );
-        write(&base.join("profile"), profile.as_bytes(), 0o644);
-        write(&binary, &program("one"), 0o755);
-        let a = base.join("private/a");
-        write(&a.join("new/program"), &program("one"), 0o755);
-        let digests = format!(
-            "{}  {}\n{}  {}\n",
-            hash(&base.join("profile")).unwrap(),
-            base.join("profile").display(),
-            hash(&binary).unwrap(),
-            binary.display()
-        );
-        write(&a.join("new/digests"), digests.as_bytes(), 0o600);
-        let journal = format!("bootstrap {ONE} over none\n");
-        write(&a.join("journal"), journal.as_bytes(), 0o600);
-        write(&a.join("phase"), b"complete\n", 0o600);
-        std::os::unix::fs::symlink("a", base.join("private/live")).unwrap();
+        let place =
+            fixture::bootstrap(&root, "_deploy", more, ONE, program("one").as_slice()).unwrap();
         // As root the deploy login has to be another one, which owns the stage.
-        let deploy_uid = if owner == 0 { 1 } else { owner };
-        let place = Place {
-            boot: root.join("boot"),
-            base,
-            root: root.clone(),
-            owner,
-        };
+        let deploy_uid = if place.owner == 0 { 1 } else { place.owner };
         let sys = Fake {
             dir: root,
             jobs: RefCell::default(),
@@ -360,15 +316,12 @@ impl Fixture {
             _dir: dir,
         };
         f.give(&f.sys.dir.join("stage"));
-        if paired {
-            let base = &f.place.base;
-            write(&base.join("labels"), format!("{A} {B}\n").as_bytes(), 0o644);
-            write(&base.join("service-user"), b"_seat 471\n", 0o644);
-            write(&base.join("private/slot"), b"a\n", 0o600);
+        if !more.is_empty() {
+            fixture::pair(&f.place, [A, B], "_seat", 471).unwrap();
             for (name, label) in [("a.plist", A), ("b.plist", B)] {
-                write(&base.join(name), &f.plist(label), 0o644);
+                fixture::write(&f.place.base.join(name), f.plist(label), 0o644).unwrap();
             }
-            write(&f.boot(), &f.plist(A), 0o644);
+            fixture::write(&f.boot(), f.plist(A), 0o644).unwrap();
             f.sys.reboot();
         }
         f
@@ -1343,4 +1296,38 @@ fn an_unsafe_reboot_helper_restarts_nothing() {
     f.place.owner -= 1;
     assert!(f.sys.shutdowns.borrow().is_empty());
     reboot::run(&f.place, &path, &f.sys).unwrap();
+}
+
+#[test]
+fn cleanup_retries_a_lost_bootout_without_reading_the_fixture() {
+    let f = Fixture::service();
+    fs::remove_file(f.place.base.join("profile")).unwrap();
+    f.sys.deaf.set(1);
+    f.sys.working.set(true);
+    fixture::cleanup(&f.sys, &[A.into(), B.into()]).unwrap();
+    assert!(f.sys.jobs.borrow().is_empty());
+    assert_eq!(f.sys.kills.borrow().len(), 1);
+}
+
+#[test]
+fn cleanup_reports_the_unconfirmed_label_and_still_removes_the_other() {
+    let f = Fixture::service();
+    f.sys.load(&f.place.base.join("b.plist"));
+    f.sys.deaf.set(2);
+    let error = fixture::cleanup(&f.sys, &[A.into(), B.into()]).unwrap_err();
+    assert!(error.to_string().contains(&format!("system/{A}:")));
+    assert!(f.sys.jobs.borrow().contains_key(A));
+    assert!(!f.sys.jobs.borrow().contains_key(B));
+    assert_eq!(f.sys.kills.borrow().len(), 1);
+}
+
+#[test]
+fn a_failed_print_does_not_confirm_cleanup_of_either_label() {
+    let f = Fixture::service();
+    f.sys.print_fails.set(true);
+    let error = fixture::cleanup(&f.sys, &[A.into(), B.into()]).unwrap_err();
+    for label in [A, B] {
+        assert!(error.to_string().contains(&format!("system/{label}:")));
+    }
+    assert!(f.sys.jobs.borrow().is_empty());
 }

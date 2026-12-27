@@ -7,6 +7,8 @@
 //! journal with both complete sets before the program changes. Until that transaction is
 //! complete, only `rollback` can repair it.
 mod files;
+#[cfg(any(test, all(feature = "integration", target_os = "macos")))]
+mod fixture;
 pub mod guard;
 mod launchd;
 pub mod reboot;

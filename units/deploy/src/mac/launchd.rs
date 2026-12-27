@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const LAUNCHCTL: &str = "/bin/launchctl";
+pub(super) const LAUNCHCTL: &str = "/bin/launchctl";
 /// How long one verb takes at most, where install gives no `manager_seconds`.
 const MANAGER_SECONDS: u64 = 540;
 /// A process that lives so long after its start did not fail at it.
@@ -21,7 +21,23 @@ const STEADY: Duration = Duration::from_secs(2);
 /// launchd starts a process within this time. An abandon waits as long for the end of one.
 const SPAWN: Duration = Duration::from_secs(30);
 /// For launchd to answer a question, or to take a request whose end nobody waits for.
-const REQUEST: Duration = Duration::from_secs(30);
+pub(super) const REQUEST: Duration = Duration::from_secs(30);
+
+/// Only an explicit missing service or domain proves absence.
+pub(super) fn loaded(out: &Output, target: &str) -> Result<bool> {
+    match out.code {
+        Some(0) => Ok(true),
+        Some(3 | 113 | 125) => Ok(false),
+        _ => bail!("cannot inspect {target}"),
+    }
+}
+
+pub(super) fn wait_until_gone(sys: &dyn System, loaded: impl Fn() -> Result<bool>) -> Result<()> {
+    while loaded()? {
+        sys.pause();
+    }
+    Ok(())
+}
 
 pub(super) struct Pair<'a> {
     place: &'a Place,
@@ -194,11 +210,8 @@ impl<'a> Pair<'a> {
     fn look(&self, slot: Slot) -> Result<Option<Job>> {
         let label = self.label(slot);
         let out = self.run(LAUNCHCTL, &["print", &self.target(slot)], Duration::MAX)?;
-        match out.code {
-            Some(0) => {}
-            // No such service or domain. Any other failure proves nothing.
-            Some(3 | 113 | 125) => return Ok(None),
-            _ => bail!("cannot inspect {label}"),
+        if !loaded(&out, label)? {
+            return Ok(None);
         }
         let mut depth = 0;
         let mut fields = std::collections::BTreeMap::new();
@@ -444,10 +457,7 @@ impl<'a> Pair<'a> {
     }
 
     pub(super) fn gone(&self, slot: Slot) -> Result<()> {
-        while self.look(slot)?.is_some() {
-            self.sys.pause();
-        }
-        Ok(())
+        wait_until_gone(self.sys, || Ok(self.look(slot)?.is_some()))
     }
 
     /// Whether the slot's process runs the version taken back. `rejected` tells by its PID, or

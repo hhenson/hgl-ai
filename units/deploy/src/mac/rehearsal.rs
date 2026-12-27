@@ -2,11 +2,10 @@
 //! are two fresh labels in the invoking user's domain.
 use super::*;
 use Slot::{A, B};
+use launchd::{LAUNCHCTL as CTL, REQUEST};
 use std::cell::RefCell;
 use std::os::unix::net::UnixDatagram;
 
-const CTL: &str = "/bin/launchctl";
-const REQUEST: Duration = Duration::from_secs(30);
 const SLEEP: &str = "/bin/sleep";
 
 struct Login {
@@ -14,6 +13,7 @@ struct Login {
     domain: String,
     labels: [String; 2],
     kills: RefCell<Vec<String>>,
+    removed: bool,
 }
 
 impl System for Login {
@@ -51,11 +51,10 @@ impl System for Login {
 
 impl Drop for Login {
     fn drop(&mut self) {
-        // Independent of the journal, plist parser and the test's assertions.
-        for label in &self.labels {
-            let target = format!("{}/{label}", self.domain);
-            let _ = self.mac.run(CTL, &["bootout", &target], REQUEST);
-            let _ = self.mac.run(CTL, &["kill", "SIGKILL", &target], REQUEST);
+        if !self.removed
+            && let Err(error) = fixture::cleanup(self, &self.labels)
+        {
+            eprintln!("launchd cleanup failed: {error:#}");
         }
     }
 }
@@ -94,49 +93,23 @@ impl Service {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         let prefix = format!("org.example.{}", files::name(&root)?);
         let labels = ["a", "b"].map(|s| format!("{prefix}.{s}"));
-        let place = Place {
-            base: root.join("helper"),
-            boot: root.join("boot"),
-            root,
-            owner: uid,
+        let policy = if hands_over {
+            "manager launchd-pair\nhands_over yes\n"
+        } else {
+            "manager launchd-pair\n"
         };
-        let base = &place.base;
-        let stage = place.root.join("stage");
-        let binary = place.root.join("program");
-        let state = base.join("private");
-        let live = state.join("a");
-        let new = live.join("new");
-        for path in [base, &state, &live, &new, &stage, &place.boot] {
-            files::private_dir(path)?;
-        }
-        let policy = if hands_over { "hands_over yes\n" } else { "" };
-        let profile = format!(
-            "deploy_user {user}\nstage {}\nbinary {}\nmanager launchd-pair\n{policy}",
-            stage.display(),
-            binary.display()
-        );
-        files::publish(&base.join("profile"), profile.as_bytes(), 0o644)?;
-        fs::write(base.join("labels"), labels.join(" "))?;
-        fs::write(base.join("service-user"), format!("{user} {uid}\n"))?;
-        fs::write(state.join("slot"), "a\n")?;
-        std::os::unix::fs::symlink("a", state.join("live"))?;
-        fs::write(
-            live.join("journal"),
-            format!("bootstrap {} over none\n", ticket(1)),
-        )?;
-        fs::write(live.join("phase"), "complete\n")?;
-        for path in [binary.clone(), new.join("program")] {
-            files::copy(&File::open(first)?, &path, 0o755, u64::MAX)?;
-        }
+        let place = fixture::bootstrap(&root, &user, policy, &ticket(1), File::open(first)?)?;
+        fixture::pair(&place, [&labels[0], &labels[1]], &user, uid)?;
+        let binary = root.join("bin/program");
         for (slot, label) in [A, B].into_iter().zip(&labels) {
-            let plist = base.join(format!("{}.plist", slot.letter()));
+            let plist = place.base.join(format!("{}.plist", slot.letter()));
             let definition = serde_json::json!({
                 "Label": label, "ProgramArguments": [binary, "86400"],
                 "LimitLoadToSessionType": "Background",
                 "WorkingDirectory": place.root, "RunAtLoad": true,
                 "KeepAlive": {"SuccessfulExit":false}, "ExitTimeOut": 180
             });
-            fs::write(&plist, serde_json::to_vec(&definition)?)?;
+            fixture::write(&plist, serde_json::to_vec(&definition)?, 0o644)?;
             let path = plist.to_str().context("invalid plist path")?;
             let out = mac.run(
                 "/usr/bin/plutil",
@@ -149,6 +122,7 @@ impl Service {
                 out.stdout,
                 out.stderr
             );
+            fs::set_permissions(plist, fs::Permissions::from_mode(0o644))?;
         }
         let events = UnixDatagram::bind(place.root.join("events"))?;
         // test-sleeps: exception: hang guard for the worker's event messages
@@ -158,10 +132,10 @@ impl Service {
             domain,
             labels,
             kills: RefCell::default(),
+            removed: false,
         };
         {
             let unit = Unit::open(&place, &login)?;
-            fs::write(new.join("digests"), unit.manifest(None)?)?;
             let pair = unit.pair()?;
             pair.boots(A)?;
             pair.up(A)?;
@@ -190,7 +164,7 @@ impl Service {
         files::copy(&File::open(path)?, &program, 0o600, u64::MAX)?;
         fs::write(stage.join("commit"), format!("{}\n", ticket(version)))?;
         self.call(Verb::Check)?;
-        let held = File::open(self.place.root.join("program"))?;
+        let held = File::open(self.place.root.join("bin/program"))?;
         held.try_lock()?;
         run(&self.place, &self.login, Verb::Install, Some(&held))?;
         Ok(())
@@ -213,11 +187,9 @@ impl Service {
     }
 
     // On success also verify removal. Drop covers a failed setup, error or panic.
-    fn finish(&self) -> Result<()> {
-        let unit = self.unit()?;
-        let pair = unit.pair()?;
-        ensure!(pair.end(B, |_| Ok(Some(true)))?, "could not unload B");
-        ensure!(pair.idle(A)? && pair.idle(B)?, "test service left loaded");
+    fn finish(mut self) -> Result<()> {
+        fixture::cleanup(&self.login, &self.login.labels)?;
+        self.login.removed = true;
         Ok(())
     }
 
