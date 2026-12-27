@@ -365,6 +365,11 @@ fn main() -> ExitCode {
     {
         return ExitCode::from(hgl_ai_cap::scope_reporter(command) as u8);
     }
+    if let [name, command @ ..] = args
+        && name == hgl_ai_cap::INNER_RECORDED
+    {
+        return ExitCode::from(hgl_ai_cap::recorded_scope_reporter(command) as u8);
+    }
     if let Some(health_args) = extract_health_args(&raw) {
         let args = match HealthArgs::try_parse_from(health_args) {
             Ok(args) => args,

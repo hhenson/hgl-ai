@@ -42,9 +42,6 @@ const SAMPLE: Duration = Duration::from_millis(500);
 /// How long the scope's reporter may outlive the KILL of its command, to write its report.
 const REPORT_GRACE: Duration = Duration::from_secs(2);
 const REPORT_ENV: &str = "HGL_AI_CAP_REPORT";
-/// Names the descriptor on which the reporter of a [`CapCommand::tied`] run says that it
-/// starts the command.
-const STARTED_ENV: &str = "HGL_AI_CAP_STARTED";
 /// Names the turn slice a nested cap puts its scope in ([`CapCommand::slice`]).
 pub const SLICE_ENV: &str = "HGL_AI_SLICE";
 /// Names the share of the host an admitted cap runs under, for the caps inside it
@@ -640,6 +637,9 @@ fn report_dir(envs: &[(OsString, Option<OsString>)]) -> PathBuf {
 /// Private entry point of the reporter that systemd-run execs in the scope.
 #[doc(hidden)]
 pub const INNER: &str = "cap-scope-reporter";
+/// [`INNER`] for a [`CapCommand::tied`] run ([`recorded_scope_reporter`]).
+#[doc(hidden)]
+pub const INNER_RECORDED: &str = "cap-recorded-scope-reporter";
 
 static REPORTER: OnceLock<PathBuf> = OnceLock::new();
 
@@ -670,6 +670,10 @@ fn reporter_exe() -> io::Result<PathBuf> {
 /// it disappears. Keep the report open across the wait even if unlinked.
 #[doc(hidden)]
 pub fn scope_reporter(command: &[OsString]) -> i32 {
+    report_scope(command, None)
+}
+
+fn report_scope(command: &[OsString], begun: Option<&Path>) -> i32 {
     use std::io::Write;
     let Some((program, args)) = command.split_first() else {
         return 125;
@@ -687,13 +691,22 @@ pub fn scope_reporter(command: &[OsString]) -> i32 {
         return 125;
     };
     let _handlers = Forwarding::install();
-    if file.write_all(b"started\n").is_err() || !say_started() {
+    if file.write_all(b"started\n").is_err() {
+        return 125;
+    }
+    // Closed again before the command starts, which so cannot change what was said.
+    if let Some(pipe) = begun
+        && std::fs::OpenOptions::new()
+            .write(true)
+            .open(pipe)
+            .and_then(|mut pipe| pipe.write_all(b"started"))
+            .is_err()
+    {
         return 125;
     }
     let status = match Command::new(program)
         .args(args)
         .env_remove(REPORT_ENV)
-        .env_remove(STARTED_ENV)
         .status()
     {
         Ok(status) => status,
@@ -730,23 +743,14 @@ pub fn scope_reporter(command: &[OsString]) -> i32 {
     code
 }
 
-/// Tell cap on the pipe of [`STARTED_ENV`], if there is one, that the command starts now.
-/// The pipe is closed before that, so nothing the command does can change what was said.
-fn say_started() -> bool {
-    use std::io::Write as _;
-    use std::os::fd::{FromRawFd as _, OwnedFd};
-    let Some(fd) = std::env::var_os(STARTED_ENV) else {
-        return true;
-    };
-    let fd = fd.to_str().and_then(|fd| fd.parse::<libc::c_int>().ok());
-    // SAFETY: F_GETFD only asks whether the descriptor is open.
-    let Some(fd) = fd.filter(|fd| *fd > 2 && unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0)
-    else {
-        return false;
-    };
-    // SAFETY: cap opened it for this process alone, and nothing else here uses it.
-    let mut pipe = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    pipe.write_all(b"started").is_ok()
+/// [`scope_reporter`] of a [`CapCommand::tied`] run: the first argument is cap's pipe, on
+/// which it says that it starts the command that follows.
+#[doc(hidden)]
+pub fn recorded_scope_reporter(args: &[OsString]) -> i32 {
+    match args.split_first() {
+        Some((pipe, command)) => report_scope(command, Some(Path::new(pipe))),
+        None => 125,
+    }
 }
 
 /// A command prepared to run under a cap.
@@ -903,6 +907,9 @@ impl CapCommand {
 
     fn spawn_confined(self, _sandbox: Option<&sandbox::Launch>) -> io::Result<CapChild> {
         let mut report = None;
+        // Only a recorded run has it, on Linux.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut begun = None;
         let mut own_slice = None;
         let (program, args) = (self.program, self.args);
         // The command enters its scope unconfined. This step then confines itself and
@@ -958,9 +965,22 @@ impl CapCommand {
                         "--property=OOMPolicy=stop",
                         "--",
                     ])
-                    .arg(reporter)
-                    .arg(INNER)
-                    .arg(&program)
+                    .arg(reporter);
+                #[cfg(target_os = "linux")]
+                if self.tied {
+                    use std::os::fd::AsRawFd as _;
+                    // No descriptor is inherited: the reporter opens this end by its name in
+                    // cap's `/proc`, for writing. It is there as long as cap is.
+                    let (pipe, _) = io::pipe()?;
+                    let me = std::process::id();
+                    c.arg(INNER_RECORDED)
+                        .arg(format!("/proc/{me}/fd/{}", pipe.as_raw_fd()));
+                    begun = Some(pipe);
+                }
+                if begun.is_none() {
+                    c.arg(INNER);
+                }
+                c.arg(&program)
                     .args(&args)
                     .env("XDG_RUNTIME_DIR", runtime_dir())
                     .env(REPORT_ENV, file.path());
@@ -1021,15 +1041,9 @@ impl CapCommand {
             cmd.process_group(0);
         }
         #[cfg(target_os = "linux")]
-        let begun = self.tied.then(io::pipe).transpose()?;
-        #[cfg(target_os = "linux")]
-        if let Some((_, pipe)) = &begun {
-            use std::os::fd::AsRawFd as _;
-            let pipe = pipe.as_raw_fd();
-            cmd.env(STARTED_ENV, pipe.to_string());
+        if self.tied {
             let cap = std::process::id();
-            // SAFETY: prctl, getppid and fcntl are async-signal-safe. `begun` keeps the
-            // descriptor open until the child is spawned.
+            // SAFETY: prctl and getppid are async-signal-safe.
             unsafe {
                 cmd.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
@@ -1038,9 +1052,6 @@ impl CapCommand {
                     // It may have died before the call.
                     if std::os::unix::process::parent_id() != cap {
                         return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                    }
-                    if libc::fcntl(pipe, libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
                     }
                     Ok(())
                 });
@@ -1079,10 +1090,7 @@ impl CapCommand {
             spec: self.spec,
             method: self.method,
             report,
-            #[cfg(target_os = "linux")]
-            begun: begun.map(|(said, _)| said),
-            #[cfg(not(target_os = "linux"))]
-            begun: None,
+            begun,
             started: Instant::now(),
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,

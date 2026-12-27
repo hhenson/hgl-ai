@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -163,6 +164,11 @@ impl SliceRecord {
     fn write(&self, path: &Path) -> io::Result<()> {
         let name = path
             .file_name()
+            // `Path` leaves out what makes `name/` and `name/.` a directory.
+            .filter(|name| {
+                let last = path.as_os_str().as_bytes().rsplit(|b| *b == b'/').next();
+                last == Some(name.as_bytes())
+            })
             .ok_or_else(|| io::Error::other("the path names no file"))?;
         let parent = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -245,6 +251,23 @@ mod tests {
         std::fs::create_dir(&taken).unwrap();
         assert!(sample().write(&taken).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn a_path_that_names_a_directory_replaces_no_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let keep = dir.join("keep");
+        std::fs::write(&keep, "kept").unwrap();
+        for end in ["/", "//", "/.", "/./", "/.."] {
+            let path = PathBuf::from(format!("{}{end}", keep.display()));
+            assert!(sample().write(&path).is_err(), "{end}");
+            assert_eq!(std::fs::read_to_string(&keep).unwrap(), "kept", "{end}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // A dot before the name changes nothing.
+        sample().write(&dir.join("./keep")).unwrap();
+        assert_eq!(SliceRecord::read(&keep).unwrap(), sample());
     }
 
     #[test]
