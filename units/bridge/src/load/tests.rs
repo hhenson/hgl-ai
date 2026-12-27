@@ -662,6 +662,30 @@ async fn each_volume_has_its_own_figures_and_its_own_past() {
     );
 }
 
+#[test]
+fn a_change_of_diagnostic_does_not_start_another_outage() {
+    let disk = serde_json::from_value::<volumes::Named>(json!({"name":"builds","path":"/builds"}))
+        .unwrap();
+    let mut state = State::default();
+    let mut warnings = Vec::new();
+    let mut sample = |why: Option<&str>| {
+        let missing = why
+            .into_iter()
+            .map(|why| (disk.clone(), why.to_owned()))
+            .collect();
+        state.record_volumes(std::slice::from_ref(&disk), missing, |line| {
+            warnings.push(line.to_owned())
+        });
+        assert_eq!(state.missing.first().map(|(_, line)| line.as_str()), why);
+    };
+    sample(Some("5 seconds"));
+    sample(Some("3 seconds"));
+    sample(Some("absent"));
+    sample(None);
+    sample(Some("absent"));
+    assert_eq!(warnings, ["5 seconds", "absent"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn each_queued_volume_reply_is_judged_by_when_it_finished() {
     let disks = [("/", "a", "system"), ("/builds", "b", "builds")];
@@ -699,12 +723,19 @@ async fn each_queued_volume_reply_is_judged_by_when_it_finished() {
             if first_at == 4 {
                 assert_eq!(seen.volumes.len(), 1);
                 assert_eq!(seen.volumes[0].0, first_name);
-                assert_eq!(seen.missing, [missing(second_name, second_path)]);
+                assert_eq!(
+                    seen.missing,
+                    [(named[second].clone(), missing(second_name, second_path))]
+                );
             } else {
                 assert!(seen.volumes.is_empty());
                 assert_eq!(
                     seen.missing,
-                    disks.map(|(path, _, name)| missing(name, path))
+                    named
+                        .iter()
+                        .cloned()
+                        .zip(disks.map(|(path, _, name)| missing(name, path)))
+                        .collect::<Vec<_>>()
                 );
             }
             drop(gates[second].0.take());
@@ -788,7 +819,7 @@ async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
         health.starts_with("warn") && health.contains(why),
         "{health}"
     );
-    assert_eq!(shown.borrow().missing, [why]);
+    assert_eq!(shown.borrow().missing[0].1, why);
 
     // Not asked again while it hangs, and the next sample waits for nothing.
     t.advance(25);
@@ -891,7 +922,7 @@ async fn a_missing_volume_sample_breaks_the_counter_baseline() {
                         && state
                             .missing
                             .iter()
-                            .any(|why| why.contains("gave no answer in 5 s"))
+                            .any(|(_, why)| why.contains("gave no answer in 5 s"))
                 })
                 .await
                 .unwrap();
@@ -1112,7 +1143,7 @@ async fn the_work_directory_and_whole_volume_answer_independently_at_one_path() 
             } else {
                 assert!(seen.work_error.is_none());
                 assert_eq!(seen.work.disk.unwrap().used, 300);
-                assert!(seen.missing[0].contains("gave no answer"));
+                assert!(seen.missing[0].1.contains("gave no answer"));
                 assert!(seen.volumes.is_empty());
             }
         }

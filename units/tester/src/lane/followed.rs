@@ -179,8 +179,8 @@ fn together(
 ) -> Result<Rules, String> {
     figures::over(file, set)
         .and_then(|both| {
-            let rules = Rules::new(&both, ram)?;
-            rules.check_processors(processors)?;
+            let mut rules = Rules::new(&both, ram)?;
+            rules.jobs = rules.jobs.min(processors.max(1));
             Ok(rules)
         })
         .map_err(|e| format!("resources.{e}"))
@@ -214,7 +214,7 @@ mod tests {
         let (_dir, _path, followed) = setup();
         let good = json!({"jobs_by_step":{"suite":1}});
         followed.set(good.clone()).unwrap();
-        for bad in [0, 9] {
+        for bad in [0, 1025] {
             assert!(followed.set(json!({"jobs_by_step":{"suite":bad}})).is_err());
         }
         assert_eq!(

@@ -439,7 +439,10 @@ without its group is one of these.
   seat a `note.moved`, whose bridge fetches the first note itself. The first seat's copy is
   acknowledged once the note has its end. The ask that it answers leaves that seat's
   list by the same proof as an admission there: a reply whose work was replaced ends no
-  wait. The stored handoff stays as it is. Until that is settled the request is asked again. A note of the coordinator is refused: `drop` it, then
+  wait. Before the move, the bridge keeps a reply that names an ask in
+  `doc.bridge.move-reply.<request>` so it can repeat that proof after the note expires.
+  The stored handoff stays as it is. Until that is settled the request is asked again.
+  For a coordinator note, `drop` it, then
   `hgl-ai coordinator override step`.
 - `move` sends its notice under the request's id, so an `--id` that is another message's is refused.
 - The record's `before` is the note's document as it was, kept in `doc.bridge.before.<request>`.
@@ -526,6 +529,14 @@ so a reply or a closure passes the notes that wait (#2538).
 `doc.bridge.seat.<key>` of a worker or a topic has its bindings. The last one
 that is not void is in force. Every rule on them is a function of the document
 read, and every write is guarded by its revision.
+
+Before publishing Ready, a worker saves the current EVT tail in
+`turn.ready_tail` under that revision. Ready can take only the next place.
+If the place is still open, the bridge handling `--over` takes it with
+`evt.bridge.fence` before replacing the binding. The fence says nothing
+about the turn's start or end. A Ready that won the place stays published.
+A worker that loses the place checks ownership again before retrying and
+reports a send failure after eight unsuccessful attempts.
 
 - `bindings.rs`: `req.bridge.bind`, debts, and which copies may go.
 - `work.rs`: a turn's request, its guarded start, and the one write that ends

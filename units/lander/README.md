@@ -634,6 +634,8 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   `units/checks/` and not a unit that this one reads: `install` reads `rules`, `release`, `deploy`
   and `seat-agy`, and `tester` reads `builder` (`reads` in `src/past.rs`; a new read of another
   unit needs its row there).
+  A gate of `units/checks` itself runs the changed checks over the whole tree, so each path is
+  an input of it (#6035): it counts on a later `main` only if no path differs.
   Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
   can be one, so the gate no longer counts.
   So can `units/builder/plans/<repo>/<unit>/`, the plan that the builder holds a first unit to.
@@ -683,6 +685,89 @@ chosen gate (not in a `repository`-only repository, which has no separate units)
 - One whose gate has already begun on the current `main` (work running or a proof passed) may
   finish, retry untaken platforms, and land even after `wide.hours` ends or `wide.at_once`
   falls. `override merge` is unaffected.
+
+### Train preview (#6010)
+
+Only integration tests select the preview. The dispatch journal records
+the first parent, visit and overlapping PRs for each member in `train`.
+Each look judges them again, then tries new asks in queue order.
+Each member must lack only the gate on its proposed first parent. Line 9
+shows that parent, the member's place and the tip. The status's `main` stays
+at published main. A conflict waits beside the train and line 6 names the
+first member whose merge conflicts. A restart rebuilds the same commits
+from the same base and heads.
+
+Above a predecessor, a stage can select `train_main` (#6020). With
+`stacked`, only an exact receipt on published main qualifies. Otherwise
+each stage keeps its own base check. A prefix wait appears on line 9
+while line 2 reports the standalone review.
+
+For a single repository target the gate preview keeps the tip under
+`refs/landing/ahead/`. It checks that the comparison from published main
+covers every member path, then asks once per platform. Members that need
+different triggers (pull request or nightly) use separate gates. A change
+to `recipe.toml` or `tests.toml` lands alone. Later arrivals wait in the
+next train. The journal saves each request before sending and the reply
+separately. A second copy of the gate and job IDs (`train_sent`) protects
+the tip ref during queue repair. A main move waits for the old builds and
+release tests, including automatic retries. A withdrawal can stop that
+work. A fenced miss keeps the same group for revalidation.
+
+Wait for every failed sibling's evidence before attributing a failure.
+A step naming one member's unit or crate, or a complete set of failures
+naming only its changed files, returns that ask with the build or test ID.
+A non-run ends the routing ask with `build_not_run` and the available IDs.
+A conflict on main ends the ask. A conflict only with a predecessor waits.
+
+Shared or unknown ownership starts a search. The journal pins the group,
+the passing and failing prefix lengths and the work revisions behind both.
+The gate tests a prefix halfway between those bounds against published
+main. A probe never lands. Once the bounds differ by one, the lander
+returns that member and gates the survivors together. A changed base,
+visit, membership or bound invalidates the search.
+
+The gate preview stops with the pass pinned. An integration test can
+also exercise dispatch against a scripted receiver. It refreshes every
+member's risk and records one decision under the lease. It judges each
+member again and checks the revisions behind the shared build and tests.
+For two or more members, one v2 mark binds the earliest bound per hub
+subject and each member's Forge answer. A single push advances the mark
+and moves main from the published base to the tip. One member uses v1.
+No live setting selects this path.
+
+Recovery reads both mark versions. A saved train uses the final PR as
+its active queue entry and pins the earlier asks with their reviews.
+Until publication finishes, the dispatch must match the pinned gate.
+If either half is lost, queue renewal checks the whole mark in Git.
+After a lost reply the lander checks the primary, fences late pushes and
+compares the accepted mark and the entire merge chain with the decision.
+An incomplete chain stays pending. Publication resumes in member order
+with each merge's original event ID and the common tip as `resulting_main`.
+For `set-aside` the outcome covers the push. After a miss only the named
+entry leaves the queue. Before moving the fence, check any inherited
+acceptance or prior confirmation. A landed drop keeps a private copy of
+the decision beside its digest. Renewal checks it against the fence,
+gate, merge chain and published events if the active record is lost.
+Repeated confirmations must agree apart from receiver, fence and
+override ID. Renewal uses the newest fence on the current receiver.
+After another failover it can retain the previous confirmation with
+all its asks, pending a new operator decision before publication.
+If a member was published or the active train tip reached main without
+a recorded miss, renewal waits for proof of the landing. The gate stays
+pinned and `skip-merge` cannot publish a second landing.
+
+Each nonfinal rules event carries `train_remaining` (#6065). It lists the
+later members in order with the saved Forge PR event bound. Renewal uses
+the original decision or a published suffix when available. From Git
+alone the entry IDs are unknown. Omit them and verify tasks against Forge
+history through that bound. Older decisions finish in their original
+shape. Roll out Coordinator before enabling emission.
+
+Before retiring a landed train, save the overlapping PR pairs and each
+member's head, visit and merge in `doc.lander.overlaps.<repo>.<tip>` for
+later review (#6020). Even with no shared paths, this immutable record
+lets a replacement primary match a late Forge report at the common tip
+to the member's own landing event.
 
 ### A gate on top of those ahead
 
@@ -1132,10 +1217,14 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   the latest original at this PR and head to report zero. A PR read's
   unresolved total cannot establish that the blocking count is zero.
 - The architect bar requires an eligible signoff at this head in addition
-  to the clean review. As in `crates/gh/src/gate/owner_questions.rs`,
-  check current labels and read `doc.owner.thread.*` on each dispatch
-  check. The label default is `needs-owner`. An empty replacement leaves
-  the thread check in force.
+  to the clean review. A later `evt.roles.blocked` of an architect that names this head
+  withdraws every earlier one, whichever seat of the role sent either (#6080). Line 3 then
+  `fails` and names the objection, and the ask waits for a new signoff. It counts from a
+  revoked bridge too. The withdrawn signer's family stays excluded where a stage excludes
+  `signers`. The attempt binds that kind under this bar. As in
+  `crates/gh/src/gate/owner_questions.rs`, check current labels and read
+  `doc.owner.thread.*` on each dispatch check. The label default is `needs-owner`.
+  An empty replacement leaves the thread check in force.
 
 ## Not carried
 
@@ -1197,7 +1286,7 @@ that is added after the gate.
 one that then fails, a restart between the gates, the order of the landings, which
 units pass one that waits and which do not, a gate that no builder takes, two asks for one unit and the figure `gates_ahead`. `ahead/stack.rs` has the gates
 on top of others: over a restart, a failure, a conflict, one that leaves, one that is late, a
-landing past them, a change of the checks, the figure `stack_ahead`, a base that the forge
+landing past them, a change of the checks below and on top, the figure `stack_ahead`, a base that the forge
 lost or does not let go, a fence that another holder moved, and a drop in the middle of a look.
 
 The integration tier runs isolated NATS servers and bare Git repositories.

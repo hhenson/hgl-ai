@@ -135,6 +135,76 @@ async fn the_events_of_a_named_issue_are_kept_in_view_in_any_repository() {
 }
 
 #[tokio::test]
+async fn train_task_needs_a_binding_in_this_visit_and_no_gap_through_the_mark() {
+    let (hub, _) = MemoryHub::scripted();
+    let lander = hub.connect("lander");
+    let history = Mutex::new(load(&hub).await);
+    let forge = hub.connect("forge");
+    let tell = |kind: &str, issue| {
+        Draft::new("evt.forge.pr", json!({"kind":kind})).about(About {
+            repo: Some("demo".into()),
+            pr: Some(35),
+            head: Some("b".repeat(40)),
+            issue,
+            ..Default::default()
+        })
+    };
+    let open = forge
+        .publish(tell("pull-request-opened", Some(13)))
+        .await
+        .unwrap()
+        .place;
+    let sync = forge
+        .publish(tell("pull-request-synchronized", None))
+        .await
+        .unwrap()
+        .place;
+    let comparison = forge
+        .publish(tell("pull-request-read", Some(13)))
+        .await
+        .unwrap()
+        .place;
+    let read = forge
+        .publish(tell("pull-request-read", None))
+        .await
+        .unwrap()
+        .place;
+    let mut bound = crate::attempt::Bound {
+        stream: hub::EVENTS.into(),
+        subject: "evt.forge.pr".into(),
+        created: history.lock().await.made(),
+        after: sync.seq,
+    };
+    let facts = train_pulls(&lander, &history, "demo", 35, &bound)
+        .await
+        .unwrap();
+    let task = |facts: &[Message]| task_through(facts, "demo", 35, u64::MAX).visit_task();
+    assert_eq!(task(&facts), None);
+    bound.after = read.seq;
+    let facts = train_pulls(&lander, &history, "demo", 35, &bound)
+        .await
+        .unwrap();
+    assert_eq!(task(&facts), Some(13));
+    hub.remove(&comparison);
+    // A same-head read survives. Neither the live tail nor a saved copy
+    // with the comparison missing can prove the task.
+    assert!(
+        train_pulls(&lander, &history, "demo", 35, &bound)
+            .await
+            .is_err()
+    );
+    for place in [open, sync, read] {
+        let fact = lander.read_at(&place).await.unwrap().unwrap();
+        history.lock().await.take(&fact, &page(BIG)).await.unwrap();
+    }
+    assert!(
+        train_pulls(&lander, &history, "demo", 35, &bound)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn a_skipped_place_stays_missing_until_it_is_delivered() {
     let (hub, _) = MemoryHub::scripted();
     let mut all = Vec::new();

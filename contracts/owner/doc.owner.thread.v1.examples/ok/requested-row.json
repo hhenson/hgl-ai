@@ -1,0 +1,32 @@
+{
+  "id": "c-50340001",
+  "kind": "conversation",
+  "title": "Release date",
+  "state": "open",
+  "seat": "deputy",
+  "created_at": "20261225T080000Z",
+  "updated_at": "20261225T080100Z",
+  "seq": 2,
+  "model": "deep",
+  "messages": [
+    {
+      "id": "req-5034-0001",
+      "sender": "owner",
+      "at": "20261225T080000Z",
+      "body": "When is the release?",
+      "asked_model": "quick"
+    },
+    {
+      "id": "evt-5034-0001",
+      "sender": "deputy",
+      "at": "20261225T080100Z",
+      "body": "Friday.",
+      "model": "model-a",
+      "links": [
+        {
+          "to": "demo#12"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFX524400000000000000028",
+    "kind": "req.release.override",
+    "v": 4,
+    "time": "20261225T080000Z",
+    "sender": "operator",
+    "until": "20261225T080500Z"
+  },
+  "body": {
+    "way": "review-renew",
+    "item": {
+      "repo": "demo",
+      "row": "0",
+      "at": 17
+    },
+    "reason": "The landing record cannot be read. Request a fresh review."
+  }
+}

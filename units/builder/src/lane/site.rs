@@ -127,6 +127,11 @@ impl Lane {
     }
 
     pub(super) async fn check_site(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if self.cfg.script.is_some() {
+            self.site_processors = Some(super::scripted::PROCESSORS);
+            return Ok(());
+        }
         let processors = if let Some(ssh) = self.ssh.clone() {
             let mut reachable = ssh.conn().watch();
             reachable.wait_for(|up| *up).await?;
@@ -139,23 +144,12 @@ impl Lane {
             let checks = self.checks()?.to_owned();
             tokio::task::spawn_blocking(move || {
                 ssh.check_commands(&tree, &checks)?;
-                ssh.processors().map_err(|e| anyhow::anyhow!("{e:?}"))
+                Ok::<_, anyhow::Error>(ssh.processors().unwrap_or(usize::MAX))
             })
             .await??
         } else {
-            std::thread::available_parallelism()?.get()
+            std::thread::available_parallelism().map_or(usize::MAX, usize::from)
         };
-        self.accept_processors(processors)
-    }
-
-    fn accept_processors(&mut self, processors: usize) -> Result<()> {
-        if self.admission.is_none() {
-            self.serial_jobs
-                .get_mut()
-                .unwrap()
-                .check_processors(processors)
-                .map_err(anyhow::Error::msg)?;
-        }
         self.site_processors = Some(processors);
         Ok(())
     }
@@ -349,9 +343,13 @@ impl Lane {
         request: &Value,
     ) -> Result<(Option<i32>, Value)> {
         #[cfg(test)]
-        if self.cfg.script.is_some() {
-            assert_eq!(request["tree"]["units/demo/change"], "after");
-            return Ok((Some(0), json!({"areas":["units/demo"],"findings":[]})));
+        if let Some(script) = &self.cfg.script {
+            assert_eq!(request["tree"][script.changed_path()], "after");
+            if request["tree"]["kit/change"] == "after" {
+                return Ok((Some(0), json!({"areas":["kit"],"findings":[]})));
+            }
+            let area = crate::unit::dir(script.unit());
+            return Ok((Some(0), json!({"areas":[area],"findings":[]})));
         }
         const FILE: &str = "change.json";
         let staged = tempfile::tempdir_in(&self.cfg.root)?;
@@ -475,25 +473,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_serial_lane_checks_its_startup_settings_before_caching_the_site_count() {
+    async fn a_serial_lane_clamps_startup_settings_when_the_site_count_is_known() {
         let root = tempfile::tempdir().unwrap();
         let mut lane = serial_lane(root.path()).await;
-        assert!(lane.processors().is_ok());
-        lane.site_processors = None;
         let rules = lane.serial_jobs.get_mut().unwrap();
         Arc::make_mut(&mut rules.jobs_by_step).insert("test".into(), 5);
-        let why = lane.accept_processors(4).unwrap_err().to_string();
-        assert!(why.contains("4 processors"), "{why}");
-        assert!(lane.processors().is_err());
-        lane.accept_processors(8).unwrap();
-        assert_eq!(lane.processors().unwrap(), 8);
+        let recipe =
+            crate::Recipe::parse("repo='demo'\n[[step]]\nname='test'\nrun='true'").unwrap();
+        for (count, expected) in [(None, 5), (Some(4), 4), (Some(8), 5)] {
+            lane.site_processors = count;
+            let rules = lane.serial_jobs.read().unwrap();
+            assert_eq!(
+                rules.jobs_for(&recipe.steps[0], lane.processors()),
+                Ok(expected)
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn placement_accepts_a_recipe_for_a_larger_execution_host() {
         let root = tempfile::tempdir().unwrap();
         let mut lane = serial_lane(root.path()).await;
-        lane.accept_processors(2).unwrap();
+        lane.site_processors = Some(2);
         let rev = "a".repeat(40);
         let text = "repo='demo'\nunit='build'\n[[step]]\nname='test'\nrun='test'\njobs=8";
         let recipe = lane
@@ -505,12 +506,7 @@ mod tests {
             fs::read_to_string(root.path().join("placement").join(rev).join("build")).unwrap(),
             text
         );
-        assert!(
-            lane.check_jobs(&recipe)
-                .unwrap_err()
-                .to_string()
-                .contains("2 processors")
-        );
+        lane.check_jobs(&recipe).unwrap();
     }
 
     #[test]

@@ -98,6 +98,8 @@ pub(crate) struct Visit {
     pub from: u64,
     /// The EVT place after which evidence can belong to it.
     pub after: u64,
+    /// A reopening needs a new Ready even when it keeps the same head.
+    pub ready_after: u64,
 }
 
 impl Visit {
@@ -226,7 +228,21 @@ impl History {
             head: current.head?.clone(),
             from: current.returned,
             after: current.evidence_after,
+            ready_after: current.ready_after,
         })
+    }
+
+    /// A conflicting head read retains the prior visit until a distinct push.
+    pub fn awaits_push(&self) -> bool {
+        self.pull
+            .as_ref()
+            .filter(|p| !p.closed)
+            .is_some_and(|p| p.current().awaiting_push)
+    }
+
+    pub fn open_at(&self, head: &str, at: u64) -> Option<Current<'_>> {
+        let then = self.pull.as_ref()?.open_at(at)?;
+        (!then.awaiting_push && then.head.is_some_and(|h| h == head)).then_some(then)
     }
 
     /// The open PR's visit, if the forge says that its head does not merge with

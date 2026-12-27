@@ -1125,6 +1125,22 @@ fn an_existing_review_conflict_allows_an_unrelated_replacement_author() {
 }
 
 #[test]
+fn a_bound_review_conflict_does_not_park_an_unrelated_assignment() {
+    for role in ["review", "review-retired"] {
+        let mut f = fixtures();
+        f.bound(1, "impl", "a", "balanced");
+        f.bound(1, role, "c", "frontier");
+        f.wrote("two");
+        // The current role has an independent replacement on c. The retired
+        // role has no offers. Neither binding can be moved by task 2's pick.
+        f.rules.mix[1]
+            .models
+            .push(serde_json::from_value(offer("final", &["c"])).unwrap());
+        assert!(f.select(2, "impl").is_ok(), "{role}");
+    }
+}
+
+#[test]
 fn a_fresh_reading_at_or_over_the_limit_blocks_until_it_drops() {
     let mut f = fixtures();
     f.rotation();

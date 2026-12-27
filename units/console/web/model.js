@@ -1466,15 +1466,27 @@ function store(load, silent) {
  * refuses the record that would tell of it.
  */
 export function machines(docs, now) {
-  return under(docs, LOAD).map(([, load]) => {
+  const hosts = new Map(under(docs, LOAD).map(([, load]) => [load.host, load]));
+  const resources = new Map();
+  for (const unit of ["builder", "tester"]) {
+    for (const [, row] of under(docs, `doc.${unit}.resources.`)) {
+      const { host, used, waiting } = row;
+      const { slots, step_jobs: jobs } = row.in_force?.figures ?? {};
+      if (!hosts.has(host)) hosts.set(host, { host, history: [] });
+      if (!resources.has(host)) resources.set(host, []);
+      resources.get(host).push({ unit, slots, used, waiting, jobs });
+    }
+  }
+  return Array.from(hosts.values(), (load) => {
     const n = load.now ?? {};
-    const silent = now - time(load.at) > 3000 * load.every_s;
+    const silent = !load.at || now - time(load.at) > 3000 * load.every_s;
     const part = (used, all) => (used === undefined || !all ? null : { share: Math.min(100, (100 * used) / all), says: bytes(used, all) });
     const volumes = n.volumes?.length ? n.volumes
       : [{ name: "Disk", used_bytes: n.disk_used_bytes, total_bytes: n.disk_total_bytes, busy_pct: n.disk_busy_pct, bytes_per_s: n.disk_bytes_per_s }];
     const loads = [n.load_1, n.load_5, n.load_15];
     return {
       host: load.host,
+      resources: resources.get(load.host) ?? [],
       at: load.at,
       silent,
       cpu: silent || n.cpu_pct === undefined ? null : { share: n.cpu_pct, says: n.cores ? `of ${n.cores} cores` : "" },
@@ -1488,7 +1500,7 @@ export function machines(docs, now) {
         rate: v.bytes_per_s === undefined ? "" : `${bytes(v.bytes_per_s)}/s`,
       })),
       store: store(load, silent),
-      loads: silent || loads.includes(undefined) ? "" : loads.map((x) => x.toFixed(1)).join(", "),
+      loads: silent || n.load_1 === undefined ? "" : loads.map((x) => x?.toFixed(1) ?? "–").join(", "),
       past: lines(load).map((line) => {
         const all = pieces(load, line);
         const points = all.flat();

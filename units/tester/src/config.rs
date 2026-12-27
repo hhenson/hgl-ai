@@ -11,6 +11,8 @@ use std::{
 pub struct Builder {
     /// Runs at a time. A restart applies a change.
     pub concurrency: u32,
+    /// Live override. Without it, use at least one place even on a serial lane.
+    pub slots: Option<u32>,
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
@@ -24,8 +26,10 @@ pub struct Builder {
     pub step_peak_margin_percent: Option<u32>,
     pub step_peak_margin_mib: Option<u32>,
     pub step_unmeasured_gib: Option<u32>,
-    pub step_cpu_sample_ms: Option<u32>,
-    pub step_cpu_burst_ms: Option<u32>,
+    #[serde(rename = "step_cpu_sample_ms", skip_serializing)]
+    pub _legacy_step_cpu_sample_ms: Option<u32>,
+    #[serde(rename = "step_cpu_burst_ms", skip_serializing)]
+    pub _legacy_step_cpu_burst_ms: Option<u32>,
     pub step_poll_ms: Option<u32>,
 }
 /// What a tester runs: the OS and CPU of the artifacts, as builds name them.

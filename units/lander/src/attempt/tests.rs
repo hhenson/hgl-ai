@@ -104,6 +104,44 @@ macro_rules! example {
 }
 
 #[test]
+fn a_train_never_reads_as_a_single_or_a_fence() -> Result<()> {
+    let good = example!("lander/landing-attempt.v2.examples/ok/train");
+    let message = |v: &Value| format!("lander mark\n\n{v}\n");
+    let Mark::Train(train) = Mark::read(&message(&good))? else {
+        panic!("expected train")
+    };
+    let steps: Vec<_> = train
+        .steps()
+        .map(|(base, m)| (base.to_owned(), m.pr))
+        .collect();
+    assert_eq!(steps, [("a".repeat(40), 12), ("c".repeat(40), 14)]);
+    assert!(Attempt::of_message(&message(&good)).is_err());
+    for (key, value) in [
+        ("/v", Value::from(3)),
+        ("/land/by", Value::from("override")),
+        ("/land/tip", Value::from("c".repeat(40))),
+        ("/land/members/1/pr", Value::from(12)),
+        ("/land/members/1/visit", Value::Null),
+        (
+            "/land/members",
+            serde_json::json!([good["land"]["members"][1]]),
+        ),
+        (
+            "/land/evidence/hub/1/subject",
+            Value::from("evt.roles.other"),
+        ),
+    ] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(key).unwrap() = value;
+        assert!(Mark::read(&message(&bad)).is_err(), "{key}");
+    }
+    let mut future = Attempt::new(RECEIVER, "fence", None);
+    future.v = 3;
+    assert!(Mark::read(&message(&serde_json::to_value(future)?)).is_err());
+    Ok(())
+}
+
+#[test]
 fn an_attempt_reads_as_its_contract_has_it_and_breaks_none() -> Result<()> {
     for example in [
         example!("lander/landing-attempt.v1.examples/ok/rules"),

@@ -5,7 +5,7 @@ use std::{
     io,
     os::{fd::AsFd, unix::process::ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{Command, ExitCode, ExitStatus, Stdio},
 };
 
 pub const ARG: &str = "--tester-exec-packed";
@@ -239,7 +239,18 @@ impl Boundary {
     }
 }
 
-fn execute() -> io::Result<u8> {
+fn status_code(status: ExitStatus) -> u8 {
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    code as u8
+}
+
+fn reraise_signal(status: ExitStatus) -> Option<i32> {
+    (status.signal() == Some(libc::SIGKILL)).then_some(libc::SIGKILL)
+}
+
+fn execute() -> io::Result<ExitStatus> {
     use std::io::{Read, Write};
     // This helper only runs once cap has installed its signal handlers.
     // Wait for the owner to authorize the pack before launching any child.
@@ -309,22 +320,26 @@ fn execute() -> io::Result<u8> {
             if command[0] == "tar" {
                 return Err(io::Error::other("could not unpack tests"));
             }
-            return Ok(status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
-                as u8);
+            return Ok(status);
         }
         if command[0] == "tar" {
             boundary.check_links()?;
         }
     }
-    Ok(0)
+    Ok(ExitStatus::from_raw(0))
 }
 
 pub fn run() -> ExitCode {
     match execute() {
-        Ok(code) => {
+        Ok(status) => {
+            let code = status_code(status);
             eprintln!("{EXIT}{code}");
+            // Preserve the distinction in cap's wait result: an ordinary exit
+            // 137 must stay an ordinary exit, while SIGKILL stays SIGKILL.
+            if let Some(sig) = reraise_signal(status) {
+                // SAFETY: raise targets only this launcher, after its writes completed.
+                unsafe { libc::raise(sig) };
+            }
             ExitCode::from(code)
         }
         Err(e) => {
@@ -337,6 +352,17 @@ pub fn run() -> ExitCode {
             ExitCode::from(125)
         }
     }
+}
+
+#[test]
+fn normal_exit_137_is_not_re_raised_as_sigkill() {
+    let got = |raw| {
+        let status = ExitStatus::from_raw(raw);
+        (status_code(status), reraise_signal(status))
+    };
+    assert_eq!(got(137 << 8), (137, None));
+    assert_eq!(got(libc::SIGKILL), (137, Some(libc::SIGKILL)));
+    assert_eq!(got(libc::SIGTERM), (143, None));
 }
 
 crate::integration_items!("src_exec_launch_packed.rs");

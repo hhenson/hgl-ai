@@ -1,7 +1,7 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
 mod askers;
-mod faulty;
+pub(super) mod faulty;
 mod finishing;
 mod full_hub;
 mod hosts;
@@ -9,7 +9,7 @@ mod serving;
 use futures::FutureExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
 
-const FIRST: &str = "20261218-163500-4c2a19";
+pub(super) const FIRST: &str = "20261218-163500-4c2a19";
 const SECOND: &str = "20261218-163500-4c2a20";
 const THIRD: &str = "20261218-163500-4c2a21";
 const CLAIM: &str = "doc.builder.admit.inputs";
@@ -22,7 +22,7 @@ fn record(id: &str, status: &str) -> Value {
 fn hub() -> (MemoryHub, Bus) {
     on(MemoryHub::scripted().0)
 }
-fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
+pub(super) fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
     hub.rights(&crate::rights(false));
     let client = Arc::new(hub.connect("builder"));
     (hub, client)
@@ -169,7 +169,7 @@ async fn a_waiting_follower_leaves_a_queued_leader_at_a_stop_and_keeps_a_running
     }
 }
 
-async fn worker(root: &std::path::Path) -> Worker {
+pub(super) async fn worker(root: &std::path::Path) -> Worker {
     let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
         "host":"host-a", "root":root, "tree":"unused", "checks":"unused", "toolchain":"example"
     }))
@@ -1012,16 +1012,15 @@ async fn queued_records_say_what_they_wait_for() {
     let mut three = Box::pin(worker.claim_as(h.as_ref(), third, &ends[2], 13));
     assert!(one.as_mut().now_or_never().is_none());
     assert!(two.as_mut().now_or_never().is_none());
-    let tree = "waits for the checkout of demo#12, which another build has or gets first: \
-                `hgl-ai build list` shows it";
-    assert_eq!(says(SECOND).await, (Some(2), tree.into()));
+    let tree = format!("waits for the checkout of {FIRST}");
+    assert_eq!(says(SECOND).await, (Some(2), tree.clone()));
     // THIRD came last, but its checkout is free. The hub loses the reply to nothing here: it
     // refuses one write, which the next try makes good.
     memory.cut(&key(THIRD), 0);
     assert!(three.as_mut().now_or_never().is_none());
     assert_eq!(says(THIRD).await, (None, String::new()));
     assert!(two.as_mut().now_or_never().is_none());
-    assert_eq!(says(SECOND).await, (Some(3), tree.into()));
+    assert_eq!(says(SECOND).await, (Some(3), tree));
     ends[0].cancel();
     assert!(one.await.is_err());
     assert!(three.as_mut().now_or_never().is_none());
@@ -1081,7 +1080,11 @@ async fn a_gate_gets_the_first_free_place() {
         assert_eq!(r["queue_position"], position);
         // No build has the checkout yet. THIRD asked later, but gets it first.
         let reason = r["reason"].as_str().unwrap();
-        assert_eq!(reason.contains("has or gets first"), i == 0, "{reason}");
+        assert_eq!(
+            reason == format!("waits for the checkout of {THIRD}"),
+            i == 0,
+            "{reason}"
+        );
     }
     drop(busy);
     let order = [2, 3, 0, 1];
@@ -1292,7 +1295,7 @@ async fn a_finished_id_is_not_replayed_for_another_request() {
     assert!(memory.stored().is_empty());
 }
 
-async fn log_fixture(root: &std::path::Path, h: &dyn Hub, bytes: &[u8]) -> Worker {
+pub(super) async fn log_fixture(root: &std::path::Path, h: &dyn Hub, bytes: &[u8]) -> Worker {
     let worker = worker(root).await;
     let mut row = record(FIRST, "pass");
     // Synthetic packing has no separate log.

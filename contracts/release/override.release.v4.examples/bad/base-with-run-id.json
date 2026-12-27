@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFX524400000000000000033",
+    "kind": "req.release.override",
+    "v": 4,
+    "time": "20261226T090000Z",
+    "sender": "operator",
+    "until": "20261226T090500Z"
+  },
+  "body": {
+    "way": "base",
+    "item": {
+      "repo": "demo",
+      "head": "89abcdef0123456789abcdef0123456789abcdef",
+      "tag": "v2026.12.13",
+      "id": "release-run-42"
+    },
+    "reason": "The last tag identifies this landing."
+  }
+}

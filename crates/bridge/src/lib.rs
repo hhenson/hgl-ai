@@ -233,7 +233,7 @@ pub struct Bridge<B: BusApi> {
     /// Seats this bridge serves now (it holds their seat lock and lease).
     served: Mutex<BTreeMap<Seat, Arc<SeatRt>>>,
     /// The seat leases held (PROTO-6), refreshed with the heartbeat.
-    leases: tokio::sync::Mutex<BTreeMap<Seat, HeldLease<B::Lease>>>,
+    leases: Mutex<BTreeMap<Seat, HeldLease<B::Lease>>>,
     /// This host's id in lease holder strings ([`holder`]).
     host_id: String,
     /// Distinguishes overlapping bridges of the same host in `HGL_HOSTS`.
@@ -243,7 +243,7 @@ pub struct Bridge<B: BusApi> {
     power_lost: watch::Sender<bool>,
     power_awake: watch::Sender<bool>,
     /// How the seat leases are kept, from the hub's `max_age` ([`LeaseTiming`]).
-    lease_timing: Mutex<LeaseTiming>,
+    lease_timing: Mutex<Option<LeaseTiming>>,
     /// A lock per tree key ([`Bridge::registry_lock`]), held by the report from its check
     /// that a listed tree is still there through its write, and by a removal across its
     /// deregistering, so the report never registers a tree removed after its listing
@@ -259,8 +259,13 @@ pub use hgl_ai_bus::LeaseTiming;
 /// per bridge, so two bridges of one process (tests) never share an id and reap each other.
 static TURNS: AtomicU64 = AtomicU64::new(0);
 
+/// Serialize writes to one acquisition. Removal takes the lease for release
+/// even when a refresh round still has a snapshot of this slot.
+type LeaseSlot<L> = Arc<tokio::sync::Mutex<Option<L>>>;
+
 struct HeldLease<L> {
-    lease: L,
+    lease: LeaseSlot<L>,
+    claim: hgl_ai_bus::power::Claim,
     seat: Arc<SeatRt>,
     /// The last write of the lease that the hub confirmed.
     ok_at: Instant,
@@ -560,10 +565,6 @@ impl<B: BusApi> Bridge<B> {
                 format!("{:016x}", std::process::id())
             }
         };
-        let lease_timing = Mutex::new(LeaseTiming::of(
-            hgl_ai_bus::LOCKS_MAX_AGE,
-            opts.heartbeat_every,
-        ));
         let instance = format!("{host_id}.{}", holder::random_id());
         Arc::new(Bridge {
             host_id,
@@ -571,7 +572,7 @@ impl<B: BusApi> Bridge<B> {
             heartbeat: tokio::sync::Mutex::default(),
             power_lost: watch::channel(false).0,
             power_awake: watch::channel(!cfg.power.can_sleep).0,
-            lease_timing,
+            lease_timing: Mutex::default(),
             cfg,
             bus,
             roles,
@@ -579,7 +580,7 @@ impl<B: BusApi> Bridge<B> {
             opts,
             gate: Mutex::new(Gate::Open),
             served: Mutex::default(),
-            leases: tokio::sync::Mutex::default(),
+            leases: Mutex::default(),
             registry: Mutex::default(),
             beat_now: Arc::default(),
         })
@@ -716,16 +717,12 @@ impl<B: BusApi> Bridge<B> {
         }
         let data = self.cfg.data_dir()?;
         self.retire_dead_heartbeats().await;
-        match self.bus.lease_max_age().await {
-            Ok(max_age) => {
-                let t = LeaseTiming::of(max_age, self.opts.heartbeat_every);
-                tracing::info!(?max_age, refresh = ?t.every, deadline = ?t.deadline, "seat leases");
-                *lock(&self.lease_timing) = t;
-            }
-            Err(e) => tracing::warn!(
-                "reading the leases' max_age: {e}; assuming {:?}",
-                hgl_ai_bus::LOCKS_MAX_AGE
-            ),
+        // No seat may run on an assumed lifetime, even on the first attempt.
+        let mut startup = control.clone();
+        tokio::select! {
+            biased;
+            _ = startup.wait_for(|s| *s != RunState::Serving) => return Ok(()),
+            t = self.read_lease_timing() => *lock(&self.lease_timing) = Some(t),
         }
         let (stop, stopped) = watch::channel(false);
         let mut services = tokio::task::JoinSet::new();
@@ -882,9 +879,10 @@ impl<B: BusApi> Bridge<B> {
             lock(&self.served).remove(seat.name());
             self.beat(&control.bridge).await;
             // Released once the host record no longer lists the seat.
-            let lease = self.leases.lock().await.remove(seat.name());
+            let lease = lock(&self.leases).remove(seat.name());
             if let Some(l) = lease {
-                match l.lease.release().await {
+                let lease = l.lease.lock().await.take().expect("held lease");
+                match lease.release().await {
                     Ok(true) => {}
                     Ok(false) => {
                         tracing::warn!(seat = %seat.name(), "the seat lease was no longer ours at release")
@@ -1017,7 +1015,10 @@ impl<B: BusApi> Bridge<B> {
             }
             // Service a due extension even when the inbox is always ready.
             if !forced && tick.tick().now_or_never().is_some() {
-                self.keep_alive(&st).await;
+                self.keep_alive(&st, &mut lost).await;
+                if *lost.borrow() {
+                    continue;
+                }
             }
             if !stopping && st.running.is_none() {
                 // Leave room for one receive in select! before checking control again.
@@ -1115,7 +1116,7 @@ impl<B: BusApi> Bridge<B> {
                     let r = st.running.take().expect("a running turn");
                     self.finish(seat, r, out, &mut st, None, &control).await;
                 }
-                _ = tick.tick(), if !forced => self.keep_alive(&st).await,
+                _ = tick.tick(), if !forced => self.keep_alive(&st, &mut lost).await,
                 _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
                     let now = Instant::now();
                     st.busy.retain(|_, until| *until > now);

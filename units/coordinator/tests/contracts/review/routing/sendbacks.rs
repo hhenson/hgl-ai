@@ -795,6 +795,72 @@ async fn a_pin_takeover_for_a_head_that_has_gone_sends_nothing() {
 }
 
 #[tokio::test]
+async fn an_interrupted_return_cannot_send_an_earlier_head_for_merging() {
+    use crate::step::{assign, over, request, set_aside, take};
+    for pin in [false, true] {
+        let (p, unit, ctx, _) = if pin {
+            pin_ready(1).await
+        } else {
+            setup_route(19, true, false).await
+        };
+        let answering = p.answer_requests(&unit).await;
+        for (seq, head) in [(20, NEXT), (23, HEAD)] {
+            let mut pushed = pr(seq, "synchronized-with-files", head, Some(12));
+            pushed.body["whole"] = json!(true);
+            pushed.body["push"] = json!(seq);
+            let mut events = [
+                pushed,
+                pr(seq + 1, "read", head, Some(12)),
+                pr(seq + 2, "unlabelled", head, None),
+            ];
+            for m in &mut events {
+                m.env.id = format!("visit-{}", m.place.seq);
+                play(&ctx, m).await;
+            }
+        }
+        let mut failed = refused(26, "CONFLICT", "blocked");
+        failed.body["request"] = json!("req-return");
+        play(&ctx, &failed).await;
+        let mut bind = None;
+        if pin {
+            let m = pin_updater_ready(27, HEAD, Some(40));
+            stopped(&p, &ctx, &m, "evt.coordinator.decision", 1).await;
+            let written = all(&p, "req.bridge.bind").pop().unwrap();
+            bridge_wrote(&p, &written).await;
+            bind = Some(written);
+        } else {
+            play(&ctx, &ready(27, HEAD, Some(40))).await;
+            let backs = all(&p, "note.sendback");
+            assert_eq!(backs.len(), 1, "{:?}", one(&ctx).await.choice);
+            over(&p, &backs[0]).await;
+        }
+        let mut read = pr(28, "read", NEXT, Some(12));
+        read.env.id = "interrupt-return".into();
+        play(&ctx, &read).await;
+        assert_eq!(
+            one(&ctx).await.choice.unwrap_err(),
+            "waiting for a new push after conflicting PR heads"
+        );
+
+        if let Some(bind) = bind {
+            play(&ctx, &changed(29)).await;
+            let sent = decisions(&p, "sendback");
+            assert_eq!(sent.len(), 1);
+            assert_eq!(json!(sent[0].env.id), bind.body["step"]);
+            assert!(all(&p, "note.sendback").is_empty());
+        } else {
+            let mut ask = request("ov-interrupted", 12, assign());
+            ask.body["item"]["repo"] = json!("demo");
+            for _ in 0..2 {
+                set_aside(take(&ctx, &ask).await);
+                assert_eq!(all(&p, "note.sendback").len(), 1);
+            }
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_pin_takeover_that_won_before_a_push_is_recorded_and_keeps_its_place() {
     let (mut p, unit, ctx, m) = pin_update(1).await;
     let answering = p.answer_requests(&unit).await;

@@ -2270,6 +2270,51 @@ async fn writer_starts_and_ends_pair_as_the_coordinator_reads_them() {
 }
 
 #[cfg(feature = "integration")]
+async fn legacy_build(p: &Player, seat: &Value) -> Value {
+    let row = json!({"id":"req-0104-7c1e","kind":"build","ref":"20261217-000000-aaaaaa"});
+    builder_wrote(p, seat, "req-0104-7c1e", &row, "pass").await;
+    row
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_legacy_desk_wait_holds_the_writer_until_its_own_task_closes() {
+    let mut w = W::new().await;
+    let seat = json!({"kind":"control","name":"desk"});
+    let wait = legacy_build(&w.h.p, &seat).await;
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    bridge
+        .doc_create(SEAT, json!({"seat":seat,"asks":[wait]}))
+        .await
+        .unwrap();
+    w.roles.answers(wrote(H1));
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let work = w.assign("work").await;
+    let coordinator = w.h.p.connect("coordinator");
+    for (issue, kind) in [(13, "note.closed"), (12, "note.landed")] {
+        let note = Draft::new(kind, json!({"text":"Over"}))
+            .id(format!("over-{issue}"))
+            .about(kit::About {
+                issue: Some(issue),
+                ..demo()
+            });
+        let closed = coordinator.send_note("desk", note).await.unwrap().place;
+        w.h.ack(&closed).await;
+        w.beats(1).await;
+        if issue == 13 {
+            assert_eq!(w.h.record().await["asks"], json!([wait]));
+            assert!(w.roles.runs().is_empty());
+        }
+    }
+    w.h.ack(&work).await;
+    assert_eq!(w.h.record().await["asks"], json!([]));
+    assert_eq!(w.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_build_wait_keeps_the_tasks_tree_from_a_writer() {
     topic_build_wait(false).await;

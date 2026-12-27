@@ -56,6 +56,14 @@ pub enum Ev {
     Progress,
 }
 
+/// Ordered independently of clock resolution, including events on one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownEvent {
+    TurnExited,
+    Nak(u64),
+    Finished,
+}
+
 /// (seq, delivery count, subject, msg_id, note, stream creation time)
 type Queued = (u64, u64, String, Option<String>, Note, i128);
 
@@ -92,8 +100,36 @@ impl StateWatch {
     }
 }
 
+/// Hold a hub operation after signalling its caller. Closing the gate's
+/// semaphore lets this and all subsequent calls through.
+pub struct Pause {
+    entered: Notify,
+    gate: tokio::sync::Semaphore,
+}
+
+impl Pause {
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    pub fn resume(&self) {
+        self.gate.close();
+    }
+
+    async fn wait(&self) {
+        self.entered.notify_one();
+        let _ = self.gate.acquire().await;
+    }
+}
+
 #[derive(Default)]
 struct Inner {
+    host_lookup: Mutex<Option<(Arc<Pause>, bool)>>,
+    progress: Mutex<Option<Arc<Pause>>>,
+    refresh_pauses: Mutex<HashMap<String, Arc<Pause>>>,
+    fail_age: AtomicBool,
+    age_reads: AtomicU64,
+    held_takes: AtomicU64,
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
     notify: Notify,
     schedule: std::sync::OnceLock<Schedule>,
@@ -216,9 +252,9 @@ struct Inner {
     seq: AtomicU64,
     /// name -> (holder, revision)
     leases: Mutex<HashMap<String, (String, u64)>>,
-    /// name -> when its holder's last write (take or refresh) was confirmed, on the
-    /// runtime's clock: paused Tokio time in virtual-time tests (hgl-ai#309).
-    confirmed: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// All confirmed takes and refreshes on the runtime's clock.
+    confirmed: Mutex<HashMap<String, Vec<Instant>>>,
+    shutdown_events: Mutex<HashMap<Seat, Vec<ShutdownEvent>>>,
     /// First observed start and completion of each seat's lease-loss shutdown.
     lease_stops: Mutex<HashMap<Seat, (tokio::time::Instant, Option<tokio::time::Instant>)>>,
     revision: AtomicU64,
@@ -260,6 +296,43 @@ fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl FakeBus {
+    fn pause() -> Arc<Pause> {
+        Arc::new(Pause {
+            entered: Notify::new(),
+            gate: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    pub fn pause_host_lookup(&self, fail: bool) -> Arc<Pause> {
+        let pause = Self::pause();
+        *g(&self.0.host_lookup) = Some((pause.clone(), fail));
+        pause
+    }
+
+    pub fn pause_refresh(&self, name: &str) -> Arc<Pause> {
+        let pause = Self::pause();
+        g(&self.0.refresh_pauses).insert(name.into(), pause.clone());
+        pause
+    }
+
+    pub fn pause_progress(&self) -> Arc<Pause> {
+        let pause = Self::pause();
+        *g(&self.0.progress) = Some(pause.clone());
+        pause
+    }
+
+    pub fn fail_next_age_read(&self) {
+        self.0.fail_age.store(true, Ordering::SeqCst);
+    }
+
+    pub fn age_reads(&self) -> u64 {
+        self.0.age_reads.load(Ordering::SeqCst)
+    }
+
+    pub fn held_takes(&self) -> u64 {
+        self.0.held_takes.load(Ordering::SeqCst)
+    }
+
     /// Observe the initial state and subsequent bus writes. Subscribe before
     /// inspecting the state so an intervening write cannot be missed.
     pub async fn until(&self, what: &str, ready: impl Fn() -> bool) {
@@ -640,17 +713,14 @@ impl FakeBus {
     }
     /// Hold every `inbox_release_get` after reading the revision until
     /// [`FakeBus::release_release_gets`].
-    #[cfg(feature = "integration-tests")]
     pub fn hold_release_gets(&self) {
         *g(&self.0.release_get_gate) = Some(Arc::new(tokio::sync::Semaphore::new(0)));
     }
-    #[cfg(feature = "integration-tests")]
     pub fn release_release_gets(&self) {
         if let Some(s) = g(&self.0.release_get_gate).take() {
             s.close();
         }
     }
-    #[cfg(feature = "integration-tests")]
     pub fn release_gets_held(&self) -> u64 {
         self.0.release_gets_held.load(Ordering::SeqCst)
     }
@@ -787,7 +857,33 @@ impl FakeBus {
     /// When the last write of the lease `name` by its holder was confirmed: the lease expires
     /// `max_age` after it unless refreshed.
     pub fn lease_confirmed_at(&self, name: &str) -> Option<tokio::time::Instant> {
-        g(&self.0.confirmed).get(name).copied()
+        g(&self.0.confirmed).get(name)?.last().copied()
+    }
+
+    pub fn confirmations(&self, name: &str) -> Vec<Instant> {
+        g(&self.0.confirmed)[name].clone()
+    }
+
+    fn confirm(&self, name: &str) {
+        g(&self.0.confirmed)
+            .entry(name.into())
+            .or_default()
+            .push(Instant::now());
+        self.0.changed.notify_waiters();
+    }
+
+    pub fn record_shutdown(&self, seat: &Seat, event: ShutdownEvent) {
+        g(&self.0.shutdown_events)
+            .entry(seat.clone())
+            .or_default()
+            .push(event);
+    }
+
+    pub fn shutdown_events(&self, seat: &Seat) -> Vec<ShutdownEvent> {
+        g(&self.0.shutdown_events)
+            .get(seat)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The lease `name` goes (its holder released it, or it expired).
@@ -813,6 +909,8 @@ impl FakeBus {
         if let Some((h, _)) = leases.get(name)
             && Some(h.as_str()) != stale
         {
+            self.0.held_takes.fetch_add(1, Ordering::SeqCst);
+            self.0.changed.notify_waiters();
             return Err(BusError::Held {
                 name: name.into(),
                 holder: h.clone(),
@@ -821,7 +919,7 @@ impl FakeBus {
         }
         let rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
         leases.insert(name.into(), (holder.into(), rev));
-        g(&self.0.confirmed).insert(name.into(), tokio::time::Instant::now());
+        self.confirm(name);
         Ok(FakeLease {
             bus: self.clone(),
             name: name.into(),
@@ -856,7 +954,6 @@ impl FakeBus {
             .count()
     }
 
-    #[cfg(feature = "integration-tests")]
     pub async fn wait_settled(&self, seq: u64) -> Vec<Ev> {
         loop {
             let notified = self.0.settled_notify.notified();
@@ -1096,7 +1193,10 @@ impl FakeBus {
         if !hang {
             self.0.resumed.notify_waiters();
         }
-        g(&self.0.confirmed).clone()
+        g(&self.0.confirmed)
+            .iter()
+            .map(|(name, times)| (name.clone(), *times.last().unwrap()))
+            .collect()
     }
 
     pub fn lease_stops(
@@ -1310,6 +1410,7 @@ impl InboxBus for FakeBus {
         let gate = g(&self.0.release_get_gate).clone();
         if let Some(s) = gate {
             self.0.release_gets_held.fetch_add(1, Ordering::SeqCst);
+            self.0.changed.notify_waiters();
             let _ = s.acquire().await;
             self.0.release_gets_held.fetch_sub(1, Ordering::SeqCst);
         }
@@ -1601,6 +1702,7 @@ impl LeaseBus for FakeBus {
     fn seat_lease_stop(&self, seat: &Seat, finished: bool) {
         let mut stops = g(&self.0.lease_stops);
         if finished {
+            self.record_shutdown(seat, ShutdownEvent::Finished);
             if let Some((_, end)) = stops.get_mut(seat) {
                 end.get_or_insert_with(tokio::time::Instant::now);
             }
@@ -1609,8 +1711,13 @@ impl LeaseBus for FakeBus {
                 .entry(seat.clone())
                 .or_insert_with(|| (tokio::time::Instant::now(), None));
         }
+        self.0.changed.notify_waiters();
     }
     async fn lease_max_age(&self) -> Result<Duration> {
+        self.0.age_reads.fetch_add(1, Ordering::SeqCst);
+        if self.0.fail_age.swap(false, Ordering::SeqCst) {
+            return Err(no_responders());
+        }
         Ok(match self.0.lease_max_age_ms.load(Ordering::SeqCst) {
             0 => hgl_ai_bus::LOCKS_MAX_AGE,
             ms => Duration::from_millis(ms),
@@ -1962,15 +2069,25 @@ impl HostBus for FakeBus {
         Ok(())
     }
     async fn bridge_host(&self, seat: &Seat) -> Result<Option<String>> {
-        let hosts = g(&self.0.hosts);
-        let mut latest = BTreeMap::new();
-        for h in hosts.iter() {
-            latest.insert(h.key(), h);
+        let host = {
+            let hosts = g(&self.0.hosts);
+            let mut latest = BTreeMap::new();
+            for h in hosts.iter() {
+                latest.insert(h.key(), h);
+            }
+            latest
+                .values()
+                .find(|h| h.seats.iter().any(|s| &s.seat == seat))
+                .map(|h| h.host.clone())
+        };
+        let gate = g(&self.0.host_lookup).take();
+        if let Some((pause, fail)) = gate {
+            pause.wait().await;
+            if fail {
+                return Err(no_responders());
+            }
         }
-        Ok(latest
-            .values()
-            .find(|h| h.seats.iter().any(|s| &s.seat == seat))
-            .map(|h| h.host.clone()))
+        Ok(host)
     }
     async fn usage_put(&self, rec: UsageRecord) -> Result<()> {
         g(&self.0.usage).push(rec);
@@ -2014,7 +2131,7 @@ impl FakeLease {
             Some((_, rev)) if *rev == self.rev => {
                 *rev = self.bus.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
                 self.rev = *rev;
-                g(&self.bus.0.confirmed).insert(self.name.clone(), tokio::time::Instant::now());
+                self.bus.confirm(&self.name);
                 Ok(())
             }
             _ => Err(BusError::LeaseLost {
@@ -2038,6 +2155,10 @@ impl LeaseApi for FakeLease {
     }
     async fn refresh(&mut self) -> Result<()> {
         let bus = self.bus.clone();
+        let gate = g(&bus.0.refresh_pauses).get(&self.name).cloned();
+        if let Some(pause) = gate {
+            pause.wait().await;
+        }
         loop {
             // Register before checking under the leases' guard.
             let resumed = bus.0.resumed.notified();
@@ -2054,6 +2175,7 @@ impl LeaseApi for FakeLease {
             .is_some_and(|(_, rev)| *rev == self.rev)
         {
             leases.remove(&self.name);
+            self.bus.0.changed.notify_waiters();
             return Ok(true);
         }
         Ok(false)
@@ -2171,6 +2293,8 @@ impl DeliveryApi for FakeDelivery {
         Ok(())
     }
     async fn nak(&self, delay: Duration) -> Result<()> {
+        self.bus
+            .record_shutdown(&self.seat, ShutdownEvent::Nak(self.seq));
         self.record(Ev::Nak(delay));
         if self.delivered < MAX_DELIVER {
             self.bus.schedule(
@@ -2205,6 +2329,10 @@ impl DeliveryApi for FakeDelivery {
         Ok(())
     }
     async fn in_progress(&self) -> Result<()> {
+        let gate = g(&self.bus.0.progress).clone();
+        if let Some(pause) = gate {
+            pause.wait().await;
+        }
         self.record(Ev::Progress);
         Ok(())
     }
