@@ -88,7 +88,7 @@ fn check_scope(r: &Value) -> Result<()> {
                 _ => "evt.builder.built",
             };
             ensure!(event["kind"] == source, "no {source} started this run");
-            let named = matches!(purpose, "custom" | "iterate");
+            let named = crate::plan::named_tests(purpose);
             (event, if named { "custom" } else { "release" }.into())
         }
     };
@@ -131,10 +131,10 @@ fn check_scope(r: &Value) -> Result<()> {
 fn planned(event: &Value) -> Result<Option<Asker>> {
     let seat = target(event)?;
     let ask = event["ask"].as_str();
-    if matches!(
-        event["purpose"].as_str(),
-        Some("ready" | "iterate" | "custom")
-    ) {
+    if event["purpose"]
+        .as_str()
+        .is_some_and(crate::plan::needs_asker)
+    {
         return Ok(Some(Asker {
             seat: seat.context("missing asking seat")?,
             ask: ask.context("missing original ask")?.into(),
@@ -144,13 +144,33 @@ fn planned(event: &Value) -> Result<Option<Asker>> {
     Ok(None)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The asker of a run record, in either version's form. An error is a record
 /// that contradicts itself: nothing is sent, repeated or reused from it.
 pub fn of(r: &Value) -> Result<Option<Asker>> {
+    #[cfg(test)]
+    DERIVATIONS.with(|count| count.set(count.get() + 1));
     check_scope(r)?;
     let asked = &r["asked"];
     let asker = match asked.get("request") {
-        Some(request) => requested(request)?,
+        Some(request) => {
+            let asker = requested(request)?;
+            if asker.is_some() {
+                let task = &request["env"]["about"];
+                let about = &r["about"];
+                ensure!(
+                    r["repo"] == task["repo"]
+                        && (about.is_null()
+                            || (about["repo"] == task["repo"] && about["issue"] == task["issue"])),
+                    "run is for another task"
+                );
+            }
+            asker
+        }
         None => planned(&asked["event"])?,
     };
     let stated = target(r)?;
@@ -168,6 +188,13 @@ pub fn of(r: &Value) -> Result<Option<Asker>> {
 /// a run for a role needs that role's own request, with the bridge's stamp,
 /// for the same task and tests, as often and on the same artifact.
 pub fn check_build(r: &Value, b: &Value) -> Result<()> {
+    if r["asked"]["event"]["kind"] != "evt.builder.built" {
+        return Ok(());
+    }
+    check_build_with_asker(r, b, of(r)?.as_ref())
+}
+
+pub fn check_build_with_asker(r: &Value, b: &Value, asker: Option<&Asker>) -> Result<()> {
     let event = &r["asked"]["event"];
     if event["kind"] != "evt.builder.built" {
         return Ok(());
@@ -181,7 +208,7 @@ pub fn check_build(r: &Value, b: &Value) -> Result<()> {
     // The event is a copy of the record, so both name the tree or neither does.
     ensure!(b["tree"] == r["tree"], "build is of another tree");
     crate::plan::same_plan(r, b)?;
-    let Some(asker) = of(r)? else {
+    let Some(asker) = asker else {
         return Ok(());
     };
     let request = b["asked"]
@@ -197,7 +224,7 @@ pub fn check_build(r: &Value, b: &Value) -> Result<()> {
         "build was asked for another unit"
     );
     ensure!(
-        asked == asker && target(b)?.is_none_or(|seat| seat == asker.seat),
+        &asked == asker && target(b)?.is_none_or(|seat| seat == asker.seat),
         "build answers another ask"
     );
     // The run's output goes with its task, and a closed task ends the run. An
@@ -258,7 +285,7 @@ pub(crate) const WRONG_ASKER: [&str; 10] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_kit::testing::player::Player;
+    use hgl_ai_kit::testing::player::{Example, Player};
     use serde_json::json;
 
     #[test]
@@ -266,7 +293,7 @@ mod tests {
         let examples = crate::examples::Examples::new();
         let p = Player::new(&examples.roots()).unwrap();
         for v in ["doc.tester.run.v1", "doc.tester.run.v2"] {
-            let (good, _) = p.contracts.examples(v).unwrap();
+            let (good, bad) = p.contracts.examples(v).unwrap();
             assert!(!good.is_empty());
             for e in good {
                 let asker = of(&e.value).unwrap_or_else(|err| panic!("{:?}: {err}", e.file));
@@ -280,13 +307,14 @@ mod tests {
                     None => assert!(ask.is_none(), "{:?}", e.file),
                 }
             }
-        }
-        // v1 accepts three of these.
-        let (_, bad) = p.contracts.examples("doc.tester.run.v2").unwrap();
-        for file in WRONG_ASKER {
-            let e = bad.iter().find(|e| e.file.ends_with(file));
-            let e = e.unwrap_or_else(|| panic!("no bad example {file}"));
-            assert!(of(&e.value).is_err(), "{file}");
+            // v1 accepts three of these.
+            if v == "doc.tester.run.v2" {
+                for file in WRONG_ASKER {
+                    let e = bad.iter().find(|e| e.file.ends_with(file));
+                    let e = e.unwrap_or_else(|| panic!("no bad example {file}"));
+                    assert!(of(&e.value).is_err(), "{file}");
+                }
+            }
         }
     }
 
@@ -294,6 +322,7 @@ mod tests {
     fn a_summary_only_repeats_the_original_seat_and_ask() {
         let examples = crate::examples::Examples::new();
         let p = Player::new(&examples.roots()).unwrap();
+        let (good, _) = p.contracts.examples("doc.tester.run.v2").unwrap();
         for (file, other) in [
             ("ready-worker.json", json!({"notify":"demo-7-impl"})),
             ("ready-control.json", json!({"notify":"seat-b"})),
@@ -307,10 +336,9 @@ mod tests {
                 json!({"notify_parts":{"kind":"topic","name":"designer","repo":"demo","issue":8}}),
             ),
         ] {
-            let (good, _) = p.contracts.examples("doc.tester.run.v2").unwrap();
-            let good = good.into_iter().find(|e| e.file.ends_with(file)).unwrap();
-            let asker = of(&good.value).unwrap();
-            let mut r = good.value.clone();
+            let good = example(&good, file);
+            let asker = of(&good).unwrap();
+            let mut r = good.clone();
             for k in ["notify", "notify_parts"] {
                 r.as_object_mut().unwrap().remove(k);
             }
@@ -319,16 +347,18 @@ mod tests {
                 r[k] = v.clone();
             }
             assert!(of(&r).is_err(), "{file}");
-            let mut r = good.value;
+            let mut r = good;
             r["about"] = json!({"ask":"another-ask"});
             assert!(of(&r).is_err(), "{file}");
         }
     }
 
-    fn example(p: &Player, id: &str, file: &str) -> Value {
-        let (good, _) = p.contracts.examples(id).unwrap();
-        let good = good.into_iter().find(|e| e.file.ends_with(file));
-        good.unwrap().value
+    fn example(good: &[Example], file: &str) -> Value {
+        good.iter()
+            .find(|e| e.file.ends_with(file))
+            .unwrap()
+            .value
+            .clone()
     }
 
     #[test]
@@ -336,7 +366,18 @@ mod tests {
         let examples = crate::examples::Examples::new();
         let p = Player::new(&examples.roots()).unwrap();
         let other = json!("20261220-020100-ab0001");
-        let request = &example(&p, "doc.tester.run.v2", "direct-topic.json")["asked"]["request"];
+        let (runs, _) = p.contracts.examples("doc.tester.run.v2").unwrap();
+        let mut direct = example(&runs, "direct-topic.json");
+        let asker = of(&direct).unwrap().unwrap();
+        let request = direct["asked"]["request"].clone();
+        direct["about"] = request["env"]["about"].clone();
+        direct["about"]["ask"] = asker.ask.clone().into();
+        assert_eq!(of(&direct).unwrap(), Some(asker));
+        for (key, other) in [("issue", json!(8)), ("repo", json!("other"))] {
+            let mut moved = direct.clone();
+            moved["about"][key] = other;
+            assert!(of(&moved).is_err(), "{key}");
+        }
         for (file, changes) in [
             (
                 "ready-worker.json",
@@ -363,7 +404,7 @@ mod tests {
                 ],
             ),
         ] {
-            let good = example(&p, "doc.tester.run.v2", file);
+            let good = example(&runs, file);
             assert!(of(&good).unwrap().is_some());
             for (at, v) in changes {
                 let mut r = good.clone();
@@ -375,18 +416,62 @@ mod tests {
     }
 
     #[test]
+    fn an_event_purpose_sets_the_test_kind_and_asker_independently() {
+        let examples = crate::examples::Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let (built, _) = p.contracts.examples("evt.builder.built.v2").unwrap();
+        let (ticks, _) = p.contracts.examples("evt.scheduler.tick.v1").unwrap();
+        let gate = example(&built, "gate.json");
+        for (file, purpose, kind, has_asker) in [
+            ("ready-worker.json", "ready", "release", true),
+            ("gate.json", "gate", "release", false),
+            ("iterate-pass-named-tests.json", "iterate", "custom", true),
+            ("custom-final-review-x.json", "custom", "custom", true),
+            ("slot.json", "nightly", "release", false),
+        ] {
+            let value = if purpose == "nightly" {
+                example(&ticks, file)
+            } else {
+                example(&built, file)
+            };
+            let m = hgl_ai_kit::Message::decode(
+                &serde_json::to_vec(&value).unwrap(),
+                hgl_ai_kit::Place::new("examples", 1),
+            )
+            .unwrap();
+            let build = if purpose == "nightly" {
+                &gate["body"]
+            } else {
+                &m.body
+            };
+            let r = crate::plan::event(h.as_ref(), "test-a", "run", &m, build).unwrap();
+            assert_eq!(r["purpose"], purpose);
+            assert_eq!(r["kind"], kind);
+            assert_eq!(
+                crate::plan::selectors(&r).unwrap().is_some(),
+                kind == "custom"
+            );
+            let asker = of(&r).unwrap();
+            assert_eq!(
+                asker.as_ref().map(|a| &a.seat),
+                target(build).unwrap().as_ref()
+            );
+            assert_eq!(asker.is_some(), has_asker);
+        }
+    }
+
+    #[test]
     fn a_build_answers_only_the_role_that_asked_for_it() {
         let examples = crate::examples::Examples::new();
         let p = Player::new(&examples.roots()).unwrap();
-        let mut run = example(&p, "doc.tester.run.v2", "ready-worker.json");
-        let mut good = example(&p, "doc.builder.build.v2", "ready-worker.json");
+        let (runs, _) = p.contracts.examples("doc.tester.run.v2").unwrap();
+        let (builds, _) = p.contracts.examples("doc.builder.build.v2").unwrap();
+        let mut run = example(&runs, "ready-worker.json");
+        let mut good = example(&builds, "ready-worker.json");
         run["about"] = good["asked"]["request"]["env"]["about"].clone();
         check_build(&run, &good).unwrap();
-        let landed = example(
-            &p,
-            "doc.builder.build.v2",
-            "queued-artifact-from-landed.json",
-        );
+        let landed = example(&builds, "queued-artifact-from-landed.json");
         let seat = json!({"kind":"worker","role":"review","repo":"demo","issue":7});
         for (at, v) in [
             ("/asked", landed["asked"].clone()),
@@ -474,9 +559,11 @@ mod tests {
     fn a_build_answers_only_the_tests_that_were_asked() {
         let examples = crate::examples::Examples::new();
         let p = Player::new(&examples.roots()).unwrap();
-        let mut run = example(&p, "doc.tester.run.v2", "custom-final-review-x.json");
+        let (runs, _) = p.contracts.examples("doc.tester.run.v2").unwrap();
+        let (builds, _) = p.contracts.examples("doc.builder.build.v2").unwrap();
+        let mut run = example(&runs, "custom-final-review-x.json");
         let event = run["asked"]["event"].clone();
-        let mut good = example(&p, "doc.builder.build.v2", "ready-worker.json");
+        let mut good = example(&builds, "ready-worker.json");
         let test = json!({"steps":event["steps"],"times":event["times"]});
         let request = &mut good["asked"]["request"];
         request["env"]["id"] = event["ask"].clone();
