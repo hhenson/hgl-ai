@@ -761,8 +761,26 @@ enum Job {
 
 /// The first value of `key` in what `launchctl print` says: that of the job itself.
 pub(super) fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
+    first(text.lines(), key)
+}
+
+/// The first value of `key` in these lines of it.
+fn first<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Option<&'a str> {
+    let mut rows = lines.filter_map(|l| l.trim().split_once(" = "));
     rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
+}
+
+/// The lines of the job itself, without those of its endpoints and the like.
+fn top(text: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0;
+    text.lines().filter(move |line| {
+        match line.trim() {
+            "}" => depth -= 1,
+            line if line.ends_with('{') => depth += 1,
+            _ => return depth == 1,
+        }
+        false
+    })
 }
 
 /// The bootstrap's own reading of `launchctl print` (`loaded` there).
@@ -807,19 +825,7 @@ fn asked(sys: &dyn System, name: &str, read: impl Fn(&str) -> Job) -> Job {
 /// only with a process of its own, whatever its `state` says and its endpoints have.
 fn moved(sys: &dyn System, name: &str, files: &[PathBuf], program: &Path, user: &str) -> Job {
     asked(sys, name, |text| {
-        let (mut depth, mut fields) = (0, BTreeMap::new());
-        for line in text.lines().map(str::trim) {
-            if line == "}" {
-                depth -= 1;
-            } else if line.ends_with('{') {
-                depth += 1;
-            } else if let Some((key, value)) = line.split_once(" = ")
-                && depth == 1
-            {
-                fields.entry(key).or_insert(value.trim());
-            }
-        }
-        let field = |key: &str| fields.get(key).copied();
+        let field = |key: &str| first(top(text), key);
         let ours = files.iter().any(|file| field("path") == file.to_str());
         if !ours || field("program") != program.to_str() || field("username") != Some(user) {
             return Job::Unknown;
@@ -1352,6 +1358,7 @@ mod tests {
                 let out = look(a, b);
                 assert_eq!(out[1].level, Level::Warn, "{idle}: {out:?}");
                 assert!(out[1].detail.contains(detail), "{idle}: {out:?}");
+                assert!(out[1].detail.contains("no roll can start"), "{out:?}");
                 assert_eq!(out.last().unwrap().name, "tester root");
             }
             for (a, b) in [(is("a", idle), gone()), (gone(), is("b", idle))] {
@@ -1402,7 +1409,7 @@ mod tests {
                 "{out:?}"
             );
             let out = look(a, gone());
-            assert_eq!(out[1].level, Level::Fail, "{out:?}");
+            assert_eq!((out.len(), out[1].level), (2, Level::Fail), "{out:?}");
             assert!(!out[1].detail.contains("runs"), "{out:?}");
         }
         let out = look(runs("a"), Output::failure(1, ""));
