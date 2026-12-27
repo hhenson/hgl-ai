@@ -358,7 +358,8 @@ pub(crate) fn train_key(repo: &str, tip: &str) -> Result<String> {
 
 pub(crate) fn publication_key(repo: &str, tip: &str) -> Result<String> {
     ensure!(crate::git::full_head(tip), "invalid published train tip");
-    Ok(format!("doc.lander.published.{}.{tip}", queue::token(repo)?))
+    let token = queue::token(repo)?;
+    Ok(format!("doc.lander.published.{token}.{tip}"))
 }
 
 /// Renewal can archive membership before stating the events. Keep a
@@ -370,10 +371,12 @@ pub(super) async fn published<'a>(
     members: impl Iterator<Item = (u64, &'a str, &'a str)>,
 ) -> Result<()> {
     let key = publication_key(repo, tip)?;
-    let rows: Vec<_> = members
-        .map(|(pr, head, merge)| json!({"pr":pr,"head":head,"merge":merge}))
-        .collect();
-    write_once(h, &key, json!({"repo":repo,"tip":tip,"members":rows})).await
+    let mut rows = Vec::new();
+    for (pr, head, merge) in members {
+        rows.push(json!({"pr":pr,"head":head,"merge":merge}));
+    }
+    let receipt = json!({"repo":repo,"tip":tip,"members":rows});
+    write_once(h, &key, receipt).await
 }
 
 /// A later dispatch replaces the record. Keep membership even without

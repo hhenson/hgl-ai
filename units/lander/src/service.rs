@@ -1658,9 +1658,10 @@ impl Lander {
             Err(e) => (BTreeSet::new(), Err(e)),
             Ok(refusals) => {
                 let unseen = match refusals.first() {
-                    Some(pr) if lane.train.is_none() && !selected => Err(anyhow::anyhow!(
-                        "the visit of #{pr} is not known: the forge's receiver does not answer about it"
-                    )),
+                    Some(pr) if lane.train.is_none() && !selected => {
+                        let why = "the forge's receiver does not answer about it";
+                        Err(anyhow::anyhow!("the visit of #{pr} is not known: {why}"))
+                    }
                     _ => Ok(()),
                 };
                 (refusals, unseen)
