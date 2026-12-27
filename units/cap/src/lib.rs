@@ -13,6 +13,8 @@ mod run_groups;
 pub mod sandbox;
 pub mod seatbelt;
 mod settings;
+#[cfg(target_os = "linux")]
+pub mod slice_record;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -522,26 +524,45 @@ fn release_cap_slice(name: &str, group: Option<Option<PathBuf>>, wait: Duration)
     }
 }
 
+/// The `cgroup.events` of a cgroup; `None` when there is no such cgroup.
+fn group_events(dir: &Path) -> io::Result<Option<std::fs::File>> {
+    match std::fs::File::open(dir.join("cgroup.events")) {
+        Ok(events) => Ok(Some(events)),
+        Err(e) if group_gone(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn group_gone(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
+}
+
+/// Whether a process is in the cgroup of these [`group_events`] or in one under it.
+fn populated(mut events: &std::fs::File) -> io::Result<bool> {
+    use std::io::{Read as _, Seek as _};
+    let mut text = String::new();
+    match events
+        .rewind()
+        .and_then(|()| events.read_to_string(&mut text))
+    {
+        Ok(_) if text.lines().any(|l| l == "populated 0") => Ok(false),
+        Ok(_) if text.lines().any(|l| l == "populated 1") => Ok(true),
+        Ok(_) => Err(io::Error::other("cgroup.events has no populated line")),
+        Err(e) if group_gone(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether it is certain that no process is left in a cgroup and those under it, now or
 /// within `wait`: the kernel signals a change of `cgroup.events` as priority data.
 fn empties(dir: &Path, wait: Duration) -> bool {
-    use std::io::{Read as _, Seek as _};
     use std::os::fd::AsRawFd as _;
-    let gone = |e: &io::Error| matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV));
-    let events = match std::fs::File::open(dir.join("cgroup.events")) {
-        Ok(events) => events,
-        Err(e) => return gone(&e),
+    let events = match group_events(dir) {
+        Ok(Some(events)) => events,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
-    let empty = || {
-        let mut text = String::new();
-        match (&events)
-            .rewind()
-            .and_then(|()| (&events).read_to_string(&mut text))
-        {
-            Ok(_) => text.lines().any(|l| l == "populated 0"),
-            Err(e) => gone(&e),
-        }
-    };
+    let empty = || populated(&events).is_ok_and(|p| !p);
     if empty() {
         return true;
     }
@@ -559,23 +580,34 @@ fn empties(dir: &Path, wait: Duration) -> bool {
 /// TERM every process left in the cgroup, KILL them after `grace`, and wait a moment for
 /// them to go.
 fn drain(cg: &Path, grace: Duration) {
-    let left = |sig| {
-        let pids = cgroup_procs(cg);
-        for &p in &pids {
-            send(p, sig);
-        }
-        !pids.is_empty()
-    };
-    if !left(libc::SIGTERM) {
+    if !signal_group(cg, libc::SIGTERM) {
         return;
     }
     let end = Instant::now() + grace;
     while Instant::now() < end && !cgroup_procs(cg).is_empty() {
         std::thread::sleep(POLL);
     }
-    let end = Instant::now() + REPORT_GRACE;
-    while left(libc::SIGKILL) && Instant::now() < end {
-        std::thread::sleep(POLL);
+    kill_group(cg, REPORT_GRACE);
+}
+
+/// Signal every process in the cgroup and those under it. Whether there was one.
+fn signal_group(cg: &Path, sig: libc::c_int) -> bool {
+    let pids = cgroup_procs(cg);
+    for &p in &pids {
+        send(p, sig);
+    }
+    !pids.is_empty()
+}
+
+/// KILL what is in the cgroup, and what it still starts, until none is left or `wait` is
+/// over.
+fn kill_group(cg: &Path, wait: Duration) {
+    let start = Instant::now();
+    while signal_group(cg, libc::SIGKILL) {
+        std::thread::sleep(POLL.min(wait.saturating_sub(start.elapsed())));
+        if start.elapsed() >= wait {
+            break;
+        }
     }
 }
 
@@ -605,6 +637,9 @@ fn report_dir(envs: &[(OsString, Option<OsString>)]) -> PathBuf {
 /// Private entry point of the reporter that systemd-run execs in the scope.
 #[doc(hidden)]
 pub const INNER: &str = "cap-scope-reporter";
+/// [`INNER`] for a [`CapCommand::tied`] run ([`recorded_scope_reporter`]).
+#[doc(hidden)]
+pub const INNER_RECORDED: &str = "cap-recorded-scope-reporter";
 
 static REPORTER: OnceLock<PathBuf> = OnceLock::new();
 
@@ -635,10 +670,20 @@ fn reporter_exe() -> io::Result<PathBuf> {
 /// it disappears. Keep the report open across the wait even if unlinked.
 #[doc(hidden)]
 pub fn scope_reporter(command: &[OsString]) -> i32 {
+    report_scope(command, None)
+}
+
+fn report_scope(command: &[OsString], begun: Option<libc::c_int>) -> i32 {
     use std::io::Write;
     let Some((program, args)) = command.split_first() else {
         return 125;
     };
+    // In the scope now, which tells that it runs: it may outlive cap ([`CapCommand::tied`]).
+    #[cfg(target_os = "linux")]
+    // SAFETY: changes only which signal the parent's death sends to this process.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, 0, 0, 0, 0);
+    }
     let Some(path) = std::env::var_os(REPORT_ENV) else {
         return 125;
     };
@@ -647,6 +692,11 @@ pub fn scope_reporter(command: &[OsString]) -> i32 {
     };
     let _handlers = Forwarding::install();
     if file.write_all(b"started\n").is_err() {
+        return 125;
+    }
+    if let Some(pipe) = begun
+        && say_started(pipe).is_err()
+    {
         return 125;
     }
     let status = match Command::new(program)
@@ -688,6 +738,35 @@ pub fn scope_reporter(command: &[OsString]) -> i32 {
     code
 }
 
+/// [`scope_reporter`] of a [`CapCommand::tied`] run: the first argument is the number of the
+/// inherited pipe on which it says that it starts the command that follows.
+#[doc(hidden)]
+pub fn recorded_scope_reporter(args: &[OsString]) -> i32 {
+    match args.split_first() {
+        Some((pipe, command)) => match pipe.to_str().and_then(|n| n.parse().ok()) {
+            Some(pipe) => report_scope(command, Some(pipe)),
+            None => 125,
+        },
+        None => 125,
+    }
+}
+
+/// Say on the inherited `pipe` that the command starts, and keep the pipe from it, so that
+/// it cannot change what was said. The number is not taken over: this opens the pipe anew,
+/// by this process's own `/proc`, which needs no access to cap's.
+fn say_started(pipe: libc::c_int) -> io::Result<()> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/self/fd/{pipe}"))?
+        .write_all(b"started")?;
+    // SAFETY: changes only whether the descriptor stays open across an exec.
+    if unsafe { libc::fcntl(pipe, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// A command prepared to run under a cap.
 ///
 /// The wrapped [`Command`]'s program, arguments, environment changes and
@@ -707,6 +786,11 @@ pub struct CapCommand {
     slice: Option<String>,
     /// The slice of an admitted cap ([`run_command`]), and [`Admitted::slice_wait`].
     cap_slice: Option<(String, Duration)>,
+    /// The kernel kills `systemd-run` if this process dies before the reporter is in the
+    /// scope: a slice in a [`slice_record`] that is empty after cap's death stays empty.
+    /// The reporter says on a pipe that it starts the command ([`CapChild::begun`]).
+    #[cfg(target_os = "linux")]
+    tied: bool,
     /// The slice is the command's recorded container ([`container`]): `systemd-run`
     /// makes it, and the recorder empties and stops it.
     container_slice: bool,
@@ -736,6 +820,8 @@ impl CapCommand {
             stderr: None,
             slice: None,
             cap_slice: None,
+            #[cfg(target_os = "linux")]
+            tied: false,
             container_slice: false,
             unit: None,
             group: false,
@@ -835,6 +921,9 @@ impl CapCommand {
 
     fn spawn_confined(self, _sandbox: Option<&sandbox::Launch>) -> io::Result<CapChild> {
         let mut report = None;
+        // Only a recorded run has it, on Linux.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut begun: Option<(io::PipeReader, io::PipeWriter)> = None;
         let mut own_slice = None;
         let (program, args) = (self.program, self.args);
         // The command enters its scope unconfined. This step then confines itself and
@@ -890,9 +979,18 @@ impl CapCommand {
                         "--property=OOMPolicy=stop",
                         "--",
                     ])
-                    .arg(reporter)
-                    .arg(INNER)
-                    .arg(&program)
+                    .arg(reporter);
+                #[cfg(target_os = "linux")]
+                if self.tied {
+                    use std::os::fd::AsRawFd as _;
+                    let (said, pipe) = io::pipe()?;
+                    c.arg(INNER_RECORDED).arg(pipe.as_raw_fd().to_string());
+                    begun = Some((said, pipe));
+                }
+                if begun.is_none() {
+                    c.arg(INNER);
+                }
+                c.arg(&program)
                     .args(&args)
                     .env("XDG_RUNTIME_DIR", runtime_dir())
                     .env(REPORT_ENV, file.path());
@@ -952,6 +1050,29 @@ impl CapCommand {
         } else if self.group {
             cmd.process_group(0);
         }
+        #[cfg(target_os = "linux")]
+        if let Some((_, pipe)) = &begun {
+            use std::os::fd::AsRawFd as _;
+            let pipe = pipe.as_raw_fd();
+            let cap = std::process::id();
+            // SAFETY: prctl, getppid and fcntl are async-signal-safe. `begun` keeps the
+            // descriptor open until the child is spawned.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // It may have died before the call.
+                    if std::os::unix::process::parent_id() != cap {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    if libc::fcntl(pipe, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         if let Some(d) = &self.cwd {
             cmd.current_dir(d);
         }
@@ -985,6 +1106,7 @@ impl CapCommand {
             spec: self.spec,
             method: self.method,
             report,
+            begun: begun.map(|(said, _)| said),
             started: Instant::now(),
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,
@@ -1042,6 +1164,8 @@ pub struct CapChild {
     spec: CapSpec,
     method: Method,
     report: Option<tempfile::NamedTempFile>,
+    /// Holds a word once the reporter of a [`CapCommand::tied`] run starts the command.
+    begun: Option<io::PipeReader>,
     started: Instant,
     stop: Arc<AtomicBool>,
     /// The turn slice this run made, stopped when it ends.
@@ -1762,12 +1886,19 @@ impl CapChild {
                 r.own_slice(&events, &local, scope_peak(cg));
             }
             let ended_by_cap = time_limit || stopped || forwarded;
-            outcome.started = running
-                || command_started(
-                    text.as_deref().ok(),
-                    file.as_file().metadata().is_ok_and(|m| m.nlink() > 0),
-                    status.signal().is_some() && !ended_by_cap,
-                );
+            outcome.started = match self.begun.take() {
+                // Said or not, whatever became of the report. A pipe that cannot be read
+                // proves nothing.
+                Some(pipe) => written(pipe).is_none_or(|said| !said.is_empty()),
+                None => {
+                    running
+                        || command_started(
+                            text.as_deref().ok(),
+                            file.as_file().metadata().is_ok_and(|m| m.nlink() > 0),
+                            status.signal().is_some() && !ended_by_cap,
+                        )
+                }
+            };
             outcome.peak_bytes = r.peak.or(peak);
             outcome.local_oom = r.local_oom;
             outcome.scope_kills_reported = r.local_kills_reported;
@@ -2427,9 +2558,20 @@ fn run_in(
         Command::new(program).args(args),
         SoftLimits::default(),
         None,
-        share,
+        Place {
+            share,
+            record: None,
+        },
         false,
     )
+}
+
+/// Where a command runs: the share of the host its cap has, and the file that names its
+/// slice before it starts ([`run_recorded`]).
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    share: Option<&'a Admitted>,
+    record: Option<&'a Path>,
 }
 
 /// A prepared command, possibly wrapped by a sandbox. Keep the launch alive
@@ -2443,6 +2585,39 @@ pub fn run_command(
     sandbox: Option<&sandbox::Launch>,
     share: Option<&Admitted>,
 ) -> io::Result<i32> {
+    let place = Place {
+        share,
+        record: None,
+    };
+    run_alone(spec, method, base, soft, sandbox, place)
+}
+
+/// [`run_command`] in a slice of this cap, which the file `record` names before the command
+/// starts (`slice_record`). Without that it does not run, and an error says why.
+pub fn run_recorded(
+    spec: &CapSpec,
+    method: Method,
+    base: &Command,
+    soft: SoftLimits,
+    sandbox: Option<&sandbox::Launch>,
+    share: Option<&Admitted>,
+    record: &Path,
+) -> io::Result<i32> {
+    let place = Place {
+        share,
+        record: Some(record),
+    };
+    run_alone(spec, method, base, soft, sandbox, place)
+}
+
+fn run_alone(
+    spec: &CapSpec,
+    method: Method,
+    base: &Command,
+    soft: SoftLimits,
+    sandbox: Option<&sandbox::Launch>,
+    place: Place,
+) -> io::Result<i32> {
     // Only the standalone command owns every child of this process.
     #[cfg(target_os = "linux")]
     // SAFETY: changes orphan adoption for this single-command supervisor only.
@@ -2450,7 +2625,12 @@ pub fn run_command(
         return Err(io::Error::last_os_error());
     }
     let subreaper = cfg!(target_os = "linux");
-    run_prepared(spec, method, base, soft, sandbox, share, subreaper)
+    run_prepared(spec, method, base, soft, sandbox, place, subreaper)
+}
+
+/// Cap's own failure before the command started, where it may not run another way.
+fn not_run(why: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("{why}; the command did not run"))
 }
 
 /// The exit status and the words for a command that could not be started.
@@ -2468,9 +2648,15 @@ fn run_prepared(
     base: &Command,
     soft: SoftLimits,
     sandbox: Option<&sandbox::Launch>,
-    share: Option<&Admitted>,
+    place: Place,
     subreaper: bool,
 ) -> io::Result<i32> {
+    let Place { share, record } = place;
+    if record.is_some() && method != Method::Scope {
+        return Err(not_run(
+            "a slice record needs the user's systemd, which starts no scope here",
+        ));
+    }
     // Steps inherit this limit: parallel test and build steps exhaust a low soft
     // RLIMIT_NOFILE even when the host allows far more (hgl-ai#1157, hgl-ai#1146).
     if let Err(e) = nofile::raise() {
@@ -2481,12 +2667,30 @@ fn run_prepared(
     let program = base.get_program();
     let forwarding = Forwarding::install();
     let mut cap_slice = None;
-    if let (Method::Scope, Some(s)) = (method, share) {
-        let Some(name) = make_cap_slice(&s.id, spec) else {
+    let own = match (method, share) {
+        (Method::Scope, Some(s)) => Some((s.id.clone(), s.slice_wait)),
+        // A cap inside another, or in an admitted step, has a slice only to be recorded.
+        #[cfg(target_os = "linux")]
+        (Method::Scope, None) if record.is_some() => Some(admission::unshared()),
+        _ => None,
+    };
+    if let Some((id, wait)) = own {
+        let Some(name) = make_cap_slice(&id, spec) else {
+            if record.is_some() {
+                return Err(not_run("could not make a slice for this cap"));
+            }
             eprintln!("{PREFIX}: could not make a slice for this cap; it runs without one");
-            return run_prepared(spec, Method::Rlimit, base, soft, sandbox, share, subreaper);
+            return run_prepared(spec, Method::Rlimit, base, soft, sandbox, place, subreaper);
         };
-        cap_slice = Some((name, s.slice_wait));
+        #[cfg(target_os = "linux")]
+        if let Some(path) = record
+            && let Err(e) = slice_record::record(&name, path)
+        {
+            // Nothing was started in it.
+            systemctl(&["stop", &name]);
+            return Err(not_run(e));
+        }
+        cap_slice = Some((name, wait));
     }
     let mut command = CapCommand::new(*spec, base)
         .method(method)
@@ -2497,11 +2701,18 @@ fn run_prepared(
         command.envs.push((SHARE_ENV.into(), Some(name.into())));
     }
     command.cap_slice.clone_from(&cap_slice);
+    #[cfg(target_os = "linux")]
+    {
+        command.tied = record.is_some();
+    }
     let mut child = match command.spawn_confined(sandbox) {
         Ok(c) => c,
         Err(e) => {
             if let Some((name, wait)) = &cap_slice {
                 release_cap_slice(name, slice_group(name), *wait);
+            }
+            if record.is_some() {
+                return Err(not_run(format!("could not start the scope: {e}")));
             }
             let (code, msg) = exec_error(&e);
             eprintln!(
@@ -2540,7 +2751,10 @@ fn run_prepared(
         && !outcome.stopped
         && !outcome.limit_reached()
     {
-        return run_prepared(spec, Method::Rlimit, base, soft, sandbox, share, subreaper);
+        if record.is_some() {
+            return Err(not_run("the scope failed before the command started"));
+        }
+        return run_prepared(spec, Method::Rlimit, base, soft, sandbox, place, subreaper);
     }
     eprintln!("{}", outcome.result_line(spec, refused));
     Ok(outcome.status)

@@ -93,7 +93,8 @@ impl Row {
 
     /// What the Readies kept after the send-back dispute, or nothing if only a
     /// new head goes on: a fault of the head stands beside the findings, or a
-    /// reviewer has answered a dispute here before.
+    /// reviewer has answered a dispute here before. It is empty if the objection
+    /// that was sent back is over: the send-back ends, and nobody is asked for it.
     pub(super) fn disputes(
         &self,
         c: &Candidate,
@@ -110,22 +111,22 @@ impl Row {
                 found.entry(s.role()?).or_default().insert(s.place());
             }
         }
-        // An objection that came after the send-back goes to the author first,
-        // once the findings that were sent back are disputed.
+        // Only the objection that the author has can be disputed. One that came
+        // later goes to the author first, once this send-back has ended.
+        let live = facts
+            .withheld
+            .filter(|_| c.assessment.bar == Some(Bar::Architect))
+            .map(Withheld::place);
         let sent = self.routing.sendback.as_ref();
-        let told = |at: u64| sent.is_some_and(|order| order.trigger >= at);
-        let after = self.review.evidence_after();
-        if c.assessment.bar == Some(Bar::Architect)
-            && let Some(o) = self.proofs.withheld(c.pr, &c.head, after)
-            && !self.routing.in_dispute(o.place())
-            && (told(o.place()) || found.is_empty())
-        {
-            found.entry(ARCHITECT).or_default().insert(o.place());
+        let sent = sent.and_then(|order| order.intent.objection);
+        if let Some(at) = sent.filter(|_| sent == live) {
+            found.entry(ARCHITECT).or_default().insert(at);
         }
-        let last = found.values().flatten().max()?;
+        // Without findings the objection was signed away or has a newer one.
+        let last = found.values().flatten().copied().max().or(sent)?;
         // One that was sent before the findings came disputes none of them.
         let claims = self.routing.repeated.iter().map(|(ready, _)| *ready);
-        let ready = claims.filter(|ready| ready > last).min()?;
+        let ready = claims.filter(|ready| *ready > last).min()?;
         if found
             .keys()
             .any(|role| self.routing.disputed(c.pr, &c.head, role))

@@ -51,6 +51,7 @@ pub(crate) const ARCHITECT: &str = "architect";
 pub(crate) struct Withheld {
     seq: u64,
     seat: String,
+    repo: String,
     /// The head alone can name the change.
     pr: Option<u64>,
     head: String,
@@ -60,30 +61,46 @@ pub(crate) struct Withheld {
 impl Withheld {
     /// The rule of the lander's `Objection::read`: it stands whoever sent it, also
     /// from a revoked bridge. The caller has judged the sender and the body. None if
-    /// it is no architect's word on a head of a task.
-    pub fn read(m: &Message) -> Option<(Task, Self)> {
+    /// it is no architect's word on a head. Without a task its pull request names it.
+    pub fn read(m: &Message) -> Option<(Option<Task>, Self)> {
         let about = m.env.about.as_ref()?;
         // A refused commit is the role's word, and not the architect's.
         if m.env.role.as_deref() != Some(ARCHITECT) || m.body.get("commit_refused").is_some() {
             return None;
         }
         let seat = m.env.from_seat();
+        let repo = about.repo.clone().filter(|r| hub::is_repo(r))?;
         let topic = match &seat {
-            Some(Seat::Topic { issue, .. }) => Some(*issue),
+            Some(Seat::Topic { issue, .. }) if about.pr.is_none() => Some(*issue),
             _ => None,
         };
-        let task = Task {
-            repo: about.repo.clone().filter(|r| hub::is_repo(r))?,
-            issue: about.issue.or(topic).filter(|n| *n > 0)?,
-        };
+        let task = about.issue.or(topic).filter(|n| *n > 0).map(|issue| Task {
+            repo: repo.clone(),
+            issue,
+        });
+        if task.is_none() && about.pr.is_none() {
+            return None;
+        }
         let said = Self {
             seq: m.place.seq,
             seat: seat.map_or_else(|| m.env.sender.clone(), |s| s.written()),
+            repo,
             pr: about.pr,
             head: about.head.clone().filter(|h| commit(h))?,
             text: line(m.body["text"].as_str().unwrap_or_default()),
         };
         Some((task, said))
+    }
+
+    /// Keep `max_bytes` of its text.
+    pub fn bound(mut self, max_bytes: usize) -> Self {
+        self.text = bound(self.text, max_bytes);
+        self
+    }
+
+    /// The pull request that it names.
+    pub fn target(&self) -> Option<(&str, u64)> {
+        Some((&self.repo, self.pr?))
     }
 
     /// Its EVT place.
@@ -417,8 +434,10 @@ pub(crate) struct Checked<'a> {
     pub receipts: Vec<Receipt>,
     pub signed: bool,
     /// The newest objection of an architect at this head, with no later signoff
-    /// that counts here.
+    /// that counts here and for the lander.
     pub withheld: Option<&'a Withheld>,
+    /// A signoff came after that objection, and the lander did not count it.
+    pub signoff_refused: bool,
     /// A signoff at this head earns no credit, since EVT lost a place that
     /// could hold an earlier copy.
     pub signoff_unproved: bool,
@@ -436,9 +455,8 @@ pub(crate) struct Checked<'a> {
 }
 
 impl Proofs {
-    /// Keep an architect's objection, with `evidence_bytes` of its text.
-    pub fn withhold(&mut self, id: &str, mut said: Withheld, evidence_bytes: usize) {
-        said.text = bound(said.text, evidence_bytes);
+    /// Keep an architect's objection.
+    pub fn withhold(&mut self, id: &str, said: Withheld) {
         self.withheld.entry(id.into()).or_insert(said);
     }
 
@@ -882,7 +900,8 @@ impl Proofs {
             receipts.sort_by_key(|r| r.seq);
         }
         let withheld = self.withheld(c.pr, &c.head, after);
-        let withheld = withheld.filter(|o| o.seq > last_signoff);
+        let withheld = withheld.filter(|o| o.seq > signed_at);
+        let signoff_refused = withheld.is_some_and(|o| o.seq < last_signoff);
         let signed = signed_at > 0 && withheld.is_none();
         let change = Change {
             repo: Fact::Known(task.repo.clone()),
@@ -926,6 +945,7 @@ impl Proofs {
             receipts,
             signed,
             withheld,
+            signoff_refused,
             signoff_unproved,
             objections,
             open_finding,

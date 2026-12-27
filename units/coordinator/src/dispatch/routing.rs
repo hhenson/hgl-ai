@@ -251,6 +251,9 @@ struct Intent {
     // What that rests on, where the forge alone states it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clash: Option<sendback::Clash>,
+    // The EVT place of the architect's objection that a send-back's note has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    objection: Option<u64>,
     stamp: Option<Value>,
     answered: Option<u64>,
     // The author's words that go with a later round's request. A second Ready
@@ -335,6 +338,7 @@ impl Intent {
             text: None,
             conflict: None,
             clash: None,
+            objection: None,
             stamp: None,
             answered: None,
             words: None,
@@ -1310,8 +1314,10 @@ impl Handling<'_> {
                         None => "architect bar applies".to_owned(),
                     };
                     let after = j.row.routing.signoff_after(visit.as_ref());
-                    // With an objection, that is why the lander finds none.
-                    if after > 0 && contested.is_none() {
+                    // With an objection, that is why the lander finds none,
+                    // unless a signoff has answered it since.
+                    let refused = checked.as_ref().is_ok_and(|v| v.signoff_refused);
+                    if after > 0 && (contested.is_none() || refused) {
                         why += &format!(
                             "; the lander finds no signoff that counts (EVT {after}): sign again, a copy of the same text does not count"
                         );

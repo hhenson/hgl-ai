@@ -318,6 +318,8 @@ pub(super) async fn correct(
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
         intent.text = Some(text(by.0, &row.task, c, &what, objections, &faults, tuning).await?);
+        let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
+        intent.objection = signs.next().map(|o| o.seq);
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
             intent.conflict = r.main.clone();

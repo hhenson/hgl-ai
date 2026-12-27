@@ -152,8 +152,8 @@ pub(crate) enum Fact {
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
-    /// An architect objects to a head.
-    Withheld(Task, Box<crate::proof::Withheld>),
+    /// An architect objects to a head. Without a task its PR names it.
+    Withheld(Option<Task>, Box<crate::proof::Withheld>),
     // A worker's own build or test run was not run.
     NotRun(Box<NotRun>),
     /// The designer's answer to a contract read.
@@ -203,7 +203,7 @@ impl Fact {
             | Self::Asked(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
-            Self::Withheld(t, _) => Some(t),
+            Self::Withheld(t, _) => t.as_ref(),
             Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::NotRun(n) => Some(&n.worker.task),
             Self::HelperAsked(a) => Some(&a.task),

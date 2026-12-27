@@ -939,8 +939,9 @@ An `evt.roles.blocked` of an architect that names the current head is an objecti
 revoked bridge, but not with `commit_refused`. It withdraws each earlier signoff of
 that head. Under the architect bar it goes to the author as findings do, with the
 same rule `receipt-findings`, and the note quotes it. Under any other bar it is
-only kept, since the lander wants no signoff there. One that names no issue, and is
-not of a task's topic, is not read.
+only kept, since the lander wants no signoff there. One that names a pull request and
+no issue is of the task that is proved to own it, and is kept with the pull request
+until then.
 
 While it stands at a head, no plain signoff request goes out there, also if the
 lander finds no signoff that counts. The first Ready at the head after the send-back
@@ -949,10 +950,12 @@ objection by its EVT place and quotes it, with the author's text of that Ready. 
 signoff moves the change on. An objection again goes back once more, and then only a
 new head enters review again.
 
-An objection that comes while other findings are already sent back goes to the author
-at the next Ready there, and only a Ready after that disputes it. If the architect
-signs without being asked, that signoff counts, but a send-back that is out stays
-until the next Ready or head.
+Only the objection that the send-back's note has can be disputed. A later one, also
+after other findings were sent back, goes to the author at the next Ready there, and
+only a Ready after that disputes it. If the architect signs without being asked, that
+signoff counts, but a send-back that is out stays until the next Ready or head. A
+signoff that the lander does not count leaves the objection standing, so the next
+request names it too.
 
 ### A Ready that the forge refused
 

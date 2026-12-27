@@ -40,6 +40,22 @@ fn requests(p: &Player) -> Vec<Message> {
     all(p, "note.signoff")
 }
 
+/// The lander says that it finds no sign-off that counts, and not why.
+fn unsigned(p: &Player) -> Message {
+    let mut m = status(0, MAIN);
+    m.env.id = "unsigned".into();
+    m.body["request"] = json!(asked(p)[0].env.id);
+    let lines = m.body["lines"].as_array_mut().unwrap();
+    let line = lines.iter_mut().find(|l| l["name"] == "sign-off").unwrap();
+    line["status"] = json!("missing");
+    inject(p, &mut m);
+    m
+}
+
+fn at(m: &Message) -> String {
+    format!("EVT {}", m.place.seq)
+}
+
 /// Reviewed clean at HEAD, with the architect asked for the sign-off.
 async fn reviewed() -> (Player, UnitToml, Ctx, Answering) {
     let (p, unit, ctx, _) = setup_route(14, true, true).await;
@@ -128,15 +144,7 @@ async fn an_objection_after_the_land_ask_makes_no_request_that_leaves_it_out() {
     let objection = objects(&p, "objection-1");
     give(&ctx, &objection).await;
     assert_eq!(all(&p, "note.sendback").len(), 1);
-    // The lander says that it finds no signoff that counts, and not why.
-    let mut unmet = status(0, MAIN);
-    unmet.env.id = "unsigned".into();
-    unmet.body["request"] = json!(asked(&p)[0].env.id);
-    let lines = unmet.body["lines"].as_array_mut().unwrap();
-    let line = lines.iter_mut().find(|l| l["name"] == "sign-off").unwrap();
-    line["status"] = json!("missing");
-    inject(&p, &mut unmet);
-    give(&ctx, &unmet).await;
+    give(&ctx, &unsigned(&p)).await;
     assert_eq!(requests(&p).len(), 1);
     give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
     let notes = requests(&p);
@@ -171,6 +179,111 @@ async fn an_objection_after_a_reviewers_findings_is_told_before_it_is_disputed()
     assert_eq!((requests(&p).len(), asks(&p).len()), (2, 2));
     assert_eq!((all(&p, "note.sendback").len(), waits(&p)), (2, 0));
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_newer_objection_is_told_before_it_is_disputed() {
+    let (mut p, unit, ctx, _a) = reviewed().await;
+    give(&ctx, &objects(&p, "objection-1")).await;
+    let newer = objects(&p, "objection-2");
+    give(&ctx, &newer).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    let backs = all(&p, "note.sendback");
+    assert_eq!((backs.len(), requests(&p).len()), (2, 1));
+    assert!(text(&backs[1]).contains(&at(&newer)));
+    assert!(!text(&backs[1]).contains("only a new head"));
+    // The head still has its one dispute.
+    give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+    let notes = requests(&p);
+    assert_eq!((notes.len(), waits(&p)), (2, 0));
+    assert!(text(&notes[1]).contains(&at(&newer)));
+    assert_eq!(all(&p, "note.sendback").len(), 2);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_objection_that_a_signoff_answered_leaves_nothing_to_dispute() {
+    let (mut p, unit, ctx, _a) = reviewed().await;
+    give(&ctx, &objects(&p, "objection-1")).await;
+    give(&ctx, &signs(&p, "signed")).await;
+    assert!(asked(&p).is_empty());
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    assert_eq!((requests(&p).len(), asked(&p).len()), (1, 1));
+    assert_eq!((all(&p, "note.sendback").len(), waits(&p)), (1, 0));
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+
+    // A second objection, signed away, does not keep a reviewer's findings from
+    // their own dispute.
+    let (p, unit, ctx, _) = setup_route(14, true, true).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    give(&ctx, &objects(&p, "objection-1")).await;
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    give(&ctx, &objects(&p, "objection-2")).await;
+    give(&ctx, &signs(&p, "signed")).await;
+    let reviews = asks(&p);
+    let finding = answer(&p, reviews.last().unwrap(), "finding", NEON, "findings");
+    give(&ctx, &finding).await;
+    assert_eq!(all(&p, "note.sendback").len(), 2);
+    give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+    let notes = asks(&p);
+    assert_eq!((notes.len(), waits(&p)), (reviews.len() + 1, 0));
+    let stamp = &notes.last().unwrap().body["review"];
+    assert_eq!(stamp["findings"][0]["seq"], finding.place.seq);
+}
+
+#[tokio::test]
+async fn a_signoff_that_the_lander_refuses_leaves_the_objection_in_the_next_request() {
+    let (mut p, unit, ctx, _a) = reviewed().await;
+    let objection = objects(&p, "objection-1");
+    give(&ctx, &objection).await;
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    give(&ctx, &signs(&p, "signed")).await;
+    assert_eq!((requests(&p).len(), asked(&p).len()), (2, 1));
+    let refused = unsigned(&p);
+    give(&ctx, &refused).await;
+    give(&ctx, &refused).await;
+    let notes = requests(&p);
+    assert_eq!(notes.len(), 3);
+    for part in [at(&objection), at(&refused), "sign again".into()] {
+        assert!(text(&notes[2]).contains(&part), "{part}");
+    }
+    give(&ctx, &signs(&p, "signed-again")).await;
+    assert_eq!(requests(&p).len(), 3);
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert!(decisions(&p, "escalate").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_objection_that_names_the_pull_request_alone_finds_its_task() {
+    let (p, _, ctx, _a) = reviewed().await;
+    let mut m = against("no-issue");
+    m.env.about.as_mut().unwrap().issue = None;
+    inject(&p, &mut m);
+    give(&ctx, &m).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+
+    // It came before anything proved whose the pull request is.
+    let mut w = writer(3);
+    w.body["family"] = json!("gpt");
+    let (p, unit, ctx) = setup_unopened(14, true, None, Some(w)).await;
+    let _a = p.answer_requests(&unit).await;
+    let mut m = against("early");
+    m.env.about.as_mut().unwrap().issue = None;
+    m.place = Place::new("EVT", 4);
+    give(&ctx, &m).await;
+    let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
+    opened.body["files"] = json!(["design/card"]);
+    give(&ctx, &opened).await;
+    give(&ctx, &pr(6, "read", HEAD, Some(12))).await;
+    give(&ctx, &ready(7, HEAD, Some(40))).await;
+    let backs = all(&p, "note.sendback");
+    assert_eq!(backs.len(), 1);
+    assert!(text(&backs[0]).contains("breaks the agreed design"));
+    assert!(requests(&p).is_empty());
 }
 
 #[tokio::test]

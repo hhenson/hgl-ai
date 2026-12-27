@@ -388,6 +388,9 @@ impl Row {
         for (at, l) in staged.landings {
             self.review.hold(at, l);
         }
+        for (id, said) in staged.withheld {
+            self.proofs.withhold(&id, said);
+        }
         staged.pull
     }
 
