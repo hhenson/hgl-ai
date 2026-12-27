@@ -8,8 +8,6 @@
 pub mod binding;
 pub mod capture;
 #[cfg(unix)]
-pub mod forgotten;
-#[cfg(unix)]
 pub mod login;
 #[cfg(unix)]
 pub mod proc;

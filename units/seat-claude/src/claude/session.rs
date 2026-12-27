@@ -20,18 +20,19 @@
 //! behaves as this module expects.
 
 use std::io::{self, Write as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, mkdirat, openat, renameat, unlinkat};
+use rustix::io::Errno;
+use rustix::path::Arg;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{auth, renewal};
 use hgl_ai_kit::adaptor::binding::Binding;
-use hgl_ai_kit::adaptor::forgotten;
 use hgl_ai_kit::adaptor::login::{binding_dir, private_dir};
 use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
@@ -206,12 +207,43 @@ fn current(dir: &Path, session: &str) -> Option<Tag> {
     read_tag(dir).filter(|t| t.name == session || t.id == session)
 }
 
+fn open_mark_parent(at: impl AsFd, name: impl Arg + Copy, create: bool) -> io::Result<OwnedFd> {
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let flags = flags | OFlags::PATH;
+    match openat(&at, name, flags, Mode::empty()) {
+        Err(Errno::NOENT) if create => {
+            match mkdirat(&at, name, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            openat(&at, name, flags, Mode::empty()).map_err(Into::into)
+        }
+        result => result.map_err(Into::into),
+    }
+}
+
+fn open_mark_dir(login: &Path, create: bool) -> io::Result<OwnedFd> {
+    let login = open_mark_parent(CWD, login, false)?;
+    let sessions = open_mark_parent(&login, "sessions", create)?;
+    open_mark_parent(&sessions, ".forgotten", create)
+}
+
+fn open_mark(dir: &OwnedFd, key: &str, access: OFlags) -> io::Result<std::fs::File> {
+    let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = std::fs::File::from(openat(dir, key, flags, Mode::RUSR | Mode::WUSR)?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("invalid forgotten mark"));
+    }
+    Ok(file)
+}
+
 /// Whether `session` (a name or an id) was forgotten under this binding. A mark that is no
 /// regular file is an error. One that may not be read says nothing: a run's sandbox can
 /// deny it.
 fn forgotten(login: &Path, b: &Binding, session: &str) -> Result<bool, Refusal> {
-    let text = forgotten::open_dir(login, false)
-        .and_then(|dir| forgotten::open_mark(&dir, &b.key(), false))
+    let text = open_mark_dir(login, false)
+        .and_then(|dir| open_mark(&dir, &b.key(), OFlags::RDONLY))
         .and_then(io::read_to_string);
     match text {
         Ok(text) => Ok(text.lines().any(|l| l == session)),
@@ -424,7 +456,7 @@ pub fn import(
     // A new copy is not a forgotten one. This comes first: a mark that cannot be cleared
     // refuses the import with no session changed.
     let key = b.key();
-    let saved = match forgotten::open_dir(login, false) {
+    let saved = match open_mark_dir(login, false) {
         Ok(dir) => clear_mark(&dir, &key, &tag).map(|old| old.map(|old| (dir, old))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -446,7 +478,7 @@ pub fn import(
 /// it was, under another name beside it, so that putting it back needs no space on the
 /// disk. `None`: the mark has no such line and is as it was.
 fn clear_mark(dir: &OwnedFd, key: &str, tag: &Tag) -> io::Result<Option<String>> {
-    let file = match forgotten::open_mark(dir, key, false) {
+    let file = match open_mark(dir, key, OFlags::RDONLY) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         file => file?,
     };
@@ -626,7 +658,7 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> std::io::Resu
 /// are kept until [`expire`] deletes them. `false`: there was nothing to forget. The caller
 /// holds the login's lock ([`renewal::settle`]), as an [`import`] does.
 pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<bool> {
-    let marks = match forgotten::open_dir(login, false) {
+    let marks = match open_mark_dir(login, false) {
         Ok(dir) => Some(dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -638,10 +670,14 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<
     let tag = read_tag(&dir);
     let marks = match marks {
         Some(dir) => dir,
-        None => forgotten::open_dir(login, true)?,
+        None => open_mark_dir(login, true)?,
     };
     if let Some(tag) = &tag {
-        let mut f = forgotten::open_mark(&marks, &b.key(), true)?;
+        let mut f = open_mark(
+            &marks,
+            &b.key(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND,
+        )?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
     keep(login, b, &dir, now)?;
