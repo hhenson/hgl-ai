@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     Bar, Candidate,
     again::Later,
+    evt::At,
     proof::{Checked, Withheld},
     redact::single_line,
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
@@ -721,12 +722,12 @@ struct ReviewChecks<'a> {
     rules: &'a Rules,
     snapshot: &'a Snapshot,
     landing: &'a crate::LandingSettings,
-    after: u64,
-    denied: u64,
+    after: At,
+    denied: At,
 }
 
 impl<'a> ReviewChecks<'a> {
-    fn check(&self, main: Option<&str>, carry: Option<u64>) -> Result<Checked<'a>, String> {
+    fn check(&self, main: Option<&str>, carry: Option<At>) -> Result<Checked<'a>, String> {
         self.row.proofs.check(
             &self.row.task,
             self.candidate,
@@ -748,7 +749,7 @@ impl<'a> ReviewChecks<'a> {
         self.check(None, None).ok()?.checkout_main(self.denied)
     }
 
-    fn carries(&self) -> [Option<u64>; 2] {
+    fn carries(&self) -> [Option<At>; 2] {
         [None, Some(self.denied)]
     }
 }
@@ -782,16 +783,8 @@ impl MainWrite {
         write.revision = old.as_ref().map(|doc| doc.revision);
         // An unskip restores the old place even after EVT is remade.
         // Recover its task, but never order today's main by that place.
-        // Older asides can lack the hub's acceptance time altogether.
         let created = hub.stream_state("evt.forge.pr").await?.created;
-        let current = m.place.stream == hgl_ai_kit::hub::EVENTS
-            && match m.accepted_at() {
-                Some(at) => at >= created,
-                None => hub
-                    .doc_get(&format!("doc.coordinator.aside.{}", m.env.id))
-                    .await?
-                    .is_none(),
-            };
+        let current = crate::evt::holds(hub, m, created).await?;
         // Check every landing against the live chain, including a
         // restored delivery that cannot advance either watermark.
         let saved = old.as_ref().map(|doc| &doc.value).filter(|value| {
@@ -882,15 +875,21 @@ impl Handling<'_> {
                     if let Ok(Fact::Receipt(t, seen)) = fact(&m)
                         && t == *task
                     {
-                        found.push((m.env.id, *seen));
+                        found.push((m, *seen));
                     }
                 })
                 .await?;
+            // They are judged at once, so they need their EVT now.
+            let mut dated = Vec::new();
+            for (m, mut seen) in found {
+                seen.origin = Some(crate::evt::Origin::read(hub, &m).await?);
+                dated.push((m.env.id, seen));
+            }
             j.row.proofs.folded(
                 next.from,
                 next.cutoff,
                 gap,
-                found,
+                dated,
                 tuning.round_evidence_bytes,
             );
             changed = true;
@@ -1323,7 +1322,7 @@ impl Handling<'_> {
                         Some((o, ready)) => dispute::sign_again(o, *ready),
                         None => "architect bar applies".to_owned(),
                     };
-                    let after = j.row.routing.signoff_after(visit.as_ref());
+                    let after = j.row.routing.signoff_after(visit.as_ref()).seq;
                     // With an objection, that is why the lander finds none,
                     // unless a signoff has answered it since.
                     let refused = checked.as_ref().is_ok_and(|v| v.signoff_refused);
@@ -1371,7 +1370,7 @@ impl Handling<'_> {
             let mut last = false;
             evidence = reviewed
                 .filter(|_| signed && read.is_none_or(|r| r.open()))
-                .map(|facts| facts.evidence.max(c.ready_at));
+                .map(|facts| (facts.evidence.max(c.ready_at), facts.newest));
             if sendback.is_none()
                 && let Some(why) = j.row.routing.broken(visit.as_ref())
             {
@@ -1387,7 +1386,7 @@ impl Handling<'_> {
                     if let Some(d) = dispute {
                         return Ok(Some(dispute::ask(&j.row, c, d, &facts, &pool, &tuning)));
                     }
-                    let open = facts.open_finding.then(|| facts.last_finding()).flatten();
+                    let open = facts.open_finding;
                     let next = match &doc {
                         Some(doc) => {
                             plan_item(&j.row, c, doc, &facts, &pool, base, tuning, read, &mut last)?
@@ -1448,15 +1447,19 @@ impl Handling<'_> {
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;
         }
-        let ask = candidate.as_ref().zip(evidence).map(|(c, evidence)| Ask {
-            change: c,
-            evidence,
-            rules: rules_doc.revision,
-            main,
-            known,
-            limits: Limits::new(&rules, &tuning),
-            now: hub.clock().now(),
-        });
+        let ask = candidate
+            .as_ref()
+            .zip(evidence)
+            .map(|(c, (evidence, newest))| Ask {
+                change: c,
+                evidence,
+                newest: newest.or_newer(j.row.review.ready_place(task, &rules, c)),
+                rules: rules_doc.revision,
+                main,
+                known,
+                limits: Limits::new(&rules, &tuning),
+                now: hub.clock().now(),
+            });
         let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)
