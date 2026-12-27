@@ -795,7 +795,7 @@ pub(super) fn review_claim_offers(
     (rules, landing, tuning): (&Rules, &crate::LandingSettings, Tuning),
     doc: &PolicyDoc,
     main: Option<&str>,
-) -> BTreeMap<Worker, BTreeSet<crate::allowance::Offered>> {
+) -> BTreeMap<String, BTreeSet<crate::allowance::Offered>> {
     let visit = row.review.visit();
     candidate.writers.extend(row.routing.wrote(visit.as_ref()));
     let checks = ReviewChecks {
@@ -813,7 +813,7 @@ pub(super) fn review_claim_offers(
     let Ok(checked) = checks.check(main, None) else {
         return offers;
     };
-    let read = contract_read::claim_gate(row, &candidate, rules, landing);
+    let read = contract_read::claim_gate(row, &candidate, rules, landing, tuning.escalation_bytes);
     let held = contract_read::held(read.as_ref(), &checked);
     let judgement = judge_held(Ok(doc), &checked.change, &checked.receipts, &tuning, &held);
     let _: Result<(), Refusal> = alternatives_for(
@@ -825,7 +825,7 @@ pub(super) fn review_claim_offers(
         |path, index, refuses| {
             let stage = &path.stage[index];
             let worker = row.task.worker(&stage.role(index));
-            let eligible: &mut BTreeSet<_> = offers.entry(worker.clone()).or_default();
+            let eligible: &mut BTreeSet<_> = offers.entry(worker.role.clone()).or_default();
             let key = worker.seat().key()?;
             let last_unread =
                 index + 1 == path.stage.len() && read.as_ref().is_some_and(|g| !g.open());

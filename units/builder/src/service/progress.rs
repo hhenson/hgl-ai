@@ -118,7 +118,9 @@ impl Worker {
     ) -> Result<Summary> {
         let r = &d.value;
         let lane = self.lane.clone();
-        let usual = median(&records(h.as_ref()).await?, r, true);
+        let history = self.history(h.as_ref()).await?;
+        let usual = median(history.values().map(|doc| &doc.value), r, true);
+        drop(history);
         deadline::usual(usual);
         let writing = self.writing(r)?;
         let id = field(r, "id")?.to_owned();
@@ -230,9 +232,12 @@ impl Worker {
     }
 }
 /// Median pass of this unit here, restricted to this recipe once it is known.
-pub(super) fn median(rows: &[Value], r: &Value, exact: bool) -> Option<u64> {
+pub(super) fn median<'a>(
+    rows: impl Iterator<Item = &'a Value>,
+    r: &Value,
+    exact: bool,
+) -> Option<u64> {
     let mut times: Vec<_> = rows
-        .iter()
         .filter(|v| {
             v["unit"] == r["unit"]
                 && v["repo"] == r["repo"]

@@ -257,15 +257,22 @@ async fn a_first_review_that_takes_the_last_ones_only_place_is_for_the_owner() {
 }
 
 #[tokio::test]
-async fn a_final_review_barred_by_the_first_reviewers_family_reserves_nothing() {
-    let (p, unit, ctx, _) = setup_route(19, true, false).await;
-    add_account(&p, &ctx, "codex-b", "codex-c").await;
-    revise(&p, "rules", "doc.rules.rules", |r| {
+async fn an_older_task_with_no_policy_eligible_review_reserves_nothing() {
+    for (first_review, reason) in [(true, "stage:first"), (false, "no rule matches")] {
+        let (p, unit, ctx, _) = setup_route(19, true, false).await;
+        add_account(&p, &ctx, "codex-b", "codex-c").await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(3);
         r["dispatch_hold"]["holds"] = json!([]);
         r["accounts"]["codex-c"]["workers"] = json!(1);
-        r["review"]["rule"][0]["path"][0]["stage"][1]["family_not_in"] =
-            json!(["authors", "stage:first"]);
+        if first_review {
+            r["review"]["rule"][0]["path"][0]["stage"][1]["family_not_in"] =
+                json!(["authors", "stage:first"]);
+        } else {
+            for rule in r["review"]["rule"].as_array_mut().unwrap() {
+                rule["when"]["repo"] = json!(["another-repo"]);
+            }
+        }
         r["mix"] = json!([
             {"role":"review","class":"complex","models":[{"model":NEON,"accounts":["codex-b"]}]},
             {"role":"review-final","class":"complex","models":[{"model":CARBON,"accounts":["codex-c"]}]},
@@ -274,27 +281,30 @@ async fn a_final_review_barred_by_the_first_reviewers_family_reserves_nothing() 
         ]);
     })
     .await;
-    upgrade(&p, 20);
-    let answering = p.answer_requests(&unit).await;
-    let ready = placed(&p, "ready-1", ready(0, HEAD, Some(40)));
-    give(&ctx, &ready).await;
-    let first = asks(&p).pop().unwrap();
-    seated(&p, &first).await;
-    let clean = placed(&p, "clean-1", receipt(&first, 0, NEON, "clean"));
-    give(&ctx, &clean).await;
-    assert_eq!(asks(&p).len(), 1);
-    assert!(decisions(&p, "escalate").iter().any(|m| {
-        m.body["reason"]
-            .as_str()
-            .is_some_and(|why| why.contains("stage:first"))
-    }));
-    assert_eq!(waiting(&ctx).await, 0);
+        upgrade(&p, 20);
+        let answering = p.answer_requests(&unit).await;
+        let ready = placed(&p, "ready-1", ready(0, HEAD, Some(40)));
+        give(&ctx, &ready).await;
+        if first_review {
+            let first = asks(&p).pop().unwrap();
+            seated(&p, &first).await;
+            let clean = placed(&p, "clean-1", receipt(&first, 0, NEON, "clean"));
+            give(&ctx, &clean).await;
+        }
+        assert_eq!(asks(&p).len(), usize::from(first_review));
+        assert!(decisions(&p, "escalate").iter().any(|m| {
+            m.body["reason"]
+                .as_str()
+                .is_some_and(|why| why.contains(reason))
+        }));
+        assert_eq!(waiting(&ctx).await, 0);
 
-    let mut second = queued(&p, 30, 77).await;
-    second.body["names"] = json!(["complexity:standard", "ready", "risk:ordinary", "tooling"]);
-    give(&ctx, &second).await;
-    assert_eq!(crate::room::assigned(&p), [77]);
-    assert!(answering.findings().is_empty());
+        let mut second = queued(&p, 30, 77).await;
+        second.body["names"] = json!(["complexity:standard", "ready", "risk:ordinary", "tooling"]);
+        give(&ctx, &second).await;
+        assert_eq!(crate::room::assigned(&p), [77]);
+        assert!(answering.findings().is_empty());
+    }
 }
 
 /// A failed pin update needs an implementor on claude-a, which is full or

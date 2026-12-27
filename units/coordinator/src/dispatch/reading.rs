@@ -490,6 +490,7 @@ impl Reading {
                     .get_or_init(|| crate::review_policy::PolicyDoc::read(hub))
                     .await;
                 let Ok(doc) = doc else {
+                    s.review_offers.insert(task, BTreeMap::new());
                     continue;
                 };
                 if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -508,8 +509,7 @@ impl Reading {
                     doc,
                     main,
                 );
-                s.review_offers.retain(|worker, _| worker.task != task);
-                s.review_offers.extend(offers);
+                s.review_offers.insert(task, offers);
             }
         }
         let task_links: BTreeMap<_, _> = s

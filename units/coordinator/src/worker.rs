@@ -1367,6 +1367,10 @@ impl Pool<'_> {
             if reviews.conflict.is_some() {
                 continue;
             }
+            let policy = self.snapshot.review_offers.get(task);
+            if policy.is_some_and(BTreeMap::is_empty) {
+                continue;
+            }
             let own = self.kept(task, worker, None);
             let mut task_room = room.clone();
             let mut task_claims = Vec::new();
@@ -1377,11 +1381,11 @@ impl Pool<'_> {
                     continue 'task;
                 };
                 let recorded = self.snapshot.waiting_for(&stage);
-                let policy = self.snapshot.review_offers.get(&stage);
+                let allowed_by_policy = policy.and_then(|offers| offers.get(&stage.role));
                 usable.retain(|b| {
                     !self.snapshot.silent.contains(&b.host)
                         && recorded.is_none_or(|allowed| Self::offered_in(b, allowed))
-                        && policy.is_none_or(|allowed| Self::offered_in(b, allowed))
+                        && allowed_by_policy.is_none_or(|allowed| Self::offered_in(b, allowed))
                 });
                 if !task_room.reserve(self.rules, counts, &stage, &usable) {
                     continue 'task;

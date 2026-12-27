@@ -100,8 +100,9 @@ pub struct Snapshot {
     /// on, keyed by worker role and kept until its review binds (allowance.rs).
     pub waiting_offers: BTreeMap<Task, BTreeMap<String, BTreeSet<crate::allowance::Offered>>>,
     /// Offers accepted by the receipt policy for the current missing stage.
-    /// An empty set means the stage accepts none of the configured offers.
-    pub(crate) review_offers: BTreeMap<Worker, BTreeSet<crate::allowance::Offered>>,
+    /// An empty map for a task means the policy yielded no missing stage.
+    /// An empty set for a role means its stage accepts no configured offer.
+    pub(crate) review_offers: BTreeMap<Task, BTreeMap<String, BTreeSet<crate::allowance::Offered>>>,
     /// The tasks with a worker that an open question to the owner holds,
     /// whoever asked it (question.rs).
     pub(crate) asked: BTreeSet<Task>,
