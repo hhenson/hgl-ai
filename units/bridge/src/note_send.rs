@@ -18,6 +18,8 @@ pub const ENDPOINT_ENV: &str = "HGL_AI_NOTE_ENDPOINT";
 pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 const MAX_REQUEST: usize = 7 * (1 << 20) + 64 * 1024;
 const MAX_IN_FLIGHT: usize = 8;
+// Bound both seat rewrites and time spent competing for the global EVT tail.
+const READY_ATTEMPTS: usize = 8;
 
 /// `evt.roles.run` could not be sent because neither the turn nor its login's
 /// standing reading had a vendor account fingerprint (hgl-ai#5247).
@@ -389,9 +391,37 @@ impl Handler {
                 .is_some_and(|b| b["number"] == ours["number"] && b["host"] == ours["host"])
     }
 
-    /// Once a bind has written a turn over, nothing it says goes out.
+    /// Reserve the next EVT place under the same revision that a bind must
+    /// replace. If the bind wins, the reservation fails. If we win, the bind
+    /// closes any open slot first (see bound::save_binding). Even a
+    /// publish delayed in transit then cannot first append after displacement.
+    async fn publish_ready(&self, draft: Draft) -> Result<()> {
+        for _ in 0..READY_ATTEMPTS {
+            let mut doc = self.bus.record(&self.doc).await?;
+            self.may_send(&doc.value["turn"])?;
+            let tail = self.bus.hub.events_tail().await?.seq;
+            let mut next = doc.value.clone();
+            next["turn"]["ready_tail"] = json!(tail);
+            if !doc.save_if_current(&self.bus, next).await? {
+                continue;
+            }
+            let ready = draft.clone().expected_events_tail(tail);
+            match self.bus.hub.publish(ready).await {
+                // Another event took the place. Check ownership again before
+                // reserving another, keeping the original message id.
+                Err(kit::HubError::Conflict { .. }) => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => return Ok(()),
+            }
+        }
+        anyhow::bail!("Ready publication lost {READY_ATTEMPTS} consecutive comparisons")
+    }
+
     async fn publish(&self, draft: Draft, to: Option<kit::hub::Seat>) -> Result<()> {
         let _turn = if seat::is_bound(&self.cfg.name) {
+            if draft.kind == ways::MADE {
+                return self.publish_ready(draft).await;
+            }
             let doc = self.bus.record(&self.doc).await?;
             self.may_send(&doc.value["turn"])?;
             if let Some(read) = self.read.as_ref().filter(|_| is_answer(&draft.kind)) {
@@ -1381,6 +1411,242 @@ mod relay_tests {
         next["turn"]["prepared"] = json!({});
         hub.doc_update(&key, next, live.revision).await.unwrap();
         handler.confirmed.store(true, Ordering::Release);
+    }
+
+    async fn ready_relay() -> (Player, Handler, Draft) {
+        let (p, mut handler) = bound_relay().await;
+        handler.cfg.name = "worker.impl.demo.12".into();
+        handler.cfg.role = "implementor".into();
+        handler.cfg.binding["account"] = json!("login");
+        handler.cfg.binding["runtime"] = json!("codex");
+        handler.turn = "20261219T120000Z-one-impl-demo-12-1".into();
+        handler.job = handler.turn.clone();
+        handler.confirmed.store(true, Ordering::Release);
+        let mut turn = bound_job(&handler.cfg, &handler.turn, "20261219T120000Z").turn;
+        // The earlier model turn proved the binding. The release pass is read-only.
+        turn["prepared"] = json!({"writes":false,"session":"none"});
+        turn["start"]["family"] = Value::Null;
+        for field in ["model", "account", "runtime"] {
+            turn["start"].as_object_mut().unwrap().remove(field);
+        }
+        turn["start"]["start_head"] = json!("a".repeat(40));
+        let mut binding = handler.cfg.binding.clone();
+        binding["proven"] = json!(true);
+        let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
+            "bindings":[binding],"turn":turn});
+        let key = seat::document(&handler.cfg.name);
+        handler.bus.hub.doc_create(&key, value).await.unwrap();
+        handler.doc.lock().await.name = key;
+        let about = kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(40),
+            head: Some("a".repeat(40)),
+            ..Default::default()
+        };
+        let ready = Draft::new("evt.roles.ready", json!({"text":"Release passed"}))
+            .id("ready")
+            .about(about);
+        let ready = handler.stamp(ready).unwrap();
+        (p, handler, ready)
+    }
+
+    fn successor(p: &Player, handler: &Handler) -> Bus {
+        Bus {
+            hub: p.connect("bridge.second"),
+            bound: Default::default(),
+            ..handler.bus.clone()
+        }
+    }
+
+    async fn bind_over_ready(bus: &Bus, handler: &Handler) -> Result<()> {
+        let mut doc = Record::unknown(&handler.cfg.name);
+        seat::read(bus, &mut doc).await?;
+        let request = json!({"worker":handler.cfg.seat(),"number":2,"host":"second",
+            "account":"other","model":"model-a","step":"move","over":true});
+        let now = bus.hub.clock().now();
+        let bindings::Bind::Write(next) =
+            bindings::bind(Some(&doc.value), &request, "move", "second", true, now)?
+        else {
+            panic!("expected a new binding");
+        };
+        assert!(bound::save_binding(bus, &mut doc, next).await?);
+        assert_ne!(doc.value["bindings"][0]["void"], true);
+        assert_eq!(doc.value["bindings"][1]["over"], handler.turn);
+        assert_eq!(bindings::list(&doc.value, "turns").len(), 1);
+        assert_eq!(doc.value["turns"][0]["body"]["outcome"], "displaced");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_displaced_turn_cannot_first_publish_ready_after_its_last_seat_read() {
+        let (p, handler, ready) = ready_relay().await;
+        let read = p.hub.gate("get:doc.bridge.seat.worker.impl.demo.12");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed seat read: {result:?}"),
+            () = read.reached() => {}
+        }
+        let bus = successor(&p, &handler);
+        bind_over_ready(&bus, &handler).await.unwrap();
+        read.open();
+        assert!(send.await.is_err());
+        assert!(p.hub.stored().is_empty());
+    }
+
+    async fn publish_turn_start(handler: &Handler) {
+        let key = seat::document(&handler.cfg.name);
+        let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        completion::publish_start(&handler.bus, &live.value["turn"])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_in_transit_loses_its_place_even_with_a_stalled_volume() {
+        stalled_takeover(false).await;
+        stalled_takeover(true).await;
+    }
+
+    async fn stalled_takeover(by_override: bool) {
+        let (p, handler, mut ready) = ready_relay().await;
+        let key = seat::document(&handler.cfg.name);
+        let hub = &handler.bus.hub;
+        let mut live = hub.doc_get(&key).await.unwrap().unwrap();
+        let turn = &mut live.value["turn"];
+        if by_override {
+            turn["notes"] = json!([]);
+            turn["start"]["notes"] = json!([]);
+            turn["override"] = json!("operator");
+            turn["start"]["override"] = json!("operator");
+            ready.body["override"] = json!("operator");
+        } else {
+            turn["notice"] = json!({"note":"one","kind":"note.test","sender":"tester.one",
+                "seat":handler.cfg.seat(),"task":{"repo":"demo","issue":12},"state":"taken"});
+            turn["matched"]["one"] = json!({"id":"release","kind":"test"});
+        }
+        let saved = hub.doc_update(&key, live.value, live.revision).await;
+        saved.unwrap();
+        publish_turn_start(&handler).await;
+        // A refusal of an earlier Ready reached the coordinator after
+        // this start. Its controller note is still waiting for delivery.
+        let decision = Draft::new(
+            "evt.coordinator.decision",
+            json!({"trigger":1,"rule":"ready-refused","action":"escalate","to":"controller",
+                "reason":"Ready refused","candidates":[],"state":"applied"}),
+        )
+        .v(2)
+        .about(ready.about.clone().unwrap());
+        let coordinator = p.connect("coordinator");
+        let tail = coordinator.publish(decision).await.unwrap().place.seq;
+        let bus = successor(&p, &handler);
+        let publish = p.hub.gate("publish:evt.roles.ready");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        host::tests::with_stalled_volume(&bus, async {
+            tokio::select! {
+                result = &mut send => panic!("missed publication: {result:?}"),
+                () = publish.reached() => {}
+            }
+            bind_over_ready(&bus, &handler).await.unwrap();
+        })
+        .await;
+        let events = p.hub.stored();
+        // Only the fence follows the decision. In particular there is
+        // no later start to retire the pending escalation.
+        assert_eq!(events.len(), if by_override { 3 } else { 4 });
+        let fence = events.last().unwrap().decode().unwrap();
+        assert_eq!(fence.place.seq, tail + 1);
+        assert_eq!(fence.env.sender, "bridge.second");
+        assert_eq!(fence.env.kind, "evt.bridge.fence");
+        assert_eq!(fence.body, json!({"turn":handler.turn,"tail":tail}));
+        publish.open();
+        assert!(send.await.is_err());
+        assert!(handler.bus.hub.fetch("ready").await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_can_win_the_reserved_place_while_takeover_is_publishing() {
+        let (p, handler, ready) = ready_relay().await;
+        publish_turn_start(&handler).await;
+        let bus = successor(&p, &handler);
+        let publish = p.hub.gate("publish:evt.roles.ready");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed publication: {result:?}"),
+            () = publish.reached() => {}
+        }
+        let fence = p.hub.gate("publish:evt.bridge.fence");
+        let takeover = bind_over_ready(&bus, &handler);
+        tokio::pin!(takeover);
+        tokio::select! {
+            result = &mut takeover => panic!("missed takeover: {result:?}"),
+            () = fence.reached() => {}
+        }
+        publish.open();
+        send.await.unwrap();
+        fence.open();
+        takeover.await.unwrap();
+        let events = p.hub.stored();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].subject, "evt.roles.ready");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_current_turn_retries_ready_when_another_event_takes_its_place() {
+        let (p, handler, ready) = ready_relay().await;
+        let publish = p.hub.gate("publish:evt.roles.ready");
+        let send = handler.publish(ready, None);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed publication: {result:?}"),
+            () = publish.reached() => {}
+        }
+        publish_turn_start(&handler).await;
+        publish.open();
+        send.await.unwrap();
+        let event = handler.bus.hub.fetch("ready").await.unwrap().unwrap();
+        assert_eq!(event.place.seq, 2);
+        assert_eq!(p.hub.stored().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn continuous_event_traffic_exhausts_ready_attempts_without_speaking() {
+        let (p, handler, _) = ready_relay().await;
+        let message = json!({"kind":"evt.roles.ready","body":{"text":"Release passed"},
+            "about":{"repo":"demo","issue":12,"pr":40,"head":"a".repeat(40)}});
+        let send = handler.send(&message);
+        tokio::pin!(send);
+        for _ in 0..READY_ATTEMPTS {
+            let publish = p.hub.gate("publish:evt.roles.ready");
+            tokio::select! {
+                result = &mut send => panic!("missed publication: {result:?}"),
+                () = publish.reached() => {}
+            }
+            let host = handler.bus.host().unwrap();
+            let body = json!({"host":host,"trees":[],"work_root_free_gb":1});
+            let event = Draft::new("evt.bridge.host", body);
+            handler.bus.hub.publish(event).await.unwrap();
+            publish.open();
+        }
+        let error = send.await.unwrap_err();
+        assert!(error.to_string().contains("consecutive comparisons"));
+        assert!(!handler.said().spoke);
+        assert_eq!(p.hub.stored().len(), READY_ATTEMPTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_published_before_displacement_keeps_its_place() {
+        let (p, handler, ready) = ready_relay().await;
+        handler.publish(ready, None).await.unwrap();
+        let before = handler.bus.hub.fetch("ready").await.unwrap().unwrap();
+        let bus = successor(&p, &handler);
+        bind_over_ready(&bus, &handler).await.unwrap();
+        let after = handler.bus.hub.fetch("ready").await.unwrap().unwrap();
+        assert_eq!(after.place, before.place);
+        assert_eq!(p.hub.stored().len(), 1);
     }
 
     /// The contract's new issue, in the repository of [`bound_relay`]'s task.
