@@ -928,8 +928,10 @@ mod train {
         Ok(())
     }
 
+    const PASS: Work = Work::Planned(TESTS, &[("unit", false)]);
+
     async fn pass_tip(run: &Run, tip: &Staged) -> Result<()> {
-        answer_tip(run, tip, Work::Planned(TESTS, &[("unit", false)])).await?;
+        answer_tip(run, tip, PASS).await?;
         Ok(())
     }
 
@@ -939,19 +941,23 @@ mod train {
             .filter(|m| m.body["head"] == tip.merge)
             .collect();
         assert_eq!(requests.len(), 2);
-        for m in &requests {
+        answer_jobs(run, &requests, &tip.tree, work).await?;
+        Ok(requests)
+    }
+
+    async fn answer_jobs(run: &Run, jobs: &[Message], tree: &str, work: Work) -> Result<()> {
+        for m in jobs {
             answer_gate(
                 run.fleet.hub("builder").as_ref(),
                 run.fleet.hub("tester").as_ref(),
                 work,
                 m,
                 m.body["id"].as_str().unwrap(),
-                &tip.tree,
+                tree,
             )
             .await?;
         }
-        caught_up(run).await?;
-        Ok(requests)
+        caught_up(run).await
     }
 
     #[tokio::test]

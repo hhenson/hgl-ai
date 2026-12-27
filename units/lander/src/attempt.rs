@@ -135,6 +135,19 @@ impl std::fmt::Display for NoAnswer {
 impl std::error::Error for NoAnswer {}
 
 impl NoAnswer {
+    /// Forge uses the same lookup for the base and for a fork. The
+    /// diagnostic alone cannot establish which repository is missing.
+    pub(crate) fn missing_repository(&self) -> bool {
+        let mut errors = stated(&self.0, "Error: ");
+        let Some(id) = errors
+            .next()
+            .and_then(|line| line.strip_prefix("the forge has no repository "))
+        else {
+            return false;
+        };
+        id.parse::<u64>().is_ok() && errors.next().is_none()
+    }
+
     /// Whether it is a refusal that stays until the pull request changes on the forge.
     /// The contract has no field for that, so this goes by the receiver's own words
     /// (units/forge/src/receiver/facts.rs). Whatever else was said, such as a lost

@@ -254,6 +254,21 @@ fn answers_and_refusals_are_read_as_their_contracts_have_them() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_missing_repository_needs_a_single_receiver_diagnostic() {
+    let missing = "remote: Error: the forge has no repository 7";
+    let refusal = NoAnswer(format!("{missing}    \nerror: failed to push\n"));
+    assert!(refusal.missing_repository());
+    assert!(!refusal.lasts(12));
+    for text in [
+        format!("{missing}x"),
+        format!("{missing}\nremote: Error: database is locked"),
+        "remote: Error: cannot check whether the forge has no repository 7".into(),
+    ] {
+        assert!(!NoAnswer(text).missing_repository());
+    }
+}
+
 /// As the receiver prints an error, and Git passes it on.
 #[test]
 fn only_a_refusal_that_stays_is_kept() {

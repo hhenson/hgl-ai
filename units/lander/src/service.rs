@@ -2169,6 +2169,34 @@ impl Lander {
         Ok(())
     }
 
+    /// An identity probe skips Forge's repository lookup. A successful PR
+    /// question on this same receiver proves that it can bind the base.
+    async fn confirms_base(
+        remotes: &Remotes,
+        receiver: &str,
+        missing: u64,
+        asks: &[(LandAsk, (usize, usize))],
+    ) -> Result<bool> {
+        for (ask, _) in asks {
+            let pr = ask.pr;
+            if pr == missing {
+                continue;
+            }
+            match remotes.ask(Some((pr, &[]))).await {
+                Ok(answer) => return Ok(answer.receiver == receiver),
+                Err(e) => {
+                    let Some(no) = e.downcast_ref::<NoAnswer>() else {
+                        return Err(e);
+                    };
+                    if !no.lasts(pr) && !no.missing_repository() {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Ask the receiver for the visit of each head that Forge has told of
     /// since the last look. Return queued PRs with a definitive local refusal.
     /// A receiver or history failure still blocks the whole train.
@@ -2206,9 +2234,12 @@ impl Lander {
                     .await;
                 let Err(e) = asked else { continue };
                 // Without a receiver the others need no question.
-                remotes.identity().await?;
-                let refusal = e.downcast_ref::<NoAnswer>().filter(|no| no.lasts(pr));
-                let Some(NoAnswer(said)) = refusal else {
+                let receiver = remotes.identity().await?;
+                let refusal = e.downcast_ref::<NoAnswer>();
+                let fork = unseen.is_ok()
+                    && refusal.is_some_and(NoAnswer::missing_repository)
+                    && Self::confirms_base(remotes, &receiver, pr, asks).await?;
+                let Some(NoAnswer(said)) = refusal.filter(|no| fork || no.lasts(pr)) else {
                     unseen = Err(e.context(format!("the visit of #{pr} is not known")));
                     continue;
                 };

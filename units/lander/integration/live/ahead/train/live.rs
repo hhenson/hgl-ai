@@ -50,6 +50,39 @@ async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_missing_fork_allows_an_unrelated_train_only_with_a_known_base() -> Result<()> {
+    let (run, _) = repository_play(TESTS, &["src/a"], 1, PASS).await?;
+    enable(&run, 16, 4)?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    std::fs::write(hooks.join("missing-base"), "")?;
+    std::fs::write(hooks.join("missing-fork-36"), "")?;
+    let opened = Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"}));
+    let about = About {
+        repo: Some("demo".into()),
+        pr: Some(36),
+        ..Default::default()
+    };
+    run.fleet.hub("forge").publish(opened.about(about)).await?;
+    caught_up(&run).await?;
+    idle(&run).await;
+    let hub = run.fleet.hub("lander");
+    let seen = hub.doc_get(VISITS).await?.unwrap();
+    assert!(seen.value["refused"]["36"].is_null());
+    assert!(gates(&run.hub).is_empty());
+    assert!(landings(&run.hub).is_empty());
+
+    // The identity probe works in both cases. Only the question about
+    // queued PR 34 now proves the base exists. PR 36 remains unqueued.
+    std::fs::remove_file(hooks.join("missing-base"))?;
+    run.until(landed).await?;
+    assert_eq!(landings(&run.hub), [34]);
+    let seen = hub.doc_get(VISITS).await?.unwrap();
+    assert_eq!(seen.value["refused"]["36"]["local"], json!(true));
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn retargeting_one_member_drains_the_gate_and_leaves_the_other_free() -> Result<()> {
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
     // The fixture normally puts told at u64::MAX. Let the edit advance it.
@@ -242,21 +275,6 @@ async fn saved_tip(run: &Run) -> Result<Staged> {
     )?)
 }
 
-async fn pass_jobs(run: &Run, jobs: &[Message], tree: &str) -> Result<()> {
-    for m in jobs {
-        answer_gate(
-            run.fleet.hub("builder").as_ref(),
-            run.fleet.hub("tester").as_ref(),
-            Work::Planned(TESTS, &[("unit", false)]),
-            m,
-            m.body["id"].as_str().unwrap(),
-            tree,
-        )
-        .await?;
-    }
-    caught_up(run).await
-}
-
 #[tokio::test]
 async fn individual_work_drains_but_its_history_and_pass_do_not_control_handoff() -> Result<()> {
     let (run, _) = repository(&["src/a"], 1).await?;
@@ -273,7 +291,7 @@ async fn individual_work_drains_but_its_history_and_pass_do_not_control_handoff(
             .contains("individual")
     );
     assert!(hub.doc_get(ROSTER).await?.is_none());
-    pass_jobs(&run, &jobs, &run.fleet.rig.staged.tree).await?;
+    answer_jobs(&run, &jobs, &run.fleet.rig.staged.tree, PASS).await?;
     let tester = run.fleet.hub("tester");
     let verdict = &stated(&run.hub, "evt.tester.verdict")[0];
     let key = format!("doc.tester.run.{}", verdict.body["id"].as_str().unwrap());
@@ -434,7 +452,7 @@ async fn id_taken_retries_and_lands_without_waiting_for_or_stopping_the_foreign_
     let jobs = stated(&run.hub, GATE);
     assert_eq!(jobs.len(), 3);
     assert_eq!(jobs[2].body["platform"], first.body["platform"]);
-    pass_jobs(&run, &jobs[1..], &members[0].tree).await?;
+    answer_jobs(&run, &jobs[1..], &members[0].tree, PASS).await?;
     assert!(run.lander.exercise_train("demo").await?);
     assert_eq!(builder.doc_get(&key).await?.unwrap().revision, revision);
     assert!(
@@ -483,17 +501,8 @@ async fn isolation_runs_the_next_probe_before_waiting_and_honours_a_pause() -> R
                 assert_eq!(job.body["head"], tip.merge);
                 let id = &job.body["id"];
                 assert!(jobs[..2].iter().all(|old| &old.body["id"] != id));
-                answer_gate(
-                    run.fleet.hub("builder").as_ref(),
-                    run.fleet.hub("tester").as_ref(),
-                    Work::BuildFails,
-                    job,
-                    job.body["id"].as_str().unwrap(),
-                    &tip.tree,
-                )
-                .await?;
             }
-            caught_up(&run).await?;
+            answer_jobs(&run, &jobs[2..], &tip.tree, Work::BuildFails).await?;
             idle(&run).await;
             let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
             let member = &doc.value["train_gate"]["members"][0];
@@ -504,7 +513,7 @@ async fn isolation_runs_the_next_probe_before_waiting_and_honours_a_pause() -> R
             assert_eq!(stated(&run.hub, REFUSED)[0].body["request"], "land-35");
             let jobs = stated(&run.hub, GATE);
             assert_eq!(jobs.len(), 8);
-            pass_jobs(&run, &jobs[6..], &first.tree).await?;
+            answer_jobs(&run, &jobs[6..], &first.tree, PASS).await?;
             run.until(landed).await?;
             assert_eq!(landings(&run.hub), [34]);
             run.running.stop().await?;
