@@ -466,7 +466,7 @@ pub(super) fn played(tree: PlayedTree) -> Arc<dyn Adaptor> {
 pub(super) fn tree(opts: &Options) -> Arc<dyn Adaptor> {
     match &opts.played_tree {
         Some(tree) => played(tree.clone()),
-        None => Arc::new(Program("hgl-ai".into(), vec!["tree".into()])),
+        None => Arc::new(Program::new("hgl-ai".into(), vec!["tree".into()])),
     }
 }
 

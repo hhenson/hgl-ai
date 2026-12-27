@@ -123,25 +123,50 @@ impl Adaptor for Scripted {
     }
 }
 
-/// The words before an adaptor's own.
+/// The process that answers an adaptor command.
 #[derive(Debug, PartialEq)]
-pub(super) struct Program(pub PathBuf, pub Vec<String>);
+pub(super) struct Program {
+    executable: PathBuf,
+    args: Vec<String>,
+    host_file: Option<PathBuf>,
+}
 
 impl Program {
+    pub fn new(executable: PathBuf, args: Vec<String>) -> Self {
+        Self {
+            executable,
+            args,
+            host_file: None,
+        }
+    }
+
+    fn command(&self, words: &[&str]) -> Command {
+        let mut cmd = Command::new(&self.executable);
+        cmd.args(&self.args).args(words);
+        if let Some(path) = &self.host_file {
+            cmd.env(kit::settings::HOST_FILE_ENV, path);
+        }
+        cmd
+    }
+
     fn of(opts: &Options, login: &Login, own: Option<&str>) -> Self {
         let runtime = &login.runtime;
         if own == Some(login.user.as_str()) {
             let set = opts.adaptors.get(runtime).cloned();
-            return Self(
-                set.unwrap_or_else(|| format!("seat-{runtime}").into()),
-                Vec::new(),
-            );
+            return Self {
+                executable: set.unwrap_or_else(|| format!("seat-{runtime}").into()),
+                args: Vec::new(),
+                // A host file selected with --host-file need not be in the
+                // bridge's environment. Use the configuration we loaded.
+                host_file: opts.file.clone(),
+            };
         }
         let words = HELPER[1..]
             .iter()
             .copied()
             .chain([&login.user, "--", SEAT, runtime]);
-        Self(HELPER[0].into(), words.map(str::to_owned).collect())
+        // The helper selects the other user's own host file.
+        Self::new(HELPER[0].into(), words.map(str::to_owned).collect())
     }
 }
 
@@ -149,9 +174,8 @@ impl Program {
 impl Adaptor for Program {
     async fn ask(&self, words: &[&str]) -> Result<Said, Fault> {
         let run = async {
-            let mut child = Command::new(&self.0)
-                .args(&self.1)
-                .args(words)
+            let mut child = self
+                .command(words)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())

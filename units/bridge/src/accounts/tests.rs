@@ -508,7 +508,7 @@ fn another_users_adaptor_runs_through_installs_helper() {
     let of = |opts: &Options, own| Program::of(opts, &login("hgl"), own);
     assert_eq!(
         of(&opts, Some("hgl")),
-        Program("seat-claude".into(), vec![])
+        Program::new("seat-claude".into(), vec![])
     );
     let helper = [
         "-n",
@@ -519,12 +519,34 @@ fn another_users_adaptor_runs_through_installs_helper() {
         "/usr/local/libexec/hgl-v3-seat",
         "claude",
     ];
-    let helped = Program("/usr/bin/sudo".into(), helper.map(str::to_owned).into());
+    let helped = Program::new("/usr/bin/sudo".into(), helper.map(str::to_owned).into());
     assert_eq!(of(&opts, Some("bridge")), helped);
     opts.adaptors.insert("claude".into(), "/opt/seat".into());
-    assert_eq!(of(&opts, Some("hgl")), Program("/opt/seat".into(), vec![]));
+    assert_eq!(
+        of(&opts, Some("hgl")),
+        Program::new("/opt/seat".into(), vec![])
+    );
     // A row that names an own program says nothing of another user's.
     assert_eq!(of(&opts, None), helped);
+
+    let file = PathBuf::from("selected-host.toml");
+    opts.file = Some(file.clone());
+    for words in [
+        &["describe", "--json"][..],
+        &["usage", "--account", "main", "--json"][..],
+    ] {
+        let direct = of(&opts, Some("hgl")).command(words);
+        assert!(direct.as_std().get_envs().any(|(key, value)| {
+            key == kit::settings::HOST_FILE_ENV && value == Some(file.as_os_str())
+        }));
+        let other = of(&opts, Some("bridge")).command(words);
+        assert!(
+            !other
+                .as_std()
+                .get_envs()
+                .any(|(key, _)| key == kit::settings::HOST_FILE_ENV)
+        );
+    }
 }
 
 /// A name that sudo or an adaptor could take for an option runs nothing.

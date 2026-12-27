@@ -621,7 +621,21 @@ async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_r
 async fn a_rules_update_reads_a_newly_registered_login_of_another_runtime() {
     let mut h = H::new(json!([])).await;
     h.opts.logins.remove("login");
-    h.opts.logins.get_mut("other").unwrap().runtime = "agy".into();
+    let agy = h.opts.logins.get_mut("other").unwrap();
+    agy.runtime = "agy".into();
+    agy.login_dir = false;
+    let played = h.opts.played.take().unwrap();
+    h.opts.played = Some(std::sync::Arc::new(move |host, login, words| {
+        let (exit, mut result) = played(host, login, words);
+        if words[0] == "describe" {
+            result["login_dir"] = if login.login_dir {
+                json!({"available":true,"how":"env","name":"CODEX_HOME"})
+            } else {
+                json!({"available":false})
+            };
+        }
+        (exit, result)
+    }));
     let mut initial = rules(json!([]));
     initial["seat"] = json!([]);
     initial["accounts"] = json!({"other":{"host":PLAYED_HOST,"user":own(),"runtime":"agy"}});
@@ -632,7 +646,12 @@ async fn a_rules_update_reads_a_newly_registered_login_of_another_runtime() {
         .until(|hub| {
             messages(hub, "evt.bridge.account")
                 .iter()
-                .any(|m| m.body["login"] == "other" && m.body["runtime"] == "agy")
+                .any(|m| {
+                    m.body["login"] == "other"
+                        && m.body["runtime"] == "agy"
+                        && m.body["signed_in"] == true
+                        && m.body["adaptor"]["login_dir"]["available"] == false
+                })
         })
         .await;
 
@@ -656,6 +675,7 @@ async fn a_rules_update_reads_a_newly_registered_login_of_another_runtime() {
                 m.body["login"] == "login"
                     && m.body["runtime"] == "codex"
                     && m.body["signed_in"] == true
+                    && m.body["adaptor"]["login_dir"]["available"] == true
             })
         })
         .await;
