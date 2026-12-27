@@ -80,8 +80,9 @@ struct Word {
     /// before #6151 do not have it until [`Word::classify`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unread: Option<bool>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    cut: bool,
+    /// Older rows used an ellipsis as their only truncation marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cut: Option<bool>,
 }
 
 impl Word {
@@ -294,8 +295,7 @@ impl Read {
             Err(Gate::Refused(match objection {
                 Some(o) => {
                     let text = format!("{}{why}: {}", whole_at(o.seq), o.text);
-                    if o.cut
-                        || o.text.ends_with('…')
+                    if o.cut.unwrap_or_else(|| o.text.ends_with('…'))
                         || crate::redact::line(&text).len() > reason_bytes
                     {
                         format!("Excerpt: {text}")
@@ -378,7 +378,7 @@ impl Routing {
             let line = crate::redact::line(&s.text);
             *kept = Some(Word {
                 unread: Some(UNREAD.is_match(&s.text)),
-                cut: line.len() > max_bytes,
+                cut: Some(line.len() > max_bytes),
                 text: crate::redact::bound(line, max_bytes),
                 id: s.id,
                 seq: s.seq,

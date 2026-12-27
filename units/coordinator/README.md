@@ -845,7 +845,7 @@ objection go with them. If a send-back for this head was out before the designer
 turn was over, one more takes its place, with the edits and what else still stands.
 The note can extend past `sendback_note_bytes` to carry the designer's full text
 within the note limit. Other findings keep up to a quarter of the ordinary
-budget. If the text is cut or EVT no longer has it, the note says so and the round
+budget when there is room after the designer’s text. If the text is cut or EVT no longer has it, the note says so and the round
 does not count as the author's. The send-back and escalation decisions name the
 EVT place of the text. An escalation whose reason cuts the designer's text starts
 with `Excerpt:`. The comment with the text on the
