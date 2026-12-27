@@ -451,6 +451,10 @@ before it starts (hgl-ai#4398). That is what the step was measured to use: the h
 runs that count are those of the same repository, unit, step and purpose on this
 platform and processor, passed or failed. A step that was stopped does not count.
 
+On Linux and macOS, eligible `parallel_safe` steps in different Cargo groups
+can run together when their reservations fit. Dependencies and steps that require
+serial execution still govern when a step can start.
+
 - Before its first measured run a step reserves its recipe's `memcap_gb`, and without
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead (Linux).
