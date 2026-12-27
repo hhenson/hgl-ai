@@ -7,7 +7,7 @@ use anyhow::{Context as _, bail};
 use hgl_ai_config::{Binding, Config, CostClass, SeatConfig};
 use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 
-use super::{Ctx, EXIT_OK};
+use super::{Ctx, EXIT_OK, client::relabel::guard_config_edit};
 
 mod review;
 
@@ -98,6 +98,14 @@ fn fallback(s: &str) -> Result<Binding, String> {
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    run_with_seat_check(ctx, args, hgl_ai_bus::privilege::check_seats)
+}
+
+fn run_with_seat_check(
+    ctx: &Ctx,
+    args: Args,
+    check_seats: impl FnOnce(&Config) -> hgl_ai_bus::Result<()>,
+) -> anyhow::Result<i32> {
     let path = ctx.config_path()?;
     match args.cmd {
         Cmd::Add(a) => {
@@ -121,15 +129,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 memcap_gb: None,
                 headless: a.headless,
             };
-            let path = std::fs::canonicalize(path).context("locating the seat configuration")?;
+            let _relabel = guard_config_edit(&path)?;
             let edit = review::lock_config(&path)?;
-            let mut cfg = Config::load(&path)?;
+            let mut cfg = ctx.load_config()?;
             match cfg.seat(a.name.as_str()) {
                 Some(existing) if !a.review_config.is_empty() && *existing == seat => {}
                 Some(_) => bail!("seat {} exists; remove it first", a.name),
                 None => {
                     cfg.seats.push(seat);
-                    hgl_ai_bus::privilege::check_seats(&cfg)?;
+                    check_seats(&cfg)?;
                     cfg.validate()?;
                     let seat = cfg.seat(a.name.as_str()).expect("added");
                     if let Some(why) = seat
@@ -176,9 +184,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
         }
         Cmd::Remove { name } => {
-            let path = std::fs::canonicalize(path).context("locating the seat configuration")?;
+            let _relabel = guard_config_edit(&path)?;
             let _edit = review::lock_config(&path)?;
-            let mut cfg = Config::load(&path)?;
+            let mut cfg = ctx.load_config()?;
             let before = cfg.seats.len();
             cfg.seats.retain(|s| s.name != name);
             if cfg.seats.len() == before {

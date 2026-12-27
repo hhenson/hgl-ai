@@ -546,6 +546,8 @@ same command to finish. For an existing reviewer use
 `hgl-ai --config FILE seat register-review SEAT --host HOST` as the operator
 who manages that verifier. The command records the placement in
 `[fleet.bridge_hosts]` using the existing, unrevoked seat user named `HOST`.
+Use an absolute `fleet.review_registry`, or set an explicit absolute
+`paths.data_dir` for a verifier running a user-authenticated hub.
 Use `hgl-ai server user add --role seat HOST` on the hub host when that
 bridge user has yet to be issued.
 
