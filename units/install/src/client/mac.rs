@@ -1,10 +1,10 @@
 //! The two homes of a Mac, as `packaging/v3-macos/bootstrap.sh` prepares them
-//! (#2663). The seat role runs the bridge. The build role runs the builder and
+//! (#2663). The seat role can also run the scheduler. The build role runs the builder and
 //! the tester, and has no logins and no bridge (#2775). A home is adopted as it
 //! is: nothing here makes an account or a directory of the bootstrap, asks for
 //! a job or starts one.
 use super::*;
-use crate::{components::Local, requests::WORKERS};
+use crate::{components::Local, hub::SCHEDULER, requests::WORKERS};
 use hgl_ai_kit::Check;
 use rustix::{
     fs::{Dir, statat},
@@ -21,7 +21,7 @@ pub enum Role {
     Single,
 }
 
-const SEAT: [&str; 3] = ["logins", "queue-bridge", "queue-deploy"];
+const SEAT: [&str; 4] = ["logins", "queue-bridge", "queue-deploy", "queue-scheduler"];
 const BUILD: [&str; 2] = ["queue-builder", "queue-tester"];
 /// The rest of what the bootstrap makes in a build home.
 const PRIVATE: [&str; 6] = ["work", "logs", "cache", "credentials", "cargo", "toolchain"];
@@ -111,7 +111,7 @@ impl Role {
             Role::Seat => {
                 ensure!(!worker, "{unit} belongs in the home of the build role");
                 ensure!(
-                    !service || unit == "bridge" || unit == crate::hub::DEPLOY,
+                    !service || matches!(unit, "bridge" | crate::hub::DEPLOY | SCHEDULER),
                     "{unit} runs on the hub's host: remote services need host-specific issuance"
                 );
             }
@@ -126,8 +126,8 @@ impl Role {
                 );
             }
             Role::Single => ensure!(
-                !service || single_user::SERVICES.contains(&unit) && per_host,
-                "{unit} does not run on a single-user Mac, which has the bridge, the builder and the tester of its own host"
+                !service || unit == SCHEDULER || single_user::CAP_USERS.contains(&unit) && per_host,
+                "{unit} does not run on a single-user Mac"
             ),
         }
         Ok(())
@@ -885,18 +885,26 @@ pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
     identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
 }
 
-/// Doctor's rows of the build role's services. The hub's own checks need the operator's
+/// Doctor's rows of the bootstrap's services. The hub's own checks need the operator's
 /// key, which stays on the hub.
 pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     let mut out = vec![];
-    for app in WORKERS {
+    let apps: &[&str] = if host.role == Role::Build {
+        &WORKERS
+    } else if s.program.contains_key(SCHEDULER) {
+        &[SCHEDULER]
+    } else {
+        &[]
+    };
+    for &app in apps {
+        let worker = WORKERS.contains(&app);
         let name = format!("{app} service");
         match handed_over(host, app) {
             Ok(false) => {}
             there => {
                 let (row, program) = rolled(sys, host, &s.user, app, there);
                 out.push(row);
-                if let Some(program) = program {
+                if worker && let Some(program) = program {
                     out.extend(health(sys, host, app, &program));
                 }
                 continue;
@@ -911,6 +919,11 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
                 "finish the Mac bootstrap, see packaging/v3-macos",
             ),
             (Local::Stopped, false) => Check::ok(name, "inactive, no program staged"),
+            (Local::Stopped, true) if app == SCHEDULER => Check::warn(
+                name,
+                "staged, its launchd job is dormant",
+                "on the chosen scheduler host, run ../launch-scheduler start from the seat home",
+            ),
             (Local::Stopped, true) => Check::warn(
                 name,
                 "inactive: staged, its launchd job is dormant and its queue is empty",
@@ -937,7 +950,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
                 )
             }
         });
-        if state == Local::Running && staged {
+        if state == Local::Running && staged && worker {
             let program = host.base.join("services/bin").join(app);
             out.extend(health(sys, host, app, &program));
         }
@@ -1082,7 +1095,8 @@ pub(super) mod home {
 
     /// The directories that the bootstrap makes for each role, and the build
     /// user's own toolchain.
-    pub const SEAT_DIRS: &str = "work logs cache credentials bin logins queue-bridge queue-deploy";
+    pub const SEAT_DIRS: &str =
+        "work logs cache credentials bin logins queue-bridge queue-deploy queue-scheduler";
     pub const BUILD_DIRS: &str =
         "work logs cache credentials bin cargo queue-builder queue-tester toolchain toolchain/bin";
 
@@ -1151,6 +1165,7 @@ mod tests {
             ("seat", SEAT_DIRS, "queue-tester"),
             ("build", BUILD_DIRS, "logins"),
             ("build", BUILD_DIRS, "queue-deploy"),
+            ("build", BUILD_DIRS, "queue-scheduler"),
         ] {
             let home = Home::new(&format!("{dirs} {other}"))?;
             let e = home.open().err().context(role)?.to_string();
@@ -1244,6 +1259,29 @@ mod tests {
                 r#"{"version":"7","checks":[{"level":"ok","name":"root"}]}"#,
             ))
         }
+    }
+
+    #[test]
+    fn doctor_checks_the_scheduler_job_and_queue_together() -> Result<()> {
+        let home = Home::new(SEAT_DIRS)?;
+        let host = home.open()?;
+        let parent = home.path.parent().unwrap().display();
+        let mut s = Settings::bootstrap("one", "seat", "nats://127.0.0.1:0");
+        s.program.insert(SCHEDULER.into(), "0".into());
+        let level = |state: &str| {
+            let job = Output::success(format!(
+                "state = {state}\nprogram = {parent}/launch-scheduler\nusername = seat\n"
+            ));
+            let report = rows(&Mac([(SCHEDULER, job)].into(), PathBuf::new()), &host, &s);
+            assert_eq!(report.len(), 1);
+            assert_eq!(report[0].name, "scheduler service");
+            report[0].level
+        };
+        assert_eq!(level("not running"), Level::Warn);
+        put(&home.path.join("queue-scheduler/ready"), "", 0o600)?;
+        assert_eq!(level("not running"), Level::Fail);
+        assert_eq!(level("running\npid = 41"), Level::Ok);
+        Ok(())
     }
 
     #[test]

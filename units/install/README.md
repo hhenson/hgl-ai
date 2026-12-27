@@ -50,8 +50,9 @@ the command line.
    recorded bucket that is missing still refuses, and nothing is made.
    `receiver` has a key and a bucket but is no service.
 2. On macOS use the verified homes and dormant launch jobs from #2663. In
-   the seat home supply only that host's private 0600 bridge credential. The
-   Mac has no operator key. A deploy agent is optional there and has a key of
+   the seat home supply that host's private 0600 bridge credential. The
+   Mac has no operator key. If this Mac runs the fleet scheduler, see below.
+   A deploy agent is optional there and has a key of
    its own, see "The deploy agent of a Mac". Builder and tester have a home
    of their own, see "The build home of a Mac". One person's own Mac needs
    no account and no root step, see "One person's own Mac".
@@ -119,7 +120,7 @@ the command line.
    `services/<role>.toml` files through `HGL_AI_HOST_FILE`. The builder
    runs `builder serve`, the tester runs `test serve`, each with its own
    `[hub]`, `[tree]` and unit settings. Deploy takes `serve` or `agent`.
-   Both are local to the hub. Other service inputs must support a
+   The scheduler takes `serve`. Other service inputs must support a
    zero-argument start. With per-host worker contracts, use the
    qualified principal in the profile. The local worker launcher keeps
    its short name.
@@ -263,6 +264,47 @@ the command line.
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
 
+## One scheduler for the fleet
+
+1. As the Linux service user, run `install prepare` and `install apply` with
+   the current hub profile. Adding the scheduler alone reloads the hub and
+   leaves all services running. Keep the issued `nats/credentials/scheduler.cred`
+   in place.
+2. Stage `[program.scheduler]` on the Linux hub for the operator's commands
+   with the reviewed `path`, `sha256` and `manifest` from the staging instructions.
+   Stage writes `[scheduler.hub]` in `services/scheduler.toml`. It also updates
+   an existing `operator.toml` without restarting any service.
+3. Run the service on **one** host. If it runs on a Mac, keep the Linux
+   service disabled. Privately copy the scheduler key to the Mac's
+   `credentials/scheduler.cred` (0600) and stage the macOS build there
+   (#6158). The scheduler lease allows one generator.
+4. Start rules and deploy before the scheduler. Stop the scheduler first
+   for a full shutdown. Disable it on the old host before moving it.
+
+| Host | Start | Stop and disable |
+| --- | --- | --- |
+| Linux hub | `install start scheduler` | `systemctl --user disable --now hgl-v3-scheduler.service` |
+| Single-user Mac | `install apply --single-user` | `install stop scheduler --single-user` |
+| Dedicated Mac, after the owner registers the dormant job (#6160) | From the seat home, `../launch-scheduler start` | Remove `queue-scheduler/ready` and end the job |
+
+Linux and single-user macOS need no root command. Doctor checks the local
+service or launchd job. On Linux it also asks a running scheduler for its
+lease and schedules. Use `rules show schedules` and `rules set schedules.NAME
+JSON --reason TEXT` to choose the cadence, grace and expiry. With no schedule
+there is no automatic tick. Each tick lets deploy consider a roll.
+`schedule trigger NAME` requires the running service.
+
+If the scheduler is down, use the Linux service login with the staged CLI
+and scheduler from #6158. Give the schedule name and a one-line reason.
+
+```sh
+v3=$HOME/.local/share/hgl-v3
+HGL_AI_HOST_FILE=$v3/operator.toml "$v3/bin/hgl-ai" schedule tick NAME --reason "scheduler down"
+```
+
+The command refuses a held lease. Otherwise it gives one immediate tick,
+records the operator and reason, and leaves planned ticks unchanged.
+
 ## The build home of a Mac
 
 The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them
@@ -272,7 +314,7 @@ directories of both is refused, and so is a host file of the other role.
 
 | | Seat home | Build home |
 | --- | --- | --- |
-| Services | `bridge.<host>`, `deploy-agent.<host>` | `builder.<host>`, `tester.<host>` |
+| Services | `bridge.<host>`, `deploy-agent.<host>`, optional `scheduler` | `builder.<host>`, `tester.<host>` |
 | Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
 | Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `tree.shared_places` |
 
@@ -341,7 +383,7 @@ is right for a unit that hands over its work.
 
 ## One person's own Mac
 
-`--single-user` runs the bridge, and the builder and the tester where they are staged,
+`--single-user` runs the staged bridge, workers and optional fleet scheduler
 in your own macOS login: no `sudo`, no other account (#5353). Use accounts of their own
 on a shared or unattended Mac. A Mac that has those is refused here.
 
@@ -349,7 +391,8 @@ Everything is in `.hgl-v3-single-user` in your home, 0700, and that directory is
 `HOME` of every service and CLI. Of your own files only the definitions
 `Library/LaunchAgents/org.hgl-ai.v3.single.<service>.plist` are written.
 
-**`apply` refuses, and writes and starts nothing, until the staged cap has the single-user rules (#5423).**
+**The bridge and workers require a staged cap with the single-user rules (#5423)
+before `apply` starts anything.** The scheduler runs no jobs.
 
 All processes have your UID, so Seatbelt is the only boundary. `apply` therefore first asks
 cap, in each profile that the services use, whether a run is kept from the service's key,
@@ -361,7 +404,7 @@ session. No Mac has run this yet: its tests play launchd, the account records an
 | Command, each with `--single-user` | Does |
 | --- | --- |
 | `install prepare` | Makes the private directories. What is there stays |
-| `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
+| `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. For `scheduler` see "One scheduler for the fleet". The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
 | `install login ACCOUNT --runtime RUNTIME [--pasted] [--reauth]` | Signs an account in. A runtime whose CLI has no login directory of its own on macOS (Claude, AGY) is refused: it could replace your own sign-in |
 | `install apply [--bridge-exit-seconds N]` | Writes and loads a LaunchAgent for each staged service, now and for each login. One that runs with the same definition is left alone, one that ended is started again, and one that was disabled is enabled. `N` is how long the bridge may end its running turns before launchd kills it: 86400, or what an earlier run set |
 | `install stop [SERVICE...]` | Ends all or these, and removes their definitions. The stack stays. Do it before a stage that replaces a program, for all services before one that replaces `cap`, then `apply` |
@@ -540,8 +583,9 @@ instead: only it can say whether its saved evidence is complete. In both cases
 `lander evidence` must be ok before the next landing, with no place missing.
 
 **The operator's commands.** Stage writes `.local/share/hgl-v3/operator.toml`,
-which names the hub and the operator's key by path and holds no secret. As the
-service login:
+which holds paths to keys on the same hub. `[hub]` uses `operator.cred`.
+For an offline tick, `[scheduler.hub]` also names `scheduler.cred`.
+As the service login:
 
 ```sh
 v3=$HOME/.local/share/hgl-v3
