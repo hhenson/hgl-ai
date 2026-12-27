@@ -152,6 +152,22 @@ enum Slot {
 }
 
 impl Row {
+    fn review_offer(
+        &self,
+        key: &str,
+        worker: &Worker,
+        binding: &Binding,
+        rules: &Rules,
+        snapshot: &Snapshot,
+        refuses: &mut dyn FnMut(&Receipt) -> Option<String>,
+    ) -> Result<(), String> {
+        let model = binding.model.as_deref().ok_or("no reviewer model")?;
+        let family = rules.family(model)?;
+        binding.account.as_ref().ok_or("no reviewer account")?;
+        let receipt = self.prospective_receipt(key, worker, binding, model, family, snapshot);
+        refuses(&receipt).map_or(Ok(()), Err)
+    }
+
     fn prospective_receipt(
         &self,
         key: &str,
@@ -775,14 +791,7 @@ fn plan_item(
                 c.class.complexity,
                 &mut stage_waits,
                 &mut allowance_wait,
-                |b| {
-                    let model = b.model.as_deref().ok_or("no reviewer model")?;
-                    let family = pool.rules.family(model)?;
-                    b.account.as_ref().ok_or("no reviewer account")?;
-                    let prospective =
-                        row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
-                    refuses(&prospective).map_or(Ok(()), Err)
-                },
+                |b| row.review_offer(&key, &w, b, pool.rules, pool.snapshot, refuses),
             )?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
             let family = b.model.as_deref().map(|m| pool.rules.family(m));
@@ -823,7 +832,7 @@ fn plan_item(
     })
 }
 
-fn main_key(repo: &str) -> Result<String> {
+pub(super) fn main_key(repo: &str) -> Result<String> {
     Ok(format!(
         "doc.coordinator.main.{}",
         hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)?
@@ -912,6 +921,83 @@ impl<'a> ReviewChecks<'a> {
     fn carries(&self) -> [Option<At>; 2] {
         [None, Some(self.denied)]
     }
+}
+
+/// Collect the policy-eligible offers of each currently missing stage,
+/// including alternatives. An empty entry prevents a generic mix claim.
+pub(super) fn review_claim_offers(
+    row: &Row,
+    mut candidate: Candidate,
+    snapshot: &Snapshot,
+    (rules, landing, tuning): (&Rules, &crate::LandingSettings, Tuning),
+    doc: &PolicyDoc,
+    main: Option<&str>,
+) -> BTreeMap<String, BTreeSet<crate::allowance::Offered>> {
+    let visit = row.review.visit();
+    candidate.writers.extend(row.routing.wrote(visit.as_ref()));
+    let checks = ReviewChecks {
+        row,
+        candidate: &candidate,
+        rules,
+        snapshot,
+        landing,
+        after: row.routing.signoff_after(visit.as_ref()),
+        denied: row.routing.denied(visit.as_ref()),
+    };
+    let assumed = checks.assumed_main(main);
+    let main = main.or(assumed.as_deref());
+    let mut offers = BTreeMap::new();
+    let Ok(checked) = checks.check(main, None) else {
+        return offers;
+    };
+    let read = contract_read::claim_gate(row, &candidate, rules, landing, tuning.escalation_bytes);
+    let held = contract_read::held(read.as_ref(), &checked);
+    let judgement = judge_held(Ok(doc), &checked.change, &checked.receipts, &tuning, &held);
+    let _: Result<(), Refusal> = alternatives_for(
+        doc,
+        &checked.change,
+        &checked.receipts,
+        &judgement,
+        &held,
+        |path, index, refuses| {
+            let stage = &path.stage[index];
+            let worker = row.task.worker(&stage.role(index));
+            let eligible: &mut BTreeSet<_> = offers.entry(worker.role.clone()).or_default();
+            let key = worker.seat().key()?;
+            let last_unread =
+                index + 1 == path.stage.len() && read.as_ref().is_some_and(|g| !g.open());
+            let needs_main = main.is_none()
+                && !checked.receipts.is_empty()
+                && stage.main != crate::review_policy::MainNeed::Any;
+            if !checked.conflict && !last_unread && !needs_main {
+                for offer in rules.offers(&worker, candidate.class.complexity) {
+                    for login in &offer.accounts {
+                        let Some(account) = rules.accounts.get(login) else {
+                            continue;
+                        };
+                        let binding = Binding {
+                            number: 0,
+                            host: account.host.clone(),
+                            account: Some(login.clone()),
+                            model: Some(offer.model.clone()),
+                        };
+                        if row
+                            .review_offer(&key, &worker, &binding, rules, snapshot, refuses)
+                            .is_ok()
+                        {
+                            eligible.insert(crate::allowance::Offered {
+                                account: login.clone(),
+                                model: offer.model.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            // Visit every path so an eligible alternative can still reserve.
+            Err(Refusal::plain("collect review offers"))
+        },
+    );
+    offers
 }
 
 /// Validate a landing before even staging a PR without a known task.
@@ -1367,7 +1453,14 @@ impl Handling<'_> {
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
             snapshot.tasks.insert(task.clone(), work);
-            self.reading.restore(hub, task, &mut snapshot).await?;
+            self.reading
+                .restore(
+                    hub,
+                    task,
+                    &mut snapshot,
+                    Some((&rules, &self.landing, tuning)),
+                )
+                .await?;
             let usage = self.reading.usage(hub).await?;
             let (signed_out, waiting) = allowance::state(hub).await?;
             snapshot.waiting_offers = waiting;

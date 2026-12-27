@@ -8,6 +8,7 @@
 extern crate self as hgl_ai_kit;
 
 pub mod adaptor;
+pub mod admission;
 #[cfg(unix)]
 pub mod apple;
 pub mod clock;

@@ -59,30 +59,36 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
         // recovery without using the stamps reserved for an explicit again request.
         retry["withheld_gate"] = id.into();
         Worker::check_submission(&retry)?;
-        let reserved = worker.intake.lock().await;
-        let saved = if reserved.contains(&next) {
+        let _queue = worker.queues.get(next.clone()).acquire_owned().await?;
+        let mut intake = worker.intake.lock().await;
+        let mut creating = None;
+        let existing = if intake.reserved.contains(&next) {
             // A peer can have taken the ID before a local replacement committed.
-            h.doc_get(&key(&next))
-                .await?
-                .context("gate retry id is reserved")?
+            let row = h.doc_get(&key(&next)).await?;
+            Some(row.context("gate retry id is reserved")?)
         } else {
-            match h.doc_create(&key(&next), retry.clone()).await {
-                Ok(_) => {
-                    worker.dispatch(next);
-                    return Ok(());
-                }
-                Err(HubError::Conflict { .. }) => get(h, &next).await?,
+            creating = worker.begin_create(&mut intake, &next, &retry);
+            drop(intake);
+            let existing = match h.doc_create(&key(&next), retry.clone()).await {
+                Ok(_) => None,
+                Err(HubError::Conflict { .. }) => Some(get(h, &next).await?),
                 Err(e) => return Err(e.into()),
-            }
+            };
+            intake = worker.intake.lock().await;
+            existing
         };
-        let saved = saved.value;
-        if saved["withheld_gate"] != id {
-            continue;
-        }
-        Worker::check_replay(&saved, &retry)?;
-        if saved["status"] == "queued" && worker.owns(&saved) {
-            worker.dispatch(next);
-        }
+        // A lost reply can leave an earlier writer's marker at this task
+        // and ID. Only a matching retry may consume it.
+        let saved = if let Some(row) = &existing {
+            if row.value["withheld_gate"] != id {
+                continue;
+            }
+            Worker::check_replay(&row.value, &retry)?;
+            &row.value
+        } else {
+            &retry
+        };
+        worker.register_create(&mut intake, creating, &next, saved);
         return Ok(());
     }
     bail!("gate retry id space exhausted")

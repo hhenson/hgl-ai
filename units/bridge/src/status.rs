@@ -505,19 +505,22 @@ impl View {
             return Ok(None);
         }
         let said = self.said(name);
-        let row = ["profile", "effort", "activity"];
         let mut row = if let Some(binding) = bindings::in_force(value) {
-            let mut row = picked(said, &row);
+            let mut row = picked(said, &["profile", "activity"]);
             let keys = [
-                "seat", "role", "runtime", "family", "model", "account", "task",
+                "seat", "role", "runtime", "family", "model", "account", "task", "effort",
             ];
             let bound = bound::seat_event(name, binding, &self.rules, "idle")?;
             merge(&mut row, picked(&bound, &keys));
             row["binding"] = binding["number"].clone();
             row
         } else {
-            let keys = ["runtime", "family", "model", "account"];
-            let mut row = picked(said, &[&row[..], &keys].concat());
+            let mut row = picked(
+                said,
+                &[
+                    "profile", "effort", "activity", "runtime", "family", "model", "account",
+                ],
+            );
             row["seat"] = json!(seat);
             row["role"] = match said.get("role") {
                 Some(role) => role.clone(),
@@ -1266,6 +1269,38 @@ mod tests {
     fn note<'a>(done: &'a Done, id: &str) -> &'a Value {
         let notes = list(&done.value, "notes");
         notes.iter().find(|n| n["note"] == id).expect(id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_status_uses_the_in_force_bindings_effort() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let name = "doc.bridge.seat.worker.review.demo.12";
+        let mut worker = json!({"seat":worker("review", 12),"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a",
+                "effort":"high","level":"task-only","proven":true}]});
+        let revision = rig.doc(name, worker.clone()).await;
+        let status = rig.look().await;
+        assert_eq!(status.value["hosts"][0]["seats"][0]["effort"], "high");
+
+        let idle = json!({"host":"one","seat":worker["seat"],"role":"reviewer",
+            "task":task(12),"state":"idle","effort":"high"});
+        rig.bridge
+            .publish(Draft::new("evt.bridge.seat", idle))
+            .await
+            .unwrap();
+        worker["bindings"].as_array_mut().unwrap().push(json!({
+            "number":2,"host":"one","account":"login","model":"model-a",
+            "level":"task-only","proven":true
+        }));
+        rig.bridge
+            .doc_update(name, worker, Revision(revision))
+            .await
+            .unwrap();
+        let status = rig.look().await;
+        let seat = &status.value["hosts"][0]["seats"][0];
+        assert_eq!(seat["binding"], 2);
+        assert!(seat.get("effort").is_none());
     }
 
     /// The bridge of host two gave its last sign an hour ago. Its worker's note is listed

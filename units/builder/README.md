@@ -173,6 +173,7 @@ it, and why its table was refused, or the full JSON document with
 | `cap_grace` | `25s` | 21 s to 5 min | for a former builder's cap to end its command after a TERM, at a start |
 | `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
 | `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
+| `absent_for` | `45m` | 0 s to 7 days | how long another builder may be away, counted from the end of its last sign of life, before this one takes over its builds ([Placement](#placement)); 0: never |
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
 | `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full |
 | `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
@@ -181,6 +182,10 @@ it, and why its table was refused, or the full JSON document with
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 | `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
 | `standby_return` | `2s` | 1 s to 5 min | after how long the hub gives a request again that a standby gave back |
+
+`build artifact --bytes FROM-TO` requests up to 512 KiB. Older builders
+return up to 64 KiB. A tester on the same host can ask for a read-only
+copy source instead. Only its first range can get a path.
 
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
@@ -445,7 +450,12 @@ A start reads the peaks from the hub's records of this host's builds. The builde
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover
 loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
-process ends. Waits for memory share one line across handover.
+process ends.
+
+During handover ordinary steps in a new pool wait while an earlier live
+pool has a queued step. Gates can start as soon as memory is free. Both
+pools count running reservations under the pool lock. A gate that joins
+an outgoing build waits for its result and leaves its priority unchanged.
 
 While a ready step waits, the build's `status.json` records the first such
 step under `admission`. It includes the requested `jobs`, the reason
@@ -477,7 +487,7 @@ A build gets its checkout and its place on the host together, so a waiting build
 neither. The next free place goes to the first waiting build whose checkout is free: a
 gate before any ordinary build, then arrival order within each class.
 A gate whose checkout is in use changes the order of no other build.
-At the step pool gates also pass ordinary requests, even after their
+Within a step pool gates also pass ordinary requests, even after their
 backfill window expires.
 
 Local builds of one gate can use up to `resources.concurrency` places. Once
@@ -639,7 +649,8 @@ builder can run a build now (`runs`). Its age is by the hub's times alone: a
 reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
 the sign is too old, or while it does not run builds, the peers take the
 builder as away and give it no work. An artifact claim that it has not
-submitted moves to a live builder that can serve it. A submitted one stays.
+submitted moves to a live builder that can serve it. A submitted one stays until
+its builder has been away for `waits.absent_for` (below).
 With no live builder for it, a request or a landed artifact ends as not run
 with the builders and the reason. Any builder finishes such a result if the
 one that wrote it stops. A release whose inputs only a builder that is away
@@ -654,6 +665,45 @@ destination of a request, so one passed on just before its builder goes down
 gets no answer: ask again under a new envelope id. Of a `log` or `artifact`
 request, which only reads, it keeps no document (#4858). Update all builders
 together, as one from before this rule gives no sign of life.
+
+A builder that is away for a short time, as a laptop that sleeps, keeps its builds.
+After `waits.absent_for` a peer takes over each queued and running one, without a
+person (hgl-ai#6162):
+
+- The peer must be up, take work now (no drain) and be able to run the build, by the
+  rules for a new request. The build gets the platform and CPU that it had. A
+  build whose ask names a host, a checkout or the artifact of a build stays, as does
+  one that a worker asked of the builder beside it by naming no platform. So does a
+  release until a peer knows its packages and has them all, and one that has chosen its
+  packages already. They wait for their builder, or for `override end` ([Past a stall](#past-a-stall)).
+- It keeps its ID and what was asked, and starts from the beginning. `moved` in its
+  record has each former builder and the time. Whoever waits for the build
+  gets one result, from the new builder.
+- If the former attempt had chosen the commit of main to compare with, the new one uses
+  the same commit and recipe (`resolved`), wherever main is by then. If it cannot, the
+  build ends as not run with the reason. A peer takes the build only if it can do what
+  that recipe needs. Without a copy of that recipe it leaves the build where it is.
+- The built-in checks are no part of that. Each host has its own choice of the program
+  ([The rules of main](#the-rules-of-main)), so a build that moved is judged by that of its
+  new builder.
+- One write at the revision that the peer read decides. Of two peers one gets the
+  build. The peer looks at the sign right before it. A builder that is back by that look,
+  or that writes the record before the peer does, keeps its build. A sign between the
+  look and the write is too late: the builder then stops its attempt.
+- After that write each write of the former builder fails, so its late result is not
+  told. Once it is back it stops its attempt, frees the checkout and drops the files.
+- What the lander cancelled meanwhile, and a build of a task that has ended, ends as
+  not run on the peer.
+- A pass or a failure that the builder saved and did not tell before it went away waits
+  for it. The lander takes a result only from the builder that made it. That a build did
+  not run is told by the peer.
+- A builder that never gave a sign, or whose sign holds, loses nothing. One that was
+  told to stop renews its withdrawn sign while its last builds run, also at once when the
+  waits change. That sign says for how long they are its own (`keeps_secs`, as long as
+  `waits.alive_for`).
+- The new build of a `fresh` that was saved and not submitted waits for its builder.
+- Update all builders together: one from before this rule does not know that a build it
+  had can be another's when it comes back.
 
 The sign was at `doc.builder.alive.<host>` before, which is now the kit's
 `alive.v1` (#4020). A builder deletes its own old sign there at its start. Update
@@ -986,9 +1036,13 @@ another build has it, this one goes on without a seed, or keeps no candidate. A 
 `gate`, `ready`, `artifact` or `release` build on the unmodified landed recipe publishes
 its cache as a candidate; the next build whose fetched `main` first-parent history holds
 that tree promotes it to the lane's seed (#5707). Each seed lives sealed read-only under
-`<root>/cxx-store/entry-<nonce>/cache`, outside every job and checkout, and `cap` grants
+`<work_root>/.builder/cxx-store/entry-<nonce>/cache`, outside every job and checkout, and `cap` grants
 later steps read-only access to that directory alone (`--readable`, never `--writable`,
-under Landlock on Linux and Seatbelt on macOS).
+under Landlock on Linux and Seatbelt on macOS). `<work_root>` is tree's. A build's cache
+gets there by a rename, which cannot cross a mount, so the store is not in the builder's
+own root (#6257). A link in place of `.builder` or `cxx-store` there is not followed: such a
+builder saves no cache. Where the cache of such a build cannot be saved, its summary and
+`build status` say `C++ cache not saved: <reason>`.
 
 Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
 reach, run no server that starts programs for a client it does not
@@ -1057,6 +1111,8 @@ recipe activation and `override recipe` on a per-host installation.
 
 - `override end ID` ends a pending build as not run. That is also one that no job runs
   any more, since its last write failed or a start could not settle it.
+- The builds of a builder that is away move to a peer after `waits.absent_for`, where one
+  can run them ([Placement](#placement)). The next way is for those that cannot wait or move.
 - Any other builder ends a build of one that will not come back: one that is retired
   (`override retire HOST`) or, with one hub identity for each builder, one that is
   no longer in the host file. Its sign of life must be too old. For a removed one name

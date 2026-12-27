@@ -30,7 +30,15 @@ fn finished(p: &Player) -> Vec<Value> {
     // The second version keeps copies of the first one's runs: take each run once.
     let copied: Vec<Value> = first.iter().map(|e| e.value["id"].clone()).collect();
     let (mut second, _) = p.contracts.examples(RECORD).unwrap();
-    second.retain(|e| !copied.contains(&e.value["id"]));
+    // Only finished examples belong here. Restart recovers a running row
+    // without a saved result as another not-run.
+    second.retain(|e| {
+        !copied.contains(&e.value["id"])
+            && matches!(
+                e.value["status"].as_str(),
+                Some("pass" | "fail" | "stopped")
+            )
+    });
     assert!(!second.is_empty());
     // The first version has control seats only: a direct ask and two builds.
     let first = first.into_iter().filter(|e| {
@@ -110,6 +118,26 @@ fn check_answer(p: &Player, r: &Value, started: bool) {
         assert_eq!(starts[0].body["build"], r["build"]);
         assert_eq!(json!(starts[0].env.about.as_ref().unwrap().ask), ask);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_ends_an_interrupted_fetch_only_once() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let h = p.connect("tester");
+    let run = fixture(&p, RECORD, "fetching.json");
+    save(h.as_ref(), &run).await;
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let w = worker(dir.path());
+        w.start(h.clone()).await.unwrap();
+        w.shutdown().await;
+    }
+    let name = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
+    let ended = h.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(ended["status"], "not-run");
+    assert!(ended.get("fetching").is_none());
+    assert_eq!(events(&p, "evt.tester.not_run").len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -186,6 +186,10 @@ mod tests {
 
     /// The run `id` of a gate build that was asked for at `time`, with that build's record.
     async fn run(p: &Player, id: &str, build: &str, time: &str) -> Value {
+        run_unit(p, id, build, time, "builder").await
+    }
+
+    async fn run_unit(p: &Player, id: &str, build: &str, time: &str, unit: &str) -> Value {
         let example = |contract: &str, name: &str| {
             let (ok, _) = p.contracts.examples(contract).unwrap();
             let found = ok.into_iter().find(|e| e.file.ends_with(name));
@@ -193,6 +197,7 @@ mod tests {
         };
         let mut built = example("evt.builder.built.v1", "gate-task.json");
         built["body"]["id"] = build.into();
+        built["body"]["unit"] = unit.into();
         built["body"]["platform"] = std::env::consts::OS.into();
         built["body"]["arch"] = std::env::consts::ARCH.into();
         let mut doc = built["body"].clone();
@@ -206,18 +211,63 @@ mod tests {
         plan::event(p.connect("tester").as_ref(), "test-a", id, &m, &m.body).unwrap()
     }
 
+    /// Hold each of thirteen synthetic runs at its first scheduling
+    /// decision so no place can be reused before all units arrive.
     #[tokio::test(start_paused = true)]
-    async fn recovery_queues_the_gate_when_its_reused_run_was_replaced() -> Result<()> {
+    async fn thirteen_units_of_one_task_can_fill_the_available_places() -> Result<()> {
         let e = Examples::new();
-        let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+        for slots in [1usize, 2, 13] {
+            let p = Player::new(&e.roots()).unwrap();
+            let h = p.connect("tester");
+            let dir = tempfile::tempdir()?;
+            let cfg = json!({"host":"test-a","root":dir.path(),"resources":{"slots":slots}});
+            let w = Worker::new(Lane::new(serde_json::from_value(cfg)?)?);
+            let mut held = Vec::new();
+            let mut started = 0;
+            for n in 0..13 {
+                let id = format!("20261219-101502-{n:06}");
+                let build = format!("20261219-090500-{n:06}");
+                let unit = format!("unit-{n}");
+                let run = run_unit(&p, &id, &build, "20261219T090000Z", &unit).await;
+                assert_eq!(task(&run), Some(json!({"repo":"demo","issue":12})));
+                h.doc_create(&key(&id), run).await?;
+                // First write records the fingerprint. The next says either
+                // running or queued with a reason. No program is launched.
+                let point = format!("wrote:{}", key(&id));
+                p.hub.gate(&point).open();
+                let decision = p.hub.gate(&point);
+                let (worker, bus, name) = (w.clone(), h.clone(), id.clone());
+                let mut job = Box::pin(async move {
+                    let cancel = Cancel::default();
+                    let begun = AtomicBool::new(false);
+                    worker.run_job(bus, &name, &cancel, &begun).await
+                });
+                tokio::select! {
+                    result = &mut job => panic!("ended before admission: {result:?}"),
+                    () = decision.reached() => {}
+                }
+                held.push(job);
+                let row = get(h.as_ref(), &id).await?.value;
+                if row["status"] == "running" {
+                    started += 1;
+                } else {
+                    assert_eq!(row["status"], "queued");
+                    assert!(field(&row, "reason")?.starts_with("waits for a free place"));
+                }
+            }
+            assert_eq!(started, slots);
+            assert_eq!(w.line.borrow().counts(), (slots, 13 - slots));
+        }
+        Ok(())
+    }
+
+    async fn withheld_gate(p: &Player, w: &Worker) -> Result<(Value, String)> {
         let h = p.connect("tester");
-        let dir = tempfile::tempdir()?;
-        let w = worker(dir.path());
         let build = "20261219-090500-aaaaaa";
         let ready = "20261219-090500-bbbbbb";
         let leader = "20261219-101502-bbbbbb";
-        let mut gate = run(&p, OLD, build, "20261219T090000Z").await;
-        let mut source = run(&p, leader, ready, "20261219T090000Z").await;
+        let mut gate = run(p, OLD, build, "20261219T090000Z").await;
+        let mut source = run(p, leader, ready, "20261219T090000Z").await;
         let builder = p.connect("builder");
         let name = format!("{}{build}", lane::BUILDS);
         let mut gate_build = builder.doc_get(&name).await?.unwrap();
@@ -246,9 +296,99 @@ mod tests {
         .await?;
 
         let hash = crate::lane::digest(format!("{OLD}:withheld-gate").as_bytes());
-        let occupied = format!("20261219-101502-{:06x}", hash & 0xffffff);
+        Ok((gate, format!("20261219-101502-{:06x}", hash & 0xffffff)))
+    }
+
+    async fn close_and_reopen(p: &Player, w: &Worker, h: &dyn Hub, id: &str) -> Result<Value> {
+        use crate::examples::{example, message};
+
+        let t = task(&get(h, id).await?.value).unwrap();
+        let mut close = example(p, "evt.coordinator.decision.v2", "assign.json");
+        close["env"]["about"] = t.clone();
+        close["body"]["action"] = "closed".into();
+        w.handle(h, &message(&close)).await?;
+        closing::open_again(h, &t, 2).await?;
+        let ended = get(h, id).await?.value;
+        assert_eq!(ended["status"], "not-run");
+        assert_eq!(ended["closed"], true);
+        assert_eq!(ended["gone"], true);
+        Ok(ended)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gate_collision_preserves_a_binding_with_a_lost_create_reply() -> Result<()> {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir()?;
+        let w = worker(dir.path());
+        w.start(h.clone()).await?;
+        w.finish_discovery().await;
+        let place = w.enter("busy");
+        place.acquire(&Cancel::default()).await?;
+        let (gate, occupied) = withheld_gate(&p, &w).await?;
+        let run = plan::repeat(h.as_ref(), "test-a", &occupied, &gate);
+        let binding = "doc.tester.request.occupied";
+        let saved = json!({"id":occupied,"submission":run});
+        h.doc_create(binding, saved).await?;
+        let known = BTreeSet::new();
+        let cut = crate::cut::Cut::new(h.clone());
+        drop(cut.hold_create_reply(&key(&occupied)));
+        let lost = w.restore_binding(cut.as_ref(), binding, &known, None).await;
+        assert!(unreachable(&lost.unwrap_err()));
+        assert_eq!(get(h.as_ref(), &occupied).await?.value, run);
+
+        // The gate must skip the occupied ID without claiming its pending write.
+        w.recover(h.as_ref(), OLD).await?;
+        assert_eq!(get(h.as_ref(), &occupied).await?.value, run);
+        let ended = close_and_reopen(&p, &w, cut.as_ref(), &occupied).await?;
+        let resumed = w.restore_binding(h.as_ref(), binding, &known, None).await?;
+        assert_eq!(resumed, Some(()));
+        assert!(w.at_work().is_empty());
+        assert_eq!(get(h.as_ref(), &occupied).await?.value, ended);
+        drop(place);
+        w.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closure_ends_a_gate_retry_whose_create_reply_was_lost_at_startup() -> Result<()> {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir()?;
+        let (_, retry) = withheld_gate(&p, &worker(dir.path())).await?;
+        let cut = crate::cut::Cut::new(h.clone());
+        drop(cut.hold_create_reply(&key(&retry)));
+        let w = worker(dir.path());
+        w.start(cut.clone()).await?;
+        w.finish_discovery().await;
+        assert_eq!(get(h.as_ref(), &retry).await?.value["status"], "queued");
+
+        let ended = close_and_reopen(&p, &w, cut.as_ref(), &retry).await?;
+
+        // The original gate's publication marks the end of the recovery attempt.
+        let mut rows = h.doc_watch(&key(OLD)).await?;
+        assert_ne!(rows.next().await.unwrap()?.value["published"], true);
+        p.clock.advance(chrono::Duration::seconds(1));
+        assert_eq!(rows.next().await.unwrap()?.value["published"], true);
+        assert_eq!(get(h.as_ref(), &retry).await?.value, ended);
+        assert!(w.at_work().is_empty());
+        w.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_queues_the_gate_when_its_reused_run_was_replaced() -> Result<()> {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir()?;
+        let (gate, occupied) = withheld_gate(&p, &worker(dir.path())).await?;
         let successor = worker(dir.path());
-        successor.intake.lock().await.insert(occupied.clone());
+        let mut intake = Intake::starting();
+        intake.reserved.insert(occupied.clone());
+        *successor.intake.lock().await = intake;
         let err = successor.recover(h.as_ref(), OLD).await.unwrap_err();
         assert_eq!(err.to_string(), "gate retry id is reserved");
         assert!(h.doc_get(&key(&occupied)).await?.is_none());
@@ -268,9 +408,20 @@ mod tests {
         let retry = retries[0];
         assert_ne!(retry["id"], occupied);
         assert_eq!(get(h.as_ref(), &occupied).await?.value, other);
-        assert_eq!(retry["build"], build);
+        assert_eq!(retry["build"], gate["build"]);
         assert_eq!(retry["asked"], gate["asked"]);
         assert_eq!(retry["status"], "queued");
+        // Creation and replay during startup leave one dispatch and one
+        // task entry for closure, even though the initial scan missed it.
+        {
+            let intake = successor.intake.lock().await;
+            let id = field(retry, "id")?;
+            let name = task(retry).unwrap().to_string();
+            let queued = intake.starting.as_ref().unwrap();
+            assert_eq!(queued.len(), 1);
+            assert!(queued.contains(id));
+            assert!(intake.by_task.as_ref().unwrap()[&name].contains(id));
+        }
         assert!(retry["automatic_retry"].is_null());
         assert!(retry["retry_of"].is_null());
         assert!(retry["reused"].is_null());
@@ -441,7 +592,7 @@ mod tests {
             let id = "20261219-101502-bbbbbb";
             let new = run(&p, id, "20261219-090500-bbbbbb", "20261219T091000Z").await;
             let w = worker(dir.path());
-            let place = w.enter("busy", None);
+            let place = w.enter("busy");
             place.acquire(&Cancel::default()).await.unwrap();
             let leader = "20261219-101501-cccccc";
             if result {

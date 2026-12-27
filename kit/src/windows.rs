@@ -251,3 +251,42 @@ pub fn identity(file: &File) -> io::Result<(u32, u64)> {
         (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     ))
 }
+
+/// A PID may be reused before its old pool record is reaped.
+pub fn start_token(pid: u32) -> io::Result<u64> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_PARAMETER, FILETIME},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    // SAFETY: OpenProcess returns either null or an owned, non-inheritable handle.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        return Err(
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                io::ErrorKind::NotFound.into()
+            } else {
+                error
+            },
+        );
+    }
+    // SAFETY: the non-null handle is ours, and all output buffers are writable.
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let [mut start, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: process remains open throughout the query.
+    if unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &mut start,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
+}

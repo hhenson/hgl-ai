@@ -43,7 +43,7 @@ pub(crate) fn read_status<T: serde::de::DeserializeOwned>(
 }
 
 pub const MAX: u64 = 64 << 10;
-pub(crate) fn byte_range(bytes: Option<&str>, len: u64) -> Result<Range<u64>, String> {
+pub(crate) fn byte_range(bytes: Option<&str>, len: u64, limit: u64) -> Result<Range<u64>, String> {
     let (start, end) = if let Some(r) = bytes {
         let (a, b) = r.split_once('-').ok_or("--bytes START-END")?;
         let a: u64 = a.parse().map_err(|_| "--bytes START-END")?;
@@ -52,17 +52,18 @@ pub(crate) fn byte_range(bytes: Option<&str>, len: u64) -> Result<Range<u64>, St
     } else {
         (len.saturating_sub(MAX), len)
     };
-    Ok(start..end.min(start.saturating_add(MAX)))
+    Ok(start..end.min(start.saturating_add(limit)))
 }
 
 pub(crate) fn reply(
     mut file: std::fs::File,
     bytes: Option<&str>,
     mode: Option<u32>,
+    limit: u64,
 ) -> anyhow::Result<serde_json::Value> {
     let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file(), "not a file");
-    let range = byte_range(bytes, meta.len()).map_err(anyhow::Error::msg)?;
+    let range = byte_range(bytes, meta.len(), limit).map_err(anyhow::Error::msg)?;
     file.seek(SeekFrom::Start(range.start))?;
     let mut data = vec![0; (range.end - range.start) as usize];
     file.read_exact(&mut data)?;
