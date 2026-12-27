@@ -33,18 +33,18 @@ reading the file. A group with no proven member blocks checkout until
 it empties. A child that hides on purpose, with the lock closed and a session of
 its own, is not found on macOS. Linux keeps the plain run ID in the lock for
 bridge, and there the control group of the run alone decides (hgl-ai#6097).
-Cap writes its slice to `.run.slice` before it starts the command
-(`--slice-record`, units/cap/README.md). The checkout is held while a process is
-in that slice, whatever became of its lock, environment or parent, and free once
-the slice is empty or gone, or where the record is still the empty one that roles
-leaves for cap to replace. No process outside it
-holds a checkout. The lock tells one thing more: while cap itself has it, the
-command can still start, so an empty slice is not free yet. A slice that cannot be
-read is `in-use`, with the reason. A run that outlived its role gets TERM, and
-after `run_grace` its whole slice gets KILL. A run ID in
-the lock without any record is of a version from before the records. Such a run
-gets no signal, and its checkout is `in-use` while a process with that ID in its
-environment can be read.
+Cap writes its slice to `.run.ID.slice`, ID being the run's, before it starts the
+command (`--slice-record`, units/cap/README.md). The checkout is held while a
+process is in that slice, whatever became of its lock, environment or parent, and
+free once the slice is empty or gone, or where the record is still the empty one
+that roles leaves for cap to replace. No process outside it holds a checkout. The
+lock tells one thing more: while cap itself has it, the command can still start, so
+an empty slice is not free yet. A slice that cannot be read is `in-use`, with the
+reason. A run that outlived its role gets TERM, and after `run_grace` its whole
+slice gets KILL. A run ID in the lock without a record of that ID is of a version
+from before the records, also after a roll back. Such a run gets no signal, and its
+checkout is `in-use` while a process with that ID in its environment can be read,
+or while that look fails for another reason than that a process ended or refuses it.
 If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout and the session directory from

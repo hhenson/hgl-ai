@@ -5,11 +5,13 @@
 //! until the last holder exits or closes it. Before tree or git touches the checkout,
 //! the claimant also checks for children that closed their copy: on Linux by the control
 //! group of the run (`slice.rs`), on macOS by its process groups.
+// Of the process groups Linux has only the tests.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
 use crate::{
     Env,
     limits::{Limits, RUN_GRACE, RUN_KILL_WAIT, RUN_POLL_MS},
 };
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,20 +30,17 @@ mod slice;
 
 /// Names the run in its environment, which bridge looks for (Linux).
 const RUN_ENV: &str = "HGL_AI_RUN";
-/// Where the control groups are, for the tests alone: the program has no such setting.
-#[cfg(all(target_os = "linux", feature = "integration"))]
-const CGROUPS_ENV: &str = "HGL_AI_TEST_CGROUPS";
 
 pub struct RunLock {
     path: PathBuf,
     env: Env,
 }
 
-/// The lock, held by this role: no process of an earlier run is left.
-pub struct Idle(File, PathBuf);
+/// The lock, held by this role: no process of an earlier run is left. With its path and the
+/// ID of the run that gets it.
+pub struct Idle(File, PathBuf, String);
 
 /// One process. Its number alone can be another one's by the time it is signalled.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Proc {
     pid: i32,
@@ -55,14 +54,12 @@ struct Proc {
 type Found = BTreeMap<Proc, imp::Bound>;
 
 /// A live process of a group, and the token of the process that started it.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 struct Member {
     proc: Proc,
     parent: u64,
 }
 
 /// One look at a group.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 struct Now {
     live: Vec<Member>,
     /// Those that were in the group before the first of `live` was looked up, and still were
@@ -76,11 +73,9 @@ struct Now {
 /// The launch groups and groups that holders were seen in, each with the processes known
 /// to be of the run. A child that closed the lock is found by its group alone where there
 /// is no `/proc`, also once the holder is gone.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Groups(BTreeMap<i32, BTreeSet<Proc>>);
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 impl Groups {
     fn hold(&mut self, group: i32, holder: Option<Proc>) {
         self.0.entry(group).or_default().extend(holder);
@@ -121,7 +116,6 @@ impl Groups {
 }
 
 /// The groups of a run that could not be ended, for the next try.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Serialize, Deserialize)]
 struct Kept {
     /// Numbers and tokens hold for one boot.
@@ -141,27 +135,20 @@ impl RunLock {
             env: env.clone(),
         })
     }
-}
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
-impl RunLock {
     fn kept(&self) -> PathBuf {
         self.path.with_extension("groups")
     }
 
     fn load(&self) -> Result<Groups> {
         let text = match std::fs::read(self.kept()) {
-            Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Groups::default()),
-            Err(e) => return Err(e).context("the process groups of an earlier run"),
+            text => text.context("the process groups of an earlier run")?,
         };
         let kept: Kept =
             serde_json::from_slice(&text).context("the process groups of an earlier run")?;
-        Ok(if kept.boot == boot()? {
-            kept.groups
-        } else {
-            Groups::default()
-        })
+        let now = kept.boot == boot()?;
+        Ok(Some(kept.groups).filter(|_| now).unwrap_or_default())
     }
 
     fn keep(&self, groups: &Groups) -> Result<()> {
@@ -172,10 +159,8 @@ impl RunLock {
                 _ => Ok(()),
             };
         }
-        let kept = Kept {
-            boot: boot()?,
-            groups: groups.clone(),
-        };
+        let (boot, groups) = (boot()?, groups.clone());
+        let kept = Kept { boot, groups };
         let mut tmp =
             tempfile::NamedTempFile::new_in(file.parent().context("no state directory")?)?;
         tmp.write_all(&serde_json::to_vec(&kept)?)?;
@@ -186,82 +171,77 @@ impl RunLock {
 
 #[cfg(target_os = "linux")]
 impl RunLock {
-    fn record(&self) -> PathBuf {
-        self.path.with_extension("slice")
-    }
-
-    /// Take the lock, ending what is left of an earlier run. `in-use`, with the reason below
-    /// it, where a process survives or that cannot be told: nothing may read or commit the
-    /// tree then.
+    /// Take the lock, ending what is left of an earlier run. `in-use`, and below it why, where
+    /// a process survives or that cannot be told: nothing may read or commit the tree then.
     pub async fn settle(&self) -> Result<Idle> {
-        let mut file = crate::turn::open_lock(&self.path)?;
+        let file = crate::turn::open_lock(&self.path)?;
         self.end(&file).await.context("in-use")?;
-        // Before the next launch, whose cap writes its own.
-        match std::fs::remove_file(self.record()) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+        if let Some(run) = named(&file)? {
+            let _ = std::fs::remove_file(record(&self.path, &run));
         }
-        file.set_len(0)?;
-        file.rewind()?;
-        Ok(Idle(file, self.path.clone()))
+        Idle::new(file, &self.path)
     }
 
-    fn cgroups(&self) -> PathBuf {
-        #[cfg(feature = "integration")]
-        if let Some(root) = self.env.get(std::ffi::OsStr::new(CGROUPS_ENV)) {
-            return root.into();
-        }
-        "/sys/fs/cgroup".into()
-    }
-
-    /// The slice of an earlier run, while a process is in it or cap can still start one.
-    fn left(&self, file: &File) -> Result<Option<slice::Slice>> {
-        // Cap has the lock until it ends, and starts nothing after that. So this look comes
-        // first: a slice that is empty then stays empty.
-        let ended = taken(file)?;
-        let slice = slice::Slice::read(&self.record(), self.cgroups())?;
-        if slice.is_none() {
-            // A launch writes the record before the run ID. So an ID alone is of a program
-            // from before the records, whose run no slice names (hgl-ai#6097).
-            let mut run = [0; 64];
-            let n = std::os::unix::fs::FileExt::read_at(file, &mut run, 0)?;
-            if n > 0 && carried(&run[..n])? {
-                bail!("a run that an earlier version started has not ended");
-            }
-        }
-        let slice = slice.unwrap_or_else(|| slice::Slice::none(self.cgroups()));
-        Ok((slice.populated()? || !ended).then_some(slice))
+    /// The control group of the run that the lock names, if a process is in it.
+    fn group(&self, file: &File) -> Result<Option<PathBuf>> {
+        // For the tests alone: the program is built without the feature.
+        let test = cfg!(feature = "integration").then_some("HGL_AI_TEST_CGROUPS");
+        let root = test.and_then(|key| self.env.get(std::ffi::OsStr::new(key)));
+        let root = root.map_or_else(|| "/sys/fs/cgroup".into(), PathBuf::from);
+        let of = |run: String| slice::populated(&record(&self.path, &run), &root, &run);
+        named(file)?.map_or(Ok(None), of)
     }
 
     async fn end(&self, file: &File) -> Result<()> {
-        for (kill, wait) in [(false, RUN_GRACE), (true, RUN_KILL_WAIT)] {
-            if self.left(file)?.is_none() {
+        let limits = Limits::read(&self.env);
+        let poll = Duration::from_millis(limits.count(&RUN_POLL_MS));
+        let mut until = Instant::now() + limits.get(&RUN_GRACE);
+        let (mut sent, mut kill) = (false, false);
+        loop {
+            // Cap has the lock until it ends, and can start its command until then. So this
+            // look comes first: a group that is empty then stays empty.
+            let ended = taken(file)?;
+            let group = self.group(file)?;
+            if ended && group.is_none() {
                 return Ok(());
             }
-            let limits = Limits::read(&self.env);
-            let shown = limits.shown(&wait);
-            tracing::warn!(kill, "ending a run that outlived its role; {shown}");
-            let poll = Duration::from_millis(limits.count(&RUN_POLL_MS));
-            let until = Instant::now() + limits.get(&wait);
-            let mut sent = false;
-            while let Some(slice) = self.left(file)? {
-                // What the run starts to clean up after TERM may finish.
-                if kill || !sent {
-                    sent = slice.populated()?;
-                    slice.signal(kill)?;
-                }
-                if Instant::now() >= until {
-                    break;
-                }
-                sleep(poll).await;
+            if Instant::now() >= until {
+                let what = group.map_or("the cap", |_| "a process");
+                ensure!(!kill, "{what} of an earlier run survives");
+                kill = true;
+                until = Instant::now() + limits.get(&RUN_KILL_WAIT);
+                continue;
             }
-        }
-        match self.left(file)? {
-            Some(slice) if slice.populated()? => bail!("a process of an earlier run survives"),
-            Some(_) => bail!("the cap of an earlier run has not ended"),
-            None => Ok(()),
+            if let Some(group) = group {
+                if kill {
+                    // Where this fails, the next look finds the group populated.
+                    let _ = std::fs::write(group.join("cgroup.kill"), "1");
+                } else if !sent {
+                    // What the run starts to clean up after TERM may finish.
+                    sent = true;
+                    let shown = limits.shown(&RUN_GRACE);
+                    tracing::warn!("ending a run that outlived its role; {shown}");
+                    slice::term(&group);
+                }
+            }
+            sleep(poll).await;
         }
     }
+}
+
+/// The run that the lock names.
+fn named(file: &File) -> Result<Option<String>> {
+    let mut run = [0; 64];
+    let n = std::os::unix::fs::FileExt::read_at(file, &mut run, 0)?;
+    let run = std::str::from_utf8(&run[..n])?;
+    ensure!(run.bytes().all(|b| b.is_ascii_alphanumeric()), "no run ID");
+    Ok((n > 0).then(|| run.into()))
+}
+
+/// Of this run alone: an earlier version can leave the record of another one there.
+#[cfg(target_os = "linux")]
+fn record(lock: &std::path::Path, run: &str) -> PathBuf {
+    lock.with_extension(format!("{run}.slice"))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -276,14 +256,13 @@ impl RunLock {
         &self,
         members: impl Fn(&std::path::Path, &File, Option<&str>, &mut Groups) -> Result<Found>,
     ) -> Result<Idle> {
-        let mut file = crate::turn::open_lock(&self.path)?;
+        let file = crate::turn::open_lock(&self.path)?;
         #[cfg(target_os = "macos")]
         let _guard = registration::guard(&self.path)?;
         let mut groups = self.load()?;
         let mut saved = groups.clone();
-        let mut marker = String::new();
-        std::io::Read::read_to_string(&mut std::io::Read::take(&file, 64), &mut marker)?;
-        let run = (!marker.is_empty()).then_some(marker.as_str());
+        let run = named(&file)?;
+        let run = run.as_deref();
         // The processes left that may be signalled, or none once this role has the lock. A
         // lock that is held with no holder found is never taken for free.
         let mut left = || -> Result<Option<Found>> {
@@ -305,7 +284,7 @@ impl RunLock {
                 && !groups.0.is_empty()
                 && groups.0.values().all(BTreeSet::is_empty)
             {
-                bail!("in-use");
+                anyhow::bail!("in-use");
             }
             let some = !found.is_empty() || !groups.0.is_empty();
             Ok((!taken || some).then_some(found))
@@ -345,38 +324,36 @@ impl RunLock {
                 }
             }
         }
-        if left()?.is_some() {
-            bail!("in-use");
-        }
+        ensure!(left()?.is_none(), "in-use");
         self.keep(&Groups::default())?;
-        file.set_len(0)?;
-        file.rewind()?;
-        Ok(Idle(file, self.path.clone()))
+        Idle::new(file, &self.path)
     }
 }
 
 impl Idle {
-    /// Where cap has to write the slice of the run before it starts the command. Cap takes no
-    /// link on the way.
+    fn new(mut file: File, path: &std::path::Path) -> Result<Self> {
+        file.set_len(0)?;
+        file.rewind()?;
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        Ok(Self(file, path.into(), run))
+    }
+
+    /// The file where cap has to write the slice of the run before it starts the command.
+    /// Until then it is empty: no command was started. Cap takes no link on the way.
     #[cfg(target_os = "linux")]
     pub fn slice_record(&self) -> Result<PathBuf> {
-        let dir = self.1.parent().context("no state directory")?;
-        let name = self.1.with_extension("slice");
-        Ok(dir
-            .canonicalize()?
-            .join(name.file_name().context("no name")?))
+        let record = record(&self.1, &self.2);
+        std::fs::write(&record, "")?;
+        Ok(record.canonicalize()?)
     }
 
     /// Hand the lock to the command's process. Drop `cmd` once it is spawned: until then
     /// this role holds the lock too.
     pub fn give(self, cmd: &mut tokio::process::Command) -> Result<()> {
-        let Self(mut file, path) = self;
-        let run = uuid::Uuid::new_v4().simple().to_string();
+        #[cfg_attr(target_os = "linux", allow(unused_variables))]
+        let Self(mut file, path, run) = self;
         #[cfg(target_os = "macos")]
         registration::prepare(&path, cmd)?;
-        // Cap replaces it. Empty, it says that no command was started.
-        #[cfg(target_os = "linux")]
-        std::fs::write(path.with_extension("slice"), "")?;
         file.write_all(run.as_bytes())?;
         cmd.env(RUN_ENV, run);
         // SAFETY: fcntl(2) is async-signal-safe, and the closure keeps the file open.
@@ -391,20 +368,6 @@ impl Idle {
         }
         Ok(())
     }
-}
-
-/// Whether a process has the ID of `run` in its environment. One that cannot be read is no
-/// evidence.
-#[cfg(target_os = "linux")]
-fn carried(run: &[u8]) -> Result<bool> {
-    let variable = [RUN_ENV.as_bytes(), b"=", run].concat();
-    for entry in std::fs::read_dir("/proc")? {
-        let env = std::fs::read(entry?.path().join("environ")).unwrap_or_default();
-        if env.split(|byte| *byte == 0).any(|v| v == variable) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn taken(file: &File) -> Result<bool> {

@@ -276,7 +276,7 @@ mod tests {
         let root = dir.path().join("cgroup");
         let env = [
             ("XDG_STATE_HOME".into(), dir.path().into()),
-            (CGROUPS_ENV.into(), root.clone().into()),
+            ("HGL_AI_TEST_CGROUPS".into(), root.clone().into()),
         ];
         let runs = RunLock::new(&env.into(), "host-a=demo=12").unwrap();
         let slice = "app-hgl_ai_cap_1_0_2.slice";
@@ -284,16 +284,24 @@ mod tests {
         std::fs::create_dir_all(&group).unwrap();
         std::fs::write(root.join("cgroup.controllers"), "").unwrap();
         std::fs::write(group.join("cgroup.kill"), "").unwrap();
-        record(&runs, slice, &format!("/{slice}"));
+        as_cap(&recorded_at(&runs), slice, &format!("/{slice}"));
+        std::fs::write(&runs.path, EARLIER).unwrap();
         (runs, group)
     }
 
     #[cfg(target_os = "linux")]
-    fn record(runs: &RunLock, slice: &str, cgroup: &str) {
+    const EARLIER: &str = "earlierrun";
+
+    #[cfg(target_os = "linux")]
+    fn recorded_at(runs: &RunLock) -> PathBuf {
+        record(&runs.path, EARLIER)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn as_cap(record: &std::path::Path, slice: &str, cgroup: &str) {
         let boot = boot().unwrap();
         let text = serde_json::json!({"slice":slice,"cgroup":cgroup,"boot_id":boot});
-        std::fs::write(runs.record(), text.to_string()).unwrap();
-        std::fs::write(&runs.path, "previous-run").unwrap();
+        std::fs::write(record, text.to_string()).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -332,10 +340,10 @@ mod tests {
         assert_eq!(ended.signal(), Some(libc::SIGTERM));
         let killed = std::fs::read_to_string(group.join("cgroup.kill")).unwrap();
         assert!(killed.starts_with('1'));
-        assert!(runs.record().exists(), "the next try needs it");
+        assert!(recorded_at(&runs).exists(), "the next try needs it");
         std::fs::write(&events, "populated 0\n").unwrap();
         runs.settle().await.unwrap();
-        assert!(!runs.record().exists());
+        assert!(!recorded_at(&runs).exists());
         assert!(std::fs::read(&runs.path).unwrap().is_empty());
         // What is in no slice of the run is nothing to it.
         assert!(outside.try_wait().unwrap().is_none());
@@ -353,7 +361,7 @@ mod tests {
         let held = runs.settle().await.err().unwrap();
         assert_eq!(held.to_string(), "in-use");
         assert!(format!("{held:#}").contains("control group"), "{held:#}");
-        assert!(runs.record().exists());
+        assert!(recorded_at(&runs).exists());
         let killed = std::fs::read(group.join("cgroup.kill")).unwrap();
         assert!(killed.is_empty(), "it was signalled");
         // Another run is not held by it.
@@ -439,8 +447,9 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
+        let record = idle.slice_record().unwrap();
         idle.give(&mut cmd).unwrap();
-        record(&runs, &slice, &format!("{}/{slice}", app.trim()));
+        as_cap(&record, &slice, &format!("{}/{slice}", app.trim()));
         let mut holder = cmd.spawn().unwrap();
         drop(cmd);
         // Open until the end, so nothing ends with its input.
@@ -451,12 +460,14 @@ mod tests {
         assert_eq!(line, "ready\n");
         holder.kill().await.unwrap();
         let file = crate::turn::open_lock(&runs.path).unwrap();
-        let left = runs.left(&file).unwrap().expect("the slice is populated");
-        assert!(left.populated().unwrap() && taken(&file).unwrap());
+        let group = runs.group(&file).unwrap().expect("the slice is populated");
+        assert!(taken(&file).unwrap());
         drop(file);
         // It ignores TERM and its input stays open, so only the KILL to its group ends it.
         let idle = guarded(runs.settle()).await.unwrap();
-        assert!(!left.populated().unwrap());
+        let events = std::fs::read_to_string(group.join("cgroup.events")).unwrap_or_default();
+        assert!(!events.contains("populated 1"), "{events}");
+        assert!(!record.exists());
         // The pipe closed with its last holder.
         assert_eq!(guarded(output.read(&mut [0])).await.unwrap(), 0);
         drop(idle);
@@ -477,6 +488,8 @@ mod tests {
         let run = uuid::Uuid::new_v4().simple().to_string();
         crate::turn::open_lock(&runs.path).unwrap();
         std::fs::write(&runs.path, &run).unwrap();
+        // From before a roll back, of a run that is over. It says nothing of this one.
+        std::fs::write(recorded_at(&runs), "").unwrap();
         // It does not have the lock.
         let mut writer = tokio::process::Command::new("setsid")
             .arg("cat")
@@ -500,10 +513,12 @@ mod tests {
         assert!(writer.wait().await.unwrap().success());
         // This version leaves a record before the ID, so the ID alone holds nothing then.
         let idle = runs.settle().await.unwrap();
+        let record = idle.slice_record().unwrap();
+        assert!(std::fs::read(&record).unwrap().is_empty());
         idle.give(&mut tokio::process::Command::new("true"))
             .unwrap();
-        assert!(std::fs::read(runs.record()).unwrap().is_empty());
         assert!(!std::fs::read(&runs.path).unwrap().is_empty());
         runs.settle().await.unwrap();
+        assert!(!record.exists());
     }
 }

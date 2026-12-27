@@ -447,6 +447,7 @@ fn the_next_request_says_whose_debt_a_lost_answer_left() {
 fn an_accepted_writer_that_died_gets_its_work_and_the_next_its_own() {
     for solo in [true, false] {
         let f = Fixture::new();
+        f.groups();
         let start = f.head();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let cmd = f.bound_command(&turn(FIRST, None), &listener);

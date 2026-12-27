@@ -810,11 +810,14 @@ impl Fixture {
     /// Kill the role of `j` while its run goes on, and leave that run a last edit to make
     /// when it is told to end.
     fn orphan(&self, j: &Value) {
+        self.groups();
         self.orphaned(self.command(j));
     }
 
+    /// The same for `role`, which was made after [`Fixture::groups`]: both turns have to read
+    /// the same groups.
     fn orphaned(&self, mut role: Command) {
-        self.groups();
+        assert_eq!(role.get_program(), self.role());
         for name in ["started", "never"] {
             self.fifo(name);
         }
