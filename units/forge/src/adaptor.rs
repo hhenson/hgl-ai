@@ -383,6 +383,8 @@ impl Receiver {
                     decisions::DECIDED,
                     decisions::ANSWER,
                     receipts::SUBJECT,
+                    receipts::BLOCKED,
+                    receipts::DONE,
                 ])
                 .ways(&["read"])
                 .start(read::Reader(ingress.clone()))
