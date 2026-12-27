@@ -122,6 +122,7 @@ struct Protection {
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct Gate {
     head: Deadline,
+    total: u64,
     minimum: u64,
     alone: u64,
 }
@@ -206,6 +207,7 @@ impl State {
         let priority = gate.then(|| {
             let mut gate = Gate {
                 head,
+                total: rules.total,
                 minimum: u64::MAX,
                 alone: u64::MAX,
             };
@@ -690,9 +692,10 @@ impl Host {
         now: Duration,
         gate: bool,
     ) -> std::io::Result<(Capacity, u64, Peers)> {
-        let mut pool = self.rules().total;
+        // Count charges before applying either generation's pool limit.
+        let mut pool = u64::MAX;
         let mut running: Vec<_> = state.running.values().cloned().collect();
-        let peers = match &self.ledger {
+        let mut peers = match &self.ledger {
             Some(ledger) => ledger.peers(&mut running, since, now, gate)?,
             None => Peers::default(),
         };
@@ -722,8 +725,6 @@ impl Host {
             }
         }
         #[cfg(target_os = "macos")]
-        let mut peers = peers;
-        #[cfg(target_os = "macos")]
         if let Some(records) = &self.records {
             let profiles = running
                 .iter()
@@ -748,7 +749,17 @@ impl Host {
                 }
             }
         }
-        Ok((free, pool, peers))
+        let charged = u64::MAX - pool;
+        peers.runnable_gate = peers.gates.iter().any(|gate| {
+            let left = gate.total.saturating_sub(charged);
+            let request = if charged == 0 {
+                gate.alone
+            } else {
+                gate.minimum
+            };
+            request <= left && (self.session || request <= free.bytes)
+        });
+        Ok((free, self.rules().total.saturating_sub(charged), peers))
     }
 
     /// Whether a waiting build must look again on its own: another process's release
@@ -1237,14 +1248,7 @@ impl Client {
         let available = (!self.host.session).then_some(free.bytes);
         free.bytes = free.bytes.min(left);
         let peer_ahead = if need.small {
-            peers.gates.iter().any(|gate| {
-                let request = if left >= total {
-                    gate.alone
-                } else {
-                    gate.minimum
-                };
-                request <= free.bytes
-            })
+            peers.runnable_gate
         } else {
             peers.blocked
         };
@@ -1579,6 +1583,7 @@ fn details(path: &std::path::Path) -> std::path::PathBuf {
 struct Peers {
     blocked: bool,
     gates: Vec<Gate>,
+    runnable_gate: bool,
     paused: bool,
     #[cfg(target_os = "macos")]
     unmapped_full_hold: bool,
@@ -2501,12 +2506,12 @@ mod tests {
 
     #[test]
     fn small_retries_compare_the_gates_exclusive_request_here_and_on_a_peer() {
-        for peer in [false, true] {
+        for (peer, other_pool) in [(false, 32), (true, 32), (true, 29)] {
             for available in [29, 30] {
                 let dir = tempfile::tempdir().unwrap();
-                let pool = || {
+                let pool = |gib: u64| {
                     Host::with_ledger(
-                        32 << 30,
+                        gib << 30,
                         move || {
                             Ok(Capacity {
                                 bytes: available << 30,
@@ -2516,8 +2521,9 @@ mod tests {
                         Some(Ledger::open(dir.path()).unwrap()),
                     )
                 };
-                let a = pool();
-                let b = pool();
+                let mut a = pool(32);
+                let mut b = pool(other_pool);
+                let clocks = [a.script_clock(), b.script_clock()];
                 measured(&a, 30, 8);
                 let gate = a.build().for_gate(true).client(|| {});
                 let ordinary_host = if peer { &b } else { &a };
@@ -2525,13 +2531,18 @@ mod tests {
                 let work = step("memory_per_job_mib=1024");
                 let held = ordinary.take(2 << 30, false).unwrap();
                 assert!(gate.admit_ready(0, "demo", &work).unwrap().is_none());
+                clocks.iter().for_each(|at| at(121));
                 drop(held);
                 let mut passed =
                     crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
                 (passed.peak_bytes, passed.jobs) = (Some(1 << 30), Some(8));
                 ordinary_host.record("small", "run", &passed);
                 let small = ordinary.admit_ready(0, "small", &step("")).unwrap();
-                assert_eq!(small.is_some(), available == 29);
+                assert_eq!(
+                    small.is_some(),
+                    available == 29,
+                    "peer={peer}, pool={other_pool}, available={available}"
+                );
                 if available == 30 {
                     assert_eq!(
                         gate.admit_ready(0, "demo", &work)
