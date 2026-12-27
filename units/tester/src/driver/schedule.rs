@@ -300,12 +300,11 @@ impl<'a> Schedule<'a> {
         }
     }
 
-    // A request can outlive its eligibility when a sibling backfills.
-    // Keeping it in the pool would block every later build as soon as it
-    // fits (or ages out), even though choose cannot dispatch it.
-    fn withdraw_blocked(&self, client: &Client, index: usize, full: bool) {
+    // A backfilled sibling makes queued steps in its group ineligible.
+    // Leaving them queued would let them block other runs while they cannot dispatch.
+    fn withdraw_blocked(&self, client: &Client, index: usize) {
         let group = self.slots[index].group();
-        client.withdraw(|i| full || self.slots[i].group() == group);
+        client.withdraw(|i| self.slots[i].group() == group);
     }
 
     fn choose(
@@ -319,7 +318,7 @@ impl<'a> Schedule<'a> {
     ) -> Result<Dispatch, Idle> {
         self.summary.waiting_jobs.clear();
         self.summary.held_jobs.clear();
-        if self.unreachable || running >= width {
+        if self.unreachable || (admission.is_none() && running >= width) {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
         // Snapshot the live failure policy once so readiness, barriers, and preparation
@@ -386,10 +385,9 @@ impl<'a> Schedule<'a> {
                 Ok(Some(permit)) => {
                     let group = self.slots[i].group();
                     self.summary.waiting_jobs.retain(|name, _| {
-                        running + 1 < width
-                            && self.slots[..i]
-                                .iter()
-                                .any(|s| s.step.name == *name && s.group() != group)
+                        self.slots[..i]
+                            .iter()
+                            .any(|s| s.step.name == *name && s.group() != group)
                     });
                     if self.summary.waiting_jobs.is_empty() {
                         self.summary.held_jobs.clear();
@@ -424,8 +422,7 @@ impl<'a> Schedule<'a> {
                     return Err(Idle::Retry);
                 }
             }
-            // Width one preserves recipe order even when the host is full.
-            if width == 1 || !step.parallel_safe {
+            if !step.parallel_safe {
                 break;
             }
         }
@@ -636,7 +633,6 @@ pub(super) fn run(
             let policy = ctx.opts.admission.as_ref();
             policy.map_or_else(Default::default, |a| a.host.poll())
         };
-        let width = admission.map_or(width, |(policy, _)| policy.width());
         let mut running = 0;
         loop {
             let (work, event) = match rx.try_recv() {
@@ -695,7 +691,7 @@ pub(super) fn run(
                 continue;
             };
             if let Some((_, client)) = admission {
-                state.withdraw_blocked(client, index, running + 1 == width);
+                state.withdraw_blocked(client, index);
             }
             let step = state.slots[index].step;
             let skip = |guard: &Closing| {
@@ -722,9 +718,7 @@ pub(super) fn run(
                 continue;
             }
 
-            // A shared pool of width one also needs the coordinator's ledger
-            // wakes while its one worker runs. Width still limits dispatch.
-            if width == 1 && !shared {
+            if admission.is_none() && width == 1 {
                 drop(guard);
                 let done = ctx.execute(step, spec, st, child, || state.publish(progress));
                 state.finished(index, done, ctx, external, child);
@@ -813,6 +807,104 @@ mod tests {
             blocked: false,
             child_ranges: Vec::new(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn macos_session_steps_overlap_until_the_pool_is_full() {
+        use crate::build::Platform;
+        use crate::driver::admission::Host;
+
+        let recipe = crate::driver::compiler_recipe();
+        let names = [
+            "macos-runtime-plain-test",
+            "macos-sdk-plain",
+            "macos-core-cases",
+        ];
+        // Schedule the three steps after the runtime prerequisite has passed.
+        let plan: Vec<_> = recipe
+            .steps
+            .iter()
+            .filter(|step| step.applies(Platform::Macos) && names.contains(&step.name.as_str()))
+            .map(|step| (step, StepPlan::default()))
+            .collect();
+        assert!(plan.iter().map(|(step, _)| step.name.as_str()).eq(names));
+
+        let mut host = Host::new(14 << 30, 4, false);
+        host.session();
+        let tick = host.script_clock();
+        let policy = host.build();
+        let client = policy.client(|| {});
+        let admission = Some((&policy, &client));
+        let opts = Options {
+            admission: Some(policy.clone()),
+            ..Default::default()
+        };
+        let exec = Script(|_: &StepSpec, _: &std::path::Path, _: &Cancel| {
+            panic!("this test only dispatches steps")
+        });
+        let ws = Workspace {
+            src: String::new(),
+            build: String::new(),
+            tmp: String::new(),
+        };
+        let started = tokio::time::Instant::now().into_std();
+        let external = Cancel::default();
+        let child = Cancel::default();
+        let ctx = StepContext {
+            started,
+            exec: &exec,
+            ws: &ws,
+            build_stop: &external,
+            recipe: &recipe,
+            opts: &opts,
+            build_env: Vec::new(),
+            scratch_root: String::new(),
+        };
+        let summary = start(
+            &Meta::default(),
+            &exec,
+            std::path::Path::new(""),
+            BuildStatus::Running,
+        );
+        let mut state = Schedule::new(plan, HashMap::new(), summary, started);
+        let dispatch = |state: &mut Schedule<'_>, running| {
+            state.choose(&ctx, &external, &child, admission, running, 1)
+        };
+
+        let Ok(runtime) = dispatch(&mut state, 0) else {
+            panic!("runtime tests should dispatch first")
+        };
+        let Ok(sdk) = dispatch(&mut state, 1) else {
+            panic!("SDK tests should dispatch beside the runtime tests")
+        };
+        assert_eq!(
+            (runtime.st.name.as_str(), sdk.st.name.as_str()),
+            (names[0], names[1])
+        );
+        for (work, cap) in [(&runtime, 2), (&sdk, 12)] {
+            assert_eq!(work.st.jobs, Some(4));
+            assert_eq!(work.st.reserved_bytes, Some(cap << 30));
+            assert!(!work.spec.limit_slice && !work.spec.track_profile);
+        }
+        assert!(matches!(dispatch(&mut state, 2), Err(Idle::Wait)));
+        assert_eq!(state.summary.waiting_jobs.get(names[2]), Some(&4));
+
+        tick(7);
+        state.finished(
+            sdk.index,
+            completion(names[1], StepStatus::Pass),
+            &ctx,
+            &external,
+            &child,
+        );
+        drop(sdk.permit);
+        let Ok(core) = dispatch(&mut state, 1) else {
+            panic!("core checks should dispatch after the SDK releases memory")
+        };
+        assert_eq!(core.st.name, names[2]);
+        assert_eq!(core.st.jobs, Some(4));
+        assert_eq!(core.st.reserved_bytes, Some(8 << 30));
+        assert_eq!(core.st.admission_wait_ms, Some(7_000));
     }
 
     #[tokio::test(start_paused = true)]

@@ -1662,7 +1662,6 @@ fn a_limit_on_a_profiled_step_spares_its_sibling_and_a_gate_failure_stops_it() {
 fn profiled_steps_overlap_without_slices_and_keep_their_caps() {
     use super::admission::Host;
     let mut host = Host::new(8 << 30, 12, false);
-    assert_eq!(host.build().width(), 1);
     std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
     let mut build = pooled_build(
         &host,
