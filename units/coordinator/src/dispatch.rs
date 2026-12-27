@@ -199,6 +199,9 @@ struct Row {
     // EVT place. The wake then tries it again (wake.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     awaits: Option<u64>,
+    // The refused step whose completion owes this wait another wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal: Option<String>,
     // What usage held back when the task was last refused. Its reset then
     // tries the task again (allowance.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +216,9 @@ struct Row {
     // The operator's last step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stepped: Option<step::Stepped>,
+    // More than one request may still be waiting for its kit record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused_binds: BTreeMap<String, String>,
     // The last open bind that a step's `--over` made void (#4435).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voided: Option<Box<step::Voided>>,
@@ -333,10 +339,12 @@ impl Row {
             deferred: None,
             wants_room: false,
             awaits: None,
+            renewal: None,
             short: None,
             parked: None,
             last_note: None,
             stepped: None,
+            refused_binds: BTreeMap::new(),
             voided: None,
             one_more: Default::default(),
             unserved: Vec::new(),
@@ -551,6 +559,9 @@ impl Journal {
         };
         journal.reading = reading.clone();
         journal.loaded = loaded;
+        // A stop after saving a refusal leaves its timer or the next request
+        // to publish the wake before anything can replace the wait.
+        journal.row.renew_wait(hub).await?;
         journal
             .row
             .review
@@ -1511,7 +1522,11 @@ impl Handling<'_> {
                         // Nothing of its own tries this task again. After an
                         // operator's step it waits as it did before, and a
                         // worker that is bound has its place.
-                        if step.asked.is_none() && step.resent.is_none() {
+                        if let Some(asked) = &step.asked {
+                            let limit = self.tuning.get().escalation_bytes;
+                            let why = journal.row.bind_refusal(&asked.request, &reason, limit);
+                            journal.row.refused_binds.insert(asked.request.clone(), why);
+                        } else if step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
                         }
                         journal.row.pending = None;
@@ -2194,23 +2209,29 @@ impl Handling<'_> {
             return Ok(Handled::Done);
         }
         let landed = m.env.kind == "evt.lander.landed";
-        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
-            Ok(found) => found,
-            Err(why) => return Ok(Handled::Refused(why.into())),
-        };
-        let rules = matches!(fact, Fact::Rules);
         let names_main = landed
             || match &fact {
                 Fact::Lander(a) => matches!(a.what, crate::lander::What::Status { .. }),
                 Fact::Refusal(r) => r.main.is_some(),
                 _ => false,
             };
-        if rules || names_main {
-            let repo = if names_main {
-                self.save_main(hub, m).await?
-            } else {
-                None
+        let mut main = if names_main {
+            let Some(write) = Box::pin(routing::MainWrite::prepare(hub, m, &fact)).await? else {
+                return Ok(Handled::Refused("contradictory train landing".into()));
             };
+            Some(write)
+        } else {
+            None
+        };
+        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
+            Ok(found) => found,
+            Err(why) => return Ok(Handled::Refused(why.into())),
+        };
+        let rules = matches!(fact, Fact::Rules);
+        if rules || names_main {
+            if let Some(write) = &mut main {
+                write.save(hub).await?;
+            }
             let mut began = false;
             let mut result = Handled::Done;
             // Release the landed task's reservations first so waiting
@@ -2222,9 +2243,16 @@ impl Handling<'_> {
                 if !began && !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
-                if landed || began {
-                    Box::pin(self.route(hub, task, m.place.seq)).await?;
-                }
+            }
+            let repo = if let Some(write) = main {
+                Some(write.finish(hub).await?)
+            } else {
+                None
+            };
+            if let Some(task) = &task
+                && (landed || began)
+            {
+                Box::pin(self.route(hub, task, m.place.seq)).await?;
             }
             // One that landed or began was routed above.
             let own = task.as_ref().filter(|_| !landed && !began);

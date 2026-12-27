@@ -52,6 +52,10 @@
       "type": "string",
       "description": "v2's reason. v2 does not check it: no bound."
     },
+    "paused": {
+      "const": true,
+      "description": "Only on a queue-assign park with for=hold when tasks_in_hand is zero (#5874). A full positive limit is room. An owner-question park is independent of eligibility and never carries this flag."
+    },
     "for": {
       "type": "string",
       "enum": [
@@ -122,7 +126,7 @@
     },
     "asked": {
       "type": "object",
-      "description": "Added (hgl-ai#3682): the controller asked for this step by req.coordinator.again: one more turn for a worker, in the binding that it has. It is no `override`: nothing is overridden, and the reports count overrides. Only on an applied `assign` or `review`, which names its `worker` and its `note`; its `supersedes` is the escalation that it answers.",
+      "description": "Added (hgl-ai#3682): the controller asked for this step by req.coordinator.again: one more turn for a worker, in the binding that it has. It is no `override`: nothing is overridden, and the reports count overrides. Only on an applied `assign` or `review`, which names its `worker` and its `note`; its `supersedes` is the escalation that it answers. Require `supersedes` and omit `tier` and `note.branch` (reader check). For `assign`, `worker.role` must be `impl`. For `review`, it must match `^(review|review-[a-z][a-z0-9-]{0,30})$`.",
       "properties": {
         "request": {
           "type": "string",
@@ -131,7 +135,7 @@
         },
         "seat": {
           "$ref": "../bridge/seat-parts.v1.schema.json",
-          "description": "Who asked, by its parts: the control seat, or its topic for the task.",
+          "description": "Who asked, by its parts: the control seat, or its topic for the task. For a topic, `repo` and `issue` must match `env.about` (reader check).",
           "properties": {
             "kind": {
               "enum": [
@@ -336,6 +340,7 @@
     {
       "description": "An applied assign or sendback: it names its note and the seat it goes to, the pending row's seat.",
       "properties": {
+        "paused": {"enum": []},
         "state": {
           "const": "applied"
         },
@@ -369,6 +374,7 @@
     {
       "description": "Added (#2445): an applied assign or sendback that binds a worker. Its seat is the binding's worker, so `to` is null. The coordinator publishes it on the bind's answer and only then sends the note (coordinator card; workflows 1 and 12), so it names no note: the note's about.step names this decision, and evt.bridge.note tells of it.",
       "properties": {
+        "paused": {"enum": []},
         "state": {
           "const": "applied"
         },
@@ -405,6 +411,7 @@
     {
       "description": "Added (#2445): an applied assign or sendback to a worker that is already bound (a send-back round on findings, workflow 3): it binds nothing, names the worker (`worker`), so `to` is null, and names its note as a v2 one does, the note being published first.",
       "properties": {
+        "paused": {"enum": []},
         "state": {
           "const": "applied"
         },
@@ -438,6 +445,7 @@
     {
       "description": "An applied step of another action: it names its note where it issued one (review, signoff, landed, closed, pin, debug, write-tests, a pass to the controller seat), and none where it asks or records only.",
       "properties": {
+        "paused": {"enum": []},
         "state": {
           "const": "applied"
         },
@@ -478,6 +486,7 @@
     {
       "description": "Not acted on: no note was issued.",
       "properties": {
+        "paused": {"enum": []},
         "state": {
           "const": "not-acted"
         },
@@ -497,6 +506,7 @@
     {
       "description": "Added (hgl-ai#3682): one more turn that the controller asked for: an implementor's assign, or a reviewer's standing review again. It binds nothing, so `to` is null, and it names the worker, which is already bound, and its note, which was published first. It has neither `binding` nor `override`: the first of its branches always matches, so either of them is a second match.",
       "properties": {
+        "paused": {"enum": []},
         "state": {
           "const": "applied"
         },
@@ -538,8 +548,10 @@
       ]
     },
     {
-      "description": "Added (hgl-ai#3885): a park that states what the task waits for. It has neither `note` nor `asked`: the first of its branches always matches, so either of them is a second match.",
+      "description": "Added (hgl-ai#3885): a park that states what the task waits for. Require null `to` and reject `worker`, `binding`, `tier` and `override` (reader check). It has neither `note` nor `asked`: the first of its branches always matches, so either of them is a second match.",
       "properties": {
+        "paused": {"const": true},
+        "for": {"type": "string"},
         "action": {
           "const": "park"
         }
@@ -561,6 +573,23 @@
           "description": "Refused: nobody asks for a park by req.coordinator.again.",
           "required": [
             "asked"
+          ]
+        },
+        {
+          "description": "Refuse a pause on any other kind of park.",
+          "type": "object",
+          "required": ["paused"],
+          "oneOf": [
+            {},
+            {
+              "properties": {
+                "state": {"const": "applied"},
+                "rule": {"const": "queue-assign"},
+                "for": {"const": "hold"},
+                "to": {"type": "null"},
+                "binding": {"enum": []}
+              }
+            }
           ]
         }
       ]

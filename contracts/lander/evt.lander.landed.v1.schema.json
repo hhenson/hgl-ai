@@ -3,6 +3,62 @@
   "type": "object",
   "description": "evt.lander.landed: v2's merged event, EventMerge with MergeFact (crates/proto/src/events.rs). v2's Event repo, pr, commit (the head that landed) and task are the envelope's about. The id is v2's: merged- and SHA-256 of repo, pr and merge commit. Added: merge.previous_main, units, mark and override; one branch of oneOf for each mark. The merged head is the envelope's about.head. v2's check_merge_sha (crates/proto/src/events.rs:246) refuses 40 zeros there as for the merge commits, and a reader of this fact refuses such a message the same way: envelope.v1 checks only the 40 hex, and a body schema cannot constrain the envelope, so the check is the reader's and no example can show it.",
   "properties": {
+    "train_remaining": {
+      "type": "object",
+      "description": "Added (#6065). Only after proving the whole atomic rules push, publish one event per member in order. Each nonfinal event carries this group from the saved decision. Omit on the final member, singles, brought merges, overrides, owner and followed landings. Absence grants no deferral, even if merge_commit differs from resulting_main. Preserve the repo/PR/merge event IDs. Use the same saved plan on restart, set-aside recovery and renewal. Verify the full chain, task bindings and original EVT bound before publication. Replay identical bodies or stop on conflict. Finish older decisions in their original shape.",
+      "properties": {
+        "created": {
+          "description": "Stream creation time from the saved landing-attempt.v2 land.evidence.hub row for EVT subject evt.forge.pr. Use the same row for every suffix. A reader must verify the EVT stream identity and coverage before deferring.",
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "after": {
+          "description": "EVT place read through before the push, from that row. It precedes this event on the same stream. Defer new review and land requests only for the matching repository, task, PR and head whose task lifetime and visit span this place. Match the original queue entry when proved. Never rebind on restart, replay, replacement or a return to the same head. Only the member's own matching event closes it. This group grants no review credit and frees no slot.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "members": {
+          "description": "All and only later members in landing order. Inherit env.about.repo and merge.resulting_main. For A, B, C publish [B, C] on A and [C] on B. Before acting, verify the reporting PR, repo and head in the envelope and check the chain. PRs and merge commits are each distinct including the reporting member. Each later event must name the preceding merge_commit as previous_main. The last merge_commit equals resulting_main. Refuse contradictory suffixes.",
+          "type": "array",
+          "oneOf": [
+            {"const": [], "description": "An empty list matches both branches and is refused."},
+            {"type": "array"}
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "pr": {"type": "integer", "minimum": 1},
+              "head": {
+                "description": "The exact source commit that landed.",
+                "type": "string",
+                "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                "minLength": 40,
+                "maxLength": 40
+              },
+              "merge_commit": {
+                "description": "This member's own merge from the confirmed decision.",
+                "type": "string",
+                "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
+                "minLength": 40,
+                "maxLength": 40
+              },
+              "issue": {
+                "description": "Task as in this member's env.about. Omit exactly when the PR is the task. Prove the binding even on recovery. The mark's issues list alone cannot establish it.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "request": {
+                "description": "Original doc.lander.queue entry request when proved. Omit if unavailable on recovery. Never substitute a synthetic ID or infer from the current queue.",
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,160}$"
+              }
+            },
+            "required": ["pr", "head", "merge_commit"]
+          }
+        }
+      },
+      "required": ["created", "after", "members"]
+    },
     "merge": {
       "type": "object",
       "description": "v2's EventMerge, with previous_main added. Required: v2's Option is for events stored before the field existed, and v3's hub holds none.",
@@ -259,6 +315,7 @@
         "mark": {
           "const": "override"
         },
+        "train_remaining": {"enum": []},
         "merge": {
           "required": [
             "previous_main"
@@ -280,6 +337,7 @@
         "mark": {
           "const": "owner"
         },
+        "train_remaining": {"enum": []},
         "override": {
           "enum": [],
           "description": "Absent: the record is an override's alone."
@@ -298,7 +356,8 @@
       "properties": {
         "mark": {
           "const": "followed"
-        }
+        },
+        "train_remaining": {"enum": []}
       },
       "required": [
         "mark"

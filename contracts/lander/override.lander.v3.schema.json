@@ -17,7 +17,7 @@
       ]
     },
     "item": {
-      "description": "merge: `repo`, `pr`, `head`. drop: `repo`, `pr`, `head`, `at`, `id`. set-aside: those of `drop`, with `attempt`, `was`, `receiver` and, where it is needed, `outcome`. skip-merge: `repo`, `pr`, `id`. queue-renew: `repo`, `at`, `receiver`. skip, unskip: `id`.",
+      "description": "merge: `repo`, `pr`, `head`. drop: `repo`, `pr`, `head`, `at`, `id`. set-aside: those of `drop`, with `attempt`, `was`, `receiver` and, where it is needed, `outcome`. skip-merge: `repo`, `pr`, `id`. queue-renew: `repo`, `at`, `receiver`. skip, unskip: `id`. Omit known fields belonging only to other ways (reader check). In particular `drop` excludes `attempt`, `was`, `receiver` and `outcome`. For `set-aside`, both `was` and `receiver` must match `^[0-9a-f]{32}$` as in landing-attempt.v1.",
       "type": "object"
     }
   },

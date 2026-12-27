@@ -1,0 +1,13 @@
+{
+  "checked_at": "20261226T060500Z",
+  "rules_revision": 12,
+  "jobs": [
+    {
+      "repo": "demo",
+      "schedule": "triage",
+      "due": "20261226T060000Z",
+      "state": "off",
+      "missing_tick": true
+    }
+  ]
+}

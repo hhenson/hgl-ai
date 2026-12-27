@@ -92,6 +92,14 @@ impl Task {
     fn key(&self) -> String {
         format!("{}.{}", token(&self.repo), self.issue)
     }
+    // The key survives even when a fault lost the task's identity in the row.
+    fn from_key(key: &str) -> Option<Self> {
+        let (repo, number) = key.strip_prefix("doc.state.task.")?.split_once('.')?;
+        let repo = hgl_ai_kit::read_key_token(repo).ok()?;
+        let issue = number.parse::<u64>().ok()?;
+        (hgl_ai_kit::hub::is_repo(&repo) && issue > 0 && issue.to_string() == number)
+            .then_some(Self { repo, issue })
+    }
     fn value(&self) -> Value {
         json!({"repo":self.repo,"issue":self.issue})
     }
@@ -365,7 +373,7 @@ fn valid_turn(b: &Value) -> bool {
     // A probe has no note or trigger and emits only its end.
     if notes.is_empty() {
         if b["phase"] == "started" {
-            return repeats_close(b);
+            return repeats_close(b) || starts_ready(b);
         }
         return b["note"].is_null()
             && rows(&b["trigger"]).is_empty()
@@ -392,6 +400,23 @@ fn repeats_close(b: &Value) -> bool {
         && b["note"].is_null()
         && rows(&b["trigger"]).is_empty()
         && b["override"].is_null()
+        && b["from_turn"].is_null()
+}
+
+// The start of the turn that a `ready` override asked for. The request is its
+// cause in place of a note. Only an implementor has one: it runs no model,
+// writes nothing and takes up no debt.
+fn starts_ready(b: &Value) -> bool {
+    b["phase"] == "started"
+        && rows(&b["notes"]).is_empty()
+        && b["override"].is_string()
+        && b["seat"]["kind"] == "worker"
+        && b["seat"]["role"] == "impl"
+        && b["role"] == "implementor"
+        && b["can_write"] == false
+        && b["family"].is_null()
+        && b["note"].is_null()
+        && rows(&b["trigger"]).is_empty()
         && b["from_turn"].is_null()
 }
 
@@ -1391,7 +1416,15 @@ impl Picture {
             .or(self.last_excluded.as_ref())
             .unwrap_or(&old["folded"])
             .clone();
-        self.publish(key, withdrawn(kind, old, folded));
+        let value = if kind == "task" {
+            let Some(task) = Task::from_key(&key) else {
+                return;
+            };
+            withdrawn(kind, &task.value(), folded)
+        } else {
+            withdrawn(kind, old, folded)
+        };
+        self.publish(key, value);
     }
     // The last event of the picture, as a document names it.
     fn last(&self) -> Option<Value> {

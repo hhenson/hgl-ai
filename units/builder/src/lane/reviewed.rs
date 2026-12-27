@@ -136,7 +136,7 @@ impl Lane {
     }
 
     /// A file as it is: [`Lane::git`] cuts the end of a text.
-    fn blob(&self, src: &str, object: &str) -> Result<String> {
+    pub(super) fn blob(&self, src: &str, object: &str) -> Result<String> {
         let out = self.exec.git(src, &["cat-file", "blob", object]);
         let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
         ensure!(out.ok, "cannot read {object}");

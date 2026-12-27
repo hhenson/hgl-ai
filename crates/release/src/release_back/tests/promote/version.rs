@@ -16,11 +16,9 @@ use super::super::super::port::BoxFuture;
 #[cfg(feature = "integration-tests")]
 use super::super::super::promote::PassOutcome;
 use super::super::super::store::ReleaseStore;
-#[cfg(feature = "integration-tests")]
-use super::super::super::version::supersede;
 use super::super::super::version::{
     PublicationProof, ReleaseRun, VersionOpts, VersionOutcome, VersionPublicPort, VersionRecord,
-    publish_pass,
+    publish_pass, supersede,
 };
 #[cfg(feature = "integration-tests")]
 use super::super::run_git;
@@ -49,6 +47,12 @@ struct Run {
     visible_from: DateTime<Utc>,
 }
 
+enum TagChange {
+    Unchanged,
+    Move(String),
+    Delete,
+}
+
 /// Scripted public provider: tags, runs on a tag's ref, dispatch and verification.
 struct ScriptedVersion {
     login: Mutex<String>,
@@ -59,6 +63,7 @@ struct ScriptedVersion {
     dispatch: Mutex<Dispatch>,
     dispatches: Mutex<Vec<(String, String, String)>>,
     verified: Mutex<Vec<String>>,
+    on_proof: TagChange,
 }
 
 impl ScriptedVersion {
@@ -72,6 +77,7 @@ impl ScriptedVersion {
             dispatch: Mutex::new(Dispatch::Runs),
             dispatches: Mutex::default(),
             verified: Mutex::default(),
+            on_proof: TagChange::Unchanged,
         }
     }
 
@@ -242,6 +248,15 @@ impl VersionPublicPort for ScriptedVersion {
                     )
                     .await
                     .map_err(|_| crate::Error::LandingStopped("incomplete tap landing".into()))?;
+            }
+            match &self.on_proof {
+                TagChange::Unchanged => {}
+                TagChange::Move(to) => {
+                    self.tags.lock().unwrap().insert(tag.clone(), to.clone());
+                }
+                TagChange::Delete => {
+                    self.tags.lock().unwrap().remove(tag);
+                }
             }
             Ok(PublicationProof {
                 assets: vec![format!("hgl-ai-{version}.tar.gz at {tag}")],
@@ -414,6 +429,58 @@ async fn release_pass_honours_the_reservation_and_rechecks_the_requested_version
             .to_string()
             .contains("different bump")
     );
+}
+
+#[tokio::test]
+async fn an_unlanded_patch_remains_resumable_after_refused_supersession() {
+    use super::super::super::{port::providers_from_settings, store::MemoryReleaseStore};
+    use crate::forge::version_only::{Part, Scheme, Source, VersionConfig};
+
+    let opts = VersionOpts {
+        repo: "alpha",
+        owner: OWNER,
+        holder: "supersede-test",
+        branch: "main",
+        now: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+    };
+    let port = ScriptedVersion::new(opts.now);
+    // No fork endpoint configured. Refusal must precede the fork lease.
+    let fork = providers_from_settings(&crate::testutil::settings(), None, None).fork;
+    let store = MemoryReleaseStore::new();
+    let config = VersionConfig {
+        source: None,
+        scheme: Scheme::Semver,
+        tag: "v{version}".into(),
+        sources: vec![Source::File {
+            path: "VERSION".into(),
+        }],
+    };
+    let patch = || {
+        let tags = port.tags.lock().unwrap();
+        config
+            .next(
+                "1.2.3",
+                tags.keys().map(String::as_str),
+                opts.now.date_naive(),
+                Some(Part::Patch),
+            )
+            .unwrap()
+    };
+    let plan: VersionRecord = serde_json::from_value(serde_json::json!({
+        "name": opts.repo, "base": "a".repeat(40), "current": "1.2.3",
+        "next": patch(), "tag": "v1.2.4", "head": null, "pr": null, "landed": null,
+        "revision": 1, "created": opts.now, "merge_targets": [], "tag_intent": false, "tagged": false
+    })).unwrap();
+    let rev = store.save_version(opts.repo, &plan, 0).await.unwrap();
+    let result = supersede(&fork, &store, &port, &opts, "1.2.4").await;
+
+    // With main and tags unchanged, this number is still the next patch.
+    // The bump must find the original unfinished intent at the same revision.
+    assert_eq!(patch(), "1.2.4");
+    let saved = store.load_version(opts.repo).await.unwrap().unwrap();
+    assert_eq!(saved, (plan, rev));
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("has not landed"), "{err}");
 }
 
 #[tokio::test]
@@ -978,33 +1045,59 @@ async fn resume_publication_without_replacing_tags_or_repeating_alerts() {
         now,
     };
     let unused = LocalGitProvider::new(OWNER.into(), String::new(), BTreeMap::new());
-    for wrong in [true, false] {
+    let r = "c".repeat(40);
+    let s = "d".repeat(40);
+    for (initial, on_proof, expected) in [
+        (&s, TagChange::Unchanged, Some(&s)),
+        (&r, TagChange::Move(s.clone()), Some(&s)),
+        (&r, TagChange::Delete, None),
+        (&r, TagChange::Unchanged, Some(&r)),
+    ] {
         let alerts = super::Alerts::default();
         let store = MemoryReleaseStore::new();
         let mut rec = version("2026.12.1", &"a".repeat(40));
         rec.tree = Some("b".repeat(40));
-        let r = "c".repeat(40);
         rec.release_commit = Some(r.clone());
         store.save_version("alpha", &rec, 0).await.unwrap();
-        let port = ScriptedVersion::new(now);
-        port.tags.lock().unwrap().insert(
-            rec.tag.clone(),
-            if wrong { "d".repeat(40) } else { r.clone() },
-        );
+        let mut port = ScriptedVersion::new(now);
+        port.on_proof = on_proof;
+        port.tags
+            .lock()
+            .unwrap()
+            .insert(rec.tag.clone(), initial.clone());
         port.add_run(&rec.tag, &r, "push", Some("success"), now);
         let resume = || publish_pass(&unused, &unused, &store, &port, &alerts, &opts);
         let first = resume().await.unwrap();
-        let second = resume().await.unwrap();
-        if wrong {
-            assert!(matches!(first, VersionOutcome::Stopped(_)));
-            assert!(matches!(second, VersionOutcome::Stopped(_)));
+        let saved = store.load_version("alpha").await.unwrap().unwrap().0;
+        let publication = saved.publication.as_ref().unwrap();
+        if expected != Some(&r) {
+            assert!(matches!(first, VersionOutcome::Stopped(_)), "{first:?}");
+            assert_eq!(alerts.deliveries(), 1);
+            assert_eq!(resume().await.unwrap(), first);
             assert_eq!((alerts.count(), alerts.deliveries()), (1, 1));
+            assert!(!saved.done);
+            assert!(publication.published_at.is_none());
+            assert!(publication.assets.is_empty() && publication.taps.is_empty());
         } else {
-            assert!(matches!(second, VersionOutcome::Nothing(_)));
-            assert!(store.load_version("alpha").await.unwrap().unwrap().0.done);
-            assert_eq!(port.verified.lock().unwrap().as_slice(), [r]);
+            assert!(matches!(first, VersionOutcome::Published { .. }));
+            assert!(matches!(
+                resume().await.unwrap(),
+                VersionOutcome::Nothing(_)
+            ));
+            assert!(saved.done && publication.published_at.is_some());
             assert_eq!(alerts.count(), 0);
         }
+        assert_eq!(store.load_version("alpha").await.unwrap().unwrap().0, saved);
+        if initial == &r {
+            assert_eq!(
+                port.verified.lock().unwrap().as_slice(),
+                std::slice::from_ref(&r)
+            );
+            assert_eq!(saved.rest["tap_progress.tap"]["confirmed"], true);
+        } else {
+            assert!(port.verified.lock().unwrap().is_empty());
+        }
+        assert_eq!(port.tags.lock().unwrap().get(&rec.tag), expected);
         assert_eq!(port.pushes.load(Ordering::SeqCst), 0);
         assert_eq!(port.dispatched(), 0);
     }

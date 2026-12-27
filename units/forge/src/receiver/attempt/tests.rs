@@ -1,4 +1,5 @@
 use super::*;
+use crate::receiver::Mark;
 use hgl_ai_kit::testing::schema::Schemas;
 use serde_json::json;
 
@@ -75,6 +76,58 @@ fn an_attempt_is_read_as_the_contract_has_it() {
     }
 }
 
+#[test]
+fn the_hook_dispatches_both_versions_and_names_even_a_refused_train() {
+    for id in ["landing-attempt.v1", "landing-attempt.v2"] {
+        for kind in ["ok", "bad"] {
+            for (name, body) in examples(id, kind) {
+                let mut nonce = None;
+                let mark = Mark::read(&format!("lander mark\n\n{body}\n"), |n| {
+                    nonce = Some(n.to_owned())
+                });
+                assert_eq!(nonce.as_deref(), body["nonce"].as_str(), "{id}/{name}");
+                assert_eq!(mark.is_ok(), kind == "ok", "{id}/{name}: {:?}", mark.err());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_train_requires_distinct_members_their_tip_and_receipt_coverage() {
+    let (_, good) = examples("landing-attempt.v2", "ok").pop().unwrap();
+    let read = |body: &Value| Mark::read(&format!("lander mark\n\n{body}\n"), |_| {});
+    let land = read(&good).unwrap().land.unwrap();
+    let inputs = land.inputs();
+    assert_eq!(inputs.len(), 2);
+    for (i, input) in inputs.iter().enumerate() {
+        let m = &good["land"]["members"][i];
+        assert_eq!(m["pr"], input.pr);
+        assert_eq!(m["head"], input.head);
+        assert_eq!(m["visit"], input.visit);
+        assert_eq!(m["facts"], input.facts.unwrap());
+        assert_eq!(m["issues"], json!(input.issues));
+    }
+    let last = &good["land"]["members"][1];
+    for (path, bad) in [
+        ("/land/members", json!([last])),
+        ("/land/members/0/pr", last["pr"].clone()),
+        ("/land/tip", good["land"]["base"].clone()),
+        ("/land/evidence/hub/1/subject", json!("evt.roles.ready")),
+        ("/land/evidence/hub/0/subject", json!("evt.>")),
+        ("/land/evidence/hub/0/subject", json!("*.receiver.*")),
+        ("/land/evidence/hub/12/stream", json!("KV_doc_receiver")),
+        ("/land/evidence/hub/12/subject", json!("$KV.doc_receiver.>")),
+        (
+            "/land/evidence/hub/12/subject",
+            json!("$KV.doc_rules.>.later"),
+        ),
+    ] {
+        let mut body = good.clone();
+        *body.pointer_mut(path).unwrap() = bad;
+        assert!(read(&body).is_err(), "{path}");
+    }
+}
+
 /// A newer lander adds a field: that is no reason to refuse. What must be
 /// enforced has another version.
 #[test]
@@ -90,7 +143,7 @@ fn an_unknown_field_is_ignored_and_an_unknown_version_is_not() {
         assert_eq!(read(&more).0.unwrap(), plain, "{at}");
     }
     let mut next = body.clone();
-    next["v"] = json!(2);
+    next["v"] = json!(3);
     next["land"] = json!("another shape");
     let (attempt, nonce) = read(&next);
     let why = attempt.unwrap_err().to_string();

@@ -470,7 +470,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             }
             "pulls/40/reviews?page=0" => json!([]),
             // As Forgejo: of any state, and one of several.
-            _ if path == format!("pulls/main/{}", task.branch) => {
+            _ if path.starts_with("pulls/main/") => {
+                let branch = &path["pulls/main/".len()..];
                 if f.fail_after_post && f.posts > 0 {
                     return Ok(Reply::new(503, ""));
                 }
@@ -478,7 +479,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 let found = f.pulls.iter().find(|p| {
                     p["base"]["ref"] == "main"
                         && p["base"]["repo"]["full_name"] == full
-                        && p["head"]["ref"] == task.branch
+                        && p["head"]["ref"] == branch
                         && p["head"]["repo"]["full_name"] == full
                 });
                 match found {
@@ -621,7 +622,7 @@ pub(super) fn following(repos: &[&str]) -> ready::Rows {
     rows(repos).following(followed::Followed::of(repos))
 }
 
-fn table(rows: Vec<Value>) -> ready::Rows {
+pub(super) fn table(rows: Vec<Value>) -> ready::Rows {
     let rows = rows.into_iter().map(serde_json::from_value);
     let rows = rows.collect::<std::result::Result<Vec<_>, _>>();
     // The landing settings are named, as an installed adaptor has them.

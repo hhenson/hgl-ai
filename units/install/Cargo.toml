@@ -29,3 +29,18 @@ nkeys = "0.4"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+
+[[test]]
+name = "integration"
+path = "integration/integration.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_packed"
+path = "integration/packed.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_engine"
+path = "integration/engine.rs"
+required-features = ["integration"]

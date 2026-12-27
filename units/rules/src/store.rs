@@ -268,18 +268,41 @@ async fn remember(
     fingerprint: &str,
     reply: Reply,
 ) -> Result<Option<Reply>> {
-    let mut receipt = json!({"fingerprint":fingerprint});
-    if reply.state == State::Refused {
-        receipt["refusal"] = serde_json::to_value(&reply)?;
+    // f3a08bb2 settles a pending receipt verbatim and treats any matching
+    // fingerprint as success, even without a result. Reserve that field for
+    // results from the first durable write so old readers refuse the ID.
+    let receipt = if reply.state == State::Refused {
+        json!({"refusal_fingerprint":fingerprint,"refusal":reply})
     } else {
-        receipt["result"] = json!(reply.value);
-    }
+        json!({"fingerprint":fingerprint,"result":reply.value})
+    };
     let outcome = json!({"base":base,"id":id,"receipt":receipt});
     let Some(claim) = cas(h, JOURNAL, json!({"outcome":outcome}), journal).await? else {
         return Ok(None);
     };
     settle(h, claim, &outcome).await?;
     Ok(Some(reply))
+}
+
+fn replay(saved: &Value, fingerprint: &str) -> Result<Reply> {
+    let reply = if let Some(refusal) = saved.get("refusal") {
+        // Also replay refusals stored before the fields were split.
+        let key = saved
+            .get("refusal_fingerprint")
+            .unwrap_or(&saved["fingerprint"]);
+        ensure!(key == fingerprint, "request id already used");
+        let reply = serde_json::from_value::<Reply>(refusal.clone())?;
+        ensure!(reply.state == State::Refused, "invalid refusal receipt");
+        reply
+    } else {
+        ensure!(
+            saved["fingerprint"] == fingerprint,
+            "request id already used"
+        );
+        let result = saved.get("result").context("missing rules result")?;
+        Reply::value(result.clone())
+    };
+    Ok(reply.repeated())
 }
 
 pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
@@ -324,15 +347,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         if let Input::Request(m) = input
             && let Some(saved) = h.doc_get(&receipt(&m.env.id)).await?
         {
-            ensure!(
-                saved.value["fingerprint"] == fingerprint,
-                "request id already used"
-            );
-            let reply = match saved.value.get("refusal") {
-                Some(refusal) => serde_json::from_value::<Reply>(refusal.clone())?,
-                None => Reply::value(saved.value["result"].clone()),
-            };
-            return Ok(reply.repeated());
+            return replay(&saved.value, &fingerprint);
         }
         let current = h.doc_get(RULES).await?;
         let base = current.as_ref().map_or(Revision(0), |d| d.revision);

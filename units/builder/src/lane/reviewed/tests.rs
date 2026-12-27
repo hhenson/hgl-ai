@@ -198,31 +198,19 @@ fn the_plan_of_each_first_unit_leaves_out_no_step_and_holds_what_its_steps_name(
         "src/main.rs",
         "tests.toml",
         "tests/contracts.rs",
-        "tests/integration.rs",
+        "integration/integration.rs",
         "tests/unit.rs",
         "unit.toml",
     ]);
     for (unit, recipe, tests, manifest, pack, expected) in [
         plan!(
             "scheduler",
-            &[
-                "tests/hgl_ai_scheduler",
-                "tests/contracts",
-                "tests/integration",
-            ][..]
+            &["tests/hgl_ai_scheduler", "tests/contracts",][..]
         ),
-        plan!(
-            "slack",
-            &["tests/hgl_ai_slack", "tests/contracts", "tests/integration"][..]
-        ),
+        plan!("slack", &["tests/hgl_ai_slack", "tests/contracts"][..]),
         plan!(
             "watcher",
-            &[
-                "tests/hgl_ai_watcher",
-                "tests/unit",
-                "tests/contracts",
-                "tests/integration",
-            ][..]
+            &["tests/hgl_ai_watcher", "tests/unit", "tests/contracts",][..]
         ),
     ] {
         assert!(pack.starts_with("#!/bin/sh\n"), "{unit}");
@@ -284,7 +272,7 @@ fn the_plan_of_seat_kimi_leaves_out_no_step_and_holds_what_its_steps_name() {
         "src/lib.rs",
         "src/main.rs",
         "tests.toml",
-        "tests/seat.rs",
+        "integration/seat.rs",
         "tests/stand-in/kimi",
         "unit.toml",
     ]);
@@ -314,5 +302,5 @@ fn the_plan_of_seat_kimi_leaves_out_no_step_and_holds_what_its_steps_name() {
         Run::PerPlatform(_) => panic!("{} differs by platform", step.name),
     };
     let runs: Vec<_> = tests.steps.iter().map(run).collect();
-    assert_eq!(runs, ["tests/hgl_ai_seat_kimi", "tests/seat"]);
+    assert_eq!(runs, ["tests/hgl_ai_seat_kimi"]);
 }

@@ -1,6 +1,6 @@
 //! The forge's own state for one pull request, read from its database and from
 //! the source repository. The caller decides what is locked while it is read.
-use super::{Config, Land, Source, hold::Locker, output, wait};
+use super::{Config, Source, hold::Locker, output, train::Input, wait};
 use anyhow::{Context, Result, bail, ensure};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -20,6 +20,10 @@ pub(super) struct Database(Locker);
 const END: &str = "-- end";
 
 impl Database {
+    pub fn check(&mut self) -> Result<()> {
+        self.0.check()
+    }
+
     /// With `begin` `BEGIN IMMEDIATE` every write of the forge waits.
     pub fn open(cfg: &Config, begin: &str) -> Result<Self> {
         // The program would make an empty file in place of a missing one.
@@ -111,13 +115,13 @@ fn author(id: &str) -> String {
 
 /// The branch that a pull request's head really is.
 pub(super) struct Binding {
-    /// A path through `_open`, so it stays valid if the forge renames the
+    /// A path through `open`, so it stays valid if the forge renames the
     /// repository: Git then still removes the lock that it made.
     pub dir: PathBuf,
     pub branch: String,
     repo: u64,
     issue: i64,
-    _open: File,
+    open: File,
 }
 
 /// A path to the open directory for this process and for those that it starts.
@@ -178,7 +182,7 @@ pub(super) fn bind(
     let open = File::open(repository(db, cfg, at.source)?)?;
     Ok(Binding {
         dir: through(&open)?,
-        _open: open,
+        open,
         branch: format!("refs/heads/{}", at.branch),
         repo: at.source,
         issue: at.issue,
@@ -245,6 +249,14 @@ pub(super) fn git_in(dir: &Path) -> Command {
 }
 
 impl Binding {
+    /// Group locks by the directory we actually opened. A rename can
+    /// precede the Forge database update.
+    pub fn directory(&self) -> Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = self.open.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
     fn head(&self) -> Result<String> {
         output(git_in(&self.dir).args(["rev-parse", "--verify", "--end-of-options", &self.branch]))
             .map(|s| s.trim().to_owned())
@@ -407,14 +419,15 @@ pub(super) fn answer(
 }
 
 impl Source {
-    pub(super) fn require(&self, land: &Land) -> Result<()> {
+    pub(super) fn require(&self, land: &Input<'_>) -> Result<()> {
+        ensure!(self.pr == land.pr, "wrong pull request");
         ensure!(self.head == land.head, "the head moved");
         ensure!(
             self.visit == land.visit,
             "the branch moved since the attempt's visit"
         );
         ensure!(
-            land.evidence.as_ref().is_none_or(|e| e.facts == self.facts),
+            land.facts.is_none_or(|facts| facts == self.facts),
             "reviews, threads or labels changed on the forge"
         );
         Ok(())

@@ -169,6 +169,12 @@ fn fill_tools(src: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+// The standalone driver has no lane to supply a site-clamped ceiling.
+fn standalone_jobs(available: io::Result<std::num::NonZeroUsize>) -> usize {
+    let jobs = crate::driver::figures::Rules::of(0).jobs;
+    available.map_or(jobs, |n| jobs.min(n.get()))
+}
+
 struct Provision<'a> {
     local: &'a Local,
     ws: &'a Workspace,
@@ -500,7 +506,11 @@ impl Provision<'_> {
             .as_ref()
             .map(|a| a.provision(MEM, wait, waiting))
             .transpose()?;
-        let jobs = reservation.as_ref().map_or(4, |r| r.1);
+        let jobs = reservation
+            .as_ref()
+            .map(|r| r.1)
+            .or(self.opts.serial_sdk_jobs)
+            .unwrap_or_else(|| standalone_jobs(std::thread::available_parallelism()));
         let deps = &self.cache.deps;
         let home = stage.join("home");
         fs::create_dir(&home).map_err(|e| e.to_string())?;
@@ -619,6 +629,13 @@ fn installer_result(tag: &str, commit: String, result: StepRun) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_sdk_jobs_clamp_to_known_parallelism() {
+        let on = |n| standalone_jobs(Ok(std::num::NonZeroUsize::new(n).unwrap()));
+        assert_eq!((on(2), on(16)), (2, 8));
+        assert_eq!(standalone_jobs(Err(io::Error::other("unknown"))), 8);
+    }
 
     #[test]
     fn a_failed_fetch_says_how_it_ended_and_what_git_said() {

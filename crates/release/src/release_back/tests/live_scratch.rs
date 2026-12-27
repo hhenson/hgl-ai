@@ -218,6 +218,7 @@ async fn one_release_pass_against_the_scratch_repository() {
     loop {
         let opts = PassOpts {
             builds: &builds,
+            clock: &hgl_ai_bus::UtcClock,
             expected: None,
             prepare: PrepareOpts {
                 repo: &s.repo,

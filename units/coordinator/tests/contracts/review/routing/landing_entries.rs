@@ -3,7 +3,7 @@
 use super::*;
 
 /// The lander's queue holds this console entry for issue 12 at HEAD.
-async fn lists(p: &Player, request: &str) {
+pub(super) async fn lists(p: &Player, request: &str) {
     let mut ask = status(1, MAIN);
     ask.env.id = request.into();
     ask.env.about.as_mut().unwrap().issue = Some(12);

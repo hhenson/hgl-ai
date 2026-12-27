@@ -1,0 +1,16 @@
+{
+  "args": [
+    "--title",
+    "Lost log",
+    "--body",
+    "A restart lost the build log.",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "op": "create_issue",
+    "key": "issue:abc123",
+    "number": 13,
+    "created": true
+  }
+}

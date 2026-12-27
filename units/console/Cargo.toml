@@ -49,3 +49,13 @@ webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 [build-dependencies]
 serde_json = "1"
 toml = "0.8"
+
+[[test]]
+name = "integration"
+path = "integration/integration.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_signin"
+path = "integration/signin.rs"
+required-features = ["integration"]
