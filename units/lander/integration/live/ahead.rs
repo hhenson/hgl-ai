@@ -928,8 +928,10 @@ mod train {
         Ok(())
     }
 
+    const PASS: Work = Work::Planned(TESTS, &[("unit", false)]);
+
     async fn pass_tip(run: &Run, tip: &Staged) -> Result<()> {
-        answer_tip(run, tip, Work::Planned(TESTS, &[("unit", false)])).await?;
+        answer_tip(run, tip, PASS).await?;
         Ok(())
     }
 
@@ -939,19 +941,23 @@ mod train {
             .filter(|m| m.body["head"] == tip.merge)
             .collect();
         assert_eq!(requests.len(), 2);
-        for m in &requests {
+        answer_jobs(run, &requests, &tip.tree, work).await?;
+        Ok(requests)
+    }
+
+    async fn answer_jobs(run: &Run, jobs: &[Message], tree: &str, work: Work) -> Result<()> {
+        for m in jobs {
             answer_gate(
                 run.fleet.hub("builder").as_ref(),
                 run.fleet.hub("tester").as_ref(),
                 work,
                 m,
                 m.body["id"].as_str().unwrap(),
-                &tip.tree,
+                tree,
             )
             .await?;
         }
-        caught_up(run).await?;
-        Ok(requests)
+        caught_up(run).await
     }
 
     #[tokio::test]
@@ -2418,15 +2424,20 @@ mod train {
 
     #[tokio::test]
     async fn replacement_recognises_a_member_at_the_common_tip() -> Result<()> {
-        late_merge(false).await
+        late_merge(false, false).await
     }
 
     #[tokio::test]
     async fn replacement_recognises_a_member_after_a_later_dispatch() -> Result<()> {
-        late_merge(true).await
+        late_merge(true, false).await
     }
 
-    async fn late_merge(later: bool) -> Result<()> {
+    #[tokio::test]
+    async fn replacement_recognises_a_member_after_its_landing_expires() -> Result<()> {
+        late_merge(true, true).await
+    }
+
+    async fn late_merge(later: bool, expired: bool) -> Result<()> {
         let (run, asks) = repository(&["native/a", "src/b", "docs/c", "src/d"], 3).await?;
         let (run, _) = dispatch_three(run, true).await?;
         let receiver = replace_primary(&run, false).await?;
@@ -2443,6 +2454,11 @@ mod train {
         let first = &stated(&run.hub, LANDED)[0];
         let head = first.env.about.as_ref().unwrap().head.as_deref().unwrap();
         let tip = first.body["merge"]["resulting_main"].as_str().unwrap();
+        if expired {
+            run.hub.remove(&first.place);
+            expected.remove(0);
+            assert_eq!(landings(&run.hub), expected);
+        }
         super::super::follow::told(&run.fleet, "one-push", 34, head, tip).await?;
         run.until(|hub| super::super::byhand::passed(hub, tip))
             .await?;
