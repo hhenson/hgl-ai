@@ -1420,7 +1420,7 @@ mod entries;
 #[path = "landing_reconcile.rs"]
 mod reconcile;
 #[path = "landing_restored.rs"]
-mod restored;
+pub(super) mod restored;
 #[path = "landing_silence.rs"]
 mod silence;
 #[path = "landing_train.rs"]

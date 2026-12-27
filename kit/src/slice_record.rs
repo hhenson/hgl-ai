@@ -149,14 +149,16 @@ impl SliceRecord {
 }
 
 fn group_state(root: &Path, dir: &Path) -> io::Result<bool> {
-    open(&root.join("cgroup.controllers"), libc::O_NONBLOCK)?;
     match group_events(dir)? {
         Some(events) => populated(&events),
-        None => match open(dir, libc::O_PATH | libc::O_DIRECTORY) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-            Ok(_) => Err(io::Error::other("the group has no readable cgroup.events")),
-        },
+        None => {
+            open(&root.join("cgroup.controllers"), libc::O_PATH)?;
+            match open(dir, libc::O_PATH | libc::O_DIRECTORY) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+                Ok(_) => Err(io::Error::other("the group has no readable cgroup.events")),
+            }
+        }
     }
 }
 
@@ -227,26 +229,11 @@ fn open(path: &Path, flags: libc::c_int) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
-
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            let path = std::env::temp_dir()
-                .canonicalize()
-                .unwrap()
-                .join(format!("kit-slice-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::testing::hub_process::OwnedDir;
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt as _, symlink},
+    };
 
     const NAME: &str = "app-hgl_ai_cap_1_0_2.slice";
     const GROUP: &str = "/app.slice/app-hgl_ai_cap_1_0_2.slice";
@@ -257,8 +244,9 @@ mod tests {
 
     #[test]
     fn reads_records_and_distinguishes_pre_launch_from_missing() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("record");
+        let scratch = OwnedDir::new("kit-slice").unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let path = root.join("record");
         assert_eq!(
             SliceRecord::read_optional(&path).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -280,16 +268,17 @@ mod tests {
 
     #[test]
     fn rejects_links_and_non_files() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("record");
+        let scratch = OwnedDir::new("kit-slice").unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let path = root.join("record");
         fs::write(&path, serde_json::to_vec(&record()).unwrap()).unwrap();
-        let parent = scratch.0.join("parent");
-        symlink(&scratch.0, &parent).unwrap();
-        let link = scratch.0.join("link");
+        let parent = root.join("parent");
+        symlink(&root, &parent).unwrap();
+        let link = root.join("link");
         symlink(&path, &link).unwrap();
-        let dangling = scratch.0.join("dangling");
+        let dangling = root.join("dangling");
         symlink("missing", &dangling).unwrap();
-        for path in [parent.join("record"), link, dangling, scratch.0.clone()] {
+        for path in [parent.join("record"), link, dangling, root] {
             assert_ne!(
                 SliceRecord::read_optional(&path).unwrap_err().kind(),
                 io::ErrorKind::NotFound
@@ -318,17 +307,19 @@ mod tests {
 
     #[test]
     fn reports_empty_only_with_evidence() {
-        let scratch = Scratch::new();
-        let root = &scratch.0;
+        let scratch = OwnedDir::new("kit-slice").unwrap();
+        let root = scratch.path().canonicalize().unwrap();
         let record = record();
-        let state = || record.state_in(root, Some("this"));
+        let state = || record.state_in(&root, Some("this"));
         assert!(matches!(state(), SliceState::Unknown(_)));
         assert!(matches!(
-            record.state_in(root, None),
+            record.state_in(&root, None),
             SliceState::Unknown(_)
         ));
-        assert_eq!(record.state_in(root, Some("another")), SliceState::Empty);
-        fs::write(root.join("cgroup.controllers"), "").unwrap();
+        assert_eq!(record.state_in(&root, Some("another")), SliceState::Empty);
+        let controllers = root.join("cgroup.controllers");
+        fs::write(&controllers, "").unwrap();
+        fs::set_permissions(&controllers, fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(state(), SliceState::Empty);
 
         let group = root.join(&GROUP[1..]);
@@ -344,6 +335,7 @@ mod tests {
         }
         fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
         assert_eq!(state(), SliceState::Populated(group));
+        fs::remove_file(controllers).unwrap();
         fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
         assert_eq!(state(), SliceState::Empty);
     }

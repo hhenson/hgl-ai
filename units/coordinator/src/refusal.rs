@@ -1,7 +1,7 @@
 //! The lander's typed refusals. Only a failed gate or a merge conflict at
 //! this head is the author's to correct. Never read authority from the line.
 use crate::{
-    evt::{At, Origin},
+    evt::{At, Origin, in_order},
     lander::{ANSWERS, Answer, What},
     redact::single_line,
     review::Visit,
@@ -100,14 +100,14 @@ impl Refusal {
 
     /// The conflict that the forge states at this EVT place, before any lander
     /// was asked. It answers no request.
-    pub fn by_forge(task: &crate::Task, now: &Visit, seq: u64, main: &str) -> Self {
+    pub fn by_forge(task: &crate::Task, now: &Visit, at: At, main: &str) -> Self {
         Self {
             repo: task.repo.clone(),
             pr: now.pr,
             issue: Some(task.issue),
             head: now.head.clone(),
-            seq,
-            origin: None,
+            seq: at.seq,
+            origin: at.origin,
             request: String::new(),
             failure: "blocked".into(),
             kind: "CONFLICT".into(),
@@ -144,8 +144,20 @@ impl Refusal {
 
     /// Whether `main` is known to have moved on since this answer. The head
     /// then needs a fresh gate, whatever this one found.
-    pub fn outdated(&self, main: Option<(u64, &str)>) -> bool {
-        main.is_some_and(|(at, main)| at > self.seq && self.main.as_deref() != Some(main))
+    pub fn outdated(&self, main: Option<(At, &str)>) -> bool {
+        main.is_some_and(|(at, main)| at.newer(&self.at()) && self.main.as_deref() != Some(main))
+    }
+
+    /// Whether the other one, as EVT holds it, says the same. The line is kept as
+    /// the settings of that time cut it.
+    pub fn says(&self, other: Self) -> bool {
+        let known = Self {
+            seq: self.seq,
+            origin: self.origin,
+            line: self.line.clone(),
+            ..other
+        };
+        *self == known
     }
 }
 
@@ -175,6 +187,10 @@ pub(crate) struct Refusals {
     // visit's request says nothing of this visit. All tries of a request share
     // the entry of its first id, since an answer to any of them can still come.
     asked: BTreeMap<String, u64>,
+    // The EVT of each of these places. Beside them, so that an earlier version
+    // still reads the row.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    asked_in: BTreeMap<String, Origin>,
     // The entries that an operator dropped, by request.
     #[serde(default)]
     drops: BTreeMap<String, Dropped>,
@@ -190,36 +206,67 @@ struct Dropped {
     // As in `What::Dropped`.
     task: Option<u64>,
     seq: u64,
+    // The EVT that `seq` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     // As `What::SetAside`: no drop if a refusal ended this ask.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     aside: bool,
 }
 
+impl Dropped {
+    fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
+        }
+    }
+}
+
 impl Refusals {
     /// Keep the first place at which this request is known. True if it is new.
-    pub fn asked(&mut self, request: &str, at: u64) -> bool {
-        let (request, _) = tries(request);
-        let known = self.asked.get(request).copied();
-        if known.is_some_and(|first| first <= at) {
+    pub fn asked(&mut self, request: &str, at: At) -> bool {
+        let known = self.asked_at(request);
+        if known.is_some_and(|first| !first.newer(&at)) {
             return false;
         }
-        self.asked.insert(request.into(), at);
+        let (request, _) = tries(request);
+        self.asked.insert(request.into(), at.seq);
+        match at.origin {
+            Some(origin) => self.asked_in.insert(request.into(), origin),
+            None => self.asked_in.remove(request),
+        };
         true
     }
 
+    fn asked_at(&self, request: &str) -> Option<At> {
+        let (request, _) = tries(request);
+        Some(At {
+            seq: *self.asked.get(request)?,
+            origin: self.asked_in.get(request).copied(),
+        })
+    }
+
     pub fn record(&mut self, id: &str, refusal: Refusal, now: Option<&Visit>) {
-        self.asked(&refusal.request, refusal.seq);
+        self.asked(&refusal.request, refusal.at());
         if let Some(now) = now {
             self.ended
-                .retain(|_, r| r.pr != now.pr || r.head == now.head || r.seq > now.after);
+                .retain(|_, r| r.pr != now.pr || r.head == now.head || r.at().newer(&now.after));
         }
         if !refusal.retry {
             self.ended.entry(id.into()).or_insert(refusal);
         }
     }
 
-    /// Find the EVT of each status that an earlier version saved without it.
-    pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+    /// Find the EVT of each place that an earlier version saved without it. `own`
+    /// is the request of the land step, with the Ready that it rests on. `born` gives
+    /// the EVT of the oldest event of the PR that an ask is for, if that is known.
+    pub async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        own: Option<(String, At)>,
+        born: impl Fn(Option<u64>) -> Option<Origin>,
+    ) -> Result<()> {
         for a in self.heard.values_mut().filter(|a| a.origin.is_none()) {
             let same = |m: &Message| {
                 let there = crate::lander::read(m).ok().flatten();
@@ -228,13 +275,72 @@ impl Refusals {
             let found = Origin::of_place(hub, &ANSWERS, a.seq, same).await?;
             a.origin = Some(found);
         }
+        for (id, r) in self.ended.iter_mut().filter(|(_, r)| r.origin.is_none()) {
+            let same = |m: &Message| Refusal::read(m).is_ok_and(|there| r.says(there));
+            let found = Origin::of_event(hub, r.seq, id, same).await?;
+            r.origin = Some(found);
+        }
+        for (request, d) in self.drops.iter_mut().filter(|(_, d)| d.origin.is_none()) {
+            let same = |m: &Message| {
+                let there = crate::lander::read(m).ok().flatten();
+                there.is_some_and(|a| {
+                    matches!(a.what, What::Dropped(_) | What::SetAside(_))
+                        && (a.pr, &a.head) == (d.pr, &Some(d.head.clone()))
+                        && a.request.as_ref() == Some(request)
+                })
+            };
+            let found = Origin::of_place(hub, &["evt.lander.override"], d.seq, same).await?;
+            d.origin = Some(found);
+        }
+        // An answer tells of what EVT its request's place is. Our own ask was
+        // saved at the place of what made it, which tells nothing: it is taken to
+        // be of its Ready's EVT. If all of its PR is of today's EVT, so is an ask.
+        // Any other proves no current ask: an answer in today's EVT that names it
+        // at that very place can be to an ask of an earlier one.
+        let undated = |request: &&String| !self.asked_in.contains_key(*request);
+        let undated: Vec<_> = self.asked.keys().filter(undated).cloned().collect();
+        if undated.is_empty() {
+            return Ok(());
+        }
+        let today = Origin::today(hub).await?;
+        for request in undated {
+            let seq = self.asked[&request];
+            let own = own.as_ref().filter(|(id, _)| tries(id).0 == request);
+            let known = self.said_at(&request, seq).or(own.map(|(_, at)| *at));
+            let origin = known.and_then(|at| at.origin).or_else(|| {
+                let born = born(self.pr_of(&request));
+                born.filter(|born| born.same_evt(&today))
+            });
+            self.asked_in
+                .insert(request, origin.unwrap_or(Origin::GONE));
+        }
         Ok(())
+    }
+
+    /// The PR that this request is for, if an answer to it is known.
+    fn pr_of(&self, request: &str) -> Option<u64> {
+        let heard = self.heard.iter().map(|(id, a)| (id, a.pr));
+        let ended = self.ended.values().map(|r| (&r.request, r.pr));
+        let drops = self.drops.iter().map(|(id, d)| (id, d.pr));
+        let mut all = heard.chain(ended).chain(drops);
+        all.find(|(id, _)| tries(id).0 == request).map(|(_, pr)| pr)
+    }
+
+    /// The place of an answer to this request, or to a later try of it.
+    fn said_at(&self, request: &str, seq: u64) -> Option<At> {
+        let heard = self.heard.iter().map(|(id, a)| (id, a.at()));
+        let ended = self.ended.values().map(|r| (&r.request, r.at()));
+        let mut said = heard.chain(ended);
+        let known = said.find(|(id, at)| tries(id).0 == request && at.seq == seq);
+        known.map(|(_, at)| at)
     }
 
     /// Take over what came before the PR's task was proved.
     pub fn absorb(&mut self, staged: Self, issue: u64) {
-        for (request, at) in &staged.asked {
-            self.asked(request, *at);
+        for request in staged.asked.keys() {
+            if let Some(at) = staged.asked_at(request) {
+                self.asked(request, at);
+            }
         }
         let old = staged.drops;
         let own = |r: &Refusal| r.issue.is_none_or(|n| n == issue);
@@ -256,7 +362,7 @@ impl Refusals {
         // push of its head. The rest is of heads that have gone.
         if let Some(now) = now {
             self.heard
-                .retain(|_, h| h.head.as_ref() == Some(&now.head) || h.seq > now.after);
+                .retain(|_, h| h.head.as_ref() == Some(&now.head) || h.at().newer(&now.after));
         }
         let known = self.heard.get(request);
         let newer = known.is_none_or(|h| a.at().newer(&h.at()));
@@ -280,7 +386,7 @@ impl Refusals {
         };
         if let Some(now) = now {
             self.drops
-                .retain(|_, d| d.pr != now.pr || d.head == now.head || d.seq > now.after);
+                .retain(|_, d| d.pr != now.pr || d.head == now.head || d.at().newer(&now.after));
         }
         let aside = matches!(a.what, What::SetAside(_));
         // The ask left by that plain drop, at its own place.
@@ -292,6 +398,7 @@ impl Refusals {
             head: head.clone(),
             task: *task,
             seq: a.seq,
+            origin: a.origin,
             aside,
         };
         self.drops.insert(request.clone(), drop).is_none()
@@ -302,7 +409,7 @@ impl Refusals {
         let mut found = BTreeSet::new();
         for (request, d) in &self.drops {
             let own = d.task.is_none_or(|n| n == issue);
-            let here = d.pr == now.pr && d.head == now.head && now.holds(d.seq);
+            let here = d.pr == now.pr && d.head == now.head && now.holds(d.at());
             if own && here && !(d.aside && self.gone_before(now, request)) {
                 found.insert(request.clone());
             }
@@ -319,9 +426,15 @@ impl Refusals {
         }
         // An ask for another head replaces one of an earlier visit, and no
         // answer says so. A status since then shows that it was still there.
-        let asked = self.asked.get(tries(request).0);
+        let asked = self.asked_at(request);
         let heard = self.heard.get(request);
-        asked.is_some_and(|&at| at <= now.after) && heard.is_none_or(|a| a.seq <= now.after)
+        asked.is_some_and(|at| !at.newer(&now.after))
+            && heard.is_none_or(|a| !a.at().newer(&now.after))
+    }
+
+    /// The answer at this place that ended an ask.
+    pub fn ended_at(&self, seq: u64) -> Option<&Refusal> {
+        self.ended.values().find(|r| r.seq == seq)
     }
 
     /// Whether this ask left the queue by a set-aside of its missed attempt,
@@ -340,7 +453,7 @@ impl Refusals {
         self.at(now)
             .into_iter()
             .filter(|r| r.issue.is_none_or(|n| n == issue))
-            .max_by_key(|r| r.seq)
+            .reduce(|a, b| if a.at().newer(&b.at()) { a } else { b })
     }
 
     /// The merge conflict of this head, if that is the newest fault found at
@@ -363,24 +476,22 @@ impl Refusals {
     fn at(&self, now: &Visit) -> Vec<&Refusal> {
         // A request named before the last known change of head asked for an
         // earlier visit, even if this one looks like the head's first.
-        let place = |r: &Refusal| self.asked.get(tries(&r.request).0);
-        let asked = |r: &Refusal| place(r).is_none_or(|&at| at > now.after);
+        let place = |r: &Refusal| self.asked_at(&r.request);
+        let asked = |r: &Refusal| place(r).is_none_or(|at| at.newer(&now.after));
         self.ended
             .values()
-            .filter(|r| r.pr == now.pr && r.head == now.head && r.seq > now.after)
+            .filter(|r| r.pr == now.pr && r.head == now.head && r.at().newer(&now.after))
             .filter(|r| asked(r))
             .collect()
     }
 
     /// The faults at this visit that no newer `main` overtook, oldest first.
-    pub fn faults(&self, now: &Visit, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
-        let mut found: Vec<_> = self
+    pub fn faults(&self, now: &Visit, main: Option<(At, &str)>) -> Vec<(&Refusal, Fault)> {
+        let found = self
             .at(now)
             .into_iter()
             .filter(|r| !r.outdated(main))
-            .filter_map(|r| r.fault().map(|f| (r, f)))
-            .collect();
-        found.sort_by_key(|(r, _)| r.seq);
-        found
+            .filter_map(|r| r.fault().map(|f| (r, f)));
+        in_order(found, |(r, _)| r.at())
     }
 }
