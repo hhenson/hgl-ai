@@ -774,16 +774,8 @@ impl MainWrite {
         write.revision = old.as_ref().map(|doc| doc.revision);
         // An unskip restores the old place even after EVT is remade.
         // Recover its task, but never order today's main by that place.
-        // Older asides can lack the hub's acceptance time altogether.
         let created = hub.stream_state("evt.forge.pr").await?.created;
-        let current = m.place.stream == hgl_ai_kit::hub::EVENTS
-            && match m.accepted_at() {
-                Some(at) => at >= created,
-                None => hub
-                    .doc_get(&format!("doc.coordinator.aside.{}", m.env.id))
-                    .await?
-                    .is_none(),
-            };
+        let current = crate::evt::holds(hub, m, created).await?;
         // Check every landing against the live chain, including a
         // restored delivery that cannot advance either watermark.
         let saved = old.as_ref().map(|doc| &doc.value).filter(|value| {

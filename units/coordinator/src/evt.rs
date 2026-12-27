@@ -1,9 +1,90 @@
 //! Positive evidence of EVT history. An acknowledgement floor cannot give
 //! it: a place can be passed by without a delivery, by a filter, an expiry
 //! or an operator. Read the places themselves.
+//! A place orders the events of one EVT alone. `At` also orders them across an
+//! EVT that was deleted and made again, whose places start anew.
 use anyhow::Result;
 use futures::StreamExt;
-use hgl_ai_kit::{Hub, Message, Place, hub::EVENTS};
+use hgl_ai_kit::{Hub, Message, Place, Time, hub::EVENTS};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+
+/// Whether the EVT that was made at `created` gave this message its place. An
+/// `unskip` gives a message again with its old place, also after EVT is
+/// remade. Older set-asides can lack the hub's acceptance time altogether.
+pub(crate) async fn holds(hub: &dyn Hub, m: &Message, created: Time) -> Result<bool> {
+    Ok(m.place.stream == EVENTS
+        && match m.accepted_at() {
+            Some(at) => at >= created,
+            None => hub
+                .doc_get(&format!("doc.coordinator.aside.{}", m.env.id))
+                .await?
+                .is_none(),
+        })
+}
+
+/// The EVT that a place is of, as far as that was known when it was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Origin {
+    /// When that EVT was made. `None` if it had gone by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created: Option<Time>,
+    /// When the hub took the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    taken: Option<Time>,
+}
+
+impl Origin {
+    pub async fn read(hub: &dyn Hub, m: &Message) -> Result<Self> {
+        let created = hub.stream_state("evt.forge.pr").await?.created;
+        Ok(Self {
+            created: holds(hub, m, created).await?.then_some(created),
+            taken: m.accepted_at(),
+        })
+    }
+
+    /// Whether this one, of an EVT that had gone, is older than the EVT made
+    /// at `created`.
+    fn before(&self, created: Time) -> bool {
+        self.taken.is_none_or(|at| at < created)
+    }
+
+    fn order(&self, other: &Self) -> Ordering {
+        match (self.created, other.created) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (None, Some(b)) if self.before(b) => Ordering::Less,
+            (Some(a), None) if other.before(a) => Ordering::Greater,
+            // Both can be of one EVT that has gone since. The hub's times then
+            // tell what the places cannot.
+            _ => match (self.taken, other.taken) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                _ => Ordering::Equal,
+            },
+        }
+    }
+}
+
+/// A place of EVT with its origin. A row of an earlier version has none, and
+/// its place is then compared as it is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct At {
+    pub seq: u64,
+    pub origin: Option<Origin>,
+}
+
+impl At {
+    /// The order by origin alone.
+    pub fn origins(&self, other: &Self) -> Ordering {
+        match (&self.origin, &other.origin) {
+            (Some(a), Some(b)) => a.order(b),
+            _ => Ordering::Equal,
+        }
+    }
+
+    pub fn newer(&self, other: &Self) -> bool {
+        self.origins(other).then(self.seq.cmp(&other.seq)) == Ordering::Greater
+    }
+}
 
 /// Read every EVT place after `after` through `through`, in order, with
 /// `ahead` places asked for at once. Gives the first place that holds no
@@ -28,4 +109,58 @@ pub async fn read_history(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn time(s: i64) -> Time {
+        Time::UNIX_EPOCH + chrono::Duration::seconds(s)
+    }
+    fn at(seq: u64, created: Option<i64>, taken: Option<i64>) -> At {
+        let origin = Some(Origin {
+            created: created.map(time),
+            taken: taken.map(time),
+        });
+        At { seq, origin }
+    }
+    fn older(a: At, b: At) {
+        assert!(b.newer(&a) && !a.newer(&b), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn a_place_counts_only_within_its_own_evt() {
+        let fresh = at(52, Some(100), Some(110));
+        // Read while its EVT was there, or given again after that had gone.
+        older(at(91, Some(0), Some(50)), fresh);
+        older(at(91, None, Some(50)), fresh);
+        older(at(91, None, None), fresh);
+        // One EVT: the place alone.
+        older(fresh, at(53, Some(100), Some(110)));
+        older(fresh, at(53, Some(100), None));
+        assert!(!fresh.newer(&fresh));
+    }
+
+    #[test]
+    fn a_restored_place_can_be_newer_than_one_of_an_evt_that_has_gone() {
+        let saved = at(91, Some(0), Some(50));
+        older(saved, at(95, None, Some(60)));
+        older(at(88, None, Some(40)), saved);
+        // Of an EVT between that one and today's.
+        older(saved, at(3, None, Some(70)));
+        // The same message again.
+        let again = at(91, None, Some(50));
+        assert!(!again.newer(&saved) && !saved.newer(&again));
+    }
+
+    #[test]
+    fn a_place_of_an_earlier_version_is_compared_as_it_is() {
+        let saved = At {
+            seq: 91,
+            origin: None,
+        };
+        older(at(90, Some(100), Some(110)), saved);
+        older(saved, at(92, None, None));
+    }
 }

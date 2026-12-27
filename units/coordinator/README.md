@@ -1295,6 +1295,10 @@ entry that another has replaced sends nobody back.
 
 Keep the newest status of each ask from before its PR's task is proved, as
 what it says and not only its place. It then counts as if it came after.
+A place orders the statuses of one EVT alone, and an `unskip` can give an old
+one again after EVT is remade. So each status is saved with the time at which
+its EVT was made. One of an earlier EVT never replaces one of a later EVT,
+whatever their places (#6079).
 
 Keep an operator's drop as a fact of its head, even if no step knows the
 entry yet or the PR's task is not proved. It counts for the task that the

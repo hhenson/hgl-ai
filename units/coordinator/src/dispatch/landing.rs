@@ -8,6 +8,7 @@ use crate::{
     Bar, Candidate,
     again::Later,
     events::AskedBy,
+    evt::{At, Origin},
     lander::{Answer as Said, Review, Signoff, What},
     proof::Checked,
     refusal::{Refusal, Refusals},
@@ -50,6 +51,9 @@ pub(super) struct Land {
     wrote: BTreeSet<String>,
     // The newest status, and the head at which it finds that chain broken.
     status: (u64, Option<String>),
+    // The EVT that the place of that status is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status_origin: Option<Origin>,
     // The newest status finds no review that counts. This is its place.
     #[serde(default)]
     missing: Option<u64>,
@@ -169,6 +173,13 @@ impl Land {
         request == Some(self.entry.as_ref().unwrap_or(&self.request))
     }
 
+    fn status_at(&self) -> At {
+        At {
+            seq: self.status.0,
+            origin: self.status_origin,
+        }
+    }
+
     fn answered(&mut self, a: &Said) {
         if a.pr != self.pr || a.head.as_ref() != Some(&self.head) {
             return;
@@ -180,10 +191,11 @@ impl Land {
                 // The entry is ours: an older one's answer says nothing of it.
                 self.entry.clone_from(&a.request);
                 // Only the newest one counts, in whatever order they come.
-                if a.seq <= self.status.0 {
+                if !a.at().newer(&self.status_at()) {
                     return;
                 }
                 self.status = (a.seq, None);
+                self.status_origin = a.origin;
                 self.missing = None;
                 match review {
                     Review::Holds => self.denied_at = 0,
@@ -238,9 +250,14 @@ impl Land {
             return self.end(r);
         }
         self.state = Standing::Queued;
-        if r.failure == "review" {
+        // One of an earlier EVT says nothing against a status of a later one.
+        let (at, status) = (r.at(), self.status_at());
+        if r.failure == "review" && at.origins(&status).is_ge() {
             self.denied_at = self.denied_at.max(r.seq);
-            self.status.0 = self.status.0.max(r.seq);
+            if at.newer(&status) {
+                self.status.0 = r.seq;
+                self.status_origin = r.origin;
+            }
         }
     }
 
@@ -791,6 +808,7 @@ impl Handling<'_> {
             denied_at: same.map_or(0, |l| l.denied_at),
             wrote: same.map_or_else(BTreeSet::new, |l| l.wrote.clone()),
             status: (0, None),
+            status_origin: None,
             missing: None,
             unsigned: None,
             signoff_after: same.map_or(0, |l| l.signoff_after),
@@ -1092,6 +1110,7 @@ impl Land {
             self.entry_seen = Some((evt.created, evt.last));
             // What was said of the entry before is not of this one.
             self.status = (0, None);
+            self.status_origin = None;
             self.missing = None;
             self.unsigned = None;
         }
@@ -1102,7 +1121,7 @@ impl Land {
             (denied, l.wrote.len(), l.status.1.clone())
         };
         let before = known(self);
-        if let Some(a) = said.filter(|a| a.seq > self.status.0) {
+        if let Some(a) = said.filter(|a| a.at().newer(&self.status_at())) {
             self.answered(a);
         }
         Ok(before != known(self))

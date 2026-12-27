@@ -2076,7 +2076,7 @@ impl Handling<'_> {
             Some(first) => first,
             None => m,
         };
-        let fact = match fact(m) {
+        let mut fact = match fact(m) {
             Ok(Fact::Pull(mut o)) => {
                 o.indexed = original.is_some();
                 Fact::Pull(o)
@@ -2084,6 +2084,13 @@ impl Handling<'_> {
             Ok(f) => f,
             Err(e) => return Err(Handled::Refused(e.to_string())),
         };
+        // The order of the lander's answers is told across a remade EVT.
+        if let Fact::Lander(crate::lander::Answer { origin, .. })
+        | Fact::Refusal(crate::refusal::Refusal { origin, .. }) = &mut fact
+        {
+            let read = crate::evt::Origin::read(hub, m).await;
+            *origin = Some(read.map_err(|e| Handled::Stuck(e.to_string()))?);
+        }
         Ok(vec![(m.clone(), fact)])
     }
 

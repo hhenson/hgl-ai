@@ -2,7 +2,10 @@
 //! set-aside.
 //! `refusal.rs` reads a refusal. Read typed fields only: a line of text never
 //! decides a step.
-use crate::events::commit;
+use crate::{
+    events::commit,
+    evt::{At, Origin},
+};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     About, Message,
@@ -21,9 +24,21 @@ pub(crate) struct Answer {
     /// Absent only where the lander has not read the head.
     pub head: Option<String>,
     pub seq: u64,
+    /// The EVT that `seq` is of, once dispatch has read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     /// The request whose ask this is about.
     pub request: Option<String>,
     pub what: What,
+}
+
+impl Answer {
+    pub fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +210,7 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
         issue: about.issue.filter(|n| *n > 0),
         head,
         seq: m.place.seq,
+        origin: None,
         request,
         what,
     }))
