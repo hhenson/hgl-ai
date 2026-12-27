@@ -755,7 +755,10 @@ impl Work {
                         !matches!(
                             key,
                             Wait::Admission { .. }
-                                | Wait::Owner { question_trigger: Some(_), .. }
+                                | Wait::Owner {
+                                    question_trigger: Some(_),
+                                    ..
+                                }
                         )
                     });
                     let paused = b["paused"] == true;
