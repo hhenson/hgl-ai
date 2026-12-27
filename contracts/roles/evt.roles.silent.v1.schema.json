@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.roles.silent: a turn of any v3 role has had no agent event for `silent_minutes` (default 15, from doc.rules.v2 `stall_limits.silent_turn_minutes`) and continues (hgl-ai#5886, v2 #5709). Level: the task's. Formed by roles on `cmd.roles.turn` `control.out` and published by the host's bridge under `evt.roles.silent`, stamped with `seat` or `seat_parts`, `role` and (for workers) `account` and `model`. Observational only: never stops or signals the turn or any child process. One alert per uninterrupted quiet period; a live reload of `silent_turn_minutes` shifts the deadline relative to the last agent event without manufacturing another event, and a subsequent agent event rearms the observer. The envelope id (`silent-<turn>-<alert>` or `silent-<id>`) is reused on retry and advances with `alert` for a new quiet period. `processes` reports only executable basenames and process identifiers from the live turn tree, never argv. Only verified live descendants strictly below the agent carry `killable: true`. `killable` alone indicates eligibility for `override.bridge` `kill-child`. The `start` token is required with `killable: true` and optional with `killable: false`.",
+  "description": "evt.roles.silent: a turn of any v3 role has had no agent event for `silent_minutes` (default 15, from doc.rules.v2 `stall_limits.silent_turn_minutes`) and continues (hgl-ai#5886, v2 #5709). Level: the task's. Formed by roles on `cmd.roles.turn` `control.out` and published by the host's bridge under `evt.roles.silent`, stamped with `seat` or `seat_parts`, `role` and (for workers) `account` and `model`. Observational only: never stops or signals the turn or any child process. One alert per uninterrupted quiet period; a live reload of `silent_turn_minutes` shifts the deadline relative to the last agent event without manufacturing another event, and a subsequent agent event rearms the observer. The envelope id (`silent-<turn>-<alert>` or `silent-<id>`) is reused on retry and advances with `alert` for a new quiet period. `processes` reports only executable basenames and process identifiers from the live turn tree, never argv. Only verified live descendants strictly below the agent carry `killable: true`. `killable` alone indicates eligibility for `override.bridge` `kill-child`. The `start` token is required with `killable: true` and optional with `killable: false`. The notifier delivers the alert to the shared owner and operator channel, with the host, seat, turn, quiet duration and process snapshot (or the inspection failure). A doc.rules.v2 `urgent` row for `evt.roles.silent` makes delivery immediate; without a matching row it goes to the digest.",
   "type": "object",
   "required": [
     "turn",
@@ -43,7 +43,7 @@
     },
     "processes": {
       "type": "array",
-      "description": "Live processes observed in the turn's process tree. Never includes command arguments (`argv`). Empty only when the live process tree could not be inspected (`unavailable` explains why).",
+      "description": "Live processes observed in the turn's process tree. Never includes command arguments (`argv`). Empty only when the live process tree could not be inspected (`unavailable` explains why). Writer budget: the complete serialized hub message, including the envelope, is at most 64 KiB in UTF-8. Keep the active agent when observed, then fit verified killable descendants in ascending PID order, then other observed processes in ascending PID order. Set `truncated: true` if any observed row was omitted for size. Size the final message with the truncation flag included.",
       "items": {
         "type": "object",
         "required": [
@@ -80,7 +80,7 @@
           },
           "killable": {
             "type": "boolean",
-            "description": "True only for a verified live non-zombie descendant strictly below the agent process; false for cap, the seat adaptor and the agent itself."
+            "description": "True only for a verified live non-zombie descendant strictly below the agent process; false for cap, the seat adaptor and the agent itself. Establish the live agent identity against this turn's active launch before marking any row killable, as specified by cmd.seat.run.v2. If the identity cannot be established, all observed rows are non-killable."
           }
         },
         "oneOf": [

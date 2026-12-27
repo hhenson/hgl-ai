@@ -80,7 +80,7 @@
                 }
               },
               {
-                "description": "Added (hgl-ai#5886): the outcome of one `kill_child` control line, reported back to the bridge so it can finish the override record and reply while the turn continues.",
+                "description": "Added (hgl-ai#5886): the outcome of one `kill_child` control line, reported back to the bridge so it can finish the override record and reply while the turn continues. The bridge accepts a result only if its request, turn, pid and start all match the pending override. It ignores a result that fails this correlation.",
                 "required": [
                   "child_result"
                 ],
@@ -101,20 +101,15 @@
                         "description": "The `req.bridge.override` envelope id from `kill_child.request`."
                       },
                       "turn": {
-                        "type": "string",
-                        "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+                        "$ref": "../bridge/evt.bridge.turn.v3.schema.json#/properties/id",
                         "description": "The active turn id from `kill_child.turn`."
                       },
                       "pid": {
-                        "type": "integer",
-                        "minimum": 2,
-                        "maximum": 2147483647,
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/pid",
                         "description": "The targeted descendant PID."
                       },
                       "start": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 18446744073709551615,
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/start",
                         "description": "The targeted OS process start token."
                       },
                       "outcome": {
@@ -123,7 +118,7 @@
                           "already_signalled",
                           "refused"
                         ],
-                        "description": "`signalled`: verified live descendant below the agent received SIGKILL through its process handle; `already_signalled`: `(pid, start)` was already signalled earlier in this turn under another `request`; `refused`: target did not match active turn, failed live ancestry verification below the agent, had a mismatched start token (recycled PID), or exited before signalling."
+                        "description": "`signalled`: verified live descendant below the agent received SIGKILL through its process handle; `already_signalled`: `(pid, start)` was already signalled earlier in this turn under another `request`; `refused`: target did not match active turn, failed live ancestry verification below the agent, had a mismatched start token (recycled PID), exited before signalling, or the signal through the verified process handle failed."
                       },
                       "signal": {
                         "const": "SIGKILL",
@@ -140,7 +135,7 @@
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 512,
-                        "description": "Why no signal was sent (`already_signalled` or `refused`)."
+                        "description": "Why no signal was sent (`already_signalled` or `refused`). For a signal failure, report why the handle rejected the signal."
                       }
                     },
                     "oneOf": [
@@ -255,20 +250,15 @@
                         "description": "Envelope id of the `req.bridge.override` request. If roles has already answered this `request` in this turn, it sends the same `child_result` again without signalling."
                       },
                       "turn": {
-                        "type": "string",
-                        "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
-                        "description": "Active turn id (v2 turns::check_id); roles refuses if it does not match its own turn_id."
+                        "$ref": "../bridge/evt.bridge.turn.v3.schema.json#/properties/id",
+                        "description": "Active turn id (v2 turns::check_id); roles refuses if it does not match its own turn_id. Before accepting the request, roles must establish the live agent identity against the active launch as specified by cmd.seat.run.v2. If it cannot, roles refuses without signalling."
                       },
                       "pid": {
-                        "type": "integer",
-                        "minimum": 2,
-                        "maximum": 2147483647,
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/pid",
                         "description": "Target descendant OS PID (> 1, <= i32::MAX)."
                       },
                       "start": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 18446744073709551615,
+                        "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/start",
                         "description": "Target OS process start token (`Process::start_token()`), preventing action on a recycled PID."
                       },
                       "reason": {
@@ -276,7 +266,7 @@
                         "minLength": 1,
                         "maxLength": 512,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\\x00-\\x1f\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$",
-                        "description": "Recorded single-line non-blank operator reason."
+                        "description": "Recorded single-line non-blank operator reason. Reader check: at most 512 UTF-8 bytes."
                       },
                       "by": {
                         "const": "operator",
@@ -300,7 +290,7 @@
               }
             ]
           },
-          "description": "Lines on stdin, one JSON object each: the bridge writes each req.bridge.run decision for a turn, after the hub checked its sender (req.bridge.run's senders), to the one running `roles turn` whose request has that turn_id, and to no other. Roles ignores a line whose `turn` is not its turn_id. A warning-scoped answer applies only to its newest warning, not yet answered, before the hard limit, and is otherwise ignored, as v2 does; go-on moves only the next soft deadline. A turn-level end applies at once. An applied end stops the run, which fails with the ending controller-ended and the reason. The bridge also sends live `silent_turn_minutes` updates and authorized operator `kill_child` requests to the matching turn."
+          "description": "Lines on stdin, one JSON object each: the bridge writes each req.bridge.run decision for a turn, after the hub checked its sender (req.bridge.run's senders), to the one running `roles turn` whose request has that turn_id, and to no other. Roles ignores a soft-limit decision or silence threshold update whose `turn` is not its turn_id. For a mismatched `kill_child.turn`, roles sends a refused `child_result` echoing the request identity. A warning-scoped answer applies only to its newest warning, not yet answered, before the hard limit, and is otherwise ignored, as v2 does; go-on moves only the next soft deadline. A turn-level end applies at once. An applied end stops the run, which fails with the ending controller-ended and the reason. The bridge also sends live `silent_turn_minutes` updates and authorized operator `kill_child` requests to the matching turn."
         }
       },
       "description": "Added (card): the live control exchange of a running turn, on the command's stdio and keyed by the turn id: soft-limit warnings and decisions, silent-turn alerts and live threshold updates, and operator kill-child requests with their outcomes. It ends with the result."

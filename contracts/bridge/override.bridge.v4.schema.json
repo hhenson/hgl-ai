@@ -44,7 +44,7 @@
       "$ref": "./override.bridge.v3.schema.json#/oneOf/7"
     },
     {
-      "description": "kill-child (bypass a control, hgl-ai#5886, v2 #5709): `hgl-ai bridge override kill-child SEAT --host HOST --turn TURN --pid PID --start START --reason TEXT [--thread ID] [--id ID]`. Authorized operator request (`req.bridge.override`, sender `operator` only) to end one verified live descendant process strictly below the active turn's agent process while the turn continues. The bridge claims and records the request and reason (`doc.bridge.override-claim.<id>`) before forwarding `kill_child` to the running `roles turn` on `control.in` (cmd.roles.turn.v4); a failed record leaves the child unsignalled and the request retryable. Refused before signalling if `host` is not the answering bridge's host, no matching active turn with `turn` is running for `seat`, the target `(pid, start)` was already signalled earlier in this turn under another request id, or two-pass live ancestry inspection through open process handles (`pidfd` on Linux, audit token on macOS) cannot prove `(pid, start)` is a live non-zombie descendant strictly below the agent (excluding cap, the seat adaptor and the agent itself, and rejecting recycled PIDs or another turn). When verified, sends `SIGKILL` to that single process handle only, never a process group. Replaying the same request id returns the recorded outcome without signalling again. The reply is `reply.v1` with state `done`, or `refused` with `reason`. On `done`, the outcome object `{turn, pid, start, outcome: \"signalled\", signal: \"SIGKILL\", name?}` is the `after` field of both `evt.bridge.override` and `doc.bridge.override.<id>` (`override-record.v1`). The command reads the outcome from `doc.bridge.override.<id>`. On `refused`, the record carries `refusal`. Reader check: `reason` must contain no credentials (redacted equal to original) and `env.host`, when set, must equal `item.host`.",
+      "description": "kill-child (bypass a control, hgl-ai#5886, v2 #5709): `hgl-ai bridge override kill-child SEAT --host HOST --turn TURN --pid PID --start START --reason TEXT [--thread ID] [--id ID]`. Authorized operator request (`req.bridge.override`, sender `operator` only) to end one verified live descendant process strictly below the active turn's agent process while the turn continues. The bridge claims and records the request and reason (`doc.bridge.override-claim.<id>`) before forwarding `kill_child` to the running `roles turn` on `control.in` (cmd.roles.turn.v4); a failed record leaves the child unsignalled and the request retryable. Refused before signalling if `host` is not the answering bridge's host, no matching active turn with `turn` is running for `seat`, the target `(pid, start)` was already signalled earlier in this turn under another request id, or two-pass live ancestry inspection through open process handles (`pidfd` on Linux, audit token on macOS) cannot prove `(pid, start)` is a live non-zombie descendant strictly below the agent (excluding cap, the seat adaptor and the agent itself, and rejecting recycled PIDs or another turn). When verified, sends `SIGKILL` to that single process handle only, never a process group. Replaying the same request id returns the recorded outcome without signalling again. The reply is `reply.v1` with state `done`, or `refused` with `reason`. On `done`, the outcome object `{turn, pid, start, outcome: \"signalled\", signal: \"SIGKILL\", name?}` is the `after` field of both `evt.bridge.override` and `doc.bridge.override.<id>` (`override-record.v1`). The command reads the outcome from `doc.bridge.override.<id>`. On `refused`, the record carries `refusal`. Reader check: `reason` must contain no credentials (redacted equal to original) and `env.host` must be present and equal `item.host`. The command routes on that host; a bridge refuses an absent or mismatched routing host before claiming or forwarding the request. See the rejected requests in override.bridge.v4.reader-examples.",
       "properties": {
         "way": {
           "const": "kill-child"
@@ -58,7 +58,7 @@
           "minLength": 1,
           "maxLength": 512,
           "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\\x00-\\x1f\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$",
-          "description": "Single-line non-blank operator reason without control characters (at most 512 characters, matching v2 SOFT_LIMIT_REASON_MAX)."
+          "description": "Single-line non-blank operator reason without control characters. Reader check: at most 512 UTF-8 bytes, matching v2 SOFT_LIMIT_REASON_MAX."
         },
         "item": {
           "type": "object",
@@ -80,20 +80,15 @@
               "description": "The seat running the active turn, by its parts (control, worker or topic)."
             },
             "turn": {
-              "type": "string",
-              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+              "$ref": "./evt.bridge.turn.v3.schema.json#/properties/id",
               "description": "The exact active turn id (v2 turns::check_id), binding the target to one turn."
             },
             "pid": {
-              "type": "integer",
-              "minimum": 2,
-              "maximum": 2147483647,
+              "$ref": "../roles/evt.roles.silent.v1.schema.json#/properties/processes/items/properties/pid",
               "description": "Target descendant OS PID (must be > 1 and <= i32::MAX)."
             },
             "start": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 18446744073709551615,
+              "$ref": "../roles/evt.roles.silent.v1.schema.json#/properties/processes/items/properties/start",
               "description": "Target OS process start token (`Process::start_token()`: Linux starttime ticks or macOS unique id), preventing action on a recycled PID."
             },
             "id": {

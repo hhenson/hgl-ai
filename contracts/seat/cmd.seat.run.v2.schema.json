@@ -36,7 +36,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 18446744073709551615,
-            "description": "Added (hgl-ai#5886), `agent` only, optional: OS process start token (`Process::start_token()`) when readable by the adaptor; absent where sandbox rules withhold it, in which case roles captures it outside cap."
+            "description": "Added (hgl-ai#5886), `agent` only, optional: OS process start token (`Process::start_token()`) when readable by the adaptor. Roles verifies the live PID and identity against the active launch even when a token is supplied. If absent, roles may capture a token outside cap only with launch-bound evidence proving the PID still belongs to the agent spawned for this turn. A lookup of the reported PID alone is insufficient. If the identity cannot be established, roles marks no process killable and refuses kill-child without signalling."
           },
           "session_id": {
             "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/properties/session_id"
@@ -90,9 +90,6 @@
           },
           {
             "properties": {
-              "line": {
-                "const": "started"
-              },
               "pid": {
                 "enum": []
               },
@@ -100,50 +97,25 @@
                 "enum": []
               }
             },
-            "required": [
-              "session_id"
+            "oneOf": [
+              {
+                "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/oneOf/0"
+              },
+              {
+                "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/oneOf/1"
+              },
+              {
+                "$ref": "./cmd.seat.run.v1.schema.json#/properties/lines/items/oneOf/2"
+              },
+              {
+                "properties": {
+                  "line": {
+                    "const": "event"
+                  }
+                },
+                "description": "Added (hgl-ai#5886): an agent event observed on the vendor CLI stream (tool call, message, progress) that emits no `started`, `usage` or `limit` line, so roles can detect silence accurately in any v3 role."
+              }
             ]
-          },
-          {
-            "properties": {
-              "line": {
-                "const": "usage"
-              },
-              "pid": {
-                "enum": []
-              },
-              "start": {
-                "enum": []
-              }
-            }
-          },
-          {
-            "properties": {
-              "line": {
-                "const": "limit"
-              },
-              "pid": {
-                "enum": []
-              },
-              "start": {
-                "enum": []
-              }
-            },
-            "description": "quota or rate_limit is true."
-          },
-          {
-            "properties": {
-              "line": {
-                "const": "event"
-              },
-              "pid": {
-                "enum": []
-              },
-              "start": {
-                "enum": []
-              }
-            },
-            "description": "Added (hgl-ai#5886): an agent event observed on the vendor CLI stream (tool call, message, progress) that emits no `started`, `usage` or `limit` line, so roles can detect silence accurately in any v3 role."
           }
         ]
       },
