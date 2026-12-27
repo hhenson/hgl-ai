@@ -132,6 +132,7 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
         "./hgl_ai_kit",
         "tests/contracts",
         "tests/harness",
+        "tests/command_main",
         "tests/sample_unit",
         "tests/nats",
         "tests/proc",
