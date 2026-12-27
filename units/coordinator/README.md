@@ -822,14 +822,27 @@ The read holds by two events of one bridge that is not revoked:
 | The designer | Next |
 | --- | --- |
 | has not finished | wait |
-| sends `evt.roles.blocked` with the same `about`, `ask` or not | `escalate` with its text, unless a later done of the same turn lifts it |
+| sends `evt.roles.blocked` with the same `about`, `ask` or not | `sendback` to the author once the turn is over, unless a later done of the same turn lifts it |
+| does so with a text that begins with `could not read` | `escalate` with its text |
+| does so again after the author had a send-back for an earlier read | `escalate` with its text |
 | ends the turn without that done, or the turn fails | `escalate` |
 | is not configured, or not alone in its role | `escalate` |
 | wrote part of the change, by the bridge's turns that can write | `escalate` |
 
 Each `escalate` has the rule `contract-read` and goes out once the last review is
-due. No finding goes to the author by itself: a `blocked` can also say that the
-designer could not read. After one, only a new head gets a new request.
+due. The request asks the designer to begin with `could not read` (or `cannot
+read`) where that is so. The names of the runtime and the role can stand before it.
+Any other `blocked` asks for edits.
+
+The edits go to the author as findings do (#6151, "Send-backs" below), with the
+rule `contract-read`, or `receipt-findings` where review findings or an architect's
+objection go with them. The note has the designer's text whole, up to
+`sendback_note_bytes`. The decision of the send-back and that of an `escalate` name
+the EVT place of the text, since a reason is cut at `escalation_bytes`. The comment
+with the text on the pull request is for `units/forge` (#6152). Only a new
+head gets a new request: a Ready at the same one disputes nothing and records one
+wait. The next refusal on this pull request then goes to a person, until a read
+has held.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
@@ -873,7 +886,8 @@ of `crates/gh/src/routing.rs`, with `author_seats` and `current_seats` of
 slice 1. Bridge writers and lander events replace forge reads and comments.
 
 Work goes back for findings in a receipt that answers a request of the
-current visit, for an architect's objection at the current head (below), for a `BLOCKED` with failure `checks_failed` or
+current visit, for an architect's objection at the current head (below), for the
+edits of the designer's read (above), for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
 with any other failure is refused as contradictory. It can also go
 back where the forge itself says that the head does not merge (below). Only the
@@ -959,7 +973,7 @@ gave them. Its stamp has that head as `earlier` and that reviewer's findings. Th
 | findings again | one more send-back, which says that only a new head enters review again |
 | a Ready while the reviewer has the dispute | nothing |
 | a Ready after findings that followed a dispute | one wait |
-| a Ready while a failed gate or a conflict of this head stands | one wait |
+| a Ready while a failed gate or a conflict of this head stands, or the send-back has the designer's edits | one wait |
 
 No other binding is asked: none has read the change. While that one cannot be
 used, one `escalate` says so, or a `park` if only a place or its allowance is

@@ -222,8 +222,8 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
         ("after-the-turn", Some("not of the turn")),
         ("failed", Some("turn ended failed")),
         ("revoked", Some("revoked")),
-        ("objection", Some("two meanings")),
-        ("objection-no-ask", Some("two meanings")),
+        ("objection", None),
+        ("objection-no-ask", None),
         ("other-turn", None),
         ("other-seat", None),
         ("no-end", None),
@@ -277,10 +277,122 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
             Some(why) => assert!(shown.iter().any(|r| r.contains(why)), "{case}: {shown:?}"),
             None => assert!(shown.is_empty(), "{case}: {shown:?}"),
         }
+        let backs = all(&p, "note.sendback").len();
+        let objects = case.starts_with("objection");
+        assert_eq!(backs, usize::from(objects), "{case}");
         assert_eq!(requests(&p).len(), 1, "{case}");
         assert!(answering.findings().is_empty());
         keeps_contracts(&mut p, &unit);
     }
+}
+
+/// The designer's word with this text, held by EVT at its place.
+fn says(p: &Player, note: &Message, id: &str, text: &str) -> Message {
+    let mut m = word(note, 0, true);
+    m.env.id = id.into();
+    m.body["text"] = json!(text);
+    inject(p, &mut m);
+    m
+}
+
+#[tokio::test]
+async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    upgrade(&p, 20);
+    // Longer than the reason of a decision can be.
+    let long = "the bound is written out again. ".repeat(60);
+    let edits =
+        format!("[claude] (designer) Three edits.\n1. `a.json:1` {long}\n2. b\n3. the third");
+    let edits = says(&p, &note, "edits-1", &edits);
+    give(&ctx, &edits).await;
+    // The same turn can still agree.
+    assert!(all(&p, "note.sendback").is_empty());
+    let at = edits.place.seq;
+    for m in [&ended(&note, at + 1), &edits, &changed(at + 2)] {
+        give(&ctx, m).await;
+    }
+    let (notes, said) = (all(&p, "note.sendback"), decisions(&p, "sendback"));
+    assert_eq!((notes.len(), said.len()), (1, 1));
+    let author: Seat = serde_json::from_value(writer(3).body["seat"].clone()).unwrap();
+    assert_eq!(notes[0].env.recipient(), Some(author));
+    let text = notes[0].body["text"].as_str().unwrap();
+    for part in [long.trim_end(), "\n> 2. b\n> 3. the third\n"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(said[0].body["rule"], "contract-read");
+    assert_eq!(said[0].body["note"]["id"], json!(notes[0].env.id));
+    let place = format!("whole text is at EVT {at}");
+    let reason = said[0].body["reason"].as_str().unwrap();
+    assert!(reason.contains(&place), "{reason}");
+    assert!(decisions(&p, "escalate").is_empty());
+
+    // A Ready at the same head changes nothing, and is on record as a wait.
+    give(&ctx, &ready(at + 3, HEAD, Some(40))).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert_eq!((requests(&p).len(), asks(&p).len()), (1, 0));
+    let mut waits = decisions(&p, "park");
+    waits.retain(|m| m.body["reason"].to_string().contains("sent back by"));
+    assert_eq!(waits.len(), 1);
+
+    let mut push = pr(at + 4, "synchronized-with-files", NEXT, Some(12));
+    push.body["files"] = json!(["contracts/demo/a.json"]);
+    push.body["whole"] = json!(true);
+    let mut next = writer(at + 5);
+    next.body["id"] = json!("20261220T090000Z-next");
+    next.body["start_head"] = json!(HEAD);
+    next.body["end_head"] = json!(NEXT);
+    next.body["family"] = json!("gpt");
+    for m in [
+        push,
+        next,
+        pr(at + 6, "read", NEXT, Some(12)),
+        pr(at + 7, "unlabelled", NEXT, None),
+        ready(at + 8, NEXT, Some(40)),
+    ] {
+        give(&ctx, &m).await;
+    }
+    let again = requests(&p);
+    assert_eq!(again.len(), 2);
+    give(&ctx, &word(&again[1], at + 9, true)).await;
+    give(&ctx, &ended(&again[1], at + 10)).await;
+    let shown = reasons(&p, "contract-read");
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    let place = format!(
+        "after the author's round (the whole text is at EVT {})",
+        at + 9
+    );
+    assert!(shown[0].contains(&place), "{shown:?}");
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert!(asks(&p).is_empty() && asked(&p).is_empty());
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_read_that_could_not_be_made_goes_to_a_person() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    upgrade(&p, 20);
+    let why = "[claude] (designer) Could not read the contract: its card is gone.";
+    let word = says(&p, &note, "unread-1", why);
+    give(&ctx, &word).await;
+    give(&ctx, &ended(&note, word.place.seq + 1)).await;
+    let shown = reasons(&p, "contract-read");
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    let place = format!(
+        "could not read this contract (the whole text is at EVT {})",
+        word.place.seq
+    );
+    assert!(shown[0].contains(&place), "{shown:?}");
+    assert!(shown[0].contains("its card is gone"), "{shown:?}");
+    assert!(all(&p, "note.sendback").is_empty() && asks(&p).is_empty());
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
 }
 
 #[tokio::test]
@@ -294,11 +406,12 @@ async fn an_unverified_sender_is_refused_and_a_later_done_lifts_an_objection() {
     let refused = reads().handle(&ctx, &foreign).await;
     assert!(matches!(refused, Handled::Refused(_)), "{refused:?}");
     give(&ctx, &word(&note, 41, true)).await;
-    assert_eq!(reasons(&p, "contract-read").len(), 1);
     give(&ctx, &word(&note, 42, false)).await;
     assert!(asks(&p).is_empty());
     give(&ctx, &ended(&note, 43)).await;
     assert_eq!(asks(&p).len(), 1);
+    assert!(all(&p, "note.sendback").is_empty());
+    assert!(reasons(&p, "contract-read").is_empty());
     assert!(answering.findings().is_empty());
 }
 
@@ -648,7 +761,10 @@ async fn a_read_path_escalates_as_a_contract_does_and_names_none() {
     for (case, why) in [
         ("none", "the change needs the designer"),
         ("wrote", "the designer wrote this change"),
-        ("objection", "does not pass this change: the field has two"),
+        (
+            "unread",
+            "could not read this change (the whole text is at EVT 41)",
+        ),
         ("no-done", "no done that names"),
     ] {
         let (p, unit, ctx, m) = change(14, json!(["context/core.md"])).await;
@@ -669,8 +785,10 @@ async fn a_read_path_escalates_as_a_contract_does_and_names_none() {
         }
         give(&m).await;
         if let Some(note) = requests(&p).first() {
-            if case == "objection" {
-                give(&word(note, 41, true)).await;
+            if case == "unread" {
+                let mut word = word(note, 41, true);
+                word.body["text"] = json!("Could not read it: the file is gone.");
+                give(&word).await;
             }
             give(&ended(note, 42)).await;
         }

@@ -5,6 +5,7 @@
 //! A bound author gets the note first, then the decision that names it. A pin
 //! update has no author to answer, so its failure starts an implementor: the
 //! bind, the decision with the binding, then the note.
+use super::contract_read::{self, Edits};
 use super::*;
 use crate::{
     allowance::Offered,
@@ -27,6 +28,14 @@ pub(super) struct Clash {
     main_at: u64,
     /// Nothing else sends the head back.
     alone: bool,
+}
+
+/// What was said of the head that its author has to answer.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Raised<'a> {
+    pub objections: &'a [Objection],
+    /// Those of the designer's read.
+    pub edits: Option<&'a Edits>,
 }
 
 enum Author {
@@ -185,7 +194,7 @@ async fn text(
     task: &Task,
     c: &Candidate,
     what: &str,
-    objections: &[Objection],
+    raised: Raised<'_>,
     faults: &[(Refusal, Fault)],
     tuning: &Tuning,
 ) -> Result<(String, bool)> {
@@ -197,7 +206,7 @@ async fn text(
     );
     let mut told = false;
     let mut items = Vec::new();
-    for o in objections {
+    for o in raised.objections {
         // The saved receipt keeps one bounded line. Give the author the whole
         // text while EVT still holds the original.
         let whole = hub.read_at(&Place::new(hub::EVENTS, o.seq)).await?;
@@ -264,6 +273,22 @@ async fn text(
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
     }
+    if let Some(e) = raised.edits {
+        let whole = hub.read_at(&Place::new(hub::EVENTS, e.seq)).await?;
+        let whole = whole.filter(|m| m.env.id == e.id);
+        let said = whole.as_ref().and_then(|m| m.body["text"].as_str());
+        // Whole, but for the bound of the note.
+        let said = quoted(said.unwrap_or(&e.summary), usize::MAX);
+        items.push(Item {
+            seq: e.seq,
+            head: format!(
+                "\nThe designer read the change and asks for these edits, at EVT {}. A new head \
+                 gets a new read, and a Ready at this one does not:\n",
+                e.seq
+            ),
+            parts: vec![format!("\n{said}")],
+        });
+    }
     Ok((fit(note, &items, max), told))
 }
 
@@ -273,23 +298,25 @@ pub(super) fn starts(
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
-    objections: &[Objection],
+    raised: Raised<'_>,
     entry: (Option<(u64, &str)>, Option<&str>),
 ) -> bool {
-    (!objections.is_empty() || !row.faults(entry).is_empty())
+    (!raised.objections.is_empty() || raised.edits.is_some() || !row.faults(entry).is_empty())
         && matches!(author(row, c, pool), Ok(Author::Pin))
 }
 
-/// What to do about this visit's findings and failed gates, if it has any.
+/// What to do about this visit's findings, the designer's edits and failed
+/// gates, if it has any.
 pub(super) async fn correct(
     by: (&dyn Hub, &Reading),
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
-    objections: &[Objection],
+    raised: Raised<'_>,
     entry: (Option<(u64, &str)>, Option<&str>),
     tuning: &Tuning,
 ) -> Result<Option<Intent>> {
+    let objections = raised.objections;
     let faults = row.faults(entry);
     let mut why = Vec::new();
     // One rule for both: a Ready at the head disputes either.
@@ -298,6 +325,9 @@ pub(super) async fn correct(
     }
     if objections.iter().any(|o| o.role == ARCHITECT) {
         why.push((FINDINGS, "an architect's objection"));
+    }
+    if raised.edits.is_some() {
+        why.push((contract_read::RULE, "the designer's edits"));
     }
     for (fault, rule, what) in [
         (Fault::Conflict, "merge-conflict", "merge conflict"),
@@ -317,6 +347,10 @@ pub(super) async fn correct(
         .any(|o| row.routing.disputed(c.pr, &c.head, &o.role))
     {
         what += " after a dispute, so only a new head enters review again";
+    }
+    // The decision names the place of the whole text.
+    if let Some(e) = raised.edits {
+        what += &format!(" (the designer's whole text is at EVT {})", e.seq);
     }
     let mut intent = match author(row, c, pool) {
         Err(e) => {
@@ -346,8 +380,9 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        let (note, told) = text(by.0, &row.task, c, &what, objections, &faults, tuning).await?;
+        let (note, told) = text(by.0, &row.task, c, &what, raised, &faults, tuning).await?;
         intent.text = Some(note);
+        intent.edits = raised.edits.map(|e| e.seq);
         let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
         intent.objection = signs.next().map(|o| o.seq);
         intent.untold = intent.objection.is_some() && !told;
@@ -489,6 +524,7 @@ impl Row {
         {
             self.last_note = Some(order.note_id());
         }
+        self.routing.returned(order);
     }
 
     /// A decision applies to one visit of one head.
@@ -592,7 +628,8 @@ impl Handling<'_> {
             now: hub.clock().now(),
         };
         let tuning = self.tuning.get();
-        let want = correct((hub, &self.reading), &j.row, c, &pool, &[], entry, &tuning).await?;
+        let none = Raised::default();
+        let want = correct((hub, &self.reading), &j.row, c, &pool, none, entry, &tuning).await?;
         let want = j.row.or_told(want, c, rules, at, &tuning);
         // By the same readings as the pick, so that none falls between them.
         let spent = match &want {

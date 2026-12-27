@@ -255,6 +255,9 @@ struct Intent {
     // The EVT place of the architect's objection that a send-back is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     objection: Option<u64>,
+    // The EVT place of the designer's edits that a send-back has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edits: Option<u64>,
     // The note has none of its text, so no Ready can dispute it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     untold: bool,
@@ -343,6 +346,7 @@ impl Intent {
             conflict: None,
             clash: None,
             objection: None,
+            edits: None,
             untold: false,
             stamp: None,
             answered: None,
@@ -1272,12 +1276,16 @@ impl Handling<'_> {
                 let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(o.place());
                 let told = withheld.as_ref().filter(undisputed);
                 objections.extend(told.map(Withheld::objection));
+                let raised = sendback::Raised {
+                    objections: &objections,
+                    edits: read.and_then(contract_read::Gate::edits),
+                };
                 // The implementor that takes over must leave the reviewer
                 // that may still be bound independent. Settle that bind first.
                 if let Some(order) = &j.row.routing.review
                     && !order.sent
                     && order.step().is_some()
-                    && sendback::starts(&j.row, c, &pool, &objections, (known, newer))
+                    && sendback::starts(&j.row, c, &pool, raised, (known, newer))
                 {
                     let order = order.clone();
                     self.supplant(hub, &mut j, &order).await?;
@@ -1293,14 +1301,16 @@ impl Handling<'_> {
                     &j.row,
                     c,
                     &pool,
-                    &objections,
+                    raised,
                     entry,
                     &tuning,
                 )
                 .await?;
                 // An objection that the author cannot answer, sent alone, would
                 // keep the reviewer from the answer to a dispute. It waits.
-                let alone = objections.len() == 1 && j.row.faults(entry).is_empty();
+                let alone = objections.len() == 1
+                    && raised.edits.is_none()
+                    && j.row.faults(entry).is_empty();
                 if dispute.is_some() && alone {
                     sendback = sendback.filter(|back| !back.untold);
                 }
