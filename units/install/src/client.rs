@@ -600,6 +600,22 @@ fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
     if role == "deploy-agent" { role } else { unit }
 }
 
+impl Stage {
+    fn check_endpoint(&self) -> Result<()> {
+        ensure!(
+            self.endpoint
+                .split_once("://")
+                .is_some_and(|(scheme, addr)| matches!(scheme, "nats" | "tls")
+                    && !addr.is_empty()
+                    && addr
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
+            "invalid hub endpoint"
+        );
+        Ok(())
+    }
+}
+
 impl Host {
     pub fn commands(&self) -> PathBuf {
         self.home.join(".local/bin/v3")
@@ -1105,16 +1121,7 @@ impl Host {
                 && s.user == identity("id", "-un")?,
             "host or user mismatch"
         );
-        ensure!(
-            s.endpoint
-                .split_once("://")
-                .is_some_and(|(scheme, addr)| matches!(scheme, "nats" | "tls")
-                    && !addr.is_empty()
-                    && addr
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
-            "invalid hub endpoint"
-        );
+        s.check_endpoint()?;
         ensure!(
             !s.program.is_empty()
                 || !s.manifests.is_empty()

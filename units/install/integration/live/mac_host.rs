@@ -210,11 +210,18 @@ dscl)
     case "$2" in
     -list)
         echo 'root 0'
-        if [ -f "$state/_v3build" ]; then echo '_v3build 460'; fi
-        if [ -f "$state/_v3deploy" ]; then echo '_v3deploy 461'; fi ;;
-    -create) if [ "${4-}" = UniqueID ]; then echo "$5" > "$state/${3##*/}"; fi ;;
-    -read)
+        for user in _v3build _v3deploy; do
+            if [ -f "$state/$user" ]; then echo "$user $(cat "$state/$user")"
+            elif [ -f "$state/$user.uuid" ]; then echo "$user"; fi
+        done ;;
+    -create)
         case "$4" in
+        GeneratedUID) echo "$5" > "$state/${3##*/}.uuid" ;;
+        UniqueID) [ ! -f "$state/partial" ] || exit 1; echo "$5" > "$state/${3##*/}" ;;
+        esac ;;
+    -read)
+        case "${4-}" in
+        GeneratedUID|'') echo "GeneratedUID: $(cat "$state/${3##*/}.uuid")" ;;
         IsHidden) echo 'dsAttrTypeNative:IsHidden: 1' ;;
         UserShell) echo 'UserShell: /usr/bin/false' ;;
         NFSHomeDirectory) echo "NFSHomeDirectory: $root/Library/fixture-v3/${3##*_v3}" ;;
@@ -247,6 +254,7 @@ xcode-select) echo "$root/dev" ;;
 shasum)
     if [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum; fi
     exec /usr/bin/shasum -a 256 ;;
+uuidgen) echo '11111111-2222-3333-4444-555555555555' ;;
 chown|sync|lockf|sleep) ;;
 plutil)
     case "$2" in
@@ -271,8 +279,16 @@ launchctl)
         if [ -f "$state/interrupt" ] && [ "$label" = org.hgl-ai.v3.tester-a ]; then exit 1; fi
         program=$(sed -n 's|.*<array><string>\([^<]*\)</string>.*|\1|p' "$3")
         user=$(sed -n 's|.*<key>UserName</key><string>\([^<]*\)</string>.*|\1|p' "$3")
-        printf 'system/%s = {\npath = %s\nprogram = %s\nusername = %s\npid = 42\n}\n' \
-            "$label" "$3" "$program" "$user" > "$state/$label" ;;
+        pid="pid = 42"
+        if [ "$label" = example.builder ]; then pid=; fi
+        printf 'system/%s = {\npath = %s\nprogram = %s\nusername = %s\n%s\n}\n' \
+            "$label" "$3" "$program" "$user" "$pid" > "$state/$label" ;;
+    kickstart)
+        [ "$2" = system/example.builder ] || exit 1
+        sed '/^}/i\
+pid = 52
+' "$state/example.builder" > "$state/restart"
+        mv "$state/restart" "$state/example.builder" ;;
     bootout)
         if [ -e "$state/refuse" ]; then exit 1; fi
         rm "$state/${2#system/}" ;;
@@ -282,11 +298,16 @@ sudo)
     case "$4" in '#460'|'#461') ;; *) exit 1 ;; esac
     case "$*" in
         *'/bin/cat services/bin/'*|*'/bin/cat '*/services/bin/*) printf program ;;
+        *'/bin/cat '*/services/builder.toml) : <&7; cat "$root/builder.toml" ;;
+        *'/bin/cat '*/services/tester.toml) : <&7; cat "$root/tester.toml" ;;
         *'/bin/cat '*/services/deploy.toml) cat "$root/staged.toml" ;;
         *'/bin/cat '*) for last; do :; done; cat "$last" ;;
-        *'install stage'*) cat >/dev/null ;;
+        *'install stage'*) cat >/dev/null; [ ! -f "$state/fail-stage" ] || exit 1 ;;
         *'exec tar'*) cat >/dev/null ;;
-        *'install mac-build-check'*) ;;
+        *'install mac-build-check'*)
+            if [ -f "$state/restage" ]; then
+                echo 'changed after preflight' > "$root/tester.toml"
+            fi ;;
         *'command -v'*) ;;
         *) exit 1 ;;
     esac ;;
@@ -329,6 +350,7 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
         "sync",
         "sleep",
         "lockf",
+        "uuidgen",
         "plutil",
         "visudo",
         "launchctl",
@@ -383,6 +405,8 @@ esac
         build.push_str(&program(&format!("{name}.demo")));
         if name == "builder" {
             build.push_str("settings.toolchain='native'\n");
+        } else {
+            build.push_str("includes=['hgl-ai#3193']\n");
         }
         build.push_str("settings.resources={concurrency=1,step_pool_gib=24,step_jobs=4");
         if name == "builder" {
@@ -461,7 +485,31 @@ esac
             .unwrap()
             .contains("bridge/service-user) printf %s '_v3deploy 461")
     );
+    write(
+        &root.join("build.toml"),
+        &build.replace("nats://", "wrong://"),
+    );
+    assert!(
+        !render(&plan, &deploy.replace("nats://", "wrong://"))
+            .status
+            .success()
+    );
+    let smaller = build
+        .replace("step_jobs=4", "step_jobs=2")
+        .replace("step_pool_gib=24", "step_pool_gib=16");
+    write(&root.join("build.toml"), &smaller);
+    let smaller_plan = render(
+        &plan
+            .replace("v3_jobs=8", "v3_jobs=4")
+            .replace("headroom_gib=80", "headroom_gib=64"),
+        &deploy,
+    );
+    ok(&smaller_plan);
+    let smaller_text = String::from_utf8(smaller_plan.stdout).unwrap();
+    assert_eq!(smaller_text.matches("16 GiB, 2 default jobs").count(), 2);
+    assert!(smaller_text.contains("Headroom 64 GiB"));
     for bad in [
+        build.replace("includes=['hgl-ai#3193']", ""),
         build.replace("step_jobs=4", "step_jobs=8"),
         build.replace("settings.toolchain='native'", ""),
         build.replace("{repo}", "fixed"),
@@ -478,6 +526,40 @@ esac
     assert!(script.contains("<string>test</string><string>serve</string>"));
     assert!(script.contains("<string>builder</string><string>serve</string>"));
     assert!(script.contains("<key>HGL_AI_CAP</key>"));
+    // Independent copies of the two files stage publishes in the build home.
+    let worker_stage: toml::Table = toml::from_str(&build).unwrap();
+    for (unit, work) in [("builder", "build"), ("tester", "test")] {
+        let base = "/Library/fixture-v3/build";
+        let mut settings = worker_stage["program"][format!("{unit}.demo")]["settings"]
+            .as_table()
+            .unwrap()
+            .clone();
+        for (key, value) in [
+            ("host", "demo".to_string()),
+            ("root", format!("{base}/{work}")),
+            (
+                "contracts",
+                format!("{base}/contracts/{}", sha("contracts")),
+            ),
+            ("tree", format!("{base}/.local/bin/v3/bin/tree")),
+        ] {
+            settings.insert(key.into(), value.into());
+        }
+        if unit == "builder" {
+            settings.insert(
+                "checks".into(),
+                format!("{base}/.local/bin/v3/bin/checks").into(),
+            );
+        }
+        let mut file: toml::Table = toml::from_str(&format!(
+            "[hub]\nurl='nats://hub.invalid:1234'\ncredential='{base}/credentials/{unit}.demo.cred'\n[tree]\nhost='demo'\nwork_root='{base}/work'\nclone_url='https://forge.invalid/{{repo}}'\n"
+        )).unwrap();
+        file.insert(unit.into(), settings.into());
+        write(
+            &root.join(format!("{unit}.toml")),
+            &toml::to_string(&file).unwrap(),
+        );
+    }
     // Supply the same agent configuration that staging would publish.
     let stage: toml::Table = toml::from_str(&deploy).unwrap();
     let mut agent = stage["program"]["deploy-agent.demo"]["settings"]
@@ -513,7 +595,7 @@ esac
     for part in [
         "disable system/example.builder",
         "24 GiB",
-        "four default jobs",
+        "4 default jobs",
         "builder-b",
         "tester-b",
         "--back",
@@ -525,19 +607,21 @@ esac
         );
     }
     let base = root.to_str().unwrap();
-    let script = script
-        .replace("/Library", &format!("{base}/Library"))
-        .replace(
-            "while [ -n \"$above\" ]",
-            &format!("while [ \"$above\" != {base} ]"),
-        )
-        .replace("PATH=/usr/bin", &format!("PATH={base}/bin:/usr/bin"))
-        .replace("/private/etc/sudoers.d", &format!("{base}/sudoers.d"))
-        .replace(
-            "while [ -n \"$path\" ]",
-            &format!("while [ \"$path\" != {base} ]"),
-        );
-    executable("mac.sh", &script);
+    let played = |script: &str| {
+        script
+            .replace("/Library", &format!("{base}/Library"))
+            .replace(
+                "while [ -n \"$above\" ]",
+                &format!("while [ \"$above\" != {base} ]"),
+            )
+            .replace("PATH=/usr/bin", &format!("PATH={base}/bin:/usr/bin"))
+            .replace("/private/etc/sudoers.d", &format!("{base}/sudoers.d"))
+            .replace(
+                "while [ -n \"$path\" ]",
+                &format!("while [ \"$path\" != {base} ]"),
+            )
+    };
+    executable("mac.sh", &played(&script));
     let run = |mode: &str, expected: &str| {
         let out = Command::new("/bin/sh")
             .env_clear()
@@ -564,6 +648,9 @@ esac
     );
     write(&old, "pid = 52");
     run("--apply", "STOPPED at v2");
+    let idle_job = job.replace("pid = 52\n", "");
+    write(&old, &idle_job);
+    run("--apply", "STOPPED at v2 placement");
     write(&old, &job);
     write(&root.join("retired.json"), "busy");
     run("--apply", "STOPPED at v2 retirement");
@@ -581,6 +668,71 @@ esac
     run("--apply", "STOPPED at stop retired");
     assert!(old.exists() && !root.join("state/_v3build").exists());
     fs::remove_file(root.join("state/refuse")).unwrap();
+    write(&old, &idle_job);
+    run("--back", "DONE: initial boot jobs");
+    assert!(fs::read_to_string(&old).unwrap().contains("pid = 52"));
+    write(&root.join("state/refuse"), "refuse");
+    run("--apply", "STOPPED at stop retired");
+    fs::remove_file(root.join("state/refuse")).unwrap();
+    write(&old, &idle_job);
+    let partial = root.join("state/partial");
+    write(&partial, "");
+    run("--apply", "STOPPED at build role");
+    assert!(!old.exists() && !root.join("state/_v3build").exists());
+    let tag = root.join("state/_v3build.uuid");
+    let ours = fs::read_to_string(&tag).unwrap();
+    write(&tag, "foreign");
+    run("--apply", "STOPPED at role identities");
+    run("--back", "DONE: initial boot jobs");
+    assert!(old.exists());
+    write(&tag, &ours);
+    fs::remove_file(partial).unwrap();
+    let stage_error = root.join("state/fail-stage");
+    write(&stage_error, "");
+    run("--apply", "STOPPED at build role");
+    assert!(root.join("state/_v3build").exists());
+    write(&parent.join("build/kept"), "work");
+    run("--retire-plan", "STOPPED at retire failed plan");
+    run("--back", "DONE: initial boot jobs");
+    assert!(old.exists());
+    let other = root.join("state/org.hgl-ai.v3.builder-b");
+    write(&other, "another job");
+    run("--retire-plan", "STOPPED at launchd");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "another job");
+    fs::remove_file(other).unwrap();
+    run("--retire-plan", "DONE: failed plan");
+    let archive = fs::read_dir(&parent)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".retired.")
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(archive.join("build/kept")).unwrap(),
+        "work"
+    );
+    fs::remove_file(stage_error).unwrap();
+    let corrected = render(&plan.replace(&sha("fixture"), &sha("corrected")), &deploy);
+    ok(&corrected);
+    let corrected = played(&String::from_utf8(corrected.stdout).unwrap());
+    for name in ["reboot", "build.tar", "deploy.tar"] {
+        write(&root.join(name), "corrected");
+    }
+    executable("mac.sh", &corrected);
+    let restage = root.join("state/restage");
+    let tester = root.join("tester.toml");
+    let reviewed = fs::read_to_string(&tester).unwrap();
+    write(&restage, "");
+    run("--apply", "STOPPED at install and verify");
+    assert!(!parent.join("units").exists());
+    assert!(!root.join("state/org.hgl-ai.v3.builder-a").exists());
+    fs::remove_file(restage).unwrap();
+    write(&tester, &reviewed);
     run("--apply", "STOPPED at install and verify");
     assert!(!old.exists() && root.join("state/off.example.builder").exists());
     assert!(root.join("state/org.hgl-ai.v3.builder-a").exists());
@@ -629,4 +781,17 @@ esac
     assert_eq!(fs::read_to_string(definition).unwrap(), plist);
     assert!(old.exists() && !root.join("state/off.example.builder").exists());
     assert!(parent.join("units/tester/private/live/journal").exists());
+    for worker in ["builder", "tester"] {
+        let config = root.join(format!("{worker}.toml"));
+        let pinned = fs::read_to_string(&config).unwrap();
+        assert!(pinned.contains("step_pool_gib = 24"));
+        write(
+            &config,
+            &pinned.replace("step_pool_gib = 24", "step_pool_gib = 64"),
+        );
+        run("--apply", "STOPPED at installed worker settings");
+        assert!(old.exists() && !root.join("state/off.example.builder").exists());
+        assert!(!grant.exists());
+        write(&config, &pinned);
+    }
 }

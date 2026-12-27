@@ -125,12 +125,15 @@ echo confined
             tables: &str,
             stopped: impl Fn(&Host, &str) -> bool,
         ) -> Result<()> {
-            let s = toml::from_str(&format!(
+            self.home.open()?.stage_on(layout, self.input(tables)?, stopped)
+        }
+
+        fn input(&self, tables: &str) -> Result<Stage> {
+            Ok(toml::from_str(&format!(
                 "host='one'\nmachine='{}'\nuser='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
                 identity("uname", "-n")?,
                 identity("id", "-un")?
-            ))?;
-            self.home.open()?.stage_on(layout, s, stopped)
+            ))?)
         }
 
         fn refused(&self, layout: &Layout, tables: &str, why: &str) -> Result<()> {
@@ -177,6 +180,11 @@ echo confined
         let home = &f.home.path;
         let all = f.tools()? + &f.workers(FOUND, "")?;
         f.refused(&crate::hub::workers(false)?, &all, "hgl-ai#2680")?;
+        f.refused(&layout, &all.replace("includes=['hgl-ai#3193']", ""), "hgl-ai#3193")?;
+        let mut invalid = f.input(&all)?;
+        invalid.endpoint = "wrong://example".into();
+        let err = f.home.open()?.stage_on(&layout, invalid, |_, _| true).unwrap_err();
+        assert!(err.to_string().contains("invalid hub endpoint"));
         assert!(!home.join("host.toml").exists() && !home.join("services").exists());
         f.stage(&layout, &all, false)?;
         let first = f.state()?;
@@ -197,6 +205,7 @@ echo confined
         );
         for (app, root) in [("builder", "build"), ("tester", "test")] {
             let file = fs::read_to_string(home.join(format!("services/{app}.toml")))?;
+            assert_eq!(digest(file.as_bytes()), crate::client::mac_host::worker_digest(&f.input(&all)?, home, app)?);
             let cfg: toml::Table = toml::from_str(&file)?;
             let at = |table: &str, key: &str| PathBuf::from(cfg[table][key].as_str().unwrap());
             let key = format!("credentials/{app}.one.cred");

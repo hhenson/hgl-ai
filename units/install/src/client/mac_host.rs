@@ -73,6 +73,27 @@ pub(crate) fn script(p: Plan) -> Result<String> {
     p.render(&build, &deploy, b, d)
 }
 
+pub(super) fn worker_digest(build: &Stage, home: &Path, name: &str) -> Result<String> {
+    let role = format!("{name}.{}", build.host);
+    let credential = home.join("credentials").join(format!("{role}.cred"));
+    let program = build.program.get(&role).context("missing worker")?;
+    let contracts = build
+        .contracts
+        .as_ref()
+        .context("missing build contracts")?;
+    let (mut cfg, table) = launch::worker_settings(
+        build,
+        name,
+        home,
+        home,
+        &credential,
+        Some(&contracts.sha256),
+        &program.settings,
+    )?;
+    cfg.insert(name.into(), table.into());
+    Ok(digest(toml::to_string(&cfg)?.as_bytes()))
+}
+
 impl Plan {
     fn render(&self, build: &Stage, deploy: &Stage, b: String, d: String) -> Result<String> {
         let parent = plain(&self.parent)?;
@@ -115,10 +136,7 @@ impl Plan {
         );
         let retirement = match (&self.retire, self.bridge) {
             (Some(old), false) => {
-                ensure!(
-                    self.v2_gib == 0 && self.v3_jobs == 8 && self.headroom_gib >= 80,
-                    "worker-only plan needs zero v2 share, eight default jobs and at least 80 GiB headroom"
-                );
+                ensure!(self.v2_gib == 0, "worker-only plan needs zero v2 share");
                 ensure!(
                     word(&old.lane)
                         && word(&old.user)
@@ -153,31 +171,22 @@ impl Plan {
                 && (1..=i64::MAX as u64).contains(&self.min_free_kib),
             "expected positive resource settings"
         );
+        build.check_endpoint()?;
+        deploy.check_endpoint()?;
         Role::Build.inputs(build)?;
         Role::Seat.inputs(deploy)?;
-        for (name, program) in &build.program {
+        for name in build.program.keys() {
             let (unit, host) = name.split_once('.').unwrap_or((name, ""));
             let worker = crate::requests::WORKERS.contains(&unit);
             Role::Build.takes(unit, worker, worker && host == build.host)?;
             ensure!(worker || name == unit, "unexpected build tool role");
-            if worker {
-                for reserved in ["host", "root", "contracts", "tree"] {
-                    ensure!(
-                        !program.settings.contains_key(reserved),
-                        "reserved worker setting {reserved}"
-                    );
-                }
-            }
         }
-        for p in build.program.values().chain(deploy.program.values()) {
+        for (role, p) in build.program.iter().chain(&deploy.program) {
+            let name = role.split('.').next().unwrap();
+            crate::components::sufficient(name, &p.includes)?;
             ensure!(p.path.is_absolute(), "absolute program path required");
             sha(&p.sha256)?;
         }
-        build
-            .tree
-            .as_ref()
-            .context("missing tree")?
-            .check_template()?;
         let contracts = build
             .contracts
             .as_ref()
@@ -223,9 +232,7 @@ impl Plan {
                 .get(&role)
                 .with_context(|| format!("missing {name} of this host"))
         };
-        let builder = &program("builder")?.settings;
-        launch::local_builder(builder)?;
-        ensure!(!builder.contains_key("checks"), "reserved builder checks");
+        let build_home = Path::new(parent).join("build");
         let agent = program("deploy")?;
         for name in launch::agent_units(&agent.settings, "macos-arm64")? {
             ensure!(
@@ -246,11 +253,7 @@ impl Plan {
             .join(format!("{}.cred", hub::agent_on(&deploy.host)));
         launch::deploy_settings(&mut settings, Path::new(&home), deploy, &credential)?;
         let table = toml::Table::from_iter([("deploy".into(), settings.into())]);
-        if !self.bridge {
-            for unit in ["builder", "tester"] {
-                mac_budget::daytime(unit, &program(unit)?.settings)?;
-            }
-        }
+        let resources = mac_budget::plan(build, self.v3_jobs)?;
         let (_, scratch) = mac::scratch_settings(&program("tester")?.settings)?;
         ensure!(scratch == 0, "worker pairs require disk scratch");
         let mut sums = self.sha256.clone();
@@ -283,7 +286,7 @@ impl Plan {
         let plan = if self.bridge {
             "Keep the v2 builder and bridge serving. Check the private v2 builder share."
         } else {
-            "Require v2 routing retired and settled. Disable and unload only the pinned v2 builder. Keep its plist, account and files. No AI login or bridge. Builder and tester each get one place, 24 GiB and four default jobs."
+            "Require v2 routing retired and settled. Disable and unload only the pinned v2 builder. Keep its plist, account and files. No AI login or bridge."
         };
         Ok(include_str!("mac-fresh.sh")
             .replace("@PARENT@", parent)
@@ -305,6 +308,21 @@ impl Plan {
             .replace("@CHECKS@", &checks)
             .replace("@RETIRE@", &retirement)
             .replace("@PLAN@", plan)
+            .replace(
+                "@SHARES@",
+                &format!(
+                    "{resources}. Headroom {} GiB, v2 {} GiB, v3 job share {}.",
+                    self.headroom_gib, self.v2_gib, self.v3_jobs
+                ),
+            )
+            .replace(
+                "@BUILDER_CONFIG@",
+                &worker_digest(build, &build_home, "builder")?,
+            )
+            .replace(
+                "@TESTER_CONFIG@",
+                &worker_digest(build, &build_home, "tester")?,
+            )
             .replace("@PAIRS@", &pairs))
     }
 }
@@ -318,34 +336,47 @@ pub(crate) fn retired(
     use hgl_ai_kit::clock::parse_stamp;
     let record: serde_json::Value =
         serde_json::from_str(text).map_err(|_| anyhow::anyhow!("invalid retirement report"))?;
-    let b = &record["builder"];
+    let rows = record["builders"]
+        .as_array()
+        .context("missing daemon lanes")?;
     let pid: u32 = pid.parse().context("expected launchd PID")?;
-    ensure!(
-        pid != 0
-            && b["label"] == lane
-            && b["pid"] == pid
-            && b["state"] == "retired"
-            && b["busy"] == 0
-            && b["waiting"].is_null()
-            && b["outgoing"].is_null()
-            && b["reachable"] == true
-            && b["proxy"].is_null()
-            && b["restart_window"].is_null()
-            && (b.get("takeover_pending").is_none() || b["takeover_pending"] == false),
-        "no settled retirement of this builder PID"
-    );
     let at = record["retired_at"]
         .as_str()
         .and_then(parse_stamp)
         .context("missing retirement time")?;
-    let seen = b["updated_at"]
-        .as_str()
-        .and_then(parse_stamp)
-        .context("missing heartbeat time")?;
-    ensure!(
-        at < seen && seen <= now && (now - seen).num_seconds() < 120,
-        "need a fresh heartbeat after retirement"
-    );
+    let mut labels = std::collections::BTreeSet::new();
+    for b in rows {
+        let label = b["label"].as_str().context("missing lane label")?;
+        let related = if label == lane {
+            b["proxy"].is_null()
+        } else {
+            b["proxy"] == lane
+        };
+        ensure!(
+            related
+                && !label.is_empty()
+                && labels.insert(label)
+                && pid != 0
+                && b["pid"] == pid
+                && b["state"] == "retired"
+                && b["busy"] == 0
+                && b["waiting"].is_null()
+                && b["outgoing"].is_null()
+                && b["reachable"] == true
+                && b["restart_window"].is_null()
+                && (b.get("takeover_pending").is_none() || b["takeover_pending"] == false),
+            "need settled retirement of every lane of this builder PID"
+        );
+        let seen = b["updated_at"]
+            .as_str()
+            .and_then(parse_stamp)
+            .context("missing heartbeat time")?;
+        ensure!(
+            at < seen && seen <= now && (now - seen).num_seconds() < 120,
+            "need a fresh heartbeat after retirement for every lane"
+        );
+    }
+    ensure!(labels.contains(lane), "missing local builder");
     Ok(())
 }
 
@@ -355,10 +386,10 @@ mod tests {
     use hgl_ai_kit::{Clock, ScriptedClock};
     #[test]
     fn retirement_needs_the_same_idle_pid_after_the_routing_change() {
-        let value = serde_json::json!({"retired_at":"20261217T235950Z","builder":{
+        let value = serde_json::json!({"retired_at":"20261217T235950Z","builders":[{
             "label":"old","pid":85,"busy":0,"reachable":true,"state":"retired",
             "updated_at":"20261217T235958Z"
-        }});
+        }]});
         let now = ScriptedClock::at_epoch().now();
         let check = |v: &serde_json::Value| retired("old", "85", &v.to_string(), now);
         check(&value).unwrap();
@@ -373,12 +404,29 @@ mod tests {
             ("updated_at", "20261218T000100Z".into()),
         ] {
             let mut row = value.clone();
-            row["builder"][field] = bad;
+            row["builders"][0][field] = bad;
             assert!(check(&row).is_err(), "{field}");
+        }
+        let mut shared = value.clone();
+        let mut proxy = value["builders"][0].clone();
+        proxy["label"] = "remote".into();
+        proxy["proxy"] = "old".into();
+        shared["builders"].as_array_mut().unwrap().push(proxy);
+        check(&shared).unwrap();
+        for (key, bad) in [
+            ("busy", 1.into()),
+            ("pid", 86.into()),
+            ("state", "active".into()),
+            ("proxy", "elsewhere".into()),
+            ("updated_at", "20261217T235949Z".into()),
+        ] {
+            let mut changed = shared.clone();
+            changed["builders"][1][key] = bad;
+            assert!(check(&changed).is_err(), "{key}");
         }
         let mut stale = value;
         stale["retired_at"] = "20261217T220000Z".into();
-        stale["builder"]["updated_at"] = "20261217T235800Z".into();
+        stale["builders"][0]["updated_at"] = "20261217T235800Z".into();
         assert!(check(&stale).is_err());
     }
 }

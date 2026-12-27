@@ -53,19 +53,31 @@ impl Resources {
     }
 }
 
-/// A daytime worker has one place and explicit per-step defaults. A recipe
-/// may still supply its own job count. There is no host CPU reservation.
-pub(super) fn daytime(name: &str, settings: &toml::Table) -> Result<()> {
-    let r = Resources::read(name, settings, u64::MAX)?;
+/// Describe the reviewed shares even on the machine that prints the plan.
+/// The target repeats the capacity checks with its own RAM and CPU count.
+pub(super) fn plan(stage: &Stage, jobs: u32) -> Result<String> {
+    let mut planned = 0;
+    let mut lines = Vec::new();
+    for name in ["builder", "tester"] {
+        let p = stage
+            .program
+            .get(&format!("{name}.{}", stage.host))
+            .context("missing worker")?;
+        let r = Resources::read(name, &p.settings, u64::MAX)?;
+        planned += r.jobs();
+        lines.push(format!(
+            "{name} concurrency {}, {} slots, {} GiB, {} default jobs per step",
+            r.concurrency,
+            r.slots(),
+            r.step_pool_gib,
+            r.step_jobs
+        ));
+    }
     ensure!(
-        r.concurrency == 1
-            && r.slots() == 1
-            && r.step_pool_gib == 24
-            && r.step_jobs == 4
-            && r.jobs_by_step.is_empty(),
-        "{name} must have one place, 24 GiB and four default jobs without named overrides"
+        planned <= u64::from(jobs),
+        "worker defaults need {planned} jobs, share is {jobs}"
     );
-    Ok(())
+    Ok(lines.join(". "))
 }
 
 fn v2(text: &str, share: u32, ram: u64) -> Result<String> {

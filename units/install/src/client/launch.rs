@@ -194,6 +194,44 @@ pub(super) fn local_builder(settings: &toml::Table) -> Result<()> {
     Ok(())
 }
 
+// Stage and the root plan must derive identical worker service files.
+pub(super) fn worker_settings(
+    s: &Stage,
+    name: &str,
+    home: &Path,
+    base: &Path,
+    credential: &Path,
+    contracts: Option<&str>,
+    settings: &toml::Table,
+) -> Result<(toml::Table, toml::Table)> {
+    let tree = s.tree.as_ref().context("missing tree settings")?;
+    let mut cfg = toml::Table::new();
+    cfg.insert("tree".into(), tree.at(home, base, &s.host)?);
+    cfg.insert("hub".into(), hub_table(&s.endpoint, credential).into());
+    let mut table = settings.clone();
+    let mut set = |key: &str, value: String| -> Result<()> {
+        ensure!(
+            table.insert(key.into(), value.into()).is_none(),
+            "reserved service setting {key}"
+        );
+        Ok(())
+    };
+    let bin = home.join(".local/bin/v3/bin");
+    let contracts = match contracts {
+        Some(sha) => mac::contracts_at(base, sha),
+        None => base.join("contracts"),
+    };
+    set("host", s.host.clone())?;
+    set("root", base.join(work_root(name)).display().to_string())?;
+    set("contracts", contracts.display().to_string())?;
+    set("tree", bin.join("tree").display().to_string())?;
+    if name == "builder" {
+        set("checks", bin.join("checks").display().to_string())?;
+        local_builder(settings)?;
+    }
+    Ok((cfg, table))
+}
+
 impl Tree {
     pub(super) fn check_template(&self) -> Result<()> {
         // The bridge file is visible inside the role. Credentials belong
@@ -211,17 +249,17 @@ impl Tree {
     }
 
     pub(super) fn settings(&self, host: &Host, label: &str) -> Result<toml::Value> {
+        self.at(&host.home, &host.base, label)
+    }
+
+    fn at(&self, home: &Path, base: &Path, label: &str) -> Result<toml::Value> {
         self.check_template()?;
         let mut t = toml::Table::new();
         t.insert("host".into(), label.into());
         let work = if self.shared_places {
             PathBuf::from(crate::places::ROOT)
         } else {
-            host.home.join(if host.home == host.base {
-                "work"
-            } else {
-                "work/hgl-v3"
-            })
+            home.join(if home == base { "work" } else { "work/hgl-v3" })
         };
         t.insert("work_root".into(), work.display().to_string().into());
         t.insert("clone_url".into(), self.clone_url.clone().into());
@@ -660,26 +698,19 @@ esac
         let args = crate::pair::arguments(if agent { crate::hub::AGENT } else { app });
         match name {
             "builder" | "tester" => {
-                let tree = s.tree.as_ref().context("missing tree settings")?;
-                cfg.insert("tree".into(), tree.settings(host, &s.host)?);
-                cfg.insert("hub".into(), hub.into());
-                let builder = name == "builder";
                 let work = host.base.join(work_root(name));
                 host.managed.dir(&work)?;
                 files::directory(&work, false)?;
-                set("host", s.host.clone().into())?;
-                set("root", work.display().to_string().into())?;
-                let contracts = match settings.contracts.get(name) {
-                    Some(sha) => mac::contracts_at(&host.base, sha),
-                    None => host.base.join("contracts"),
-                };
-                set("contracts", contracts.display().to_string().into())?;
-                set("tree", bin.join("tree").display().to_string().into())?;
+                (cfg, table) = worker_settings(
+                    s,
+                    name,
+                    &host.home,
+                    &host.base,
+                    &credential,
+                    settings.contracts.get(name).map(String::as_str),
+                    &p.settings,
+                )?;
                 env = format!("export HGL_AI_CAP={}\n", arg(&bin.join("cap"))?);
-                if builder {
-                    set("checks", bin.join("checks").display().to_string().into())?;
-                    local_builder(&p.settings)?;
-                }
             }
             "deploy" => {
                 deploy_settings(&mut table, &host.base, s, &credential)?;

@@ -9,7 +9,7 @@ trap 'rc=$?; if [ "$rc" != 0 ]; then echo "STOPPED at $step"; fi' EXIT
 trap 'exit 130' INT TERM HUP
 [ "$#" = 1 ] || exit 1
 mode=$1
-case "$mode" in --dry-run|--check|--apply|--back) ;; *) exit 1 ;; esac
+case "$mode" in --dry-run|--check|--apply|--back|--retire-plan) ;; *) exit 1 ;; esac
 library=/Library
 parent=@PARENT@
 units=$parent/units
@@ -32,9 +32,11 @@ explain() {
     echo "Require @MINIMUM@ KiB free, @MIN_FILES@ open files and @MIN_PROCESSES@ processes, native SDK and clang."
     echo "Verify installer, helpers, private stages, archives, plists, grant syntax and fixed shares."
     echo "@PLAN@"
+    echo "@SHARES@"
+    echo "Lock any previous stages and verify both installed worker settings before retirement."
     if [ -n "$lane" ]; then
-        echo "Operator prerequisite on hub: hgl-ai builder retire $lane, settle its work and supply retired.json."
-        echo "Check retired.json for $lane and the PID of $v2 ($olduser UID $olduid). Require a fresh idle heartbeat after retirement."
+        echo "Operator prerequisite on hub: hgl-ai builder retire $lane and each proxy lane, settle their work and supply retired.json."
+        echo "Check retired.json for $lane and the PID of $v2 ($olduser UID $olduid). Require fresh idle heartbeats for every lane of this daemon after retirement."
     fi
     echo "Create or verify $parent and pin this plan."
     if [ -n "$lane" ]; then
@@ -45,19 +47,20 @@ explain() {
     echo "Create or verify hidden @DEPLOY@ (@DEPLOY_UID@), extract deploy.tar as that user and stage deploy.toml."
     echo "Verify private toolchain, commands, SDK and prompt-free forge read."
     case " $services " in *' bridge '*) echo "Check all three Codex programs as @DEPLOY@." ;; esac
-    echo "Lock both stages and check for pending rolls."
+    echo "Lock both stages, compare both worker settings and check for pending rolls."
     for unit in $services deploy; do
         echo "Prepare $units/$unit and verify its helper, program, private stage and journal."
         if [ "$unit" != deploy ]; then
             echo "Prepare $own.$unit-a and $own.$unit-b with handover and one boot definition."
         fi
     done
-    echo "Install reboot helper, release stage locks and grant only the reviewed helper verbs to @DEPLOY@."
+    echo "Install reboot helper and grant only the reviewed helper verbs to @DEPLOY@."
     for unit in $services; do echo "Start or verify the selected $unit slot, keep its peer unloaded, verify ready to roll."; done
     echo "Start and verify $own.deploy-agent. Leave hub routing unchanged."
     echo "After drain, undo locally as root with /usr/bin/env -i /bin/sh ./mac.sh --back"
     echo "Stop guard, revoke grant, unload pairs, retain work."
-    if [ -n "$lane" ]; then echo "Restore v2 from its pinned plist. After verification on hub: hgl-ai builder resume $lane"; fi
+    echo "After undo of a failed stage, --retire-plan archives the homes and kit programs for a corrected plan."
+    if [ -n "$lane" ]; then echo "Restore v2 from its pinned plist. After verification on hub: hgl-ai builder resume $lane and resume its retired proxy lanes."; fi
 }
 explain
 if [ "$mode" = --dry-run ]; then
@@ -122,29 +125,76 @@ lockf -t 0 9
 step='release ownership'
 generation=$(sum mac.sh)
 owned=no
+retired="retired @BUILD@ @BUILD_UID@ @DEPLOY@ @DEPLOY_UID@ $v2 $lane"
 if exists "$parent"; then
     protected "$parent"
     file "$parent/plan" 600
-    [ "$(cat "$parent/plan")" = "$generation" ] || exit 1
-    owned=yes
+    case "$(cat "$parent/plan")" in
+        "$generation") owned=yes ;;
+        "$retired")
+            case "$mode" in --apply|--check) ;; *) exit 1 ;; esac
+            for name in build deploy build.staged deploy.staged units install helper reboot v2.saved; do
+                if exists "$parent/$name"; then exit 1; fi
+            done
+            owned=retired ;;
+        *) exit 1 ;;
+    esac
     if exists "$units"; then protected "$units"; fi
     if exists "$parent/install"; then file "$parent/install" 755; fi
+    if exists "$parent/undone"; then
+        file "$parent/undone" 600
+        [ "$(cat "$parent/undone")" = "$generation" ] || exit 1
+    fi
 fi
+prepared=no
+for role in build deploy; do
+    if exists "$parent/$role.staged"; then
+        file "$parent/$role.staged" 600
+        [ -d "$parent/$role" ] || exit 1
+    fi
+done
+if exists "$parent/deploy.staged"; then
+    exists "$parent/build.staged" || exit 1
+    prepared=yes
+fi
+
 step='role identities'
-users=$(dscl . -list /Users UniqueID)
+identities() {
+    users=$(dscl . -list /Users UniqueID)
+    names=$(dscl . -list /Users)
+}
+identities
 printf '%s\n' "$users" | awk '$1=="root" && $2==0 {ok=1} END {exit !ok}'
 console=$(stat -f %u /dev/console)
 account() (
     user=$1 uid=$2 home=$parent/$3
     [ "$uid" != "$console" ] || exit 1
+    proof=$parent/$3.uuid
+    record=/Users/$user
+    if exists "$proof"; then file "$proof" 600; fi
+    listed=$(printf '%s\n' "$names" | awk -v name="$user" '$1==name {n++} END {print n+0}')
+    if [ "$listed" = 1 ]; then
+        [ "$owned" != no ] && [ -s "$proof" ] && [ "$(dscl . -read "$record" GeneratedUID)" = "GeneratedUID: $(cat "$proof")" ] || exit 1
+    elif [ "$listed" != 0 ]; then exit 1; fi
     found=$(printf '%s\n' "$users" | awk -v name="$user" -v uid="$uid" '
+        $1==name && NF==1 {next}
         $1==name || $2==uid {if ($1!=name || $2!=uid || seen++) exit 1}
         END {print seen+0}')
     if [ "$found" = 0 ]; then
         if exists "$home" || id -u "$user" >/dev/null || id -un "$uid" >/dev/null; then exit 1; fi
+        if [ "$listed" = 1 ]; then
+            # Only complete the record bearing our root-journalled UUID.
+            attrs=$(dscl . -read "$record")
+            printf '%s\n' "$attrs" | awk -v home="$home" '
+                /^UniqueID:|^AuthenticationAuthority:/ {exit 1}
+                /^UserShell:/ && $0!="UserShell: /usr/bin/false" {exit 1}
+                /^NFSHomeDirectory:/ && $0!="NFSHomeDirectory: " home {exit 1}
+                /^PrimaryGroupID:/ && $0!="PrimaryGroupID: 20" {exit 1}
+                /^(dsAttrTypeNative:)?IsHidden:/ && $2!=1 {exit 1}'
+        fi
         exit 0
     fi
-    [ "$owned" = yes ] && [ "$(id -u "$user")" = "$uid" ] && [ "$(id -un "$uid")" = "$user" ] &&
+    [ "$listed" = 1 ] && [ "$(id -u "$user")" = "$uid" ] && [ "$(id -un "$uid")" = "$user" ] &&
         [ "$(id -g "$user")" = 20 ] || exit 1
     groups=$(id -Gn "$user")
     case " $groups " in '  '|*' admin '*|*' wheel '*) exit 1 ;; esac
@@ -158,17 +208,14 @@ account() (
         no_acl "$home"
     fi
 )
-account @BUILD@ @BUILD_UID@ build
-account @DEPLOY@ @DEPLOY_UID@ deploy
+# Undo needs no login when there cannot yet be a v3 job or grant.
+if [ "$mode" != --back ] || [ "$prepared" = yes ]; then
+    account @BUILD@ @BUILD_UID@ build
+    account @DEPLOY@ @DEPLOY_UID@ deploy
+fi
 
 step='launchd names and overrides'
 overrides=$(launchctl print-disabled system)
-prepared=no
-if exists "$parent/build.staged" && exists "$parent/deploy.staged"; then
-    file "$parent/build.staged" 600
-    file "$parent/deploy.staged" 600
-    prepared=yes
-fi
 for role in bridge deploy builder tester; do
     absent "$own.$role" && ! exists "$daemons/$own.$role.plist" || exit 1
 done
@@ -181,6 +228,9 @@ for job in bridge-a bridge-b builder-a builder-b tester-a tester-b deploy-agent;
             if exists "$daemons/$label.plist"; then exit 1; fi ;;
     esac
     case "$job" in *-b) if exists "$expected"; then exit 1; fi ;; esac
+    if [ "$mode" = --retire-plan ]; then
+        absent "$label" && ! exists "$expected" && [ "$setting" = default ] || exit 1
+    fi
     case "$prepared: $services :$job" in
         yes:*' bridge '*:bridge-*|yes:*:builder-*|yes:*:tester-*|yes:*:deploy-agent) ;;
         *) absent "$label" && ! exists "$expected" && [ "$setting" = default ] || exit 1 ;;
@@ -203,8 +253,9 @@ journal=$parent/v2.saved
 # Retire only a single known legacy builder. Never infer retirement from
 # an absent job, a launchd override, or the state of its bridge.
 old_job() {
-    oldpid=
+    oldpid= registered=no
     if info=$(launchctl print "system/$v2"); then
+        registered=yes
         oldpid=$(printf '%s\n' "$info" | awk -v p="$oldplist" -v u="$olduser" -v x="$oldexe" '
             $NF=="{" {depth++; next}
             $1=="}" {depth--; next}
@@ -213,8 +264,8 @@ old_job() {
             $1=="path" && $3==p {path=1}
             $1=="program" && $3==x {exe=1}
             $1=="username" && $3==u {user=1}
-            $1=="pid" && $3 ~ /^[1-9][0-9]*$/ {pid=$3}
-            END {if (!(path && exe && user && pid)) exit 1; print pid}')
+            $1=="pid" {if ($3 !~ /^[1-9][0-9]*$/) exit 1; pid=$3}
+            END {if (!(path && exe && user)) exit 1; print pid}')
     else
         case "$?" in 3|113|125) ;; *) exit 1 ;; esac
     fi
@@ -255,13 +306,64 @@ if [ "$mode" = --back ]; then
         step='restore original builder'
         launchctl enable "system/$v2"
         old_job
-        if [ -z "$oldpid" ]; then launchctl bootstrap system "$oldplist" || :; fi
-        old_job
+        if [ "$registered" = no ]; then launchctl bootstrap system "$oldplist" || :; fi
+        # The registration can be visible before launchd publishes the PID.
+        tries=0 kicked=no same= count=0
+        while [ "$count" -lt 3 ]; do
+            [ "$tries" -lt 33 ] || exit 1
+            if [ "$tries" != 0 ]; then sleep 1; fi
+            tries=$((tries + 1))
+            old_job
+            if [ -n "$oldpid" ]; then
+                if [ "$oldpid" = "$same" ]; then count=$((count + 1)); else same=$oldpid count=1; fi
+            else
+                same= count=0
+                if [ "$registered" = yes ] && [ "$kicked" = no ]; then
+                    launchctl kickstart "system/$v2" || :
+                    kicked=yes
+                fi
+            fi
+        done
         overrides=$(launchctl print-disabled system)
         [ -n "$oldpid" ] && [ "$(override "$v2")" = enabled ] || exit 1
         rm "$journal"
     fi
+    if [ "$owned" = yes ] && ! exists "$units" && ! exists "$parent/undone"; then
+        new=$(mktemp "$parent/.undo.XXXXXXXX")
+        echo "$generation" > "$new"
+        mv "$new" "$parent/undone"
+    fi
     echo 'DONE: initial boot jobs and grant removed. Original builder preserved. Routing unchanged.'
+    exit 0
+fi
+# An old kit may release its pin only after undo, before unit creation.
+# Archive whole homes under root protection. Never merge or delete their contents.
+lock_homes() {
+    if exists "$parent/deploy"; then exec 8<"$parent/deploy"; lockf -t 0 8; fi
+    if exists "$parent/build"; then exec 7<"$parent/build"; lockf -t 0 7; fi
+}
+if [ "$mode" = --retire-plan ]; then
+    step='retire failed plan'
+    [ "$owned" = yes ] && ! exists "$journal" && ! exists "$grant" && ! exists "$units" || exit 1
+    file "$parent/undone" 600
+    [ "$(cat "$parent/undone")" = "$generation" ] || exit 1
+    for program in install helper reboot; do
+        if exists "$parent/$program"; then
+            file "$parent/$program" 755
+            cmp -s "$program" "$parent/$program" || exit 1
+        fi
+    done
+    lock_homes
+    archive=$(mktemp -d "$parent/.retired.XXXXXXXX")
+    cp "$parent/plan" "$archive/plan"
+    for name in deploy.staged build.staged build deploy install helper reboot; do
+        if exists "$parent/$name"; then mv "$parent/$name" "$archive/$name"; fi
+    done
+    new=$(mktemp "$parent/.plan.XXXXXXXX")
+    echo "$retired" > "$new"
+    mv "$parent/undone" "$archive/undone"
+    mv "$new" "$parent/plan"
+    echo "DONE: failed plan archived in $archive. Use a corrected kit with the same roles."
     exit 0
 fi
 step='free space, limits and SDK'
@@ -291,6 +393,17 @@ for program in install helper reboot; do
     fi
 done
 pairs definitions
+# Read as the build role. Only digests of the exact stage output reach root.
+check_workers() (
+    for worker in builder tester; do
+        case "$worker" in builder) hash=@BUILDER_CONFIG@ ;; tester) hash=@TESTER_CONFIG@ ;; esac
+        actual=$(sudo -n -H -u '#@BUILD_UID@' /usr/bin/env -i /bin/cat "$parent/build/services/$worker.toml" | shasum -a 256)
+        [ "${actual%% *}" = "$hash" ] || exit 1
+    done
+)
+step='installed worker settings'
+lock_homes
+if exists "$parent/build.staged"; then check_workers; fi
 if [ "$prepared" = yes ]; then pairs check; fi
 step='fixed shares'
 ./install install mac-budget build.toml @BUDGET@ < "$config"
@@ -311,6 +424,15 @@ if [ "$owned" = no ]; then
     chmod 755 "$new"
     mv "$new" "$parent"
     owned=yes
+elif [ "$owned" = retired ]; then
+    new=$(mktemp "$parent/.plan.XXXXXXXX")
+    echo "$generation" > "$new"
+    mv "$new" "$parent/plan"
+    owned=yes
+fi
+if exists "$parent/undone"; then
+    file "$parent/undone" 600
+    rm "$parent/undone"
 fi
 if [ -n "$lane" ]; then
     step='stop retired v2 builder'
@@ -319,15 +441,17 @@ if [ -n "$lane" ]; then
         echo "$oldsha" > "$new"
         mv "$new" "$journal"
     fi
-    previous=$oldpid
+    previous=$registered:$oldpid
     old_job
-    [ "$previous" = "$oldpid" ] || exit 1
+    [ "$previous" = "$registered:$oldpid" ] || exit 1
     if [ "$state" = enabled ]; then launchctl disable "system/$v2"; fi
     overrides=$(launchctl print-disabled system)
     [ "$(override "$v2")" = disabled ] || exit 1
-    if [ -n "$oldpid" ]; then launchctl bootout "system/$v2" || :; fi
+    if [ "$registered" = yes ]; then launchctl bootout "system/$v2" || :; fi
     absent "$v2" || exit 1
 fi
+# Stage and the tool checks take their own locks. Pairs verifies again under both.
+exec 8<&- 7<&-
 for program in install helper reboot; do
     if ! exists "$parent/$program"; then
         new=$(mktemp "$parent/.program.XXXXXXXX")
@@ -351,7 +475,18 @@ provision() (
     name=$1 uid=$2 role=$3 home=$parent/$3
     record=/Users/$name
     if ! id -u "$name" >/dev/null; then
-        dscl . -create "$record"
+        proof=$parent/$role.uuid
+        if ! exists "$proof"; then
+            new=$(mktemp "$parent/.identity.XXXXXXXX")
+            uuidgen > "$new"
+            mv "$new" "$proof"
+        fi
+        identities
+        account "$name" "$uid" "$role"
+        if ! printf '%s\n' "$names" | awk -v user="$name" '$1==user {found=1} END {exit !found}'; then
+            dscl . -create "$record" GeneratedUID "$(cat "$proof")"
+        fi
+        [ "$(dscl . -read "$record" GeneratedUID)" = "GeneratedUID: $(cat "$proof")" ] || exit 1
         dscl . -create "$record" UserShell /usr/bin/false
         dscl . -create "$record" IsHidden 1
         dscl . -create "$record" NFSHomeDirectory "$home"
@@ -363,7 +498,7 @@ provision() (
         chown "$uid:20" "$new"
         mv "$new" "$home"
     fi
-    users=$(dscl . -list /Users UniqueID)
+    identities
     account "$name" "$uid" "$role"
     if ! exists "$parent/$role.staged"; then
         as_role "$uid" "$role" /bin/sh -efu -c '

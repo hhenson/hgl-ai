@@ -395,11 +395,19 @@ The profile is TOML. Supply all fields locally.
 | `[release]` | Each agent unit by name with its staged COMMIT.BUILD |
 | `[sha256]` | Lowercase hex for install, helper, reboot, "build.tar" and "deploy.tar" |
 
-For a daytime worker use `bridge=false`, `headroom_gib=80`, `v2_gib=0`
-and `v3_jobs=8`. Set both workers' `settings.resources` to
+Worker-only hosts require `bridge=false` and `v2_gib=0`. For example,
+on a daytime worker set `headroom_gib=80`, `v3_jobs=8` and both workers'
+`settings.resources` to
 `concurrency=1`, `step_pool_gib=24` and `step_jobs=4`, with no named
-overrides. Set `step_max_parallel=1` on the builder only. These are
-startup defaults. No bridge, AI login or seat credentials belong here.
+overrides. Set `step_max_parallel=1` on the builder only. Adjust places,
+pools, jobs and headroom to the approved shares. The dry plan prints the
+configured figures. Startup defaults can be overridden by recipes and live
+rules. No bridge, AI login or seat credentials belong here.
+
+State `includes=["hgl-ai#3193"]` in the tester's program when verified.
+Generation checks stage admission and pins both worker service files.
+Replay compares both files under the stage locks before stopping v2.
+Activation checks them again under the locks.
 
 Review `/usr/bin/env -i /bin/sh ./mac.sh --dry-run` as an ordinary user.
 It prints the plan without inspecting the target. For an inventory use
@@ -407,23 +415,25 @@ It prints the plan without inspecting the target. For an inventory use
 roles from placement and keep deploy orders off the host. Keep an
 intermittent host out of landing traffic pending #6162–#6166.
 
-For a worker-only host the hub operator first runs
-`hgl-ai builder retire "$lane" && at=$(date -u +%Y%m%dT%H%M%SZ)`.
-Confirm accepted and queued work has settled. From a subsequent heartbeat
-prepare the private report on the hub using the same shell.
+For a worker-only host the hub operator identifies the local builder
+`$lane` and every row whose `proxy` is that label in
+`hgl-ai builder list --json`. Run `hgl-ai builder retire LABEL` for each,
+then set `at=$(date -u +%Y%m%dT%H%M%SZ)`. Confirm accepted and queued work
+has settled on every lane. From subsequent heartbeats prepare the private
+report on the hub using the same shell.
 
 ```sh
 umask 077
 hgl-ai builder list --json > builders.jsonl &&
 jq -se --arg lane "$lane" --arg at "$at" '
-  map(select(.label == $lane)) |
-  if length == 1 then {retired_at:$at,builder:.[0]} else error("expected one builder") end
+  map(select(.label == $lane or .proxy == $lane)) |
+  if any(.label == $lane) then {retired_at:$at,builders:.} else error("missing local lane") end
 ' builders.jsonl > retired.json
 ```
 
 Include only `retired.json` in the kit from this step. Root requires
-a reachable retired builder, idle with the local PID, updated after
-retirement and less than 120 seconds ago. Refresh the report if stale.
+each lane to be reachable, retired and idle with the local PID, updated
+after retirement and less than 120 seconds ago. Refresh the report if stale.
 The script disables and unloads that job before creating v3 logins.
 It keeps the plist and work. A seat host keeps its v2 builder running.
 
@@ -442,9 +452,18 @@ access checks before routing. After an external drain, undo locally as
 root with `/usr/bin/env -i /bin/sh ./mac.sh --back`. This unloads the
 initial jobs, removes the grant and boot files and restores the saved
 v2 job. It retains accounts, work and journals. Verify the old builder
-before the operator runs `hgl-ai builder resume "$lane"` on the hub.
+before the operator runs `hgl-ai builder resume LABEL` for each retired lane.
 Routing stays with the operator. Once deploy has rolled, use its rollback
 and handover procedures. The bootstrap refuses a changed slot or binary.
+
+If a permanent kit error prevented staging, use the original kit's
+`--back` first. Before unit creation only, run
+`/usr/bin/env -i /bin/sh ./mac.sh --retire-plan` with that kit. It requires
+the undo record, no grant or jobs and a restored v2 builder on a worker-only
+host. It archives the prior homes and programs under a private root directory
+and keeps the role identities. Generate the corrected kit for the same roles,
+repeat the retirement checks and apply. A partial account can resume only
+with the UUID recorded by root before creation.
 
 ## The build home of a Mac
 

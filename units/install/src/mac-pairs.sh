@@ -628,6 +628,7 @@ if [ "$fresh_install" = no ]; then
     lockf -t 0 9 || fail 'another installation is under way'
 fi
 hold_stages
+if [ "$fresh_install" = yes ] && [ "$mode" = go ]; then check_workers; fi
 before
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM HUP
@@ -646,7 +647,7 @@ kept guard "$guard" 644 || take "$home/services/deploy.toml" "$tmp/settings" @SE
 for one in $services deploy; do make_unit "$one"; done
 place_reboot
 # From here on a stage leaves the programs and the lock as they are.
-exec 8<&- 7<&-
+if [ "$fresh_install" = no ]; then exec 8<&- 7<&-; fi
 keep rules "$granted" 440
 
 # All that can be refused is, before a job is touched.
