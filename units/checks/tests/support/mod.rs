@@ -16,6 +16,15 @@ impl Fixture {
         Self(tempfile::tempdir().unwrap())
     }
 
+    pub fn with_spaces() -> Self {
+        Self(
+            tempfile::Builder::new()
+                .prefix("checks fixture ")
+                .tempdir()
+                .unwrap(),
+        )
+    }
+
     pub fn root(&self) -> &Path {
         self.0.path()
     }
@@ -137,6 +146,8 @@ impl Fixture {
     /// `.git/objects` while a test reads it.
     pub fn init(&self) {
         self.git(&["init", "-q", "-b", "main"]);
+        // Keep fixture bytes unchanged across checkouts, including Git for Windows.
+        self.git(&["config", "core.autocrlf", "false"]);
         self.git(&["config", "maintenance.auto", "false"]);
         self.git(&["config", "gc.auto", "0"]);
     }
@@ -158,7 +169,11 @@ pub fn binary() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
     if dir.ends_with("tests") {
-        return dir.parent().unwrap().join("bin/hgl-ai-checks");
+        return dir
+            .parent()
+            .unwrap()
+            .join("bin/hgl-ai-checks")
+            .with_extension(std::env::consts::EXE_EXTENSION);
     }
     env!("CARGO_BIN_EXE_hgl-ai-checks").into()
 }

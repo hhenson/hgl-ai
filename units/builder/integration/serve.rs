@@ -187,7 +187,7 @@ impl Site {
         let support = Path::new("tests/support").canonicalize().unwrap();
         std::os::unix::fs::symlink(support.join("tree"), root.join("tree")).unwrap();
         fs::write(root.join("list.json"), "[]").unwrap();
-        let mut places = vec![(String::new(), "host-a=demo".to_owned(), root.clone())];
+        let mut checkouts = vec![(String::new(), "host-a=demo".to_owned(), root.clone())];
         for task in TASKS {
             let own = root.join(format!("task-{task}"));
             let task_src = own.join("src");
@@ -196,9 +196,9 @@ impl Site {
                 &["clone", src.to_str().unwrap(), task_src.to_str().unwrap()],
             );
             git(&task_src, &["remote", "set-url", "origin", "."]);
-            places.push((format!("-{task}"), format!("host-a=demo={task}"), own));
+            checkouts.push((format!("-{task}"), format!("host-a=demo={task}"), own));
         }
-        for (of, key, dir) in places {
+        for (of, key, dir) in checkouts {
             let made = json!({"key":key,"dir":dir});
             fs::write(root.join(format!("response{of}.json")), made.to_string()).unwrap();
             let freed = json!({"key":key,"freed":true});

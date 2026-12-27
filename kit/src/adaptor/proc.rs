@@ -29,8 +29,7 @@ use super::unattended;
 /// The environment marker of a turn's processes.
 pub const MARKER: &str = "HGL_AI_TURN";
 
-/// Environment variable for the per-turn bridge note credential.
-pub const NOTE_TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
+pub use crate::hub::relay::NOTE_TOKEN_ENV;
 
 /// Values under this many bytes are never secrets (v2 `MIN_SECRET_BYTES`, hgl-ai#1129).
 pub const MIN_SECRET_BYTES: usize = 8;

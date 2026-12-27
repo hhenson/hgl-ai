@@ -31,6 +31,19 @@ A handler queues a build on the hub that the kit gives it, which the kit
 fences once an `unskip` ends. The worker claims and runs the build on its
 own connection.
 
+## One local step on Windows
+
+On Windows x64 MSVC, `hgl-ai-builder build-one TREE STEP` reads
+`TREE/recipe.toml` and runs the named Windows step in PowerShell, under
+the step's `cwd`. Recipe variables apply first, then step variables. The
+command returns the step's exit code.
+
+Use only a trusted, prepared tree with its tools on PATH and prerequisites
+in place. This runs as the caller with the caller's environment, without
+checkout, isolation, time or memory limits, packing or fleet service.
+Run `cargo test --locked --features integration --test integration_installed`
+to exercise an offline build and a compiler error.
+
 ## Running
 
 `hgl-ai-builder builder serve` reads the kit's hub settings and

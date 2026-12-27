@@ -45,6 +45,7 @@ impl Drop for OwnedDir {
 
 /// Hang guards only: a start or a graceful stop waits on the child's own events.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
 const STOP_GUARD: Duration = Duration::from_secs(5);
 /// How long a readiness attempt waits to connect and to read the NATS greeting.
 const GREETING_TIMEOUT: Duration = Duration::from_secs(1);

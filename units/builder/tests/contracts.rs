@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use hgl_ai_builder::service::Builder;
 #[path = "support/state.rs"]
 mod state;

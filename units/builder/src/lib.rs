@@ -1,12 +1,5 @@
-pub mod build;
 pub mod cache;
 pub mod cap;
-pub mod client {
-    pub mod preflight;
-    pub mod selection;
-    pub mod summary;
-}
-pub mod config;
 pub mod container;
 pub mod driver;
 mod durable;
@@ -25,7 +18,6 @@ pub mod procs;
 #[cfg(all(test, feature = "integration"))]
 #[path = "../tests/support/program.rs"]
 mod program;
-pub mod recipe;
 pub mod render;
 pub mod request;
 pub mod selection;
@@ -33,20 +25,6 @@ pub mod store;
 pub mod summary;
 mod turn;
 pub mod waits;
-pub use build::ProtoError;
-pub use hgl_ai_kit::clock::parse_stamp;
-pub use hgl_ai_kit::redact;
-pub use recipe::{Need, ParserKind, Recipe, RecipeError, Step, StepTrigger};
-pub fn utc_now_stamp() -> String {
-    hgl_ai_kit::clock::utc_stamp(chrono::Utc::now())
-}
-pub fn check_head(h: &str) -> Result<(), ProtoError> {
-    if h.len() == 40 && h.as_bytes().iter().all(u8::is_ascii_hexdigit) {
-        Ok(())
-    } else {
-        Err(ProtoError::Head(h.into()))
-    }
-}
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::{io, path::Path};

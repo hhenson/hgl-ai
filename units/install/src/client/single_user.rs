@@ -1,4 +1,4 @@
-//! One person's own Mac (hgl-ai#5353): the bridge, and the builder and the tester where
+//! One person's own Mac (hgl-ai#5353): the bridge, workers and fleet scheduler where
 //! they are staged, run as LaunchAgents of the person's login session. No sudo and no
 //! other account. All that they have is in one private directory, which is their `HOME`:
 //! of the person's own files only the definitions in `Library/LaunchAgents` are written.
@@ -7,7 +7,7 @@
 //! UID, so Seatbelt is the only boundary: no service starts before cap is seen to refuse
 //! what a run could leave its profile by.
 use super::*;
-use crate::requests::WORKERS;
+use crate::{hub::SCHEDULER, requests::WORKERS};
 use hgl_ai_kit::{Check, Level};
 
 /// The private directory, in the person's home.
@@ -24,7 +24,8 @@ pub(super) const DIRS: [&str; 8] = [
     "cargo",
     "logins",
 ];
-pub(super) const SERVICES: [&str; 3] = ["bridge", "builder", "tester"];
+pub(super) const CAP_USERS: [&str; 3] = ["bridge", "builder", "tester"];
+pub(super) const SERVICES: [&str; 4] = ["bridge", "builder", "tester", SCHEDULER];
 const LABEL: &str = "org.hgl-ai.v3.single";
 /// The labels of a Mac with accounts of its own begin so.
 const DAEMON: &str = "org.hgl-ai.v3.";
@@ -35,6 +36,7 @@ const EXIT: &str = "<key>ExitTimeOut</key><integer>";
 /// The seat and step profiles of cap that a service runs its work in.
 fn profiles(app: &str) -> &'static [&'static str] {
     match app {
+        SCHEDULER => &[], // It emits ticks and runs no jobs.
         "builder" => &["build", "fetch", "source"],
         "tester" => &["test"],
         // A turn of a control role has the profile `seat`.
@@ -561,7 +563,11 @@ impl Login {
             "no service is staged: run install stage --single-user first"
         );
         for app in &staged {
-            let role = format!("{app}.{}", s.host);
+            let role = if *app == SCHEDULER {
+                app.to_string()
+            } else {
+                format!("{app}.{}", s.host)
+            };
             host.credential(&role, &role)
                 .with_context(|| format!("credentials/{role}.cred"))?;
             self.agent(app)?;
@@ -593,7 +599,7 @@ impl Login {
         let root = files::directory(&self.root, false)?;
         let _lock = files::DirectoryLock::acquire(root).context("installation in progress")?;
         let mut ending = vec![];
-        for app in SERVICES {
+        for app in std::iter::once(SCHEDULER).chain(CAP_USERS) {
             if !names.is_empty() && !names.contains(&app) {
                 continue;
             }
@@ -709,7 +715,8 @@ impl Login {
                 out.push(Check::fail(format!("{app} log"), e.to_string(), fix));
             }
             if runs && WORKERS.contains(&app) {
-                out.extend(mac::health(sys, host, app));
+                let program = host.base.join("services/bin").join(app);
+                out.extend(mac::health(sys, host, app, &program));
             }
             for profile in profiles(app).iter().filter(|_| staged) {
                 let name = format!("single-user Seatbelt {profile}");
@@ -1009,7 +1016,7 @@ pub(super) mod tests {
         assert_eq!(stack.mac.asked(), "enable bootstrap");
         assert_eq!(stack.agents(), [format!("{LABEL}.bridge.plist")]);
         // The workers come later. The bridge runs on.
-        let s = stack.staged(&SERVICES)?;
+        let s = stack.staged(&CAP_USERS)?;
         stack.apply(&s)?;
         assert_eq!(stack.mac.asked(), "enable bootstrap enable bootstrap");
         assert_eq!(stack.agents().len(), 3);
@@ -1118,8 +1125,8 @@ pub(super) mod tests {
         let stack = Stack::new()?;
         let none = Settings::bootstrap("one", "one", "nats://127.0.0.1:0");
         stack.refused(&none, "no service is staged");
-        let s = stack.staged(&SERVICES)?;
-        for profile in SERVICES
+        let s = stack.staged(&CAP_USERS)?;
+        for profile in CAP_USERS
             .iter()
             .flat_map(|app| profiles(app).iter().copied())
         {
