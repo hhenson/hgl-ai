@@ -27,6 +27,9 @@ struct Entry {
 pub(super) struct Line {
     entries: Vec<Entry>,
     slots: u32,
+    pub(super) draining: bool,
+    pub(super) returned: usize,
+    pub(super) starts: u64,
 }
 
 impl Line {
@@ -34,6 +37,7 @@ impl Line {
         Self {
             entries: Vec::new(),
             slots,
+            ..Self::default()
         }
     }
 
@@ -50,8 +54,16 @@ impl Line {
         (used, self.entries.len() - used)
     }
 
+    pub(super) fn running(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter(|e| e.at == At::Runs)
+            .map(|e| e.id.as_str())
+            .collect()
+    }
+
     fn take(&mut self, id: &str) -> bool {
-        if self.counts().0 >= self.slots as usize {
+        if self.draining || self.counts().0 >= self.slots as usize {
             return false;
         }
         let Some(next) = self.entries.iter_mut().find(|e| e.at == At::Place) else {
@@ -129,8 +141,13 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.line
-            .send_modify(|line| line.entries.retain(|e| e.id != self.id));
+        self.line.send_modify(|line| {
+            let waiting = |e: &Entry| e.id == self.id && e.at != At::Runs;
+            if line.draining && line.entries.iter().any(waiting) {
+                line.returned += 1;
+            }
+            line.entries.retain(|e| e.id != self.id);
+        });
     }
 }
 

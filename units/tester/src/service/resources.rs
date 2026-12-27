@@ -1,7 +1,7 @@
 //! The figures of the step admission rules, changed while the tester runs (hgl-ai#3191).
 //! The owner's channels and the operator set one with
 //! `hgl-ai rules set tester.<figure>.<host> VALUE --reason TEXT`. Only the tester that has
-//! `tester.lock` follows the document, so each host's row has one writer.
+//! `tester.lock` follows the document. A standby may also mark its presence.
 use super::*;
 use crate::driver::figures;
 use hgl_ai_kit::{Revisions, hub::nats::HISTORY};
@@ -387,9 +387,25 @@ impl Following {
     }
 
     fn row(&self) -> Value {
-        let (used, waiting) = self.line.borrow().counts();
-        json!({"used":used,"waiting":waiting,"host":self.lane.cfg.host,"in_force":self.good,"refused":self.refused,
-            "unknown":self.unknown})
+        let line = self.line.borrow();
+        let (used, waiting) = line.counts();
+        let waiting = waiting + line.returned;
+        let mut row = json!({
+            "used":used, "waiting":waiting, "host":self.lane.cfg.host,
+            "in_force":self.good, "refused":self.refused, "unknown":self.unknown,
+            "slot_pid":std::process::id(), "running":line.running(),
+            "draining":line.draining, "step_starts":line.starts,
+            "queue_stall_seconds":self.lane.cfg.queue_stall_seconds,
+        });
+        if waiting > 0 && (used as u64) < line.limit() {
+            row["idle_since"] = self
+                .written
+                .as_ref()
+                .filter(|last| last["step_starts"] == line.starts)
+                .map(|last| last["idle_since"].clone())
+                .unwrap_or_default();
+        }
+        row
     }
 
     /// Whether the row still has to be written.
@@ -402,7 +418,10 @@ impl Following {
         if !self.owes() {
             return;
         }
-        let row = self.row();
+        let mut row = self.row();
+        if row.get("idle_since").is_some_and(Value::is_null) {
+            row["idle_since"] = utc_stamp(h.clock().now()).into();
+        }
         match replace(h, &self.name(), &row).await {
             Ok(()) => self.written = Some(row),
             Err(error) => tracing::warn!(%error, "showing the step figures needs retry"),
@@ -410,10 +429,59 @@ impl Following {
     }
 }
 
+/// The standby changes only its own marker. The lock holder supplies the run list.
+pub(crate) async fn standby(h: &dyn Hub, host: &str, waiting: bool) -> Result<()> {
+    let name = format!("{IN_FORCE}{host}");
+    let pid = std::process::id();
+    while let Some(mut d) = h.doc_get(&name).await? {
+        if waiting {
+            d.value["standby_pid"] = pid.into();
+        } else if d.value["standby_pid"] == pid {
+            d.value.as_object_mut().unwrap().remove("standby_pid");
+        } else {
+            break;
+        }
+        match h.doc_update(&name, d.value, d.revision).await {
+            Err(HubError::Conflict { .. }) => continue,
+            result => {
+                result?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn handover(row: &Value) -> Option<String> {
+    if !row["standby_pid"].is_number() && row["draining"] != true {
+        return None;
+    }
+    let pid = row["slot_pid"].as_u64()?;
+    let runs = row["running"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let left = if runs.is_empty() {
+        "none".into()
+    } else {
+        runs.join(", ")
+    };
+    Some(format!(
+        "waits for the other slot to end (pid {pid}, runs {left})"
+    ))
+}
+
 async fn replace(h: &dyn Hub, name: &str, v: &Value) -> Result<()> {
     loop {
         let wrote = match h.doc_get(name).await? {
-            Some(d) => h.doc_update(name, v.clone(), d.revision).await,
+            Some(d) => {
+                let mut next = v.clone();
+                if d.value["slot_pid"] == v["slot_pid"] && d.value["standby_pid"].is_number() {
+                    next["standby_pid"] = d.value["standby_pid"].clone();
+                }
+                h.doc_update(name, next, d.revision).await
+            }
             None => h.doc_create(name, v.clone()).await,
         };
         match wrote {
@@ -550,6 +618,34 @@ mod tests {
         drop(second);
         third.acquire(&cancel).await.unwrap();
         assert_eq!(w.line.borrow().counts(), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_step_restarts_the_idle_interval_and_a_stop_keeps_the_queue_visible() {
+        let site = Site::new();
+        let w = site.start();
+        let mut following = Following::new(&w);
+        let h = site.h.as_ref();
+        let waiting = w.enter("a", None);
+        following.take(h, None).await.unwrap();
+        let since = site.row().await["idle_since"].clone();
+        assert!(since.is_string());
+        standby(h, "test-a", true).await.unwrap();
+        site.clock.advance(chrono::Duration::seconds(60));
+        w.line.send_modify(|line| line.starts += 1);
+        following.show(h).await;
+        let row = site.row().await;
+        assert_ne!(row["idle_since"], since);
+        assert_eq!(row["standby_pid"], std::process::id());
+        w.quiesce();
+        drop(waiting);
+        following.show(h).await;
+        let row = site.row().await;
+        assert_eq!(row["waiting"], 1);
+        assert_eq!(row["used"], 0);
+        let reason = handover(&row).unwrap();
+        assert!(reason.contains("waits for the other slot to end"));
+        assert_eq!(row["idle_since"], utc_stamp(site.clock.now()));
     }
 
     fn default_jobs(row: &Value) -> &Value {

@@ -181,6 +181,7 @@ impl Worker {
         let recipe = job.meta.recipe_rev;
         let (rows, stated) = tokio::sync::watch::channel(None);
         let own = self.lane.clone();
+        let line = self.line.clone();
         let running = tokio::task::spawn_blocking(move || {
             let mut running = BTreeSet::<String>::new();
             let mut first = true;
@@ -207,6 +208,9 @@ impl Worker {
                     changes.push(None)
                 }
                 changes.extend(running.difference(&now).map(|_| now.first().cloned()));
+                if now.difference(&running).next().is_some() {
+                    line.send_modify(|line| line.starts += 1);
+                }
                 changes.extend(now.difference(&running).map(|v| Some(v.clone())));
                 // Suites that end without a start change the count alone.
                 if changes.is_empty() && left != stated {

@@ -199,8 +199,12 @@ in the tester's log with its size and the limit, and in the step's reason where
 it was a report that the verdict needs.
 
 The first SIGTERM or SIGINT stops the tester gently (hgl-ai#4091). It takes no
-more messages and starts no more tests. A run that has begun finishes and sends
-its result, and then the tester ends with exit 0. A run that waits for its task,
+more messages and starts no more tests. A stop takes precedence over a
+simultaneous offer. A run still fetching its pack or the build under test drops
+the read, removes partial files and returns to the queue with its original ID.
+The next tester keeps the admission claim and sends no duplicate start event.
+A run past preparation finishes and sends its result. The tester then exits
+with code 0. A run that waits for its task,
 its place or another run's result stays `queued`, and the next start takes it up,
 as it does a night's plan. The log names the runs that the exit waits for. No
 limit of the tester ends that wait: each step has its own time limit. A second
@@ -222,6 +226,12 @@ host starts no other. A signal ends a standby at once. A tester that is
 ending the commands that were left finishes that first, and keeps the lock until then
 (hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
+
+During hand-over, `test resources` and `test status RUN` show the outgoing
+process ID and the run IDs it still holds. The host row records when a queue
+first has a free place and resets that time on a step start. The watcher
+reports `test_queue` after `[tester] queue_stall_seconds` (default 180,
+0 disables it, restart to change).
 
 Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
 for that, in `program` of its `root`, from its start to its end. So a roll that replaces the

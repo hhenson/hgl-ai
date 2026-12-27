@@ -739,6 +739,7 @@ impl Worker {
     /// and stays `queued` in its record, for the next start to take up.
     pub fn quiesce(&self) {
         self.quiet.send_replace(true);
+        self.line.send_modify(|line| line.draining = true);
     }
     async fn quieted(&self) {
         let mut quiet = self.quiet.subscribe();
@@ -924,6 +925,9 @@ impl Worker {
         Ok(reply)
     }
     fn dispatch(&self, id: String) {
+        if *self.quiet.borrow() {
+            return;
+        }
         self.activate(id, |worker, h, id, cancel| async move {
             let begun = AtomicBool::new(false);
             let job = worker.run_job(h.clone(), &id, &cancel, &begun);
@@ -1050,8 +1054,18 @@ impl Worker {
             lane.take(&record)
         })
         .await??;
+        // No step owns this directory yet. Drop the whole read, including any
+        // pending request or hub retry, before removing its partial files.
+        let prepared = tokio::select! {
+            biased;
+            _ = self.quieted() => None,
+            result = self.lane.prepare(h.as_ref(), r, dir.clone(), cancel) => Some(result),
+        };
+        let Some(prepared) = prepared.filter(|_| !*self.quiet.borrow()) else {
+            return self.give_back(h.as_ref(), id, dir, cancel).await;
+        };
         let result = async {
-            let job = self.lane.prepare(h.as_ref(), r, dir, cancel).await?;
+            let job = prepared?;
             advance(h.as_ref(), id, |r| {
                 r["recipe_rev"] = json!(job.meta.recipe_rev);
                 r["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
@@ -1067,12 +1081,52 @@ impl Worker {
         Ok(())
     }
 
+    /// Keep the task and place until partial files are gone. A concurrent
+    /// cancellation or terminal write must never be undone by a hand-over.
+    async fn give_back(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        dir: std::path::PathBuf,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let (lane, run) = (self.lane.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            lane.clear_scratch(Some(&run));
+            crate::lane::cleanup::task(&dir)?;
+            std::fs::remove_file(lane.cfg.root.join("index").join(run))?;
+            Ok(())
+        })
+        .await??;
+        let requeue = || {
+            amend(h, id, |row| {
+                ensure!(!cancel.is_cancelled(), "ended");
+                if row["status"] != "running" {
+                    return Ok(false);
+                }
+                row["status"] = "queued".into();
+                row.as_object_mut().unwrap().remove("taking");
+                Ok(true)
+            })
+        };
+        // A lost acknowledgement can leave the row queued already.
+        let saved = match requeue().await {
+            Ok(d) => d,
+            Err(e) if e.is::<HubError>() => requeue().await?,
+            Err(e) => return Err(e),
+        };
+        if saved.value["status"] == "queued" {
+            self.line.send_modify(|line| line.returned += 1);
+        }
+        Ok(())
+    }
+
     /// A queued run starts: its record says so, and then its event. `None`
     /// when something else took the run on, or ended it.
     async fn begin(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
         let mut started = false;
         let d = amend(h, id, |r| {
-            started = r["status"] == "queued";
+            started = r["status"] == "queued" && !*self.quiet.borrow();
             if started {
                 line::clear(r);
                 r["status"] = "running".into();
@@ -1084,6 +1138,10 @@ impl Worker {
         .await?;
         if !started {
             return Ok(None);
+        }
+        // A fetch handed back to the queue already announced this run.
+        if d.value["sent_start"] == true {
+            return Ok(Some(d));
         }
         publish::started(h, &d.value).await?;
         let d = advance(h, id, |r| r["sent_start"] = true.into()).await?;

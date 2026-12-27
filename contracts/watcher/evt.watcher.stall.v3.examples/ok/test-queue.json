@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "watcher-test-queue-412",
+    "kind": "evt.watcher.stall",
+    "v": 3,
+    "time": "20261227T123300Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "test_queue",
+    "host": "test-a",
+    "waiting": 12,
+    "free": 3,
+    "since": "20261227T123000Z",
+    "limit": {
+      "name": "queue_stall_seconds",
+      "seconds": 180
+    }
+  }
+}

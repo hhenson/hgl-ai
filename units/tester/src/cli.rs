@@ -4,7 +4,7 @@ use crate::{
     build::{Platform, StepStatus, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
     lock::FileLock,
-    service::{Tester, Worker, records, resources::IN_FORCE, way_out},
+    service::{Tester, Worker, records, resources, resources::IN_FORCE, way_out},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -173,14 +173,16 @@ pub(crate) async fn serve_lane(
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;
+    let standby = lock.is_none();
     let host = cfg.host.clone();
     let worker = Worker::new(lane(cfg)?);
     let served: Result<()> = async {
         let (hub, open) = if lock.is_some() {
             // A start waits for a cap that an earlier process left.
             tokio::select! {
-                started = begin(&worker, &h) => started?,
+                biased;
                 Some(()) = stops.next() => return Ok(()),
+                started = begin(&worker, &h) => started?,
             }
             (h.clone(), None)
         } else {
@@ -199,14 +201,24 @@ pub(crate) async fn serve_lane(
             .await?;
         if let Some(open) = open {
             let take = async {
+                if let Err(e) = resources::standby(h.as_ref(), &host, true).await {
+                    tracing::warn!(%e, "could not report standby");
+                }
                 lock = Some(FileLock::wait(path).await?);
+                if let Err(e) = resources::standby(h.as_ref(), &host, false).await {
+                    tracing::warn!(%e, "could not clear standby");
+                }
                 tracing::info!("the other tester has ended: taking work");
                 begin(&worker, &h).await
             };
             let begun = tokio::select! {
-                begun = take => begun,
+                biased;
+                Some(()) = stops.next() => {
+                    worker.quiesce();
+                    return Ok(running.stop().await?);
+                }
                 _ = running.wait(|_| false) => return Ok(running.join().await?),
-                Some(()) = stops.next() => return Ok(running.stop().await?),
+                begun = take => begun,
             };
             if begun.is_err() {
                 let _ = running.stop().await;
@@ -215,9 +227,9 @@ pub(crate) async fn serve_lane(
             open.send_replace(true);
         }
         tokio::select! {
-            // Closing the runner's status channel wakes this wait.
-            _ = running.wait(|_| false) => running.join().await?,
+            biased;
             Some(()) = stops.next() => finish(&worker, running, &mut stops).await?,
+            _ = running.wait(|_| false) => running.join().await?,
         }
         Ok(())
     }
@@ -225,6 +237,12 @@ pub(crate) async fn serve_lane(
     // Keep tester.lock until any work dispatched before the error has ended,
     // including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
+    if standby
+        && lock.is_none()
+        && let Err(e) = resources::standby(h.as_ref(), &host, false).await
+    {
+        tracing::warn!(%e, "could not clear standby");
+    }
     drop(lock);
     served?;
     display(json!({"stopped":true}))
@@ -795,9 +813,12 @@ pub(crate) async fn client(
                 let doc = h.doc_get(&name).await?;
                 let mut row = doc.with_context(|| format!("no {name}"))?.value;
                 if let Some(host) = name.strip_prefix(IN_FORCE)
-                    && let Some(load) = crate::service::resources::load(h, host).await
+                    && let Some(load) = resources::load(h, host).await
                 {
                     row["load"] = json!(load);
+                }
+                if let Some(reason) = resources::handover(&row) {
+                    row["reason"] = reason.into();
                 }
                 rows.push(row);
             }
@@ -812,6 +833,18 @@ pub(crate) async fn client(
                 .await?
                 .context("unknown run")?
                 .value;
+            if matches!(r["status"].as_str(), Some("queued" | "running"))
+                && let Some(host) = r["host"].as_str()
+                && let Ok(Some(row)) = h.doc_get(&format!("{IN_FORCE}{host}")).await
+                && let Some(reason) = resources::handover(&row.value)
+            {
+                if r["status"] == "queued" {
+                    r["reason"] = reason.into();
+                    r.as_object_mut().unwrap().remove("queue_position");
+                } else {
+                    r["handover"] = reason.into();
+                }
+            }
             let mut s: crate::build::Summary = serde_json::from_value(r.clone())?;
             s.wall_ms = s.wall_ms_at(h.clock().now());
             let way = way_out(&r);

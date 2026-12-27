@@ -2,6 +2,95 @@
 use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, start_gated, until, waits};
 use super::*;
 
+/// No builder reply or clock advance releases the first slot. Only the second
+/// slot can get the files, and the original sixteen ids must all get verdicts.
+#[tokio::test]
+async fn a_pair_hands_sixteen_pending_reads_to_the_next_slot() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, files) = pack_files(&p, BTreeMap::new()).await;
+    let seed = worker(dir.path());
+    seed.quiesce();
+    let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), seed);
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: h.clone(),
+    };
+    for i in 1..=16 {
+        let id = format!("20261219-0905{i:02}-ab12cd");
+        let event = another(&p, &built, &id, |b| {
+            b["purpose"] = "artifact".into();
+            b["base_sha"] = b["head"].clone();
+            b["version"] = b["head"].clone();
+        })
+        .await;
+        assert_eq!(tester.handle(&ctx, &message(&event)).await, Handled::Done);
+    }
+    let runs = crate::service::records(h.as_ref()).await.unwrap();
+    assert_eq!(runs.len(), 16);
+    assert!(runs.iter().all(|r| r["status"] == "queued"));
+
+    let start_slot = || {
+        let cfg = json!({"host":"test-a","root":dir.path(),"resources":{"slots":16}});
+        let (signal, signals) = futures::channel::mpsc::unbounded();
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let slot = crate::cli::serve_lane(h.clone(), cfg, signals, Lane::new);
+        (signal, tokio::spawn(slot))
+    };
+    // A pending stop and an immediately available root must choose the stop.
+    let (stop, offered) = start_slot();
+    stop.unbounded_send(()).unwrap();
+    offered.await.unwrap().unwrap();
+    assert!(events(&p, "evt.tester.run").is_empty());
+
+    let slow = p.connect("builder");
+    let mut reads = slow.requests("builder").await.unwrap();
+    let (stop, first) = start_slot();
+    for _ in 0..16 {
+        let delivery = reads.next().await.unwrap().unwrap();
+        // The builder took the request but has not sent a single byte.
+        delivery.ack().await.unwrap();
+    }
+    let mut resources = h.doc_watch("doc.tester.resources.test-a").await.unwrap();
+    until(&mut resources, |r| r["used"] == 16).await;
+    let (end, second) = start_slot();
+    until(&mut resources, |r| r["standby_pid"].is_number()).await;
+    let shown = crate::cli::client(h.as_ref(), "resources", &[], None)
+        .await
+        .unwrap();
+    assert_eq!(shown.value[0]["running"].as_array().unwrap().len(), 16);
+    let id = runs[0]["id"].as_str().unwrap();
+    let status = crate::cli::client(h.as_ref(), "status", &[id.into()], None)
+        .await
+        .unwrap();
+    assert!(status.value["handover"].as_str().unwrap().contains(id));
+
+    let before = h.clock().now();
+    stop.unbounded_send(()).unwrap();
+    first.await.unwrap().unwrap();
+    // A new read while the builder is still silent proves takeover before
+    // even one step's time can elapse on the scripted clock.
+    let delivery = reads.next().await.unwrap().unwrap();
+    assert_eq!(h.clock().now(), before);
+    drop(delivery);
+    drop(reads);
+    let server = builder(&p, files).await;
+    for r in runs {
+        let key = format!("doc.tester.run.{}", r["id"].as_str().unwrap());
+        let mut record = h.doc_watch(&key).await.unwrap();
+        let done = until(&mut record, |r| r["published"] == true).await;
+        assert_eq!(done["status"], "pass", "{done}");
+    }
+    end.unbounded_send(()).unwrap();
+    second.await.unwrap().unwrap();
+    server.abort();
+    assert_eq!(events(&p, "evt.tester.verdict").len(), 16);
+    assert_eq!(events(&p, "evt.tester.run").len(), 32);
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+}
+
 /// One run runs, one waits for its place and one for its result. After the
 /// stop the first finishes, and the next start has the two others.
 #[tokio::test]

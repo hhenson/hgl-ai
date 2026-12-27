@@ -4,7 +4,10 @@ The v3 watcher unit (`hgl-ai#2399`, card **watcher** in `design/v3/3-contracts.m
 for what is stuck and publishes `evt.watcher.stall.v2`. It never acts on a stall and keeps
 no limit in its code.
 
-- **Provides:** `evt.watcher.stall.v2`.
+- **Provides:** `evt.watcher.stall.v2` and `evt.watcher.stall.v3`.
+  The watcher reads `doc.tester.resources.v1` on each scan. A queue with
+  spare places and no step start for the tester's configured interval
+  raises one `test_queue` incident per host on v3. Other stalls stay on v2.
 - **Consumes:** `evt.scheduler.tick.v1`, `doc.scheduler.heartbeat.v1`, `doc.rules.v2`,
   `doc.state.task.v1`, `doc.state.pr.v1`, `doc.state.seat.v2`, `doc.state.host.v1`,
   `doc.state.unit.v1`.

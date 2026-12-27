@@ -30,10 +30,17 @@ mod memory_disk;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
 
+fn queue_stall_seconds() -> u32 {
+    180
+}
+
 #[derive(Deserialize)]
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
+    /// Alert when a queued test has free capacity but no step starts.
+    #[serde(default = "queue_stall_seconds")]
+    pub queue_stall_seconds: u32,
     #[serde(flatten)]
     pub figures: Figures,
     /// Where the figures are read again. Without it they stay as they are.

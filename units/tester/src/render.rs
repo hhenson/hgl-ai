@@ -160,6 +160,9 @@ pub fn status(row: &Value, s: &Summary, way: Option<&str>) -> String {
     let mut t = fit("`--json` gives the whole run", |width, shown| {
         status_at(row, s, width, shown)
     });
+    if let Some(wait) = row["handover"].as_str() {
+        let _ = writeln!(t, "standby {wait}");
+    }
     if let Some(way) = way {
         let _ = writeln!(t, "way out: {way}");
     }
@@ -593,6 +596,9 @@ pub fn resources(rows: &[Value]) -> String {
             .as_f64()
             .map_or_else(|| "-".into(), |n| format!("{n:.2}"));
         let mut notes = Vec::new();
+        if let Some(reason) = row["reason"].as_str() {
+            notes.push(reason.to_owned());
+        }
         let refused = &row["refused"];
         if !refused.is_null() {
             notes.push(format!(

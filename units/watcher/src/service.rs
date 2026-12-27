@@ -25,6 +25,7 @@ use crate::stall::Stall;
 
 pub const TICK_KIND: &str = "evt.scheduler.tick";
 pub const HEARTBEAT_KEY: &str = "doc.scheduler.heartbeat";
+const TESTERS: &str = "doc.tester.resources.";
 const HOST_PREFIX: &str = "doc.state.host.";
 const SEAT_PREFIX: &str = "doc.state.seat.";
 const TASK_PREFIX: &str = "doc.state.task.";
@@ -40,6 +41,7 @@ pub struct Picture {
     pub heartbeat: Option<Value>,
     pub host_keys: Vec<String>,
     pub hosts: Vec<Value>,
+    pub testers: Vec<Value>,
     pub seats: Vec<Value>,
     pub tasks: Vec<Value>,
     pub prs: Vec<Value>,
@@ -66,6 +68,7 @@ pub async fn read_picture(hub: &dyn Hub) -> Result<Picture, HubError> {
         .map(|d| d.value)
         .filter(|v| schema::accepts("doc.scheduler.heartbeat.v1", v));
     let (host_keys, hosts) = read_prefixed(hub, HOST_PREFIX, "doc.state.host.v1").await?;
+    let (_, testers) = read_prefixed(hub, TESTERS, "doc.tester.resources.v1").await?;
     let (_, seats) = read_prefixed(hub, SEAT_PREFIX, "doc.state.seat.v2").await?;
     let (_, tasks) = read_prefixed(hub, TASK_PREFIX, "doc.state.task.v1").await?;
     let (_, prs) = read_prefixed(hub, PR_PREFIX, "doc.state.pr.v1").await?;
@@ -75,6 +78,7 @@ pub async fn read_picture(hub: &dyn Hub) -> Result<Picture, HubError> {
         heartbeat,
         host_keys,
         hosts,
+        testers,
         seats,
         tasks,
         prs,
@@ -116,6 +120,9 @@ pub fn evaluate_picture(picture: &Picture, ledger: &mut Ledger, now: DateTime<Ut
     let mut stalls = Vec::new();
     for finding in fleet_health::evaluate(&picture.rules.fleet, &health_limits, &snapshot, now) {
         stalls.push(finding.to_stall(&health_limits, now));
+    }
+    for tester in &picture.testers {
+        stalls.extend(checks::test_queue(tester, now));
     }
     stalls.extend(disk::check_hosts(&picture.hosts, &limits, now));
     stalls.extend(check_ready_stalled(&picture.prs, &limits, now));
@@ -204,6 +211,8 @@ pub async fn read_doc(hub: Arc<dyn Hub>, name: String) -> Result<(), String> {
         "doc.state.pr.v1"
     } else if name.starts_with(SEAT_PREFIX) {
         "doc.state.seat.v2"
+    } else if name.starts_with(TESTERS) {
+        "doc.tester.resources.v1"
     } else if name.starts_with(HOST_PREFIX) {
         "doc.state.host.v1"
     } else if name.starts_with("doc.state.unit.") {

@@ -50,6 +50,14 @@ pub struct Stall {
 }
 
 impl Stall {
+    pub(crate) fn contract(&self) -> (&'static str, u32) {
+        if self.body["kind"] == "test_queue" {
+            ("evt.watcher.stall.v3", 3)
+        } else {
+            ("evt.watcher.stall.v2", 2)
+        }
+    }
+
     pub fn simple(key: String, about: Option<About>, body: Value, summary: String) -> Self {
         Self {
             key,
