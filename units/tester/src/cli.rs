@@ -284,10 +284,15 @@ pub async fn serve_lane(
     // Keep tester.lock until any work dispatched before the error has ended,
     // including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
-    if standby && let Err(e) = resources::standby(h.as_ref(), &worker.lane, false).await {
-        tracing::warn!(%e, "could not clear standby");
-    }
     drop(lock);
+    if standby {
+        use futures::FutureExt;
+        // Never wait for a second hub read on exit. An uncleared lease expires.
+        let clear = resources::standby(h.as_ref(), &worker.lane, false);
+        if let Some(Err(e)) = clear.now_or_never() {
+            tracing::warn!(%e, "could not clear standby");
+        }
+    }
     progress();
     served?;
     display(json!({"stopped":true}))

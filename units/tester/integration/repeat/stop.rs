@@ -3,6 +3,38 @@ use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, start_gat
 use super::*;
 
 #[tokio::test]
+async fn a_stopped_standby_releases_the_lock_with_lease_reads_held() {
+    use crate::lock::FileLock;
+
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tester.lock");
+    let holder = FileLock::lock(&path).unwrap();
+    let h = p.connect("tester");
+    let row = json!({"host":"test-a","slot_pid":42});
+    let resources = "doc.tester.resources.test-a";
+    h.doc_create(resources, row).await.unwrap();
+    let name = "doc.tester.standby.test-a";
+    let mut lease = h.doc_watch(name).await.unwrap();
+    let cfg = json!({"host":"test-a","root":dir.path()});
+    let cfg = serde_json::from_value(cfg).unwrap();
+    let (stop, signals) = futures::channel::mpsc::unbounded();
+    let served = tokio::spawn(crate::cli::serve_lane(h, cfg, signals, Lane::new));
+    until(&mut lease, |r| r["standby_pid"].is_number()).await;
+
+    // Hold both the cleanup after grant and any retry on exit.
+    let point = format!("get:{name}");
+    let clear = p.hub.gate(&point);
+    let _retry = p.hub.gate(&point);
+    drop(holder);
+    clear.reached().await;
+    stop.unbounded_send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert!(FileLock::try_lock(&path).unwrap().is_some());
+}
+
+#[tokio::test]
 async fn a_stop_during_the_second_replacement_leaves_the_first_queued() {
     use crate::lock::FileLock;
 

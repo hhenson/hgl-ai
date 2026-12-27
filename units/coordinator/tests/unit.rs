@@ -1258,6 +1258,9 @@ fn a_later_superseded_record_cannot_hide_the_current_login() {
 fn missing_and_stale_readings_count_as_over_the_limit() {
     let mut f = fixtures();
     f.rotation();
+    // The other logins have their own vendor accounts.
+    f.usage[1].account = "bbbbbbbbbbbb".into();
+    f.usage[2].account = "cccccccccccc".into();
     for (stamp, ok) in [
         ("20261214T173000Z", true),
         ("20261214T172959Z", false),
@@ -1277,20 +1280,133 @@ fn missing_and_stale_readings_count_as_over_the_limit() {
 }
 
 #[test]
-fn profile_identity_is_per_serving_host() {
-    let mut f = fixtures();
-    for field in ["host", "user", "login", "account"] {
-        f.rotation();
+fn without_a_vendor_account_profile_identity_is_per_serving_host() {
+    let mut f = cause::alone(&["a"]);
+    f.rules.usage_dispatch = serde_json::from_value(json!({"guards":{"a":{
+        "runtime":"codex","profile":"a","model":"balanced","max_age_s":1800,
+        "limits":[{"scope":"all","window":"week"}]
+    }}}))
+    .unwrap();
+    assert!(f.select(1, "impl").is_ok());
+    for field in ["host", "user", "login"] {
         let mut wrong = record("a", "a", 10., NOW, NOW);
         match field {
             "host" => wrong.host = "other".into(),
             "user" => wrong.user = Some("other".into()),
-            "login" => wrong.login = Some("other".into()),
-            _ => wrong.account = "bbbbbbbbbbbb".into(),
+            _ => wrong.login = Some("other".into()),
         }
         f.usage[0] = wrong;
         assert!(f.select(1, "impl").is_err());
     }
+}
+
+#[test]
+fn either_host_can_collect_for_both_logins_of_one_vendor_account() {
+    let mut f = cause::alone(&["a", "b"]);
+    let guard = |login| {
+        json!({
+            "runtime":"codex","profile":login,"model":"balanced","account":"0123456789ab",
+            "max_age_s":1800,"limits":[{"scope":"all","window":"week","stop_at_pct":85}]
+        })
+    };
+    f.rules.usage_dispatch = serde_json::from_value(json!({
+        "guards":{"a":guard("a"),"b":guard("b")}
+    }))
+    .unwrap();
+    for writer in ["a", "b"] {
+        f.usage = vec![record(writer, writer, 50., NOW, NOW)];
+        let mut pool = f.pool();
+        let open = json!(pool.accounts());
+        pool.now += chrono::Duration::seconds(1801);
+        let stale = json!(pool.accounts());
+        for login in ["a", "b"] {
+            assert_eq!(open[login]["open"], true);
+            assert_eq!(open[login]["usage"], "codex.0123456789ab");
+            assert_eq!(stale[login]["open"], false);
+            assert_eq!(stale[login]["detail"], "usage reading is stale");
+        }
+    }
+}
+
+#[test]
+fn only_a_current_reading_of_the_guarded_runtime_and_account_counts() {
+    let mut f = cause::alone(&["a"]);
+    f.rotation();
+    f.usage = vec![record("b", "b", 50., NOW, NOW)];
+    assert!(f.select(1, "impl").is_ok());
+    let mut stopped = record("c", "c", 85., NOW, NOW);
+    stopped.place = 2;
+    f.usage.insert(0, stopped);
+    assert!(f.select(1, "impl").unwrap_err().contains("rotation limit"));
+    f.usage.remove(0);
+    f.usage[0].runtime = "claude".into();
+    assert!(f.select(1, "impl").is_err());
+    f.usage[0].runtime = "codex".into();
+    f.usage[0].replaced_by = Some("bbbbbbbbbbbb".into());
+    assert!(f.select(1, "impl").is_err());
+    f.usage[0].replaced_by = None;
+    f.usage[0].account = "bbbbbbbbbbbb".into();
+    assert!(f.select(1, "impl").is_err());
+    f.usage[0].login = Some("a".into());
+    f.usage[0].host = "a".into();
+    let mut matching = record("b", "b", 50., NOW, NOW);
+    matching.place = 2;
+    f.usage.push(matching);
+    assert!(f.select(1, "impl").is_err());
+    let state = json!(f.pool().accounts());
+    assert_eq!(state["a"]["cause"], "unread");
+    assert!(state["a"].get("usage").is_none());
+}
+
+#[test]
+fn all_guards_of_a_login_must_agree_before_sharing_a_reading() {
+    let mut f = cause::alone(&["a"]);
+    f.rules.mix[0]
+        .models
+        .push(serde_json::from_value(offer("frontier", &["a"])).unwrap());
+    f.usage = vec![record("b", "b", 50., NOW, NOW)];
+    let guard = |model, age| {
+        json!({
+            "runtime":"codex","profile":"a","model":model,"max_age_s":age,
+            "limits":[{"scope":"all","window":"week"}]
+        })
+    };
+    let mut first = guard("balanced", 1800);
+    first["account"] = json!("0123456789ab");
+    let mut other = guard("frontier", 60);
+    other["account"] = json!("bbbbbbbbbbbb");
+    for second in [&other, &guard("balanced", 60)] {
+        f.rules.usage_dispatch = serde_json::from_value(json!({
+            "guards":{"first":first,"second":second}
+        }))
+        .unwrap();
+        for elapsed in [0, 61] {
+            let mut pool = f.pool();
+            pool.now += chrono::Duration::seconds(elapsed);
+            assert!(
+                pool.recommend(&task(1).worker("impl"), CLASS, Request::Bind, None)
+                    .is_err()
+            );
+            let state = json!(pool.accounts());
+            assert_eq!(state["a"]["cause"], "unread");
+            assert!(state["a"].get("usage").is_none());
+        }
+    }
+    // Identity is shared, but each model keeps its own age limit.
+    other["account"] = first["account"].clone();
+    f.rules.usage_dispatch = serde_json::from_value(json!({
+        "guards":{"first":first,"second":other}
+    }))
+    .unwrap();
+    let mut pool = f.pool();
+    pool.now += chrono::Duration::seconds(61);
+    let state = json!(pool.accounts());
+    assert_eq!(state["a"]["usage"], "codex.0123456789ab");
+    assert_eq!(state["a"]["models"]["balanced"]["open"], true);
+    assert_eq!(
+        state["a"]["models"]["frontier"]["detail"],
+        "usage reading is stale"
+    );
 }
 
 #[test]

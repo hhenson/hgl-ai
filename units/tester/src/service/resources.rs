@@ -697,6 +697,44 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_build_read_keeps_the_queue_visible_through_the_threshold() {
+        let site = Site::new();
+        site.file("slots=2");
+        let w = site.start();
+        let mut figures = Following::new(&w);
+        let h = site.h.as_ref();
+        figures.take(h, None).await.unwrap();
+        let mut long = w.enter("long");
+        long.acquire(&Cancel::default()).await.unwrap();
+        long.queued = false;
+
+        let id = "20261218-181500-000022";
+        let row = json!({
+            "id":id,"build":id,"host":"test-a","status":"queued",
+            "platform":w.lane.here.platform,"arch":w.lane.here.arch
+        });
+        h.doc_create(&key(id), row).await.unwrap();
+        let read = site.memory.gate(&format!("get:doc.builder.build.{id}"));
+        w.start(site.h.clone()).await.unwrap();
+        read.reached().await;
+        assert_eq!(w.line.borrow().counts(), (1, 0));
+        w.quiesce();
+        w.drained().await;
+        assert_eq!(get(h, id).await.unwrap().value["status"], "queued");
+        let since = utc_stamp(site.clock.now());
+        figures.show(h).await;
+        site.clock.advance(chrono::Duration::seconds(180));
+        figures.show(h).await;
+        let row = site.row().await;
+        assert_eq!(row["used"], 1);
+        assert_eq!(row["waiting"], 1);
+        assert_eq!(row["queue_stall_seconds"], 180);
+        assert_eq!(row["idle_since"], since);
+        drop(long);
+        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_unbegun_run_returns_even_if_it_already_had_a_place() {
         let site = Site::new();
         let w = site.start();

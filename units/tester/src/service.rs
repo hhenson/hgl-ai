@@ -587,6 +587,12 @@ impl Intake {
     }
 }
 
+#[derive(Default)]
+struct JobState {
+    confirmed_queued: AtomicBool,
+    begun: AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct Worker {
     pub(crate) lane: Arc<Lane>,
@@ -1079,11 +1085,20 @@ impl Worker {
             return;
         }
         self.activate(id, |worker, h, id, cancel| async move {
-            let begun = AtomicBool::new(false);
-            let job = worker.run_job(h.clone(), &id, &cancel, &begun);
-            if let Some(Err(e)) = worker.unless_quiet(&begun, job).await {
-                tracing::warn!(%id,%e,"test run needs recovery");
-                worker.finish_job(h, &id, Err(e)).await;
+            let state = JobState::default();
+            let job = worker.run_job(h.clone(), &id, &cancel, &state);
+            match worker.unless_quiet(&state.begun, job).await {
+                None if state.confirmed_queued.load(Ordering::Relaxed) => {
+                    // A build read or a wait for a leader can precede the
+                    // Turn. The set also deduplicates returns from Turn::drop.
+                    let line = &worker.line;
+                    line.send_if_modified(|line| line.returned.insert(id));
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(%id,%e,"test run needs recovery");
+                    worker.finish_job(h, &id, Err(e)).await;
+                }
+                _ => {}
             }
         });
     }
@@ -1127,8 +1142,8 @@ impl Worker {
         self.lane.in_force(h, &b).await?;
         Ok(b)
     }
-    /// `begun` is set before the record says that the run runs.
-    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
+    /// Set `begun` before the record says that the run runs.
+    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, state: &JobState) -> Result<()> {
         // We are registered in active. If end already looked there, wait
         // for its settlement before reading the queue. Otherwise it sees
         // us and can cancel us even while we wait for this permit.
@@ -1143,6 +1158,7 @@ impl Worker {
         if d.value["status"] != "queued" || !self.owns(&d.value) {
             return Ok(());
         }
+        state.confirmed_queued.store(true, Ordering::Relaxed);
         // Retire the previous attempt before this one can become running.
         self.retire_return(id)?;
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
@@ -1174,7 +1190,7 @@ impl Worker {
             {
                 replaced::check(h.as_ref(), &d.value, &b).await?;
                 // Only the answer starts it: until then it waited for the leader.
-                begun.store(true, Ordering::Relaxed);
+                state.begun.store(true, Ordering::Relaxed);
                 let Some(d) = self.begin(h.as_ref(), id, None).await? else {
                     return Ok(());
                 };
@@ -1193,7 +1209,7 @@ impl Worker {
                 // The newer build can be known before its event has ended this run.
                 replaced::check(h.as_ref(), r, &b).await?;
                 ensure!(!cancel.is_cancelled(), "ended");
-                begun.store(true, Ordering::Relaxed);
+                state.begun.store(true, Ordering::Relaxed);
                 let Some(d) = self.begin(h.as_ref(), id, Some(&mut turn)).await? else {
                     return Ok(());
                 };

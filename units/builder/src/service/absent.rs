@@ -9,9 +9,10 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-const KEPT: [&str; 6] = [
+const KEPT: [&str; 7] = [
     "started_at",
     "landing",
+    "landing_seq",
     "retry_of",
     "automatic_retry",
     "without",

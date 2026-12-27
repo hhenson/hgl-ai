@@ -361,10 +361,10 @@ pub fn artifact(
     anyhow::ensure!(meta.is_file(), "not a file");
     let mode = meta.mode() & 0o777;
     let limit = if large { 512 << 10 } else { MAX };
-    let range = byte_range(bytes, meta.len(), limit).map_err(anyhow::Error::msg)?;
+    // Clamping to an empty file would turn every offset into zero.
     if local
-        && bytes.is_some()
-        && range.start == 0
+        && let Some(bytes) = bytes
+        && let (0, _) = crate::pieces::requested_range(bytes).map_err(anyhow::Error::msg)?
         && let Some(path) = root.join(relative).to_str()
         && offer_matches(Path::new(path), &meta)
     {

@@ -2548,6 +2548,133 @@ async fn figures_are_followed_into_a_rules_bucket_made_again() {
     follow.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_kept_writer_only_blocks_its_own_pool_checkout() {
+    let site = Site::new("").await;
+    let lane = &site.worker.lane;
+    let first = crate::lane::FIRST_POOL_TREE;
+    let second = format!("host-a=demo={}", first + 1);
+    let kept = site.root.path().canonicalize().unwrap();
+    let dir = kept.join("busy");
+    fs::create_dir(&dir).unwrap();
+    *site.script.kept_dir.lock().unwrap() = Some(dir.to_str().unwrap().into());
+    site.script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut tree = site.script.tree.lock().unwrap();
+        tree.checkout["key"] = second.clone().into();
+        tree.list = Some(json!([
+            {"host":"host-a","key":format!("host-a=demo={first}"),"path":dir,
+             "user":{"kind":"build","build":FIRST}},
+            {"host":"host-a","key":second,"path":tree.checkout["dir"]}
+        ]));
+    }
+    let row = landed_artifact(SECOND, "two", 1);
+    let cancel = Cancel::default();
+    // An unknown writer still fences even the second directory.
+    let scoped = site.script.kept_dir.lock().unwrap().take();
+    assert!(lane.take(&row, &cancel).is_err());
+    *site.script.kept_dir.lock().unwrap() = scoped;
+    let (_, taken) = lane.take(&row, &cancel).unwrap();
+    assert_eq!(taken, second);
+    assert!(lane.free(&taken, SECOND).unwrap());
+    let tree = site.script.tree.lock().unwrap();
+    assert_eq!(tree.makes.len(), 1);
+    assert_eq!(tree.makes[0]["task"]["issue"], first + 1);
+}
+
+fn landed_artifact(id: &str, unit: &str, seq: u64) -> Value {
+    let mut r = record(id, "queued");
+    r["purpose"] = "artifact".into();
+    r["unit"] = unit.into();
+    r["landing"] = 12.into();
+    r["landing_seq"] = seq.into();
+    r["head"] = HEAD.into();
+    r
+}
+
+#[tokio::test(start_paused = true)]
+async fn landed_units_run_together_and_a_later_unit_waits_for_activation() {
+    let site = Site::with("", |r| r.slots = Some(3)).await;
+    let (worker, h) = (&site.worker, site.h.as_ref());
+    let cancel = Cancel::default();
+    let slots = &worker.slots;
+    let one = landed_artifact(FIRST, "one", 1);
+    let running = slots.for_build(&one, &cancel).await.unwrap();
+    let two = landed_artifact(SECOND, "two", 1);
+    let other = slots.for_build(&two, &cancel).await.unwrap();
+    let next = landed_artifact(THIRD, "one", 2);
+    h.doc_create(&key(THIRD), next).await.unwrap();
+    let mut d = get(h, THIRD).await.unwrap();
+    let mut waits = Box::pin(worker.claim(h, &mut d, &cancel));
+    assert!(waits.as_mut().now_or_never().is_none());
+    assert_eq!(
+        site.saved(THIRD).await["reason"],
+        format!("waits for build {FIRST} of the same unit")
+    );
+    assert_eq!(slots.available_permits(), 1);
+
+    // No waiting or running landing holds main. Earlier turns still proceed.
+    let refresh = slots.try_activation().unwrap();
+    drop(running);
+    let _held = waits.await.unwrap().unwrap();
+    drop(other);
+    let later = landed_artifact(SECOND, "two", 3);
+    h.doc_create(&key(SECOND), later).await.unwrap();
+    let mut later = get(h, SECOND).await.unwrap();
+    let mut waits = Box::pin(worker.claim(h, &mut later, &cancel));
+    assert!(waits.as_mut().now_or_never().is_none());
+    assert_eq!(
+        site.saved(SECOND).await["reason"],
+        "waits for recipe activation on host-a"
+    );
+    assert_eq!(slots.available_permits(), 2);
+    drop(refresh);
+    assert!(waits.await.unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_landing_during_a_slot_wait_ends_the_old_build_before_checkout() {
+    let site = Site::new("").await;
+    let (worker, h) = (&site.worker, site.h.as_ref());
+    let old = landed_artifact(SECOND, "one", 7);
+    h.doc_create(&key(SECOND), old.clone()).await.unwrap();
+    let mut d = get(h, SECOND).await.unwrap();
+    let busy = worker.slots.acquire().await.unwrap();
+    let cancel = Cancel::default();
+    let mut waits = Box::pin(worker.claim(h, &mut d, &cancel));
+    assert!(waits.as_mut().now_or_never().is_none());
+    let mut new = landed_artifact(FIRST, "one", 8);
+    new["landing"] = 3.into();
+    new["head"] = "c".repeat(40).into();
+    for field in ["repo", "unit", "platform", "arch", "purpose", "status"] {
+        let mut different = new.clone();
+        different[field] = "not-run".into();
+        assert_eq!(landing::newer(&old, [&different].into_iter()), None);
+    }
+    assert_eq!(landing::newer(&new, [&old].into_iter()), None);
+    let mut retry = old.clone();
+    retry["retry_of"] = THIRD.into();
+    assert_eq!(landing::newer(&retry, [&new].into_iter()), None);
+    h.doc_create(&key(FIRST), new).await.unwrap();
+    drop(busy);
+    assert!(waits.await.unwrap().is_none());
+    let saved = site.saved(SECOND).await;
+    assert_eq!(saved["status"], "not-run");
+    assert_eq!(saved["superseded_by"], FIRST);
+    assert_eq!(saved["published"], true);
+    assert!(saved["queue_position"].is_null());
+    assert!(saved["reason"].as_str().unwrap().contains(FIRST));
+    assert!(site.script.tree.lock().unwrap().makes.is_empty());
+    assert_eq!(worker.slots.available_permits(), 1);
+    worker
+        .record_landing(h, "demo", 12, json!({"ended":true,"builds":[SECOND]}))
+        .await
+        .unwrap();
+    assert_eq!(site.script.tree.lock().unwrap().removed, ["host-a=demo=12"]);
+}
+
 /// hgl-ai#3465: the kit fences the hub of an unskipped landing once its handler returns,
 /// and the build that the handler queued is claimed only after that.
 #[tokio::test(start_paused = true)]
@@ -2560,7 +2687,13 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         }
         let root = site.root.path();
         let landed = HEAD;
-        site.script.tree.lock().unwrap().checkout["key"] = "host-a=hgl-ai".into();
+        let first_tree = crate::lane::FIRST_POOL_TREE;
+        let checkout = format!("host-a=hgl-ai={}", first_tree + 1);
+        {
+            let mut tree = site.script.tree.lock().unwrap();
+            tree.busy = 1;
+            tree.checkout["key"] = checkout.clone().into();
+        }
         // Of all waits, only that for a claim that failed has this length.
         let waits = "[builder.waits]\nowner_retry = '7m'\n";
         fs::write(root.join("host.toml"), waits).unwrap();
@@ -2640,6 +2773,16 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         let row = site.saved(&id).await;
         assert_eq!(row["status"], "pass", "{row}");
         assert_eq!(row["published"], true, "{row}");
+        {
+            let tree = site.script.tree.lock().unwrap();
+            assert_eq!(tree.makes.len(), 2);
+            for (make, issue) in tree.makes.iter().zip([first_tree, first_tree + 1]) {
+                assert_eq!(make["task"], json!({"repo":"hgl-ai","issue":issue}));
+                assert_eq!(make["at"], HEAD);
+                assert_eq!(make["user"]["build"], id);
+            }
+            assert!(tree.events.iter().any(|e| e["key"] == checkout));
+        }
         let sent = site.memory.stored();
         assert_eq!(sent.iter().filter(|s| s.subject == BUILT).count(), 1);
         service.stop().await.unwrap();
@@ -2673,7 +2816,8 @@ async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
         )
         .await;
         if purpose == "artifact" {
-            site.script.tree.lock().unwrap().checkout["key"] = format!("host-a={HOME}").into();
+            site.script.tree.lock().unwrap().checkout["key"] =
+                format!("host-a={HOME}={}", crate::lane::FIRST_POOL_TREE).into();
         }
         let record = json!({
             "id": FIRST, "repo": HOME, "unit": "checks", "head": HEAD, "base": base,
