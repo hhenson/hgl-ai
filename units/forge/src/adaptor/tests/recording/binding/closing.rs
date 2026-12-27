@@ -15,6 +15,10 @@ async fn ready_updates_the_generated_closing_block() {
         ("Part of #12\nCloses #41", "Part of #12\nAlso settles #41"),
         ("Ready.", "Closes #12"),
         (
+            "Ready.\n\n```text <!-- example -->\nCloses #404\n```",
+            "Closes #12",
+        ),
+        (
             "Ready.\n\n<!-- hidden\nCloses #404\n-->\n    Closes #404",
             "Closes #12",
         ),

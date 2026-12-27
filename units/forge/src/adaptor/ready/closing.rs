@@ -20,12 +20,8 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
     let mut fence = None;
     let mut comment = false;
     for line in text.lines() {
-        if fence.is_none() && (comment || line.contains("<!--")) {
-            let mut rest = line;
-            while let Some((_, tail)) = rest.split_once(if comment { "-->" } else { "<!--" }) {
-                comment = !comment;
-                rest = tail;
-            }
+        if comment {
+            comment = !line.contains("-->");
             continue;
         }
         let trimmed = line.trim();
@@ -44,6 +40,14 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
             }
         }
         if fence.is_some() {
+            continue;
+        }
+        if line.contains("<!--") {
+            let mut rest = line;
+            while let Some((_, tail)) = rest.split_once(if comment { "-->" } else { "<!--" }) {
+                comment = !comment;
+                rest = tail;
+            }
             continue;
         }
         let directive = trimmed.strip_suffix('.').unwrap_or(trimmed);

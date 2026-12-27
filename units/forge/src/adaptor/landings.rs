@@ -622,6 +622,7 @@ pub(super) async fn left_open(
 }
 
 /// What the forge shows of the task's issue once the landing is closed.
+#[derive(Serialize, Deserialize)]
 enum Task {
     Closed,
     /// It is open, or the landing names none.
@@ -661,10 +662,11 @@ async fn close(
         shut(repo, &path, &what, held.as_deref_mut()).await?;
     }
     let mut extra_failure = None;
+    let settlement = settlement?;
     let mut keeps_open = false;
-    if let Some(settlement) = settlement? {
+    if let Some(settlement) = &settlement {
         keeps_open = settlement.keep_open;
-        for issue in settlement.issues {
+        for &issue in &settlement.issues {
             if let Err(why) =
                 settle_extra(hub, repo, writer, landed, issue, held.as_deref_mut()).await
             {
@@ -672,7 +674,18 @@ async fn close(
             }
         }
     }
-    let task = close_task(repo, landed, keeps_open, held).await?;
+    let task = if settlement.is_some_and(|entry| !entry.issues.is_empty()) {
+        let key = format!("doc.forge.landing-task.{}", digest(&landed.key()));
+        if let Some(doc) = hub.doc_get(&key).await.map_err(|_| HUB)? {
+            serde_json::from_value(doc.value).map_err(|_| HUB)?
+        } else {
+            let task = close_task(repo, landed, keeps_open, held).await?;
+            hub.doc_create(&key, json!(task)).await.map_err(|_| HUB)?;
+            task
+        }
+    } else {
+        close_task(repo, landed, keeps_open, held).await?
+    };
     match extra_failure {
         Some(why) => Err(why),
         None => Ok(task),
@@ -748,34 +761,24 @@ async fn settle_extra(
         return finish_extra(hub, &key, saved.map(|doc| doc.revision)).await;
     }
 
-    // A successful PATCH can lose its reply. The forge's close action remains
-    // in the issue timeline even if someone reopens it before our next attempt.
-    let timeline = repo
-        .timeline(&path)
-        .await
-        .map_err(|_| format!("the timeline of issue #{issue} could not be read"))?;
-    let last_close = timeline
-        .iter()
-        .filter(|row| row["type"] == "close" && row["user"]["id"] == writer)
-        .try_fold(0, |last, row| row["id"].as_u64().map(|id| last.max(id)))
-        .ok_or_else(|| format!("issue #{issue} has an unreadable close action"))?;
+    let marker = format!("<!-- forge-settled-{mark} -->");
     let revision = if let Some(doc) = saved {
-        let before = doc.value.as_u64().ok_or(HUB)?;
-        if last_close > before {
+        // Earlier records used a bare close baseline. They carry no proof
+        // that our comment preceded the close.
+        if let Some(comment) = doc.value["comment"].as_u64()
+            && let Some(after) = doc.value["after"].as_u64()
+            && closed_after_comment(repo, &path, writer, comment.max(after)).await?
+        {
             return finish_extra(hub, &key, Some(doc.revision)).await;
         }
-        doc.revision
+        Some(doc.revision)
     } else {
-        hub.doc_create(&key, json!(last_close))
-            .await
-            .map_err(|_| HUB)?
+        None
     };
-
     let text = format!(
         "Settled by pull request #{} in merge {}.",
         landed.pr, landed.merge
     );
-    let marker = format!("<!-- forge-settled-{mark} -->");
     comment_once(
         repo,
         &api,
@@ -786,8 +789,69 @@ async fn settle_extra(
         held.as_deref_mut(),
     )
     .await?;
+    let comments = repo
+        .list("issue settlement comments", &format!("{path}/comments"))
+        .await
+        .map_err(|_| format!("the settlement comment of issue #{issue} could not be read"))?;
+    let comment = comments
+        .iter()
+        .find(|row| {
+            row["user"]["id"] == writer
+                && row["body"]
+                    .as_str()
+                    .is_some_and(|body| body.trim_end().ends_with(&marker))
+        })
+        .and_then(|row| row["id"].as_u64())
+        .ok_or_else(|| {
+            format!("the forge has not confirmed the settlement comment of issue #{issue}")
+        })?;
+    let after = repo
+        .timeline(&path)
+        .await
+        .map_err(|_| "the settlement timeline could not be read")?
+        .iter()
+        .filter_map(|row| row["id"].as_u64())
+        .max()
+        .unwrap_or(0);
+    let checkpoint = json!({"comment":comment,"after":after});
+    let revision = match revision {
+        Some(revision) => hub.doc_update(&key, checkpoint, revision).await,
+        None => hub.doc_create(&key, checkpoint).await,
+    }
+    .map_err(|_| HUB)?;
     shut(repo, &path, &format!("issue #{issue}"), held).await?;
     finish_extra(hub, &key, Some(revision)).await
+}
+
+/// Attribute a close only while this operation's comment is the latest
+/// settlement comment from the writer. Timeline rows share comment IDs.
+async fn closed_after_comment(
+    repo: &ForgejoForge,
+    path: &str,
+    writer: u64,
+    after: u64,
+) -> Result<bool, String> {
+    let mut rows = repo
+        .timeline(path)
+        .await
+        .map_err(|_| "the settlement timeline could not be read")?;
+    rows.sort_by_key(|row| row["id"].as_u64());
+    for row in rows {
+        if row["user"]["id"] != writer || row["id"].as_u64().is_none_or(|id| id <= after) {
+            continue;
+        }
+        if row["body"].as_str().is_some_and(|body| {
+            body.lines()
+                .last()
+                .is_some_and(|line| line.starts_with("<!-- forge-settled-"))
+        }) {
+            return Ok(false);
+        }
+        if row["type"] == "close" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn finish_extra(

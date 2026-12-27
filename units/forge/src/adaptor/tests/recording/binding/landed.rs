@@ -1370,13 +1370,19 @@ async fn a_restart_resumes_remaining_issues_after_one_was_reopened() {
     rig.forge(|f| {
         assert_eq!(f.extra_issues[&41]["state"], "closed");
         f.extra_issues.get_mut(&41).unwrap()["state"] = json!("open");
+        assert_eq!(f.issue["state"], "closed");
+        f.issue["state"] = json!("open");
     });
     rig.restart().await;
     rig.forge(|f| {
         assert_eq!(f.extra_issues[&41]["state"], "open");
         assert_eq!(f.extra_issues[&43]["state"], "closed");
     });
-    assert_eq!(rig.states(), ["closed", "closed"]);
+    assert_eq!(rig.states(), ["closed", "open"]);
+    assert_eq!(
+        rig.written().iter().filter(|write| *write == ISSUE).count(),
+        1
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1419,4 +1425,26 @@ async fn ready_extras(rig: &Rig, text: &str) {
     ready.body["text"] = json!(text);
     assert_eq!(apply(&rig.ingress, &ready).await, Handled::Done);
     rig.forge(|f| f.written.clear());
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_landing_close_does_not_confirm_a_failed_settlement() {
+    let mut rig = Rig::bound().await;
+    ready_extras(&rig, "Also settles #41").await;
+    rig.forge(|f| {
+        f.plain = 3;
+        f.write_answers = vec![Some(403)];
+    });
+    rig.hear(event(Some(12))).await;
+    rig.forge(|f| {
+        let actor = f.actor;
+        let rows = f.extra_timeline.get_mut(&41).unwrap().as_array_mut().unwrap();
+        rows.push(json!({"id":101,"type":"comment","body":"<!-- forge-settled-other -->","user":{"id":actor}}));
+        rows.push(json!({"id":102,"type":"close","user":{"id":actor}}));
+    });
+    rig.restart().await;
+    rig.forge(|f| {
+        assert_eq!(f.extra_issues[&41]["state"], "closed");
+        assert_eq!(f.extra_comments[&41].as_array().unwrap().len(), 1);
+    });
 }

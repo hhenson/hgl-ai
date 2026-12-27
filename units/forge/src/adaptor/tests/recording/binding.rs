@@ -272,7 +272,21 @@ impl Forge {
                 _ => panic!("unexpected write {path}"),
             };
             let rows = comments.as_array_mut().unwrap();
-            rows.push(json!({"id":rows.len() + 1,"user":{"id":self.actor},"body":input["body"]}));
+            if number == 40 {
+                rows.push(
+                    json!({"id":rows.len() + 1,"user":{"id":self.actor},"body":input["body"]}),
+                );
+            } else {
+                let timeline = self
+                    .extra_timeline
+                    .entry(number)
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .unwrap();
+                let comment = json!({"id":100 + timeline.len(),"type":"comment","user":{"id":self.actor},"body":input["body"]});
+                rows.push(comment.clone());
+                timeline.push(comment);
+            }
         } else if path == "pulls/40" && input["body"].is_string() {
             self.pulls.iter_mut().find(|p| p["number"] == 40).unwrap()["body"] =
                 input["body"].clone();
