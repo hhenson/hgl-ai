@@ -1553,6 +1553,13 @@ async fn long_review_roles_topic_names_and_per_model_reviewer_rounds() {
         .collect();
     assert!(roles.contains(&"designer"), "{roles:?}");
     assert!(roles.contains(&fit_role(&long_a).as_str()), "{roles:?}");
+    assert!(
+        ca["by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|group| group["role"] == fit_role(&long_a) && group["full_role"] == long_a)
+    );
 }
 
 /// Finding 7: `folded` advances monotonically across reopen and late identifying control turns.
@@ -1684,7 +1691,11 @@ async fn punctuation_heavy_128_char_models_publish_distinct_records() {
     let f2 = fit_model(&m2).unwrap();
     assert_ne!(f1, f2);
 
-    for (issue, id_b, id_r, model) in [(86, "b-m1", "r-m1", &m1), (87, "b-m2", "r-m2", &m2)] {
+    for (issue, id_b, id_r, model) in [
+        (86, "b-m1", "r-m1", &m1),
+        (87, "b-m2", "r-m2", &m2),
+        (88, "b-alias", "r-alias", &f1),
+    ] {
         let w = Worker {
             host: "host-a",
             role: "impl",
@@ -1715,9 +1726,14 @@ async fn punctuation_heavy_128_char_models_publish_distinct_records() {
     }
 
     let keys = b.ctx.hub.doc_keys("doc.usage.model.").await.unwrap();
-    assert_eq!(keys.len(), 2, "{keys:?}");
-    for key in keys {
-        let doc = b.model_doc(&key).await.unwrap();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    for model in [&m1, &m2, &f1] {
+        let token = hgl_ai_kit::hub::key_token(&fit_model(model).unwrap()).unwrap();
+        let doc = b
+            .model_doc(&format!("doc.usage.model.claude-a.{token}"))
+            .await
+            .unwrap();
+        assert_eq!(doc["model"], model.as_str());
         assert_eq!(
             doc["cost"],
             json!({"input_tokens": 111, "output_tokens": 11})

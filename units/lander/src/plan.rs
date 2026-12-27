@@ -574,17 +574,42 @@ impl Gate<'_> {
                     None => no_more_retries = true,
                 }
             }
+            // A damaged negative answer cannot authorize another train
+            // build. IdTaken can, even if the foreign build has events.
+            let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
+            let owned = if self.change.is_some_and(Change::is_train)
+                && matches!(sent, Some((_, Told::Late { .. } | Told::Refused { .. })))
+            {
+                let original = request.id.as_deref().context("missing train request")?;
+                hub.doc_get(&format!("{BUILD}.{id}")).await?.map(|doc| {
+                    doc.value["id"] == id
+                        && owns_gate(
+                            &doc.value,
+                            &self.ask.repo,
+                            &self.ask.head,
+                            main,
+                            platform,
+                            &id,
+                            original,
+                        )
+                })
+            } else {
+                None
+            };
+            let matches = |b: &&Value| owned != Some(false) && b["id"] == id;
             if let Some(b) = self
                 .statements("builder", "evt.builder.not_run")
-                .find(|b| b["id"] == id)
+                .find(matches)
             {
                 return Err(not_run("build", platform, b));
             }
             let Some(b) = self
                 .statements("builder", "evt.builder.built")
-                .find(|b| b["id"] == id)
+                .find(matches)
             else {
-                let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
+                if owned == Some(true) {
+                    return Ok(State::Building(id));
+                }
                 match sent.map(|(_, told)| told) {
                     // The builder records a build before it replies.
                     None if recorded(hub, &id).await? => {
@@ -661,6 +686,30 @@ impl Gate<'_> {
 
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
+
+/// Automatic retries retain the original request and get a new build ID.
+pub(crate) fn owns_gate(
+    build: &Value,
+    repo: &str,
+    head: &str,
+    base: &str,
+    platform: &str,
+    original: &str,
+    request: &str,
+) -> bool {
+    let asked = &build["asked"]["request"];
+    let body = &asked["body"];
+    asked["env"]["id"] == request
+        && asked["env"]["sender"] == "lander"
+        && asked["env"]["kind"] == "req.builder.run"
+        && body["repo"] == repo
+        && body["head"] == head
+        && body["base"] == base
+        && body["purpose"] == "gate"
+        && body["unit"] == REPOSITORY
+        && body["id"] == original
+        && stated(body) == platform
+}
 
 fn request_digest(
     ask: &LandAsk,

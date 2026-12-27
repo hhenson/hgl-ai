@@ -43,7 +43,6 @@ const HISTORY: &str = "doc.usage.record-history";
 /// Safe ceiling for public `doc.usage.model.*` / `doc.usage.host.*` values (KV cap is 1,114,112).
 pub const MAX_PUBLIC_BYTES: usize = 900_000;
 /// Maximum `key-token.v1` length (`kit/src/hub/seat.rs`).
-const MAX_KEY_TOKEN: usize = 300;
 /// Maximum `record.v1` `by[].role` length.
 const MAX_ROLE_LEN: usize = 32;
 /// Maximum `doc.usage.model.v1` `model` length.
@@ -97,7 +96,7 @@ impl RecordKey {
         match self {
             Self::Model { account, model } => {
                 let acct = key_token(account).map_err(anyhow::Error::msg)?;
-                let mdl = key_token(model).map_err(anyhow::Error::msg)?;
+                let mdl = model_key_token(model)?;
                 Ok(format!("doc.usage.model.{acct}.{mdl}"))
             }
             Self::Host { host } => {
@@ -111,7 +110,7 @@ impl RecordKey {
         match self {
             Self::Model { account, model } => {
                 let acct = key_token(account).map_err(anyhow::Error::msg)?;
-                let mdl = key_token(model).map_err(anyhow::Error::msg)?;
+                let mdl = model_key_token(model)?;
                 Ok(format!("doc.usage.record-model.{acct}.{mdl}"))
             }
             Self::Host { host } => {
@@ -125,7 +124,7 @@ impl RecordKey {
         match self {
             Self::Model { account, model } => {
                 let acct = key_token(account).map_err(anyhow::Error::msg)?;
-                let mdl = key_token(model).map_err(anyhow::Error::msg)?;
+                let mdl = model_key_token(model)?;
                 Ok(format!("doc.usage.record-mbranch.{acct}.{mdl}.{branch}"))
             }
             Self::Host { host } => {
@@ -139,7 +138,7 @@ impl RecordKey {
         match self {
             Self::Model { account, model } => {
                 let acct = key_token(account).map_err(anyhow::Error::msg)?;
-                let mdl = key_token(model).map_err(anyhow::Error::msg)?;
+                let mdl = model_key_token(model)?;
                 Ok(format!("doc.usage.record-mleaf.{acct}.{mdl}.{leaf}"))
             }
             Self::Host { host } => {
@@ -171,11 +170,11 @@ impl Target {
         if let (Some(account), Some(model)) = (&self.account, &self.model)
             && is_seat(account)
             && key_token(account).is_ok()
-            && let Some(fitted) = fit_model(model)
+            && is_model(model)
         {
             keys.push(RecordKey::Model {
                 account: account.clone(),
-                model: fitted,
+                model: model.clone(),
             });
         }
         keys
@@ -230,9 +229,9 @@ fn is_role(s: &str) -> bool {
 
 /// Fit a worker role (e.g. 33..38-char `review-<stage>`) or topic seat name into
 /// `record.v1` `by[].role` (`^[a-z][a-z0-9-]{0,31}$`) without silently dropping rows.
-/// Distinct inputs that do not fit keep distinct rows via an 8-hex SHA-256 suffix.
+/// A shortened role ends in eight hexadecimal digits from SHA-256.
 pub fn fit_role(role: &str) -> String {
-    if is_role(role) {
+    if is_role(role) && !has_shortened_suffix(role, 8) {
         return role.to_owned();
     }
     tracing::warn!(role, "shortening role name to fit record.v1 by[].role");
@@ -253,48 +252,61 @@ pub fn fit_role(role: &str) -> String {
     {
         sanitized = format!("t-{sanitized}");
     }
-    let digest = format!("{:x}", Sha256::digest(role));
-    let prefix_max = MAX_ROLE_LEN - 9; // "-" + 8 hex digits
-    let prefix: String = sanitized.chars().take(prefix_max).collect();
-    let trimmed = prefix.trim_end_matches('-');
-    let head = if trimmed.is_empty() { "t" } else { trimmed };
-    format!("{head}-{}", &digest[..8])
+    shorten_name(
+        role,
+        &sanitized,
+        8,
+        |prefix| prefix.trim_end_matches('-'),
+        is_role,
+    )
 }
 
-/// Fit a valid `doc.usage.model.v1` model name into `key-token.v1`'s 300-byte limit.
-/// Models that already encode within 300 bytes stay untouched; models with many escaped
-/// punctuation characters keep the longest fitting prefix plus `-` and 16 SHA-256 hex digits.
+/// Fit a valid model name into the key token limit.
 pub fn fit_model(model: &str) -> Option<String> {
     if !is_model(model) {
         return None;
     }
-    if key_token(model).is_ok() {
+    let fits = |name: &str| name.len() <= MAX_MODEL_LEN && key_token(name).is_ok();
+    if fits(model) && !has_shortened_suffix(model, 16) {
         return Some(model.to_owned());
     }
-    tracing::warn!(
-        model,
-        "shortening model name so its key-token fits within 300 bytes"
-    );
-    let digest = format!("{:x}", Sha256::digest(model));
-    let suffix = format!("-{}", &digest[..16]);
-    let max_raw = MAX_MODEL_LEN - suffix.len();
-    let max_encoded = MAX_KEY_TOKEN - suffix.len();
-    let mut prefix = String::new();
-    let mut encoded_len = 0usize;
-    for byte in model.bytes() {
-        let step = if byte.is_ascii_alphanumeric() || byte == b'-' {
-            1
-        } else {
-            3
-        };
-        if prefix.len() + 1 > max_raw || encoded_len + step > max_encoded {
-            break;
+    tracing::warn!(model, "shortening model name for its key token");
+    Some(shorten_name(model, model, 16, std::convert::identity, fits))
+}
+
+fn model_key_token(model: &str) -> Result<String> {
+    let fitted = fit_model(model).ok_or_else(|| anyhow::anyhow!("invalid model name"))?;
+    key_token(&fitted).map_err(anyhow::Error::msg)
+}
+
+// A literal name shaped like an alias must also be shortened to avoid claiming
+// the key of an unrelated long name.
+fn has_shortened_suffix(name: &str, digits: usize) -> bool {
+    name.rsplit_once('-').is_some_and(|(_, tail)| {
+        tail.len() == digits
+            && tail
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn shorten_name(
+    original: &str,
+    readable: &str,
+    digits: usize,
+    trim_prefix: impl Fn(&str) -> &str,
+    fits: impl Fn(&str) -> bool,
+) -> String {
+    let digest = format!("{:x}", Sha256::digest(original));
+    // Both callers provide ASCII prefixes and leave room for at least one byte.
+    for len in (1..=readable.len()).rev() {
+        let prefix = trim_prefix(&readable[..len]);
+        let candidate = format!("{prefix}-{}", &digest[..digits]);
+        if fits(&candidate) {
+            return candidate;
         }
-        prefix.push(char::from(byte));
-        encoded_len += step;
     }
-    let fitted = format!("{prefix}{suffix}");
-    (is_model(&fitted) && key_token(&fitted).is_ok()).then_some(fitted)
+    unreachable!("a one-letter prefix and digest fit both usage limits")
 }
 
 fn hub_stamp(msg: &Message) -> Result<String, String> {
@@ -1525,9 +1537,9 @@ impl TaskRecord {
 
     fn binding_display_role(topic: bool, name: &str, rec: &BindingRecord) -> String {
         if topic && let Some(role) = &rec.control_role {
-            return fit_role(role);
+            return role.clone();
         }
-        fit_role(name)
+        name.to_owned()
     }
 
     fn contributions(&self, task: &Task) -> Result<TaskContributions, String> {
@@ -1596,17 +1608,17 @@ impl TaskRecord {
                         if !topic
                             && let (Some(a), Some(m)) = (&target.account, &target.model)
                             && is_seat(a)
-                            && let Some(fm) = fit_model(m)
+                            && is_model(m)
                         {
                             worker_role_models
                                 .entry(name.clone())
                                 .or_default()
-                                .insert((a.clone(), fm.clone()));
+                                .insert((a.clone(), m.clone()));
                             if is_host(&target.host) {
                                 worker_role_host_models
                                     .entry((name.clone(), target.host.clone()))
                                     .or_default()
-                                    .insert((a.clone(), fm));
+                                    .insert((a.clone(), m.clone()));
                             }
                         }
                         for key in target.record_keys() {
@@ -1876,7 +1888,7 @@ fn reviewer_rounds_for(
         let matches = match key {
             RecordKey::Model { account, model } => {
                 if let (Some(ra), Some(rm)) = (&r.reviewer_account, &r.reviewer_model) {
-                    ra == account && fit_model(rm).as_deref() == Some(model.as_str())
+                    ra == account && rm == model
                 } else if let Some(rh) = &r.reviewer_host {
                     role_host_models
                         .get(&(raw_role.to_owned(), rh.clone()))
@@ -2039,12 +2051,12 @@ impl ControlRecord {
                 && let (Some(account), Some(model)) = (&turn.account, &turn.model)
                 && is_seat(account)
                 && key_token(account).is_ok()
-                && let Some(fitted) = fit_model(model)
+                && is_model(model)
             {
                 let entry = out
                     .entry(RecordKey::Model {
                         account: account.clone(),
-                        model: fitted,
+                        model: model.clone(),
                     })
                     .or_default();
                 entry.cost.add_tokens(run.tokens)?;
@@ -2266,11 +2278,16 @@ fn render_public(
                 })
             })
             .collect();
-        by.push(json!({
-            "role": role,
+        let fitted = fit_role(&role);
+        let mut group = json!({
+            "role": fitted,
             "class": class,
             "tasks": tasks,
-        }));
+        });
+        if fitted != role {
+            group["full_role"] = json!(role);
+        }
+        by.push(group);
     }
     let mut body = json!({
         "cost": cost.value(),
@@ -2320,8 +2337,7 @@ fn render_public_bounded(
     let mut hi = newest.len();
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        let candidate =
-            render_public(key, cost, findings, failures, &root.folded, &newest[..mid])?;
+        let candidate = render_public(key, cost, findings, failures, &root.folded, &newest[..mid])?;
         if json_len(&candidate) <= max_bytes {
             lo = mid;
         } else {
@@ -2522,7 +2538,9 @@ async fn sync_branch(
             }));
         }
         if leaf_summary.rev > 0 {
-            branch.leaves.insert(leaf_sub.to_owned(), leaf_summary.clone());
+            branch
+                .leaves
+                .insert(leaf_sub.to_owned(), leaf_summary.clone());
         }
         if let Some(rev) = put_rev(hub, &name, doc.as_ref(), json!(branch)).await? {
             let summary = match branch.summary(rev) {
@@ -2674,7 +2692,12 @@ async fn collect_done_rows(
                     }
                 }
             }
-            Frontier::Leaf { branch_id, leaf_sub, rev, .. } => {
+            Frontier::Leaf {
+                branch_id,
+                leaf_sub,
+                rev,
+                ..
+            } => {
                 let leaf_id = format!("{branch_id}{leaf_sub}");
                 if leaf_id == own_leaf.leaf_id && own_leaf.rev == rev {
                     own_leaf.leaf.done_rows(&mut rows);
@@ -2744,7 +2767,11 @@ async fn sync_root(
                 healed_branches.insert(branch_id, summary);
                 continue;
             }
-            Ok(CollectRows::HealLeaf { branch_id, leaf_sub, summary }) => {
+            Ok(CollectRows::HealLeaf {
+                branch_id,
+                leaf_sub,
+                summary,
+            }) => {
                 match sync_branch(hub, key, &branch_id, &leaf_sub, &summary).await? {
                     Ok(bs) => {
                         healed_branches.insert(branch_id, bs.summary);
@@ -3175,6 +3202,29 @@ mod tests {
     use super::*;
     use hgl_ai_kit::hub::memory::MemoryHub;
 
+    #[test]
+    fn shortening_respects_role_and_encoded_model_limits() {
+        let role = "r".repeat(32);
+        assert_eq!(fit_role(&role), role);
+        let long_role = format!("{role}x");
+        let fitted_role = fit_role(&long_role);
+        assert_eq!(fitted_role.len(), 32);
+        assert_eq!(fit_role(&long_role), fitted_role);
+        assert_ne!(fit_role(&fitted_role), fitted_role);
+
+        let model = ".".repeat(100);
+        assert_eq!(key_token(&model).unwrap().len(), 300);
+        assert_eq!(fit_model(&model).as_deref(), Some(model.as_str()));
+        let long_model = format!("{model}x");
+        let fitted_model = fit_model(&long_model).unwrap();
+        assert!(key_token(&fitted_model).unwrap().len() <= 300);
+        assert_eq!(
+            fit_model(&long_model).as_deref(),
+            Some(fitted_model.as_str())
+        );
+        assert_ne!(fit_model(&fitted_model).unwrap(), fitted_model);
+    }
+
     fn sample_done_row(issue: u64, day: u64) -> DoneRow {
         DoneRow {
             role: "impl".into(),
@@ -3339,7 +3389,12 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert!(hub.doc_get("doc.usage.host.host-a").await.unwrap().is_none());
+        assert!(
+            hub.doc_get("doc.usage.host.host-a")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Delayed instance A resumes with source_rev 1: fenced by the leaf tombstone.
         sync_target(
@@ -3354,7 +3409,12 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert!(hub.doc_get("doc.usage.host.host-a").await.unwrap().is_none());
+        assert!(
+            hub.doc_get("doc.usage.host.host-a")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Regression in Finding 9: a delayed publisher holding a stale cached leaf/branch with

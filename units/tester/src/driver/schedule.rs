@@ -246,7 +246,7 @@ impl<'a> Schedule<'a> {
                     st.status = StepStatus::Skipped;
                     st.reason = Some(format!("needs step {}, which did not pass", dep.name));
                 }
-                (Ok(spec), None) => match ctx.blocked(step, child) {
+                (Ok(spec), None) => match ctx.blocked(step, &spec, child) {
                     // A stop ends the probe: the step was stopped, not found unusable.
                     _ if external.is_cancelled() => {
                         st.status = StepStatus::Stopped;
@@ -537,6 +537,9 @@ impl Completion {
         let st = &self.summary;
         if self.host_oom {
             Some(HOST_OOM.into())
+        } else if self.blocked {
+            // As a blocked tool that is known before the step starts.
+            None
         } else if opts.gate && st.status == StepStatus::Fail {
             Some("earlier failure".into())
         } else if opts.after_failure.is_some() && st.status == StepStatus::Fail {
@@ -807,6 +810,7 @@ mod tests {
             unreachable: false,
             host_oom: false,
             output_incomplete: false,
+            blocked: false,
             child_ranges: Vec::new(),
         }
     }

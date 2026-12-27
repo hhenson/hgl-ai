@@ -233,6 +233,7 @@ impl Observation {
             let repo = repo.into();
             return Ok(Some(Task { repo, issue }));
         }
+        staged.refusals.date(hub).await?;
         if keep(&mut staged) {
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
@@ -315,6 +316,18 @@ pub(crate) struct Staged {
     pub refusals: Refusals,
     pub landings: BTreeMap<u64, Landing>,
     pub withheld: BTreeMap<String, Withheld>,
+}
+
+impl Staged {
+    /// Find the EVT of each place that an earlier version saved without it.
+    pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        self.refusals.date(hub).await?;
+        for (id, said) in &mut self.withheld {
+            // It named the pull request alone.
+            said.date(hub, id, None).await?;
+        }
+        Ok(())
+    }
 }
 
 impl From<Stage> for Staged {

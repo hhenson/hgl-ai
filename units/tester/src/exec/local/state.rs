@@ -476,6 +476,7 @@ mod tests {
                 script: String::new(),
                 cwd: String::new(),
                 env: vec![],
+                tools: vec![],
                 mem_bytes: 0,
                 time: std::time::Duration::ZERO,
                 address_limit: false,

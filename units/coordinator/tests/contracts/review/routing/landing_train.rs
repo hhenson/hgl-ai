@@ -766,7 +766,7 @@ async fn set_aside(p: &Player, ctx: &Ctx, mut old: Message) -> Message {
 }
 
 // An older kit saved the place without the acceptance timestamp.
-async fn legacy_aside(ctx: &Ctx, m: &Message) -> Message {
+pub(super) async fn legacy_aside(ctx: &Ctx, m: &Message) -> Message {
     let body = json!({"message":m.to_json(),"place":m.place});
     ctx.hub
         .doc_create(&format!("doc.coordinator.aside.{}", m.env.id), body.clone())

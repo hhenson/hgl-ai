@@ -229,9 +229,10 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   (`bound`), never the run's fingerprint or model; unknown token readings (`null`) add
   nothing to `cost`. Worker and topic bindings are keyed apart by seat kind. Pin workers
   have no account/model and count only in `doc.usage.host.<host>`.
-- A valid `doc.usage.model.v1` model whose `key-token.v1` encoding exceeds 300 bytes
-  (or a valid `seat-parts.v1` role/topic name that exceeds `record.v1`'s 32-char `role`
-  pattern) is deterministically shortened with a SHA-256 suffix and logged (`#5416`).
+- A model whose encoded key part exceeds 300 bytes or a role that does not fit the
+  32-character pattern keeps a readable prefix and a SHA-256 suffix, with the same
+  shortening applied to literal names that already match the suffix pattern.
+  The document keeps the original name in `model` or the shortened row's `full_role`.
 - `failures` counts failed turns (`evt.bridge.turn` v2/v3 `phase == "failed"`,
   including `allowance-spent` and `refused`).
 - `findings` counts review findings (`evt.roles.receipt.v2` with `verdict == "findings"`)
