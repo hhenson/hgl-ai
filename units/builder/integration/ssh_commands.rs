@@ -983,8 +983,8 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
 /// hgl-ai#3028, item 2: the new owner has the same remote root, and so the same tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() {
-    // Write directly to stderr so the release log gets the last checkpoint
-    // even if libtest never gets to report the result.
+    // Write directly to stderr so the release log names the handoff wait
+    // the test reached if it is cut off before libtest reports a result.
     let checkpoint = |event: &str| {
         writeln!(std::io::stderr(), "remote checkout handoff: {event}").unwrap();
     };
