@@ -2047,7 +2047,7 @@ impl Worker {
                 "no artifacts"
             );
             return Ok(Reply::value(crate::log::artifact(
-                &self.lane.cfg.root.join("artifacts").join(id),
+                &self.lane.cfg.root,
                 &serde_json::from_value(leader.value.clone())?,
                 step.context("no path")?,
                 bytes,

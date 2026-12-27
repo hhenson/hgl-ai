@@ -327,7 +327,7 @@ fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File>
     Ok(current)
 }
 
-/// Both forms of req.builder.artifact use the log's no-follow walk.
+/// Both forms of req.builder.artifact walk from the configured builder root.
 /// Only the final declared inventory can be fetched.
 pub fn artifact(
     root: &Path,
@@ -352,7 +352,11 @@ pub fn artifact(
         path.split('/').all(|s| !matches!(s, "" | "." | "..")),
         "invalid artifact"
     );
-    let file = open_file(&open_dir(root)?, Path::new(path))?;
+    crate::build::check_build_id(&s.id)?;
+    let relative = Path::new("artifacts").join(&s.id).join(path);
+    // A trailing slash would make O_NOFOLLOW miss the root's final name.
+    let dir = open_dir(root.components().as_path())?;
+    let file = open_file(&dir, &relative)?;
     let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file(), "not a file");
     let mode = meta.mode() & 0o777;
@@ -361,8 +365,8 @@ pub fn artifact(
     if local
         && bytes.is_some()
         && range.start == 0
-        && let Ok(dir) = root.canonicalize()
-        && let Some(path) = dir.join(path).to_str()
+        && let Some(path) = root.join(relative).to_str()
+        && offer_matches(Path::new(path), &meta)
     {
         return Ok(serde_json::json!({
             "path":path,"size":meta.len(),"mode":mode,"dev":meta.dev(),"ino":meta.ino()
@@ -370,6 +374,35 @@ pub fn artifact(
     }
     crate::pieces::reply(file, bytes, Some(mode), limit)
 }
+
+// The tester must be able to open the exact absolute name without links,
+// including above the configured root. If the name changed, keep serving
+// pieces from the descriptor we already hold.
+fn offer_matches(path: &Path, expected: &std::fs::Metadata) -> bool {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let fd = rustix::fs::openat2(
+        rustix::fs::CWD,
+        path,
+        flags,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::NO_SYMLINKS,
+    );
+    #[cfg(target_os = "macos")]
+    let fd = rustix::fs::open(path, flags | OFlags::NOFOLLOW_ANY, Mode::empty());
+    fd.is_ok_and(|fd| {
+        std::fs::File::from(fd)
+            .metadata()
+            .is_ok_and(|m| m.dev() == expected.dev() && m.ino() == expected.ino())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

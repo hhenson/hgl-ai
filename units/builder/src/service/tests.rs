@@ -1487,12 +1487,9 @@ async fn only_the_local_tester_can_opt_in_to_a_file() {
     memory.rights(&crate::rights(true));
     let h = memory.connect("builder.host-a");
     let root = tempfile::tempdir().unwrap();
-    let worker = log_fixture(root.path(), &h, b"").await;
-    let file = root
-        .path()
-        .join("artifacts")
-        .join(FIRST)
-        .join("check/report");
+    let builder = root.path().canonicalize().unwrap();
+    let worker = log_fixture(&builder, &h, b"").await;
+    let file = builder.join("artifacts").join(FIRST).join("check/report");
     let mut ask = message(&json!({"id":FIRST,"step":"artifacts/check/report","bytes":"0-999999"}));
     ask.env.kind = "req.builder.artifact".into();
     ask.env.host = Some("host-a".into());
@@ -1504,7 +1501,7 @@ async fn only_the_local_tester_can_opt_in_to_a_file() {
     let meta = file.metadata().unwrap();
     assert_eq!(
         offer,
-        json!({"path":file.canonicalize().unwrap(),"size":6,
+        json!({"path":file,"size":6,
         "mode":meta.mode() & 0o777,"dev":meta.dev(),"ino":meta.ino()})
     );
     for sender in ["tester.host-b", "operator", "tester", "deploy.host-a"] {
@@ -1530,6 +1527,38 @@ async fn only_the_local_tester_can_opt_in_to_a_file() {
     std::os::unix::fs::symlink(root.path().join("logs").join(FIRST).join("check.log"), file)
         .unwrap();
     assert!(worker.read(&h, &ask).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn artifact_reads_walk_from_the_configured_root() {
+    let (_, h) = hub();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let root = base.join("builder");
+    let worker = log_fixture(&base.join("builder/"), h.as_ref(), b"").await;
+    let ask = json!({"id":FIRST,"step":"artifacts/check/report","bytes":"0-3","local":true});
+    let read = |local| worker.local_read(h.as_ref(), "req.builder.artifact", &ask, local);
+    let artifacts = root.join("artifacts");
+    let build = artifacts.join(FIRST);
+    let check = build.join("check");
+    let moved = dir.path().join("moved");
+    for path in [&artifacts, &build, &check, &root] {
+        std::fs::rename(path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, path).unwrap();
+        for local in [true, false] {
+            assert!(read(local).await.is_err(), "{path:?}, local={local}");
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(&moved, path).unwrap();
+    }
+
+    // An alias above the configured root still permits the normal byte
+    // read, but must never turn into a canonicalized offer.
+    std::fs::rename(&base, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &base).unwrap();
+    let reply = read(true).await.unwrap().value.unwrap();
+    assert!(reply.get("path").is_none());
+    assert_eq!(reply["data"], STANDARD.encode("rep"));
 }
 
 #[tokio::test(start_paused = true)]
