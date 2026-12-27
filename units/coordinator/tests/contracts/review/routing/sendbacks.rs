@@ -591,7 +591,7 @@ async fn pushed(ctx: &Ctx) {
 }
 
 /// The pin worker that wrote HEAD, and rules that offer an implementor.
-async fn pin_worker(p: &Player, ctx: &Ctx, n: u64) {
+pub(super) async fn pin_worker(p: &Player, ctx: &Ctx, n: u64) {
     let pin = json!({"kind":"worker","role":"pin","repo":"demo","issue":12});
     p.connect("bridge.host-a")
         .doc_create(

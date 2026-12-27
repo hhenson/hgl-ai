@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use hgl_ai_kit::{
     Answer, Check, Ctx, Handled, Hub, HubError, Message, Reply, Revision, Running, Service, State,
     Unit,
@@ -2360,6 +2360,16 @@ impl Handling<'_> {
         Ok(Ok(Found { fact, task, staged }))
     }
 
+    /// [`Self::handle_fact`] on the heap, as `boxed_routed` in `routing.rs`.
+    fn boxed_handle_fact<'b>(
+        &'b self,
+        hub: &'b dyn Hub,
+        m: &'b Message,
+        fact: Fact,
+    ) -> BoxFuture<'b, Result<Handled>> {
+        Box::pin(self.handle_fact(hub, m, fact))
+    }
+
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
         // Before anything picks an account by a reading from before this turn.
         if m.env.kind == "evt.bridge.turn" {
@@ -2698,6 +2708,25 @@ impl Handling<'_> {
             }
             return Ok(Handled::Done);
         }
+        let live = (journal, revision);
+        Box::pin(self.fold_live(hub, m, fact, initial, replay, live)).await
+    }
+
+    /// `fold_one` of a task that has not ended. It has its own future, so that
+    /// a reopened issue, whose events are folded inside that of its opening,
+    /// does not hold this frame twice on one stack.
+    async fn fold_live(
+        &self,
+        hub: &dyn Hub,
+        m: &Message,
+        fact: Fact,
+        initial: Option<crate::pull::Staged>,
+        replay: bool,
+        (mut journal, revision): (Journal, Option<Revision>),
+    ) -> Result<Handled> {
+        let task = journal.row.task.clone();
+        let tuning = self.tuning.get();
+        let trigger = m.place.seq;
         if let Fact::Bound(_, seat) = &fact {
             // The bridge wrote the bind of a step that had no answer.
             if let Some(rev) = revision
@@ -3123,7 +3152,7 @@ impl Unit for Dispatch {
         for (m, fact) in facts {
             // Boxed, as each large step below it: a debug build must fit in
             // the stack of a test's thread.
-            match Box::pin(pass.handle_fact(hub, &m, fact)).await {
+            match pass.boxed_handle_fact(hub, &m, fact).await {
                 Ok(Handled::Done) => {
                     let left = match Box::pin(left_to_owner(hub, &pass.reading, &m)).await {
                         Ok(left) => left,

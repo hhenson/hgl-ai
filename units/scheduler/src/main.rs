@@ -1,12 +1,13 @@
-//! The scheduler service (`serve` / `run`) and the `hgl-ai schedule list|trigger` commands.
+//! The scheduler service (`serve` / `run`) and the `hgl-ai schedule` commands.
 
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use hgl_ai_kit::hub::nats::NatsHub;
 use hgl_ai_kit::settings::{self, HubSettings};
 use hgl_ai_kit::{UtcClock, command};
+use hgl_ai_scheduler::command::{Cmd, parse, serves};
 
 #[derive(serde::Deserialize)]
 struct Settings {
@@ -42,7 +43,7 @@ impl command::Command for Scheduler {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
-        let serve = hgl_ai_scheduler::command::serves(&ctx.args)?;
+        let serve = serves(&ctx.args)?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -59,13 +60,29 @@ impl command::Command for Scheduler {
                     result?;
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 }
-                let hub = command::hub(ctx, || command_hub_settings(&ctx.host_file()?)).await?;
-                hgl_ai_scheduler::command::run(
-                    hub.as_ref(),
-                    &ctx.args,
-                    ctx.request.as_ref(),
-                    &ctx.env,
-                )
+                let cmd = parse(&ctx.args, ctx.request.as_ref())?;
+                let mut operator_url = None;
+                let hub = command::hub(ctx, || {
+                    let path = ctx.host_file()?;
+                    if matches!(cmd, Cmd::Tick { .. }) {
+                        let cfg: HubSettings = settings::load_from(&path, "hub")?;
+                        operator_url = Some(cfg.url.clone());
+                        Ok(cfg)
+                    } else {
+                        command_hub_settings(&path)
+                    }
+                })
+                .await?;
+                cmd.run(hub.as_ref(), &ctx.env, async {
+                    let cfg = settings::load_from::<Settings>(&ctx.host_file()?, "scheduler")?.hub;
+                    ensure!(
+                        operator_url.as_ref() == Some(&cfg.url),
+                        "operator and scheduler must use the same hub"
+                    );
+                    let scheduler =
+                        NatsHub::connect(&cfg.url, &cfg.credential_path()?, hub.clock()).await?;
+                    Ok(Arc::new(scheduler) as Arc<dyn hgl_ai_kit::Hub>)
+                })
                 .await
             })
     }

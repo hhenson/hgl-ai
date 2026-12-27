@@ -89,6 +89,33 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
         .await
         .unwrap();
 
+    // No daemon yet. Authenticate both keys and publish under the scheduler lease.
+    let offline = Command::new(program())
+        .env("HGL_AI_HOST_FILE", &settings)
+        .args([
+            "schedule",
+            "tick",
+            "watch",
+            "--reason",
+            "before start",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(offline.status.success(), "{offline:?}");
+    let result: Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(result["published"], true);
+    let delivery = ticks.next().await.unwrap().unwrap();
+    let msg = delivery.message.as_ref().unwrap();
+    assert_eq!(msg.env.sender, "scheduler");
+    assert_eq!(msg.env.id, result["id"]);
+    assert_eq!(msg.body["manual"], true);
+    assert_eq!(msg.body["manual_id"], result["manual_id"]);
+    assert_eq!(msg.body["due"], result["due"]);
+    assert_eq!(msg.body["by"], "operator");
+    assert_eq!(msg.body["reason"], "before start");
+    delivery.ack().await.unwrap();
+
     // Start the real scheduler daemon.
     let daemon = Daemon(
         Command::new(program())

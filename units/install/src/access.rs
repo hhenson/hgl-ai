@@ -18,6 +18,7 @@ use std::{
 };
 
 pub mod release;
+pub mod window;
 
 /// Marks the users that this command made. It never takes over another one.
 const MAIL: &str = "v3.invalid";
@@ -457,7 +458,7 @@ fn names(rule: &Value) -> Vec<String> {
     listed(rule, "push_whitelist_usernames")
 }
 
-fn listed(rule: &Value, key: &str) -> Vec<String> {
+pub(crate) fn listed(rule: &Value, key: &str) -> Vec<String> {
     let all = rule[key].as_array();
     let all = all.into_iter().flatten().filter_map(Value::as_str);
     all.map(str::to_owned).collect()
@@ -511,7 +512,7 @@ pub fn site(api: &str) -> Result<&str> {
     api.strip_suffix("/api/v1").context("unknown api_base")
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
@@ -604,6 +605,24 @@ impl Door {
         Ok(false)
     }
 
+    /// See to it that the administrator of an earlier run is gone, wherever that run kept its
+    /// token. The forge deletes the tokens with it, and takes nothing more of what is left.
+    pub fn retire(&self, sys: &dyn System, name: &str) -> Result<()> {
+        ensure!(
+            name.starts_with(TEMPORARY),
+            "the administrator is not this command's: it has no name of a temporary one"
+        );
+        if self.is_there(sys, name)? {
+            // The answer counts for nothing. The list does.
+            let _ = sys.run(&self.admin(&["delete", "--username", name])?);
+            ensure!(
+                !self.is_there(sys, name)?,
+                "the forge did not delete the administrator {name}"
+            );
+        }
+        Ok(())
+    }
+
     /// The name goes to the file before the forge makes the user, so that a
     /// run that is killed here leaves no unknown administrator.
     /// `keep_password` for what the forge takes a password alone.
@@ -677,20 +696,7 @@ impl Door {
         let Some(admin) = self.token_file()? else {
             return Ok(());
         };
-        let name = &admin.name;
-        ensure!(
-            name.starts_with(TEMPORARY),
-            "{} is not this command's",
-            self.admin_token.display()
-        );
-        if self.is_there(sys, name)? {
-            // The answer counts for nothing. The list and the token do.
-            let _ = sys.run(&self.admin(&["delete", "--username", name])?);
-            ensure!(
-                !self.is_there(sys, name)?,
-                "the forge did not delete the administrator {name}"
-            );
-        }
+        self.retire(sys, &admin.name)?;
         // With no answer the forge is down, and it has no such user any more.
         if !admin.token.is_empty() {
             let api = Api {

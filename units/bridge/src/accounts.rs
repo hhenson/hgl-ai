@@ -10,7 +10,7 @@ use kit::{
     Check, HubError,
     clock::{Clock, parse_stamp},
 };
-use std::process::Stdio;
+use std::{collections::BTreeSet, process::Stdio};
 use tokio::{
     io::AsyncReadExt,
     process::Command,
@@ -123,25 +123,50 @@ impl Adaptor for Scripted {
     }
 }
 
-/// The words before an adaptor's own.
+/// The process that answers an adaptor command.
 #[derive(Debug, PartialEq)]
-pub(super) struct Program(pub PathBuf, pub Vec<String>);
+pub(super) struct Program {
+    executable: PathBuf,
+    args: Vec<String>,
+    host_file: Option<PathBuf>,
+}
 
 impl Program {
+    pub fn new(executable: PathBuf, args: Vec<String>) -> Self {
+        Self {
+            executable,
+            args,
+            host_file: None,
+        }
+    }
+
+    fn command(&self, words: &[&str]) -> Command {
+        let mut cmd = Command::new(&self.executable);
+        cmd.args(&self.args).args(words);
+        if let Some(path) = &self.host_file {
+            cmd.env(kit::settings::HOST_FILE_ENV, path);
+        }
+        cmd
+    }
+
     fn of(opts: &Options, login: &Login, own: Option<&str>) -> Self {
         let runtime = &login.runtime;
         if own == Some(login.user.as_str()) {
             let set = opts.adaptors.get(runtime).cloned();
-            return Self(
-                set.unwrap_or_else(|| format!("seat-{runtime}").into()),
-                Vec::new(),
-            );
+            return Self {
+                executable: set.unwrap_or_else(|| format!("seat-{runtime}").into()),
+                args: Vec::new(),
+                // A host file selected with --host-file need not be in the
+                // bridge's environment. Use the configuration we loaded.
+                host_file: opts.file.clone(),
+            };
         }
         let words = HELPER[1..]
             .iter()
             .copied()
             .chain([&login.user, "--", SEAT, runtime]);
-        Self(HELPER[0].into(), words.map(str::to_owned).collect())
+        // The helper selects the other user's own host file.
+        Self::new(HELPER[0].into(), words.map(str::to_owned).collect())
     }
 }
 
@@ -149,9 +174,8 @@ impl Program {
 impl Adaptor for Program {
     async fn ask(&self, words: &[&str]) -> Result<Said, Fault> {
         let run = async {
-            let mut child = Command::new(&self.0)
-                .args(&self.1)
-                .args(words)
+            let mut child = self
+                .command(words)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -242,7 +266,11 @@ impl Pace {
 /// What was last read of each login: for health, and for the check before a
 /// turn.
 #[derive(Clone, Default)]
-pub(super) struct Shown(Arc<Mutex<BTreeMap<String, Seen>>>, Arc<Notify>);
+pub(super) struct Shown(
+    Arc<Mutex<BTreeMap<String, Seen>>>,
+    Arc<Notify>,
+    Arc<Mutex<BTreeSet<String>>>,
+);
 
 struct Seen {
     login: Login,
@@ -258,6 +286,8 @@ struct Seen {
     /// When a turn under it last ended because its allowance was spent.
     ran_out: Option<Time>,
     fault: Option<String>,
+    /// The adaptor reported a missing directory in its latest standing reading.
+    missing_directory: bool,
     /// The other names of the one native login.
     shared: Vec<String>,
 }
@@ -400,7 +430,22 @@ impl Shown {
 
     pub fn checks(&self) -> Vec<Check> {
         let seen = self.0.lock().unwrap();
-        seen.iter().map(|(name, seen)| seen.check(name)).collect()
+        let missing = self.2.lock().unwrap();
+        seen.iter()
+            .map(|(name, seen)| seen.check(name))
+            .chain(
+                missing
+                    .iter()
+                    .filter(|name| !seen.contains_key(*name))
+                    .map(|name| {
+                        Check::warn(
+                            format!("login {name}"),
+                            "named in the rules but not registered on this host",
+                            format!("check this host's login registration for {name}"),
+                        )
+                    }),
+            )
+            .collect()
     }
 }
 
@@ -434,6 +479,7 @@ impl Seen {
             found: None,
             ran_out: None,
             fault: None,
+            missing_directory: false,
             shared: Vec::new(),
         }
     }
@@ -533,6 +579,16 @@ impl Seen {
             );
         }
         let last = self.last.as_ref().map(|(_, text)| text.as_str());
+        if self.missing_directory {
+            let detail = match &self.fault {
+                Some(fault) => format!(
+                    "login directory missing; {fault}; last reported: {}",
+                    last.unwrap_or("nothing")
+                ),
+                None => "login directory missing".into(),
+            };
+            return Check::warn(name, detail, format!("sign it in: install login {login}"));
+        }
         match (&self.fault, &self.last) {
             (Some(fault), _) => Check::warn(
                 name,
@@ -771,9 +827,8 @@ impl Accounts {
         }
     }
 
-    /// Follow the logins of the host file and `<data_dir>/logins/*.toml` as they
-    /// are now. Read at each beat, so a login that install adds, renews or removes
-    /// needs no restart, and no row of the rules.
+    /// Follow the logins registered on the host and flag any missing entries
+    /// named by the rules. A local registration can be read before the rules name it.
     pub fn set(&mut self, bus: &Bus, opts: &Options, tuning: &Tuning, rules: &Value) {
         let own = own_user();
         self.follow(bus, &opts.logins, tuning, rules, |login| {
@@ -784,6 +839,19 @@ impl Accounts {
                 None => Arc::new(Program::of(opts, login, own.as_deref())),
             }
         });
+        let missing: BTreeSet<_> = rules["accounts"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, row)| row["host"] == opts.host && !opts.logins.contains_key(*name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut shown_missing = self.shown.2.lock().unwrap();
+        for name in missing.difference(&shown_missing) {
+            tracing::warn!("login {name}: named in the rules but not registered on this host");
+        }
+        *shown_missing = missing;
+        drop(shown_missing);
         // A login that is new here can have been told of before.
         self.take_told();
     }
@@ -818,6 +886,7 @@ impl Accounts {
                         s.generation = s.generation.wrapping_add(1);
                         s.found = None;
                         s.fault = None;
+                        s.missing_directory = false;
                         s.generation
                     } else {
                         0
@@ -891,7 +960,11 @@ impl Accounts {
 
 enum Read {
     /// The event's body and what health says of it.
-    Report(Value, String),
+    Report {
+        body: Value,
+        text: String,
+        missing_directory: bool,
+    },
     /// Its adaptor cannot tell it from the other logins of its user.
     Shared,
 }
@@ -928,10 +1001,16 @@ impl Reader {
                 outcome = self.read(&now, clock.as_ref()) => outcome,
             };
             let current = match outcome {
-                Ok(Read::Report(body, text)) => {
+                Ok(Read::Report {
+                    body,
+                    text,
+                    missing_directory,
+                }) => {
                     let applied = self.shown.change_if(&self.name, generation, |s| {
                         s.shared.clear();
                         s.found = Some(body.clone());
+                        s.missing_directory = missing_directory;
+                        s.fault = None;
                     });
                     if applied {
                         tokio::select! {
@@ -948,8 +1027,17 @@ impl Reader {
                     applied
                 }
                 Ok(Read::Shared) => self.shown.change_if(&self.name, generation, |s| {
+                    if s.shared != now.beside {
+                        tracing::warn!(
+                            "login {}: shares a native login with {}",
+                            self.name,
+                            now.beside.join(", ")
+                        );
+                    }
                     s.shared = now.beside.clone();
                     s.found = None;
+                    s.fault = None;
+                    s.missing_directory = false;
                 }),
                 Err(fault) => self.fault_if(generation, fault),
             };
@@ -997,6 +1085,7 @@ impl Reader {
             s.shared.clear();
             if fault.wrong {
                 s.found = None;
+                s.missing_directory = false;
             }
             s.fault = Some(fault.why.clone());
         });
@@ -1049,6 +1138,7 @@ impl Reader {
             (1, Some("no-login" | "not-signed-in")) => json!({}),
             _ => return Err(refusal("usage", &said)),
         };
+        let missing_directory = said.exit == 1 && said.result["code"] == "no-login";
         let text = if said.exit == 0 {
             // Both are as the contract has them: a fingerprint and a stamp.
             let of = |key: &str| body[key].as_str().unwrap_or_default().to_owned();
@@ -1058,7 +1148,16 @@ impl Reader {
                 of("observed_at")
             )
         } else {
-            format!("not signed in, read {}", utc_stamp(clock.now()))
+            let status = if missing_directory {
+                tracing::warn!(
+                    "login {}: usage could not find its login directory",
+                    self.name
+                );
+                "login directory missing"
+            } else {
+                "not signed in"
+            };
+            format!("{status}, read {}", utc_stamp(clock.now()))
         };
         body["login"] = json!(self.name);
         body["user"] = json!(login.user);
@@ -1066,7 +1165,11 @@ impl Reader {
         body["runtime"] = json!(login.runtime);
         body["signed_in"] = json!(said.exit == 0);
         body["adaptor"] = declared;
-        Ok(Read::Report(body, text))
+        Ok(Read::Report {
+            body,
+            text,
+            missing_directory,
+        })
     }
 
     async fn ask(&self, words: &[&str], pace: &Pace, clock: &dyn Clock) -> Result<Said, Fault> {

@@ -276,6 +276,12 @@ impl Shown {
 }
 
 impl Bridge {
+    pub(super) fn refresh_logins(&mut self) {
+        self.retune();
+        self.accounts
+            .set(&self.bus, &self.opts, &self.state.tuning, &self.state.rules);
+    }
+
     /// Take the figures and the logins of the host file and `<data_dir>/logins`
     /// as they are now.
     pub(super) fn retune(&mut self) {

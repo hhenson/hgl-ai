@@ -1,0 +1,6 @@
+{
+  "why": "the event has another head than the member",
+  "in": "evt.lander.landed.v1",
+  "at": "/env/about/head",
+  "value": "9999999999999999999999999999999999999999"
+}
