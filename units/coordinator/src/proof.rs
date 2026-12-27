@@ -585,30 +585,54 @@ impl Proofs {
         all.reduce(|a, b| if a.at().newer(&b.at()) { a } else { b })
     }
 
-    /// The EVT of what was said against this head at a place that an earlier
-    /// version saved alone. Those have to be dated first.
-    pub fn said_origin(&self, pr: u64, head: &str, seq: u64) -> Option<Origin> {
-        let seen = self.seen.values();
-        let mut seen = seen.filter(|s| s.seq == seq && s.pr == pr && s.head == head);
-        let held = self.withheld.values();
-        let mut held = held.filter(|o| o.seq == seq && o.head == head);
-        let found = seen.next().map(|s| s.origin);
-        found.or_else(|| held.next().map(|o| o.origin)).flatten()
+    /// The EVT of what this role said against the head at a place that an earlier
+    /// version saved alone. Those have to be dated first. If two EVTs each have such
+    /// a word there, or none is known, it is of one that has gone.
+    pub fn said_origin(&self, pr: u64, head: &str, role: &str, seq: u64) -> Origin {
+        let found: Vec<_> = if role == ARCHITECT {
+            let held = self.withheld.values();
+            held.filter(|o| o.seq == seq && o.head == head)
+                .map(|o| o.origin)
+                .collect()
+        } else {
+            let seen = self.seen.values();
+            seen.filter(|s| s.seq == seq && s.pr == pr && s.head == head)
+                .filter(|s| s.role() == Some(role))
+                .map(|s| s.origin)
+                .collect()
+        };
+        match found[..] {
+            [Some(origin)] => origin,
+            _ => Origin::GONE,
+        }
     }
 
-    /// The places of the findings at this head that a send-back's note names.
+    /// The places of the findings at this head that a send-back's note names. One
+    /// whose heading fits another as well is not taken to be named.
     pub fn named_in(&self, note: &str, pr: u64, head: &str) -> Vec<At> {
         // A quoted line begins with its mark, so none can pass for a heading.
-        let named = |seq: u64| {
-            let end = format!(", receipt at EVT {seq}:");
-            let mut lines = note.lines();
-            lines.any(|l| l.starts_with("Findings from ") && l.ends_with(&end))
+        let named = |s: &&Seen| {
+            let Some(seat) = &s.reviewer else {
+                return false;
+            };
+            let start = format!("Findings from {} (", seat.written());
+            let end = format!("), receipt at EVT {}:", s.seq);
+            let mut models = note.lines().filter_map(|l| {
+                let rest = l.strip_prefix(&start)?;
+                rest.strip_suffix(&end)
+            });
+            models.any(|model| single_line(&s.model, model.len()) == model)
         };
         let all = self.seen.values();
-        all.filter(|s| s.pr == pr && s.head == head && s.verdict == "findings")
-            .filter(|s| named(s.seq))
-            .map(Seen::at)
-            .collect()
+        let found: Vec<_> = all
+            .filter(|s| s.pr == pr && s.head == head && s.verdict == "findings")
+            .filter(named)
+            .collect();
+        let one = found.iter().filter(|s| {
+            let alike = |o: &&&Seen| o.seq == s.seq && o.reviewer == s.reviewer;
+            found.iter().filter(alike).count() == 1
+        });
+        one.map(|s| s.at()).collect()
     }
 
     /// Keep `evidence_bytes` of the evidence for a later round.
@@ -1255,4 +1279,49 @@ fn round(n: usize, latest: &Seen, findings: Vec<&Seen>, c: &Candidate, task: &Ta
         })
         .collect();
     json!({"round":n,"earlier":latest.head,"earlier_scope":[latest.main,latest.base],"findings":findings})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
+
+    fn finding(role: &str, origin: Origin) -> Seen {
+        let seat = json!({"kind":"worker","role":role,"repo":"demo","issue":12});
+        serde_json::from_value(
+            json!({"seq":53,"origin":origin,"sender":"bridge.host-b","pr":40,
+            "head":HEAD,"main":HEAD,"reviewer":seat,"original":role,"model":"model-a",
+            "family":"one","verdict":"findings","evidence":"P2"}),
+        )
+        .unwrap()
+    }
+
+    /// What an earlier version folded before it was replaced, at one place.
+    #[test]
+    fn a_note_tells_only_the_finding_that_its_heading_fits() {
+        let today = Origin::of(hgl_ai_kit::Time::UNIX_EPOCH);
+        let old = finding("review", Origin::GONE);
+        let seat = old.reviewer.as_ref().unwrap().written();
+        let note =
+            format!("Sendback\n\nFindings from {seat} (model-a), receipt at EVT 53:\n\n> P2\n");
+        let mut proofs = Proofs::default();
+        proofs.seen.insert("old".into(), old.clone());
+        assert_eq!(proofs.named_in(&note, 40, HEAD), [old.at()]);
+        let quoted = format!("> {}", note.lines().nth(2).unwrap());
+        assert!(proofs.named_in(&quoted, 40, HEAD).is_empty());
+
+        let other = finding("review-final", today);
+        proofs.seen.insert("other".into(), other);
+        assert_eq!(proofs.named_in(&note, 40, HEAD), [old.at()]);
+        let origin = |p: &Proofs, role| p.said_origin(40, HEAD, role, 53);
+        assert_eq!(origin(&proofs, "review"), Origin::GONE);
+        assert_eq!(origin(&proofs, "review-final"), today);
+
+        // The same reviewer at the same place: which one it was is not known.
+        let again = finding("review", today);
+        proofs.seen.insert("again".into(), again);
+        assert!(proofs.named_in(&note, 40, HEAD).is_empty());
+        assert_eq!(origin(&proofs, "review"), Origin::GONE);
+    }
 }

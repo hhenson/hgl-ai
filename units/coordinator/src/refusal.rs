@@ -259,13 +259,13 @@ impl Refusals {
     }
 
     /// Find the EVT of each place that an earlier version saved without it. `own`
-    /// is the request of the land step, with the Ready that it rests on. `born` is
-    /// the EVT of the PR's oldest event.
+    /// is the request of the land step, with the Ready that it rests on. `born` gives
+    /// the EVT of the oldest event of the PR that an ask is for, if that is known.
     pub async fn date(
         &mut self,
         hub: &dyn Hub,
         own: Option<(String, At)>,
-        born: Option<Origin>,
+        born: impl Fn(Option<u64>) -> Option<Origin>,
     ) -> Result<()> {
         for a in self.heard.values_mut().filter(|a| a.origin.is_none()) {
             let same = |m: &Message| {
@@ -294,7 +294,7 @@ impl Refusals {
         }
         // An answer tells of what EVT its request's place is. Our own ask was
         // saved at the place of what made it, which tells nothing: it is taken to
-        // be of its Ready's EVT. If all of the PR is of today's EVT, so is each ask.
+        // be of its Ready's EVT. If all of its PR is of today's EVT, so is an ask.
         // Any other proves no current ask: an answer in today's EVT that names it
         // at that very place can be to an ask of an earlier one.
         let undated = |request: &&String| !self.asked_in.contains_key(*request);
@@ -303,16 +303,27 @@ impl Refusals {
             return Ok(());
         }
         let today = Origin::today(hub).await?;
-        let born = born.filter(|born| born.same_evt(&today));
         for request in undated {
             let seq = self.asked[&request];
             let own = own.as_ref().filter(|(id, _)| tries(id).0 == request);
             let known = self.said_at(&request, seq).or(own.map(|(_, at)| *at));
-            let origin = known.and_then(|at| at.origin).or(born);
+            let origin = known.and_then(|at| at.origin).or_else(|| {
+                let born = born(self.pr_of(&request));
+                born.filter(|born| born.same_evt(&today))
+            });
             self.asked_in
                 .insert(request, origin.unwrap_or(Origin::GONE));
         }
         Ok(())
+    }
+
+    /// The PR that this request is for, if an answer to it is known.
+    fn pr_of(&self, request: &str) -> Option<u64> {
+        let heard = self.heard.iter().map(|(id, a)| (id, a.pr));
+        let ended = self.ended.values().map(|r| (&r.request, r.pr));
+        let drops = self.drops.iter().map(|(id, d)| (id, d.pr));
+        let mut all = heard.chain(ended).chain(drops);
+        all.find(|(id, _)| tries(id).0 == request).map(|(_, pr)| pr)
     }
 
     /// The place of an answer to this request, or to a later try of it.

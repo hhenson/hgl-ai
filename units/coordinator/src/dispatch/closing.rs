@@ -374,7 +374,7 @@ impl Row {
         for mut staged in crate::pull::Observation::proved(hub, &self.task).await? {
             let n = staged.pull.number;
             if !self.review.knows(n) && !self.closing.retires(Some(n)) {
-                staged.date(hub).await?;
+                staged.date(hub, &self.task.repo).await?;
                 let pull = self.absorb(staged);
                 self.review.adopt(pull);
                 found = true;

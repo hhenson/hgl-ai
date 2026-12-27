@@ -238,8 +238,10 @@ impl Observation {
             let repo = repo.into();
             return Ok(Some(Task { repo, issue }));
         }
+        // The asks go by the PR's own events, so those are dated first.
+        staged.pull.date(hub, repo).await?;
         let born = staged.pull.born();
-        staged.refusals.date(hub, None, born).await?;
+        staged.refusals.date(hub, None, |_| born).await?;
         if keep(&mut staged) {
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
@@ -326,8 +328,10 @@ pub(crate) struct Staged {
 
 impl Staged {
     /// Find the EVT of each place that an earlier version saved without it.
-    pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
-        self.refusals.date(hub, None, self.pull.born()).await?;
+    pub async fn date(&mut self, hub: &dyn Hub, repo: &str) -> Result<()> {
+        self.pull.date(hub, repo).await?;
+        let born = self.pull.born();
+        self.refusals.date(hub, None, |_| born).await?;
         for (id, said) in &mut self.withheld {
             // It named the pull request alone.
             said.date(hub, id, None).await?;
@@ -1007,22 +1011,29 @@ impl Pull {
     }
 
     /// Find the EVT of each place that an earlier version saved without it. They
-    /// have no order without it once EVT is made again.
+    /// have no order without it once EVT is made again. An event of a later EVT can
+    /// have the ID, the place and the head of an old one, but another comparison.
     pub async fn date(&mut self, hub: &dyn Hub, repo: &str) -> Result<()> {
         let (seen, number) = (&self.seen, self.number);
         for (&seq, stamp) in &mut self.timeline {
             if stamp.origin.is_some() {
                 continue;
             }
+            let paths = self.files.get(&seq);
             let same = |m: &Message| {
                 seen.contains(&m.env.id)
                     && Observation::read(m).is_ok_and(|o| {
                         (o.repo.as_str(), o.number) == (repo, number)
                             && (&o.head, o.issue) == (&stamp.head, stamp.issue)
+                            && (paths.is_none() || o.files.as_ref() == paths)
                     })
             };
             let found = Origin::of_place(hub, &["evt.forge.pr"], seq, same).await?;
             stamp.origin = Some(found);
+            if paths.is_none() {
+                // Nothing tells whether that event had the paths that it had.
+                stamp.source = None;
+            }
         }
         for (&seq, &open) in &self.states {
             // Place 0 stands for what was before anything is known.

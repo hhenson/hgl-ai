@@ -57,6 +57,7 @@ impl Clash {
     pub(super) async fn date(
         &mut self,
         hub: &dyn Hub,
+        task: &Task,
         history: &History,
         base: Option<&str>,
     ) -> Result<()> {
@@ -71,13 +72,20 @@ impl Clash {
                 "evt.lander.refused",
                 "evt.lander.landed",
             ];
+            // Each repository has a `main` of its own.
             let names = |m: &Message| {
+                let about = m.env.about.as_ref();
+                let ours = about.is_some_and(|a| a.repo.as_ref() == Some(&task.repo))
+                    && matches!(
+                        fact(m),
+                        Ok(Fact::Lander(_) | Fact::Refusal(_) | Fact::Landed(_))
+                    );
                 let main = if m.env.kind == "evt.lander.landed" {
                     &m.body["merge"]["resulting_main"]
                 } else {
                     &m.body["main"]
                 };
-                base.is_some() && main.as_str() == base
+                ours && base.is_some() && main.as_str() == base
             };
             let found = Origin::of_place(hub, &KINDS, self.main_at, names).await?;
             self.main_in = Some(found);

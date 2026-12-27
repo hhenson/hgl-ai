@@ -292,7 +292,15 @@ async fn a_statement_of_todays_evt_is_due_the_main_that_comes_after_it() {
             unmark(&ctx).await;
         }
         remake(&p);
-        // Today's EVT is past the place of the old `main` already.
+        // Today's EVT is past the place of the old `main` already. There another
+        // repository has the same one.
+        upgrade(&p, 88);
+        let mut other = status(0, NEXT);
+        other.env.id = "other-main".into();
+        other.env.about.as_mut().unwrap().repo = Some("other".into());
+        other.body["repo"] = json!("other");
+        inject(&p, &mut other);
+        assert_eq!(other.place.seq, 90);
         upgrade(&p, 100);
         play(&ctx, &stated(55, json!(false))).await;
         assert_eq!(bases(&p), [MAIN, NEXT], "{marked}");

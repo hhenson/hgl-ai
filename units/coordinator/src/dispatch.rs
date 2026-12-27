@@ -422,10 +422,12 @@ impl Row {
         Box::pin(async move {
             self.review.date(hub, &self.task).await?;
             let own = self.routing.own_ask(hub, &self.review).await?;
-            self.refusals.date(hub, own, self.review.born()).await?;
+            let born = |pr: Option<u64>| self.review.born(pr?);
+            self.refusals.date(hub, own, born).await?;
             self.proofs.date(hub, &self.task, &self.review).await?;
             let (said, history, proofs) = (&self.refusals, &self.review, &self.proofs);
-            self.routing.date(hub, said, history, proofs).await
+            let routing = &mut self.routing;
+            routing.date(hub, &self.task, said, history, proofs).await
         })
     }
 
@@ -2854,7 +2856,7 @@ impl Handling<'_> {
                 } else if row.review.knows(o.number) {
                     staged.pull
                 } else {
-                    staged.date(hub).await?;
+                    staged.date(hub, &task.repo).await?;
                     row.absorb(staged)
                 };
                 match row.review.observe(hub, &o, pull).await? {

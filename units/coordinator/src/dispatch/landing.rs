@@ -809,11 +809,12 @@ impl routing::Routing {
     pub(super) async fn date(
         &mut self,
         hub: &dyn Hub,
+        task: &Task,
         said: &Refusals,
         history: &History,
         proofs: &Proofs,
     ) -> Result<()> {
-        self.date_orders(hub, history, proofs).await?;
+        self.date_orders(hub, task, history, proofs).await?;
         match &mut self.land {
             Some(land) => land.date(hub, said, history).await,
             None => Ok(()),

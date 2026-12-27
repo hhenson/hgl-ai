@@ -69,7 +69,11 @@ pub(crate) async fn unmark(ctx: &Ctx) {
             _ => (),
         }
     }
-    for key in ["doc.coordinator.pool", "doc.coordinator.pull.demo.40"] {
+    for key in [
+        "doc.coordinator.pool",
+        "doc.coordinator.pull.demo.40",
+        "doc.coordinator.pull.demo.41",
+    ] {
         if let Some(mut doc) = ctx.hub.doc_get(key).await.unwrap() {
             strip(&mut doc.value);
             let saved = ctx.hub.doc_update(key, doc.value, doc.revision).await;
@@ -975,7 +979,7 @@ async fn a_ready_that_names_no_pull_request_counts_after_a_higher_old_close() {
 
 #[tokio::test]
 async fn an_event_under_an_old_comparisons_id_and_place_gives_it_no_paths() {
-    for remade in [false, true] {
+    for (remade, marked) in [(false, true), (true, true), (true, false)] {
         let mut wrote = writer(3);
         wrote.body["family"] = json!("gpt");
         let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), Some(wrote)).await;
@@ -1005,6 +1009,9 @@ async fn an_event_under_an_old_comparisons_id_and_place_gives_it_no_paths() {
             give(&ctx, &m).await;
         }
         assert!(one(&ctx).await.choice.is_ok(), "{remade}");
+        if !marked {
+            unmark(&ctx).await;
+        }
         if remade {
             remake(&p);
             upgrade(&p, first.place.seq - 2);
@@ -1016,9 +1023,94 @@ async fn an_event_under_an_old_comparisons_id_and_place_gives_it_no_paths() {
         give(&ctx, &late).await;
         let choice = one(&ctx).await.choice;
         if remade {
-            assert!(choice.unwrap_err().contains("comparison"));
+            assert!(choice.unwrap_err().contains("comparison"), "{marked}");
         } else {
             assert_eq!(choice.unwrap().assessment.bar, None);
         }
     }
+}
+
+/// EVT gives this event of the task's second PR its next place.
+fn on_41(p: &Player, mut m: Message, id: &str) -> Message {
+    m.env.id = id.into();
+    m.env.about.as_mut().unwrap().pr = Some(41);
+    if m.body["pr"].is_u64() {
+        m.body["pr"] = json!(41);
+    }
+    inject(p, &mut m);
+    m
+}
+
+#[tokio::test]
+async fn the_age_of_another_pull_request_dates_no_ask() {
+    let closed = |mut m: Message| {
+        m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+        m
+    };
+    let (mut p, unit, ctx, _a) = queued_at(|_| (), 81).await;
+    let mut late = re(&p, refusal(0, "checks_failed", "BLOCKED", false));
+    late.env.id = "late".into();
+    give(&ctx, &closed(pr(85, "opened", HEAD, None))).await;
+    remake(&p);
+    queue(&p, None).await;
+    // All that is known of the second one is of today's EVT.
+    for (m, id) in [
+        (pr(0, "opened-with-files", HEAD, Some(12)), "opened-41"),
+        (pr(0, "read", HEAD, Some(12)), "read-41"),
+    ] {
+        give(&ctx, &on_41(&p, m, id)).await;
+    }
+    unmark(&ctx).await;
+    revise(&p, "coordinator", "doc.coordinator.pool", |v| {
+        v["row"]["routing"]["land"] = Value::Null;
+    })
+    .await;
+    upgrade(&p, 88);
+    inject(&p, &mut late);
+    assert_eq!(late.place.seq, 90);
+    upgrade(&p, 100);
+    let mut shut = closed(pr(45, "opened", HEAD, None));
+    shut.env.about.as_mut().unwrap().pr = Some(41);
+    give(&ctx, &shut).await;
+    give(&ctx, &pr(46, "opened", HEAD, Some(12))).await;
+    returns(&ctx).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+    give(&ctx, &late).await;
+    assert!(all(&p, "note.sendback").is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_unmarked_ask_from_before_the_prs_task_is_proved_can_still_fail() {
+    let mut wrote = writer(3);
+    wrote.body["family"] = json!("gpt");
+    let (mut p, unit, ctx) = setup_unopened(14, true, Some(MAIN), Some(wrote)).await;
+    let _a = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    let mut back = pr(0, "synchronized", HEAD, None);
+    back.body["push"] = json!(71);
+    let said = || names(stands(0, MAIN, "holds"), "console-ask");
+    // The row keeps the first place of the ask, and the newest status alone.
+    for (m, id) in [
+        (pr(0, "read", HEAD, None), "first-41"),
+        (pr(0, "read", NEXT, None), "moved-41"),
+        (back, "back-41"),
+        (said(), "said-1"),
+        (said(), "said-2"),
+    ] {
+        give(&ctx, &on_41(&p, m, id)).await;
+    }
+    unmark(&ctx).await;
+    let failed = refusal(0, "checks_failed", "BLOCKED", false);
+    for (m, id) in [
+        (names(failed, "console-ask"), "failed-41"),
+        (pr(0, "opened-with-files", HEAD, Some(12)), "opened-41"),
+        (pr(0, "read", HEAD, Some(12)), "read-41"),
+        (pr(0, "unlabelled", HEAD, None), "labels-41"),
+        (ready(0, HEAD, Some(41)), "ready-41"),
+    ] {
+        give(&ctx, &on_41(&p, m, id)).await;
+    }
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    keeps_contracts(&mut p, &unit);
 }

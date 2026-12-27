@@ -221,6 +221,7 @@ impl Routing {
     pub(super) async fn date_orders(
         &mut self,
         hub: &dyn Hub,
+        task: &Task,
         history: &History,
         proofs: &Proofs,
     ) -> Result<()> {
@@ -229,7 +230,7 @@ impl Routing {
         let read = self.read.as_mut().map(|r| r.order_mut());
         let orders = [review, self.signoff.as_mut(), self.sendback.as_mut(), read];
         for order in orders.into_iter().flatten() {
-            order.date(hub, history, proofs).await?;
+            order.date(hub, task, history, proofs).await?;
         }
         if let Some(back) = &self.sendback {
             let mut origins = Vec::new();
@@ -491,7 +492,13 @@ impl Order {
     }
 
     /// Find the EVT of its places if an earlier version saved it without them.
-    async fn date(&mut self, hub: &dyn Hub, history: &History, proofs: &Proofs) -> Result<()> {
+    async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        task: &Task,
+        history: &History,
+        proofs: &Proofs,
+    ) -> Result<()> {
         let (pr, head) = (self.intent.pr, &self.intent.head);
         if self.visit_origin.is_none() {
             self.visit_origin = history.ready_origin(hub, head, self.visit).await?;
@@ -506,7 +513,8 @@ impl Order {
         if self.intent.objection_origin.is_none()
             && let Some(at) = self.intent.objection
         {
-            self.intent.objection_origin = proofs.said_origin(pr, head, at);
+            let origin = proofs.said_origin(pr, head, crate::proof::ARCHITECT, at);
+            self.intent.objection_origin = Some(origin);
         }
         if self.intent.action == "sendback" && self.intent.told_findings.is_none() {
             // Its own text tells. The row has no finding yet that came since.
@@ -515,7 +523,7 @@ impl Order {
         }
         if let Some(clash) = &mut self.intent.clash {
             let base = self.intent.conflict.as_deref();
-            clash.date(hub, history, base).await?;
+            clash.date(hub, task, history, base).await?;
         }
         Ok(())
     }

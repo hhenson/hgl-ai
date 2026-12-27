@@ -74,7 +74,7 @@ impl Dispute {
         if self.finding_places.is_empty() {
             let place = |&seq| At {
                 seq,
-                origin: proofs.said_origin(self.pr, &self.head, seq),
+                origin: Some(proofs.said_origin(self.pr, &self.head, &self.role, seq)),
             };
             self.finding_places = self.findings.iter().map(place).collect();
         }

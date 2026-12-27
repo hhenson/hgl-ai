@@ -298,9 +298,9 @@ impl History {
         said.is_some_and(|(said, merges)| merges && said.newer(&at))
     }
 
-    /// The EVT of the oldest event that is known of the PR.
-    pub fn born(&self) -> Option<Origin> {
-        self.pull.as_ref()?.born()
+    /// The EVT of the oldest event that is known of this PR.
+    pub fn born(&self, pr: u64) -> Option<Origin> {
+        self.pulls().find(|p| p.number == pr)?.born()
     }
 
     /// The place where the forge said whether the PR merges, with the EVT of that.
