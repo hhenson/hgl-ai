@@ -334,7 +334,8 @@ arch = ["aarch64"]
     }
 
     fn plain(name: &str) -> String {
-        let step = "repo='demo'\n[[step]]\nname='STEP'\nrun='true'\non=['nightly','pull-request']\n";
+        let step =
+            "repo='demo'\n[[step]]\nname='STEP'\nrun='true'\non=['nightly','pull-request']\n";
         step.replace("STEP", name)
     }
 
