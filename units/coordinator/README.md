@@ -582,9 +582,23 @@ redacted and escaped with `redact::line`.
 | `not_run_wait_seconds` | 60 | 1 to 86400 | Seconds before work that was not run is first asked for again, where the rules have no `stall_limits.not_run_wait` (see "Work that was not run") |
 | `override_request_seconds` | 300 | 1 to 86400 | Seconds that `hgl-ai coordinator override` waits for the answer, without `--wait` |
 | `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer. In a turn the bridge's deadline counts as well (see below) |
+| `ready_linux_weight` | 1 | 1 to 1000 | Relative Linux share for cross-platform Ready placement |
+| `ready_macos_weight` | 1 | 1 to 1000 | Relative macOS share for cross-platform Ready placement |
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
+
+The tuning health check reports both Ready weights. The coordinator's
+placement handler takes the builder's eligible hosts and each host's build
+and release test slot counts, including occupied slots and queued work.
+It prefers hosts with room in both queues, then ranks by the higher of the
+two projected loads relative to capacity and OS weight. It still chooses
+an eligible host when all are busy. A named OS limits the choice.
+
+The coordinator handler needs a hub contract and a builder caller before
+it can place live Ready requests. The request needs the optional OS and,
+for each eligible host, its label, OS, and `slots`, `used` and `waiting` for
+both build and test. The reply returns the host label.
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
