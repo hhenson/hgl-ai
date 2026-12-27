@@ -443,6 +443,31 @@ impl Worker {
                 }
                 return Ok(Placement::Run(owner.to_owned()));
             }
+            // Prefer a host with room for this repository. The host rechecks
+            // its live limit under the same lock that grants the checkout.
+            if rows.len() > 1
+                && b["purpose"] == "iterate"
+                && let Some(doc) = h.doc_get("doc.rules.rules").await?
+            {
+                let limits = &doc.value["builder"]["test_slots"];
+                let repo = field(b, "repo")?;
+                let rank = |row: &BuilderRecord| {
+                    let limit = limits[&row.label][repo].as_u64().unwrap_or(0);
+                    let used = saved
+                        .iter()
+                        .filter(|r| {
+                            r["host"] == row.label
+                                && r["repo"] == repo
+                                && r["purpose"] == "iterate"
+                                && pending(r)
+                        })
+                        .count();
+                    (limit > 0, limit > used as u64)
+                };
+                if let Some(best) = rows.iter().map(rank).max() {
+                    rows.retain(|row| rank(row) == best);
+                }
+            }
             for r in saved {
                 let Some(row) = rows.iter_mut().find(|row| r["host"] == row.label) else {
                     continue;

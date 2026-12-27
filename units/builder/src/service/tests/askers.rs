@@ -1,5 +1,5 @@
 //! hgl-ai#2652: who asked for a build. `bridge-asks.json` has the requests that the
-//! bridge's own `Handler::send` put on a scripted hub, with only the build ids set here.
+//! bridge's own `Handler::send` put on a scripted hub, with build ids and named steps set here.
 use super::*;
 use super::{
     faulty::{Fault, Faulty},

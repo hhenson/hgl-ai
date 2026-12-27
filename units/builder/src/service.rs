@@ -2009,7 +2009,11 @@ impl Worker {
             Err(_) if !dir.exists() && task_issue(&leader.value).is_some() => return gone(),
             Err(e) => bail!("{e}"),
         };
-        Ok(Reply::value(json!({"data":STANDARD.encode(data)})))
+        let mut value = json!({"data":STANDARD.encode(data)});
+        if d.value["purpose"] == "iterate" {
+            value["purpose"] = "iterate".into();
+        }
+        Ok(Reply::value(value))
     }
     async fn again(&self, h: Bus, m: &Message, old: &Value, way: &str) -> Result<Reply> {
         let made = match way {

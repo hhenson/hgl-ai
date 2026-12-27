@@ -300,6 +300,7 @@ async fn pinned_copy_reaches_only_its_own_host() {
     let until = bridge.clock().now() + chrono::Duration::seconds(30);
     let mut draft = ready(FIRST);
     draft.body["purpose"] = "iterate".into();
+    draft.body["steps"] = json!(["lint"]);
     draft.body["tree"] = "host-b=demo=12=debug".into();
     for field in ["platform", "arch"] {
         draft.body.as_object_mut().unwrap().remove(field);
@@ -410,6 +411,7 @@ async fn reads_and_retry_follow_saved_work_even_through_reuse() {
     let h = linux.h.as_ref();
     log_fixture(&linux.worker.lane.cfg.root, h, b"output").await;
     let mut reuse = record(SECOND, "pass");
+    reuse["purpose"] = "iterate".into();
     reuse["host"] = MAC.into();
     reuse["reused"] = json!({"from":FIRST,"host":LINUX,"how":"pass"});
     h.doc_create(&key(SECOND), reuse).await.unwrap();
@@ -452,6 +454,9 @@ async fn reads_and_retry_follow_saved_work_even_through_reuse() {
                 .decode(answer.body["value"]["data"].as_str().unwrap())
                 .unwrap();
             assert_eq!(bytes, if *kind == "log" { b"output" } else { b"report" });
+            if *kind == "log" {
+                assert_eq!(answer.body["value"]["purpose"], "iterate");
+            }
             assert_eq!(records(h).await.unwrap().len(), 3);
         }
         service.stop().await.unwrap();

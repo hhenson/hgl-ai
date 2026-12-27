@@ -19,6 +19,11 @@ fn the_identity_holds_what_the_result_depends_on() {
         Identity::of(body, input, &recipe(), l, omitted, &Value::Null).key()
     };
     let base = key(&j, &inputs, &facts(), None);
+    // Even naming every build step cannot supply the train's gate (#6137).
+    let mut test = j.clone();
+    test["purpose"] = "iterate".into();
+    test["steps"] = json!(["compile"]);
+    assert_ne!(key(&test, &inputs, &facts(), None), base);
     for purpose in ["ready", "gate", "artifact"] {
         let mut same = job("zzz");
         same["issue"] = 42.into();

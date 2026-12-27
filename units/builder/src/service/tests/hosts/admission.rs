@@ -171,7 +171,7 @@ async fn a_test_named_twice_is_refused_before_the_build_is_accepted() {
     for (purpose, steps, why) in [
         ("iterate", json!(["unit", "unit"]), "named twice"),
         ("custom", json!(["a", "unit", "a"]), "named twice"),
-        ("iterate", json!([]), "no steps requested"),
+        ("iterate", json!([]), "Name at least one test"),
     ] {
         let mut draft =
             ready(FIRST).id(format!("ask-{purpose}-{}", steps.as_array().unwrap().len()));
@@ -366,4 +366,46 @@ async fn activation_requires_the_addressed_host_and_only_shares_unit_files() {
     let mut b = ready(FIRST).body;
     b["unit"] = "demo.bak".into();
     assert!(worker.placement_data(h, &b).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn operator_iteration_requires_named_build_steps_and_never_hands_off_a_gate() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let service = site.serve().await;
+    let op = memory.connect("operator");
+    let until = op.clock().now() + chrono::Duration::seconds(30);
+    let mut b = ready(FIRST).body;
+    b["purpose"] = "iterate".into();
+    let ask = |id: &str, b: &Value| {
+        op.request(Draft::new("req.builder.run", b.clone()).id(id).v(2), until)
+    };
+    for id in ["missing", "empty"] {
+        let r = reply(ask(id, &b).await);
+        assert_eq!(r.body["state"], "refused");
+        assert!(
+            r.body["reason"].as_str().unwrap().contains("--steps"),
+            "{}",
+            r.body
+        );
+        b["steps"] = json!([]);
+    }
+    b["steps"] = json!(["lint"]);
+    b["worktree_trigger"] = "manual".into();
+    let mut forged = b.clone();
+    forged["notify"] = "seat-a".into();
+    assert_eq!(
+        reply(ask("foreign", &forged).await).body["state"],
+        "refused"
+    );
+    assert!(records(site.h.as_ref()).await.unwrap().is_empty());
+    let reply = reply(ask("named", &b).await);
+    assert_eq!(reply.body["state"], "accepted", "{}", reply.body);
+    let r = get(site.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(r["purpose"], "iterate");
+    assert_eq!(request::handoff(asked_body(&r["asked"])), None);
+    assert!(crate::render::status(&r).contains("TEST"));
+    assert!(crate::render::list(&[r]).contains("TEST"));
+    service.stop().await.unwrap();
 }

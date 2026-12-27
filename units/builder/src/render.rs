@@ -641,7 +641,11 @@ pub fn list(rows: &[Value]) -> String {
                 cell(&r["unit"]),
                 cell(&r["platform"]),
                 cell(&r["host"]),
-                cell(&r["purpose"]),
+                if r["purpose"] == "iterate" {
+                    "TEST".into()
+                } else {
+                    cell(&r["purpose"])
+                },
                 cell(&r["started_at"]),
             ]
         })
@@ -718,6 +722,11 @@ pub fn status(row: &Value) -> String {
         .and_then(Value::as_u64)
         .or_else(|| asked_body(row)?.get("issue")?.as_u64());
     if let Some(purpose) = opt_str(row, "purpose") {
+        let purpose = if purpose == "iterate" {
+            "TEST"
+        } else {
+            purpose
+        };
         let _ = write!(out, "purpose:  {}", clean(purpose, 60));
         if let Some(issue) = issue {
             let _ = write!(out, " (#{issue})");

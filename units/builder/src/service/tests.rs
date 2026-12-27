@@ -1046,6 +1046,7 @@ async fn a_gate_gets_the_first_free_place() {
     let (_, h) = hub();
     let root = tempfile::tempdir().unwrap();
     let worker = worker(root.path()).await;
+    worker.slots.resize(1, BTreeMap::from([("demo".into(), 2)]));
     // The first gate is of the task of a build that waits already.
     let asked = [
         (FIRST, "iterate", 1),
@@ -1146,6 +1147,7 @@ async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task
     let root = tempfile::tempdir().unwrap();
     let mut worker = worker(root.path()).await;
     worker.slots = queue::Places::new(3);
+    worker.slots.resize(3, BTreeMap::from([("demo".into(), 1)]));
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
     let mut running = Vec::new();
