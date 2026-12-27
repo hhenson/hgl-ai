@@ -345,6 +345,9 @@ impl Lane {
         #[cfg(test)]
         if let Some(script) = &self.cfg.script {
             assert_eq!(request["tree"][script.changed_path()], "after");
+            if request["tree"]["kit/change"] == "after" {
+                return Ok((Some(0), json!({"areas":["kit"],"findings":[]})));
+            }
             let area = crate::unit::dir(script.unit());
             return Ok((Some(0), json!({"areas":[area],"findings":[]})));
         }

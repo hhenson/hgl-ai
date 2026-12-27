@@ -253,7 +253,7 @@ impl Worker {
             let mut d = get(h, id).await?;
             self.check_owner(&d.value)?;
             if !pending(&d.value) {
-                self.kept.add(&d.value);
+                self.keep(h, &d.value).await;
                 return publish(h, &d.value).await;
             }
             let mut reason = why.to_string();
@@ -342,8 +342,11 @@ impl Drop for Active<'_> {
         let Self(worker, id) = *self;
         let mut active = worker.active.lock().unwrap();
         active.remove(id);
-        if !worker.kept.has(id) && !worker.lane.holds(id) && !worker.slots.writing(id) {
-            worker.live.release(id);
+        if !worker.kept.has(id) && !worker.lane.holds(id) {
+            worker.slots.without_writer(id, || {
+                worker.live.release(id);
+                worker.lane.retired(id);
+            });
         }
         worker.finished.send_replace(());
     }

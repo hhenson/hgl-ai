@@ -16,7 +16,8 @@ pub(crate) const PROCESSORS: usize = 2;
 pub(crate) const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const RECIPE: &str = "dddddddddddddddddddddddddddddddddddddddd";
-const MAIN: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const SECOND_RECIPE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+pub(crate) const MAIN: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
 type Run = dyn Fn(&Workspace, &StepSpec, &Path, &Cancel) -> StepRun + Send + Sync;
 
@@ -33,6 +34,7 @@ pub(crate) struct Script {
     pub freed: tokio::sync::Notify,
     pub run: Mutex<Option<Arc<Run>>>,
     pub kept: AtomicBool,
+    pub kit: AtomicBool,
 }
 
 impl std::fmt::Debug for Script {
@@ -59,6 +61,9 @@ impl Script {
     }
 
     pub(super) fn changed_path(&self) -> String {
+        if self.kit.load(Ordering::Relaxed) {
+            return "kit/change".into();
+        }
         format!("units/{}/change", self.unit())
     }
 
@@ -135,7 +140,6 @@ impl Executor for Script {
         let head_recipe = format!("HEAD:{recipe}");
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
-        let pack_files = format!("100644 blob tests\t{dir}/tests.toml");
         let text = match args {
             ["show", "HEAD:units/release/release.toml"] => {
                 if let Some(wait) = self.release.lock().unwrap().take() {
@@ -171,17 +175,24 @@ impl Executor for Script {
                 _,
                 HEAD,
             ] => TREE,
+            ["rev-parse", path] if path.ends_with(":units/second/recipe.toml") => SECOND_RECIPE,
+            ["cat-file", "blob", SECOND_RECIPE] | ["show", "HEAD:units/second/recipe.toml"] => {
+                &self.recipe.replace("unit='demo'", "unit='second'")
+            }
+            ["--literal-pathspecs", "ls-tree", _, "--", "units/second"] => {
+                "040000 tree second\tunits/second"
+            }
             ["rev-parse", path] if path.ends_with(&recipe_suffix) => RECIPE,
             ["cat-file", "blob", RECIPE] => &self.recipe,
             ["show", path] if *path == head_recipe => &self.recipe,
             ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
             ["--no-replace-objects", "diff-tree", ..] => &change,
-            ["ls-tree", "-r", "HEAD", ..] => {
+            ["ls-tree", "-r", "HEAD", "--", tests, ..] => {
                 let wait = self.pack.lock().unwrap().take();
                 if let Some(wait) = wait {
                     wait();
                 }
-                &pack_files
+                &format!("100644 blob tests\t{tests}")
             }
             ["fetch" | "merge-base", ..]
             | [

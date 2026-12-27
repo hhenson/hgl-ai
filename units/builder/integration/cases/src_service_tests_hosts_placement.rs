@@ -102,7 +102,7 @@ mod git_cases {
                 .await
                 .unwrap();
             assert_eq!(job.opts.left_out.contains("lint"), confirmed);
-            worker.free(&job.tree_key, &row).await.unwrap();
+            worker.free(h, &job.tree_key, &row).await.unwrap();
         }
     }
 
@@ -491,7 +491,7 @@ mod git_cases {
             .await
             .unwrap();
         assert_eq!(job.packed[0]["build"], FIRST);
-        worker.free(&job.tree_key, &row).await.unwrap();
+        worker.free(h, &job.tree_key, &row).await.unwrap();
     }
 
     fn new_package(repo: &Path) -> (String, String) {

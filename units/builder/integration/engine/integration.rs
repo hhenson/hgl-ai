@@ -1062,6 +1062,29 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
 }
 
 #[tokio::test]
+async fn standalone_gate_proofs_leave_the_live_index_locked_and_unchanged() {
+    let fixture = LinkedFixture::new().await;
+    let src = fixture.root.join("origin");
+    let index = src.join(".git/index");
+    let lock = src.join(".git/index.lock");
+    let original = fs::read(&index).unwrap();
+    let expected = git(&src, &["rev-parse", "HEAD^{tree}"]);
+    fs::write(&lock, "held").unwrap();
+    let exec = &fixture.lane.exec;
+    let path = src.to_str().unwrap();
+    let merged = exec
+        .merge_tree(path, "hgl-ai", &fixture.empty, &fixture.head)
+        .unwrap();
+    let indexed = exec.index_tree(path, "hgl-ai").unwrap();
+    for proof in [merged, indexed] {
+        assert!(proof.ok, "{proof:?}");
+        assert_eq!(proof.stdout.trim(), expected);
+    }
+    assert_eq!(fs::read(index).unwrap(), original);
+    assert_eq!(fs::read(lock).unwrap(), b"held");
+}
+
+#[tokio::test]
 async fn linked_gate_verifies_merge_with_read_only_objects() {
     let fixture = LinkedFixture::new().await;
     let origin = fixture.root.join("origin");
