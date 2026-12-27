@@ -39,6 +39,7 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
         let bus = fleet();
         let lander = bus.connect("lander");
         let builder = bus.connect("builder.build-a");
+        let replacement = bus.connect("builder.build-b");
         let settings: Settings = serde_json::from_value(json!({
             "hub":{"url":"nats://hub","credential":"seed"},"landing":"landing.toml",
             "full_name":"acme/{repo}","forge":{"url":"forge/{repo}"},"mirror":{"url":"mirror/{repo}"},
@@ -72,6 +73,14 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
             builds.push((name, rev, b));
         }
         let (name, rev, mut late) = builds.pop().unwrap();
+        late["host"] = json!("build-b");
+        late["moved"] = json!([{"from":"build-a","at":"20261218T000100Z"}]);
+        let rev = replacement.doc_update(&name, late.clone(), rev).await?;
+        let State::Unheard(recovered) = gate.state(&lander, "linux-x86_64").await? else {
+            panic!("the gate did not recover the sibling build after handoff");
+        };
+        assert_eq!(recovered.body, late["asked"]["request"]["body"]);
+
         let sent = builder
             .publish(Draft::new("evt.builder.built", builds.pop().unwrap().2))
             .await?;
@@ -83,7 +92,7 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
         let cancel = work.failed(&lander, &gate, "macos-arm64", &settings, false);
         let reason = "ended: the gate failed on macos-arm64";
         if stop {
-            let (stopped, m) = tokio::try_join!(cancel, receive(&builder, "builder"))?;
+            let (stopped, m) = tokio::try_join!(cancel, receive(&replacement, "builder"))?;
             assert!(stopped);
             assert_eq!(m.body, json!({"id":late["id"],"reason":reason}));
         } else {
@@ -92,8 +101,8 @@ async fn failure_before_the_sibling_passes_stops_its_handoff_unless_disabled() -
         // The completion write can still win. A tester seeing it reads the
         // durable stop, even after the lander has left this ask.
         late["status"] = "pass".into();
-        builder.doc_update(&name, late.clone(), rev).await?;
-        builder
+        replacement.doc_update(&name, late.clone(), rev).await?;
+        replacement
             .publish(Draft::new("evt.builder.built", late.clone()))
             .await?;
         let marker = format!("doc.lander.cancel.{}", late["id"].as_str().unwrap());

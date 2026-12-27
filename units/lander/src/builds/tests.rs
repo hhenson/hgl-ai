@@ -191,13 +191,99 @@ async fn a_statement_counts_from_its_unit_on_the_host_that_it_states() {
             "{wrong}"
         );
     }
-    // The statement names its sender's host and the record another.
-    let mut g = sent("builder.build-b", test);
-    g.built.body["host"] = json!("build-b");
-    assert!(g.pass().await.is_err());
+    // The run still names the exact build statement, but the build record has
+    // moved to a different host since that statement was made.
+    let mut g = sent(build, test);
+    g.build["host"] = json!("build-b");
+    assert_eq!(error(g).await, "event differs from record");
     let mut g = sent(build, "tester.test-b");
     g.verdict.body["host"] = json!("test-b");
     assert!(g.pass().await.is_err());
+}
+
+#[tokio::test]
+async fn the_gate_passes_with_the_replacement_build_and_test() -> Result<()> {
+    use crate::{landing::Staged, plan, queue::LandAsk};
+
+    let mut g = Gate::new();
+    g.direct();
+    g.built.env.sender = "builder.build-a".into();
+    g.verdict.env.sender = "tester.test-a".into();
+    let old_build = g.built.clone();
+    g.run["builder"] = json!("build-b");
+    g.verdict.body["builder"] = json!("build-b");
+    let mut late_test = g.verdict.clone();
+    late_test.place.seq = 7;
+    let hub = g.hub().await;
+    hub.unit("builder", "builder", true);
+    hub.unit("tester", "tester", true);
+    let lander = hub.connect("lander");
+
+    g.built.env.sender = "builder.build-b".into();
+    g.built.env.id = "replacement-build".into();
+    g.built.place.seq = 5;
+    g.verdict.env.sender = "tester.test-b".into();
+    g.verdict.env.id = "replacement-verdict".into();
+    g.verdict.place.seq = 6;
+    for row in [&mut g.build, &mut g.built.body] {
+        row["host"] = json!("build-b");
+    }
+    for row in [&mut g.run, &mut g.verdict.body] {
+        row["host"] = json!("test-b");
+        row["builder"] = json!("build-b");
+    }
+    g.run["asked"]["event"]["id"] = json!(g.built.env.id);
+    for (owner, kind, row) in [
+        ("builder.build-b", BUILD, &g.build),
+        ("tester.test-b", RUN, &g.run),
+    ] {
+        let key = format!("{kind}.{}", string(&row["id"]));
+        let revision = lander.doc_get(&key).await?.unwrap().revision;
+        hub.connect(owner)
+            .doc_update(&key, row.clone(), revision)
+            .await?;
+    }
+
+    let ask: LandAsk = serde_json::from_value(json!({
+        "repo":"demo","pr":11,"issue":7,"head":g.build["head"],
+        "asked_at":"20261218T000000Z","request":"land-11","revision":1
+    }))?;
+    let staged = Staged {
+        pr: ask.pr,
+        head: ask.head.clone(),
+        main: string(&g.build["base_sha"]).into(),
+        tree: string(&g.build["tree"]).into(),
+        merge: "d".repeat(40),
+    };
+    let mut gate = plan::Gate {
+        ask: &ask,
+        staged: &staged,
+        unit: g.unit,
+        test_recipe: 7,
+        change: None,
+        originals: &[],
+        after: 0,
+        asked: &plan::Asked::new(),
+        past: None,
+        recorded: None,
+    };
+    let stale_build = [&old_build, &g.verdict];
+    gate.originals = &stale_build;
+    assert!(gate.decided(&lander, "linux-x86_64").await?.is_none());
+    let stale_test = [&g.built, &late_test];
+    gate.originals = &stale_test;
+    assert!(gate.decided(&lander, "linux-x86_64").await?.is_none());
+
+    let history = [&old_build, &g.built, &g.verdict, &late_test];
+    gate.originals = &history;
+    let plan::State::Pass(work) = gate.state(&lander, "linux-x86_64").await? else {
+        panic!("the original ask did not advance with the replacement evidence");
+    };
+    assert_eq!(
+        (work.build, work.verdict),
+        (g.built.place.seq, g.verdict.place.seq)
+    );
+    Ok(())
 }
 
 #[tokio::test]
