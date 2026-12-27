@@ -53,14 +53,34 @@ fn guard_config(path: &Path, exclusive: bool) -> anyhow::Result<File> {
 }
 
 pub(crate) fn guard_client(ctx: &Ctx) -> anyhow::Result<File> {
-    let path = ctx.config_path()?.canonicalize()?;
-    let lock = guard_config(&path, false)?;
-    if journal_path(&path).try_exists()? {
+    guard_client_path(&ctx.config_path()?.canonicalize()?)
+}
+
+fn guard_client_path(path: &Path) -> anyhow::Result<File> {
+    let lock = guard_config(path, false)?;
+    if journal_path(path).try_exists()? {
         return Err(
             NotReady("finish the interrupted client relabel before starting work".into()).into(),
         );
     }
     Ok(lock)
+}
+
+/// A seat edit replaces the selected file. For a symlink, relabel can use
+/// the target directory before the replacement and the selected one after it.
+pub(in crate::cmd) fn guard_config_edit(path: &Path) -> anyhow::Result<(File, Option<File>)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?;
+    let selected = parent.join(path.file_name().context("config has no file name")?);
+    let selected_guard = guard_client_path(&selected)?;
+    let target = selected.canonicalize()?;
+    let target_guard = (target != selected)
+        .then(|| guard_client_path(&target))
+        .transpose()?;
+    Ok((selected_guard, target_guard))
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
