@@ -98,8 +98,7 @@ impl Source {
                 (&dest).write_all(bytes)?;
             }
             hash.update(bytes);
-            done += n as u64;
-            progress.bytes(done, self.size);
+            progress.advance(&mut done, n, self.size);
         }
         self.check()?;
         ensure!(dest.metadata()?.len() == self.size, "incomplete copy");

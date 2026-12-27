@@ -245,7 +245,7 @@ struct Pieces<'a> {
     /// Ask once only, and wait for no hub: for who goes on without the artifact.
     once: bool,
     #[cfg(unix)]
-    warned: bool,
+    reported: BTreeSet<String>,
 }
 
 impl<'a> Pieces<'a> {
@@ -259,15 +259,21 @@ impl<'a> Pieces<'a> {
             taken: None,
             once: false,
             #[cfg(unix)]
-            warned: false,
+            reported: BTreeSet::new(),
         }
     }
 
     #[cfg(unix)]
-    fn fallback(&mut self, why: impl std::fmt::Display) {
-        if !self.warned {
+    fn fallback(&mut self, why: &str) {
+        if self.reported.insert(why.to_owned()) {
             tracing::info!(build = %self.build["id"], %why, "fetching artifact in pieces");
-            self.warned = true;
+        }
+    }
+
+    #[cfg(unix)]
+    fn refused(&mut self, why: anyhow::Error) {
+        if self.reported.insert(why.to_string()) {
+            tracing::warn!(build = %self.build["id"], %why, "refused local artifact, fetching in pieces");
         }
     }
 
@@ -303,7 +309,7 @@ impl<'a> Pieces<'a> {
                 };
                 match source {
                     Ok(source) => return Ok(Part::File(source)),
-                    Err(e) => self.fallback(e),
+                    Err(e) => self.refused(e),
                 }
                 v = self.ask(path, offset, false).await?.1;
             }
@@ -404,11 +410,17 @@ struct Progress {
 
 impl Progress {
     fn bytes(&self, bytes: u64, size: u64) {
+        self.send.send_replace(
+            json!({"file":self.file,"files":self.files,"bytes":bytes,"size":size}),
+        );
+    }
+
+    fn advance(&self, offset: &mut u64, len: usize, size: u64) {
+        let previous = *offset;
+        *offset += len as u64;
         // A slow hub only needs the latest count. Bound writes even on a fast one.
-        if bytes.is_multiple_of(1 << 20) || bytes == size {
-            self.send.send_replace(
-                json!({"file":self.file,"files":self.files,"bytes":bytes,"size":size}),
-            );
+        if *offset >> 20 != previous >> 20 || *offset == size {
+            self.bytes(*offset, size);
         }
     }
 }
@@ -492,7 +504,7 @@ async fn fetch(
                         }
                         Err(e) => {
                             ensure!(!cancel.is_cancelled(), "ended");
-                            pieces.fallback(e);
+                            pieces.refused(e);
                             continue;
                         }
                     }
@@ -515,8 +527,7 @@ async fn fetch(
             let out = file.as_mut().unwrap();
             out.write_all(&data)?;
             hash.update(&data);
-            offset += data.len() as u64;
-            progress.bytes(offset, size);
+            progress.advance(&mut offset, data.len(), size);
             if offset == size {
                 bytes_left -= size;
                 #[cfg(unix)]
@@ -849,7 +860,7 @@ impl Lane {
                 Part::File(source) => match source.recipe() {
                     Ok(data) => (source.size, data),
                     Err(e) => {
-                        pieces.fallback(e);
+                        pieces.refused(e);
                         continue;
                     }
                 },
@@ -1693,6 +1704,24 @@ mod piece_tests {
 
     const BUILD: &str = "20261219-110000-abcdef";
     const PATH: &str = "artifacts/build/tests.tar";
+
+    #[test]
+    fn progress_crosses_each_mib_after_a_builder_upgrade() {
+        let (send, updates) = tokio::sync::watch::channel(Value::Null);
+        let progress = Progress { send, file: 1, files: 1 };
+        let size = CHUNK + 4 * LARGE + 7;
+        let mut offset = 0;
+        progress.bytes(0, size);
+        progress.advance(&mut offset, CHUNK as usize, size);
+        for previous in [0, CHUNK + (1 << 20)] {
+            progress.advance(&mut offset, LARGE as usize, size);
+            assert_eq!(updates.borrow()["bytes"], previous);
+            progress.advance(&mut offset, LARGE as usize, size);
+            assert_eq!(updates.borrow()["bytes"], offset);
+        }
+        progress.advance(&mut offset, 7, size);
+        assert_eq!(updates.borrow()["bytes"], size);
+    }
 
     #[test]
     fn each_piece_must_fill_a_negotiated_range_or_reach_the_end() {
