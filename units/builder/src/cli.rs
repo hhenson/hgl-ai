@@ -368,6 +368,9 @@ pub(crate) async fn serve(
         Ok(())
     }
     .await;
+    // A handover or a failure is no signal, and requests can take long to end. A build that
+    // needs a place again goes back to the queue from now on.
+    worker.close();
     // Without a finished start this builder has given no sign of life.
     if owning.is_some()
         && let Err(error) = worker.withdraw(h.as_ref()).await
@@ -398,7 +401,17 @@ pub(crate) async fn serve(
         tracing::info!("builder.lock is free: another builder takes work");
         worker.finish_held(h.as_ref()).await;
     } else {
-        worker.drained().await;
+        tokio::select! {
+            biased;
+            () = worker.drained() => {}
+            () = worker.ended_running() => {
+                // It can be at the end of a build that waits for the hub.
+                if let Some(ownership) = &owning {
+                    ownership.abort();
+                }
+                worker.drained().await;
+            }
+        }
     }
     worker.share_peaks(h.as_ref()).await;
     if let Some(ownership) = owning

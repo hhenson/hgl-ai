@@ -745,12 +745,12 @@ impl Worker {
 
     /// Whether no queued build starts here any more: this builder stops, or what others
     /// hold is no longer known and it is about to.
-    fn starts_none(&self) -> bool {
+    pub(super) fn starts_none(&self) -> bool {
         self.is_closing() || self.slots.is_closed()
     }
 
     /// Wait for [`Worker::starts_none`].
-    async fn none_starts(&self) {
+    pub(super) async fn none_starts(&self) {
         tokio::select! {
             () = self.closed() => {}
             () = self.slots.closed() => {}

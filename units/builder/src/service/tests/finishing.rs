@@ -161,6 +161,45 @@ async fn a_landing_whose_task_another_process_still_builds_does_not_hold_up_the_
     ownership.abort();
 }
 
+/// Neither the hub nor the other process holds up a second stop.
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_ends_a_landing_that_waits_for_another_process() {
+    for away in [false, true] {
+        let mut site = Looks::new().await;
+        let old = Live::new(&site.worker.lane.cfg.root);
+        assert!(old.take(FIRST).unwrap());
+        let mut r = record(FIRST, "running");
+        r["issue"] = 12.into();
+        site.h.doc_create(&key(FIRST), r).await.unwrap();
+        let landed = json!({"repo":"demo","issue":12,"builds":[],"ended":true});
+        site.h.doc_create(Looks::LANDING, landed).await.unwrap();
+        let asks = Arc::new(tokio::sync::Notify::new());
+        let (asked, wish) = (asks.clone(), handover::end_doc(FIRST));
+        let h = faulty::Faulty::picked(&site.h, move |_, name, _| {
+            if name != wish {
+                return faulty::Fault::No;
+            }
+            asked.notify_one();
+            if away {
+                faulty::Fault::Away
+            } else {
+                faulty::Fault::No
+            }
+        });
+        let mut ownership = site.worker.start(h.clone()).await.unwrap();
+        site.next_look().await;
+        asks.notified().await;
+        let mut handing = Box::pin(site.worker.hand_over(h.as_ref(), &mut ownership));
+        assert!(handing.as_mut().now_or_never().is_none());
+        site.worker.end_running();
+        assert!(!handing.await);
+        site.worker.drained().await;
+        let row = get(site.h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["status"], "running", "{row}");
+        ownership.abort();
+    }
+}
+
 /// Both builders were killed after the wish: before the build's end was written, or after.
 #[tokio::test]
 async fn a_start_forgets_the_wish_to_end_a_build_that_has_ended() {

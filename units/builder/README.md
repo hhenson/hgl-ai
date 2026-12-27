@@ -36,13 +36,15 @@ own connection.
 On Windows x64 MSVC, `hgl-ai-builder build-one TREE STEP` reads
 `TREE/recipe.toml` and runs the named Windows step in PowerShell, under
 the step's `cwd`. Recipe variables apply first, then step variables. The
-command returns the step's exit code.
+builder joins a private kill-on-close Job Object before starting PowerShell.
+If setup fails, the step never starts. The builder returns PowerShell's exit
+code. Windows ends remaining job processes when the builder exits or is killed.
 
 Use only a trusted, prepared tree with its tools on PATH and prerequisites
 in place. This runs as the caller with the caller's environment, without
 checkout, isolation, time or memory limits, packing or fleet service.
 Run `cargo test --locked --features integration --test integration_installed`
-to exercise an offline build and a compiler error.
+to exercise an offline build, a compiler error and both cleanup paths.
 
 ## Running
 
@@ -128,8 +130,9 @@ still start in it, and its work on landings, artifacts and left checkouts has st
 then on it works only for the builds whose files it holds, and a new owner document cancels
 none of them. Until then it does, as such an owner has another `root` or another machine.
 One that takes the record of such a build still ends it.
-If a second signal comes while a landing is still under way, the old one keeps the lock until
-it exits.
+If a second signal comes while a landing or the end of a build is still under way, the old one
+keeps the lock until it exits. It never lets the lock go while a removal of a checkout or a
+recipe activation still works in one.
 `resources.concurrency` counts the builds of both, so a host with one place starts its next
 build only when the old one's has ended. A build of the old one that waited for another's
 result and gets none goes back to the queue for the new one.

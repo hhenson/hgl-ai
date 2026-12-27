@@ -48,7 +48,10 @@ impl Unit for Reader {
         if [decisions::DECIDED, decisions::ANSWER].contains(&msg.env.kind.as_str()) {
             return decisions::handle(&self.0, hub, msg).await;
         }
-        if msg.env.kind == receipts::SUBJECT {
+        if matches!(
+            msg.env.kind.as_str(),
+            receipts::SUBJECT | receipts::BLOCKED | receipts::DONE
+        ) {
             return receipts::handle(&self.0, hub, msg).await;
         }
         super::ready::handle(&self.0, hub, msg).await

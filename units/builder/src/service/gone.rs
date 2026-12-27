@@ -10,6 +10,8 @@ struct Reserved<'a> {
     id: String,
 }
 
+const STOPS: &str = "this builder stops, and another process of its host runs the build: ask again";
+
 impl Drop for Reserved<'_> {
     fn drop(&mut self) {
         self.worker.active.lock().unwrap().remove(&self.id);
@@ -133,15 +135,17 @@ impl Worker {
         // the build back in the queue, the reservation keeps it from starting here.
         let beside = self.held_beside(id);
         if beside {
-            self.insist(h, id, || self.ask_end(h, id)).await?;
+            tokio::select! {
+                asked = self.insist(h, id, || self.ask_end(h, id)) => asked?,
+                () = self.ended_running() => bail!(STOPS),
+            }
         }
         while self.held_beside(id) {
-            ensure!(
-                self.follows_beside(),
-                "this builder stops, and another process of its host runs the build: ask again"
-            );
+            ensure!(self.follows_beside(), STOPS);
             tokio::select! {
                 changed = finished.changed() => changed?,
+                // A second stop waits neither for the hub nor for the other process.
+                () = self.ended_running() => bail!(STOPS),
                 () = cancelled(&self.fenced) => bail!("successor took over"),
             }
         }

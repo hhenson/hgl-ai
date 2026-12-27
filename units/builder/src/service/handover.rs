@@ -36,7 +36,7 @@ impl Worker {
     }
 
     /// Wait until all that is left here are builds whose files this process holds. Only after
-    /// [`Worker::quiesce`]: from then on no build comes to take one.
+    /// [`Worker::quiesce`]: from then on [`Worker::dispatch`] starts no job.
     async fn claimed(&self) {
         let mut finished = self.finished.subscribe();
         let mut claiming = self.claiming.subscribe();
@@ -59,14 +59,20 @@ impl Worker {
     /// Call it once no request is taken any more. `ownership` is the task of
     /// [`Worker::start`]. `false`: the lock stays until the exit. Either another owner has
     /// the lane already, which has no part in `builder.lock`, and the builds are cancelled
-    /// then. Or a second stop came while a landing was still under way.
+    /// then. Or a second stop came while the end of a build that no job here has, or a
+    /// landing, was still under way.
     pub(crate) async fn hand_over(
         &self,
         h: &dyn Hub,
         ownership: &mut tokio::task::JoinHandle<Result<()>>,
     ) -> bool {
         self.quiesce();
-        self.claimed().await;
+        tokio::select! {
+            biased;
+            () = self.claimed() => {}
+            // What it waits for can be the hub.
+            () = self.ended_running() => return false,
+        }
         // No landing is between two of its steps while this is held.
         let _landings = tokio::select! {
             biased;

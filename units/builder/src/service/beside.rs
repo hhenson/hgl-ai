@@ -91,11 +91,12 @@ impl Worker {
         }
     }
 
-    /// Wait until no thread ends what another builder left or removes a checkout. Only once
-    /// nobody follows the others or looks at the landings any more.
+    /// Wait until no thread ends what another builder left or works on a checkout for no
+    /// build. Only once nobody follows the others, looks at the landings or answers requests
+    /// any more.
     pub(crate) async fn recovery_ended(&self) {
         drop(self.beside.leaving.lock().await);
-        drop(self.removing.lock().await);
+        drop(self.checkouts.write().await);
     }
 
     /// Look who else is here, and count their builds against the places and the checkouts.

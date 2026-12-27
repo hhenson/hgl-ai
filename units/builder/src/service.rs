@@ -415,8 +415,9 @@ pub struct Worker {
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
-    /// Held by the thread that removes a checkout. See [`Worker::removal`].
-    removing: Arc<tokio::sync::Mutex<()>>,
+    /// Shared by the threads that work on a checkout for no build. See
+    /// [`Worker::on_checkout`].
+    checkouts: Arc<tokio::sync::RwLock<()>>,
     kept: Arc<owner::Kept>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
@@ -469,7 +470,7 @@ impl Worker {
             retry_landing: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
-            removing: Default::default(),
+            checkouts: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
@@ -558,7 +559,9 @@ impl Worker {
         let h = self.own.lock().unwrap().clone().unwrap_or(h);
         let cancel = Cancel::default();
         let mut active = self.active.lock().unwrap();
-        if active.contains_key(&id) {
+        // Looked at with `active` held: see `Worker::claimed`. The build stays queued for the
+        // next start.
+        if self.shutdown.is_cancelled() || active.contains_key(&id) {
             return;
         }
         active.insert(id.clone(), cancel.clone());
@@ -1083,14 +1086,15 @@ impl Worker {
                 None => {
                     let mut row = Row::of(&mut d);
                     let both = self
-                        .wait_for_build(h.as_ref(), &mut row, asked, cancel, self.slots.closed())
+                        .wait_for_build(h.as_ref(), &mut row, asked, cancel, self.none_starts())
                         .await?;
                     if both.is_some() {
                         deadline::resume(h.as_ref(), suspended.take());
                     }
                     self.settle_done(h.as_ref(), id, &mut row).await?;
                     waits_no_more(&mut d.value);
-                    let Some(both) = both else {
+                    // A stop can have come as the place was given.
+                    let Some(both) = both.filter(|_| !self.starts_none()) else {
                         // No place is given here any more. The next start takes it from the
                         // queue. What closed the places can be a hub that is away. The
                         // checkout went with the place, so a fault of tree must not end it.
@@ -2221,7 +2225,7 @@ impl Worker {
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         let lane = self.lane.clone();
-        self.removal(move || lane.remove_ended_place(&place))
+        self.on_checkout(move || lane.remove_ended_place(&place))
             .await?;
         self.drop_task_outputs(h, repo, issue).await
     }
@@ -2431,7 +2435,7 @@ impl Worker {
                     "a build has or waits for the main tree: `hgl-ai build list` shows it. Activate \
                      again after it, or end it with `hgl-ai build override end BUILD --reason TEXT`",
                 )?;
-                tokio::task::spawn_blocking(move || admin.refresh(&of, &name)).await??;
+                self.on_checkout(move || admin.refresh(&of, &name)).await?;
                 if h.host().is_some() {
                     self.share_placements(h.as_ref(), Some(&unit)).await?;
                 }

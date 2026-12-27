@@ -268,6 +268,106 @@ async fn a_build_that_needs_a_place_again_is_left_to_the_next_builder() {
     assert_eq!(row["status"], "pass", "{row}");
 }
 
+/// A place is free from the stop on, and the lock is not free yet.
+#[tokio::test(start_paused = true)]
+async fn a_build_takes_no_place_again_once_its_builder_stops() {
+    let site = Site::new(LINT).await;
+    let h = site.h.as_ref();
+    let (_, busy) = follower_behind_a_failed_leader(&site).await;
+    let landing = site.worker.cleanup.lock().await;
+    let mut task = no_owner_task();
+    let mut handing = Box::pin(site.worker.hand_over(h, &mut task));
+    assert!(handing.as_mut().now_or_never().is_none());
+    drop(busy);
+    site.worker.drained().await;
+    let row = site.saved(SECOND).await;
+    assert_eq!(row["status"], "queued", "{row}");
+    drop(landing);
+    assert!(handing.await);
+
+    let next = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
+    next.reconcile_runs(site.h.clone()).await.unwrap();
+    next.drained().await;
+    let row = site.saved(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+}
+
+/// It has read the queue when the stop comes, and goes on before its task is ended.
+#[tokio::test(start_paused = true)]
+async fn a_late_wake_starts_no_job_once_the_builder_hands_over() {
+    let site = Site::new(LINT).await;
+    let h = site.h.as_ref();
+    h.doc_create(&key(FIRST), site.ask(FIRST)).await.unwrap();
+    // A job would write this end at once.
+    site.worker.ask_end(h, FIRST).await.unwrap();
+    let read = site.memory.gate(&format!("get:{}", key(FIRST)));
+    let (looked, looks) = oneshot::channel();
+    let (worker, hub) = (site.worker.clone(), site.h.clone());
+    let mut task = tokio::spawn(async move {
+        worker.adopt(&hub).await?;
+        let _ = looked.send(());
+        std::future::pending::<Result<()>>().await
+    });
+    read.reached().await;
+    let landing = site.worker.cleanup.lock().await;
+    let mut handing = Box::pin(site.worker.hand_over(h, &mut task));
+    assert!(handing.as_mut().now_or_never().is_none());
+    read.open();
+    looks.await.unwrap();
+    assert!(site.worker.active.lock().unwrap().is_empty());
+    drop(landing);
+    assert!(handing.await);
+    assert_eq!(site.saved(FIRST).await["status"], "queued");
+    assert!(site.worker.end_asked(h, FIRST).await.unwrap());
+}
+
+/// An activation that says when it has the main checkout, and waits.
+struct Refresh {
+    held: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Admin for Refresh {
+    fn remove_place(&self, _: &str) -> Result<Value> {
+        unreachable!()
+    }
+    fn refresh(&self, _: &str, _: &str) -> Result<()> {
+        let (begun, going) = self.held.lock().unwrap().take().unwrap();
+        let _ = begun.send(());
+        let _ = going.recv();
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A second stop drops the request, and its thread still uses the checkout of main.
+#[tokio::test(start_paused = true)]
+async fn the_lock_stays_while_an_activation_uses_the_main_checkout() {
+    let site = Site::new(LINT).await;
+    let (begun, begins) = oneshot::channel();
+    let (go, going) = mpsc::channel();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = site.worker.clone().with_admin(Arc::new(Refresh {
+        held: Mutex::new(Some((begun, going))),
+        done: done.clone(),
+    }));
+    let body = json!({"way":"recipe","item":{"id":"demo"},"reason":"landed"});
+    let ov: Override = serde_json::from_value(body.clone()).unwrap();
+    let ask = message(&body);
+    tokio::select! {
+        changed = worker.way(site.h.clone(), &ask, &ov) => panic!("{:?}", changed.err()),
+        begun = begins => begun.unwrap(),
+    }
+    worker.end_running();
+    assert!(worker.recovery_ended().now_or_never().is_none());
+    let mut task = no_owner_task();
+    let mut handing = Box::pin(worker.hand_over(site.h.as_ref(), &mut task));
+    assert!(handing.as_mut().now_or_never().is_none());
+    go.send(()).unwrap();
+    assert!(handing.await);
+    assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+}
+
 /// A stop overtakes the claim: the record says `running` once more, and then `queued`.
 #[tokio::test(start_paused = true)]
 async fn the_lock_stays_while_a_build_can_still_take_its_file() {
