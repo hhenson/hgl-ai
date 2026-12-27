@@ -235,6 +235,10 @@ impl Read {
         }
     }
 
+    pub(super) fn order_mut(&mut self) -> &mut Order {
+        &mut self.order
+    }
+
     /// Whether a new request for this pull request comes after a round of its
     /// author.
     fn answered(&self, pr: u64) -> bool {
@@ -510,7 +514,9 @@ impl Handling<'_> {
                 },
                 None => {
                     let supersedes = old.filter(|o| o.sent).map(|o| o.id.clone());
-                    request(&j.row.task, c, to, (trigger, *rev, at), supersedes)
+                    let ready = j.row.review.ready_place(&j.row.task, rules, c);
+                    let from = self.place_of(hub, trigger).await?;
+                    request(&j.row.task, (c, ready), to, (from, *rev, at), supersedes)
                 }
             };
             let earlier = j.row.routing.read.as_ref();
@@ -547,11 +553,12 @@ impl Handling<'_> {
 
 fn request(
     task: &Task,
-    c: &Candidate,
+    (c, ready): (&Candidate, At),
     to: Seat,
-    (trigger, pool, rules): (u64, Revision, Revision),
+    (from, pool, rules): (At, Revision, Revision),
     supersedes: Option<String>,
 ) -> Order {
+    let trigger = from.seq;
     let id = format!("read-{trigger}-{}-{}", pool.0, crate::review::scope(task));
     let (why, title) = if c.area.contracts {
         (
@@ -569,7 +576,9 @@ fn request(
     let mut order = Order {
         id,
         trigger,
-        visit: c.ready_at,
+        trigger_origin: from.origin,
+        visit: ready.seq,
+        visit_origin: ready.origin,
         intent,
         revision: rules,
         supersedes,

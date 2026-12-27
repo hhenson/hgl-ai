@@ -16,14 +16,19 @@ pub enum Substitution {
 
 /// Call `check` with symlinks at all the given bindings' marks, then with FIFOs
 /// at those marks. Use distinct bindings in a test login with no existing marks.
-/// All links point at `target`, which the caller can inspect or populate.
+/// All links point at the absolute `target` path, which the caller can inspect or populate.
 /// The fixture removes the substitutions after each callback returns.
+///
+/// # Panics
+///
+/// Panics if `target` is relative or if setting up or removing a substitution fails.
 pub fn with_substituted_marks(
     login: &Path,
     bindings: &[&Binding],
     target: &Path,
     mut check: impl FnMut(Substitution),
 ) {
+    assert!(target.is_absolute(), "symlink target must be absolute");
     let marks: Vec<_> = bindings.iter().map(|b| forgotten_mark(login, b)).collect();
     for mark in &marks {
         private_dir(mark.parent().unwrap()).unwrap();
@@ -57,6 +62,13 @@ mod tests {
     use crate::testing::hub_process::OwnedDir;
 
     #[test]
+    #[should_panic(expected = "symlink target must be absolute")]
+    fn rejects_a_relative_symlink_target() {
+        let dir = OwnedDir::new("kit-forgotten-mark").unwrap();
+        with_substituted_marks(dir.path(), &[], Path::new("other"), |_| {});
+    }
+
+    #[test]
     fn substitutes_all_marks_and_removes_them() {
         let dir = OwnedDir::new("kit-forgotten-mark").unwrap();
         let login = dir.path();
@@ -68,7 +80,7 @@ mod tests {
         };
         let bindings = [binding(1), binding(2)];
         let marks = bindings.each_ref().map(|b| forgotten_mark(login, b));
-        let target = login.join("other");
+        let target = std::path::absolute(login.join("other")).unwrap();
         let mut seen = Vec::new();
 
         with_substituted_marks(login, &bindings.each_ref(), &target, |case| match case {
@@ -76,6 +88,10 @@ mod tests {
                 assert!(!target.exists());
                 for mark in &marks {
                     assert_eq!(fs::read_link(mark).unwrap(), target);
+                }
+                fs::write(&target, b"target contents").unwrap();
+                for mark in &marks {
+                    assert_eq!(fs::read(mark).unwrap().as_slice(), b"target contents");
                 }
                 seen.push("symlink");
             }
