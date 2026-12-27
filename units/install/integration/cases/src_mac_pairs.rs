@@ -150,7 +150,8 @@ fi
             Self::of(false)
         }
         fn of(workers: bool) -> Self {
-            let dir = OwnedDir::new("mac-pairs").unwrap();
+            // Of the parents of the two homes any may have `seat` in its name.
+            let dir = OwnedDir::new("seat-mac-pairs").unwrap();
             let root = dir.path().canonicalize().unwrap();
             let at = root.to_str().unwrap();
             let made = Command::new("/bin/sh")
