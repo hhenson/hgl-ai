@@ -696,19 +696,25 @@ Keep the newer readers through rollback. Before setting or reverting
 
 1. Set `[lander.figures] batch = 0`. Verify the settings health check.
    Drain earlier individual gates and their tests, retry work, pending
-   sends, unsettled pushes and publication. Stop any hand train.
+   sends, unsettled pushes and publication. Stop any hand train. Saved
+   `gates` rows record history. On selection the lander waits for running
+   builds and release tests, even after a change of main.
 2. Set `train_repositories = ["demo"]` in `[lander]` for the served project
    and `trains = 4`, then `batch = 16` in `[lander.figures]`. Use the same
    settings for every holder. One train per selected repository owns a
    place through publication. The private hub document `doc.lander.trains`
    reserves places by revision before gate admission. Lease expiry frees
-   none. Each repository repairs its reservation after a stop. Line 5
+   none. The journal sets `train_place` before reserving and clears it
+   after release. This fences a delayed admission on takeover, even
+   when switching to `followed`. A damaged roster blocks admission and
+   release. Individual repositories without a reservation skip it. Line 5
    reports a wait for capacity. Individual gates elsewhere are outside
    this count. Neither `gates_ahead` nor wide hours schedule trains.
 3. For a graceful stop, set `trains = 0` and let admitted trains finish.
    For handoff, set `batch = 0`. The next look settles prior pushes,
    waits for issued work and releases the gate without starting another
-   train push. Unlanded asks stay queued. Wait for no saved attempt in
+   train push. Selected repositories keep unlanded asks queued even
+   with a passing individual gate. Wait for no saved attempt in
    progress, no `train_gate` or running work and no place in the roster.
    Keep the pause through the hand merges and their Forge reports.
    Remove the project from the list before restoring `batch = 1` for

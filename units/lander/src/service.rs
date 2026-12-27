@@ -1463,14 +1463,23 @@ impl Lander {
             lane.served = false;
             // Held during the look, so that no merge event is set aside in the middle of it.
             let mut slot = r.slot.lock().await;
+            let hub = self.hub.as_ref();
+            // A switch can interrupt either roster write. Drain under
+            // lease, without asking the receiver or moving any ref.
+            let drain = if Journal::needs_drain(hub, &lane.repo).await? {
+                let j = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                self.drain_train(j, &lane.repo).await
+            } else {
+                Ok(false)
+            };
             if slot.journal.is_some() {
                 self.let_go(&lane.repo, &mut slot).await;
             }
             // No question to the receiver and no mark either: both are pushes.
             let by = follow::By::Followed;
-            let hub = self.hub.as_ref();
             let look = follow::look(hub, remotes, &file, &lane.repo, by, &self.mended);
             Box::pin(look).await?;
+            drain?;
             return Ok((false, None));
         }
         if !lane.served {
@@ -1658,33 +1667,43 @@ impl Lander {
         };
         let selected = s.train_repositories.contains(&lane.repo);
         let live = lane.train.is_none() && (selected || lane.train_tip.is_some());
+        if live && (s.figures.batch == 0 || !selected) {
+            let mut slot = r.slot.lock().await;
+            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+            let finished = self.drain_train(journal, &lane.repo).await?;
+            drop(slot);
+            if selected {
+                self.hold_train(lane, &asks, BATCH_HELD).await?;
+            }
+            return Ok(self.finish_round(lane, finished, more, trouble, unseen, behind, unrecorded));
+        }
         if lane.train.is_none() && lane.train_tip.is_none() {
-            // Recover a stop between the writes of the roster and the gate,
-            // even when this repository has since been switched off.
+            // Only journals with an admission in progress touch the roster.
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             train::capacity::release(self.hub.as_ref(), journal, &lane.repo).await?;
         }
-        if live && (s.figures.batch == 0 || !selected) && lane.train_tip.is_some() {
-            let finished = self.drain_train(lane, &r, &s).await?;
-            return Ok((finished, behind));
-        }
-        // A paused repository may still have individual gates to finish
-        // during the transition. Once drained, never fall back to a single
-        // landing on an old pass while the operator has the repository.
-        let individual = !lane.gates.is_empty() || !lane.pending_gates.is_empty();
-        let use_train = live && (s.figures.batch > 0 || !individual);
-        if use_train {
+        if live {
             ensure!(
                 plan::whole(plan::rows(&file?, &lane.repo)),
                 "shared trains require a repository-only gate"
             );
-            ensure!(
-                !individual,
-                "drain individual gates with figures.batch = 0 before enabling trains"
-            );
+            if lane.train_tip.is_none() && !asks.is_empty() {
+                self.flush_pending_gates(lane, &r, &s).await?;
+                if self
+                    .cancellations
+                    .gates_running(self.hub.as_ref(), &lane.repo)
+                    .await?
+                {
+                    self.hold_train(lane, &asks, "waiting for individual gates to finish")
+                        .await?;
+                    return Ok(
+                        self.finish_round(lane, false, more, trouble, unseen, behind, unrecorded)
+                    );
+                }
+            }
         }
-        if lane.train.is_some() || (use_train && (!asks.is_empty() || lane.train_tip.is_some())) {
+        if lane.train.is_some() || (live && (!asks.is_empty() || lane.train_tip.is_some())) {
             unseen?;
             ensure!(
                 trouble.is_none() && unrecorded.is_none(),
@@ -1696,9 +1715,9 @@ impl Lander {
                 lane.train = Some(train::Train::live());
             }
             let result = Box::pin(self.form_train(lane, &r, &s, asks)).await;
-            let landed = live && lane.train.take().is_some_and(|t| t.passed);
+            let again = live && lane.train.take().is_some_and(|t| t.passed || t.again);
             result?;
-            return Ok((landed || more || lane.unread, behind));
+            return Ok((again || more || lane.unread, behind));
         }
         ensure!(lane.train_tip.is_none(), "a train still owns the gate");
         self.bases(lane, &r, s.figures.stack_ahead).await?;
@@ -1738,6 +1757,28 @@ impl Lander {
                 trouble.get_or_insert(format!("{e:#}"));
             }
         }
+        Ok(self.finish_round(
+            lane,
+            false,
+            more || ahead.wide_recheck,
+            trouble,
+            unseen,
+            behind,
+            unrecorded,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_round(
+        &self,
+        lane: &Lane,
+        again: bool,
+        more: bool,
+        trouble: Option<String>,
+        unseen: Result<()>,
+        behind: Option<String>,
+        unrecorded: Option<String>,
+    ) -> (bool, Option<String>) {
         let trouble = trouble.or(unseen.err().map(|e| format!("{e:#}")));
         let trouble = trouble.or(behind);
         // It can stay for long, so it stands beside the trouble of an ask and hides none.
@@ -1746,17 +1787,17 @@ impl Lander {
             (why, merge) => why.or(merge),
         };
         // The asks wait for it, whatever else is wrong. Each round reads on, so this ends.
-        if lane.unread {
+        if again || lane.unread {
             self.note(&lane.repo, trouble.clone());
-            return Ok((true, trouble));
+            return (true, trouble);
         }
         // After an error the rest is read at the next look.
-        let more = (more || ahead.wide_recheck) && trouble.is_none();
+        let more = more && trouble.is_none();
         if more {
             // `keep` runs the next round at once and does not say that this one was well.
             self.note(&lane.repo, None);
         }
-        Ok((more, trouble))
+        (more, trouble)
     }
 
     /// Bring the staged merges of the saved gates into the workspace, and delete each on the
@@ -3291,14 +3332,11 @@ impl Lander {
 
     /// `batch = 0` holds fresh gates while allowing work of begun gates to finish.
     fn filter_paused_batches(&self, open: &mut Vec<Asking>) -> bool {
-        if !open.iter().any(|asking| asking.fresh_repository) {
-            return false;
-        }
         let s = self.settings.current();
         let before = open.len();
         open.retain(|asking| {
-            !asking.fresh_repository
-                || (s.figures.batch != 0 && !s.train_repositories.contains(&asking.ask.repo))
+            !s.train_repositories.contains(&asking.ask.repo)
+                && (!asking.fresh_repository || s.figures.batch != 0)
         });
         before != open.len()
     }
@@ -3622,6 +3660,14 @@ impl Lander {
         let full = s.full(&ask.repo);
         let holds = || self.settings.current().hold_labels;
         let news = || {
+            if self
+                .settings
+                .current()
+                .train_repositories
+                .contains(&ask.repo)
+            {
+                return true;
+            }
             let heard = r.heard.lock().expect("heard");
             let new = |m: &Message| m.place.seq > view.through && view.concerns(m);
             heard.iter().flatten().any(new)

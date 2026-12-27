@@ -19,20 +19,23 @@ async fn change(
     );
     let doc = hub.doc_get(KEY).await?;
     let mut owners: BTreeSet<String> = match &doc {
-        Some(d) => serde_json::from_value(d.value.clone())?,
+        Some(d) => serde_json::from_value(d.value.clone()).context(KEY)?,
         None => BTreeSet::new(),
     };
     match limit {
         Some(n) => {
-            if owners.len() >= n as usize {
+            if owners.iter().filter(|r| r.as_str() != repo).count() >= n as usize {
                 return Ok(false);
             }
+            journal.set_train_place(true).await?;
             // Even if already present, write a new revision to fence a
             // delayed release by a prior holder of this repository.
             owners.insert(repo.to_owned());
         }
-        None if !owners.remove(repo) => return Ok(true),
-        None => {}
+        None => {
+            // Fence an earlier admission even if it has not committed yet.
+            owners.remove(repo);
+        }
     }
     // Read the global revision BEFORE confirming the repository lease.
     // If a takeover intervenes after refresh, only one writer can win.
@@ -53,7 +56,10 @@ pub(super) async fn admit(hub: &dyn Hub, j: &mut Journal, repo: &str, limit: u32
 }
 
 pub(in crate::service) async fn release(hub: &dyn Hub, j: &mut Journal, repo: &str) -> Result<()> {
-    change(hub, j, repo, None).await?;
+    if j.train_place() {
+        change(hub, j, repo, None).await?;
+        j.set_train_place(false).await?;
+    }
     Ok(())
 }
 
@@ -61,6 +67,34 @@ pub(in crate::service) async fn release(hub: &dyn Hub, j: &mut Journal, repo: &s
 mod tests {
     use super::*;
     use hgl_ai_kit::hub::memory::MemoryHub;
+
+    #[tokio::test]
+    async fn own_place_counts_once_and_takeover_fences_a_delayed_admission() -> Result<()> {
+        let (hub, clock) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let h = own.as_ref();
+        let take = |holder| Journal::acquire(own.clone(), "a", holder, seconds(60));
+        let mut a = take("one").await?;
+        let before = h.doc_create(KEY, json!(["a", "b"])).await?;
+        assert!(!admit(h, &mut a, "a", 1).await?);
+        assert!(admit(h, &mut a, "a", 2).await?);
+        assert_ne!(h.doc_get(KEY).await?.unwrap().revision, before);
+        release(h, &mut a, "a").await?;
+        let gate = hub.gate(&format!("put:{KEY}"));
+        let takeover = async {
+            gate.reached().await;
+            clock.advance(seconds(61));
+            let mut next = take("two").await?;
+            assert!(next.train_place());
+            release(h, &mut next, "a").await?;
+            gate.open();
+            Ok::<_, anyhow::Error>(())
+        };
+        let (reserved, ()) = tokio::try_join!(admit(h, &mut a, "a", 2), takeover)?;
+        assert!(!reserved);
+        assert_eq!(h.doc_get(KEY).await?.unwrap().value, json!(["b"]));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn two_holders_cannot_take_the_last_place() -> Result<()> {

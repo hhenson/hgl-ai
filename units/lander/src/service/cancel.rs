@@ -14,6 +14,15 @@ fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("queued" | "running"))
 }
 
+fn automatic_release(r: &Value) -> bool {
+    r["kind"] == "release"
+        && r["replaces"].is_null()
+        && r["asked"]["event"]["kind"] == "evt.builder.built"
+        && r["asked"]["event"]["build"] == r["build"]
+        && r["asked"]["request"].is_null()
+        && (r["retry_of"].is_null() || r["automatic_retry"] == true)
+}
+
 // A manual fresh or again keeps the original request but has a new ID.
 // Never follow reuse back to a producer, which may serve other gates.
 fn automatic(b: &Value) -> bool {
@@ -86,6 +95,57 @@ async fn mark(h: &dyn Hub, id: &str, reason: &str) -> Result<String> {
 }
 
 impl Work {
+    /// AskedOn remembers bases, including expired and completed ones. Check
+    /// the physical gates instead, including retries and the gap between a
+    /// build passing and the tester taking its release run.
+    pub(super) async fn gates_running(&self, h: &dyn Hub, repo: &str) -> Result<bool> {
+        let builds = self
+            .builds
+            .get_or_try_init(|| h.doc_hold("doc.builder.build."))
+            .await?
+            .newest()
+            .await?;
+        let mut tests = BTreeSet::new();
+        for doc in builds.values() {
+            let b = &doc.value;
+            let req = &b["asked"]["request"];
+            if req["env"]["sender"] != "lander"
+                || req["env"]["kind"] != "req.builder.run"
+                || req["body"]["repo"] != repo
+                || req["body"]["purpose"] != "gate"
+                || !b["replaces"].is_null()
+                || (b["automatic_retry"] != true
+                    && (!b["retry_of"].is_null() || b["id"] != req["body"]["id"]))
+            {
+                continue;
+            }
+            if pending(b) {
+                return Ok(true);
+            }
+            if b["status"] == "pass" && b["test"].is_object() {
+                tests.insert(b["id"].as_str().context("missing gate build id")?);
+            }
+        }
+        let runs = self
+            .runs
+            .get_or_try_init(|| h.doc_hold("doc.tester.run."))
+            .await?
+            .newest()
+            .await?;
+        for doc in runs.values() {
+            let r = &doc.value;
+            if r["repo"] == repo && r["purpose"] == "gate" && automatic_release(r) {
+                if pending(r) {
+                    return Ok(true);
+                }
+                if let Some(id) = r["build"].as_str() {
+                    tests.remove(id);
+                }
+            }
+        }
+        Ok(!tests.is_empty())
+    }
+
     /// A changed base or policy invalidates a decision, but leaves its
     /// running gate alone. A withdrawal or failure can stop its own work.
     /// In both cases wait for the build *and* its automatic release test.
@@ -106,20 +166,12 @@ impl Work {
         );
         gate.check_jobs(jobs)?;
         let owns = |b: &Value| {
-            let req = &b["asked"]["request"];
-            let body = &req["body"];
-            let Some(job) = req["env"]["id"].as_str().and_then(|id| jobs.get(id)) else {
+            let Some(id) = b["asked"]["request"]["env"]["id"].as_str() else {
                 return false;
             };
-            req["env"]["sender"] == "lander"
-                && req["env"]["kind"] == "req.builder.run"
-                && body["repo"] == repo
-                && body["head"] == *tip
-                && body["base"] == *base
-                && body["purpose"] == "gate"
-                && body["unit"] == plan::REPOSITORY
-                && body["id"] == job.build
-                && crate::builds::platform(body) == job.platform
+            jobs.get(id).is_some_and(|job| {
+                plan::owns_gate(b, repo, tip, base, &job.platform, &job.build, id)
+            })
         };
         let builds = self
             .builds
@@ -152,11 +204,19 @@ impl Work {
         for (id, job) in jobs {
             let reply = answers.get(id).map(|(_, told)| told);
             let key = format!("doc.builder.build.{}", job.build);
-            let Some(doc) = builds.get(&key) else {
-                // An owned build outranks a damaged negative reply.
+            let doc = builds.get(&key);
+            let Some(b) = doc.map(|d| &d.value).filter(|b| {
+                owns(b) && b["id"] == job.build && b["asked"]["request"]["env"]["id"] == *id
+            }) else {
+                // IdTaken leaves a foreign record. Never stop that build.
                 if matches!(reply, Some(Told::Late { .. } | Told::Refused { .. })) {
                     continue;
                 }
+                ensure!(
+                    doc.is_none(),
+                    "another request owns train build {}",
+                    job.build
+                );
                 // A save before the send can outlive the sender. Do not
                 // abandon an accepted request merely because a read failed.
                 if reply.is_some() || h.clock().now() < job.until {
@@ -169,12 +229,6 @@ impl Work {
                 }
                 continue;
             };
-            let b = &doc.value;
-            ensure!(
-                owns(b) && b["id"] == job.build && b["asked"]["request"]["env"]["id"] == *id,
-                "another request owns train build {}",
-                job.build
-            );
             pending |= observe(b)?;
             if let Some((reason, _)) = stop {
                 mark(h, &job.build, reason).await?;
@@ -221,12 +275,7 @@ impl Work {
             if r["repo"] != repo
                 || r["head"] != *tip
                 || r["purpose"] != "gate"
-                || r["kind"] != "release"
-                || !r["replaces"].is_null()
-                || r["asked"]["event"]["kind"] != "evt.builder.built"
-                || r["asked"]["event"]["build"] != build
-                || !r["asked"]["request"].is_null()
-                || (!r["retry_of"].is_null() && r["automatic_retry"] != true)
+                || !automatic_release(r)
             {
                 continue;
             }

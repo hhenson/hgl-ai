@@ -28,6 +28,7 @@ pub(super) struct Train {
     dispatch: bool,
     active: usize,
     pub(super) passed: bool,
+    pub(super) again: bool,
     draining: Option<String>,
     isolating: Option<String>,
 }
@@ -166,18 +167,40 @@ impl Train {
 }
 
 impl Lander {
+    pub(super) async fn hold_train(
+        &self,
+        lane: &mut Lane,
+        asks: &[(LandAsk, (usize, usize))],
+        why: &str,
+    ) -> Result<()> {
+        for (ask, place) in asks {
+            let mut judged = Judged::default();
+            judged.standing.word = lane.words.get(&ask.request).cloned();
+            judged.standing.gone = true;
+            judged.standing.replace(5, on(5, why));
+            judged.standing.replace(9, on(9, "waiting to form a train"));
+            let body = judged.status(ask, *place)?;
+            if lane.told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+        }
+        Ok(())
+    }
+
     /// Settle saved pushes before this point. Do not start a retry, a probe
     /// or another push while the operator takes the repository out of service.
-    pub(super) async fn drain_train(&self, lane: &Lane, r: &Repo, s: &Settings) -> Result<bool> {
-        let mut slot = r.slot.lock().await;
-        let j = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-        let gate = j.train_gate().context("train changed during drain")?;
+    pub(super) async fn drain_train(&self, j: &mut Journal, repo: &str) -> Result<bool> {
+        let Some(gate) = j.train_gate() else {
+            capacity::release(self.hub.as_ref(), j, repo).await?;
+            return Ok(false);
+        };
         ensure!(!j.outstanding(), "a train push still needs settlement");
         if self
             .cancellations
             .train_ended(
                 self.hub.as_ref(),
-                &lane.repo,
+                repo,
                 gate,
                 j.train_jobs(),
                 j.train_answers(),
@@ -189,7 +212,7 @@ impl Lander {
             return Ok(false);
         }
         j.save_train(Vec::new(), None).await?;
-        capacity::release(self.hub.as_ref(), j, &lane.repo).await?;
+        capacity::release(self.hub.as_ref(), j, repo).await?;
         Ok(true)
     }
 
@@ -292,8 +315,12 @@ impl Lander {
                 ensure!(!lane.unread, "incomplete train history");
                 self.tell(ask, &judged.status(ask, *place)?).await?;
                 if self.fresh_decision(lane, ask, &mut view, &judged).await? {
+                    if lane.train.as_ref().expect("preview").live {
+                        self.check_train_enabled(&lane.repo)?;
+                    }
                     self.terminal(r, s, ask, &judged, end, &why).await?;
                 }
+                lane.train.as_mut().expect("preview").again = true;
                 return Ok(());
             }
             ensure!(!lane.unread, "train waits for the remaining merge events");
@@ -349,9 +376,6 @@ impl Lander {
         }
 
         let train = lane.train.as_mut().expect("preview");
-        if train.live && s.figures.batch == 0 {
-            train.isolating = Some(BATCH_HELD.into());
-        }
         let mut gate = plans.last().map(|plan| TrainGate {
             members: ready.iter().take(candidates.len()).cloned().collect(),
             platforms: plan.platforms.clone(),
@@ -380,6 +404,9 @@ impl Lander {
             }
         }
         if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
+            if train.live {
+                self.check_train_enabled(&lane.repo)?;
+            }
             let withdrawn = old.members.iter().any(|m| {
                 !asks.iter().any(|(ask, _)| ask.request == m.request)
                     || lane.visits.as_ref().is_some_and(|v| {
@@ -449,6 +476,10 @@ impl Lander {
                 gate = None;
             }
         }
+        if train.live {
+            self.check_train_enabled(&lane.repo)?;
+        }
+        train.again = active.is_some() && gate.is_none() && train.draining.is_none();
         let saved = if train.draining.is_some() {
             active
         } else {
@@ -507,6 +538,7 @@ impl Lander {
                         .isolate(s, r, remote, &gate, train, &candidates, failed)
                         .await?
                     {
+                        train.again = true;
                         return Ok(());
                     }
                 }
@@ -576,6 +608,12 @@ impl Lander {
         ensure!(
             current.train_repositories.contains(repo) && current.figures.batch > 0,
             "train dispatch paused"
+        );
+        let file = landing_file(&current)?;
+        ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+        ensure!(
+            plan::whole(plan::rows(&file, repo)),
+            "shared trains require a repository-only gate"
         );
         Ok(())
     }
@@ -658,7 +696,12 @@ impl Lander {
         let name = crate::landing::ahead_ref(head);
         match remote.ws.remote_ref(&remote.forge, &name).await? {
             Some(at) => ensure!(at == *head, "unexpected train ref"),
-            None => remote.keep_ahead(head).await?,
+            None => {
+                if live {
+                    self.check_train_enabled(&tip.ask.repo)?;
+                }
+                remote.keep_ahead(head).await?
+            }
         }
         ensure!(
             remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(&tip.staged.main),
@@ -668,10 +711,15 @@ impl Lander {
         ensure!(slot.held_fence().is_some(), "train ref is not fenced");
         let journal = self.journal(&mut slot, &tip.ask.repo, &s.figures).await?;
         journal.refresh().await?;
-        let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
-        journal.sending_train(active, &requests, until).await?;
         if live {
             self.check_train_enabled(&tip.ask.repo)?;
+        }
+        let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
+        let previous = journal.train_jobs().clone();
+        journal.sending_train(active, &requests, until).await?;
+        if live && let Err(paused) = self.check_train_enabled(&tip.ask.repo) {
+            journal.unsent_train(active, previous).await?;
+            return Err(paused);
         }
         drop(slot);
         let mut replies = plan::Asked::new();

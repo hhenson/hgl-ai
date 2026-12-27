@@ -768,6 +768,8 @@ struct Kept {
     /// Open requests in the order first admitted to the train. This grants
     /// no standing: every look proves each member again.
     train: Vec<Admission>,
+    /// Set before attempting the roster CAS, cleared after its release.
+    train_place: bool,
     train_gate: Option<TrainGate>,
     train_jobs: TrainJobs,
     /// Replies are separate from the membership that determines request IDs.
@@ -792,6 +794,7 @@ impl Kept {
             counted: Counted::default(),
             gates: Vec::new(),
             train: Vec::new(),
+            train_place: false,
             train_gate: None,
             train_jobs: TrainJobs::new(),
             train_answers: BTreeMap::new(),
@@ -830,6 +833,9 @@ impl Kept {
         }
         if !self.train.is_empty() {
             value["train"] = json!(self.train);
+        }
+        if self.train_place {
+            value["train_place"] = json!(true);
         }
         if let Some(gate) = &self.train_gate {
             value["train_gate"] = json!(gate);
@@ -1477,6 +1483,7 @@ impl Journal {
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
             train: part(value, "train")?.unwrap_or_default(),
+            train_place: value["train_place"] == true,
             train_gate,
             train_jobs,
             train_answers,
@@ -1982,6 +1989,28 @@ impl Journal {
         self.kept.train_gate.as_ref()
     }
 
+    pub(crate) fn train_place(&self) -> bool {
+        self.kept.train_place
+    }
+
+    pub(crate) async fn set_train_place(&mut self, reserved: bool) -> Result<()> {
+        if self.kept.train_place == reserved {
+            return Ok(());
+        }
+        let mut kept = self.kept.clone();
+        kept.train_place = reserved;
+        self.save(kept).await
+    }
+
+    /// Following a repository must not create a dispatch journal.
+    pub(crate) async fn needs_drain(hub: &dyn Hub, repo: &str) -> Result<bool> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        Ok(hub
+            .doc_get(&name)
+            .await?
+            .is_some_and(|d| d.value["train_place"] == true || d.value["train_gate"].is_object()))
+    }
+
     pub(crate) fn train_answers(&self) -> &crate::plan::Asked {
         &self.kept.train_answers
     }
@@ -2020,6 +2049,15 @@ impl Journal {
                 },
             );
         }
+        self.save(kept).await
+    }
+
+    /// The pause arrived during the send fence. Still under the slot
+    /// lock, before any request left, restore even prior retry deadlines.
+    pub(crate) async fn unsent_train(&mut self, gate: &TrainGate, jobs: TrainJobs) -> Result<()> {
+        ensure!(self.train_gate() == Some(gate), "train changed before send");
+        let mut kept = self.kept.clone();
+        kept.train_jobs = jobs;
         self.save(kept).await
     }
 
