@@ -835,12 +835,14 @@ type ProcFdRead = std::io::Result<(Vec<PathBuf>, bool)>;
 fn proc_workers_may_hold_fds(process: &Path) -> bool {
     // An exited group leader can expose an empty fd directory while its workers
     // still have files open. The thread count remains available in status.
-    match std::fs::read_to_string(process.join("status")) {
+    // The process name can contain bytes that are invalid UTF-8.
+    match std::fs::read(process.join("status")) {
         Ok(status) => {
             status
-                .lines()
-                .find_map(|line| line.strip_prefix("Threads:"))
-                .and_then(|count| count.trim().parse::<u32>().ok())
+                .split(|byte| *byte == b'\n')
+                .find_map(|line| line.strip_prefix(b"Threads:"))
+                .and_then(|count| std::str::from_utf8(count.trim_ascii()).ok())
+                .and_then(|count| count.parse::<u32>().ok())
                 != Some(1)
         }
         Err(error) if is_vanished(&error) => {
@@ -3893,6 +3895,12 @@ mod tests {
         let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
         let empty = |_: &Path| Ok((vec![], false));
 
+        // A single-threaded zombie with a non-UTF-8 name cannot hide a holder.
+        std::fs::write(
+            proc.join("20/status"),
+            b"Name:\tworker\xff\nState:\tZ (zombie)\nThreads:\t1\n",
+        )
+        .unwrap();
         // All readable, own PID listed, no match -> Stale.
         let state = scan_proc_lock(proc, target, 10, true, empty, |_| Ok((1, 1)));
         assert_eq!(state, GitLockState::Stale);
