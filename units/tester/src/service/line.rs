@@ -201,6 +201,49 @@ impl Worker {
 }
 
 #[test]
+fn queue_times_with_and_without_the_task_lock() {
+    // One task on one host, in arrival order. The old task permit had to
+    // be acquired before joining the host line and lasted until completion.
+    fn waits(slots: u32, trace: &[(u64, u64)], task_lock: bool) -> Vec<u64> {
+        let mut line = Line::new(slots);
+        let mut ends = HashMap::new();
+        let mut previous_end = 0;
+        let mut waits = Vec::new();
+        for (n, &(arrival, duration)) in trace.iter().enumerate() {
+            let id = n.to_string();
+            let mut start = if task_lock {
+                arrival.max(previous_end)
+            } else {
+                arrival
+            };
+            line.entries.push(Entry {
+                id: id.clone(),
+                at: At::Place,
+            });
+            loop {
+                ends.retain(|_, end| *end > start);
+                let active = |e: &Entry| e.id == id || ends.contains_key(&e.id);
+                line.entries.retain(active);
+                if line.take(&id) {
+                    break;
+                }
+                start = *ends.values().min().unwrap();
+            }
+            waits.push(start - arrival);
+            previous_end = start + duration;
+            ends.insert(id, previous_end);
+        }
+        waits
+    }
+
+    // Staggered arrivals, a short run freeing the second place, then a gap.
+    let trace = [(0, 10), (2, 3), (3, 1), (20, 4)];
+    assert_eq!(waits(2, &trace, true), [0, 8, 10, 0]);
+    assert_eq!(waits(2, &trace, false), [0, 0, 2, 0]);
+    assert_eq!(waits(1, &trace, true), waits(1, &trace, false));
+}
+
+#[test]
 fn each_run_that_waits_has_its_own_position_and_reason() {
     let mut line = Line::new(1);
     for id in ["a", "b", "c"] {

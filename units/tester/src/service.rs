@@ -538,11 +538,29 @@ struct Intake {
     // A replacement owns its id from the leader write through creation,
     // including any interval where the write's outcome is unknown.
     reserved: BTreeSet<String>,
+    // Registered before the create. A hub can expose the row before the
+    // writer gets its reply, or lose that reply altogether.
+    creating: HashMap<String, BTreeSet<String>>,
     // Only local runs with output still to retire. None until startup.
     by_task: Option<HashMap<String, BTreeSet<String>>>,
 }
 
 impl Intake {
+    fn remove(index: &mut HashMap<String, BTreeSet<String>>, name: &str, id: &str) -> bool {
+        let Some(ids) = index.get_mut(name) else {
+            return false;
+        };
+        let present = ids.remove(id);
+        if ids.is_empty() {
+            index.remove(name);
+        }
+        present
+    }
+
+    fn finish_create(&mut self, name: &str, id: &str) -> bool {
+        Self::remove(&mut self.creating, name, id)
+    }
+
     fn remember(&mut self, r: &Value) {
         if let Some(index) = &mut self.by_task
             && r["gone"] != true
@@ -554,13 +572,8 @@ impl Intake {
     }
 
     fn forget(&mut self, task: &str, id: &str) {
-        if let Some(index) = &mut self.by_task
-            && let Some(ids) = index.get_mut(task)
-        {
-            ids.remove(id);
-            if ids.is_empty() {
-                index.remove(task);
-            }
+        if let Some(index) = &mut self.by_task {
+            Self::remove(index, task, id);
         }
     }
 }
@@ -928,10 +941,18 @@ impl Worker {
                 return Ok(reply.repeated());
             }
         };
-        ensure!(
-            !self.intake.lock().await.reserved.contains(id) || plan::is_replacement(&r),
-            "replacement id reserved"
-        );
+        let creating = task(&r).filter(|_| self.owns(&r)).map(|t| t.to_string());
+        {
+            let mut intake = self.intake.lock().await;
+            ensure!(
+                !intake.reserved.contains(id) || plan::is_replacement(&r),
+                "replacement id reserved"
+            );
+            if let Some(name) = &creating {
+                let ids = intake.creating.entry(name.clone()).or_default();
+                ids.insert(id.into());
+            }
+        }
         let old;
         let saved = match h.doc_create(&key(id), r.clone()).await {
             Ok(_) => &r,
@@ -957,7 +978,10 @@ impl Worker {
         };
         // Keep dispatch ordered with the task closure fence.
         let mut intake = self.intake.lock().await;
-        if self.owns(saved) {
+        // Closure may already have taken responsibility for this row. A
+        // delayed acknowledgement must not restore it after reassignment.
+        let mine = creating.is_none_or(|name| intake.finish_create(&name, id));
+        if mine && self.owns(saved) {
             intake.remember(saved);
             if saved["status"] == "queued" {
                 self.dispatch(id.into());
@@ -1501,21 +1525,9 @@ impl Worker {
                     && matches!(b["action"].as_str(), Some("landed" | "closed")) =>
             {
                 let t = closing::decided(m).context("no task")?;
-                let mut lock = self.intake.lock().await;
-                if closing::opened_since(h, &t, m.place.seq).await? {
+                let Some(mut lock) = self.intake_for_close(h, &t, m.place.seq).await? else {
                     return Ok(());
-                }
-                // A handler used before start has no snapshot yet.
-                if lock.by_task.is_none() {
-                    let rows = records(h).await?;
-                    lock.by_task = Some(HashMap::new());
-                    for r in rows.iter().filter(|r| self.owns(r)) {
-                        lock.remember(r);
-                    }
-                    if closing::opened_since(h, &t, m.place.seq).await? {
-                        return Ok(());
-                    }
-                }
+                };
                 let name = t.to_string();
                 let ids: Vec<_> = lock
                     .by_task
@@ -1534,6 +1546,9 @@ impl Worker {
                         .collect()
                 };
                 let tombstone = closing::close(h, &t, m.place.seq).await;
+                if tombstone.is_ok() {
+                    lock.creating.remove(&name);
+                }
                 drop(lock);
                 for hook in hooks {
                     hook();

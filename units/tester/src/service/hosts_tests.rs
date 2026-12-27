@@ -658,6 +658,87 @@ async fn startup_reads_published_runs_once_and_landing_only_visits_its_own_task(
 }
 
 #[tokio::test(start_paused = true)]
+async fn closure_finds_a_recovered_run_before_its_create_reply_arrives() -> Result<()> {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let w = &tester.jobs;
+    w.start(h.clone()).await?;
+    w.finish_discovery().await;
+
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let mut run = plan::repeat(h.as_ref(), "test-a", OLD, &old);
+    run["about"] = json!({"repo":"hgl-ai","issue":12});
+    let t = task(&run).unwrap();
+    let binding = "doc.tester.request.recovered";
+    let saved = json!({"id":OLD,"submission":run});
+    h.doc_create(binding, saved).await?;
+    let cut = crate::cut::Cut::new(h.clone());
+    let reply = cut.hold_create_reply(&key(OLD));
+    let mut writes = h.doc_watch(&key(OLD)).await?;
+    let known = BTreeSet::new();
+    let restore = w.restore_binding(cut.as_ref(), binding, &known, None);
+    tokio::pin!(restore);
+    tokio::select! {
+        result = &mut restore => panic!("create was not held: {result:?}"),
+        row = writes.next() => assert_eq!(row.unwrap()?.value["status"], "queued"),
+    }
+    assert!(w.intake.try_lock().is_ok());
+    let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = t.clone();
+    close["body"]["action"] = "closed".into();
+    cut.exhaust_next_listing(PREFIX);
+    w.handle(cut.as_ref(), &message(&close)).await?;
+    let ended = get(h.as_ref(), OLD).await?.value;
+    assert_eq!(ended["status"], "not-run");
+    assert_eq!(ended["closed"], true);
+    assert_eq!(ended["gone"], true);
+
+    closing::open_again(h.as_ref(), &t, 2).await?;
+    reply.send(()).unwrap();
+    assert_eq!(restore.await?, Some(()));
+    assert!(w.at_work().is_empty());
+    assert_eq!(get(h.as_ref(), OLD).await?.value, ended);
+    let intake = w.intake.lock().await;
+    assert!(intake.creating.is_empty());
+    assert!(intake.by_task.as_ref().unwrap().is_empty());
+    drop(intake);
+    w.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn closure_reconciles_a_failed_create_without_claiming_another_tasks_row() -> Result<()> {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let w = &tester.jobs;
+    w.start(h.clone()).await?;
+    w.finish_discovery().await;
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let mut run = plan::repeat(h.as_ref(), "test-a", OLD, &old);
+    run["about"] = json!({"issue":12});
+    let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = task(&run).unwrap();
+    close["body"]["action"] = "closed".into();
+    let other = "20261218-172241-4b5c6d";
+    for id in [OLD, other] {
+        run["id"] = id.into();
+        two.p.hub.cut(&key(id), 0);
+        assert!(w.queue(h.as_ref(), run.clone(), false).await.is_err());
+    }
+    // Only one id acquired a row, for another task.
+    two.row(other, "test-a", &linux(), |r| {
+        r["about"]["issue"] = 13.into();
+    })
+    .await;
+    w.handle(h.as_ref(), &message(&close)).await?;
+    assert!(h.doc_get(&key(OLD)).await?.is_none());
+    assert_ne!(get(h.as_ref(), other).await?.value["gone"], true);
+    assert!(w.intake.lock().await.creating.is_empty());
+    w.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_shared_record_accepts_only_one_write_at_a_revision() {
     let mut two = Two::new();
     let (h, _tester) = two.tester("test-a", linux(), &[]);

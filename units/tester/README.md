@@ -151,11 +151,10 @@ queued ones again. Independent runs of one task can use separate places
 at once. A lock protects changes to the shared parent directory. Updates to
 a run record must match its revision.
 
-The replay for hgl-ai#6248 holds all 13 runs of one task at their first
-scheduling decision. It models the contention reported for hgl-ai#5974
-(3,619 of 3,620 seconds in line). The table gives the expected counts for
-simultaneous arrivals of distinct units. Actual start times also depend on
-when builds arrive and when places become free.
+The concurrency test for hgl-ai#6248 holds 13 synthetic runs of one task
+at their first scheduling decision. The table gives the expected counts
+for simultaneous arrivals of distinct units. These counts cannot tell how
+much of the queue time in hgl-ai#5974 would have been saved.
 
 | Host places | Started under the old task lock | Started now | Still queued now |
 | ---: | ---: | ---: | ---: |
@@ -670,8 +669,10 @@ set. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
 records paths. Startup indexes local runs by task in the same pass over
-history used for recovery. New runs join the index before dispatch. An
-applied close or landing drains the indexed runs of that task and removes
+history used for recovery. The tester registers a pending run before it asks
+the hub to create the record. Closure can then find a committed run even
+while the writer waits for its reply. A late reply cannot start that run
+after reassignment. An applied close or landing drains the task's runs and removes
 their directories and index entries, and the task directory once it is empty.
 A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
