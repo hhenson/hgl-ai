@@ -128,7 +128,10 @@ async fn serve_drains_then_releases_lock_and_returns_the_runner_error() {
     let lock = dir.path().join("tester.lock");
     let successor = format!("doc.tester.run.{SUCCESSOR}");
     let writing = p.hub.gate(&format!("put:{successor}"));
-    let mut served = tokio::spawn(crate::cli::serve(h.clone(), crate::exec::own::running().unwrap(), cfg,
+    let mut served = tokio::spawn(crate::cli::serve(
+        h.clone(),
+        crate::exec::own::running().unwrap(),
+        cfg,
         futures::stream::pending(),
     ));
     tokio::select! {
@@ -167,7 +170,10 @@ async fn serve_gives_the_same_host_boot_at_each_start() {
     let mut places = Vec::new();
     for _ in 0..2 {
         let cfg = serde_json::from_value(cfg.clone()).unwrap();
-        let mut served = tokio::spawn(crate::cli::serve(p.connect("tester"), crate::exec::own::running().unwrap(), cfg,
+        let mut served = tokio::spawn(crate::cli::serve(
+            p.connect("tester"),
+            crate::exec::own::running().unwrap(),
+            cfg,
             futures::stream::pending(),
         ));
         let up = tokio::select! {
