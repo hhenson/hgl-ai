@@ -67,7 +67,7 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
             let row = h.doc_get(&key(&next)).await?;
             Some(row.context("gate retry id is reserved")?)
         } else {
-            creating = worker.begin_create(&mut intake, &next, &retry);
+            creating = worker.begin_write(&mut intake, &next, &retry, None);
             drop(intake);
             let existing = match h.doc_create(&key(&next), retry.clone()).await {
                 Ok(_) => None,

@@ -159,8 +159,15 @@ pub(super) fn clear(r: &mut Value) {
 }
 
 /// Write what a queued run waits for, once.
-pub(super) async fn state(h: &dyn Hub, id: &str, at: Option<usize>, why: &str) -> Result<()> {
+pub(super) async fn state(
+    h: &dyn Hub,
+    id: &str,
+    claim: (&str, usize),
+    at: Option<usize>,
+    why: &str,
+) -> Result<()> {
     amend(h, id, |r| {
+        ensure!(rescue::claim(r) == claim, "claim changed");
         ensure!(r["status"] == "queued", "ended");
         clear(r);
         if let Some(at) = at {
@@ -231,7 +238,7 @@ impl Worker {
                 let write = || async {
                     let said = now(&line);
                     if let Some((at, why)) = &said {
-                        state(h, id, Some(*at), why).await?;
+                        state(h, id, self.claim(), Some(*at), why).await?;
                     }
                     Ok(said)
                 };

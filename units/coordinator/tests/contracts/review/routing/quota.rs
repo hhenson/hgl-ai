@@ -363,15 +363,17 @@ pub(super) fn author_ran_out(p: &Player) -> Message {
 
 #[tokio::test]
 async fn retry_keeps_the_failed_result_excerpt_for_the_same_worker() {
-    for (kind, sender, excerpt) in [
+    for (kind, producer, host, excerpt) in [
         (
             "build",
-            "builder.lab1",
+            "builder",
+            "lab1",
             "    Diff in src/lib.rs:10:\n    -fn f(){}\n    +fn f() {}",
         ),
         (
             "test",
-            "tester.tester-a",
+            "tester",
+            "tester-a",
             "    assertion failed\n    left: 41",
         ),
     ] {
@@ -385,7 +387,7 @@ async fn retry_keeps_the_failed_result_excerpt_for_the_same_worker() {
         let id = format!("{kind}-result");
         let about = result.env.about.unwrap();
         let sent = p
-            .connect(sender)
+            .connect(&format!("{producer}.{host}"))
             .send_note_to(
                 &seat,
                 Draft::new(format!("note.{kind}"), result.body)
@@ -396,9 +398,9 @@ async fn retry_keeps_the_failed_result_excerpt_for_the_same_worker() {
             .unwrap();
         let end = failed(&p, "crash-1", |m| {
             m.body["notes"] = json!([{
-                "id":id,"seq":sent.place.seq,"kind":kind,"from":sender
+                "id":id,"seq":sent.place.seq,"kind":kind,"from":producer
             }]);
-            m.body["note"] = json!({"seq":sent.place.seq,"kind":kind,"from":sender});
+            m.body["note"] = json!({"seq":sent.place.seq,"kind":kind,"from":producer});
         });
         for _ in 0..2 {
             play(&ctx, &end).await;

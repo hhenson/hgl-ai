@@ -16,6 +16,6 @@ consumes = [
   "req.builder.again.v2", "req.tester.again.v1", "doc.state.seat.v2", "doc.builder.build.v2", "doc.tester.run.v2",
   "evt.forge.issue.v1", "evt.bridge.turn.v2", "evt.bridge.turn.v3", "evt.roles.blocked.v1", "evt.roles.done.v2", "evt.lander.landed.v1",
   "evt.coordinator.decision.v2", "doc.owner.thread.v1", "doc.state.thread.v2",
-  "evt.scheduler.tick.v1", "evt.roles.asked.v1", "evt.bridge.note.v1", "note.build.v1", "note.test.v1"
+  "evt.scheduler.tick.v1", "evt.roles.asked.v1", "evt.bridge.note.v1"
 ]
 commands = ["coordinator"]

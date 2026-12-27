@@ -116,6 +116,8 @@ const RESULT_EXCERPT: &str = "\n\nFailure log from the interrupted turn\n";
 
 /// A result note starts a turn directly through the bridge. A coordinator retry
 /// uses an assignment or send-back instead, so carry that turn's excerpt with it.
+/// Read the admitted note by stream position using the coordinator's existing
+/// NOTE stream access.
 async fn result_excerpt(hub: &dyn Hub, batch: &[Value], worker: &Worker) -> Result<Option<String>> {
     let Some((item, kind, note_kind, producer)) =
         batch
