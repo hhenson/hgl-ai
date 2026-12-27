@@ -751,7 +751,10 @@ async fn a_builder_that_ends_its_last_builds_after_a_handover_is_not_absent() {
     clock.advance(every);
     assert!(finish.as_mut().now_or_never().is_none());
     let last = sign().await.value;
-    assert_eq!((&last["owner"], &last["keeps_secs"]), (&json!(1), &json!(120)));
+    assert_eq!(
+        (&last["owner"], &last["keeps_secs"]),
+        (&json!(1), &json!(120))
+    );
 
     worker.active.lock().unwrap().clear();
     worker.finished.send_replace(());
