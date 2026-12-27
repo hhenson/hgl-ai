@@ -70,9 +70,10 @@ pub(super) struct Routing {
     // it opens a dispute or its wait is on record.
     #[serde(default)]
     repeated: Vec<(u64, String)>,
-    // The EVT of each of these places.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    repeated_in: BTreeMap<u64, Origin>,
+    // The EVT of each of these places, in the same order. Beside them, so that an
+    // earlier version still reads the row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repeated_in: Vec<Option<Origin>>,
     // The findings that the author disputes or has disputed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disputes: Vec<dispute::Dispute>,
@@ -192,19 +193,20 @@ impl Row {
 impl Routing {
     /// Keep a Ready at a head that this order has sent back.
     pub(super) fn repeat(&mut self, at: At, order: String) {
+        // An earlier version can have changed the other list alone.
+        self.repeated_in.resize(self.repeated.len(), None);
         self.repeated.push((at.seq, order));
-        if let Some(origin) = at.origin {
-            self.repeated_in.insert(at.seq, origin);
-        }
+        self.repeated_in.push(at.origin);
     }
 
     /// The places of the Readies that were kept.
     fn repeated_at(&self) -> Vec<At> {
-        let at = |(seq, _): &(u64, String)| At {
+        let known = self.repeated_in.len() == self.repeated.len();
+        let at = |(n, (seq, _)): (usize, &(u64, String))| At {
             seq: *seq,
-            origin: self.repeated_in.get(seq).copied(),
+            origin: self.repeated_in.get(n).copied().flatten().filter(|_| known),
         };
-        self.repeated.iter().map(at).collect()
+        self.repeated.iter().enumerate().map(at).collect()
     }
 
     /// The Readies that were kept, with what each came after.
@@ -228,6 +230,16 @@ impl Routing {
         let orders = [review, self.signoff.as_mut(), self.sendback.as_mut(), read];
         for order in orders.into_iter().flatten() {
             order.date(hub, history, proofs).await?;
+        }
+        if let Some(back) = &self.sendback {
+            let mut origins = Vec::new();
+            for at in self.repeated_at() {
+                origins.push(match at.origin {
+                    Some(origin) => Some(origin),
+                    None => history.ready_origin(hub, &back.intent.head, at.seq).await?,
+                });
+            }
+            self.repeated_in = origins;
         }
         for d in &mut self.disputes {
             d.date(hub, history, proofs).await?;
@@ -308,6 +320,10 @@ struct Intent {
     // The EVT that this place is of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     objection_origin: Option<Origin>,
+    // The EVT places of the findings that a send-back's note is for. An earlier
+    // version did not save them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told_findings: Option<Vec<At>>,
     // The EVT place of the designer's edits that a send-back has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edits: Option<u64>,
@@ -409,6 +425,7 @@ impl Intent {
             clash: None,
             objection: None,
             objection_origin: None,
+            told_findings: None,
             edits: None,
             excerpt: false,
             untold: false,
@@ -491,6 +508,9 @@ impl Order {
         {
             self.intent.objection_origin = proofs.said_origin(pr, head, at);
         }
+        if let Some(clash) = &mut self.intent.clash {
+            clash.date(hub, history).await?;
+        }
         Ok(())
     }
 
@@ -508,8 +528,12 @@ impl Order {
             }
             _ => {
                 let mut old = old.planned();
-                // An earlier version saved the place alone.
+                // An earlier version saved less of what the note is for.
                 old.objection_origin = old.objection_origin.or(want.objection_origin);
+                old.told_findings = old.told_findings.or_else(|| want.told_findings.clone());
+                if let (Some(clash), Some(new)) = (&mut old.clash, &want.clash) {
+                    clash.dated_as(new);
+                }
                 return old == *want;
             }
         }
@@ -2085,5 +2109,31 @@ impl Handling<'_> {
             }
         }
         Ok(Delivery::Sent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::Time;
+
+    #[test]
+    fn two_kept_readies_at_one_place_keep_the_evt_of_each() {
+        let of = |s| At {
+            seq: 80,
+            origin: Some(Origin::of(Time::UNIX_EPOCH + chrono::Duration::seconds(s))),
+        };
+        let (fresh, old) = (of(100), of(0));
+        let mut routing = Routing::default();
+        routing.repeat(fresh, "order".into());
+        routing.repeat(old, "order".into());
+        assert_eq!(routing.repeated_at(), [fresh, old]);
+        // An earlier version added one of its own.
+        routing.repeated.push((90, "order".into()));
+        let bare = |seq| At { seq, origin: None };
+        assert_eq!(routing.repeated_at(), [80, 80, 90].map(bare));
+        let kept = routing.take_repeated();
+        assert_eq!(kept.len(), 3);
+        assert!(routing.repeated_at().is_empty() && routing.repeated_in.is_empty());
     }
 }

@@ -25,10 +25,52 @@ pub(super) const FINDINGS: &str = "receipt-findings";
 pub(super) struct Clash {
     /// The EVT place of that statement.
     stated: u64,
+    /// The EVT that `stated` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stated_in: Option<Origin>,
     /// The EVT place that named the `main` which the note gives.
     main_at: u64,
+    /// The EVT that `main_at` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    main_in: Option<Origin>,
     /// Nothing else sends the head back.
     alone: bool,
+}
+
+impl Clash {
+    fn stated(&self) -> At {
+        At {
+            seq: self.stated,
+            origin: self.stated_in,
+        }
+    }
+
+    fn main_at(&self) -> At {
+        At {
+            seq: self.main_at,
+            origin: self.main_in,
+        }
+    }
+
+    /// Find the EVT of its places if an earlier version saved it without them.
+    pub(super) async fn date(&mut self, hub: &dyn Hub, history: &History) -> Result<()> {
+        if self.stated_in.is_none() {
+            self.stated_in = match history.mergeable_at(self.stated) {
+                Some(at) => at.origin,
+                None => Origin::past_end(hub, self.stated).await?,
+            };
+        }
+        if self.main_in.is_none() {
+            self.main_in = Origin::past_end(hub, self.main_at).await?;
+        }
+        Ok(())
+    }
+
+    /// Take over what only a later version saves.
+    pub(super) fn dated_as(&mut self, other: &Self) {
+        self.stated_in = self.stated_in.or(other.stated_in);
+        self.main_in = self.main_in.or(other.main_in);
+    }
 }
 
 /// What was said of the head that its author has to answer.
@@ -402,6 +444,8 @@ pub(super) async fn correct(
         if let Some(o) = signs.next() {
             (intent.objection, intent.objection_origin) = (Some(o.seq), o.origin);
         }
+        let findings = objections.iter().filter(|o| o.role != ARCHITECT);
+        intent.told_findings = Some(findings.map(Objection::at).collect());
         intent.untold = intent.objection.is_some() && !told;
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
@@ -409,7 +453,9 @@ pub(super) async fn correct(
             let main = entry.0.filter(|_| r.request.is_empty());
             intent.clash = main.map(|(main_at, _)| Clash {
                 stated: r.seq,
+                stated_in: r.origin,
                 main_at: main_at.seq,
+                main_in: main_at.origin,
                 alone: why.len() == 1,
             });
         }
@@ -476,7 +522,7 @@ impl Row {
     /// forge's word alone.
     pub(super) fn withdrawn(&self, back: &Intent) -> bool {
         let clash = back.clash.as_ref().filter(|c| c.alone);
-        clash.is_some_and(|c| self.review.merges_since(c.stated))
+        clash.is_some_and(|c| self.review.merges_since(c.stated()))
     }
 
     /// Whether a head that was sent back, and that the forge says conflicts, is
@@ -497,14 +543,13 @@ impl Row {
         ) else {
             return Ok(false);
         };
-        let told = match &order.intent.clash {
-            Some(clash) => clash.main_at,
+        let told_since = match &order.intent.clash {
+            Some(clash) => clash.main_at().newer(&stated),
             // The lander names the `main` that it tried itself.
-            None if order.intent.conflict.is_some() => u64::MAX,
-            None => 0,
+            None => order.intent.conflict.is_some(),
         };
         let step = self.stepped.as_ref();
-        if (stated.seq < at.seq && stated.seq < told)
+        if (at.newer(&stated) && told_since)
             || self.clash(main).is_none()
             || order.intent.conflict.as_deref() == Some(base)
             || step.is_some_and(|s| s.gave(&order.intent.head, base))

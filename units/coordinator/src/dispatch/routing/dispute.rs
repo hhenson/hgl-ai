@@ -37,29 +37,12 @@ pub(super) struct Dispute {
     /// The same with the EVT of each, oldest first. Two EVTs can each give one
     /// place. An earlier version saved the places alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    finding_places: Vec<Place>,
-}
-
-/// An EVT place as it is saved.
-#[derive(Clone, Serialize, Deserialize)]
-struct Place {
-    seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    origin: Option<Origin>,
-}
-
-impl Place {
-    fn at(&self) -> At {
-        At {
-            seq: self.seq,
-            origin: self.origin,
-        }
-    }
+    finding_places: Vec<At>,
 }
 
 impl Dispute {
     fn open(&self, now: &Visit, task: &Task, facts: &Checked<'_>) -> bool {
-        let last = self.items().last().copied().unwrap_or_default();
+        let last = self.finding_places.last().copied().unwrap_or_default();
         self.pr == now.pr
             && self.head == now.head
             && now.holds(self.ready())
@@ -74,13 +57,8 @@ impl Dispute {
         }
     }
 
-    /// What it disputes, oldest first.
-    fn items(&self) -> Vec<At> {
-        self.finding_places.iter().map(Place::at).collect()
-    }
-
     fn has(&self, item: &At) -> bool {
-        self.finding_places.iter().any(|i| i.at().is(item))
+        self.finding_places.iter().any(|at| at.is(item))
     }
 
     /// Find the EVT of its places if an earlier version saved it without them.
@@ -94,7 +72,7 @@ impl Dispute {
             self.ready_origin = history.ready_origin(hub, &self.head, self.ready).await?;
         }
         if self.finding_places.is_empty() {
-            let place = |&seq| Place {
+            let place = |&seq| At {
                 seq,
                 origin: proofs.said_origin(self.pr, &self.head, seq),
             };
@@ -161,7 +139,7 @@ impl Row {
     /// new head goes on: a fault of the head or an edit of the designer stands
     /// beside the findings, or a reviewer has answered a dispute here before. It is
     /// empty if the send-back ends and nobody is asked for it: its objection is over,
-    /// or a finding came since EVT was made again. That goes to the author first.
+    /// or a finding of another EVT is not in it. That goes to the author first.
     pub(super) fn disputes(
         &self,
         c: &Candidate,
@@ -173,11 +151,16 @@ impl Row {
             return None;
         }
         let sent = self.routing.sendback.as_ref();
-        // The author was told of nothing that came in a later EVT.
+        // A finding of another EVT than the send-back's goes to the author first,
+        // unless the note has it. An earlier version did not save what it has.
         let made = sent.and_then(|order| order.trigger_origin);
-        let later = |at: &At| {
-            let both = at.origin.zip(made);
-            both.is_some_and(|(origin, made)| origin.remade_since(&made))
+        let told = sent.and_then(|order| order.intent.told_findings.as_ref());
+        let untold_yet = |at: &At| {
+            let evts = at.origin.zip(made);
+            evts.is_some_and(|(origin, made)| match told {
+                Some(told) => !origin.same_evt(&made) && !told.iter().any(|t| t.is(at)),
+                None => origin.remade_since(&made),
+            })
         };
         let mut found: BTreeMap<&str, Vec<At>> = BTreeMap::new();
         let mut news = false;
@@ -186,7 +169,7 @@ impl Row {
             if self.routing.in_dispute(&at) {
                 continue;
             }
-            if later(&at) {
+            if untold_yet(&at) {
                 news = true;
             } else {
                 found.entry(s.role()?).or_default().push(at);
@@ -215,8 +198,8 @@ impl Row {
         // Without findings the objection was signed away or has a newer one.
         // One that stands and was not told keeps its send-back.
         let over = sent.filter(|_| !stands || news);
-        let told = found.values().flatten().copied();
-        let last = told.reduce(At::or_newer).or(over);
+        let known = found.values().flatten().copied();
+        let last = known.reduce(At::or_newer).or(over);
         // One that was sent before the findings came disputes none of them. Nor
         // does one of an EVT that has gone, however high its place is.
         let claims = self.routing.repeated_at().into_iter();
@@ -243,13 +226,7 @@ impl Row {
             ready: ready.seq,
             ready_origin: ready.origin,
             findings: findings.iter().map(|at| at.seq).collect(),
-            finding_places: in_order(findings, |at| *at)
-                .into_iter()
-                .map(|at| Place {
-                    seq: at.seq,
-                    origin: at.origin,
-                })
-                .collect(),
+            finding_places: in_order(findings, |at| *at),
         });
         Some(each.collect())
     }
@@ -269,8 +246,8 @@ pub(super) fn ask(
 ) -> Intent {
     let w = row.task.worker(&d.role);
     let seat = w.seat();
-    let items = d.items();
-    let stamp = facts.stamp_dispute(&seat, c, &row.task, &items);
+    let items = &d.finding_places;
+    let stamp = facts.stamp_dispute(&seat, c, &row.task, items);
     // A request that is out stands, whatever becomes of its account, unless
     // its turn ran out with no answer.
     let out = row.routing.review.as_ref().filter(|o| {
@@ -284,7 +261,7 @@ pub(super) fn ask(
         return order.intent.planned();
     }
     let picked = pool.pick_reviewer(&w, c.class.complexity, |b| {
-        if facts.found_by(&seat, b, &items) {
+        if facts.found_by(&seat, b, items) {
             Ok(())
         } else {
             Err(

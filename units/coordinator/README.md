@@ -1000,8 +1000,9 @@ counts no receipt from before a finding.
 A finding or an objection is told by its place and the EVT of that (#6135). After
 EVT is remade another one can come at the place of one that was sent back or
 disputed. It goes to the author first. If a send-back is out, that is at the next
-Ready there, which then disputes nothing. A Ready of an earlier EVT disputes
-nothing of a later one, however high its place is.
+Ready there, which then disputes nothing. The send-back's row lists the findings
+that its note is for, so one that the author has is told from one that came since.
+A Ready of an earlier EVT disputes nothing of a later one, however high its place is.
 
 The request for each round after a reviewer's first, at a new head too, ends
 with the author's text of the Ready that it is for, read from EVT at its place,
@@ -1418,7 +1419,9 @@ that a request, a send-back or a landing step rests on, the first place of each
 land ask, an operator's drop and an answer that ended an ask (#6119). A refusal
 or a review of an earlier EVT says nothing of a visit that began in a later one.
 The judge of a review knows no EVT. It gets the places as they are while all are
-of one EVT, and else numbers in the same order.
+of one EVT, and else numbers in the same order. What the forge said of a pull
+request is folded in that order too, and an event keeps its own entry where one of
+a later EVT has the same place.
 
 Keep an operator's drop as a fact of its head, even if no step knows the
 entry yet or the PR's task is not proved. It counts for the task that the

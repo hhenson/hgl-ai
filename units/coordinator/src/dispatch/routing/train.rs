@@ -39,10 +39,7 @@ impl Member {
     }
 
     fn entry<'a>(&'a self, row: &'a Row, suffix: &Remaining) -> Option<&'a str> {
-        let after = At {
-            seq: suffix.after,
-            origin: Some(Origin::of(suffix.created)),
-        };
+        let after = suffix.bound();
         let now = row.review.visit()?;
         if row.work.ended
             || row.task.issue != self.task()
@@ -61,6 +58,14 @@ impl Member {
 }
 
 impl Remaining {
+    /// The place that it was read through, with its EVT.
+    fn bound(&self) -> At {
+        At {
+            seq: self.after,
+            origin: Some(Origin::of(self.created)),
+        }
+    }
+
     // The schema checks each field. These checks need the envelope,
     // the event's original place and comparisons between members.
     fn read(m: &Message, l: &Landing, body: &Value) -> Option<Self> {
@@ -263,7 +268,7 @@ pub(super) async fn defers(
     else {
         return Ok(false);
     };
-    let Some(then) = row.review.open_at(&member.head, suffix.after) else {
+    let Some(then) = row.review.open_at(&member.head, suffix.bound()) else {
         return Ok(false);
     };
     let push = then.push;

@@ -655,3 +655,50 @@ async fn a_finding_at_the_place_of_the_objection_sent_is_told_before_it_is_dispu
     assert_eq!((all(&p, "note.sendback").len(), waits(&p)), (2, 0));
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn a_finding_told_by_a_send_back_that_an_old_ready_made_is_disputed_next() {
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    let objection = objects(&p, "objection-1");
+    give(&ctx, &objection).await;
+    let old = kept(&p, said(&p, "ready-old", HEAD, WORDS));
+    remade(&p, objection.place.seq);
+    let finding = answer(&p, &asks(&p)[0], "finding", NEON, "findings");
+    give(&ctx, &finding).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    give(&ctx, &old).await;
+    let backs = all(&p, "note.sendback");
+    assert_eq!(backs.len(), 2);
+    assert!(text(&backs[1]).contains("finding: `src/a.rs:3`"));
+    assert_eq!((requests(&p).len(), asks(&p).len()), (1, 1));
+    // The author has the finding, though its note is made for an old event.
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    assert_eq!((requests(&p).len(), asks(&p).len()), (2, 2));
+    assert_eq!((all(&p, "note.sendback").len(), waits(&p)), (2, 0));
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_finding_restored_from_an_evt_that_has_gone_is_told_before_it_is_disputed() {
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    give(&ctx, &objects(&p, "objection-1")).await;
+    // It comes in the next EVT, which goes before anybody has read it.
+    remade(&p, 30);
+    let finding = kept(&p, answer(&p, &asks(&p)[0], "finding", NEON, "findings"));
+    remade(&p, 30);
+    give(&ctx, &finding).await;
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    let backs = all(&p, "note.sendback");
+    assert_eq!((backs.len(), asks(&p).len()), (2, 1));
+    assert!(text(&backs[1]).contains("finding: `src/a.rs:3`"));
+    give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+    assert_eq!((requests(&p).len(), asks(&p).len()), (2, 2));
+    assert_eq!(all(&p, "note.sendback").len(), 2);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}

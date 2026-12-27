@@ -40,7 +40,13 @@ const OLD: [Old; 4] = [Old::Restored, Old::Undated, Old::Saved, Old::Unmarked];
 
 /// Leave the coordinator's rows as an earlier version saved them.
 pub(crate) async fn unmark(ctx: &Ctx) {
-    const ADDED: [&str; 9] = [
+    const ADDED: [&str; 15] = [
+        "states_in",
+        "files_in",
+        "followed_from_in",
+        "told_findings",
+        "stated_in",
+        "main_in",
         "origin",
         "origins",
         "asked_in",
@@ -847,6 +853,12 @@ async fn nothing_of_an_earlier_evt_counts_in_a_visit_of_todays() {
         for marked in [true, false] {
             let case = format!("{reviewed} {failed} {marked}");
             let (mut p, unit, ctx, _a) = queued_at(|_| (), reviewed).await;
+            // The forge said more of the head, above that place and at it.
+            for seq in [53, 88] {
+                let mut m = pr(seq, "read", HEAD, Some(12));
+                m.env.id = format!("old-{seq}");
+                give(&ctx, &m).await;
+            }
             let refused = |seq| re(&p, refusal(seq, "checks_failed", "BLOCKED", false));
             let restored = kept(&p, refused(91));
             if failed {
@@ -899,5 +911,58 @@ async fn a_review_of_todays_evt_renews_an_ask_that_an_older_answer_ended() {
         assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{marked}");
         assert!(told(&p).is_empty(), "{marked}");
         keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn an_undated_ask_of_an_earlier_visit_faults_no_later_one() {
+    // The row has the step of the ask, or has it no more.
+    for stands in [true, false] {
+        let (mut p, unit, ctx, _a) = queued_at(|_| (), 81).await;
+        let late = re(&p, refusal(90, "checks_failed", "BLOCKED", false));
+        unmark(&ctx).await;
+        if !stands {
+            revise(&p, "coordinator", "doc.coordinator.pool", |v| {
+                v["row"]["routing"]["land"] = Value::Null;
+            })
+            .await;
+        }
+        remake(&p);
+        queue(&p, None).await;
+        // Today's EVT is past the place of the ask already.
+        upgrade(&p, 100);
+        returns(&ctx).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{stands}");
+        give(&ctx, &late).await;
+        assert!(all(&p, "note.sendback").is_empty(), "{stands}");
+        give(&ctx, &receipt(&asks(&p)[1], 92, NEON, "clean")).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{stands}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_ready_that_names_no_pull_request_counts_after_a_higher_old_close() {
+    for marked in [true, false] {
+        let (p, _, ctx, _a) = queued(|_| ()).await;
+        let mut close = pr(80, "opened", HEAD, None);
+        close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+        give(&ctx, &close).await;
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        for mut m in [
+            pr(50, "opened-with-files", HEAD, Some(12)),
+            pr(51, "read", HEAD, Some(12)),
+            pr(52, "unlabelled", HEAD, None),
+        ] {
+            m.env.about.as_mut().unwrap().pr = Some(41);
+            give(&ctx, &m).await;
+        }
+        assert!(one(&ctx).await.choice.unwrap_err().contains("Ready"));
+        give(&ctx, &ready(53, HEAD, None)).await;
+        let c = one(&ctx).await.choice.unwrap();
+        assert_eq!((c.pr, c.ready_at), (41, 53), "{marked}");
     }
 }

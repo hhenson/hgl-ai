@@ -416,8 +416,9 @@ impl Row {
     /// Find the EVT of each place that an earlier version saved without it,
     /// where a step compares it with one that came later.
     async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
-        self.refusals.date(hub).await?;
         self.review.date(hub, &self.task).await?;
+        let own = self.routing.own_ask(hub, &self.review).await?;
+        self.refusals.date(hub, own).await?;
         self.proofs.date(hub, &self.task, &self.review).await?;
         let (said, history, proofs) = (&self.refusals, &self.review, &self.proofs);
         self.routing.date(hub, said, history, proofs).await

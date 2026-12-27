@@ -789,6 +789,22 @@ impl routing::Routing {
         }
     }
 
+    /// The request of the step, with the place of the Ready that it rests on.
+    pub(super) async fn own_ask(
+        &self,
+        hub: &dyn Hub,
+        history: &History,
+    ) -> Result<Option<(String, At)>> {
+        let Some(land) = &self.land else {
+            return Ok(None);
+        };
+        let mut at = land.visit_at();
+        if at.origin.is_none() {
+            at.origin = history.ready_origin(hub, &land.head, at.seq).await?;
+        }
+        Ok(Some((land.request.clone(), at)))
+    }
+
     /// See `Row::date`.
     pub(super) async fn date(
         &mut self,

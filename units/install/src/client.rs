@@ -4,6 +4,8 @@ pub(crate) mod build_home;
 mod launch;
 mod load;
 pub(crate) mod mac;
+pub(crate) mod mac_budget;
+pub(crate) mod mac_host;
 mod pins;
 mod program;
 pub(crate) mod single_user;
@@ -598,6 +600,55 @@ fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
     if role == "deploy-agent" { role } else { unit }
 }
 
+impl Program {
+    // A seat runs the build and test commands through the turn relay.
+    // Only the build home admits their services and credentials.
+    fn seat_command(&self, home: Role, role: &str, unit: &str) -> Result<bool> {
+        let command =
+            home == Role::Seat && role == unit && crate::requests::WORKERS.contains(&unit);
+        ensure!(
+            !command || self.settings.is_empty() && self.includes.is_empty(),
+            "stage takes the seat's {unit} command without service settings or changes"
+        );
+        Ok(command)
+    }
+}
+
+impl Stage {
+    // The plan applies these inputs to a fresh home. Stage keeps any existing
+    // figures that the new table does not name.
+    fn configure(&self, role: Role, settings: &mut Settings) -> Result<Option<toml::Value>> {
+        if let Some(limits) = self.limits {
+            settings.limits = limits.over(settings.limits, role)?;
+        }
+        if let Some(given) = self.build_home.clone() {
+            settings.build_home = given.over(settings.build_home.clone())?;
+        }
+        self.load.as_ref().map(load::Load::table).transpose()
+    }
+
+    fn fresh_inputs(&self, role: Role) -> Result<()> {
+        role.inputs(self)?;
+        self.check_endpoint()?;
+        self.configure(role, &mut Settings::default())?;
+        launch::manifest_inputs(&self.manifests)
+    }
+
+    fn check_endpoint(&self) -> Result<()> {
+        ensure!(
+            self.endpoint
+                .split_once("://")
+                .is_some_and(|(scheme, addr)| matches!(scheme, "nats" | "tls")
+                    && !addr.is_empty()
+                    && addr
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
+            "invalid hub endpoint"
+        );
+        Ok(())
+    }
+}
+
 impl Host {
     pub fn commands(&self) -> PathBuf {
         self.home.join(".local/bin/v3")
@@ -1103,16 +1154,7 @@ impl Host {
                 && s.user == identity("id", "-un")?,
             "host or user mismatch"
         );
-        ensure!(
-            s.endpoint
-                .split_once("://")
-                .is_some_and(|(scheme, addr)| matches!(scheme, "nats" | "tls")
-                    && !addr.is_empty()
-                    && addr
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
-            "invalid hub endpoint"
-        );
+        s.check_endpoint()?;
         ensure!(
             !s.program.is_empty()
                 || !s.manifests.is_empty()
@@ -1153,15 +1195,8 @@ impl Host {
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
         }
-        if let Some(limits) = s.limits {
-            settings.limits = limits.over(settings.limits, self.role)?;
-        }
-        if let Some(given) = s.build_home.clone() {
-            settings.build_home = given.over(settings.build_home)?;
-        }
-        // Without one the table that is there stays, as each save keeps every table.
-        if let Some(load) = &s.load {
-            self.tables.insert("load".into(), load.table()?);
+        if let Some(load) = s.configure(self.role, &mut settings)? {
+            self.tables.insert("load".into(), load);
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(
@@ -1240,13 +1275,7 @@ impl Host {
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
-            // The Mac seat uses these clients through the turn relay. The build
-            // home still owns the services and their credentials.
-            if self.role == Role::Seat && crate::requests::WORKERS.contains(&name) && role == name {
-                ensure!(
-                    input.settings.is_empty() && input.includes.is_empty(),
-                    "stage takes the seat's {name} command without service settings or changes"
-                );
+            if input.seat_command(self.role, role, name)? {
                 let group = if name == "builder" { "build" } else { "test" };
                 ensure!(
                     unit.commands.iter().any(|c| c == group),

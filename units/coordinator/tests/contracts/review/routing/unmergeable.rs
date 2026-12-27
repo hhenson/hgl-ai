@@ -1,5 +1,6 @@
 //! A head that the forge says does not merge with `main` goes back before any
 //! lander is asked (hgl-ai#4428).
+use super::super::landing::restored::remake;
 use super::*;
 use crate::step::{assign, over, request, set_aside, take};
 
@@ -244,4 +245,44 @@ async fn the_operators_assign_takes_the_merge_that_the_forge_alone_knows_of() {
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+#[tokio::test]
+async fn a_statement_of_an_earlier_evt_corrects_the_base_no_second_time() {
+    let (mut p, unit, ctx) = put_off().await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &ready(7, HEAD, Some(40))).await;
+    play(&ctx, &stated(80, json!(false))).await;
+    let (_, note) = sent_back(&p, ["note", "decision"]);
+    over(&p, &note).await;
+    play(&ctx, &status(90, NEXT)).await;
+    play(&ctx, &changed(91)).await;
+    assert_eq!(bases(&p), [MAIN, NEXT]);
+    over(&p, &all(&p, "note.sendback")[1]).await;
+    remake(&p);
+    for m in [status(53, LATER), changed(54)] {
+        play(&ctx, &m).await;
+        assert_eq!(bases(&p), [MAIN, NEXT]);
+    }
+    // The forge says it again, and so names the newer one.
+    play(&ctx, &stated(55, json!(false))).await;
+    assert_eq!(bases(&p), [MAIN, NEXT, LATER]);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_statement_of_todays_evt_withdraws_a_higher_old_conflict() {
+    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &stated(80, json!(false))).await;
+    play(&ctx, &ready(81, HEAD, Some(40))).await;
+    sent_back(&p, ["note", "decision"]);
+    assert!(asks(&p).is_empty());
+    remake(&p);
+    play(&ctx, &stated(53, json!(true))).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(bases(&p), [MAIN]);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }

@@ -258,8 +258,9 @@ impl Refusals {
         }
     }
 
-    /// Find the EVT of each place that an earlier version saved without it.
-    pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+    /// Find the EVT of each place that an earlier version saved without it. `own`
+    /// is the request of the land step, with the Ready that it rests on.
+    pub async fn date(&mut self, hub: &dyn Hub, own: Option<(String, At)>) -> Result<()> {
         for a in self.heard.values_mut().filter(|a| a.origin.is_none()) {
             let same = |m: &Message| {
                 let there = crate::lander::read(m).ok().flatten();
@@ -286,18 +287,27 @@ impl Refusals {
             d.origin = Some(found);
         }
         // An answer tells of what EVT its request's place is. Our own ask was
-        // saved at the place of what made it, which tells nothing.
+        // saved at the place of what made it, which tells nothing: it is taken to
+        // be of its Ready's EVT. One that nothing dates proves no current ask.
         let undated = |request: &&String| !self.asked_in.contains_key(*request);
         let undated: Vec<_> = self.asked.keys().filter(undated).cloned().collect();
         for request in undated {
             let seq = self.asked[&request];
-            let origin = match self.said_at(&request, seq) {
-                Some(at) => at.origin,
-                None => Origin::past_end(hub, seq).await?,
+            let own = own.as_ref().filter(|(id, _)| tries(id).0 == request);
+            let known = self.said_at(&request, seq).or(own.map(|(_, at)| *at));
+            let origin = match known.and_then(|at| at.origin) {
+                Some(origin) => origin,
+                None => {
+                    let names = |m: &Message| {
+                        let refused = Refusal::read(m).ok().map(|r| r.request);
+                        let said = || crate::lander::read(m).ok().flatten()?.request;
+                        let named = refused.or_else(said);
+                        named.is_some_and(|id| tries(&id).0 == request)
+                    };
+                    Origin::of_place(hub, &ANSWERS, seq, names).await?
+                }
             };
-            if let Some(origin) = origin {
-                self.asked_in.insert(request, origin);
-            }
+            self.asked_in.insert(request, origin);
         }
         Ok(())
     }
