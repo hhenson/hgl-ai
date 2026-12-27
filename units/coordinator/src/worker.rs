@@ -402,7 +402,6 @@ impl Rules {
         self.accounts.get(&o.account).is_some_and(|account| {
             !account.signed_out(&o.account, out)
                 && self
-                    .usage_dispatch
                     .against(&o.account, account, &o.model, usage, now)
                     .is_ok()
         })

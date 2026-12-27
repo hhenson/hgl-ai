@@ -224,23 +224,36 @@ pub(crate) async fn ran_out(hub: &dyn Hub, turn: &serde_json::Value) -> Result<(
     Ok(())
 }
 
-/// These readings, with each account spent that a turn ran out on since. The
-/// bridge holds the login back until the same later reading.
+/// A reading may serve more than its writer. Check the login that would
+/// take the turn, once its reading has been selected.
+#[derive(Debug)]
+pub(crate) struct Cutoffs {
+    by_host: BTreeMap<String, BTreeMap<String, String>>,
+    legacy: BTreeMap<String, String>,
+}
+
+impl Cutoffs {
+    pub(crate) fn spent(&self, host: &str, login: &str, collected: Time) -> bool {
+        let local = self.by_host.get(host).and_then(|m| m.get(login));
+        local
+            .max(self.legacy.get(login))
+            .and_then(|at| parse_stamp(at))
+            .is_some_and(|ended| collected <= ended)
+    }
+}
+
+/// Attach the current quota ends to this snapshot only.
 pub(crate) async fn since_turns(
     hub: &dyn Hub,
     mut usage: Vec<UsageRecord>,
 ) -> Result<Vec<UsageRecord>> {
     let (known, _) = Known::read(hub).await?;
+    let cutoffs = Arc::new(Cutoffs {
+        by_host: known.ran_out_by_host,
+        legacy: known.ran_out,
+    });
     for r in &mut usage {
-        let Some(login) = &r.login else { continue };
-        let local = known
-            .ran_out_by_host
-            .get(&r.host)
-            .and_then(|m| m.get(login));
-        let ended = local.max(known.ran_out.get(login));
-        if ended.is_some_and(|at| parse_stamp(&r.collected_at) <= parse_stamp(at)) {
-            r.limit_reached.get_or_insert_with(|| "turn".into());
-        }
+        r.cutoffs = Some(cutoffs.clone());
     }
     Ok(usage)
 }
