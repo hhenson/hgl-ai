@@ -218,7 +218,8 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
 - Folded from idempotent, revision-fenced private documents
   (`doc.usage.record-task.<repo>.<issue>`, `doc.usage.record-head.<repo>.<head>`,
   `doc.usage.record-control.<seat>.<YYYYMMDD>`, fixed-hash leaves
-  `doc.usage.record-mleaf.*` / `doc.usage.record-hleaf.*`, bounded 256-entry branch
+  `doc.usage.record-mleaf.*` / `doc.usage.record-hleaf.*` with bounded immutable overflow
+  pages in `doc.usage.record-leaf-page.*`, bounded 256-entry branch
   summaries `doc.usage.record-mbranch.*` / `doc.usage.record-hbranch.*`, and bounded
   256-entry root summaries `doc.usage.record-model.<account>.<model>` /
   `doc.usage.record-host.<host>`) so duplicates, out-of-order deliveries, concurrent
@@ -244,8 +245,9 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
 - Done tasks appear in `by` once landed (`evt.lander.landed.v1`) or closed
   (`evt.forge.issue.v1` `issue-closed`, unless reopened) and classified by a
   `complexity:{simple,standard,complex}` label (`evt.forge.issue.v1` `issue-labelled`).
-  `done_at` and `time_s` use hub `accepted_at` times, and `folded` advances monotonically
-  across reopens, unlabellings and late identifying turns.
+  `done_at` and `time_s` use hub `accepted_at` times. The fold marker comes from
+  the contributions supported by the events, including reopens that remove completed rows.
+  A temporary record created by out-of-order delivery disappears if no contribution remains.
 - The first start counts what the hub still holds; `doc.usage.record-history` marks it
   done.
 

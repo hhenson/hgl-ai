@@ -10,7 +10,8 @@
 //! - `doc.usage.record-control.<seat>.<YYYYMMDD>`: control-seat turns and runs by day.
 //! - `doc.usage.record-mleaf.<account>.<model>.<bbbb>` and
 //!   `doc.usage.record-hleaf.<host>.<bbbb>`: fixed-hash leaves (65,536 per target) holding
-//!   revision-fenced task and control contributions.
+//!   revision-fenced task and control contributions. Oversized leaf snapshots are linked
+//!   through bounded, immutable `doc.usage.record-leaf-page.<id>` documents.
 //! - `doc.usage.record-mbranch.<account>.<model>.<bb>` and
 //!   `doc.usage.record-hbranch.<host>.<bb>`: bounded 256-entry branch summaries (`00`..`ff`).
 //! - `doc.usage.record-model.<account>.<model>` and `doc.usage.record-host.<host>`: bounded
@@ -24,7 +25,6 @@ use anyhow::{Context, Result};
 use hgl_ai_kit::clock::{parse_stamp, utc_stamp};
 use hgl_ai_kit::hub::{is_head, is_host, is_model, is_repo, is_seat};
 use hgl_ai_kit::{Doc, Hub, HubError, Message, Seat, key_token};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,7 +32,8 @@ use sha2::{Digest, Sha256};
 use crate::run::{ProviderTurnUsage, RunSeat};
 use crate::schema;
 use crate::seat::TURN;
-use crate::task::{Earlier, RUN, SEAT, Task, Tokens, bridge_host};
+use crate::store::{load, put_rev};
+use crate::task::{RUN, SEAT, Task, Tokens, bridge_host};
 
 pub const RECEIPT: &str = "evt.roles.receipt";
 pub const ESCAPED: &str = "evt.roles.escaped";
@@ -2090,6 +2091,78 @@ struct TargetLeaf {
     control: BTreeMap<String, ShardEntry<ControlContribution>>,
 }
 
+// Overflow pages are immutable. Publishing the leaf pointer by CAS makes the
+// complete snapshot visible at once, while readers of an older pointer can finish.
+const MAX_INLINE_LEAF_BYTES: usize = 900_000;
+const LEAF_PAGE_BYTES: usize = 128 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct LeafPage {
+    text: String,
+    next: Option<String>,
+}
+
+fn leaf_page_name(id: &str) -> String {
+    format!("doc.usage.record-leaf-page.{id}")
+}
+
+async fn encode_leaf(hub: &dyn Hub, leaf: &TargetLeaf) -> Result<Value> {
+    let serialized = serde_json::to_string(leaf)?;
+    if serialized.len() <= MAX_INLINE_LEAF_BYTES {
+        return Ok(serde_json::from_str(&serialized)?);
+    }
+
+    // Each JSON string may expand up to six times when embedded in a page.
+    let mut next = None;
+    let mut end = serialized.len();
+    while end > 0 {
+        let mut start = end.saturating_sub(LEAF_PAGE_BYTES);
+        while !serialized.is_char_boundary(start) {
+            start += 1;
+        }
+        let page = LeafPage {
+            text: serialized[start..end].to_owned(),
+            next,
+        };
+        let bytes = serde_json::to_vec(&page)?;
+        let id = format!("{:x}", Sha256::digest(&bytes));
+        match hub
+            .doc_create(&leaf_page_name(&id), serde_json::from_slice(&bytes)?)
+            .await
+        {
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(err) => return Err(err.into()),
+        }
+        next = Some(id);
+        end = start;
+    }
+    Ok(json!({ "first_page": next }))
+}
+
+async fn load_leaf(hub: &dyn Hub, name: &str) -> Result<(Option<Doc>, TargetLeaf)> {
+    let doc = hub.doc_get(name).await?;
+    let Some(held) = &doc else {
+        return Ok((None, TargetLeaf::default()));
+    };
+    let leaf = if let Some(first) = held.value.get("first_page") {
+        let mut next = serde_json::from_value::<Option<String>>(first.clone())?;
+        let mut serialized = String::new();
+        while let Some(id) = next {
+            let page = hub
+                .doc_get(&leaf_page_name(&id))
+                .await?
+                .with_context(|| format!("missing leaf page {id} for {name}"))?;
+            let page: LeafPage = serde_json::from_value(page.value)?;
+            serialized.push_str(&page.text);
+            next = page.next;
+        }
+        serde_json::from_str(&serialized)?
+    } else {
+        serde_json::from_value(held.value.clone())?
+    };
+    Ok((doc, leaf))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TreeSummary {
     rev: u64,
@@ -2101,17 +2174,6 @@ struct TreeSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     newest_done_at: Option<String>,
     folded: Folded,
-}
-
-impl TreeSummary {
-    fn same_figures(&self, other: &Self) -> bool {
-        self.cost == other.cost
-            && self.findings == other.findings
-            && self.failures == other.failures
-            && self.done_count == other.done_count
-            && self.newest_done_at == other.newest_done_at
-            && self.folded == other.folded
-    }
 }
 
 impl TargetLeaf {
@@ -2201,32 +2263,21 @@ struct TargetRoot {
 }
 
 impl TargetRoot {
-    fn apply_branch(&mut self, branch_id: &str, summary: &TreeSummary) -> bool {
-        let stale = self
-            .branches
-            .get(branch_id)
-            .is_some_and(|held| held.rev > summary.rev);
-        if stale || summary.rev == 0 {
-            return false;
+    fn apply_branch(&mut self, branch_id: &str, summary: &TreeSummary) {
+        if summary.rev != 0
+            && self
+                .branches
+                .get(branch_id)
+                .is_none_or(|held| held.rev <= summary.rev)
+        {
+            self.branches.insert(branch_id.to_owned(), summary.clone());
         }
-        let prev = self.branches.insert(branch_id.to_owned(), summary.clone());
-        prev.as_ref().is_none_or(|p| !p.same_figures(summary))
     }
 
-    fn recompute_folded(&mut self, had_published: bool, trigger: Option<&Folded>) {
-        let mut latest = Folded::default();
-        for s in self.branches.values() {
-            latest.bump(&s.folded);
-        }
-        if had_published {
-            self.folded.bump(&latest);
-            if let Some(tf) = trigger {
-                self.folded.bump(tf);
-            }
-        } else if latest.is_set() {
-            self.folded = latest;
-        } else {
-            self.folded = Folded::default();
+    fn recompute_folded(&mut self) {
+        self.folded = Folded::default();
+        for summary in self.branches.values() {
+            self.folded.bump(&summary.folded);
         }
     }
 
@@ -2373,40 +2424,6 @@ fn control_record_name(seat: &str, day: &str) -> Result<String> {
     Ok(format!("doc.usage.record-control.{seat}.{day}"))
 }
 
-async fn load<T: DeserializeOwned + Default>(
-    hub: &dyn Hub,
-    name: &str,
-) -> Result<(Option<Doc>, T)> {
-    let doc = hub.doc_get(name).await?;
-    let value = match &doc {
-        Some(doc) => {
-            serde_json::from_value(doc.value.clone()).with_context(|| format!("reading {name}"))?
-        }
-        None => T::default(),
-    };
-    Ok((doc, value))
-}
-
-/// Write `value` over `held` where it differs, returning the resulting KV revision.
-/// Returns `Ok(None)` on CAS conflict.
-async fn put_rev(
-    hub: &dyn Hub,
-    name: &str,
-    held: Option<&Doc>,
-    value: Value,
-) -> Result<Option<u64>> {
-    let written = match held {
-        Some(doc) if doc.value == value => return Ok(Some(doc.revision.0)),
-        Some(doc) => hub.doc_update(name, value, doc.revision).await,
-        None => hub.doc_create(name, value).await,
-    };
-    match written {
-        Ok(rev) => Ok(Some(rev.0)),
-        Err(HubError::Conflict { .. }) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
 async fn update_head(
     hub: &dyn Hub,
     repo: &str,
@@ -2455,7 +2472,7 @@ async fn sync_leaf(
 ) -> Result<Result<LeafSync, String>> {
     let name = key.leaf_doc_name(leaf_id)?;
     loop {
-        let (doc, mut leaf) = load::<TargetLeaf>(hub, &name).await?;
+        let (doc, mut leaf) = load_leaf(hub, &name).await?;
         let held_rev = match &payload {
             ShardPayload::Task(_) => leaf.tasks.get(source_key).map(|held| held.rev),
             ShardPayload::Control(_) => leaf.control.get(source_key).map(|held| held.rev),
@@ -2495,7 +2512,8 @@ async fn sync_leaf(
                 );
             }
         }
-        if let Some(rev) = put_rev(hub, &name, doc.as_ref(), json!(leaf)).await? {
+        let value = encode_leaf(hub, &leaf).await?;
+        if let Some(rev) = put_rev(hub, &name, doc.as_ref(), value).await? {
             let summary = match leaf.summary(rev) {
                 Ok(s) => s,
                 Err(why) => return Ok(Err(why)),
@@ -2703,7 +2721,7 @@ async fn collect_done_rows(
                     own_leaf.leaf.done_rows(&mut rows);
                 } else {
                     let name = key.leaf_doc_name(&leaf_id)?;
-                    let (ldoc, leaf) = load::<TargetLeaf>(hub, &name).await?;
+                    let (ldoc, leaf) = load_leaf(hub, &name).await?;
                     let live_rev = ldoc.as_ref().map_or(0, |d| d.revision.0);
                     if live_rev > rev {
                         let fresh = match leaf.summary(live_rev) {
@@ -2736,7 +2754,6 @@ async fn sync_root(
     key: &RecordKey,
     own_branch: &BranchSync,
     own_leaf: &LeafSync,
-    trigger: Option<&Folded>,
 ) -> Result<Result<(), String>> {
     let root_name = key.root_doc_name()?;
     let public_name = key.public_doc_name()?;
@@ -2744,20 +2761,28 @@ async fn sync_root(
     loop {
         let (root_doc, mut root) = load::<TargetRoot>(hub, &root_name).await?;
         let pub_doc = hub.doc_get(&public_name).await?;
-        let had_published = root.folded.is_set();
-        let own_changed = root.apply_branch(&own_branch.branch_id, &own_branch.summary);
+        root.apply_branch(&own_branch.branch_id, &own_branch.summary);
         for (bid, sum) in &healed_branches {
             root.apply_branch(bid, sum);
         }
-        root.recompute_folded(had_published, trigger.filter(|_| own_changed));
+        root.recompute_folded();
         if !root.folded.is_set() {
-            // Persist tombstone-only root so a delayed publisher with a stale branch rev is
-            // fenced without creating an empty public document.
-            if put_rev(hub, &root_name, root_doc.as_ref(), json!(root))
-                .await?
-                .is_some()
-            {
-                return Ok(Ok(()));
+            // Keep the private revision fence even when no public record belongs here.
+            if let Some(rev) = put_rev(hub, &root_name, root_doc.as_ref(), json!(root)).await? {
+                if let Some(doc) = pub_doc {
+                    match hub.doc_delete(&public_name, doc.revision).await {
+                        Ok(()) => {}
+                        Err(HubError::Conflict { .. }) => continue,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                if hub
+                    .doc_get(&root_name)
+                    .await?
+                    .is_some_and(|doc| doc.revision.0 == rev)
+                {
+                    return Ok(Ok(()));
+                }
             }
             continue;
         }
@@ -2787,12 +2812,14 @@ async fn sync_root(
             Ok(body) => body,
             Err(why) => return Ok(Err(why)),
         };
-        if put_rev(hub, &root_name, root_doc.as_ref(), json!(root))
-            .await?
-            .is_some()
+        if let Some(rev) = put_rev(hub, &root_name, root_doc.as_ref(), json!(root)).await?
             && put_rev(hub, &public_name, pub_doc.as_ref(), body)
                 .await?
                 .is_some()
+            && hub
+                .doc_get(&root_name)
+                .await?
+                .is_some_and(|doc| doc.revision.0 == rev)
         {
             return Ok(Ok(()));
         }
@@ -2806,7 +2833,6 @@ async fn sync_target(
     source_key: &str,
     source_rev: u64,
     payload: ShardPayload<'_>,
-    trigger: Option<&Folded>,
 ) -> Result<Result<(), String>> {
     let own_leaf = match sync_leaf(hub, key, &loc.leaf, source_key, source_rev, payload).await? {
         Ok(ls) => ls,
@@ -2816,13 +2842,12 @@ async fn sync_target(
         Ok(bs) => bs,
         Err(why) => return Ok(Err(why)),
     };
-    sync_root(hub, key, &own_branch, &own_leaf, trigger).await
+    sync_root(hub, key, &own_branch, &own_leaf).await
 }
 
 async fn apply_task_update(
     hub: &dyn Hub,
     task: &Task,
-    trigger: Option<&Folded>,
     mut mutate: impl FnMut(&mut TaskRecord) -> Result<(), String>,
 ) -> Result<Result<(), String>> {
     let name = task_record_name(task)?;
@@ -2855,7 +2880,6 @@ async fn apply_task_update(
             &task_key,
             source_rev,
             ShardPayload::Task(val),
-            trigger,
         )
         .await?
         {
@@ -2869,7 +2893,6 @@ async fn apply_control_update(
     hub: &dyn Hub,
     seat: &str,
     day: &str,
-    trigger: Option<&Folded>,
     mut mutate: impl FnMut(&mut ControlRecord),
 ) -> Result<Result<(), String>> {
     let name = control_record_name(seat, day)?;
@@ -2900,7 +2923,6 @@ async fn apply_control_update(
             &control_key,
             source_rev,
             ShardPayload::Control(val),
-            trigger,
         )
         .await?
         {
@@ -2915,13 +2937,10 @@ async fn apply_control_update(
 pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
     match event {
         Event::Bound(bound) => {
-            apply_task_update(hub, &bound.task, Some(&bound.folded), |rec| {
-                rec.apply_bound(bound)
-            })
-            .await
+            apply_task_update(hub, &bound.task, |rec| rec.apply_bound(bound)).await
         }
         Event::TaskRun(run) => {
-            apply_task_update(hub, &run.task, Some(&run.folded), |rec| {
+            apply_task_update(hub, &run.task, |rec| {
                 rec.apply_run(run);
                 Ok(())
             })
@@ -2935,7 +2954,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             tokens,
             folded,
         } => {
-            apply_control_update(hub, seat, day, Some(folded), |rec| {
+            apply_control_update(hub, seat, day, |rec| {
                 rec.apply_run(host, turn.as_deref(), *tokens, folded);
             })
             .await
@@ -2968,7 +2987,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                     absorbed.push((head.clone(), arec));
                 }
             }
-            apply_task_update(hub, &turn.task, Some(&turn.folded), |rec| {
+            apply_task_update(hub, &turn.task, |rec| {
                 rec.apply_turn(turn);
                 for (effective_head, h) in &absorbed {
                     rec.absorb_head(h, effective_head);
@@ -2978,7 +2997,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             .await
         }
         Event::ControlTurn(turn) => {
-            apply_control_update(hub, &turn.seat, &turn.day, Some(&turn.folded), |rec| {
+            apply_control_update(hub, &turn.seat, &turn.day, |rec| {
                 rec.apply_turn(turn);
             })
             .await
@@ -2996,7 +3015,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                     findings: item.findings,
                 };
                 if let Some(task) = &item.task {
-                    let res = apply_task_update(hub, task, Some(&receipt.folded), |rec| {
+                    let res = apply_task_update(hub, task, |rec| {
                         rec.receipts
                             .entry(item.key.clone())
                             .or_insert_with(|| entry.clone());
@@ -3016,7 +3035,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                     let (resolved_task, effective_head) =
                         resolve_head_target(hub, &receipt.repo, &item.head, &head_rec).await?;
                     if let Some(task) = resolved_task {
-                        let res = apply_task_update(hub, &task, Some(&receipt.folded), |rec| {
+                        let res = apply_task_update(hub, &task, |rec| {
                             rec.receipts.entry(item.key.clone()).or_insert_with(|| {
                                 let mut resolved = entry.clone();
                                 resolved.head = effective_head.clone();
@@ -3043,7 +3062,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             let (resolved_task, effective_head) =
                 resolve_head_target(hub, repo, head, &head_rec).await?;
             if let Some(task) = resolved_task {
-                return apply_task_update(hub, &task, Some(folded), |rec| {
+                return apply_task_update(hub, &task, |rec| {
                     rec.escaped
                         .entry(folded.id.clone())
                         .or_insert_with(|| EscapedEntry {
@@ -3061,22 +3080,21 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
             class,
             folded,
         } => {
-            apply_task_update(hub, task, Some(folded), |rec| {
+            apply_task_update(hub, task, |rec| {
                 rec.apply_class(*class, folded);
                 Ok(())
             })
             .await
         }
         Event::IssueClosed { task, mark } => {
-            let tf = mark.folded();
-            apply_task_update(hub, task, Some(&tf), |rec| {
+            apply_task_update(hub, task, |rec| {
                 rec.apply_closed(mark);
                 Ok(())
             })
             .await
         }
         Event::IssueOpened { task, folded } => {
-            apply_task_update(hub, task, Some(folded), |rec| {
+            apply_task_update(hub, task, |rec| {
                 rec.apply_opened(folded);
                 Ok(())
             })
@@ -3118,8 +3136,7 @@ pub async fn count(hub: &dyn Hub, event: &Event) -> Result<Result<(), String>> {
                 extra_heads.push(hrec);
             }
             if let Some(task) = resolved_task {
-                let tf = landed.mark.folded();
-                return apply_task_update(hub, &task, Some(&tf), |rec| {
+                return apply_task_update(hub, &task, |rec| {
                     rec.apply_landed(&landed.mark);
                     rec.absorb_head(&pr_head_rec, &landed.head);
                     for extra in &extra_heads {
@@ -3162,39 +3179,14 @@ async fn resolve_head_target(
 /// Once: count the events that the hub still holds from before usage folded `doc.usage.model.*`
 /// and `doc.usage.host.*`. The marker is written last so a restart finishes what was left.
 pub async fn count_history(hub: &dyn Hub) -> Result<()> {
-    if hub.doc_get(HISTORY).await?.is_some() {
-        return Ok(());
-    }
-    let mut earlier =
-        Earlier::open(hub, &[SEAT, RUN, TURN, RECEIPT, ESCAPED, ISSUE, LANDED]).await?;
-    while let Some(msg) = earlier.next(hub).await? {
-        let id = &msg.env.id;
-        let counted = match read(&msg) {
-            Ok(Some(event)) => count(hub, &event).await,
-            Ok(None) => continue,
-            Err(why) => Ok(Err(why)),
-        };
-        match counted {
-            Ok(Ok(())) => {}
-            Ok(Err(why)) => tracing::warn!(id, why, "an earlier event is refused"),
-            Err(e) if e.is::<HubError>() => return Err(e),
-            Err(e) => tracing::warn!(id, "an earlier event is not counted: {e:#}"),
-        }
-    }
-    if earlier.gone > 0 || earlier.unread > 0 {
-        tracing::warn!(
-            gone = earlier.gone,
-            unread = earlier.unread,
-            "earlier events could not be counted for model/host records: the hub no longer holds them, or they cannot be read"
-        );
-    }
-    match hub
-        .doc_create(HISTORY, json!({ "through": earlier.tail.seq }))
-        .await
-    {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    crate::store::count_history(
+        hub,
+        HISTORY,
+        &[SEAT, RUN, TURN, RECEIPT, ESCAPED, ISSUE, LANDED],
+        read,
+        |change| async move { count(hub, &change).await },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3223,6 +3215,111 @@ mod tests {
             Some(fitted_model.as_str())
         );
         assert_ne!(fit_model(&fitted_model).unwrap(), fitted_model);
+    }
+
+    #[tokio::test]
+    async fn oversized_leaf_round_trips_and_keeps_its_revision_fence() {
+        let (bus, _) = MemoryHub::scripted();
+        let hub = bus.connect("usage");
+        let key = RecordKey::Host {
+            host: "host-a".into(),
+        };
+        let name = key.leaf_doc_name("abcd").unwrap();
+        let contribution = TaskContribution {
+            cost: FigureSum {
+                input_tokens: 3,
+                output_tokens: 1,
+            },
+            done_rows: (1..=8_000).map(|issue| sample_done_row(issue, 1)).collect(),
+            folded: Folded {
+                place: 10,
+                id: "done".into(),
+            },
+            ..TaskContribution::default()
+        };
+        assert!(serde_json::to_vec(&contribution).unwrap().len() > 1_114_112);
+        let written = sync_leaf(
+            &hub,
+            &key,
+            "abcd",
+            "demo#1",
+            2,
+            ShardPayload::Task(Some(&contribution)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(hub.doc_get(&name).await.unwrap().unwrap().value["first_page"].is_string());
+        let replay = sync_leaf(&hub, &key, "abcd", "demo#1", 1, ShardPayload::Task(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.rev, replay.rev);
+        assert_eq!(
+            replay.leaf.tasks["demo#1"].value.as_ref(),
+            Some(&contribution)
+        );
+        assert_eq!(replay.summary.done_count, 8_000);
+    }
+
+    #[tokio::test]
+    async fn reopen_before_first_binding_leaves_no_record_in_either_delivery_order() {
+        let task = Task {
+            repo: "demo".into(),
+            issue: 1,
+        };
+        let at = "20261220T100000Z";
+        let folded = |place, id: &str| Folded {
+            place,
+            id: id.into(),
+        };
+        let events = [
+            Event::IssueClass {
+                task: task.clone(),
+                class: Some(TaskClass::Simple),
+                folded: folded(10, "class"),
+            },
+            Event::IssueClosed {
+                task: task.clone(),
+                mark: DoneMark {
+                    place: 20,
+                    id: "close".into(),
+                    at: at.into(),
+                    head: None,
+                },
+            },
+            Event::IssueOpened {
+                task: task.clone(),
+                folded: folded(30, "reopen"),
+            },
+            Event::Bound(Box::new(BoundEvent {
+                task,
+                role: "impl".into(),
+                topic: false,
+                control_role: None,
+                number: 1,
+                target: Target {
+                    host: "host-a".into(),
+                    account: Some("claude-a".into()),
+                    model: Some("model-a".into()),
+                },
+                at: at.into(),
+                folded: folded(40, "bind"),
+            })),
+        ];
+        for order in [[0, 1, 2, 3], [0, 3, 1, 2]] {
+            let (bus, _) = MemoryHub::scripted();
+            let hub = bus.connect("usage");
+            for index in order {
+                count(&hub, &events[index]).await.unwrap().unwrap();
+            }
+            for name in ["doc.usage.host.host-a", "doc.usage.model.claude-a.model-a"] {
+                assert!(
+                    hub.doc_get(name).await.unwrap().is_none(),
+                    "{order:?}: {name}"
+                );
+            }
+        }
     }
 
     fn sample_done_row(issue: u64, day: u64) -> DoneRow {
@@ -3328,7 +3425,6 @@ mod tests {
                 &ck,
                 1,
                 ShardPayload::Control(Some(&contrib)),
-                Some(&contrib.folded),
             )
             .await
             .unwrap()
@@ -3371,24 +3467,12 @@ mod tests {
                 id: "r1".into(),
             },
         };
-        let remove_folded = Folded {
-            place: 20,
-            id: "rm2".into(),
-        };
 
         // Instance B removes the task at source_rev 2 before A writes source_rev 1.
-        sync_target(
-            &hub,
-            &key,
-            &loc,
-            "demo#12",
-            2,
-            ShardPayload::Task(None),
-            Some(&remove_folded),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        sync_target(&hub, &key, &loc, "demo#12", 2, ShardPayload::Task(None))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             hub.doc_get("doc.usage.host.host-a")
                 .await
@@ -3404,7 +3488,6 @@ mod tests {
             "demo#12",
             1,
             ShardPayload::Task(Some(&stale)),
-            Some(&stale.folded),
         )
         .await
         .unwrap()
@@ -3485,7 +3568,6 @@ mod tests {
             "demo#1",
             1,
             ShardPayload::Task(Some(&done1)),
-            Some(&done1.folded),
         )
         .await
         .unwrap()
@@ -3514,14 +3596,13 @@ mod tests {
             "demo#1",
             2,
             ShardPayload::Task(Some(&reopened1)),
-            Some(&reopened1.folded),
         )
         .await
         .unwrap()
         .unwrap();
 
         // Delayed instance A resumes sync_root with its stale cached leaf_a / branch_a.
-        sync_root(&hub, &key, &branch_a, &leaf_a, Some(&done2.folded))
+        sync_root(&hub, &key, &branch_a, &leaf_a)
             .await
             .unwrap()
             .unwrap();

@@ -629,3 +629,22 @@ async fn the_allowance_watcher_takes_usage_from_kept() {
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }
+
+#[tokio::test]
+async fn recheck_reads_each_set_once_for_forty_refusals() {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 1).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    written(&p, 0).await;
+    for n in 2..42 {
+        let event = label(&p, &m, n, ("hgl-ai", 100 + n)).await;
+        assert_eq!(d.handle(&ctx, &event).await, Handled::Done);
+    }
+    room::check_queue(&mut Default::default(), &ctx).await;
+    let wake = room::work_events(&p, "evt.coordinator.decision").remove(0);
+    handled(&p, &ctx, &d, &wake, 0).await;
+    assert_eq!(assigned(&p), [FIRST]);
+    assert!(answering.findings().is_empty());
+}

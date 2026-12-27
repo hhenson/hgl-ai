@@ -277,28 +277,22 @@ impl UsageService {
         }
     }
 
-    async fn handle_rollup(&self, hub: &dyn Hub, msg: &Message) -> Handled {
-        let event = match rollup::read(msg) {
+    async fn handle_projection<T, F>(
+        &self,
+        msg: &Message,
+        read: impl Fn(&Message) -> Result<Option<T>, String>,
+        count: impl FnOnce(T) -> F,
+    ) -> Handled
+    where
+        F: Future<Output = Result<Result<(), String>>> + Send,
+    {
+        let event = match read(msg) {
             Ok(Some(event)) => event,
             Ok(None) => return Handled::Done,
             Err(why) => return Handled::Refused(why),
         };
         let _guard = self.write_lock.lock().await;
-        match rollup::count(hub, &event).await {
-            Ok(Ok(())) => Handled::Done,
-            Ok(Err(why)) => Handled::Refused(why),
-            Err(e) => Handled::Stuck(format!("{e:#}")),
-        }
-    }
-
-    async fn handle_cost(&self, hub: &dyn Hub, msg: &Message) -> Handled {
-        let change = match cost::read(msg) {
-            Ok(Some(change)) => change,
-            Ok(None) => return Handled::Done,
-            Err(why) => return Handled::Refused(why),
-        };
-        let _guard = self.write_lock.lock().await;
-        match cost::count(hub, &change).await {
+        match count(event).await {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
             Err(e) => Handled::Stuck(format!("{e:#}")),
@@ -730,6 +724,8 @@ fn merge_handled(first: Handled, second: Handled) -> Handled {
 impl Unit for UsageService {
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
         let hub = ctx.hub.as_ref();
+        let count_cost = |change| async move { cost::count(hub, &change).await };
+        let count_rollup = |event| async move { rollup::count(hub, &event).await };
         match msg.env.kind.as_str() {
             "evt.bridge.account" => self.handle_account(hub, msg).await,
             "evt.usage.override" => self.handle_override(hub, msg).await,
@@ -738,7 +734,9 @@ impl Unit for UsageService {
                 if matches!(first, Handled::Stuck(_)) {
                     return first;
                 }
-                let second = self.handle_rollup(hub, msg).await;
+                let second = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
                 merge_handled(first, second)
             }
             // A run is of a task or of a control seat, never of both. Each projection validates
@@ -753,11 +751,13 @@ impl Unit for UsageService {
                 if matches!(second, Handled::Stuck(_)) {
                     return second;
                 }
-                let third = self.handle_cost(hub, msg).await;
+                let third = self.handle_projection(msg, cost::read, count_cost).await;
                 if matches!(third, Handled::Stuck(_)) {
                     return third;
                 }
-                let fourth = self.handle_rollup(hub, msg).await;
+                let fourth = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
                 merge_handled(merge_handled(merge_handled(first, second), third), fourth)
             }
             seat::TURN => {
@@ -771,23 +771,30 @@ impl Unit for UsageService {
                         return spent;
                     }
                 }
-                let second = self.handle_cost(hub, msg).await;
+                let second = self.handle_projection(msg, cost::read, count_cost).await;
                 if matches!(second, Handled::Stuck(_)) {
                     return second;
                 }
-                let third = self.handle_rollup(hub, msg).await;
+                let third = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
                 merge_handled(merge_handled(first, second), third)
             }
             cost::RECEIPT | cost::ESCAPED | cost::LANDED => {
-                let first = self.handle_cost(hub, msg).await;
+                let first = self.handle_projection(msg, cost::read, count_cost).await;
                 if matches!(first, Handled::Stuck(_)) {
                     return first;
                 }
-                let second = self.handle_rollup(hub, msg).await;
+                let second = self
+                    .handle_projection(msg, rollup::read, count_rollup)
+                    .await;
                 merge_handled(first, second)
             }
-            cost::PR => self.handle_cost(hub, msg).await,
-            rollup::ISSUE => self.handle_rollup(hub, msg).await,
+            cost::PR => self.handle_projection(msg, cost::read, count_cost).await,
+            rollup::ISSUE => {
+                self.handle_projection(msg, rollup::read, count_rollup)
+                    .await
+            }
             other => Handled::Refused(format!("{other} is not read by usage")),
         }
     }

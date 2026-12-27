@@ -406,29 +406,48 @@ async fn live_seat_days_over_a_restart() {
     assert!(rows.iter().all(|r| r["cost"] == each && r["turns"] == 1));
 }
 
+struct UsageRestart {
+    live: LaidOut,
+    _dir: OwnedDir,
+    settings: PathBuf,
+}
+
+impl UsageRestart {
+    async fn new(label: &str) -> Self {
+        let layout = layout();
+        let live = LaidOut::start(&layout, &["usage", "bridge.host-a", "forge", "lander"]).await;
+        let dir = OwnedDir::new(label).unwrap();
+        let credential = dir.path().join("key");
+        fs::write(&credential, live.credential("usage").render()).unwrap();
+        let settings = dir.path().join("settings.toml");
+        fs::write(
+            &settings,
+            format!(
+                "[usage.hub]\nurl = {:?}\ncredential = {credential:?}\n",
+                live.url()
+            ),
+        )
+        .unwrap();
+        Self {
+            live,
+            _dir: dir,
+            settings,
+        }
+    }
+
+    fn serve(&self) -> Daemon {
+        let mut command = Command::new(program());
+        command.env("HGL_AI_HOST_FILE", &self.settings).arg("serve");
+        Daemon::new(command.spawn().unwrap())
+    }
+}
+
 /// hgl-ai#5368: `doc.usage.model.*` and `doc.usage.host.*` fold runs, failed turns,
 /// findings, escaped defects, issue class and landings across a live daemon restart.
 #[tokio::test]
 async fn live_model_and_host_records_over_a_restart() {
-    let layout = layout();
-    let live = LaidOut::start(&layout, &["usage", "bridge.host-a", "forge", "lander"]).await;
-    let dir = OwnedDir::new("usage-records").unwrap();
-    let credential = dir.path().join("key");
-    fs::write(&credential, live.credential("usage").render()).unwrap();
-    let settings = dir.path().join("settings.toml");
-    fs::write(
-        &settings,
-        format!(
-            "[usage.hub]\nurl = {:?}\ncredential = {credential:?}\n",
-            live.url()
-        ),
-    )
-    .unwrap();
-    let serve = || {
-        let mut c = Command::new(program());
-        c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
-        Daemon::new(c.spawn().unwrap())
-    };
+    let restart = UsageRestart::new("usage-records").await;
+    let live = &restart.live;
     let clock = || Arc::new(UtcClock);
     let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
     let forge = live.connect("forge", clock()).await.unwrap();
@@ -483,7 +502,7 @@ async fn live_model_and_host_records_over_a_restart() {
     landed["merge"]["merge_commit"] = json!(merge);
     landed["merge"]["resulting_main"] = json!(merge);
 
-    let daemon = serve();
+    let daemon = restart.serve();
     bridge
         .publish(Draft::new("evt.bridge.seat", bound).v(1).id("live-b1"))
         .await
@@ -585,7 +604,7 @@ async fn live_model_and_host_records_over_a_restart() {
         .await
         .unwrap();
 
-    let _restarted = serve();
+    let _restarted = restart.serve();
     let final_model = loop {
         let doc = model_writes.next().await.unwrap().unwrap();
         if doc.value["folded"]["id"] == "live-esc-1" {
@@ -622,25 +641,8 @@ async fn live_model_and_host_records_over_a_restart() {
 /// covering turns, runs, unknown token readings, review rounds, landing, and escaped defect.
 #[tokio::test]
 async fn live_pr_cost_over_a_restart() {
-    let layout = layout();
-    let live = LaidOut::start(&layout, &["usage", "bridge.host-a", "forge", "lander"]).await;
-    let dir = OwnedDir::new("usage-pr-cost").unwrap();
-    let credential = dir.path().join("key");
-    fs::write(&credential, live.credential("usage").render()).unwrap();
-    let settings = dir.path().join("settings.toml");
-    fs::write(
-        &settings,
-        format!(
-            "[usage.hub]\nurl = {:?}\ncredential = {credential:?}\n",
-            live.url()
-        ),
-    )
-    .unwrap();
-    let serve = || {
-        let mut c = Command::new(program());
-        c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
-        Daemon::new(c.spawn().unwrap())
-    };
+    let restart = UsageRestart::new("usage-pr-cost").await;
+    let live = &restart.live;
     let clock = || Arc::new(UtcClock);
     let usage = live.connect("usage", clock()).await.unwrap();
     let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
@@ -689,7 +691,7 @@ async fn live_pr_cost_over_a_restart() {
     landed["merge"]["merge_commit"] = json!(merge_commit);
     landed["merge"]["resulting_main"] = json!(merge_commit);
 
-    let daemon = serve();
+    let daemon = restart.serve();
     let opened = body("forge/evt.forge.pr.v1.examples/ok/opened.json");
     let draft = Draft::new("evt.forge.pr", opened)
         .id("pr-open-40")
@@ -755,7 +757,7 @@ async fn live_pr_cost_over_a_restart() {
         .about(about(Some(99), None, Some(merge_commit)));
     let esc_r = bridge.publish(draft).await.unwrap();
 
-    let restarted = serve();
+    let restarted = restart.serve();
     let last = loop {
         let doc = writes.next().await.unwrap().unwrap();
         if doc.value["folded"]["id"] == "esc-1" {
@@ -814,7 +816,7 @@ async fn live_pr_cost_over_a_restart() {
         .await
         .unwrap();
     let mut replayed = usage.doc_watch("doc.usage.cost-history").await.unwrap();
-    let _replayed = serve();
+    let _replayed = restart.serve();
     let _ = replayed.next().await.unwrap().unwrap();
 
     let after = usage
