@@ -2,6 +2,8 @@
 //! push. The prefix is pinned alongside it, including each saved review.
 use super::*;
 
+const DISPATCH: &str = "doc.lander.dispatch.";
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(super) struct SavedTrain {
     pub attempt: attempt::Train,
@@ -206,6 +208,106 @@ pub(super) fn repair_ownership(raw: &Value) -> Result<(Option<TrainGate>, TrainJ
     let gate = gates.next().context("no gate owns all train jobs")?;
     ensure!(gates.all(|other| other == gate), "conflicting train gates");
     Ok((Some(gate), jobs))
+}
+
+/// Whether any copy says that this repository can own a place in the roster.
+fn reserves(raw: &Value) -> bool {
+    raw["train_place"] == true
+        || raw["train_gate"].is_object()
+        || raw["train_sent"]["train_gate"].is_object()
+}
+
+/// The dispatch document with both copies of the train as [repair_ownership] has them.
+fn with_ownership(repo: &str, raw: &Value) -> Result<Value> {
+    let (gate, jobs) = repair_ownership(raw)?;
+    let mut new = raw.clone();
+    new["train_place"] = json!(true);
+    new["train_gate"] = json!(gate);
+    new["train_jobs"] = json!(jobs);
+    new["train_sent"] = json!({"train_gate":gate, "train_jobs":jobs});
+    Journal::restore(repo, &new)?;
+    Ok(new)
+}
+
+impl Journal {
+    /// Following a repository must not create a dispatch journal.
+    pub(crate) async fn needs_drain(hub: &dyn Hub, repo: &str) -> Result<bool> {
+        let name = format!("{DISPATCH}{}", queue::token(repo)?);
+        let doc = hub.doc_get(&name).await?;
+        Ok(doc.is_some_and(|d| reserves(&d.value)))
+    }
+
+    /// Restore a train that only a part of the dispatch document still has. A followed
+    /// repository takes no `queue-renew`, and its train has to drain all the same. Any other
+    /// damage stays as it is. The write is under the lease, so it fences an older holder.
+    pub(crate) async fn mend_train(
+        hub: Arc<dyn Hub>,
+        repo: &str,
+        holder: &str,
+        ttl: chrono::Duration,
+        mended: &Mended,
+    ) -> Result<()> {
+        let name = format!("{DISPATCH}{}", queue::token(repo)?);
+        let unread = match Self::readable(hub.as_ref(), &name, repo).await {
+            Err(e) if e.is::<Unread>() => e,
+            read => return read,
+        };
+        let doc = hub.doc_get(&name).await?.context("lost dispatch state")?;
+        let (doc, lease) = split(doc);
+        if lease.is_err() || with_ownership(repo, &doc.value).is_err() {
+            return Err(unread);
+        }
+        let mut lease = take_lease(hub.clone(), &name, holder, ttl).await?;
+        let work = async {
+            // Another holder can have written since the read above.
+            let raw = lease.value().clone();
+            if Self::restore(repo, &raw).is_ok() {
+                return Ok(());
+            }
+            let new = with_ownership(repo, &raw)?;
+            let kept = unread::keep_value(hub.as_ref(), &name, &raw).await?;
+            let token = lease.revision();
+            fenced_write(&mut lease, token, new).await?;
+            let how = format!(
+                "it could not be read: its train was restored from what was left of it. The old \
+                 value is in {kept}"
+            );
+            mended.add(&name, &how);
+            anyhow::Ok(())
+        };
+        let done = work.await;
+        if let Err(e) = lease.release().await {
+            let why = crate::redact::redact(&e.to_string());
+            tracing::warn!(repo, %why, "lease not released");
+        }
+        done
+    }
+
+    /// The repositories whose dispatch document says that they can own a place in the roster:
+    /// it says so before the roster does, and until after the place is given up. One that
+    /// does not read and does not say so is an error, as its place may only be lost there.
+    pub(crate) async fn train_owners(hub: &dyn Hub) -> Result<BTreeSet<String>> {
+        let mut owners = BTreeSet::new();
+        for key in hub.doc_keys(DISPATCH).await? {
+            let token = key.strip_prefix(DISPATCH).context("wrong dispatch key")?;
+            let repo = hub::read_key_token(token).map_err(anyhow::Error::msg)?;
+            let Some(doc) = hub.doc_get(&key).await? else {
+                continue;
+            };
+            let (doc, _) = split(doc);
+            if reserves(&doc.value) {
+                owners.insert(repo);
+            } else {
+                Self::restore(&repo, &doc.value)
+                    .with_context(|| format!("{key} cannot be read"))?;
+            }
+        }
+        Ok(owners)
+    }
+
+    pub(crate) fn mended(&self) -> &Mended {
+        &self.mended
+    }
 }
 
 pub(super) fn check_answers(

@@ -1,8 +1,36 @@
 //! The repository lease serializes its gate. A single revision serializes
 //! admissions across repositories, even on different lander instances.
 use super::*;
+use crate::unread;
 
 const KEY: &str = "doc.lander.trains";
+
+/// The roster and its revision. One that does not read is rebuilt from the dispatch
+/// documents. A reservation is marked there before the roster has it, so none is missed. One
+/// that is on its way was read at the damaged revision, so either it or the rebuild
+/// conflicts.
+async fn roster(hub: &dyn Hub, journal: &Journal) -> Result<(BTreeSet<String>, Option<Revision>)> {
+    let read = |d: &hgl_ai_kit::Doc| -> Result<BTreeSet<String>> {
+        serde_json::from_value(d.value.clone()).context(KEY)
+    };
+    let Some(doc) = hub.doc_get(KEY).await? else {
+        return Ok((BTreeSet::new(), None));
+    };
+    if let Ok(owners) = read(&doc) {
+        return Ok((owners, Some(doc.revision)));
+    }
+    let owners = Journal::train_owners(hub)
+        .await
+        .with_context(|| format!("{KEY} cannot be read, nor be rebuilt yet"))?;
+    let how = "rebuilt from the dispatch documents";
+    match unread::mend(hub, journal.mended(), &doc, Some(json!(owners)), how).await {
+        // Another holder was first. What it wrote counts.
+        Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => {}
+        done => done?,
+    }
+    let doc = hub.doc_get(KEY).await?.context("lost train roster")?;
+    Ok((read(&doc)?, Some(doc.revision)))
+}
 
 /// Reserve before saving a new gate. Release only after clearing it. A
 /// crash in either gap leaves an extra reservation, repaired by the next
@@ -17,11 +45,7 @@ async fn change(
         journal.train_gate().is_none(),
         "a train still owns the gate"
     );
-    let doc = hub.doc_get(KEY).await?;
-    let mut owners: BTreeSet<String> = match &doc {
-        Some(d) => serde_json::from_value(d.value.clone()).context(KEY)?,
-        None => BTreeSet::new(),
-    };
+    let (mut owners, revision) = roster(hub, journal).await?;
     match limit {
         Some(n) => {
             if owners.iter().filter(|r| r.as_str() != repo).count() >= n as usize {
@@ -40,8 +64,8 @@ async fn change(
     // Read the global revision BEFORE confirming the repository lease.
     // If a takeover intervenes after refresh, only one writer can win.
     journal.refresh().await?;
-    let result = match doc {
-        Some(d) => hub.doc_update(KEY, json!(owners), d.revision).await,
+    let result = match revision {
+        Some(at) => hub.doc_update(KEY, json!(owners), at).await,
         None => hub.doc_create(KEY, json!(owners)).await,
     };
     match result {
@@ -135,6 +159,84 @@ mod tests {
         release(own.as_ref(), &mut prior, "a").await?;
         assert!(!admit(own.as_ref(), &mut fifth, "e", 3).await?);
         assert!(admit(own.as_ref(), &mut fifth, "e", 4).await?);
+        Ok(())
+    }
+
+    async fn spoil(h: &dyn Hub) -> Result<Revision> {
+        let at = h.doc_get(KEY).await?.unwrap().revision;
+        Ok(h.doc_update(KEY, json!({"broken":true}), at).await?)
+    }
+
+    #[tokio::test]
+    async fn a_damaged_roster_is_rebuilt_from_every_reservation() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let h = own.as_ref();
+        let take = |name| Journal::acquire(own.clone(), name, "one", seconds(60));
+        let (mut a, mut b) = (take("a").await?, take("b").await?);
+        assert!(admit(h, &mut a, "a", 4).await?);
+        // Its journal does not read, and only the saved send names its gate.
+        let sent = json!({"train_sent":{"train_gate":{}}});
+        h.doc_create("doc.lander.dispatch.c", sent).await?;
+        let mut single = take("single").await?;
+        let broken = spoil(h).await?;
+        // One without a reservation never reads the roster.
+        release(h, &mut single, "single").await?;
+        assert_eq!(h.doc_get(KEY).await?.unwrap().revision, broken);
+        // The places of others count before a new one is given.
+        assert!(!admit(h, &mut b, "b", 2).await?);
+        assert_eq!(h.doc_get(KEY).await?.unwrap().value, json!(["a", "c"]));
+        let kept = h.doc_keys("doc.lander.unread.trains.").await?;
+        assert_eq!(kept.len(), 1);
+        let old = h.doc_get(&kept[0]).await?.unwrap().value;
+        assert_eq!(old, json!({"broken":true}));
+        assert!(b.mended().lines()[0].contains(&kept[0]));
+        // A release repairs it too.
+        spoil(h).await?;
+        release(h, &mut a, "a").await?;
+        assert_eq!(h.doc_get(KEY).await?.unwrap().value, json!(["c"]));
+        assert!(!a.train_place());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_journal_that_may_hide_a_reservation_holds_the_rebuild() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let h = own.as_ref();
+        let mut a = Journal::acquire(own.clone(), "a", "one", seconds(60)).await?;
+        assert!(admit(h, &mut a, "a", 4).await?);
+        let lost = json!({"train_sent":"damaged"});
+        h.doc_create("doc.lander.dispatch.c", lost).await?;
+        let broken = spoil(h).await?;
+        let why = format!("{:#}", release(h, &mut a, "a").await.unwrap_err());
+        assert!(why.contains("doc.lander.dispatch.c"), "{why}");
+        assert_eq!(h.doc_get(KEY).await?.unwrap().revision, broken);
+        assert!(a.train_place());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delayed_rebuild_cannot_undo_a_later_admission() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let h = own.as_ref();
+        let take = |name| Journal::acquire(own.clone(), name, "one", seconds(60));
+        let (mut a, mut b) = (take("a").await?, take("b").await?);
+        assert!(admit(h, &mut a, "a", 4).await?);
+        spoil(h).await?;
+        let gate = hub.gate(&format!("put:{KEY}"));
+        let other = async {
+            // The rebuild of the release has read every journal by now.
+            gate.reached().await;
+            let admitted = admit(h, &mut b, "b", 4).await;
+            gate.open();
+            admitted
+        };
+        let (released, admitted) = tokio::join!(release(h, &mut a, "a"), other);
+        released?;
+        assert!(admitted?);
+        assert_eq!(h.doc_get(KEY).await?.unwrap().value, json!(["b"]));
         Ok(())
     }
 }

@@ -293,6 +293,77 @@ async fn following_after_restart_releases_only_after_the_gate_finishes() -> Resu
 }
 
 #[tokio::test]
+async fn following_with_a_damaged_reservation_drains_before_releasing_it() -> Result<()> {
+    for only_sent in [false, true] {
+        let (run, _) = repository(&["src/a"], 1).await?;
+        enable(&run, 16, 4)?;
+        idle(&run).await;
+        let tip = saved_tip(&run).await?;
+        let lose = |raw: &mut Value| lose_place(raw, only_sent);
+        let (_, old) = super::super::super::queue_renew::edit(&run.fleet, lose).await?;
+        super::super::super::follow::settings(&run.fleet, "followed=true")?;
+        let run = run.restarted().await?;
+        let hub = run.fleet.hub("lander");
+        idle(&run).await;
+        assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
+        assert_eq!(saved_tip(&run).await?, tip);
+        if only_sent {
+            super::super::super::unread::rebuilt(&run.fleet, KEY, &old).await?;
+        }
+        pass_tip(&run, &tip).await?;
+        idle(&run).await;
+        let doc = hub.doc_get(KEY).await?.unwrap().value;
+        for key in ["train_place", "train_gate", "train_sent"] {
+            assert!(doc.get(key).is_none(), "{key}");
+        }
+        assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_renewed_queue_keeps_the_place_of_a_gate_left_in_the_saved_send() -> Result<()> {
+    use super::super::super::queue_renew::{done, edit, renewal};
+    let (run, _) = repository(&["src/a"], 1).await?;
+    enable(&run, 16, 4)?;
+    idle(&run).await;
+    let tip = saved_tip(&run).await?;
+    let (at, _) = edit(&run.fleet, |raw| lose_place(raw, true)).await?;
+    enable(&run, 0, 4)?;
+    let run = run.restarted().await?;
+    done(renewal(&run.fleet, at).await?);
+    let hub = run.fleet.hub("lander");
+    let doc = hub.doc_get(KEY).await?.unwrap().value;
+    assert_eq!(doc["train_place"], true);
+    idle(&run).await;
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
+    pass_tip(&run, &tip).await?;
+    run.until(|h| {
+        h.writes()
+            .iter()
+            .any(|w| w.name == ROSTER && w.value == json!([]))
+    })
+    .await?;
+    assert!(hub.doc_get(KEY).await?.unwrap().value["train_gate"].is_null());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// Drop the mark of the reservation, and also all of the train but the saved send.
+fn lose_place(raw: &mut Value, only_sent: bool) {
+    let raw = raw.as_object_mut().unwrap();
+    assert_eq!(raw.remove("train_place"), Some(json!(true)));
+    if only_sent {
+        for key in ["train_gate", "train_jobs", "train_answers"] {
+            raw.remove(key);
+        }
+        assert!(raw["train_sent"]["train_gate"].is_object());
+    }
+}
+
+#[tokio::test]
 async fn id_taken_retries_and_lands_without_waiting_for_or_stopping_the_foreign_build() -> Result<()>
 {
     let (run, _) = repository(&["src/a"], 1).await?;
