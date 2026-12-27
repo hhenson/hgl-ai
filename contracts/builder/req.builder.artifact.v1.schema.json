@@ -18,7 +18,7 @@
       "oneOf": [{"type": "string", "pattern": "^\\+?[0-9]+-\\+?[0-9]+$"}, {"type": "null"}]
     },
     "local": {
-      "description": "With true on the first range, tester.H requesting builder.H on host H accepts a whole-file offer in place of data. Only that pair may use it. The done value keeps size and mode and replaces data with path (absolute, ending in artifacts/<owning build>/<step without artifacts/>), dev and ino (device and inode numbers). Open read-only without following links, verify the regular file, identity, size and mode, copy and hash privately. On doubt ask again without local. A builder may always return the requested bytes.",
+      "description": "Only tester.H requesting builder.H on host H may set true on the first range, and only with a trusted local builder root established independently of the offer. The builder may return bytes or a whole-file offer. The done offer keeps size and mode and replaces data with absolute path, dev and ino (device and inode numbers). Derive the exact file beneath the trusted root from artifacts/<owning build>/<step without artifacts/>, using the build record's reused.from or id and the requested inventory entry. Require the offered path to match. Open only the derived file read-only without following links in any component. Verify regular file, device, inode, size and mode, then copy and hash privately. If the root is unavailable or any check or copy is uncertain, request bytes without local.",
       "type": "boolean"
     },
     "large": {
