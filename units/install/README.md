@@ -259,6 +259,21 @@ the command line.
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
 
+## Before adding a Mac
+
+Give the owner the reviewed `mac-host.sh` alone. From its directory, in an
+ordinary login, run `/usr/bin/env -i /bin/sh ./mac-host.sh --check` (#6159).
+This inventory needs no profile, network, sudo or service login. It reads
+system limits, space, occupied local role IDs, launchd and slot selections.
+It checks tool locations without running the tools. A system compiler may
+be a stub. The SDK reading comes from the selected developer directory.
+
+`unknown` or `incomplete` means the reading could not be confirmed. An
+override and a running job can disagree during handover. `DONE:` means the
+inventory finished. It does not authorize a switch. Private configuration,
+the shared memory budget and the build login's actual tools still need
+verification. This version accepts only `--check`.
+
 ## The build home of a Mac
 
 The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them
