@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.builder.artifact: a byte range of one artifact of a build that passed, kept by build (builder card: \"a build's artifacts, to fetch by build\"). From v2's log `Request` (crates/build/src/log.rs: `request`, `serve`, `read`, `parse_response`), whose `read` serves an artifact by its path as it serves a log; a request of its own so that its senders are not the log's (page 3). Left out: `reply` (the envelope's). The reply is `done` with v2's `Response` and two fields added, `{\"data\": \"<base64>\", \"mode\": M, \"size\": N}`: at most 64 KiB decoded, `mode` the file's permission bits as v2's collector keeps them (`mode & 0o777`, crates/build/src/exec/local.rs), `size` its length in bytes. A receiver asks for ranges from 0 until it holds `size` bytes, writes them to the same path under its own directory, and sets `mode`: so a program in an artifact runs where it is fetched. `refused` carries v2's `error` text.",
+  "description": "req.builder.artifact: a byte range of one artifact of a build that passed, kept by build (builder card: \"a build's artifacts, to fetch by build\"). From v2's log `Request` (crates/build/src/log.rs: `request`, `serve`, `read`, `parse_response`), whose `read` serves an artifact by its path as it serves a log; a request of its own so that its senders are not the log's (page 3). Left out: `reply` (the envelope's). The default reply is `done` with v2's `Response` and two fields added, `{\"data\": \"<base64>\", \"mode\": M, \"size\": N}`: at most 64 KiB decoded, `mode` the file's permission bits as v2's collector keeps them (`mode & 0o777`, crates/build/src/exec/local.rs), `size` its length in bytes. A receiver asks for ranges from 0 until it holds `size` bytes, writes them to the same path under its own directory, and sets `mode`: so a program in an artifact runs where it is fetched. `refused` carries v2's `error` text.",
   "type": "object",
   "properties": {
     "id": {
@@ -14,8 +14,16 @@
       "pattern": "^artifacts(/([^/.][^/]*|\\.[^/.][^/]*|\\.\\.[^/]+))+$"
     },
     "bytes": {
-      "description": "v2 `byte_range`: `START-END`, half-open (byte END is not included), cut to the file's length and to 64 KiB; the last 64 KiB where null or absent.",
+      "description": "v2 `byte_range`: `START-END`, half-open (byte END is not included), cut to the file's length and by default to 64 KiB; the last 64 KiB where null or absent.",
       "oneOf": [{"type": "string", "pattern": "^\\+?[0-9]+-\\+?[0-9]+$"}, {"type": "null"}]
+    },
+    "local": {
+      "description": "With true on the first range, tester.H requesting builder.H on host H accepts a whole-file offer in place of data. Only that pair may use it. The done value keeps size and mode and replaces data with path (absolute, ending in artifacts/<owning build>/<step without artifacts/>), dev and ino (device and inode numbers). Open read-only without following links, verify the regular file, identity, size and mode, copy and hash privately. On doubt ask again without local. A builder may always return the requested bytes.",
+      "type": "boolean"
+    },
+    "large": {
+      "description": "With true and an explicit range, the sender also accepts a 512 KiB ceiling in place of 64 KiB. A reader accepts either ceiling on each reply and advances by the bytes received.",
+      "type": "boolean"
     },
     "taken": {
       "description": "The `env.id` of this sender's earlier request whose bytes it has: their reply is no longer needed, and the builder removes the bytes from the hub (hgl-ai#3940). One that names another sender's request, or none that the builder knows, changes nothing. Without it the bytes go once that request's `until` has passed.",
