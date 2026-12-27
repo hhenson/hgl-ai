@@ -2,6 +2,7 @@ repo = "hgl-ai"
 unit = "checks"
 
 [pack]
+needs = ["tool:jq"]
 targets = [
     "integration_git_change",
     "integration_git_contracts",

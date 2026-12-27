@@ -6,9 +6,8 @@ use crate::{
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
-    limits::{Limits, RUN_POLL_MS, TURN_GIB},
+    limits::{Limits, TURN_GIB},
     note_send::TurnHandler,
-    prompt_line::PromptLine,
     redact::{redact, single_line},
     soft_limit,
 };
@@ -21,10 +20,9 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::Command,
     sync::mpsc,
 };
@@ -151,13 +149,15 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-/// `reads` is a directory beside the checkout that the run may read.
+/// `reads` is a directory beside the checkout that the run may read, and `record` the file
+/// for the slice of the run.
 fn cap(
     env: &Env,
     j: &Job,
     (cwd, reads): (&Path, Option<&Path>),
     session: &Path,
     binding: &Path,
+    record: Option<&Path>,
 ) -> Result<Command> {
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
@@ -174,6 +174,9 @@ fn cap(
         "--profile",
         profile,
     ]);
+    if let Some(file) = record {
+        cmd.arg("--slice-record").arg(file);
+    }
     if j.edits() {
         cmd.arg("--writable").arg(cwd);
     }
@@ -592,15 +595,19 @@ pub async fn launch(
         );
     }
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    #[cfg(target_os = "linux")]
+    let record = Some(idle.slice_record()?);
+    #[cfg(not(target_os = "linux"))]
+    let record: Option<PathBuf> = None;
     let mut cmd = cap(
         env,
         j,
         (cwd.as_path(), output.as_deref()),
         &session,
         binding.path(),
+        record.as_deref(),
     )?;
     let endpoint = Endpoint::bind().await?;
-    let (mut line, stdin) = PromptLine::new()?;
     cmd.env("HGL_AI_SEAT", j.serves())
         .env("HGL_AI_ROLE", &j.role)
         .env("HGL_AI_TASK_DIR", dir)
@@ -611,7 +618,7 @@ pub async fn launch(
         )
         .env(ENDPOINT_ENV, endpoint.address())
         .env(TOKEN_ENV, endpoint.token())
-        .stdin(stdin)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -634,13 +641,14 @@ pub async fn launch(
     // Nothing waits from here to the spawn. A later end stops the run.
     control.heard().await;
     unless_ended(control, run)?;
-    let given = idle.give(&mut cmd)?;
+    idle.give(&mut cmd)?;
     let child = cmd.spawn();
     // From here only the run holds its lock.
     drop(cmd);
     let mut child = child.context("launching capped adaptor")?;
     run.cap_spawned = true;
     let pid = child.id().unwrap() as i32;
+    let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let mut cap_result = Value::Null;
@@ -653,32 +661,20 @@ pub async fn launch(
             libc::kill(-pid, libc::SIGTERM);
         }
     };
-    let adaptor = format!("seat-{}", j.binding.runtime);
-    let poll = Duration::from_millis(Limits::read(env).count(&RUN_POLL_MS));
-    let over = std::cell::Cell::new(false);
-    let (given, adaptor, over) = (&given, adaptor.as_str(), &over);
     let marked = std::cell::Cell::new(None);
     let marks = &marked;
     let turn = async {
         let write = async move {
-            // A recovery has to know the adaptor before that can have anything to do. If this
-            // role ends first, the adaptor gets no end of its prompt, and starts nothing.
-            let recorded = given.recorded(pid, adaptor, poll, over).await;
-            let recorded = recorded.inspect_err(|e| {
-                tracing::error!("the run is stopped before its prompt: {e:#}");
-                stop();
-            })?;
-            if recorded {
-                line.write(&prompt).await?;
-            }
-            // The adaptor has all of the prompt, and starts no model before its end.
-            // Only now can a model be shown the merge.
+            stdin.write_all(prompt.as_bytes()).await?;
+            stdin.flush().await?;
+            // The adaptor has all of the prompt, and starts no model before its end, which is
+            // when `stdin` closes. Only now can a model be shown the merge.
             if j.writes() {
                 let mark = handler.trees.mark_merge(dir, (true, false));
                 marks.set(Some(mark.inspect_err(|_| stop())?));
             }
-            ensure!(recorded, "the run ended before it had its prompt");
-            line.end().await
+            drop(stdin);
+            anyhow::Ok(())
         };
         let seat = lines(stdout, |line| run.seat_line(line));
         let cap = lines(stderr, |line| {
@@ -698,12 +694,7 @@ pub async fn launch(
             }
             Ok(())
         });
-        let ended = async {
-            let status = child.wait().await;
-            over.set(true);
-            status
-        };
-        tokio::join!(ended, write, seat, cap)
+        tokio::join!(child.wait(), write, seat, cap)
     };
     let ((status, written, seat, cap), end) = tokio::select! {
         done=control.beside(turn,limits,out,stop)=>done,

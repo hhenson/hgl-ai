@@ -725,6 +725,15 @@ fn next() -> u32 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// For the slice of a cap without a share: an id as [`Entry::id`] makes it, and
+/// [`Settings::slice_wait`].
+pub(crate) fn unshared() -> (String, Duration) {
+    let file = hgl_ai_kit::settings::default_path().ok();
+    let (default, read) = host_settings(file);
+    let id = format!("{}_{}_{}", std::process::id(), next(), since_boot());
+    (id, read().unwrap_or(default).slice_wait)
+}
+
 /// The names that start with `prefix`, as abstract sockets.
 fn sockets(prefix: &str) -> (Box<Bind>, Box<Names>) {
     let (prefix, ours) = (prefix.to_owned(), prefix.to_owned());

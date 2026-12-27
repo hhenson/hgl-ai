@@ -33,7 +33,6 @@ mod owner_ways;
 mod pin;
 mod prepared;
 mod prompt;
-mod prompt_line;
 mod record;
 mod relay;
 mod replies;

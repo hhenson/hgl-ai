@@ -321,7 +321,10 @@ async fn held(
     // It commits only once every process of the run is gone.
     let (mut end, committed) = match runs.settle().await {
         Ok(_idle) => control.step(ck.probe_end(&start, Until::Push)).await,
-        Err(_) => unpaid(&start, "no commit: a process of this turn is still running"),
+        Err(e) => unpaid(
+            &start,
+            &format!("no commit: this turn's run may go on: {e:#}"),
+        ),
     };
     end["branch"] = json!("probe");
     draft.round_end(&end, committed);

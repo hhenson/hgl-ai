@@ -3,7 +3,8 @@
 //!
 //! The role gives its lock to the run at launch and keeps no copy. The lock is held
 //! until the last holder exits or closes it. Before tree or git touches the checkout,
-//! the claimant also checks for children that closed their copy.
+//! the claimant also checks for children that closed their copy: on Linux by the control
+//! group of the run (`slice.rs`), on macOS by its process groups.
 use crate::{
     Env,
     limits::{Limits, RUN_GRACE, RUN_KILL_WAIT, RUN_POLL_MS},
@@ -13,24 +14,23 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, TryLockError},
-    io::{Read as _, Seek as _, Write as _},
+    io::{Seek as _, Write as _},
     os::fd::AsRawFd as _,
     path::PathBuf,
     time::Duration,
 };
 use tokio::time::{Instant, sleep};
 
-#[cfg(target_os = "linux")]
-mod mark;
 #[cfg(target_os = "macos")]
 mod registration;
 #[cfg(target_os = "linux")]
-mod snapshot;
-#[cfg(target_os = "linux")]
-mod ties;
+mod slice;
 
-/// Names the run in its environment, for a child that closed the lock (Linux).
+/// Names the run in its environment, which bridge looks for (Linux).
 const RUN_ENV: &str = "HGL_AI_RUN";
+/// Where the control groups are mounted, if that is not `/sys/fs/cgroup`.
+#[cfg(target_os = "linux")]
+const CGROUPS_ENV: &str = "HGL_AI_CGROUPS";
 
 pub struct RunLock {
     path: PathBuf,
@@ -40,22 +40,18 @@ pub struct RunLock {
 /// The lock, held by this role: no process of an earlier run is left.
 pub struct Idle(File, PathBuf);
 
-/// The lock of a run that goes on.
-pub struct Given {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    path: PathBuf,
-}
-
 /// One process. Its number alone can be another one's by the time it is signalled.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Proc {
     pid: i32,
-    /// What no later process with the number has: when it started (Linux), its unique ID,
-    /// which only rises until the next boot (macOS).
+    /// What no later process with the number has: its unique ID, which only rises until the
+    /// next boot.
     token: u64,
 }
 
 /// What is left of a run, each with what binds a signal to that process alone.
+#[cfg(not(target_os = "linux"))]
 type Found = BTreeMap<Proc, imp::Bound>;
 
 /// A live process of a group, and the token of the process that started it.
@@ -80,6 +76,7 @@ struct Now {
 /// The launch groups and groups that holders were seen in, each with the processes known
 /// to be of the run. A child that closed the lock is found by its group alone where there
 /// is no `/proc`, also once the holder is gone.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Groups(BTreeMap<i32, BTreeSet<Proc>>);
 
@@ -124,20 +121,12 @@ impl Groups {
 }
 
 /// The groups of a run that could not be ended, for the next try.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 #[derive(Serialize, Deserialize)]
 struct Kept {
     /// Numbers and tokens hold for one boot.
     boot: String,
     groups: Groups,
-}
-
-/// The file has all of `text` or stays as it was.
-fn replace(file: &std::path::Path, text: &[u8]) -> Result<()> {
-    let dir = file.parent().context("no state directory")?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(text)?;
-    tmp.persist(file)?;
-    Ok(())
 }
 
 fn boot() -> Result<String> {
@@ -152,7 +141,10 @@ impl RunLock {
             env: env.clone(),
         })
     }
+}
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+impl RunLock {
     fn kept(&self) -> PathBuf {
         self.path.with_extension("groups")
     }
@@ -184,9 +176,80 @@ impl RunLock {
             boot: boot()?,
             groups: groups.clone(),
         };
-        replace(&file, &serde_json::to_vec(&kept)?)
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(file.parent().context("no state directory")?)?;
+        tmp.write_all(&serde_json::to_vec(&kept)?)?;
+        tmp.persist(file)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl RunLock {
+    fn record(&self) -> PathBuf {
+        self.path.with_extension("slice")
     }
 
+    /// Take the lock, ending what is left of an earlier run. `in-use`, with the reason below
+    /// it, where a process survives or that cannot be told: nothing may read or commit the
+    /// tree then.
+    pub async fn settle(&self) -> Result<Idle> {
+        let mut file = crate::turn::open_lock(&self.path)?;
+        self.end(&file).await.context("in-use")?;
+        // Before the next launch, whose cap writes its own.
+        match std::fs::remove_file(self.record()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        file.set_len(0)?;
+        file.rewind()?;
+        Ok(Idle(file, self.path.clone()))
+    }
+
+    /// The slice of an earlier run, while a process is in it or cap can still start one.
+    fn left(&self, file: &File) -> Result<Option<slice::Slice>> {
+        // Cap has the lock until it ends, and starts nothing after that. So this look comes
+        // first: a slice that is empty then stays empty.
+        let ended = taken(file)?;
+        let root = self.env.get(std::ffi::OsStr::new(CGROUPS_ENV));
+        let root = root.map_or_else(|| "/sys/fs/cgroup".into(), PathBuf::from);
+        let slice = slice::Slice::read(&self.record(), root)?;
+        Ok((slice.populated()? || !ended).then_some(slice))
+    }
+
+    async fn end(&self, file: &File) -> Result<()> {
+        for (kill, wait) in [(false, RUN_GRACE), (true, RUN_KILL_WAIT)] {
+            if self.left(file)?.is_none() {
+                return Ok(());
+            }
+            let limits = Limits::read(&self.env);
+            let shown = limits.shown(&wait);
+            tracing::warn!(kill, "ending a run that outlived its role; {shown}");
+            let poll = Duration::from_millis(limits.count(&RUN_POLL_MS));
+            let until = Instant::now() + limits.get(&wait);
+            let mut sent = false;
+            while let Some(slice) = self.left(file)? {
+                // What the run starts to clean up after TERM may finish.
+                if kill || !sent {
+                    sent = slice.populated()?;
+                    slice.signal(kill)?;
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                sleep(poll).await;
+            }
+        }
+        match self.left(file)? {
+            Some(slice) if slice.populated()? => bail!("a process of an earlier run survives"),
+            Some(_) => bail!("the cap of an earlier run has not ended"),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl RunLock {
     /// Take the lock, ending what is left of an earlier run. `in-use` where a process
     /// survives or cannot be found: nothing may read or commit the tree then.
     pub async fn settle(&self) -> Result<Idle> {
@@ -203,13 +266,7 @@ impl RunLock {
         let mut groups = self.load()?;
         let mut saved = groups.clone();
         let mut marker = String::new();
-        (&file).take(64).read_to_string(&mut marker)?;
-        #[cfg(target_os = "linux")]
-        let marker = if marker.is_empty() {
-            marker
-        } else {
-            snapshot::read(&self.path, &marker)?
-        };
+        std::io::Read::read_to_string(&mut std::io::Read::take(&file, 64), &mut marker)?;
         let run = (!marker.is_empty()).then_some(marker.as_str());
         // The processes left that may be signalled, or none once this role has the lock. A
         // lock that is held with no holder found is never taken for free.
@@ -276,31 +333,30 @@ impl RunLock {
             bail!("in-use");
         }
         self.keep(&Groups::default())?;
-        // While the ID is present a retry still needs the snapshot to exclude
-        // older processes. An empty lock makes a leftover snapshot harmless.
         file.set_len(0)?;
-        #[cfg(target_os = "linux")]
-        snapshot::clear(&self.path)?;
         file.rewind()?;
         Ok(Idle(file, self.path.clone()))
     }
 }
 
 impl Idle {
+    /// Where cap has to write the slice of the run before it starts the command. Cap takes no
+    /// link on the way.
+    #[cfg(target_os = "linux")]
+    pub fn slice_record(&self) -> Result<PathBuf> {
+        let dir = self.1.parent().context("no state directory")?;
+        let name = self.1.with_extension("slice");
+        Ok(dir
+            .canonicalize()?
+            .join(name.file_name().context("no name")?))
+    }
+
     /// Hand the lock to the command's process. Drop `cmd` once it is spawned: until then
     /// this role holds the lock too.
-    pub fn give(self, cmd: &mut tokio::process::Command) -> Result<Given> {
+    pub fn give(self, cmd: &mut tokio::process::Command) -> Result<()> {
+        #[cfg_attr(target_os = "linux", allow(unused_variables))]
         let Self(mut file, path) = self;
         let run = uuid::Uuid::new_v4().simple().to_string();
-        #[cfg(target_os = "linux")]
-        {
-            let mut since = crate::turn::open_lock(&path.with_extension("since"))?;
-            since.set_len(0)?;
-            since.write_all(snapshot::encode(&run)?.as_bytes())?;
-            let mark = mark::of(&run).context("no mark for the run")?;
-            // SAFETY: the hook only sets a limit of the new process.
-            unsafe { cmd.pre_exec(mark::set(mark)?) };
-        }
         #[cfg(target_os = "macos")]
         registration::prepare(&path, cmd)?;
         file.write_all(run.as_bytes())?;
@@ -315,73 +371,7 @@ impl Idle {
                 Ok(())
             });
         }
-        Ok(Given { path })
-    }
-}
-
-impl Given {
-    /// Wait until the adaptor runs below `cap`, and record the processes of the run. Only
-    /// then may the adaptor get its prompt: a recovery knows it from there on, also where
-    /// the role and cap are gone, and before it nothing has a task to write for. False
-    /// where cap `ended` first.
-    #[cfg(target_os = "linux")]
-    pub async fn recorded(
-        &self,
-        cap: i32,
-        adaptor: &str,
-        poll: Duration,
-        ended: &std::cell::Cell<bool>,
-    ) -> Result<bool> {
-        /// Looks that may fail in a row.
-        const TRIES: u32 = 20;
-        let mut failed = 0;
-        let mut wait = poll;
-        while !ended.get() {
-            match self.look(cap, adaptor) {
-                Ok(true) => return Ok(true),
-                Ok(false) => failed = 0,
-                Err(e) if failed >= TRIES => {
-                    return Err(e.context("the processes of the run are not recorded"));
-                }
-                Err(_) => failed += 1,
-            }
-            // Cap can wait for memory for minutes before it starts the adaptor.
-            sleep(wait).await;
-            wait = (wait * 2).min(poll.max(Duration::from_secs(1)));
-        }
-        Ok(false)
-    }
-
-    /// Whether the adaptor is there and recorded.
-    #[cfg(target_os = "linux")]
-    fn look(&self, cap: i32, adaptor: &str) -> Result<bool> {
-        let read = |path: &std::path::Path| std::fs::read(path);
-        Ok(match ties::adaptor(cap, adaptor, &read)? {
-            Some(proc) => self.record()?.contains_key(&proc),
-            None => false,
-        })
-    }
-
-    /// Record which processes the run has now.
-    #[cfg(target_os = "linux")]
-    fn record(&self) -> Result<Found> {
-        let file = crate::turn::open_lock(&self.path)?;
-        let mut run = String::new();
-        (&file).take(64).read_to_string(&mut run)?;
-        let run = snapshot::read(&self.path, &run)?;
-        imp::members(&self.path, &file, Some(&run), &mut Groups::default())
-    }
-
-    /// Cap records its groups itself (`registration.rs`).
-    #[cfg(not(target_os = "linux"))]
-    pub async fn recorded(
-        &self,
-        _cap: i32,
-        _adaptor: &str,
-        _poll: Duration,
-        _ended: &std::cell::Cell<bool>,
-    ) -> Result<bool> {
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -390,209 +380,6 @@ fn taken(file: &File) -> Result<bool> {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
         Err(TryLockError::Error(e)) => Err(e.into()),
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod imp {
-    //! `/proc` and pidfds.
-    use super::{Found, Groups, Proc, RUN_ENV, mark, snapshot, ties};
-    use anyhow::Result;
-    use hgl_ai_kit::adaptor::proc::started;
-    use std::{
-        fs::File,
-        os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
-        path::Path,
-    };
-
-    /// A descriptor of one process. A later one with its number is never reached by it.
-    pub struct Bound(OwnedFd);
-
-    impl Bound {
-        /// Whether the process got the signal.
-        pub fn signal(&self, signal: libc::c_int) -> bool {
-            self.send(signal).is_ok()
-        }
-
-        /// Whether the process is gone. One that may not be signalled is there.
-        pub fn gone(&self) -> bool {
-            self.send(0)
-                .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
-        }
-
-        /// A pidfd becomes readable on exit, including before the parent reaps
-        /// the zombie. Signal zero alone can still succeed in that interval.
-        pub(super) fn exited(&self) -> bool {
-            self.exit_notification(0)
-        }
-
-        pub(super) fn exit_notification(&self, timeout_ms: i32) -> bool {
-            let mut fd = libc::pollfd {
-                fd: self.0.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: fd is one initialized pollfd, borrowed for this call.
-            let n = unsafe { libc::poll(&mut fd, 1, timeout_ms) };
-            n == 1 && fd.revents & (libc::POLLIN | libc::POLLHUP) != 0
-        }
-
-        fn send(&self, signal: libc::c_int) -> std::io::Result<()> {
-            let info = std::ptr::null::<libc::siginfo_t>();
-            // SAFETY: pidfd_send_signal(2) with a null siginfo only sends the signal.
-            let sent = unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    self.0.as_raw_fd(),
-                    signal,
-                    info,
-                    0,
-                )
-            };
-            if sent == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        }
-    }
-
-    /// Bind to the process that has the number now, if there is one.
-    pub fn bind(pid: i32) -> Result<Option<Bound>> {
-        // SAFETY: pidfd_open(2) takes a number and flags, and returns a new descriptor.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            let e = std::io::Error::last_os_error();
-            return match e.raw_os_error() {
-                // Gone, or the number is a thread's now.
-                Some(libc::ESRCH | libc::EINVAL) => Ok(None),
-                // Never "no process of the run".
-                _ => Err(e.into()),
-            };
-        }
-        // SAFETY: the descriptor is new and owned here.
-        Ok(Some(Bound(unsafe {
-            OwnedFd::from_raw_fd(fd as libc::c_int)
-        })))
-    }
-
-    /// The live processes of the run, never this one: those that hold the lock's file, those
-    /// that carry the run's name or mark, and those that are tied to a known one.
-    pub fn members(
-        path: &Path,
-        file: &File,
-        run: Option<&str>,
-        _groups: &mut Groups,
-    ) -> Result<Found> {
-        scan(path, file, run, started, |path| std::fs::read(path))
-    }
-
-    pub(super) fn scan(
-        path: &Path,
-        file: &File,
-        run: Option<&str>,
-        started: impl Fn(i32) -> Option<u64>,
-        read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
-    ) -> Result<Found> {
-        use std::os::unix::fs::MetadataExt as _;
-        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
-        let lock = id(file.metadata()?);
-        let (run_id, since) = match run {
-            Some(marker) => {
-                let (id, since) = snapshot::decode(marker)?;
-                ((!id.is_empty()).then_some(id), since)
-            }
-            None => (None, None),
-        };
-        let known = run_id.map(|id| ties::Known::load(path, id)).transpose()?;
-        let mark = run_id.and_then(mark::of);
-        let name = run_id.map(|id| format!("{RUN_ENV}={id}").into_bytes());
-        let me = std::process::id() as i32;
-        // SAFETY: geteuid only returns the effective user ID.
-        let uid = unsafe { libc::geteuid() };
-        let mut found = Found::new();
-        let mut rest = Vec::new();
-        for entry in std::fs::read_dir("/proc")? {
-            let entry = entry?;
-            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
-                continue;
-            };
-            if pid == me {
-                continue;
-            }
-            // Bound before anything is read of it.
-            let Some(bound) = bind(pid)? else {
-                continue;
-            };
-            // The run belongs to this account.
-            let foreign = || entry.metadata().is_ok_and(|m| m.uid() != uid);
-            let Some(token) = started(pid) else {
-                if bound.exited() || foreign() {
-                    continue;
-                }
-                anyhow::bail!("in-use");
-            };
-            let proc = Proc { pid, token };
-            let holds = std::fs::read_dir(entry.path().join("fd")).is_ok_and(|fds| {
-                fds.flatten()
-                    .any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| id(m) == lock))
-            });
-            if !holds && !known.as_ref().is_some_and(|known| known.has(&proc)) {
-                let Some(name) = &name else { continue };
-                let refused = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
-                let older = || {
-                    let since = since.as_ref();
-                    since.is_some_and(|s| snapshot::older(s, pid, token))
-                };
-                // Any process may read the limits. So a failure is one of this look, which
-                // then proves nothing.
-                let marked = match mark.map(|_| read(&entry.path().join("limits"))) {
-                    None => false,
-                    Some(Ok(limits)) => mark.is_some_and(|mark| mark::has(&limits, mark)),
-                    Some(Err(e)) => {
-                        if older() || bound.exited() || (refused(&e) && foreign()) {
-                            continue;
-                        }
-                        return Err(anyhow::Error::new(e).context("in-use"));
-                    }
-                };
-                if !marked {
-                    // A refusal is about that process, and routine. It is no evidence, and
-                    // neither is an environment without the name: only a tie tells then.
-                    let failed = match read(&entry.path().join("environ")) {
-                        Ok(env) if env.split(|b| *b == 0).any(|v| v == name) => {
-                            if !bound.gone() {
-                                found.insert(proc, bound);
-                            }
-                            continue;
-                        }
-                        Ok(_) => None,
-                        Err(e) => Some(e).filter(|e| !refused(e)),
-                    };
-                    if older() || bound.exited() || (failed.is_none() && foreign()) {
-                        continue;
-                    }
-                    if let Some(e) = failed {
-                        return Err(anyhow::Error::new(e).context("in-use"));
-                    }
-                    rest.push((proc, bound));
-                    continue;
-                }
-            }
-            // Still there after the reads, so they were of the process that is bound. One that
-            // no signal can reach counts too: the run is not gone then. One that has ended
-            // and is not collected yet can be a known one, and writes no more.
-            if !bound.gone() && !bound.exited() {
-                found.insert(proc, bound);
-            }
-        }
-        if let Some(known) = known {
-            let members: Vec<Proc> = found.keys().copied().collect();
-            let tied = known.extend(path, members.into_iter(), rest, &read)?;
-            let live = |(_, bound): &(Proc, Bound)| !bound.gone() && !bound.exited();
-            found.extend(tied.into_iter().filter(live));
-        }
-        Ok(found)
     }
 }
 
@@ -879,50 +666,6 @@ mod left {
         let found = groups.proven(|_| Ok(both.take().unwrap())).unwrap();
         assert_eq!(found, [p(11, 6)]);
         assert_eq!(groups.0[&10], BTreeSet::from([p(11, 6)]));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_process_that_may_not_be_signalled_is_not_gone() {
-        // The first process is another user's, unless root runs this.
-        let first = imp::bind(1).unwrap().unwrap();
-        assert!(!first.gone());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test(start_paused = true)]
-    async fn interrupted_snapshot_cleanup_leaves_no_run_to_scan_again() {
-        use std::fs;
-        let dir = tempfile::tempdir().unwrap();
-        let env = [("XDG_STATE_HOME".into(), dir.path().into())].into();
-        let runs = RunLock::new(&env, "host-a=demo=12").unwrap();
-        let since = runs.path.with_extension("since");
-        let saved = dir.path().join("saved");
-        let record = format!("run:{}:[42,[7]]", boot().unwrap());
-        fs::write(&runs.path, "run").unwrap();
-        fs::write(&since, &record).unwrap();
-
-        // Interrupt cleanup at remove_file, after the scan read the snapshot.
-        let result = runs
-            .settle_with(|_, _, marker, _| {
-                assert_eq!(marker, Some(record.as_str()));
-                if !saved.exists() {
-                    fs::rename(&since, &saved)?;
-                    fs::create_dir(&since)?;
-                }
-                Ok(Found::new())
-            })
-            .await;
-        assert!(result.is_err());
-        assert!(fs::read(&runs.path).unwrap().is_empty());
-
-        // Recreate the state a killed role leaves between truncate and unlink.
-        fs::remove_dir(&since).unwrap();
-        fs::rename(&saved, &since).unwrap();
-        runs.settle_with(|_, _, _, _| panic!("rescanned a completed run"))
-            .await
-            .unwrap();
-        assert!(!since.exists());
     }
 
     #[test]

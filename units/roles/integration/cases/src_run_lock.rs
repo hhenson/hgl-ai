@@ -42,6 +42,7 @@ mod tests {
         runs.settle().await.unwrap();
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_signal_reaches_the_process_that_was_bound_or_none() {
         let mut child = std::process::Command::new("cat")
@@ -55,36 +56,29 @@ mod tests {
         child.wait().unwrap();
         // The number is free for another one.
         assert!(!bound.signal(libc::SIGWINCH));
-        #[cfg(target_os = "linux")]
-        assert!(bound.gone());
     }
 
+    #[cfg(not(target_os = "linux"))]
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    #[cfg(not(target_os = "linux"))]
     use tokio::process::{Child, ChildStdin, ChildStdout};
 
+    #[cfg(not(target_os = "linux"))]
     struct Writer {
-        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-        given: Given,
         holder: Child,
         input: ChildStdin,
         output: BufReader<ChildStdout>,
         pid: i32,
-        #[cfg(target_os = "linux")]
-        bound: imp::Bound,
     }
 
+    #[cfg(not(target_os = "linux"))]
     impl Writer {
         async fn start(runs: &RunLock) -> Self {
-            Self::start_as(runs, "cat").await
-        }
-
-        /// `cat` is the shell's words that become the writer.
-        async fn start_as(runs: &RunLock, cat: &str) -> Self {
             let idle = runs.settle().await.unwrap();
             let fd = idle.0.as_raw_fd();
             // Give the background cat a pipe even in a non-interactive shell.
             let input = if fd == 9 { 8 } else { 9 };
-            let child = format!("trap '' TERM; exec {fd}>&-; exec {cat}");
+            let child = format!("trap '' TERM; exec {fd}>&-; exec cat");
             let script = format!("exec {input}<&0; ({child}) <&{input} & echo $!; wait");
             let mut cmd = tokio::process::Command::new("bash");
             cmd.args(["-c", &script])
@@ -92,22 +86,18 @@ mod tests {
                 .stdout(std::process::Stdio::piped())
                 .process_group(0)
                 .kill_on_drop(true);
-            let given = idle.give(&mut cmd).unwrap();
+            idle.give(&mut cmd).unwrap();
             let mut holder = cmd.spawn().unwrap();
             drop(cmd);
             let input = holder.stdin.take().unwrap();
             let mut output = BufReader::new(holder.stdout.take().unwrap());
             let mut line = String::new();
             output.read_line(&mut line).await.unwrap();
-            let pid = line.trim().parse().unwrap();
             let mut writer = Self {
-                given,
                 holder,
                 input,
                 output,
-                pid,
-                #[cfg(target_os = "linux")]
-                bound: imp::bind(pid).unwrap().unwrap(),
+                pid: line.trim().parse().unwrap(),
             };
             // Only cat, after closing the lock and completing exec, can answer.
             writer.echo().await;
@@ -128,14 +118,12 @@ mod tests {
         }
 
         async fn eof(&mut self) {
-            // Only a guard: without it a writer that survives would hang the read.
-            #[cfg(target_os = "linux")]
-            assert!(self.bound.exit_notification(30_000), "the writer survives");
             assert_eq!(self.output.read(&mut [0]).await.unwrap(), 0);
         }
     }
 
     /// hgl-ai#4880: the holder ends at TERM, and its child neither ends nor has the lock.
+    #[cfg(not(target_os = "linux"))]
     #[tokio::test(start_paused = true)]
     async fn a_child_that_closed_the_lock_is_ended_after_its_holder() {
         if !alone("a_child_that_closed_the_lock_is_ended_after_its_holder") {
@@ -281,296 +269,181 @@ mod tests {
         runs.settle().await.unwrap();
     }
 
+    /// The lock of a run whose slice is the directory that comes with it. No kernel fills it:
+    /// the case says what is in the slice.
     #[cfg(target_os = "linux")]
-    #[tokio::test(start_paused = true)]
-    async fn an_older_unreadable_process_does_not_hold_the_checkout() {
-        if !alone("an_older_unreadable_process_does_not_hold_the_checkout") {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let runs = lock(&dir);
-        let mut old = tokio::process::Command::new("cat")
+    fn recorded(dir: &tempfile::TempDir) -> (RunLock, PathBuf) {
+        let root = dir.path().join("cgroup");
+        let env = [
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+            (CGROUPS_ENV.into(), root.clone().into()),
+        ];
+        let runs = RunLock::new(&env.into(), "host-a=demo=12").unwrap();
+        let slice = "app-hgl_ai_cap_1_0_2.slice";
+        let group = root.join(slice);
+        std::fs::create_dir_all(&group).unwrap();
+        std::fs::write(root.join("cgroup.controllers"), "").unwrap();
+        std::fs::write(group.join("cgroup.kill"), "").unwrap();
+        record(&runs, slice, &format!("/{slice}"));
+        (runs, group)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record(runs: &RunLock, slice: &str, cgroup: &str) {
+        let boot = boot().unwrap();
+        let text = serde_json::json!({"slice":slice,"cgroup":cgroup,"boot_id":boot});
+        std::fs::write(runs.record(), text.to_string()).unwrap();
+        std::fs::write(&runs.path, "previous-run").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cat() -> tokio::process::Child {
+        tokio::process::Command::new("setsid")
+            .args(["env", "-i", "/bin/cat"])
             .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .unwrap();
-        let target = PathBuf::from(format!("/proc/{}/environ", old.id().unwrap()));
-        let mut writer = Writer::start(&runs).await;
-        writer.orphan().await;
-        let denied = std::cell::Cell::new(false);
-        let environ = |path: &std::path::Path| {
-            if path == target {
-                denied.set(true);
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            } else {
-                std::fs::read(path)
-            }
-        };
-        runs.settle_with(|path, file, run, _| {
-            imp::scan(path, file, run, hgl_ai_kit::adaptor::proc::started, environ)
-        })
-        .await
-        .unwrap();
-        assert!(denied.get());
-        writer.eof().await;
-        assert!(old.try_wait().unwrap().is_none());
-        old.kill().await.unwrap();
+            .unwrap()
     }
 
-    /// [`RunLock::settle`] where the kernel refuses the environment of `pid`, and whether it
-    /// was asked for.
-    #[cfg(target_os = "linux")]
-    async fn settle_refused(runs: &RunLock, pid: i32) -> (Result<Idle>, bool) {
-        let target = PathBuf::from(format!("/proc/{pid}/environ"));
-        let denied = std::cell::Cell::new(false);
-        let environ = |path: &std::path::Path| {
-            if path == target {
-                denied.set(true);
-                return Err(std::io::ErrorKind::PermissionDenied.into());
-            }
-            std::fs::read(path)
-        };
-        let started = hgl_ai_kit::adaptor::proc::started;
-        let idle = runs
-            .settle_with(|path, file, run, _| imp::scan(path, file, run, started, environ))
-            .await;
-        (idle, denied.get())
-    }
-
-    /// hgl-ai#6097: it started after the run, so its age does not clear it.
+    /// The process has a session of its own, no lock and no environment.
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
-    async fn a_younger_unreadable_process_does_not_hold_the_checkout() {
-        if !alone("a_younger_unreadable_process_does_not_hold_the_checkout") {
+    async fn a_populated_slice_holds_the_checkout_and_an_emptied_one_frees_it() {
+        use std::os::unix::process::ExitStatusExt as _;
+        if !alone("a_populated_slice_holds_the_checkout_and_an_emptied_one_frees_it") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let runs = lock(&dir);
-        let mut writer = Writer::start(&runs).await;
-        writer.orphan().await;
-        let mut other = tokio::process::Command::new("cat")
-            .stdin(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = other.id().unwrap() as i32;
-        let (idle, denied) = settle_refused(&runs, pid).await;
-        drop(idle.unwrap());
-        assert!(denied);
-        writer.eof().await;
-        // The marker of a role that recorded nothing else.
-        std::fs::write(&runs.path, b"previous-run").unwrap();
-        let (idle, denied) = settle_refused(&runs, pid).await;
-        drop(idle.unwrap());
-        assert!(denied);
-        assert!(other.try_wait().unwrap().is_none());
-        other.kill().await.unwrap();
-    }
-
-    /// The hard realtime limit of this process.
-    #[cfg(target_os = "linux")]
-    fn realtime() -> u64 {
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit only writes the struct.
-        let got = unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut limit) };
-        assert_eq!(got, 0);
-        limit.rlim_max
-    }
-
-    /// A finite limit that this account may set, also where it has one already.
-    #[cfg(target_os = "linux")]
-    fn finite() -> u64 {
-        realtime().min(1000)
-    }
-
-    /// An account with a hard limit gets no mark. The writer is as in the case below.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(start_paused = true)]
-    async fn a_recorded_writer_is_ended_where_there_is_no_room_for_a_mark() {
-        if !alone("a_recorded_writer_is_ended_where_there_is_no_room_for_a_mark") {
-            return;
-        }
-        // This process is alone, so no other case has the limit.
-        let limit = libc::rlimit {
-            rlim_cur: finite(),
-            rlim_max: finite(),
-        };
-        // SAFETY: setrlimit only reads the struct.
-        let set = unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &limit) };
-        assert_eq!(set, 0);
-        let dir = tempfile::tempdir().unwrap();
-        let runs = lock(&dir);
-        let mut writer = Writer::start_as(&runs, r#"setsid env -i "$(command -v cat)""#).await;
-        let limits = std::fs::read(format!("/proc/{}/limits", writer.pid)).unwrap();
-        let run = std::fs::read_to_string(&runs.path).unwrap();
-        assert!(!mark::has(&limits, mark::of(&run).unwrap()));
-        let found = writer.given.record().unwrap();
-        assert!(found.keys().any(|p| p.pid == writer.pid));
-        drop(found);
-        writer.orphan().await;
-        drop(settle_refused(&runs, writer.pid).await.0.unwrap());
-        writer.eof().await;
-    }
-
-    /// What cap launches leads a session of its own, also where it has no slice. Here the
-    /// supervisor is gone before the first look. The writer has no lock, no parent of the
-    /// run, another group and session, and an empty environment, and ignores TERM.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(start_paused = true)]
-    async fn a_writer_that_only_its_mark_ties_to_the_run_is_ended() {
-        if !alone("a_writer_that_only_its_mark_ties_to_the_run_is_ended") {
-            return;
-        }
-        if realtime() != libc::RLIM_INFINITY {
-            // The case above has what holds for such an account.
-            eprintln!("not run: this account has a hard RLIMIT_RTTIME, so a run gets no mark");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let runs = lock(&dir);
-        for refused in [true, false] {
-            let cat = r#"setsid env -i "$(command -v cat)""#;
-            let mut writer = Writer::start_as(&runs, cat).await;
-            // SAFETY: getsid reads no memory.
-            assert_eq!(unsafe { libc::getsid(writer.pid) }, writer.pid);
-            let environ = std::fs::read(format!("/proc/{}/environ", writer.pid));
-            assert!(environ.unwrap().is_empty());
-            writer.orphan().await;
-            let idle = if refused {
-                settle_refused(&runs, writer.pid).await.0
-            } else {
-                runs.settle().await
-            };
-            drop(idle.unwrap());
-            writer.eof().await;
-        }
-    }
-
-    /// It has no lock, no name, no mark, and a group and session of its own. It is known
-    /// from a look while the supervisor was its parent: the role's during the run, or the
-    /// first one of the recovery, whose TERM ends that parent and which the writer ignores.
-    #[cfg(target_os = "linux")]
-    #[tokio::test(start_paused = true)]
-    async fn a_writer_that_lost_its_mark_is_still_known() {
-        if !alone("a_writer_that_lost_its_mark_is_still_known") {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let runs = lock(&dir);
-        let known = runs.path.with_extension("known");
-        for during in [true, false] {
-            let max = finite();
-            let cat = format!(r#"setsid prlimit --rttime={max}:{max} env -i "$(command -v cat)""#);
-            let mut writer = Writer::start_as(&runs, &cat).await;
-            let limits = std::fs::read(format!("/proc/{}/limits", writer.pid)).unwrap();
-            assert!(!mark::has(
-                &limits,
-                mark::of(&std::fs::read_to_string(&runs.path).unwrap()).unwrap()
-            ));
-            assert!(!known.exists());
-            if during {
-                writer.given.record().unwrap();
-                assert!(known.exists());
-                writer.orphan().await;
-            }
-            drop(settle_refused(&runs, writer.pid).await.0.unwrap());
-            writer.eof().await;
-            assert!(!known.exists());
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test(start_paused = true)]
-    async fn an_unreadable_live_writer_keeps_the_run_id() {
-        if !alone("an_unreadable_live_writer_keeps_the_run_id") {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let runs = lock(&dir);
-        let mut writer = Writer::start(&runs).await;
-        writer.orphan().await;
-        let pid = writer.pid;
-        let bound = imp::bind(pid).unwrap().unwrap();
-        let marker = std::fs::read(&runs.path).unwrap();
-        assert_eq!(marker.len(), 32, "bridge reads the plain run ID");
-        let since = runs.path.with_extension("since");
-        let before = std::fs::read(&since).unwrap();
-        assert!(before.starts_with(&marker));
-        let of_writer = |file: &str| PathBuf::from(format!("/proc/{pid}/{file}"));
-        for fail in ["stat", "limits", "environ"] {
-            let failed = std::cell::Cell::new(false);
-            let started = |p| {
-                if fail == "stat" && p == pid {
-                    failed.set(true);
-                    // The kit returns None for EMFILE as well as a vanished pid.
-                    None
-                } else {
-                    hgl_ai_kit::adaptor::proc::started(p)
-                }
-            };
-            let read = |path: &std::path::Path| {
-                if path == of_writer(fail) {
-                    failed.set(true);
-                    Err(std::io::Error::from_raw_os_error(libc::EMFILE))
-                } else if fail == "environ" && path == of_writer("limits") {
-                    // As of a run that an older role launched without a mark.
-                    Ok(Vec::new())
-                } else {
-                    std::fs::read(path)
-                }
-            };
-            let result = runs
-                .settle_with(|path, file, run, _| imp::scan(path, file, run, started, read))
-                .await;
-            assert!(failed.get());
-            assert_eq!(std::fs::read(&since).unwrap(), before);
-            assert_eq!(result.err().unwrap().to_string(), "in-use");
-            assert_eq!(std::fs::read(&runs.path).unwrap(), marker);
-            writer.echo().await;
-        }
+        let (runs, group) = recorded(&dir);
+        let (mut inside, mut outside) = (cat(), cat());
+        let events = group.join("cgroup.events");
+        std::fs::write(&events, "populated 1\n").unwrap();
+        // A scope is a group below the slice.
+        let scope = group.join("run-1.scope");
+        std::fs::create_dir(&scope).unwrap();
+        let pid = inside.id().unwrap();
+        std::fs::write(scope.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+        let held = runs.settle().await.err().unwrap();
+        assert_eq!(held.to_string(), "in-use");
+        assert!(format!("{held:#}").contains("survives"), "{held:#}");
+        let ended = inside.wait().await.unwrap();
+        assert_eq!(ended.signal(), Some(libc::SIGTERM));
+        let killed = std::fs::read_to_string(group.join("cgroup.kill")).unwrap();
+        assert!(killed.starts_with('1'));
+        assert!(runs.record().exists(), "the next try needs it");
+        std::fs::write(&events, "populated 0\n").unwrap();
         runs.settle().await.unwrap();
-        // The kernel can release the environment before notifying pidfds.
-        // The timeout only guards against a hang waiting for that notification.
-        assert!(bound.exit_notification(30_000));
-        writer.eof().await;
+        assert!(!runs.record().exists());
         assert!(std::fs::read(&runs.path).unwrap().is_empty());
-        assert!(!since.exists());
+        // What is in no slice of the run is nothing to it.
+        assert!(outside.try_wait().unwrap().is_none());
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
-    async fn a_process_reaped_between_bind_and_stat_is_gone() {
-        if !alone("a_process_reaped_between_bind_and_stat_is_gone") {
+    async fn a_slice_that_cannot_be_read_holds_its_checkout_and_says_why() {
+        if !alone("a_slice_that_cannot_be_read_holds_its_checkout_and_says_why") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let runs = lock(&dir);
-        std::fs::write(&runs.path, b"previous-run").unwrap();
-        let child = std::process::Command::new("cat")
-            .env(RUN_ENV, "previous-run")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
+        let (runs, group) = recorded(&dir);
+        std::fs::create_dir(group.join("cgroup.events")).unwrap();
+        let held = runs.settle().await.err().unwrap();
+        assert_eq!(held.to_string(), "in-use");
+        assert!(format!("{held:#}").contains("control group"), "{held:#}");
+        assert!(runs.record().exists());
+        let killed = std::fs::read(group.join("cgroup.kill")).unwrap();
+        assert!(killed.is_empty(), "it was signalled");
+        // Another run is not held by it.
+        let env = [("XDG_STATE_HOME".into(), dir.path().into())].into();
+        let other = RunLock::new(&env, "host-a=demo=13").unwrap();
+        other.settle().await.unwrap();
+    }
+
+    /// While cap lives, its command can still start in the slice.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_slice_is_free_only_once_cap_has_ended() {
+        if !alone("an_empty_slice_is_free_only_once_cap_has_ended") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, group) = recorded(&dir);
+        std::fs::write(group.join("cgroup.events"), "populated 0\n").unwrap();
+        let cap = crate::turn::open_lock(&runs.path).unwrap();
+        assert!(taken(&cap).unwrap());
+        let held = runs.settle().await.err().unwrap();
+        assert_eq!(held.to_string(), "in-use");
+        assert!(format!("{held:#}").contains("the cap"), "{held:#}");
+        drop(cap);
+        runs.settle().await.unwrap();
+    }
+
+    /// The same with the kernel's own groups, where the user's systemd can be reached.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_hidden_child_in_a_real_slice_is_found_and_ended() {
+        use std::process::{Command, Stdio};
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
+        if !alone("a_hidden_child_in_a_real_slice_is_found_and_ended") {
+            return;
+        }
+        let quiet = ["--user", "--scope", "--quiet", "--collect"];
+        let scope = Command::new("systemd-run")
+            .args(quiet)
+            .args(["--", "true"])
+            .output();
+        if !scope.is_ok_and(|out| out.status.success()) {
+            eprintln!("skipped: systemd-run --user --scope is not available here");
+            return;
+        }
+        let show = ["--user", "show", "--property=ControlGroup", "--value"];
+        let app = Command::new("systemctl")
+            .args(show)
+            .arg("app.slice")
+            .output()
             .unwrap();
-        let pid = child.id() as i32;
-        let child = std::cell::RefCell::new(Some(child));
-        let started = |p| {
-            if p == pid {
-                let mut cat = child.borrow_mut().take().unwrap();
-                cat.kill().unwrap();
-                cat.wait().unwrap();
-                None
-            } else {
-                hgl_ai_kit::adaptor::proc::started(p)
-            }
-        };
-        runs.settle_with(|path, file, run, _| {
-            imp::scan(path, file, run, started, |path| std::fs::read(path))
-        })
-        .await
-        .unwrap();
-        assert!(child.borrow().is_none());
+        let app = String::from_utf8(app.stdout).unwrap();
+        let slice = format!("app-hgl_ai_cap_test{}.slice", uuid::Uuid::new_v4().simple());
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let idle = runs.settle().await.unwrap();
+        // It closes the lock and ignores TERM. Its end closes the pipe.
+        let fd = idle.0.as_raw_fd();
+        let input = if fd == 9 { 8 } else { 9 };
+        let hidden = format!("trap \"\" TERM; exec {fd}>&-; echo ready; read -r _");
+        let mut cmd = tokio::process::Command::new("systemd-run");
+        cmd.args(quiet)
+            .arg(format!("--slice={slice}"))
+            .args(["--", "bash", "-c"])
+            .arg(format!(
+                "exec {input}<&0; setsid env -i /bin/bash -c '{hidden}' <&{input} & read -r _"
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        idle.give(&mut cmd).unwrap();
+        record(&runs, &slice, &format!("{}/{slice}", app.trim()));
+        let mut holder = cmd.spawn().unwrap();
+        drop(cmd);
+        // Open until the end, so nothing ends with its input.
+        let _input = holder.stdin.take();
+        let mut output = BufReader::new(holder.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "ready\n");
+        holder.kill().await.unwrap();
+        let file = crate::turn::open_lock(&runs.path).unwrap();
+        let left = runs.left(&file).unwrap().expect("the slice is populated");
+        assert!(left.populated().unwrap() && taken(&file).unwrap());
+        drop(file);
+        left.signal(true).unwrap();
+        assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+        runs.settle().await.unwrap();
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", &slice])
+            .output();
     }
 }

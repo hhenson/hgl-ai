@@ -169,6 +169,8 @@ impl Fixture {
         let cap = player("cap", "cmd.cap.run.v2", "passed.json");
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
         fs::create_dir(root.join("bin")).unwrap();
+        fs::create_dir(root.join("cgroup")).unwrap();
+        fs::write(root.join("cgroup/cgroup.controllers"), "").unwrap();
         std::os::unix::fs::symlink(program(), root.join("bin/roles")).unwrap();
         script(
             &root.join("bin/hgl-ai"),
@@ -224,17 +226,34 @@ cap)
         sed -e 's/"status":0/"status":1/;s/"command_status":0/"command_status":1/;s/"started":true/"started":false/' -f not-started cap-record >&2
         exit 1
     fi
-    while [ "$1" != -- ]; do shift; done
+    record=
+    while [ "$1" != -- ]; do
+        if [ "$1" = --slice-record ]; then record=$2; fi
+        shift
+    done
     shift
     code=0
-    if [ -p role-killed ]; then
-        kill -9 "$PPID"
-        # Nobody reads what they say.
-        "$@" >/dev/null 2>&1 || code=$?
-        echo "$code" >role-killed
-        exit "$code"
+    if [ -n "$record" ]; then
+        # Play the slice of the run: the group of its command, which no kernel fills.
+        slice=app-hgl_ai_cap_$$_0_1.slice
+        group=cgroup/$slice
+        mkdir -p "$group"
+        echo "populated 1" >"$group/cgroup.events"
+        : >"$group/cgroup.kill"
+        printf '{"slice":"%s","cgroup":"/%s","boot_id":"%s"}\n' "$slice" "$slice" \
+            "$(cat /proc/sys/kernel/random/boot_id)" >"$record"
+        if [ -f supervisors-die ]; then
+            # The command goes on alone, and says itself when the slice is empty.
+            rm supervisors-die
+            kill -9 "$PPID"
+            HIDDEN=$group "$@" &
+            kill -9 $$
+        fi
+        sh -c 'echo $$ >"$1/cgroup.procs"; shift; exec "$@"' sh "$group" "$@" || code=$?
+        echo "populated 0" >"$group/cgroup.events"
+    else
+        "$@" || code=$?
     fi
-    "$@" || code=$?
     if [ -f cap-reply ]; then
         cat cap-reply >&2
         exit "$code"
@@ -303,6 +322,7 @@ hgl-ai note send --kind ready --headline Sooner. --to controller --body done --j
         cmd.args(["roles", "turn", "--request", "request", "--json"])
             .current_dir(&self.root)
             .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("HGL_AI_CGROUPS", self.root.join("cgroup"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HGL_AI_HUB_CREDENTIAL", "must-not-be-inherited")
@@ -750,11 +770,12 @@ impl Fixture {
             self.fifo(name);
         }
         self.adaptor(
-            r#"trap 'echo last >>"$9/file"; echo ended >run-ended; exit 1' TERM
+            r#"trap 'kill "$!" || :; echo last >>"$9/file"; echo ended >run-ended; exit 1' TERM
 # Its role's pipes are gone: a word on stderr would kill the shell before its trap.
 exec 2>/dev/null
+cat never &
 echo up >started
-cat never || :"#,
+wait"#,
         );
         let mut role = role
             .stdin(Stdio::null())
@@ -797,94 +818,52 @@ fn a_run_that_outlived_its_role_ends_before_its_work_is_committed() {
     }
 }
 
-/// The command with a hard limit of its own, so its run gets no mark.
-#[cfg(target_os = "linux")]
-fn limited(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit only writes the struct.
-    let got = unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut limit) };
-    assert_eq!(got, 0);
-    // No account may raise the one that it has.
-    limit.rlim_max = limit.rlim_max.min(1_000);
-    limit.rlim_cur = limit.rlim_max;
-    // SAFETY: setrlimit only reads the struct.
-    unsafe {
-        cmd.pre_exec(move || match libc::setrlimit(libc::RLIMIT_RTTIME, &limit) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        })
-    };
-}
-
-#[cfg(target_os = "linux")]
-impl Fixture {
-    /// The adaptor with these words in place of its `cat`.
-    fn read_prompt_by(&self, words: &str) {
-        let adaptor = self.root.join("bin/seat-claude");
-        let text = fs::read_to_string(&adaptor).unwrap();
-        let other = text.replace("\ncat >prompt\n", &format!("\n{words}\n"));
-        assert_ne!(other, text);
-        script(&adaptor, other.trim_start_matches("#!/bin/sh\nset -eu\n"));
-    }
-}
-
-/// The adaptor is in the record of the run at the first byte of its prompt, so before a
-/// model can write. Without a hard limit of its own the run also has a mark.
+/// The role and cap die before the adaptor says anything. What it leaves has a session of its
+/// own, no lock, no environment and no parent of the run.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_adaptor_is_recorded_before_it_has_its_prompt() {
-    for finite in [false, true] {
-        let f = Fixture::new();
-        f.read_prompt_by(
-            r#"first=$(dd bs=1 count=1 2>/dev/null)
-grep -l "\"$$\":{" state/hgl-ai/roles/*.run.known >recorded || :
-{ printf %s "$first"; cat; } >prompt"#,
-        );
-        let j = assign();
-        let mut role = f.command(&j);
-        if finite {
-            limited(&mut role);
-        }
-        let output = role.output().unwrap();
-        let r = f.checked(&j, &["--request", "request", "--json"], output);
-        assert_eq!(r["outcome"], "clean", "{r}");
-        let recorded = fs::read_to_string(f.root.join("recorded")).unwrap();
-        assert_eq!(recorded.lines().count(), 1, "{recorded}");
-    }
-}
-
-/// The role dies after cap's launch and before the record. The adaptor then gets an error
-/// for its prompt, and no end of it, which would be a whole prompt with nothing in it.
-#[cfg(target_os = "linux")]
-#[test]
-fn an_adaptor_whose_role_died_before_the_record_starts_nothing() {
+fn a_hidden_child_of_a_run_without_supervisors_ends_before_its_work_is_committed() {
     let f = Fixture::new();
-    // As the adaptors do, `dd` ends at the first read that fails. Some `cat` reads on.
-    f.read_prompt_by("dd bs=1 >prompt 2>/dev/null");
-    f.fifo("role-killed");
-    let j = assign();
-    let mut role = f.command(&j);
-    limited(&mut role);
-    let mut role = role
+    for name in ["started", "never"] {
+        f.fifo(name);
+    }
+    fs::write(f.root.join("supervisors-die"), "").unwrap();
+    script(
+        &f.root.join("bin/seat-claude"),
+        r#"if [ "$1" = where ]; then exec location/program "$@"; fi
+exec setsid env -i PATH="$PATH" bash -c '
+trap "kill \$!; echo last >>\"$1/file\"; echo populated 0 >\"$2/cgroup.events\"; exit" TERM
+for fd in /proc/$$/fd/*; do
+    fd=${fd##*/}
+    if [ "$fd" -gt 2 ]; then eval "exec $fd>&-"; fi
+done
+exec </dev/null >/dev/null 2>&1
+echo $$ >"$2/cgroup.procs"
+cat never &
+echo up >started
+wait' bash "$9" "$HIDDEN""#,
+    );
+    let mut j = assign();
+    let mut role = f
+        .command(&j)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    // Cap writes it once the adaptor has ended.
-    let code = fs::read_to_string(f.root.join("role-killed")).unwrap();
+    let up = fs::read_to_string(f.root.join("started")).unwrap();
+    assert_eq!(up, "up\n");
     assert!(!role.wait().unwrap().success());
-    assert_ne!(code, "0\n");
-    // It came as far as its prompt.
-    assert!(f.root.join("actual-binding").exists());
-    assert_eq!(fs::read_to_string(f.root.join("prompt")).unwrap(), "");
-    let changed = f.git.run(&f.src, ["status", "--porcelain"]).unwrap();
-    assert_eq!(changed, "");
-    assert!(f.run.runs().is_empty());
+    f.adaptor("exec run/program \"$@\"");
+    j["owed"] = json!({"turn":"evt-killed"});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["owed_end"]["pushed"], true, "{r}");
+    let owed = r["owed_end"]["head"].as_str().unwrap();
+    let file = f.git.run(&f.src, ["show", &format!("{owed}:file")]);
+    assert_eq!(file.unwrap(), "last\n");
+    assert_eq!(f.run.runs().len(), 1);
 }
 
 #[cfg(target_os = "linux")]

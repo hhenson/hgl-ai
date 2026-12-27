@@ -93,6 +93,10 @@ pub struct Args {
     /// other profiles have them. Alone it selects the seat sandbox, on both systems.
     #[arg(long)]
     terminal: bool,
+    /// Name the run's slice in this file before the command starts, as JSON. The command
+    /// then runs in that slice or not at all. Linux only.
+    #[arg(long, value_name = "PATH", conflicts_with = "dry_run")]
+    slice_record: Option<PathBuf>,
     /// Validate flags, limits, admission, and sandbox plan without running the command.
     #[arg(long)]
     dry_run: bool,
@@ -162,6 +166,11 @@ fn admit(bytes: u64) -> std::io::Result<Admission> {
 }
 
 fn run(args: Args) -> std::io::Result<i32> {
+    if cfg!(not(target_os = "linux")) && args.slice_record.is_some() {
+        return Err(std::io::Error::other(
+            "--slice-record needs Linux: this system has no slices; the command did not run",
+        ));
+    }
     let spec = CapSpec {
         mem_bytes: args.size,
         time: args.time,
@@ -252,7 +261,11 @@ fn run(args: Args) -> std::io::Result<i32> {
     if method == Method::Scope {
         hgl_ai_cap::set_scope_reporter(std::env::current_exe()?)?;
     }
-    hgl_ai_cap::run_command(&spec, method, &cmd, soft, launch.as_ref(), share.as_ref())
+    let (launch, share) = (launch.as_ref(), share.as_ref());
+    match &args.slice_record {
+        Some(record) => hgl_ai_cap::run_recorded(&spec, method, &cmd, soft, launch, share, record),
+        None => hgl_ai_cap::run_command(&spec, method, &cmd, soft, launch, share),
+    }
 }
 
 #[derive(Parser)]
@@ -351,6 +364,11 @@ fn main() -> ExitCode {
         && name == hgl_ai_cap::INNER
     {
         return ExitCode::from(hgl_ai_cap::scope_reporter(command) as u8);
+    }
+    if let [name, command @ ..] = args
+        && name == hgl_ai_cap::INNER_RECORDED
+    {
+        return ExitCode::from(hgl_ai_cap::recorded_scope_reporter(command) as u8);
     }
     if let Some(health_args) = extract_health_args(&raw) {
         let args = match HealthArgs::try_parse_from(health_args) {

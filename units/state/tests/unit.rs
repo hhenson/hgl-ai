@@ -8486,7 +8486,6 @@ async fn a_start_with_no_note_that_repeats_no_close_is_refused() {
         apply(&p, &c, closure, 2).await;
         for (field, value) in [
             ("can_write", json!(true)),
-            ("override", json!("request")),
             ("from_turn", json!("owing")),
             (
                 "note",
@@ -8496,6 +8495,12 @@ async fn a_start_with_no_note_that_repeats_no_close_is_refused() {
             let mut other = again.clone();
             other["body"][field] = value;
             refuse(&p, &c, other, 3, field).await;
+        }
+        if topic {
+            // Only an implementor's turn has an override as its cause.
+            let mut other = again.clone();
+            other["body"]["override"] = json!("request");
+            refuse(&p, &c, other, 3, "override").await;
         }
         // Another seat of the task has no close of its own.
         let other = close_turn(!topic, "landed", "started", 2, true);
@@ -8507,6 +8512,90 @@ async fn a_start_with_no_note_that_repeats_no_close_is_refused() {
         end["body"]["notes"][0]["seq"] = json!(115931);
         refuse(&p, &c, end, 4, "second admission").await;
     }
+}
+
+// The turn of a `ready` override as the bridge states it: no note in either half.
+fn ready_override(phase: &str) -> Value {
+    let mut turn = example("evt.bridge.turn.v3", "ready-override-ended");
+    if phase == "started" {
+        let b = turn["body"].as_object_mut().unwrap();
+        b["phase"] = json!(phase);
+        for field in [
+            "ended_at",
+            "duration_ms",
+            "outcome",
+            "actions",
+            "files_changed",
+        ] {
+            b.remove(field);
+        }
+    }
+    turn
+}
+
+#[tokio::test]
+async fn a_ready_override_starts_and_ends_its_turn_with_no_note() {
+    for restart in [false, true] {
+        let (_, c) = context();
+        let mut p = Projector::default();
+        // The turn runs no model: the binding completes the worker's record.
+        let mut bound = example("evt.bridge.seat.v1", "bound");
+        bound["body"]["host"] = json!("host-a");
+        bound["body"]["seat"]["issue"] = json!(24);
+        bound["body"]["task"]["issue"] = json!(24);
+        bound["body"]["binding"]["host"] = json!("host-a");
+        bound["body"]["binding"]["number"] = json!(1);
+        apply(&p, &c, bound, 1).await;
+        apply(&p, &c, ready_override("started"), 2).await;
+        let seat = get(&c, "seat.worker.impl.demo.24").await;
+        assert_eq!(seat["state"], "busy");
+        assert_eq!(seat["turn"]["started_at"], "20261219T130000Z");
+        if restart {
+            p = Projector::default();
+        }
+        apply(&p, &c, ready_override("ended"), 3).await;
+        let seat = get(&c, "seat.worker.impl.demo.24").await;
+        assert_eq!(seat["state"], "idle");
+        assert!(seat.get("turn").is_none());
+        // Neither half admits anything.
+        assert!(get(&c, "task.demo.24").await.get("last").is_none());
+        let live = picture(&c).await;
+        // A cold projector folds the whole index again.
+        apply(&Projector::default(), &c, ready_override("ended"), 3).await;
+        assert_eq!(picture(&c).await, live);
+    }
+}
+
+#[tokio::test]
+async fn a_start_with_no_note_that_no_ready_override_explains_is_refused() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let start = ready_override("started");
+    let mut bare = start.clone();
+    bare["body"].as_object_mut().unwrap().remove("override");
+    refuse(&p, &c, bare, 1, "no override").await;
+    for (field, value) in [
+        ("can_write", json!(true)),
+        ("family", json!("claude")),
+        ("from_turn", json!("owing")),
+        ("role", json!("reviewer")),
+        (
+            "note",
+            json!({"seq":115931,"kind":"assign","from":"coordinator"}),
+        ),
+        (
+            "notes",
+            json!([{"id":"note-a","seq":115931,"kind":"assign","from":"coordinator"}]),
+        ),
+    ] {
+        let mut other = start.clone();
+        other["body"][field] = value;
+        refuse(&p, &c, other, 1, field).await;
+    }
+    let mut reviewer = start.clone();
+    reviewer["body"]["seat"]["role"] = json!("review");
+    refuse(&p, &c, reviewer, 1, "another worker").await;
+    apply(&p, &c, start, 1).await;
 }
 
 fn park_for(cause: &str) -> Value {
