@@ -100,18 +100,7 @@ impl Trees {
                 {
                     continue;
                 }
-                match format_file(
-                    src,
-                    dir,
-                    git_dir,
-                    path,
-                    &formatter,
-                    &self.git.stop,
-                    rec,
-                    errors,
-                )
-                .await
-                {
+                match format_file(src, dir, git_dir, path, &formatter, &self.git.stop, rec).await {
                     Ok(true) => {
                         changed = true;
                         let name = whole(path);
@@ -243,7 +232,6 @@ pub(super) fn recover(
     dir: &Path,
     git_dir: &Path,
     rec: &mut WorkRecord,
-    errors: &mut String,
 ) -> Result<Option<PathBuf>> {
     let Some(saved) = rec.formatting.clone() else {
         return Ok(None);
@@ -282,7 +270,7 @@ pub(super) fn recover(
     };
     if let Some(at) = &archived {
         report(
-            errors,
+            &mut rec.pending_format_archives,
             &format!(
                 "rustfmt kept the original of {} at {} because its worktree slot could not be restored",
                 whole(&saved.path),
@@ -330,7 +318,6 @@ async fn format_file(
     formatter: &Formatter<'_>,
     stop: &child::Stop,
     rec: &mut WorkRecord,
-    errors: &mut String,
 ) -> anyhow::Result<bool> {
     use anyhow::{Context as _, bail};
     let file = src.join(os_path(path));
@@ -403,7 +390,7 @@ async fn format_file(
     });
     write_work(dir, rec)?;
     if let Err(e) = renameat_with(&parent, &name, &git, ORIGINAL, RenameFlags::NOREPLACE) {
-        let _ = recover(src, dir, git_dir, rec, errors)?;
+        let _ = recover(src, dir, git_dir, rec)?;
         return Err(std::io::Error::from(e).into());
     }
     let backup = git_dir.join(ORIGINAL);
@@ -426,7 +413,7 @@ async fn format_file(
     {
         // Use the bound descriptor here even if its parent no longer has the same path.
         let _ = renameat_with(&git, ORIGINAL, &parent, &name, RenameFlags::NOREPLACE);
-        let _ = recover(src, dir, git_dir, rec, errors)?;
+        let _ = recover(src, dir, git_dir, rec)?;
         bail!("file changed while rustfmt was running");
     }
     let replacement_name = replacement
@@ -440,7 +427,7 @@ async fn format_file(
         &name,
         RenameFlags::NOREPLACE,
     ) {
-        let _ = recover(src, dir, git_dir, rec, errors)?;
+        let _ = recover(src, dir, git_dir, rec)?;
         return Err(std::io::Error::from(e).into());
     }
     let discarded = discard_if_untouched(
@@ -457,7 +444,7 @@ async fn format_file(
         true,
     )?;
     if let Discard::Kept(at) = discarded {
-        let archived = recover(src, dir, git_dir, rec, errors)?;
+        let archived = recover(src, dir, git_dir, rec)?;
         return Err(ChangedOriginal {
             path: whole(path),
             saved: archived.unwrap_or(if at == backup { file } else { at }),

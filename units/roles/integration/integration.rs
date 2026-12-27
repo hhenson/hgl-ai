@@ -2206,13 +2206,33 @@ esac
     });
     fs::write(&work, serde_json::to_vec(&journal).unwrap()).unwrap();
 
+    f.adaptor(
+        r#"git -C "$9" rev-parse HEAD >"$9/.git/CHERRY_PICK_HEAD"
+exec run/program "$@""#,
+    );
     next["turn_id"] = "20261219T120000Z-host-a-impl-demo-12-1-3".into();
-    let result = f.turn(&next);
-    f.pushed(&result);
-    let request = find(&result, "req.builder.run").unwrap();
-    let warnings = request["body"]["format_warnings"].as_str().unwrap();
+    let refused = f.turn(&next);
+    assert_eq!(refused["round_end"]["pushed"], false, "{refused}");
+    let journal = read(&work);
+    assert!(journal.get("formatting").is_none());
+    assert!(
+        journal["pending_format_archives"]
+            .as_str()
+            .unwrap()
+            .contains(&saved_name)
+    );
+
+    fs::remove_file(git_dir.join("CHERRY_PICK_HEAD")).unwrap();
+    next["turn_id"] = "20261219T130000Z-host-a-impl-demo-12-1-4".into();
+    next["owed"] = json!({"turn":"evt-formatter","refusal":refused["round_end"]["refusal"]});
+    next.as_object_mut().unwrap().remove("notes");
+    let paid = f.turn(&next);
+    assert_eq!(paid["owed_end"]["pushed"], true, "{paid}");
+    let journal = read(&work);
+    assert!(journal.get("pending_format_archives").is_none());
+    assert_eq!(journal["format_errors"][0], f.head());
+    let warnings = journal["format_errors"][1].as_str().unwrap();
     assert!(warnings.contains(&saved_name), "{warnings}");
-    assert!(read(&work).get("formatting").is_none());
     assert_eq!(
         fs::read_to_string(git_dir.join(saved_name)).unwrap(),
         unformatted

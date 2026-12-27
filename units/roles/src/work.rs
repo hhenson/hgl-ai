@@ -119,6 +119,9 @@ pub struct WorkRecord {
     /// Formatter errors for the head selected by the round end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     format_errors: Option<(String, String)>,
+    /// Archived originals to report once a round end selects a commit.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pending_format_archives: String,
     /// Original moved aside while placing a formatted file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     formatting: Option<format::Recovery>,
@@ -947,7 +950,7 @@ impl Trees {
             };
         };
         let mut format_errors = String::new();
-        let _ = format::recover(&src, dir, &git_dir, rec, &mut format_errors)?;
+        let _ = format::recover(&src, dir, &git_dir, rec)?;
         // A commit a stopped step journaled: finished, or found never applied.
         if let Some(j) = rec.committing.clone() {
             self.finish_journal(dir, &src, &git_dir, local, &j, rec, &mut locks, rules)?;
@@ -1136,9 +1139,6 @@ impl Trees {
         if let Some(why) = self.lacks_recorded(&src, &head, rec)? {
             return Ok(Err(Refused::Blocked(why)));
         }
-        if !format_errors.is_empty() {
-            rec.format_errors = Some((head.clone(), format_errors));
-        }
         *committed = Some(head.clone());
         // Pinned, then owed, before any remote I/O (PC-10).
         if rec.pushed.as_deref() != Some(head.as_str()) {
@@ -1156,6 +1156,17 @@ impl Trees {
             if let Err(e) = cleanup_archived(dir, rec) {
                 archived_err = Some(e);
             }
+        }
+        if !rec.pending_format_archives.is_empty() {
+            let archives = std::mem::take(&mut rec.pending_format_archives);
+            format_errors = if format_errors.is_empty() {
+                archives
+            } else {
+                crate::redact::cut(format!("{archives}\n{format_errors}"), 2048)
+            };
+        }
+        if !format_errors.is_empty() {
+            rec.format_errors = Some((head.clone(), format_errors));
         }
         write_work(dir, rec)?;
         if let Some(e) = archived_err {
