@@ -224,13 +224,30 @@ fn health_names_unregistered_logins_of_this_host() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_missing_login_directory_is_reported_in_health() {
+async fn health_shows_a_missing_login_directory_before_the_hub_confirms_it() {
     let mut t = T::new();
     t.follow(&logins(&[("main", "hgl")]), &Value::Null);
-    let missing = json!({"error":"private words","code":"no-login"});
-    t.reading(1, missing, 1).await;
-    assert_eq!(t.reported(1).await[0].body["signed_in"], false);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+    t.shows("main", "ok", "signed in").await;
+
+    t.p.hub.cut("evt.bridge.account", 0);
+    t.advance(900);
+    t.describe(true).await;
+    let asked = t.next("usage").await;
+    let result = json!({"error":"private words","code":"no-login"});
+    let _ = asked.answer.send(Ok(Said { exit: 1, result }));
+    t.shows("main", "warn", "not confirmed").await;
     t.shows("main", "warn", "login directory missing").await;
+    t.reported(1).await;
+
+    t.advance(60);
+    assert_eq!(t.reported(2).await[1].body["signed_in"], false);
+    t.shows("main", "warn", "login directory missing").await;
+
+    t.quiet().await;
+    t.advance(60);
+    t.reading(0, figures(FIRST, OLD), 3).await;
+    t.shows("main", "ok", "signed in").await;
 }
 
 /// #3803: a login that is signed in again is not held for the rest of `usage_every_s`.

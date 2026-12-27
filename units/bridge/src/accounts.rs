@@ -262,6 +262,8 @@ struct Seen {
     /// When a turn under it last ended because its allowance was spent.
     ran_out: Option<Time>,
     fault: Option<String>,
+    /// The adaptor reported a missing directory in its latest standing reading.
+    missing_directory: bool,
     /// The other names of the one native login.
     shared: Vec<String>,
 }
@@ -453,6 +455,7 @@ impl Seen {
             found: None,
             ran_out: None,
             fault: None,
+            missing_directory: false,
             shared: Vec::new(),
         }
     }
@@ -552,6 +555,16 @@ impl Seen {
             );
         }
         let last = self.last.as_ref().map(|(_, text)| text.as_str());
+        if self.missing_directory {
+            let detail = match &self.fault {
+                Some(fault) => format!(
+                    "login directory missing; {fault}; last reported: {}",
+                    last.unwrap_or("nothing")
+                ),
+                None => "login directory missing".into(),
+            };
+            return Check::warn(name, detail, format!("sign it in: install login {login}"));
+        }
         match (&self.fault, &self.last) {
             (Some(fault), _) => Check::warn(
                 name,
@@ -849,6 +862,7 @@ impl Accounts {
                         s.generation = s.generation.wrapping_add(1);
                         s.found = None;
                         s.fault = None;
+                        s.missing_directory = false;
                         s.generation
                     } else {
                         0
@@ -922,7 +936,11 @@ impl Accounts {
 
 enum Read {
     /// The event's body and what health says of it.
-    Report(Value, String),
+    Report {
+        body: Value,
+        text: String,
+        missing_directory: bool,
+    },
     /// Its adaptor cannot tell it from the other logins of its user.
     Shared,
 }
@@ -959,10 +977,16 @@ impl Reader {
                 outcome = self.read(&now, clock.as_ref()) => outcome,
             };
             let current = match outcome {
-                Ok(Read::Report(body, text)) => {
+                Ok(Read::Report {
+                    body,
+                    text,
+                    missing_directory,
+                }) => {
                     let applied = self.shown.change_if(&self.name, generation, |s| {
                         s.shared.clear();
                         s.found = Some(body.clone());
+                        s.missing_directory = missing_directory;
+                        s.fault = None;
                     });
                     if applied {
                         tokio::select! {
@@ -989,6 +1013,7 @@ impl Reader {
                     s.shared = now.beside.clone();
                     s.found = None;
                     s.fault = None;
+                    s.missing_directory = false;
                 }),
                 Err(fault) => self.fault_if(generation, fault),
             };
@@ -1036,6 +1061,7 @@ impl Reader {
             s.shared.clear();
             if fault.wrong {
                 s.found = None;
+                s.missing_directory = false;
             }
             s.fault = Some(fault.why.clone());
         });
@@ -1088,6 +1114,7 @@ impl Reader {
             (1, Some("no-login" | "not-signed-in")) => json!({}),
             _ => return Err(refusal("usage", &said)),
         };
+        let missing_directory = said.exit == 1 && said.result["code"] == "no-login";
         let text = if said.exit == 0 {
             // Both are as the contract has them: a fingerprint and a stamp.
             let of = |key: &str| body[key].as_str().unwrap_or_default().to_owned();
@@ -1097,7 +1124,7 @@ impl Reader {
                 of("observed_at")
             )
         } else {
-            let status = if said.result["code"] == "no-login" {
+            let status = if missing_directory {
                 tracing::warn!(
                     "login {}: usage could not find its login directory",
                     self.name
@@ -1114,7 +1141,11 @@ impl Reader {
         body["runtime"] = json!(login.runtime);
         body["signed_in"] = json!(said.exit == 0);
         body["adaptor"] = declared;
-        Ok(Read::Report(body, text))
+        Ok(Read::Report {
+            body,
+            text,
+            missing_directory,
+        })
     }
 
     async fn ask(&self, words: &[&str], pace: &Pace, clock: &dyn Clock) -> Result<Said, Fault> {
