@@ -471,20 +471,16 @@ impl Checkout {
     }
     /// The request for the Ready `build` at `head`. The Ready comes in a later turn, which
     /// runs no model.
-    fn ask_build(
-        &self,
-        j: &Job,
-        head: &str,
-        mut build: Value,
-        said: note_send::Said,
-    ) -> Result<Value> {
+    fn ask_build(&self, j: &Job, head: &str, build: Value, said: note_send::Said) -> Result<Value> {
         self.journal(|rec| {
             rec.unsent = None;
-            rec.ready = Some((head.to_owned(), said.text));
-            rec.headline = Some((head.to_owned(), said.headline));
+            let mut text = said.text;
             if let Some(errors) = rec.format_errors(head) {
-                build["format_warnings"] = json!(errors);
+                text.push_str("\n\nTurn-end formatter diagnostics\n");
+                text.push_str(errors);
             }
+            rec.ready = Some((head.to_owned(), text));
+            rec.headline = Some((head.to_owned(), said.headline));
         })?;
         Ok(note_send::ready_build(j, head, build))
     }
@@ -1074,6 +1070,7 @@ async fn run_held(
                 file: &ck.meta,
                 held: held.as_deref(),
                 formatted: kept.formatted.as_deref(),
+                format_errors: kept.format_errors(&start),
                 merge: merge.as_ref(),
                 ready: &ready,
                 given: kept.given.get(&j.session_name()),

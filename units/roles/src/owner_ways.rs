@@ -211,6 +211,7 @@ mod tests {
             file: &json!({}),
             held: None,
             formatted: None,
+            format_errors: None,
             merge: None,
             ready: &Ask::Plain,
             given: None,

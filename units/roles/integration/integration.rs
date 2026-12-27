@@ -2133,9 +2133,10 @@ esac
             & 0o777,
         0o600
     );
-    let warnings = find(&result, "req.builder.run").unwrap()["body"]["format_warnings"]
-        .as_str()
-        .unwrap();
+    assert!(find(&result, "req.builder.run").is_some());
+    let journal = read(f.src.parent().unwrap().join("work.json"));
+    assert_eq!(journal["ready"][0], f.head());
+    let warnings = journal["ready"][1].as_str().unwrap();
     assert!(warnings.contains("unclosed delimiter"), "{warnings}");
     assert!(
         warnings.contains("rustfmt skipped mode.rs: file changed"),
@@ -2150,6 +2151,7 @@ esac
     next["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
     f.turn(&next);
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("rustfmt skipped broken.rs"), "{prompt}");
     let notice = prompt
         .lines()
         .find(|line| line.starts_with("The previous round end ran rustfmt"))

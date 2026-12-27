@@ -20,6 +20,7 @@ pub struct Context<'a> {
     pub file: &'a Value,
     pub held: Option<&'a str>,
     pub formatted: Option<&'a str>,
+    pub format_errors: Option<&'a str>,
     pub merge: Option<&'a Merge>,
     pub ready: &'a Ask,
     /// What the saved session was given of the comments, where that is known.
@@ -119,6 +120,9 @@ pub fn build(c: Context<'_>) -> String {
     }
     if let Some(paths) = c.formatted {
         let _ = writeln!(s, "The previous round end ran rustfmt on {paths}.");
+    }
+    if let Some(errors) = c.format_errors {
+        let _ = writeln!(s, "Turn-end formatter diagnostics for this head\n{errors}");
     }
     if let Some(merge) = c.merge {
         merging(&mut s, merge);
@@ -1247,6 +1251,7 @@ mod tests {
                 file: &json!({"branch":"topic"}),
                 held: Some("push refused"),
                 formatted: None,
+                format_errors: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1296,6 +1301,7 @@ mod tests {
             file: &json!({}),
             held: None,
             formatted: None,
+            format_errors: None,
             merge: None,
             ready: &Ask::Plain,
             given,
@@ -1408,6 +1414,7 @@ mod tests {
                 file: &json!({}),
                 held: None,
                 formatted: None,
+                format_errors: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1445,6 +1452,7 @@ mod tests {
                 file: &json!({}),
                 held: None,
                 formatted: None,
+                format_errors: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,

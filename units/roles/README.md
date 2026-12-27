@@ -99,8 +99,8 @@ source before committing. It skips `fixture` and `fixtures` directories and
 paths marked `linguist-generated` or `hgl-ai-fixture` in Git attributes.
 The next worker prompt names the files it rewrote on one line. If rustfmt
 fails on a file or reaches its time limit, roles keeps the staged file
-and includes the diagnostic in the Ready build request. The build reports
-the diagnostic and runs its formatting check.
+and records the diagnostic with the Ready and in the next worker prompt
+for that head. The build runs its formatting check.
 A Git command that reaches the forge ends after `forge_answer` without an
 answer. A turn-level `end` also applies outside the model's run: it stops
 the forge command, `tree make`, `tree free` or the adaptor's `where` that
