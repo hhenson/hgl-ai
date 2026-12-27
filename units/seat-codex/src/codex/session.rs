@@ -1061,7 +1061,8 @@ mod tests {
         let b = binding();
         let dir = binding_dir(login, &b);
         let secret = login.join("auth.json");
-        fs::write(&secret, "a sign-in").unwrap();
+        let credentials = r#"{"tokens":{"access_token":"fixture"}}"#;
+        fs::write(&secret, credentials).unwrap();
         load(&b, "one");
         let rollout_path = find(&dir, "one").unwrap();
         let day = rollout_path.parent().unwrap().to_path_buf();
@@ -1088,7 +1089,7 @@ mod tests {
         fs::set_permissions(&day, fs::Permissions::from_mode(0o500)).unwrap();
         assert!(forget(login, &b, true, at(0)).unwrap());
         assert!(!dir.exists());
-        assert_eq!(fs::read_to_string(&secret).unwrap(), "a sign-in");
+        assert_eq!(fs::read_to_string(&secret).unwrap(), credentials);
         let first = kept();
         let name = first[0].file_name().unwrap().to_str().unwrap();
         assert_eq!(name, "worker.impl.demo.12.1.20261223T000000000Z");
