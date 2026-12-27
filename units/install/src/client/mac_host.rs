@@ -25,6 +25,8 @@ pub(crate) struct Plan {
     min_files: u32,
     min_processes: u32,
     exit_seconds: u32,
+    #[serde(default = "mac_pairs::verify_seconds")]
+    verify_seconds: u32,
     release: BTreeMap<String, String>,
     sha256: BTreeMap<String, String>,
 }
@@ -171,21 +173,22 @@ impl Plan {
                 && (1..=i64::MAX as u64).contains(&self.min_free_kib),
             "expected positive resource settings"
         );
-        build.check_endpoint()?;
-        deploy.check_endpoint()?;
-        Role::Build.inputs(build)?;
-        Role::Seat.inputs(deploy)?;
-        for name in build.program.keys() {
-            let (unit, host) = name.split_once('.').unwrap_or((name, ""));
-            let worker = crate::requests::WORKERS.contains(&unit);
-            Role::Build.takes(unit, worker, worker && host == build.host)?;
-            ensure!(worker || name == unit, "unexpected build tool role");
-        }
-        for (role, p) in build.program.iter().chain(&deploy.program) {
-            let name = role.split('.').next().unwrap();
-            crate::components::sufficient(name, &p.includes)?;
-            ensure!(p.path.is_absolute(), "absolute program path required");
-            sha(&p.sha256)?;
+        build.fresh_inputs(Role::Build)?;
+        deploy.fresh_inputs(Role::Seat)?;
+        for (home, stage) in [(Role::Build, build), (Role::Seat, deploy)] {
+            for (role, p) in &stage.program {
+                let (unit, host) = role.split_once('.').unwrap_or((role, ""));
+                if !p.seat_command(home, role, unit)? {
+                    let worker = crate::requests::WORKERS.contains(&unit);
+                    if home == Role::Build || worker {
+                        home.takes(unit, worker, worker && host == stage.host)?;
+                        ensure!(worker || unit == role, "unexpected build tool role");
+                    }
+                    crate::components::sufficient(unit, &p.includes)?;
+                }
+                ensure!(p.path.is_absolute(), "absolute program path required");
+                sha(&p.sha256)?;
+            }
         }
         let contracts = build
             .contracts
@@ -281,7 +284,7 @@ impl Plan {
             &self.release,
             programs,
             (&self.sha256["helper"], &self.sha256["reboot"]),
-            self.exit_seconds,
+            (self.exit_seconds, self.verify_seconds),
         )?;
         let plan = if self.bridge {
             "Keep the v2 builder and bridge serving. Check the private v2 builder share."

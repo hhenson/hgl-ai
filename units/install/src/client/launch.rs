@@ -164,6 +164,39 @@ pub(super) fn agent_units(settings: &toml::Table, target: &str) -> Result<Vec<St
     Ok(units.keys().cloned().collect())
 }
 
+// Input-only archive checks are also available before the role can read its files.
+pub(super) fn manifest_inputs(versions: &BTreeMap<String, BTreeMap<String, Policy>>) -> Result<()> {
+    for (version, files) in versions {
+        ensure!(
+            is_head(version) && !files.is_empty(),
+            "invalid manifest version"
+        );
+        ensure!(
+            files.contains_key("release/unit.toml") == files.contains_key(RELEASE_LIST),
+            "stage the release manifest and list together"
+        );
+        for (name, policy) in files {
+            ensure!(
+                name == RELEASE_LIST
+                    || name.strip_suffix("/unit.toml").is_some_and(
+                        |unit| is_host(unit) && !unit.starts_with(|c: char| c.is_ascii_digit())
+                    ),
+                "manifest does not match its unit"
+            );
+            ensure!(policy.path.is_absolute(), "absolute path required");
+            ensure!(
+                policy.sha256.len() == 64
+                    && policy
+                        .sha256
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')),
+                "manifest digest mismatch"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn reviewed(host: &Host, policy: &Policy, what: &str) -> Result<String> {
     let bytes = image(&policy.path, Some(host.limits().program_mib))?;
     ensure!(
@@ -512,15 +545,8 @@ esac
         host: &Host,
         versions: &BTreeMap<String, BTreeMap<String, Policy>>,
     ) -> Result<()> {
+        manifest_inputs(versions)?;
         for (version, files) in versions {
-            ensure!(
-                is_head(version) && !files.is_empty(),
-                "invalid manifest version"
-            );
-            ensure!(
-                files.contains_key("release/unit.toml") == files.contains_key(RELEASE_LIST),
-                "stage the release manifest and list together"
-            );
             for (name, policy) in files {
                 let text = reviewed(host, policy, "manifest")?;
                 if name == RELEASE_LIST {

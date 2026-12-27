@@ -270,6 +270,15 @@ old_job() {
         case "$?" in 3|113|125) ;; *) exit 1 ;; esac
     fi
 }
+# A matching registration can be idle before launchd publishes a PID.
+restored_pid() {
+    old_job
+    pid=$oldpid
+    if [ "$registered" = yes ] && [ -z "$pid" ] && [ "$kicked" = no ]; then
+        launchctl kickstart "system/$v2" || :
+        kicked=yes
+    fi
+}
 if [ -n "$lane" ]; then
     [ ! -L "$oldplist" ] && [ -f "$oldplist" ] || exit 1
     bits=$(stat -f %Lp "$oldplist")
@@ -307,23 +316,8 @@ if [ "$mode" = --back ]; then
         launchctl enable "system/$v2"
         old_job
         if [ "$registered" = no ]; then launchctl bootstrap system "$oldplist" || :; fi
-        # The registration can be visible before launchd publishes the PID.
-        tries=0 kicked=no same= count=0
-        while [ "$count" -lt 3 ]; do
-            [ "$tries" -lt 33 ] || exit 1
-            if [ "$tries" != 0 ]; then sleep 1; fi
-            tries=$((tries + 1))
-            old_job
-            if [ -n "$oldpid" ]; then
-                if [ "$oldpid" = "$same" ]; then count=$((count + 1)); else same=$oldpid count=1; fi
-            else
-                same= count=0
-                if [ "$registered" = yes ] && [ "$kicked" = no ]; then
-                    launchctl kickstart "system/$v2" || :
-                    kicked=yes
-                fi
-            fi
-        done
+        pairs restore
+        old_job
         overrides=$(launchctl print-disabled system)
         [ -n "$oldpid" ] && [ "$(override "$v2")" = enabled ] || exit 1
         rm "$journal"
@@ -403,7 +397,11 @@ check_workers() (
 )
 step='installed worker settings'
 lock_homes
-if exists "$parent/build.staged"; then check_workers; fi
+# Stage can publish before the marker. Never replace an unreviewed pin
+# after retiring the old daemon, even if the previous stage was cut short.
+if exists "$parent/build.staged" || exists "$parent/build/services" || exists "$parent/build/host.toml"; then
+    check_workers
+fi
 if [ "$prepared" = yes ]; then pairs check; fi
 step='fixed shares'
 ./install install mac-budget build.toml @BUDGET@ < "$config"

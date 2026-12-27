@@ -330,17 +330,27 @@ begin() {
         absent) launchctl bootstrap system "$2" || : ;;
         idle) launchctl kickstart "system/$own.$1" || : ;;
     esac
+    stable_pid "$own.$1" loaded_pid "$1"
+}
+
+loaded_pid() {
+    see "$1"
+    [ "$state" != absent ] || fail "launchd did not load $own.$1"
+}
+
+# Each probe verifies the job's identity and sets pid, empty while waiting.
+stable_pid() {
+    waiting_for=$1
+    shift
     same= count=0 tries=0
     while [ "$count" -lt 3 ]; do
-        [ "$tries" -lt $((@VERIFY_SECONDS@ + 3)) ] || fail "$own.$1 does not keep running"
+        [ "$tries" -lt $((@VERIFY_SECONDS@ + 3)) ] || fail "$waiting_for does not keep running"
         if [ "$tries" -gt 0 ]; then sleep 1; fi
         tries=$((tries + 1))
-        see "$1"
-        case "$state" in
-            absent) fail "launchd did not load $own.$1" ;;
-            idle) same= count=0 ;;
-            *) if [ "$pid" = "$same" ]; then count=$((count + 1)); else same=$pid count=1; fi ;;
-        esac
+        "$@"
+        if [ -z "$pid" ]; then same= count=0
+        elif [ "$pid" = "$same" ]; then count=$((count + 1))
+        else same=$pid count=1; fi
     done
 }
 
@@ -600,6 +610,12 @@ back() {
     mv "$units" "$units.back-$n"
     echo "DONE: deploy rolls nothing here. Its journals and programs are in $units.back-$n"
 }
+
+if [ "$fresh_install" = yes ] && [ "$mode" = restore ]; then
+    kicked=no
+    stable_pid "$v2" restored_pid
+    exit 0
+fi
 
 # On a fresh host the roles do not exist at preflight. Validate the
 # rendered grant and every definition before the first host change.

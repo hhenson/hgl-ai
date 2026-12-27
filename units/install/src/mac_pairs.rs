@@ -32,7 +32,7 @@ fn agent_exit_seconds() -> u32 {
 fn manager_seconds() -> u32 {
     540
 }
-fn verify_seconds() -> u32 {
+pub(crate) fn verify_seconds() -> u32 {
     60
 }
 
@@ -320,7 +320,7 @@ pub(crate) fn fresh(
     releases: &BTreeMap<String, String>,
     programs: BTreeMap<String, String>,
     helpers: (&str, &str),
-    exit: u32,
+    (exit, verify_seconds): (u32, u32),
 ) -> Result<String> {
     let login = |(user, uid): (&str, u32), role: &str| Login {
         user: user.to_owned(),
@@ -349,7 +349,7 @@ pub(crate) fn fresh(
         builder_exit_seconds: exit,
         tester_exit_seconds: exit,
         manager_seconds: manager_seconds(),
-        verify_seconds: verify_seconds(),
+        verify_seconds,
         agent_exit_seconds: agent_exit_seconds(),
         build: None,
         helper: policy("helper", helpers.0),

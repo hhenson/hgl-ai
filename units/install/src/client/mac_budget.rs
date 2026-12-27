@@ -17,6 +17,14 @@ struct Resources {
     step_max_parallel: Option<u32>,
 }
 
+// Same step token as builder and tester recipe::name_ok.
+fn step_name(name: &str) -> bool {
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name.len() <= 40
+        && name.bytes().next().is_some_and(plain)
+        && name.bytes().all(|c| plain(c) || b"_.-".contains(&c))
+}
+
 impl Resources {
     fn read(name: &str, settings: &toml::Table, ram: u64) -> Result<Self> {
         let resources = settings
@@ -30,10 +38,10 @@ impl Resources {
                 && r.slots != Some(0)
                 && (1..=1024).contains(&r.step_jobs)
                 && r.jobs_by_step
-                    .values()
-                    .all(|j| (1..=r.step_jobs).contains(j))
+                    .iter()
+                    .all(|(step, j)| step_name(step) && (1..=r.step_jobs).contains(j))
                 && r.step_max_parallel == (name == "builder").then_some(1),
-            "invalid {name} concurrency, slots, jobs or parallelism (builder needs step_max_parallel=1)"
+            "invalid {name} concurrency, slots, jobs, step override or parallelism (builder needs step_max_parallel=1)"
         );
         let reserve = r.step_reserve_gib.map_or(ram / 8, |g| u64::from(g) * GIB);
         ensure!(
@@ -53,31 +61,54 @@ impl Resources {
     }
 }
 
-/// Describe the reviewed shares even on the machine that prints the plan.
-/// The target repeats the capacity checks with its own RAM and CPU count.
-pub(super) fn plan(stage: &Stage, jobs: u32) -> Result<String> {
-    let mut planned = 0;
-    let mut lines = Vec::new();
-    for name in ["builder", "tester"] {
-        let p = stage
+struct Workers<'a> {
+    build: Resources,
+    test: Resources,
+    settings: &'a toml::Table,
+    planned: u64,
+}
+
+fn workers(stage: &Stage, ram: u64, jobs: u32) -> Result<Workers<'_>> {
+    let worker = |name: &str| {
+        let key = format!("{name}.{}", stage.host);
+        let program = stage
             .program
-            .get(&format!("{name}.{}", stage.host))
-            .context("missing worker")?;
-        let r = Resources::read(name, &p.settings, u64::MAX)?;
-        planned += r.jobs();
-        lines.push(format!(
+            .get(&key)
+            .with_context(|| format!("missing {name} for this host"))?;
+        Resources::read(name, &program.settings, ram).map(|r| (r, &program.settings))
+    };
+    let (build, _) = worker("builder")?;
+    let (test, settings) = worker("tester")?;
+    let planned = build.jobs() + test.jobs();
+    ensure!(
+        planned <= u64::from(jobs),
+        "worker defaults need {planned} jobs, share is {jobs}"
+    );
+    Ok(Workers {
+        build,
+        test,
+        settings,
+        planned,
+    })
+}
+
+/// The target repeats admission with its own RAM and CPU count.
+pub(super) fn plan(stage: &Stage, jobs: u32) -> Result<String> {
+    let Workers { build, test, .. } = workers(stage, u64::MAX, jobs)?;
+    let line = |name: &str, r: Resources| {
+        format!(
             "{name} concurrency {}, {} slots, {} GiB, {} default jobs per step",
             r.concurrency,
             r.slots(),
             r.step_pool_gib,
             r.step_jobs
-        ));
-    }
-    ensure!(
-        planned <= u64::from(jobs),
-        "worker defaults need {planned} jobs, share is {jobs}"
-    );
-    Ok(lines.join(". "))
+        )
+    };
+    Ok(format!(
+        "{}. {}",
+        line("builder", build),
+        line("tester", test)
+    ))
 }
 
 fn v2(text: &str, share: u32, ram: u64) -> Result<String> {
@@ -129,27 +160,18 @@ fn check(
     jobs: u32,
     old: &str,
 ) -> Result<String> {
-    Role::Build.inputs(stage)?;
+    stage.fresh_inputs(Role::Build)?;
     ensure!(
         headroom > 0,
         "leave positive headroom for the OS, seats and peaks"
     );
     let previous = v2(old, share, ram)?;
-    let worker = |name: &str| {
-        let key = format!("{name}.{}", stage.host);
-        let program = stage
-            .program
-            .get(&key)
-            .with_context(|| format!("missing {name} for this host"))?;
-        Resources::read(name, &program.settings, ram).map(|r| (r, &program.settings))
-    };
-    let (build, _) = worker("builder")?;
-    let (test, settings) = worker("tester")?;
-    let planned = build.jobs() + test.jobs();
-    ensure!(
-        planned <= u64::from(jobs),
-        "worker defaults need {planned} jobs, share is {jobs}"
-    );
+    let Workers {
+        build,
+        test,
+        settings,
+        planned,
+    } = workers(stage, ram, jobs)?;
     let (path, scratch) = mac::scratch_settings(settings)?;
     ensure!(
         scratch == 0 || path.is_some(),
@@ -263,6 +285,27 @@ mod tests {
         assert!(check(&stage, 96 * GIB, 16, 0, 8, V2).is_err());
         assert!(check(&stage, 96 * GIB, 0, 0, 8, "").is_err());
         assert!(check(&stage, 144 * GIB, 16, 39, 8, V2).is_err());
+    }
+
+    #[test]
+    fn both_workers_validate_step_names_in_the_plan_and_at_admission() {
+        for step in ["step_jobs = 2", "step_jobs = 4"] {
+            for (name, ok) in [
+                ("bad name", false),
+                ("_bad", false),
+                ("a.b-c_1", true),
+                ("12345678901234567890123456789012345678901", false),
+            ] {
+                let text = STAGE.replace(step, &format!("{step}\njobs_by_step.\"{name}\"=1"));
+                let stage = toml::from_str(&text).unwrap();
+                assert_eq!(plan(&stage, 8).is_ok(), ok, "{step} {name}");
+                assert_eq!(
+                    check(&stage, 96 * GIB, 16, 0, 8, "").is_ok(),
+                    ok,
+                    "{step} {name}"
+                );
+            }
+        }
     }
 
     #[test]

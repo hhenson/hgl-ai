@@ -343,7 +343,9 @@ after its own `step_reserve_gib`. Memory scratch comes out of the tester's
 pool once. It must leave space for tests.
 
 Budget `V3_JOBS` across both workers. Each uses `slots` (default
-`concurrency`) times `step_jobs`. The check refuses a higher named override.
+`concurrency`) times `step_jobs`. The check refuses a higher named override
+or an invalid step name. Names start with a lowercase ASCII letter or digit,
+may also contain `._-` and have at most 40 characters.
 Recipes and live rules can still exceed these defaults (#6180, #6181).
 Keep a host requiring a strict ceiling out of routing until that is enforced.
 
@@ -392,6 +394,7 @@ The profile is TOML. Supply all fields locally.
 | `v2_config` | Only with a positive v2 share on a seat host. Absolute path to the active builder's private config |
 | `min_free_kib`, `min_files`, `min_processes` | Positive floors for space including rollback, open files and processes. No global changes |
 | `exit_seconds` | Positive launchd allowance at least as long as the longest job |
+| `verify_seconds` | Optional positive wait for worker startup and v2 recovery. Defaults to 60. Both require three stable PID observations |
 | `[release]` | Each agent unit by name with its staged COMMIT.BUILD |
 | `[sha256]` | Lowercase hex for install, helper, reboot, "build.tar" and "deploy.tar" |
 
@@ -404,9 +407,11 @@ pools, jobs and headroom to the approved shares. The dry plan prints the
 configured figures. Startup defaults can be overridden by recipes and live
 rules. No bridge, AI login or seat credentials belong here.
 
-State `includes=["hgl-ai#3193"]` in the tester's program when verified.
-Generation checks stage admission and pins both worker service files.
-Replay compares both files under the stage locks before stopping v2.
+State `includes=["hgl-ai#3193"]` in the tester service's program when
+verified. Bare builder and tester commands on a seat take no settings
+or includes. Generation checks stage inputs and pins both worker service
+files. Replay compares both files under the stage locks before stopping
+v2, even when interrupted before the stage marker was written.
 Activation checks them again under the locks.
 
 Review `/usr/bin/env -i /bin/sh ./mac.sh --dry-run` as an ordinary user.

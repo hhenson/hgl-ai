@@ -298,15 +298,24 @@ sudo)
     case "$4" in '#460'|'#461') ;; *) exit 1 ;; esac
     case "$*" in
         *'/bin/cat services/bin/'*|*'/bin/cat '*/services/bin/*) printf program ;;
-        *'/bin/cat '*/services/builder.toml) : <&7; cat "$root/builder.toml" ;;
-        *'/bin/cat '*/services/tester.toml) : <&7; cat "$root/tester.toml" ;;
+        *'/bin/cat '*/services/builder.toml|*'/bin/cat '*/services/tester.toml)
+            : <&7
+            for last; do :; done
+            cat "$last" ;;
         *'/bin/cat '*/services/deploy.toml) cat "$root/staged.toml" ;;
         *'/bin/cat '*) for last; do :; done; cat "$last" ;;
-        *'install stage'*) cat >/dev/null; [ ! -f "$state/fail-stage" ] || exit 1 ;;
+        *'install stage'*)
+            cat >/dev/null
+            if [ "$4" = '#460' ]; then
+                services=$root/Library/fixture-v3/build/services
+                mkdir -p "$services"
+                cp "$root/builder.toml" "$root/tester.toml" "$services/"
+            fi
+            [ ! -f "$state/fail-stage" ] || exit 1 ;;
         *'exec tar'*) cat >/dev/null ;;
         *'install mac-build-check'*)
             if [ -f "$state/restage" ]; then
-                echo 'changed after preflight' > "$root/tester.toml"
+                echo 'changed after preflight' > "$root/Library/fixture-v3/build/services/tester.toml"
             fi ;;
         *'command -v'*) ;;
         *) exit 1 ;;
@@ -379,7 +388,7 @@ esac
     }
     let sha = |s: &str| format!("{:x}", Sha256::digest(s));
     let mut plan = String::from(
-        "parent='/Library/fixture-v3'\nbuild_uid=460\ndeploy_uid=461\nbridge=false\nheadroom_gib=80\nv2_gib=0\nv3_jobs=8\nv2_label='example.builder'\nmin_free_kib=100\nmin_files=1024\nmin_processes=128\nexit_seconds=3600\n[release]\n",
+        "parent='/Library/fixture-v3'\nbuild_uid=460\ndeploy_uid=461\nbridge=false\nheadroom_gib=80\nv2_gib=0\nv3_jobs=8\nv2_label='example.builder'\nmin_free_kib=100\nmin_files=1024\nmin_processes=128\nexit_seconds=3600\nverify_seconds=4\n[release]\n",
     );
     let plist = "<key>Label</key><string>example.builder</string>\n<key>UserName</key><string>_old</string>\n<array><string>/opt/fixture</string></array>\n";
     let retirement = format!(
@@ -478,7 +487,30 @@ esac
         .replace("v2_gib=0", "v2_gib=1\nv2_config='/fixture/old'")
         .replace("bridge=false", "bridge=true")
         .replace("[release]", &format!("[release]\nbridge='{release}'"));
-    let seat = render(&seat_plan, &full);
+    let commands = format!("{full}{}{}", program("builder"), program("tester"));
+    let seat = render(&seat_plan, &commands);
+    let wrong_home = format!("{full}{}includes=['hgl-ai#3193']\n", program("tester.demo"));
+    assert!(!render(&seat_plan, &wrong_home).status.success());
+    assert!(
+        !render(&seat_plan, &format!("{commands}includes=['hgl-ai#3193']\n"))
+            .status
+            .success()
+    );
+    for bad in [
+        deploy.replace(&format!("manifests.{}", "a".repeat(40)), "manifests.bad"),
+        format!("{deploy}\n[limits]\nprogram_mib=0\n"),
+        format!("{deploy}\n[load]\nvolumes=[{{name='invalid volume',path='/v'}}]\n"),
+    ] {
+        assert!(!render(&plan, &bad).status.success());
+    }
+    assert!(
+        !render(
+            &plan.replace("verify_seconds=4", "verify_seconds=0"),
+            &deploy
+        )
+        .status
+        .success()
+    );
     ok(&seat);
     assert!(
         String::from_utf8(seat.stdout)
@@ -509,6 +541,12 @@ esac
     assert_eq!(smaller_text.matches("16 GiB, 2 default jobs").count(), 2);
     assert!(smaller_text.contains("Headroom 64 GiB"));
     for bad in [
+        format!("{build}\n[build_home]\nread_seconds=0\n"),
+        build.replace(
+            "step_max_parallel=1",
+            "step_max_parallel=1,jobs_by_step={'bad name'=2}",
+        ),
+        build.replace("step_jobs=4}", "step_jobs=4,jobs_by_step={'bad name'=2}}"),
         build.replace("includes=['hgl-ai#3193']", ""),
         build.replace("step_jobs=4", "step_jobs=8"),
         build.replace("settings.toolchain='native'", ""),
@@ -526,40 +564,14 @@ esac
     assert!(script.contains("<string>test</string><string>serve</string>"));
     assert!(script.contains("<string>builder</string><string>serve</string>"));
     assert!(script.contains("<key>HGL_AI_CAP</key>"));
-    // Independent copies of the two files stage publishes in the build home.
-    let worker_stage: toml::Table = toml::from_str(&build).unwrap();
-    for (unit, work) in [("builder", "build"), ("tester", "test")] {
-        let base = "/Library/fixture-v3/build";
-        let mut settings = worker_stage["program"][format!("{unit}.demo")]["settings"]
-            .as_table()
-            .unwrap()
-            .clone();
-        for (key, value) in [
-            ("host", "demo".to_string()),
-            ("root", format!("{base}/{work}")),
-            (
-                "contracts",
-                format!("{base}/contracts/{}", sha("contracts")),
-            ),
-            ("tree", format!("{base}/.local/bin/v3/bin/tree")),
-        ] {
-            settings.insert(key.into(), value.into());
-        }
-        if unit == "builder" {
-            settings.insert(
-                "checks".into(),
-                format!("{base}/.local/bin/v3/bin/checks").into(),
-            );
-        }
-        let mut file: toml::Table = toml::from_str(&format!(
-            "[hub]\nurl='nats://hub.invalid:1234'\ncredential='{base}/credentials/{unit}.demo.cred'\n[tree]\nhost='demo'\nwork_root='{base}/work'\nclone_url='https://forge.invalid/{{repo}}'\n"
-        )).unwrap();
-        file.insert(unit.into(), settings.into());
-        write(
-            &root.join(format!("{unit}.toml")),
-            &toml::to_string(&file).unwrap(),
-        );
-    }
+    assert!(script.contains("$((4 + 3))"));
+    // The real stage compares both digests in src_client_mac. The shell
+    // rehearsal substitutes small, known files for both publications.
+    let workers = ["builder", "tester"].map(|worker| {
+        let contents = format!("[{worker}.resources]\nstep_pool_gib = 24\n");
+        write(&root.join(format!("{worker}.toml")), &contents);
+        (worker, sha(&contents))
+    });
     // Supply the same agent configuration that staging would publish.
     let stage: toml::Table = toml::from_str(&deploy).unwrap();
     let mut agent = stage["program"]["deploy-agent.demo"]["settings"]
@@ -608,7 +620,15 @@ esac
     }
     let base = root.to_str().unwrap();
     let played = |script: &str| {
-        script
+        let mut played = script.to_owned();
+        for (worker, fixture) in &workers {
+            let label = format!("{worker}) hash=");
+            let (_, rest) = script.split_once(&label).unwrap();
+            let digest = rest.split_whitespace().next().unwrap();
+            assert_eq!(digest.len(), 64);
+            played = played.replace(digest, fixture);
+        }
+        played
             .replace("/Library", &format!("{base}/Library"))
             .replace(
                 "while [ -n \"$above\" ]",
@@ -695,6 +715,26 @@ esac
     run("--retire-plan", "STOPPED at retire failed plan");
     run("--back", "DONE: initial boot jobs");
     assert!(old.exists());
+    // Both files have been published but the marker was never written.
+    // A later settings-only replacement must leave the restored v2 job alone.
+    let services = parent.join("build/services");
+    assert!(!parent.join("build.staged").exists());
+    let published = services.join("builder.toml");
+    let pin = fs::read_to_string(&published).unwrap();
+    let running = fs::read_to_string(&old).unwrap();
+    assert!(running.contains("pid = 52"));
+    write(
+        &published,
+        &pin.replace("step_pool_gib = 24", "step_pool_gib = 64"),
+    );
+    run("--apply", "STOPPED at installed worker settings");
+    assert_eq!(fs::read_to_string(&old).unwrap(), running);
+    assert!(!root.join("state/off.example.builder").exists());
+    assert!(
+        fs::read_to_string(&published)
+            .unwrap()
+            .contains("step_pool_gib = 64")
+    );
     let other = root.join("state/org.hgl-ai.v3.builder-b");
     write(&other, "another job");
     run("--retire-plan", "STOPPED at launchd");
@@ -725,8 +765,8 @@ esac
     }
     executable("mac.sh", &corrected);
     let restage = root.join("state/restage");
-    let tester = root.join("tester.toml");
-    let reviewed = fs::read_to_string(&tester).unwrap();
+    let tester = services.join("tester.toml");
+    let reviewed = fs::read_to_string(root.join("tester.toml")).unwrap();
     write(&restage, "");
     run("--apply", "STOPPED at install and verify");
     assert!(!parent.join("units").exists());
@@ -782,7 +822,7 @@ esac
     assert!(old.exists() && !root.join("state/off.example.builder").exists());
     assert!(parent.join("units/tester/private/live/journal").exists());
     for worker in ["builder", "tester"] {
-        let config = root.join(format!("{worker}.toml"));
+        let config = services.join(format!("{worker}.toml"));
         let pinned = fs::read_to_string(&config).unwrap();
         assert!(pinned.contains("step_pool_gib = 24"));
         write(
