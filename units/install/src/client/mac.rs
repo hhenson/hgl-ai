@@ -761,8 +761,26 @@ enum Job {
 
 /// The first value of `key` in what `launchctl print` says: that of the job itself.
 pub(super) fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
+    first(text.lines(), key)
+}
+
+/// The first value of `key` in these lines of it.
+fn first<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Option<&'a str> {
+    let mut rows = lines.filter_map(|l| l.trim().split_once(" = "));
     rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
+}
+
+/// The lines of the job itself, without those of its endpoints and the like.
+fn top(text: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0;
+    text.lines().filter(move |line| {
+        match line.trim() {
+            "}" => depth -= 1,
+            line if line.ends_with('{') => depth += 1,
+            _ => return depth == 1,
+        }
+        false
+    })
 }
 
 /// The bootstrap's own reading of `launchctl print` (`loaded` there).
@@ -786,19 +804,43 @@ fn job(sys: &dyn System, host: &Host, user: &str, name: &str) -> Job {
     let Some(parent) = host.home.parent() else {
         return Job::Unknown;
     };
-    named(sys, name, &parent.join(format!("launch-{name}")), user)
+    let program = parent.join(format!("launch-{name}"));
+    asked(sys, name, |text| printed(text, &program, user))
 }
 
-/// What launchd says of the job `name` of `program`, as `user`.
-fn named(sys: &dyn System, name: &str, program: &Path, user: &str) -> Job {
+/// What `read` makes of launchd's answer for the job `name`.
+fn asked(sys: &dyn System, name: &str, read: impl Fn(&str) -> Job) -> Job {
     let cmd = Cmd::new("/bin/launchctl")
         .args(["print", &format!("system/org.hgl-ai.v3.{name}")])
         .bounded_output(1 << 20);
     match sys.run(&cmd) {
-        Ok(o) if o.ok() && !o.stdout_invalid => printed(&o.stdout, program, user),
+        Ok(o) if o.ok() && !o.stdout_invalid => read(&o.stdout),
         Ok(o) if matches!(o.code, Some(3 | 113 | 125)) => Job::Unregistered,
         _ => Job::Unknown,
     }
+}
+
+/// What launchd says of a job that root's step or a roll loaded, as the root helper reads it
+/// (units/deploy, `src/mac/launchd.rs`): one of these definitions, program and login. It runs
+/// only with a process of its own, whatever its `state` says and its endpoints have.
+fn moved(sys: &dyn System, name: &str, files: &[PathBuf], program: &Path, user: &str) -> Job {
+    asked(sys, name, |text| {
+        let field = |key: &str| first(top(text), key);
+        let ours = files.iter().any(|file| field("path") == file.to_str());
+        if !ours || field("program") != program.to_str() || field("username") != Some(user) {
+            return Job::Unknown;
+        }
+        match field("pid").and_then(|pid| pid.parse::<u32>().ok()) {
+            Some(1..) => Job::Active,
+            _ => Job::Dormant,
+        }
+    })
+}
+
+/// Where launchd finds at boot what `install mac-pairs` and a roll keep there.
+fn at_boot(name: &str) -> PathBuf {
+    let daemons = Path::new("/Library").join("LaunchDaemons");
+    daemons.join(format!("org.hgl-ai.v3.{name}.plist"))
 }
 
 /// Whether launchd will start `app` as soon as its program is there.
@@ -859,8 +901,8 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
         let name = format!("{app} service");
         match handed_over(host, app) {
             Ok(false) => {}
-            moved => {
-                let (row, program) = rolled(sys, host, &s.user, app, moved);
+            there => {
+                let (row, program) = rolled(sys, host, &s.user, app, there);
                 out.push(row);
                 if worker && let Some(program) = program {
                     out.extend(health(sys, host, app, &program));
@@ -923,7 +965,7 @@ pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Chec
         .into_iter()
         .filter_map(|app| match handed_over(host, app) {
             Ok(false) => None,
-            moved => Some(rolled(sys, host, &s.user, app, moved).0),
+            there => Some(rolled(sys, host, &s.user, app, there).0),
         })
         .collect()
 }
@@ -934,7 +976,7 @@ fn rolled(
     host: &Host,
     user: &str,
     app: &str,
-    moved: Result<bool>,
+    there: Result<bool>,
 ) -> (Check, Option<PathBuf>) {
     let agent = app == crate::hub::DEPLOY;
     let name = if agent {
@@ -942,7 +984,7 @@ fn rolled(
     } else {
         format!("{app} service")
     };
-    let dir = match moved.and_then(|_| units(&host.home)) {
+    let dir = match there.and_then(|_| units(&host.home)) {
         Ok(units) => units.join(app),
         Err(e) => {
             let fix = "inspect the directory units beside this home";
@@ -952,7 +994,8 @@ fn rolled(
     if agent {
         // One job: its guard, which starts the agent.
         let label = crate::hub::AGENT;
-        let state = named(sys, label, &dir.join("hgl-ai-deploy"), user);
+        let guard = [at_boot(label)];
+        let state = moved(sys, label, &guard, &dir.join("hgl-ai-deploy"), user);
         let why = match state {
             Job::Active => return (Check::ok(name, "running"), None),
             Job::Dormant => "launchd has its job, but no process of it",
@@ -963,11 +1006,28 @@ fn rolled(
         return (Check::fail(name, why, fix), None);
     }
     let program = dir.join("bin").join(app);
-    let slots = ["a", "b"].map(|slot| named(sys, &format!("{app}-{slot}"), &program, user));
+    // One file at boot holds the definition of the selected slot.
+    let boot = at_boot(&format!("{app}-a.pair"));
+    let slots = ["a", "b"].map(|slot| {
+        let files = [boot.clone(), dir.join(format!("{slot}.plist"))];
+        moved(sys, &format!("{app}-{slot}"), &files, &program, user)
+    });
     // As the root helper reads it.
     let hands_over = fs::read_to_string(dir.join("profile"))
         .is_ok_and(|text| text.lines().any(|line| line == "hands_over yes"));
     let verify = format!("ask as root: {}/hgl-ai-deploy verify", dir.display());
+    let half = |runs: &str, other: &str| {
+        format!(
+            "state unsure: slot {runs} runs, but of slot {other} launchd does not say, or has \
+             another job of that name"
+        )
+    };
+    let idle = |runs: &str, other: &str| {
+        format!(
+            "running, slot {runs} of its pair, but launchd has slot {other} without a process, \
+             so no roll can start"
+        )
+    };
     let row = match slots {
         [Job::Active, Job::Unregistered] => Check::ok(name, "running, slot a of its pair"),
         [Job::Unregistered, Job::Active] => Check::ok(name, "running, slot b of its pair"),
@@ -980,16 +1040,15 @@ fn rolled(
             "running in both slots: a roll is under way or was cut off",
             "hgl-ai deploy status",
         ),
+        [Job::Active, Job::Unknown] => Check::fail(name, half("a", "b"), verify),
+        [Job::Unknown, Job::Active] => Check::fail(name, half("b", "a"), verify),
         [Job::Unknown, _] | [_, Job::Unknown] => Check::fail(
             name,
             "state unsure: launchd does not say, or has another job of that name",
             verify,
         ),
-        [Job::Active, Job::Dormant] | [Job::Dormant, Job::Active] => Check::warn(
-            name,
-            "running, but launchd has its other slot without a process, so no roll can start",
-            verify,
-        ),
+        [Job::Active, Job::Dormant] => Check::warn(name, idle("a", "b"), verify),
+        [Job::Dormant, Job::Active] => Check::warn(name, idle("b", "a"), verify),
         [Job::Dormant, _] | [_, Job::Dormant] => Check::fail(
             name,
             "not running: launchd has its slot, but no process of it",
@@ -1183,8 +1242,8 @@ mod tests {
         Ok(())
     }
 
-    /// launchd with these answers for the workers, and their programs.
-    struct Mac<'a>(BTreeMap<&'a str, Output>);
+    /// launchd with these answers for the workers, and the tester's program at that place.
+    struct Mac<'a>(BTreeMap<&'a str, Output>, PathBuf);
     impl System for Mac<'_> {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
             if cmd.program == "/bin/launchctl" {
@@ -1192,8 +1251,7 @@ mod tests {
                 let job = cmd.args[1].strip_prefix("system/org.hgl-ai.v3.").unwrap();
                 return Ok(self.0[job].clone());
             }
-            let app = Path::new(&cmd.program).file_name().unwrap();
-            assert_eq!(app, "tester");
+            assert_eq!(Path::new(&cmd.program), self.1);
             assert_eq!(cmd.args, ["test", "health", "--json"]);
             let file = cmd.env.iter().find(|(k, _)| k == "HGL_AI_HOST_FILE");
             assert!(file.unwrap().1.ends_with("/services/tester.toml"));
@@ -1237,13 +1295,12 @@ mod tests {
             ))
         };
         let mut s = Settings::bootstrap("one", "_v3b", "nats://127.0.0.1:0");
-        let look = |s: &Settings, builder: Output, tester: Output| {
-            rows(
-                &Mac([("builder", builder), ("tester", tester)].into()),
-                &host,
-                s,
-            )
+        let mac = |builder: Output, tester: Output| {
+            let jobs = [("builder", builder), ("tester", tester)];
+            Mac(jobs.into(), host.base.join("services/bin/tester"))
         };
+        let look =
+            |s: &Settings, builder: Output, tester: Output| rows(&mac(builder, tester), &host, s);
         let dormant = |job: &str| said(job, "not running");
         let running = |job: &str| said(job, "running\n\tpid = 41");
         let levels = |rows: &[Check]| rows.iter().map(|r| r.level).collect::<Vec<_>>();
@@ -1277,7 +1334,7 @@ mod tests {
         ] {
             let out = look(&s, builder.clone(), tester.clone());
             assert_eq!(levels(&out), [Level::Fail, Level::Fail], "{out:?}");
-            let mac = Mac([("builder", builder), ("tester", tester)].into());
+            let mac = mac(builder, tester);
             for app in WORKERS {
                 assert_eq!(local(&mac, &host, "_v3b", app).2, Local::Unsure);
             }
@@ -1294,15 +1351,19 @@ mod tests {
         for app in WORKERS {
             fs::create_dir_all(units.join(app))?;
         }
-        let said = |job: &str, program: &str, state: &str| {
-            let program = units.join(program);
+        let boot = at_boot("tester-a.pair");
+        let said = |job: &str, file: &Path, state: &str| {
             Output::success(format!(
-                "system/org.hgl-ai.v3.{job} = {{\n\tstate = {state}\n\tprogram = {}\n\tusername = _v3b\n}}\n",
-                program.display()
+                "system/org.hgl-ai.v3.{job} = {{\n\tpath = {}\n\tstate = {state}\n\tprogram = {}\n\tusername = _v3b\n\tendpoints = {{\n\t\tpid = 77\n\t}}\n}}\n",
+                file.display(),
+                units.join("tester/bin/tester").display()
             ))
         };
-        let runs = |slot: &str| said(slot, "tester/bin/tester", "running\n\tpid = 41");
-        let idle = |slot: &str| said(slot, "tester/bin/tester", "not running");
+        let runs = |slot: &str| said(&format!("tester-{slot}"), &boot, "running\n\tpid = 41");
+        let is = |slot: &str, state: &str| {
+            let file = units.join(format!("tester/{slot}.plist"));
+            said(&format!("tester-{slot}"), &file, state)
+        };
         let gone = || Output::failure(113, "");
         // The bootstrap's own jobs are not asked for: `Mac` knows none.
         let look = |a: Output, b: Output| {
@@ -1312,13 +1373,43 @@ mod tests {
                 ("tester-a", a),
                 ("tester-b", b),
             ];
-            rows(&Mac(jobs.into()), &host, &s)
+            rows(
+                &Mac(jobs.into(), units.join("tester/bin/tester")),
+                &host,
+                &s,
+            )
         };
+        // An endpoint's process is none of the job, and a start that is due is no process.
+        for idle in ["not running", "spawn scheduled", "running\n\tpid = 0"] {
+            for (a, b, detail) in [
+                (
+                    runs("a"),
+                    is("b", idle),
+                    "slot a of its pair, but launchd has slot b",
+                ),
+                (
+                    is("a", idle),
+                    runs("b"),
+                    "slot b of its pair, but launchd has slot a",
+                ),
+            ] {
+                let out = look(a, b);
+                assert_eq!(out[1].level, Level::Warn, "{idle}: {out:?}");
+                assert!(out[1].detail.contains(detail), "{idle}: {out:?}");
+                assert!(out[1].detail.contains("no roll can start"), "{out:?}");
+                assert_eq!(out.last().unwrap().name, "tester root");
+            }
+            for (a, b) in [(is("a", idle), gone()), (gone(), is("b", idle))] {
+                let out = look(a, b);
+                assert_eq!(out.len(), 2, "{idle}: {out:?}");
+                assert_eq!(out[1].level, Level::Fail, "{idle}: {out:?}");
+            }
+        }
         for (a, b, level, detail) in [
-            (runs("tester-a"), gone(), Level::Ok, "slot a"),
-            (gone(), runs("tester-b"), Level::Ok, "slot b"),
-            (runs("tester-a"), runs("tester-b"), Level::Warn, "cut off"),
-            (idle("tester-a"), runs("tester-b"), Level::Warn, "no roll"),
+            (runs("a"), gone(), Level::Ok, "slot a"),
+            (gone(), runs("b"), Level::Ok, "slot b"),
+            (is("a", "running\n\tpid = 41"), gone(), Level::Ok, "slot a"),
+            (runs("a"), runs("b"), Level::Warn, "cut off"),
         ] {
             let out = look(a, b);
             assert!(out[0].detail.contains("neither slot"), "{out:?}");
@@ -1329,20 +1420,43 @@ mod tests {
             assert_eq!(out.last().unwrap().name, "tester root");
         }
         fs::write(units.join("tester/profile"), "binary /x\nhands_over yes\n")?;
-        let out = look(runs("tester-a"), runs("tester-b"));
+        let out = look(runs("a"), runs("b"));
         assert_eq!(out[1].level, Level::Ok, "{out:?}");
 
-        let foreign = said("tester-a", "other/bin/tester", "running\n\tpid = 41");
-        for (a, b) in [
-            (idle("tester-a"), gone()),
-            (gone(), gone()),
-            (foreign, runs("tester-b")),
-            (Output::failure(1, ""), gone()),
-        ] {
-            let out = look(a, b);
+        // Another definition, program or login under the slot's label. The other slot stays
+        // named.
+        let other = |from: &str, to: &str| Output::success(runs("a").stdout.replace(from, to));
+        let foreign = [
+            other(boot.to_str().unwrap(), at_boot("other").to_str().unwrap()),
+            // The definition of the other slot.
+            said(
+                "tester-a",
+                &units.join("tester/b.plist"),
+                "running\n\tpid = 41",
+            ),
+            other("/bin/tester", "/bin/other"),
+            other("_v3b", "_v3s"),
+            Output::failure(1, ""),
+        ];
+        for a in foreign {
+            let out = look(a.clone(), runs("b"));
             assert_eq!(out.len(), 2, "{out:?}");
             assert_eq!(out[1].level, Level::Fail, "{out:?}");
+            assert!(
+                out[1].detail.contains("slot b runs, but of slot a"),
+                "{out:?}"
+            );
+            let out = look(a, gone());
+            assert_eq!((out.len(), out[1].level), (2, Level::Fail), "{out:?}");
+            assert!(!out[1].detail.contains("runs"), "{out:?}");
         }
+        let out = look(runs("a"), Output::failure(1, ""));
+        assert!(
+            out[1].detail.contains("slot a runs, but of slot b"),
+            "{out:?}"
+        );
+        let out = look(gone(), gone());
+        assert_eq!((out.len(), out[1].level), (2, Level::Fail), "{out:?}");
         Ok(())
     }
 
@@ -1352,19 +1466,21 @@ mod tests {
         let host = home.open()?;
         let units = units(&home.path)?;
         let s = Settings::bootstrap("one", "_v3s", "nats://127.0.0.1:0");
-        assert!(seat_rows(&Mac(BTreeMap::new()), &host, &s).is_empty());
+        let none = Mac(BTreeMap::new(), PathBuf::new());
+        assert!(seat_rows(&none, &host, &s).is_empty());
         for app in ["bridge", "deploy"] {
             fs::create_dir_all(units.join(app))?;
         }
-        let said = |program: &str, state: &str| {
-            let program = units.join(program);
+        let said = |file: &str, program: &str, state: &str| {
+            let (file, program) = (at_boot(file), units.join(program));
             Output::success(format!(
-                "x = {{\n\tstate = {state}\n\tprogram = {}\n\tusername = _v3s\n}}\n",
+                "x = {{\n\tpath = {}\n\tstate = {state}\n\tprogram = {}\n\tusername = _v3s\n}}\n",
+                file.display(),
                 program.display()
             ))
         };
-        let bridge = said("bridge/bin/bridge", "running\n\tpid = 41");
-        let agent = |state: &str| said("deploy/hgl-ai-deploy", state);
+        let bridge = said("bridge-a.pair", "bridge/bin/bridge", "running\n\tpid = 41");
+        let agent = |state: &str| said("deploy-agent", "deploy/hgl-ai-deploy", state);
         let look = |agent: Output| {
             let gone = Output::failure(113, "");
             let jobs = [
@@ -1372,7 +1488,7 @@ mod tests {
                 ("bridge-b", gone),
                 ("deploy-agent", agent),
             ];
-            seat_rows(&Mac(jobs.into()), &host, &s)
+            seat_rows(&Mac(jobs.into(), PathBuf::new()), &host, &s)
         };
         let out = look(agent("running\n\tpid = 42"));
         let names: Vec<_> = out.iter().map(|r| r.name.as_str()).collect();
@@ -1380,6 +1496,8 @@ mod tests {
         assert!(out.iter().all(|r| r.level == Level::Ok), "{out:?}");
         for agent in [
             agent("not running"),
+            agent("spawn scheduled"),
+            said("other", "deploy/hgl-ai-deploy", "running\n\tpid = 42"),
             Output::failure(113, ""),
             Output::failure(1, ""),
         ] {
