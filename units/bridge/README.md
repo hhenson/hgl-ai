@@ -152,7 +152,9 @@ new admissions, cancels any older in-flight reading or retry sleep and fences
 out superseded results by generation, and starts a fresh reading at once while
 leaving any running turn's recorded account untouched. Each login has a task of
 its own, so a slow one holds up nothing else. Logins added, renewed or removed
-are picked up at the next beat.
+are picked up at the next beat or rules update, whichever comes first. A
+login named in the rules without a local registration, or whose adaptor cannot
+find its login directory, is named in the bridge log and health checks.
 
 - The figures and their times are the adaptor's, whole. `no-login` and
   `not-signed-in` give `signed_in: false` with no figures. No turn can start under such

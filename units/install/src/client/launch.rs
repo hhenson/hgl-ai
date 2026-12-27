@@ -34,6 +34,13 @@ fn reader_file(host: &Host, app: &str) -> PathBuf {
     host.base.join("services").join(format!("{app}.toml"))
 }
 
+fn hub_table(endpoint: &str, key: &Path) -> toml::Table {
+    toml::Table::from_iter([
+        ("url".to_owned(), endpoint.into()),
+        ("credential".to_owned(), key.display().to_string().into()),
+    ])
+}
+
 fn location(cfg: &toml::Table) -> Option<&toml::Value> {
     cfg.get("deploy")?.get("manifests")
 }
@@ -255,22 +262,32 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
     }
 
     // Paths alone: the key stays where only the service login reads it.
-    pub(super) fn operator(&mut self, host: &Host, endpoint: &str) -> Result<()> {
-        let mut hub = toml::Table::new();
-        hub.insert("url".into(), endpoint.into());
-        let key = host.credentials().join("operator.cred");
-        hub.insert("credential".into(), key.display().to_string().into());
+    pub(super) fn operator(&mut self, host: &Host, settings: &Settings) -> Result<()> {
+        let keys = host.credentials();
+        let hub = hub_table(&settings.endpoint, &keys.join("operator.cred"));
         let mut file = toml::Table::new();
         // The builder's and the tester's commands read the common table.
         file.insert("hub".into(), hub.clone().into());
+        let section = |hub: toml::Table| toml::Table::from_iter([("hub".to_owned(), hub.into())]);
         for unit in ["rules", "state", "usage", "lander"] {
-            let own = toml::Table::from_iter([("hub".to_owned(), hub.clone().into())]);
-            file.insert(unit.into(), own.into());
+            file.insert(unit.into(), section(hub.clone()).into());
         }
-        self.add(
-            host.base.join(OPERATOR),
-            Input::Text(toml::to_string(&file)?),
-        )
+        // Upgrade only the exact pre-scheduler file through the usual pin journal.
+        let path = host.base.join(OPERATOR);
+        let key = path
+            .strip_prefix(&host.home)?
+            .to_str()
+            .context("bad operator path")?;
+        if let Some(pin) = settings.files.get(key)
+            && pin.sha == digest(toml::to_string(&file)?.as_bytes())
+        {
+            self.1.files.insert(path.clone());
+        }
+        // Only the offline tick also takes the scheduler lease.
+        let scheduler = crate::hub::SCHEDULER;
+        let own = hub_table(&settings.endpoint, &keys.join(format!("{scheduler}.cred")));
+        file.insert(scheduler.into(), section(own).into());
+        self.add(path, Input::Text(toml::to_string(&file)?))
     }
 
     /// Other text for settings that are staged already.
@@ -326,7 +343,54 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         let root = host.commands();
         let unit = root.join("units").join(name);
         let exe = unit.join(format!("bin/hgl-ai-{name}"));
-        if name == "tree" && crate::places::shared(host) {
+        if host.role == Role::Seat && crate::requests::WORKERS.contains(&name) {
+            let program = unit.join("bin").join(name);
+            self.program(program.clone(), p)?;
+            let groups = if name == "builder" {
+                "build|builder"
+            } else {
+                "test"
+            };
+            self.add(
+                exe.clone(),
+                Input::Script(format!(
+                    r#"#!/bin/sh
+set -eu
+# Find the operation as the kit parser does, then pass through the original arguments.
+group_seen=
+file_value=
+operation=--help
+for word do
+    if [ -n "$file_value" ]; then
+        file_value=
+        continue
+    fi
+    case $word in
+        --json|--host-file=*|--request=*) continue ;;
+        --host-file|--request) file_value=$word; continue ;;
+    esac
+    if [ -z "$group_seen" ]; then
+        case $word in
+            {groups}) group_seen=yes; continue ;;
+        esac
+    fi
+    operation=$word
+    break
+done
+if [ -n "$file_value" ]; then
+    echo "$file_value needs a file" >&2
+    exit 2
+fi
+case $operation in
+    status|log) exec {} "$@" ;;
+    help|-h|--help) echo 'Available on this seat: status ID, log ID [--step STEP]' ;;
+    *) echo 'Only status and log are available on this seat' >&2; exit 2 ;;
+esac
+"#,
+                    arg(&program)?
+                )),
+            )?;
+        } else if name == "tree" && crate::places::shared(host) {
             let program = unit.join("bin/tree");
             self.program(program.clone(), p)?;
             self.add(
@@ -545,9 +609,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         let credential = host.credentials().join(format!("{role}.cred"));
         let mut cfg = toml::Table::new();
         let mut table = p.settings.clone();
-        let mut hub = toml::Table::new();
-        hub.insert("url".into(), s.endpoint.clone().into());
-        hub.insert("credential".into(), credential.display().to_string().into());
+        let hub = hub_table(&s.endpoint, &credential);
         let mut set = |key: &str, v: toml::Value| -> Result<()> {
             ensure!(
                 table.insert(key.into(), v).is_none(),
@@ -623,7 +685,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         cfg.insert(name.into(), table.into());
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;
-        let path = if host.role.builds() {
+        let path = if host.role.builds() && crate::requests::WORKERS.contains(&name) {
             mac::environment(host)?
         } else {
             format!("export PATH={}", shell_quote(&service_path(&host.home)))

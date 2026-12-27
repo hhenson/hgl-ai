@@ -1,7 +1,10 @@
 //! The contract tests of the unit, from its `unit.toml` (kit `testing::contract`): each
 //! `ok` example of `cmd.checks.*.v1` is run and checked, each `bad` one must fail.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use hgl_ai_kit::testing::{contract, schema::Schemas};
 use serde_json::json;
@@ -69,7 +72,7 @@ fn the_commands_play_their_examples() {
             for path in files {
                 let path = data.contracts().join(path);
                 assert!(
-                    report.played.contains(&path.display().to_string()),
+                    report.played.iter().any(|played| Path::new(played) == path),
                     "{} was not played",
                     path.display()
                 );

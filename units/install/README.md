@@ -50,8 +50,9 @@ the command line.
    recorded bucket that is missing still refuses, and nothing is made.
    `receiver` has a key and a bucket but is no service.
 2. On macOS use the verified homes and dormant launch jobs from #2663. In
-   the seat home supply only that host's private 0600 bridge credential. The
-   Mac has no operator key. A deploy agent is optional there and has a key of
+   the seat home supply that host's private 0600 bridge credential. The
+   Mac has no operator key. If this Mac runs the fleet scheduler, see below.
+   A deploy agent is optional there and has a key of
    its own, see "The deploy agent of a Mac". Builder and tester have a home
    of their own, see "The build home of a Mac". One person's own Mac needs
    no account and no root step, see "One person's own Mac".
@@ -119,7 +120,7 @@ the command line.
    `services/<role>.toml` files through `HGL_AI_HOST_FILE`. The builder
    runs `builder serve`, the tester runs `test serve`, each with its own
    `[hub]`, `[tree]` and unit settings. Deploy takes `serve` or `agent`.
-   Both are local to the hub. Other service inputs must support a
+   The scheduler takes `serve`. Other service inputs must support a
    zero-argument start. With per-host worker contracts, use the
    qualified principal in the profile. The local worker launcher keeps
    its short name.
@@ -176,6 +177,10 @@ the command line.
    adaptors even when they have no command groups. On Mac the launchers
    retain the bootstrap Git directory before system tools. Private vendor
    programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
+
+   On a Mac seat, the build and test wrappers offer status and log, and the
+   seat has no builder or tester service credentials, so direct starts are
+   subject to the existing hub permissions and sandbox.
 
    Stage replaces nothing that it staged before, unless the program's table
    says `replace = true`. Then the program and its settings become the ones in
@@ -259,6 +264,47 @@ the command line.
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
 
+## One scheduler for the fleet
+
+1. As the Linux service user, run `install prepare` and `install apply` with
+   the current hub profile. Adding the scheduler alone reloads the hub and
+   leaves all services running. Keep the issued `nats/credentials/scheduler.cred`
+   in place.
+2. Stage `[program.scheduler]` on the Linux hub for the operator's commands
+   with the reviewed `path`, `sha256` and `manifest` from the staging instructions.
+   Stage writes `[scheduler.hub]` in `services/scheduler.toml`. It also updates
+   an existing `operator.toml` without restarting any service.
+3. Run the service on **one** host. If it runs on a Mac, keep the Linux
+   service disabled. Privately copy the scheduler key to the Mac's
+   `credentials/scheduler.cred` (0600) and stage the macOS build there
+   (#6158). The scheduler lease allows one generator.
+4. Start rules and deploy before the scheduler. Stop the scheduler first
+   for a full shutdown. Disable it on the old host before moving it.
+
+| Host | Start | Stop and disable |
+| --- | --- | --- |
+| Linux hub | `install start scheduler` | `systemctl --user disable --now hgl-v3-scheduler.service` |
+| Single-user Mac | `install apply --single-user` | `install stop scheduler --single-user` |
+| Dedicated Mac, after the owner registers the dormant job (#6160) | From the seat home, `../launch-scheduler start` | Remove `queue-scheduler/ready` and end the job |
+
+Linux and single-user macOS need no root command. Doctor checks the local
+service or launchd job. On Linux it also asks a running scheduler for its
+lease and schedules. Use `rules show schedules` and `rules set schedules.NAME
+JSON --reason TEXT` to choose the cadence, grace and expiry. With no schedule
+there is no automatic tick. Each tick lets deploy consider a roll.
+`schedule trigger NAME` requires the running service.
+
+If the scheduler is down, use the Linux service login with the staged CLI
+and scheduler from #6158. Give the schedule name and a one-line reason.
+
+```sh
+v3=$HOME/.local/share/hgl-v3
+HGL_AI_HOST_FILE=$v3/operator.toml "$v3/bin/hgl-ai" schedule tick NAME --reason "scheduler down"
+```
+
+The command refuses a held lease. Otherwise it gives one immediate tick,
+records the operator and reason, and leaves planned ticks unchanged.
+
 ## The build home of a Mac
 
 The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them
@@ -268,7 +314,7 @@ directories of both is refused, and so is a host file of the other role.
 
 | | Seat home | Build home |
 | --- | --- | --- |
-| Services | `bridge.<host>`, `deploy-agent.<host>` | `builder.<host>`, `tester.<host>` |
+| Services | `bridge.<host>`, `deploy-agent.<host>`, optional `scheduler` | `builder.<host>`, `tester.<host>` |
 | Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
 | Refused | builder, tester, `[contracts]`, `[build_home]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `[load]`, `tree.shared_places` |
 
@@ -331,9 +377,13 @@ it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. Its health on the hub is
 asked on the hub's host, where the operator's key is.
 
+Once root has moved a service to its own directory (`install mac-pairs`), its row, also of
+the bridge and of deploy's agent in the seat home, says which slot launchd runs. Both at once
+is right for a unit that hands over its work.
+
 ## One person's own Mac
 
-`--single-user` runs the bridge, and the builder and the tester where they are staged,
+`--single-user` runs the staged bridge, workers and optional fleet scheduler
 in your own macOS login: no `sudo`, no other account (#5353). Use accounts of their own
 on a shared or unattended Mac. A Mac that has those is refused here.
 
@@ -341,7 +391,8 @@ Everything is in `.hgl-v3-single-user` in your home, 0700, and that directory is
 `HOME` of every service and CLI. Of your own files only the definitions
 `Library/LaunchAgents/org.hgl-ai.v3.single.<service>.plist` are written.
 
-**`apply` refuses, and writes and starts nothing, until the staged cap has the single-user rules (#5423).**
+**The bridge and workers require a staged cap with the single-user rules (#5423)
+before `apply` starts anything.** The scheduler runs no jobs.
 
 All processes have your UID, so Seatbelt is the only boundary. `apply` therefore first asks
 cap, in each profile that the services use, whether a run is kept from the service's key,
@@ -353,7 +404,7 @@ session. No Mac has run this yet: its tests play launchd, the account records an
 | Command, each with `--single-user` | Does |
 | --- | --- |
 | `install prepare` | Makes the private directories. What is there stays |
-| `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
+| `install stage < FILE` | As step 3, for `bridge.<host>`, `builder.<host>`, `tester.<host>`, roles, seat adaptors and commands. Put `credentials/<role>.<host>.cred` there first, 0600. For `scheduler` see "One scheduler for the fleet". The workers also need `toolchain`, `[tree]`, `[contracts]` and their tools, as in "The build home of a Mac". `[landing]`, `[manifests]`, the workers' forge login, shared places and every other service are refused |
 | `install login ACCOUNT --runtime RUNTIME [--pasted] [--reauth]` | Signs an account in. A runtime whose CLI has no login directory of its own on macOS (Claude, AGY) is refused: it could replace your own sign-in |
 | `install apply [--bridge-exit-seconds N]` | Writes and loads a LaunchAgent for each staged service, now and for each login. One that runs with the same definition is left alone, one that ended is started again, and one that was disabled is enabled. `N` is how long the bridge may end its running turns before launchd kills it: 86400, or what an earlier run set |
 | `install stop [SERVICE...]` | Ends all or these, and removes their definitions. The stack stays. Do it before a stage that replaces a program, for all services before one that replaces `cap`, then `apply` |
@@ -532,8 +583,9 @@ instead: only it can say whether its saved evidence is complete. In both cases
 `lander evidence` must be ok before the next landing, with no place missing.
 
 **The operator's commands.** Stage writes `.local/share/hgl-v3/operator.toml`,
-which names the hub and the operator's key by path and holds no secret. As the
-service login:
+which holds paths to keys on the same hub. `[hub]` uses `operator.cred`.
+For an offline tick, `[scheduler.hub]` also names `scheduler.cred`.
+As the service login:
 
 ```sh
 v3=$HOME/.local/share/hgl-v3
@@ -1186,6 +1238,7 @@ path = "/reviewed/hgl-ai-forge"
 sha256 = "..."
 lander = "v3-lander"                # the v3 lander's own user on the forge
 repositories = ["owner/name"]       # where v3 lands: one first, more later
+shared = []                         # those where v2 can land too, see "The shared landing window"
 service = "forgejo.service"         # the default
 # root, database and state come from the forge's settings unless given
 [receiver.settings]                 # further [receiver] settings, such as waits
@@ -1312,6 +1365,146 @@ fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rule
 the names of the readers: correct the cause and run the same command again. Until
 then `install landing FILE` refuses. To go back later, give the earlier
 reviewed file the same way.
+
+## The shared landing window
+
+`install window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]]`, run as
+root, is for a `main` that v2 and v3 share (#2674, #2413). One stack at a time may land there.
+Without `--to` it only says who has the right to move `main`, who can use it now, and what is
+not in order. It makes and deletes one temporary administrator on the forge, as `install
+landing` does.
+
+With `--to` it changes one thing: the protection of `main`. It stops and starts nothing, and
+moves no mark. What an operator has to do first is a `DO:` line, and what it could not find
+out a `NOT KNOWN:` line. Either one holds every write back.
+
+**`--to v2` and `--to none` refuse as long as v3's lander states no result.** It has to state,
+under its lease, that nothing is left to settle at the mark on the forge. No contract has that
+yet (#5425), and the queue, the health check and `followed` do not show it: an override that is
+under way has no ask. That v3's lander owes this is kept in the record, whoever is on the lists
+of `main` later, and holds without a record too. `--to v3` works, also where both have the
+right: v3's lander settles its own first.
+
+**`--despite REASON`** is the operator's way past that, with `--to v2` or `--to none`. It goes on
+only if v3's lander has stated nothing, and
+
+- its queue is there and has no open ask,
+- its health check `landing` names nothing of the repository, or it is stopped, in either slot
+  and as a single service,
+- the mark is there, and names the live receiver, and
+- it is stopped, or `followed = true` is set for the repository.
+
+It goes past nothing else, is for one change, and has to hold at each step up to its end: a run
+that goes on needs it again, and so does another target. The record keeps who, when, why and
+what the three showed, for the last 50 times. The run prints what is not proven: a push that is
+still on its way finds no right on `main`, but a landing from just before can be stated late. So
+v3 gets the window back only if the newest landing that its lander has stated is of the actual
+`main`. Where v3 had the right in between, also for a moment, or its mark
+has moved, v2's window needs a new word. Before a stopped lander starts again, set `followed`.
+
+**No write is made unless both stacks are stopped for the repository.** First the right goes
+from the stack that has it, then the other one gets it. So a run can end anywhere: at each
+moment at most one can land, and mostly none.
+
+| Stopped | Means |
+| --- | --- |
+| v2 | Each copy in `settings` has the repository on this forge, lists it, and has `lander_serves`, `train` and `coordinator_lands` off. Each of `runners` is down, or started after those files last changed, so it can go on for other repositories. Each of `stopped` is down and disabled, and what such a timer starts is over. Each of `scripts` is where it was, with no right to it (`chmod 0`), and no process names it or has it open. v2's own `doctor --landing-released` says that no lease is held and nothing is left to recover, on the hub that `hub` names. |
+| v3 | `followed = true` for the repository in the landing rules that v3 has pinned, no open ask, and for `--to v2` and `--to none` the result of its lander, or `--despite` (above). |
+
+1. Stop new asks for the stack that has the window, and let the open ones end or drop them.
+2. Stop both for the repository, as in the table. In v2 it stays listed.
+3. Run `install window FILE --to STACK`. It takes the right away. If the incoming stack is not
+   known to have the actual `main`, it stops there.
+4. Let that stack take `main` into its records, and refresh the checks that rest on an earlier
+   one. Then run the command again with `--reconciled` and that commit. If `main` has moved
+   since v3's last window, v3's lander has to have stated a landing with the actual `main` as
+   well, and so it has where v2 had the right beside v3 or after `--despite`. It does so for
+   each merge of a pull request while it follows. After a push without one v3 waits for the
+   next merge.
+5. Switch the stack on: v2 by its own checks, v3 by taking `followed` out with `--policy`. As
+   long as it is off, each run checks it again.
+
+- **`main` or the mark moved** while both were stopped, also during the last write: the run
+  stops and names both commits. See whose push it was. The incoming stack then needs the new
+  `main` too, as in step 4. A mark that is gone is never taken for one that has moved.
+- **The receiver** has to guard the mark, whichever stack gets the window: the reviewed
+  program, its settings with the lander's number, `main` and this hub, and both hooks as
+  `install landing` wrote them, in the place where Git finds them by the settings of the
+  forge's own Git home. A copy of the forge's own hook is tried on a hook that takes and one
+  that refuses. The receiver's `state N` has to say that nothing is stalled. The forge's user
+  looks, as its service sees the files. After `renew`, or with another repository
+  in its place, v3's lander has to make a new mark before v2 can get the window. The receiver
+  itself says what it is, by a question as the lander asks it (`receiver-question.v1`).
+- **The rule.** It sends only who may push and who may merge. Every other field has to be right
+  before, and the same afterwards. A name, team or deploy key that FILE does not know stops the
+  run. A user of `keep` may be there. A write takes it off, since sending it again could undo
+  that somebody just took it off. Who shall be there puts it back once the window is given.
+- **The required statuses** are changed by a person on the forge, once neither stack has the
+  right and before the window is given:
+  those of the incoming stack in, those that only the other one writes out. A run names each.
+  The forge takes only a whole list, so a write of it could lose one that was just added.
+- **Other writers of the rule.** The forge takes no condition with a write. The lock of root's
+  commands keeps `install landing` out, and v2's repair has to be stopped, with its schedule and
+  its last run. Right before the write everything is read again, and a difference stops it.
+- **A write without an answer** could still be applied later, also where the forge already shows
+  it. The record has the administrator that sent it. The next run sees to it that the same
+  forge has it no more, and from then on nothing of it is taken. So no further write is made
+  until the forge's service has started after that: run the command again, restart the service
+  when it says so, and run it once more.
+- **What v3's lander has stated** is read from the hub's events, in a step of its own that
+  ends at three quarters of `step_wait`. The record keeps how far it came. On a hub with many events the first time
+  takes more runs, as each says. A stream that was made again is read from its beginning.
+  Of a train only the last landing's statement counts, since each names the `main` after all.
+- **A person** must not change the protection while this runs. The forge takes the two lists
+  whole and with no condition, so who is added to them in the moment of a write is lost. Nobody
+  gets a right back that was just taken. The record has both lists as they were at the last read
+  before each write, and at the first read after it, for the last 50 writes. That
+  read is kept also by a run without `--to`, and by one that fails after it. A name that was
+  added in between is in neither: whoever added it makes the edit again. This rest is accepted
+  (#2674, the operator's ruling on the two lists).
+- **`receiver.shared`** in the file of `install landing` has to name the repository. That
+  command then never gives v3's lander the right to push there, and does all else. It does the
+  same for a repository with a record of this command.
+- **The record**, `/etc/hgl-v3/window-OWNER~NAME.json`, keeps the last write asked for, the
+  mark, where each stack last had `main`, and the last 50 windows. It has no credential. One
+  that cannot be read stops both commands.
+
+```toml
+landing = "/reviewed/first-landing.toml" # the file of `install landing`
+repository = "owner/name"
+keep = ["owner"]                    # who else may stay on the lists of main, default none
+
+[v2]
+principal = "v2-lander"             # its lander's user on the forge
+user = "example-lander"             # the login of its check
+check = ["/usr/bin/hgl-ai", "--config", "/etc/example/landing.toml"]
+hub = "lander key ..."              # the reviewed text of the row `lander hub` of that check
+api_base = "https://forge.example/api/v1" # default that of v3's forge adaptor
+settings = ["/etc/example/landing.toml"] # every copy from which something lands
+runners = [{ unit = "example-lander.service" }]
+stopped = [{ unit = "example-train@name.timer", user = "controller" }]
+                                    # also what repairs the protection by a schedule. A
+                                    # masked timer needs `starts = "NAME.service"`
+scripts = ["/opt/example/land.sh"]
+statuses = ["gate"]                 # required in its window alone, default none
+status_writer = "v2-gate"
+status_head = "..."                 # a commit that v2 has judged, which shows that writer
+
+[v3]                                # statuses, status_writer and status_head, default none
+```
+
+**Limits.** It knows of v2 only what FILE names, and on this host alone. A process that has read
+its script to the end and closed it, as Python does, is known by its command line only.
+
+From v2 at `4813c0b98df09c01da4606d898ff7290cdee6224`, the `main` at which the
+source was read for this port (#2674 names `564092ab`). No crate is linked:
+
+| v2, in `crates/` | Here |
+| --- | --- |
+| `install/src/doctor/lander.rs` `released`, `hgl-ai/src/cmd/doctor.rs` `landing_handoff`, `gh/src/land/service.rs` `recovery_pending` | Not copied: they read v2's hub. v2's own command runs them, and its three rows have to be there. That it is listed with all modes off is checked here as well. |
+| `install/src/forge/provision.rs` `landing_fields`, `configured_fields`, `protection_differences` | `window.rs` `fields`, `holds`. The tests of the fields, of what is not owned and of the order of names are in `window/tests.rs`. |
+| `install/src/doctor/forge.rs` `protection_problems` | `window.rs` `problems`, with its cases. |
+| The lander's heartbeat, mirror and candidate checks | Omitted: they are v2's own before it is switched on. |
 
 ## A change of a running hub
 

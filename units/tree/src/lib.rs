@@ -2113,14 +2113,15 @@ pub fn clear_stale_index_lock(src: &Path) -> bool {
     clear_stale_lock(&lock)
 }
 
-/// Remove a git lock file no running process holds open (a killed git left it).
+/// Remove a Git lock when the probe finds no holder, or when the probe is
+/// inconclusive and the lock has reached the age guard.
 pub(crate) fn clear_stale_lock(lock: &Path) -> bool {
     let lock = lock.to_path_buf();
     let Ok(meta) = std::fs::metadata(&lock) else {
         return false;
     };
     if held_open(&lock, &meta) {
-        tracing::info!(lock = %lock.display(), "a git lock is held by a running process; left");
+        tracing::info!(lock = %lock.display(), "kept a git lock that may still be held");
         return false;
     }
     match std::fs::remove_file(&lock) {
@@ -2139,28 +2140,13 @@ pub(crate) fn clear_stale_lock(lock: &Path) -> bool {
 /// counts as held unless the file is older than an hour.
 fn held_open(path: &Path, meta: &std::fs::Metadata) -> bool {
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let id = (meta.dev(), meta.ino());
-        let Ok(procs) = std::fs::read_dir("/proc") else {
-            return true;
-        };
-        for p in procs.flatten() {
-            let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
-                continue;
-            };
-            if fds
-                .flatten()
-                .any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| (m.dev(), m.ino()) == id))
-            {
-                return true;
-            }
-        }
+    let state = {
         let _ = path;
-        false
-    }
+        command::probe_linux_git_lock(meta)
+    };
     #[cfg(not(target_os = "linux"))]
-    {
+    let state = {
+        use command::GitLockState;
         let run = |program: &str| {
             std::process::Command::new(program)
                 .arg("-t")
@@ -2181,13 +2167,23 @@ fn held_open(path: &Path, meta: &std::fs::Metadata) -> bool {
                 run("lsof")
             }
         };
-        held_open_or_age(probe(), meta.modified().ok().and_then(|t| t.elapsed().ok()))
-    }
+        match probe() {
+            Ok(true) => GitLockState::Held,
+            Ok(false) => GitLockState::Stale,
+            Err(_) => GitLockState::Unknown,
+        }
+    };
+    held_open_or_age(state, meta.modified().ok().and_then(|t| t.elapsed().ok()))
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
-fn held_open_or_age(probe: std::io::Result<bool>, age: Option<std::time::Duration>) -> bool {
-    probe.unwrap_or_else(|_| age.is_none_or(|age| age < std::time::Duration::from_secs(3600)))
+const GIT_LOCK_AGE_GUARD: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn held_open_or_age(state: command::GitLockState, age: Option<std::time::Duration>) -> bool {
+    match state {
+        command::GitLockState::Held => true,
+        command::GitLockState::Stale => false,
+        command::GitLockState::Unknown => age.is_none_or(|age| age < GIT_LOCK_AGE_GUARD),
+    }
 }
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {
@@ -2405,14 +2401,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_lock_probe_uses_age_fallback() {
-        use std::time::Duration;
-        let failed = || Err(std::io::Error::other("spawn failed"));
-        assert!(held_open_or_age(failed(), None));
-        assert!(held_open_or_age(failed(), Some(Duration::from_secs(3599))));
-        assert!(!held_open_or_age(failed(), Some(Duration::from_secs(3600))));
-        assert!(held_open_or_age(Ok(true), Some(Duration::from_secs(3600))));
-        assert!(!held_open_or_age(Ok(false), None));
+    fn unknown_lock_probe_keeps_lock_when_age_is_unavailable() {
+        assert!(held_open_or_age(command::GitLockState::Unknown, None));
     }
 }
 

@@ -709,6 +709,12 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
         assert!(out.status.success(), "{out:?}");
         return;
     }
+    // A stale lock must qualify for cleanup even with incomplete process visibility.
+    let stale_lock = |path: &Path| {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        file
+    };
     let e = env();
     let c = e
         .trees
@@ -717,7 +723,7 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
     let src = c.dir.join("src");
     std::fs::write(src.join("dirty.txt"), "wip\n").unwrap();
     let gitdir = git_dir(&src).unwrap();
-    std::fs::write(gitdir.join("index.lock"), "").unwrap();
+    drop(stale_lock(&gitdir.join("index.lock")));
     let rm = e
         .trees
         .remove(&seat("w1"), &task(1), false)
@@ -734,7 +740,7 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
         .create(&seat("w1"), &task(2), &implement("Two"))
         .unwrap();
     let lock = git_dir(&c.dir.join("src")).unwrap().join("index.lock");
-    std::fs::write(&lock, "").unwrap();
+    drop(stale_lock(&lock));
     let again = e
         .trees
         .create(&seat("w1"), &task(2), &implement("Two"))
@@ -742,9 +748,8 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
     assert!(again.reused);
     assert!(!lock.exists());
     assert!(again.record.size_bytes > 0, "a kept tree is measured too");
-    // One a live process holds is left alone.
-    std::fs::write(&lock, "").unwrap();
-    let _held = std::fs::File::open(&lock).unwrap();
+    // A live holder keeps the lock in place even past the age guard.
+    let _held = stale_lock(&lock);
     assert!(!clear_stale_index_lock(&c.dir.join("src")));
     assert!(lock.exists());
 }

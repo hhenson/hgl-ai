@@ -374,7 +374,7 @@ pub(crate) fn sync_binding(login: &Path, dir: &Path) -> io::Result<()> {
     let login_fd = held.login.as_fd();
     let Some(bytes) = classify_login(read_login_at(login_fd)?)? else {
         clear_gen_at(login_fd);
-        return clear_binding_at(dir_fd.as_fd(), login);
+        return clear_binding_at(login_fd, dir_fd.as_fd(), login);
     };
     let digest = sha256_hex(&bytes);
     let target_id = active_gen_id_at(login_fd, &digest)?;
@@ -382,13 +382,23 @@ pub(crate) fn sync_binding(login: &Path, dir: &Path) -> io::Result<()> {
     update_binding_at(login_fd, dir_fd.as_fd(), login, &bytes, target)
 }
 
-fn clear_binding_at(dir: BorrowedFd<'_>, login: &Path) -> io::Result<()> {
+fn clear_binding_at(login_fd: BorrowedFd<'_>, dir: BorrowedFd<'_>, login: &Path) -> io::Result<()> {
     binding_auth_state(dir, login)?;
+    let stamp = read_binding_gen_at(dir);
     for name in [FILE, BINDING_GEN] {
         match unlinkat(dir, name, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}
             Err(e) => return Err(e.into()),
         }
+    }
+    let cleanup = stamp.and_then(|stamp| match stamp {
+        Some(BindingGen::Pending(pending)) => retire_staged_binding_at(login_fd, &pending),
+        _ => Ok(()),
+    });
+    if let Err(e) = cleanup {
+        tracing::warn!("retiring staged credential after sign-out: {e}");
+        mark_pending_for_cleanup_at(login_fd);
+        return Err(e);
     }
     Ok(())
 }
@@ -629,25 +639,22 @@ pub(crate) fn discard_binding_staging(held: &Lock, dir: BorrowedFd<'_>) {
             return;
         }
     };
-    let staging = match open_staging_dir_at(login_fd, false) {
-        Ok(Some(s)) => s,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!("opening staging directory for forgotten binding: {e}");
-            mark_pending_for_cleanup_at(login_fd);
-            return;
-        }
-    };
-    let sfd = staging.as_fd();
-    if let Err(e) = unlink_staged_if_matching(
-        sfd,
-        &pending.staged_tmp,
-        pending.target_dev,
-        pending.target_ino,
-    ) {
+    if let Err(e) = retire_staged_binding_at(login_fd, &pending) {
         tracing::warn!("retiring staged credential for forgotten binding: {e}");
         mark_pending_for_cleanup_at(login_fd);
     }
+}
+
+fn retire_staged_binding_at(login_fd: BorrowedFd<'_>, pending: &PendingGen) -> io::Result<()> {
+    let Some(staging) = open_staging_dir_at(login_fd, false)? else {
+        return Ok(());
+    };
+    unlink_staged_if_matching(
+        staging.as_fd(),
+        &pending.staged_tmp,
+        pending.target_dev,
+        pending.target_ino,
+    )
 }
 
 /// Retire orphaned staged credential files left inside the verified private
@@ -1172,7 +1179,7 @@ fn sync_bindings(
         };
         let result = match bytes {
             Some(bytes) => update_binding_at(login_fd, dir.as_fd(), login, bytes, target_id),
-            None => clear_binding_at(dir.as_fd(), login),
+            None => clear_binding_at(login_fd, dir.as_fd(), login),
         };
         if let Err(e) = result {
             report.record(format!("updating binding credentials: {e}"));
@@ -1518,6 +1525,47 @@ mod tests {
             present(d.path()).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn signed_out_binding_sync_retires_an_interrupted_update() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let dir = login.join("sessions/worker.impl.demo.12.1");
+        fs::create_dir_all(&dir).unwrap();
+        let old = br#"{"OPENAI_API_KEY":"old-fixture"}"#;
+        let new = br#"{"OPENAI_API_KEY":"new-fixture"}"#;
+        fs::write(dir.join(FILE), old).unwrap();
+        let staged_path = {
+            let held = lock(login).unwrap();
+            let login_fd = held.login.as_fd();
+            let binding_fd = openat(CWD, &dir, DIR, Mode::empty()).unwrap();
+            let staging = open_staging_dir_at(login_fd, true).unwrap().unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            let update = begin_binding_update(
+                login_fd,
+                Some(staging.as_fd()),
+                binding_fd.as_fd(),
+                login,
+                new,
+                Some(&id),
+            )
+            .unwrap();
+            let BindingUpdate::Commit { staged_auth, .. } = update else {
+                panic!("expected binding commit");
+            };
+            login.join(STAGING_DIR).join(&staged_auth.tmp)
+        };
+
+        fs::write(login.join(FILE), b"{}").unwrap();
+        assert!(staged_path.is_file());
+        assert!(dir.join(BINDING_GEN).is_file());
+        assert!(!login.join(PENDING).exists());
+        sync_binding(login, &dir).unwrap();
+        assert!(!dir.join(FILE).exists());
+        assert!(!dir.join(BINDING_GEN).exists());
+        assert!(!staged_path.exists());
+        assert!(!login.join(PENDING).exists());
     }
 
     #[test]

@@ -60,7 +60,11 @@ pub const APPLICATIONS: &[&str] = &[
     "deploy-agent",
     "notifier",
     "console",
+    SCHEDULER,
 ];
+
+/// One generator for the fleet, wherever the operator stages it.
+pub const SCHEDULER: &str = "scheduler";
 
 /// Services that send no request yet, whatever the contracts let them ask. The console
 /// stays here until the corrections to its sign-in are read again (hgl-ai#3931).

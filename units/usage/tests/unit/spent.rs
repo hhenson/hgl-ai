@@ -408,6 +408,18 @@ async fn long_worker_roles_and_topics_keep_distinct_bounded_seats() {
     for (n, seat) in seats.into_iter().enumerate() {
         let mut body = spent_worker_turn(Some("claude-a"));
         body["id"] = json!(format!("20261219T120000Z-host-a-seat-1-{}", n + 1));
+        if let Some(issue) = seat.get("issue") {
+            body["task"] = json!({"repo": seat["repo"], "issue": issue});
+            body["target"]["repo"] = seat["repo"].clone();
+            body["target"]["issue"] = issue.clone();
+        } else {
+            let fields = body.as_object_mut().unwrap();
+            for field in ["task", "binding", "start_head", "end_head", "forge_has"] {
+                fields.remove(field);
+            }
+            body["target"] = json!({"kind": "inbox"});
+            body["can_write"] = json!(false);
+        }
         body["seat"] = seat;
         b.turn(2, &format!("turn-long-{n}"), body).await;
     }

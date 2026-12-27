@@ -1,0 +1,6 @@
+{
+  "why": "the event is about another repository",
+  "in": "evt.lander.landed.v1",
+  "at": "/env/about/repo",
+  "value": "other"
+}

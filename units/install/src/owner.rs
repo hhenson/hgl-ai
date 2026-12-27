@@ -30,6 +30,7 @@ mod console;
 mod pairs;
 mod release;
 mod sudo;
+mod window;
 
 /// Set by a signal to stop. A run then ends at its next step, and still
 /// deletes its temporary administrator and starts what it stopped.
@@ -195,6 +196,10 @@ struct Receiver {
     #[serde(default = "forge_service")]
     service: String,
     repositories: Vec<String>,
+    /// Those of them where v2 can land too. This command never gives v3's lander the right to
+    /// push there: `install window` does.
+    #[serde(default)]
+    shared: Vec<String>,
     /// The v3 lander's own user on the forge.
     lander: String,
     /// Only where the forge's settings do not say it.
@@ -456,6 +461,17 @@ impl Plan {
             !plan.receiver.repositories.is_empty(),
             "receiver.repositories is empty"
         );
+        let sha256 = &plan.receiver.sha256;
+        ensure!(
+            sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "receiver.sha256 is no SHA-256"
+        );
+        for repo in &plan.receiver.shared {
+            ensure!(
+                plan.receiver.repositories.contains(repo),
+                "receiver.shared names {repo}, and receiver.repositories does not"
+            );
+        }
         wait(&plan.health_wait)?;
         wait(&plan.step_wait)?;
         plan.limits.validate()?;
@@ -952,6 +968,7 @@ impl Owner<'_> {
                 credential: None,
                 undo: false,
                 limits: plan.limits,
+                git_home: Some(crate::forge::git_home(ini, &running.work)?),
             },
             user: running.user,
             pid: RefCell::new(running.pid),
@@ -1519,6 +1536,10 @@ impl Owner<'_> {
 
         let mut made = Made::default();
         let (_lock, work, this) = self.begin(&mut made)?;
+        let withheld = match undo {
+            true => Vec::new(),
+            false => self.withheld(&plan.receiver)?,
+        };
         let trial = self.program(&work, "hgl-ai-receiver", &receiver)?;
 
         let home = self.home(account)?;
@@ -1839,7 +1860,15 @@ impl Owner<'_> {
             request.program = installed.clone();
             report!("forge:");
             self.install(git(), &["receiver"], ask(&request)?, limit)?;
-            access(&forge.access, Step::Allow)?;
+            let mut given = forge.access.clone();
+            given.lander.repositories.retain(|r| !withheld.contains(r));
+            access(&given, Step::Allow)?;
+            for repo in &withheld {
+                report!(
+                    "  {repo} is shared with v2, so this command changes nothing of who may \
+                     push there. install window FILE --to v3 gives v3 the right"
+                );
+            }
             // Before the v3 lander starts, which may move main itself.
             still()?;
 
@@ -2020,7 +2049,7 @@ mod tests {
     const KEY: &str = "the receiver's private key";
 
     /// The host's commands, played. `refuse` names one that fails.
-    struct Host {
+    pub(super) struct Host {
         dir: OwnedDir,
         ran: RefCell<Vec<(String, String)>>,
         /// The seconds that each command of the installer may take.
@@ -2253,6 +2282,44 @@ mod tests {
         }
     }
 
+    /// hgl-ai#2674: another run of this command is no way round the landing window.
+    #[test]
+    fn a_second_run_gives_v3_no_right_in_the_window_of_v2() {
+        let host = Host::new();
+        let allowed = || {
+            host.run().unwrap();
+            let ran = host.ran.borrow();
+            let mut asked = ran.iter().filter(|(words, _)| words == "access");
+            asked
+                .find_map(|(_, input)| {
+                    let r: access::Request = serde_json::from_str(input).unwrap();
+                    (r.step == Step::Allow).then_some(r.lander.repositories)
+                })
+                .unwrap()
+        };
+        let repos = allowed();
+        assert_eq!(repos.len(), 1);
+        // Shared from the start, also without a record.
+        let share = |on: bool| {
+            host.plan(|plan| {
+                let receiver = plan["receiver"].as_table_mut().unwrap();
+                let shared = if on { repos.clone() } else { vec![] };
+                receiver.insert("shared".into(), shared.into());
+            });
+        };
+        share(true);
+        assert!(allowed().is_empty());
+        share(false);
+        let mut record = crate::window::Record::new(&repos[0]);
+        record.intent = Some(crate::window::Holder::V2);
+        let file = host.file(&format!("base{STATE}/{}", window::record_name(&repos[0])));
+        fs::write(&file, serde_json::to_string(&record).unwrap()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(allowed().is_empty());
+        fs::remove_file(&file).unwrap();
+        assert_eq!(allowed(), repos);
+    }
+
     /// hgl-ai#4411: a child that another thread starts holds a copy of each descriptor of
     /// this process until it runs its program.
     #[test]
@@ -2270,7 +2337,7 @@ mod tests {
     }
 
     impl Host {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = OwnedDir::new("owner").unwrap();
             let at = |p: &str| dir.path().join(p);
             fs::create_dir_all(at("base/etc/f")).unwrap();
@@ -2428,12 +2495,12 @@ mod tests {
             fs::write(self.file("base/etc/f/app.ini"), ini).unwrap();
         }
 
-        fn file(&self, name: &str) -> PathBuf {
+        pub(super) fn file(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
 
         /// Write the owner's file, with one change.
-        fn plan(&self, change: impl Fn(&mut toml::Table)) {
+        pub(super) fn plan(&self, change: impl Fn(&mut toml::Table)) {
             let program = |name: &str| {
                 let path = self.file(name);
                 let sha256 = digest(&fs::read(&path).unwrap());
@@ -3264,12 +3331,19 @@ mod tests {
         );
         host.ini("loopback");
         type Change = fn(&mut toml::Table);
-        let bad: [(&str, Change); 13] = [
+        let bad: [(&str, Change); 15] = [
             ("not the reviewed file", |t| {
                 t["landing"]["sha256"] = "0".into();
             }),
-            ("receiver program", |t| {
+            ("receiver program is not the reviewed file", |t| {
+                t["receiver"]["sha256"] = "0".repeat(64).into();
+            }),
+            ("receiver.sha256 is no SHA-256", |t| {
                 t["receiver"]["sha256"] = "0".into();
+            }),
+            // A cut after 12 bytes would be inside a character.
+            ("receiver.sha256 is no SHA-256", |t| {
+                t["receiver"]["sha256"] = "0é".repeat(22).into();
             }),
             ("snapshot.dir", |t| {
                 t["snapshot"]["dir"] = "none".into();

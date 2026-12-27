@@ -13,7 +13,7 @@ use hgl_ai_kit::testing::{
     layout::{LaidOut, Layout},
 };
 use hgl_ai_kit::{About, Ctx, Draft, Handled, Hub, Unit, UtcClock};
-use hgl_ai_usage::{UsageService, spent};
+use hgl_ai_usage::{UsageService, schema, spent};
 use serde_json::{Value, json};
 
 #[path = "../tests/support/inputs.rs"]
@@ -406,29 +406,243 @@ async fn live_seat_days_over_a_restart() {
     assert!(rows.iter().all(|r| r["cost"] == each && r["turns"] == 1));
 }
 
+struct UsageRestart {
+    live: LaidOut,
+    _dir: OwnedDir,
+    settings: PathBuf,
+}
+
+impl UsageRestart {
+    async fn new(label: &str) -> Self {
+        let layout = layout();
+        let live = LaidOut::start(&layout, &["usage", "bridge.host-a", "forge", "lander"]).await;
+        let dir = OwnedDir::new(label).unwrap();
+        let credential = dir.path().join("key");
+        fs::write(&credential, live.credential("usage").render()).unwrap();
+        let settings = dir.path().join("settings.toml");
+        fs::write(
+            &settings,
+            format!(
+                "[usage.hub]\nurl = {:?}\ncredential = {credential:?}\n",
+                live.url()
+            ),
+        )
+        .unwrap();
+        Self {
+            live,
+            _dir: dir,
+            settings,
+        }
+    }
+
+    fn serve(&self) -> Daemon {
+        let mut command = Command::new(program());
+        command.env("HGL_AI_HOST_FILE", &self.settings).arg("serve");
+        Daemon::new(command.spawn().unwrap())
+    }
+}
+
+/// hgl-ai#5368: `doc.usage.model.*` and `doc.usage.host.*` fold runs, failed turns,
+/// findings, escaped defects, issue class and landings across a live daemon restart.
+#[tokio::test]
+async fn live_model_and_host_records_over_a_restart() {
+    let restart = UsageRestart::new("usage-records").await;
+    let live = &restart.live;
+    let clock = || Arc::new(UtcClock);
+    let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
+    let forge = live.connect("forge", clock()).await.unwrap();
+    let lander = live.connect("lander", clock()).await.unwrap();
+    let usage = live.connect("usage", clock()).await.unwrap();
+
+    let model_key = "doc.usage.model.claude_5fa.claude-opus-5_2e5";
+    let host_key = "doc.usage.host.host-a";
+    let mut model_writes = usage.doc_watch(model_key).await.unwrap();
+    let mut host_writes = usage.doc_watch(host_key).await.unwrap();
+
+    let head = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
+    let merge = "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f";
+
+    let mut bound = example("bridge/evt.bridge.seat.v1.examples/ok/bound.json")["body"].clone();
+    bound["host"] = json!("host-a");
+    bound["account"] = json!("claude_a");
+    bound["model"] = json!("claude-opus-5.5");
+    bound["binding"] = json!({
+        "number": 1,
+        "host": "host-a",
+        "account": "claude_a",
+        "model": "claude-opus-5.5",
+        "level": "full",
+    });
+
+    let run = example("roles/evt.roles.run.v2.examples/ok/v3-binding-1.json")["body"].clone();
+
+    let mut wrote_turn =
+        example("bridge/evt.bridge.turn.v3.examples/ok/ended.json")["body"].clone();
+    wrote_turn["account"] = json!("claude_a");
+    wrote_turn["model"] = json!("claude-opus-5.5");
+    wrote_turn["end_head"] = json!(head);
+
+    let mut fail = example("bridge/evt.bridge.turn.v3.examples/ok/failed.json")["body"].clone();
+    fail["seat"] = json!({"kind": "worker", "role": "impl", "repo": "demo", "issue": 12});
+    fail["task"] = json!({"repo": "demo", "issue": 12});
+    fail["account"] = json!("claude_a");
+    fail["model"] = json!("claude-opus-5.5");
+
+    let mut rcpt = example("roles/evt.roles.receipt.v2.examples/ok/findings.json")["body"].clone();
+    rcpt["head"] = json!(head);
+
+    let mut labelled =
+        example("forge/evt.forge.issue.v1.examples/ok/labelled.json")["body"].clone();
+    labelled["number"] = json!(12);
+    labelled["labels"] = json!([1]);
+    labelled["names"] = json!(["complexity:standard"]);
+
+    let mut landed =
+        example("lander/evt.lander.landed.v1.examples/ok/by-rules.json")["body"].clone();
+    landed["merge"]["merge_commit"] = json!(merge);
+    landed["merge"]["resulting_main"] = json!(merge);
+
+    let daemon = restart.serve();
+    bridge
+        .publish(Draft::new("evt.bridge.seat", bound).v(1).id("live-b1"))
+        .await
+        .unwrap();
+    bridge
+        .publish(Draft::new("evt.roles.run", run).v(2).id("live-r1"))
+        .await
+        .unwrap();
+    // Wait until the first run lands in the model document before restarting.
+    loop {
+        let doc = model_writes.next().await.unwrap().unwrap();
+        if doc.value["cost"]["input_tokens"] == 120_000 {
+            break;
+        }
+    }
+
+    daemon.stop();
+    bridge
+        .publish(
+            Draft::new("evt.bridge.turn", wrote_turn)
+                .v(3)
+                .id("live-t1")
+                .about(About {
+                    repo: Some("demo".into()),
+                    issue: Some(12),
+                    ..About::default()
+                }),
+        )
+        .await
+        .unwrap();
+    bridge
+        .publish(
+            Draft::new("evt.bridge.turn", fail)
+                .v(3)
+                .id("live-fail-1")
+                .about(About {
+                    repo: Some("demo".into()),
+                    issue: Some(12),
+                    ..About::default()
+                }),
+        )
+        .await
+        .unwrap();
+    bridge
+        .publish(
+            Draft::new("evt.roles.receipt", rcpt)
+                .v(2)
+                .id("live-rcpt-1")
+                .about(About {
+                    repo: Some("demo".into()),
+                    issue: Some(12),
+                    pr: Some(40),
+                    head: Some(head.into()),
+                    ..About::default()
+                }),
+        )
+        .await
+        .unwrap();
+    forge
+        .publish(
+            Draft::new("evt.forge.issue", labelled)
+                .v(1)
+                .id("live-lbl-1")
+                .about(About {
+                    repo: Some("demo".into()),
+                    ..About::default()
+                }),
+        )
+        .await
+        .unwrap();
+    lander
+        .publish(
+            Draft::new("evt.lander.landed", landed)
+                .v(1)
+                .id("live-land-1")
+                .about(About {
+                    repo: Some("demo".into()),
+                    issue: Some(12),
+                    pr: Some(40),
+                    head: Some(head.into()),
+                    ..About::default()
+                }),
+        )
+        .await
+        .unwrap();
+    bridge
+        .publish(
+            Draft::new("evt.roles.escaped", json!({"text": "escaped bug"}))
+                .v(1)
+                .id("live-esc-1")
+                .about(About {
+                    repo: Some("demo".into()),
+                    issue: Some(99),
+                    pr: Some(40),
+                    head: Some(merge.into()),
+                    ..About::default()
+                }),
+        )
+        .await
+        .unwrap();
+
+    let _restarted = restart.serve();
+    let final_model = loop {
+        let doc = model_writes.next().await.unwrap().unwrap();
+        if doc.value["folded"]["id"] == "live-esc-1" {
+            break doc.value;
+        }
+    };
+    let final_host = loop {
+        let doc = host_writes.next().await.unwrap().unwrap();
+        if doc.value["folded"]["id"] == "live-esc-1" {
+            break doc.value;
+        }
+    };
+
+    assert!(schema::accepts("doc.usage.model.v1", &final_model));
+    assert!(schema::accepts("doc.usage.host.v1", &final_host));
+    for doc in [&final_model, &final_host] {
+        assert_eq!(
+            doc["cost"],
+            json!({"input_tokens": 120_000, "output_tokens": 6_400})
+        );
+        assert_eq!(doc["findings"], 2);
+        assert_eq!(doc["failures"], 1);
+        assert_eq!(doc["by"][0]["role"], "impl");
+        assert_eq!(doc["by"][0]["class"], "standard");
+        assert_eq!(doc["by"][0]["tasks"][0]["rounds"], 1);
+        assert_eq!(doc["by"][0]["tasks"][0]["findings"], 2);
+    }
+    assert_eq!(final_model["account"], "claude_a");
+    assert_eq!(final_model["model"], "claude-opus-5.5");
+    assert_eq!(final_host["host"], "host-a");
+}
+
 /// hgl-ai#5369: per-pull-request `doc.usage.cost.<repo>.<pr>` folded across a restart,
 /// covering turns, runs, unknown token readings, review rounds, landing, and escaped defect.
 #[tokio::test]
 async fn live_pr_cost_over_a_restart() {
-    let layout = layout();
-    let live = LaidOut::start(&layout, &["usage", "bridge.host-a", "forge", "lander"]).await;
-    let dir = OwnedDir::new("usage-pr-cost").unwrap();
-    let credential = dir.path().join("key");
-    fs::write(&credential, live.credential("usage").render()).unwrap();
-    let settings = dir.path().join("settings.toml");
-    fs::write(
-        &settings,
-        format!(
-            "[usage.hub]\nurl = {:?}\ncredential = {credential:?}\n",
-            live.url()
-        ),
-    )
-    .unwrap();
-    let serve = || {
-        let mut c = Command::new(program());
-        c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
-        Daemon::new(c.spawn().unwrap())
-    };
+    let restart = UsageRestart::new("usage-pr-cost").await;
+    let live = &restart.live;
     let clock = || Arc::new(UtcClock);
     let usage = live.connect("usage", clock()).await.unwrap();
     let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
@@ -477,7 +691,7 @@ async fn live_pr_cost_over_a_restart() {
     landed["merge"]["merge_commit"] = json!(merge_commit);
     landed["merge"]["resulting_main"] = json!(merge_commit);
 
-    let daemon = serve();
+    let daemon = restart.serve();
     let opened = body("forge/evt.forge.pr.v1.examples/ok/opened.json");
     let draft = Draft::new("evt.forge.pr", opened)
         .id("pr-open-40")
@@ -543,7 +757,7 @@ async fn live_pr_cost_over_a_restart() {
         .about(about(Some(99), None, Some(merge_commit)));
     let esc_r = bridge.publish(draft).await.unwrap();
 
-    let restarted = serve();
+    let restarted = restart.serve();
     let last = loop {
         let doc = writes.next().await.unwrap().unwrap();
         if doc.value["folded"]["id"] == "esc-1" {
@@ -602,7 +816,7 @@ async fn live_pr_cost_over_a_restart() {
         .await
         .unwrap();
     let mut replayed = usage.doc_watch("doc.usage.cost-history").await.unwrap();
-    let _replayed = serve();
+    let _replayed = restart.serve();
     let _ = replayed.next().await.unwrap().unwrap();
 
     let after = usage

@@ -21,7 +21,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::build::{Platform, RemoteBoot};
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
@@ -281,8 +280,9 @@ try {{
             s.push_str(&format!("$env:{k} = {}\n", self.quote(v)));
         }
         s.push_str(&format!(
-            "Set-Location -LiteralPath {} -ErrorAction Stop\n$global:LASTEXITCODE = 0\n{run}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nexit $LASTEXITCODE",
-            self.quote(dir)
+            "Set-Location -LiteralPath {} -ErrorAction Stop\n{}",
+            self.quote(dir),
+            crate::powershell::step_script(run)
         ));
         s
     }
@@ -576,11 +576,7 @@ done"#,
     }
 }
 
-/// PowerShell's `-EncodedCommand`: base64 of the script in UTF-16LE.
-pub fn encode_ps(script: &str) -> String {
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    base64::engine::general_purpose::STANDARD.encode(utf16)
-}
+pub use crate::powershell::encode_ps;
 
 /// The lines of a listing of the remote records, if it is whole.
 fn listed_records(out: &Out) -> Result<std::str::Lines<'_>, HostError> {
@@ -3885,6 +3881,7 @@ fn copy_with_tail(
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     mod short {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),

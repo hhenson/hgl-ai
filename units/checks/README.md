@@ -260,3 +260,18 @@ crate group counts and every baseline with its count check.
 `tests.toml` runs `tests/hgl_ai_checks` and `tests/contracts` from the pack.
 `sh ci/v3-gate.sh --integration checks` selects `integration.toml` for the five
 Git fixtures and the gate script. `src/tiers.rs` checks the separation.
+
+### Windows CLI
+
+With Git for Windows and x64 MSVC Rust, run from `units/checks` on NTFS.
+The Git fixtures use temporary repositories. The gate script fixture is Unix-only.
+
+```powershell
+cargo build --locked --release --bin hgl-ai-checks
+cargo test --locked
+cargo test --locked --no-fail-fast --features integration --test 'integration_git_*'
+```
+
+The program is `hgl-ai-checks.exe`. Give `--root` a native path and name files
+within it with Git separators (`/`). This is a standalone build. The fleet
+recipe and platform list still cover Linux and macOS.
