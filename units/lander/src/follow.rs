@@ -838,7 +838,7 @@ async fn stepped(
     dirs: &[String],
 ) -> Result<Versions> {
     let range = format!("{base}..{main}");
-    let mut args = vec!["rev-list", "--first-parent", &range, "--"];
+    let mut args = vec!["rev-list", "--topo-order", "--first-parent", &range, "--"];
     args.extend(dirs.iter().map(String::as_str));
     let steps = ws.run_checked(&args, None, None).await?;
     let mut units = Versions::new();
