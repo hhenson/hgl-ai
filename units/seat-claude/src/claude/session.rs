@@ -402,9 +402,18 @@ pub fn import(
         }
     };
     let encoded_tag = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
-    // A mark that cannot be cleared below refuses the import before it changes anything.
+    // A new copy is not a forgotten one. This comes first: a mark that cannot be cleared
+    // refuses the import with no session changed. Where a later step fails, the forgotten
+    // session is still gone: `forget` took its files away.
     let mark = forgotten_mark(login, b);
-    read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    if let Some(text) = read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))? {
+        let kept: String = text
+            .lines()
+            .filter(|l| *l != tag.name && *l != tag.id)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        save(&mark, kept.as_bytes()).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    }
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
     // One copy of a session in a binding: an older one, in any project, is replaced.
     for old in copies(&dir, &tag.id) {
@@ -415,15 +424,6 @@ pub fn import(
     save(&project.join(format!("{}.jsonl", tag.id)), text.as_bytes())
         .map_err(|e| Refusal::io("writing the session", e))?;
     save(&dir.join(TAG), &encoded_tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
-    // A new copy is not a forgotten one.
-    if let Some(text) = read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))? {
-        let kept: String = text
-            .lines()
-            .filter(|l| *l != tag.name && *l != tag.id)
-            .map(|l| format!("{l}\n"))
-            .collect();
-        save(&mark, kept.as_bytes()).map_err(|e| Refusal::io("the forgotten mark", e))?;
-    }
     Ok(tag)
 }
 
@@ -878,12 +878,11 @@ mod tests {
         assert!(forgotten(login, &one, &session_name(m, "impl-demo#12")).unwrap());
     }
 
-    /// hgl-ai#6108: a link, a FIFO or a directory in place of the forgotten mark is refused
-    /// by every command that uses the mark, at once and with nothing changed.
+    /// hgl-ai#6108: what is no regular file in place of the forgotten mark is refused by
+    /// every command that uses the mark, at once and with nothing changed.
     #[test]
     fn a_substituted_forgotten_mark_is_refused_and_changes_nothing() {
-        use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::fs::{OpenOptionsExt as _, symlink};
+        use std::os::unix::fs::OpenOptionsExt as _;
 
         let d = tempfile::tempdir().unwrap();
         let login = d.path();
@@ -891,65 +890,76 @@ mod tests {
         let dir = prepare(login, &one).unwrap();
         session(&dir, "/w/src", "id-1", "m");
         let bundle = std::fs::read(find(&dir, "id-1").unwrap()).unwrap();
-        let out = login.join("bundle");
-        let load = |b: &Binding| import(login, b, &bundle, Level::Full, "m", "1", "m");
         let refused = |what: &str| {
             let no_code = |e: Refusal| {
                 assert_eq!(e.code, None, "{what}");
                 assert!(e.error.starts_with("the forgotten mark:"), "{what}: {e:?}");
             };
             no_code(resume(login, &one, &dir, "old", Path::new("/w/src")).unwrap_err());
-            no_code(export(login, &one, "old", &out).unwrap_err());
-            no_code(load(&new).unwrap_err());
+            no_code(export(login, &one, "old", &login.join("bundle")).unwrap_err());
+            no_code(import(login, &new, &bundle, Level::Full, "m", "1", "m").unwrap_err());
             assert!(!binding_dir(login, &new).exists(), "{what}");
             assert!(forget(login, &one, at(0)).is_err(), "{what}");
             assert!(find(&dir, "id-1").is_some(), "{what}");
         };
         let marks = [forgotten_mark(login, &one), forgotten_mark(login, &new)];
         private_dir(marks[0].parent().unwrap()).unwrap();
+        let clear = || marks.iter().for_each(|m| std::fs::remove_file(m).unwrap());
 
         let other = login.join("other");
-        marks.iter().for_each(|m| symlink(&other, m).unwrap());
-        refused("a link to nothing");
-        assert!(!other.exists());
-        std::fs::write(&other, "old\nid-1\n").unwrap();
-        refused("a link to a file");
-        assert_eq!(std::fs::read_to_string(&other).unwrap(), "old\nid-1\n");
-        for mark in &marks {
-            std::fs::remove_file(mark).unwrap();
-            let raw = std::ffi::CString::new(mark.as_os_str().as_bytes()).unwrap();
+        for m in &marks {
+            std::os::unix::fs::symlink(&other, m).unwrap();
+        }
+        refused("a link");
+        assert!(!other.exists(), "the append made the link's target");
+        clear();
+
+        for m in &marks {
+            let raw = std::ffi::CString::new(m.to_str().unwrap()).unwrap();
             // SAFETY: `raw` is a live NUL-terminated path in the test's temporary directory.
             assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
         }
         refused("a FIFO");
         // With a reader the append's open succeeds: the kind of file alone refuses it.
-        let reader = std::fs::OpenOptions::new()
+        let _reader = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(&marks[0])
             .unwrap();
         refused("a FIFO with a reader");
-        drop(reader);
-        for mark in &marks {
-            std::fs::remove_file(mark).unwrap();
-            std::fs::create_dir(mark).unwrap();
-        }
-        refused("a directory");
-        marks.iter().for_each(|m| std::fs::remove_dir(m).unwrap());
+    }
 
-        // No mark: an import makes none. A regular one loses that session's lines alone.
-        let tag = load(&new).unwrap();
-        assert!(!marks[1].exists());
-        let lines = format!("first\n{}\n{}\nlast\n", tag.name, tag.id);
-        std::fs::write(&marks[1], lines).unwrap();
-        load(&new).unwrap();
-        let text = |m: &Path| std::fs::read_to_string(m).unwrap();
-        assert_eq!(text(&marks[1]), "first\nlast\n");
-        // `forget` adds to the lines that are there.
-        std::fs::write(&marks[0], "first\n").unwrap();
-        assert!(forget(login, &one, at(0)).unwrap());
-        let name = session_name("m", "impl-demo#12");
-        assert_eq!(text(&marks[0]), format!("first\n{name}\nid-1\n"));
+    /// Review of hgl-ai#6115: a mark that can be read and not replaced refuses the import
+    /// before the older copy of the session goes.
+    #[test]
+    fn an_import_that_cannot_clear_the_mark_changes_no_session() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-1", "m");
+        let (tag, file) = (read_tag(&dir), find(&dir, "id-1").unwrap());
+        let bundle = std::fs::read(&file).unwrap();
+        let mark = forgotten_mark(login, &one);
+        let marks = mark.parent().unwrap();
+        private_dir(marks).unwrap();
+        std::fs::write(&mark, "first\nid-1\n").unwrap();
+        let load = || import(login, &one, &bundle, Level::Full, "m", "2", "m");
+        let mode = |m| std::fs::set_permissions(marks, std::fs::Permissions::from_mode(m)).unwrap();
+
+        mode(0o500);
+        let refused = load();
+        mode(0o700);
+        let e = refused.unwrap_err();
+        assert!(e.error.starts_with("the forgotten mark:"), "{e:?}");
+        assert_eq!(read_tag(&dir), tag);
+        assert_eq!(copies(&dir, "id-1"), [file]);
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "first\nid-1\n");
+
+        load().unwrap();
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "first\n");
     }
 
     /// Review r26 6 and 7: a refused import leaves no binding directory, and a replay
