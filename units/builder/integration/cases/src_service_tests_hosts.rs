@@ -284,6 +284,11 @@ mod execution {
             let bridge = memory.connect("bridge.host-b");
             let mut draft = ready(FIRST);
             draft.body["purpose"] = "iterate".into();
+            draft.body["steps"] = json!(["lint"]);
+            linux
+                .worker
+                .slots
+                .resize(1, BTreeMap::from([("demo".into(), 1)]));
             draft.body["head"] = head.clone().into();
             draft.about.as_mut().unwrap().head = Some(head.clone());
             let (a, b) = if pass { (&mac, &linux) } else { (&linux, &mac) };
@@ -374,6 +379,9 @@ mod execution {
             Worker::new(lane)
         }
         let owner = worker(&x86, repo, true).await;
+        owner
+            .slots
+            .resize(1, BTreeMap::from([("hgl-ai".into(), 1)]));
         let peer = worker(&arm, repo, false).await;
         for (id, step) in [
             (FIRST, "x86-only"),

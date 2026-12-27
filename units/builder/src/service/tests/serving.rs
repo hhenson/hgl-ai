@@ -370,7 +370,7 @@ async fn follower_behind_a_failed_leader(site: &Site) -> (String, queue::Hold) {
     started.await.unwrap();
     assert_eq!(site.saved(SECOND).await["phase"], "cleanup");
     drop(go);
-    let busy = slots.beside_build(Some(queue::tree(&site.ask(FIRST))), FIRST);
+    let busy = slots.beside_build(Some(queue::tree(&site.ask(FIRST))), FIRST, None);
     leader["status"] = "not-run".into();
     leader["published"] = true.into();
     h.doc_update(&key(THIRD), leader, revision).await.unwrap();

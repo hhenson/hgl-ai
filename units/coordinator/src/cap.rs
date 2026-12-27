@@ -373,21 +373,11 @@ impl Snapshot {
         self.tasks.get(task).is_some_and(|w| w.ended)
     }
 
-    pub(crate) fn waits_for_any(&self, stage: &Worker, options: &[Binding]) -> bool {
-        let Some(offers) = self
-            .waiting_offers
+    pub(crate) fn waiting_for(&self, stage: &Worker) -> Option<&BTreeSet<crate::Offered>> {
+        self.waiting_offers
             .get(&stage.task)
             .and_then(|roles| roles.get(&stage.role))
-        else {
-            return false;
-        };
-        options.iter().any(|b| {
-            let (Some(account), Some(model)) = (&b.account, &b.model) else {
-                return false;
-            };
-            let matches = |o: &crate::Offered| o.account == *account && o.model == *model;
-            offers.iter().any(matches)
-        })
+            .filter(|offers| !offers.is_empty())
     }
 }
 

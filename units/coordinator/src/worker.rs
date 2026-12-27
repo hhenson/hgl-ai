@@ -318,6 +318,7 @@ struct StageClaims {
     stage: Worker,
     usable: Vec<Binding>,
     waiting: Vec<Vec<Binding>>,
+    recorded: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -861,14 +862,23 @@ impl Pool<'_> {
             }
             _ => b,
         };
-        let mut stage_waits = BTreeSet::new();
+        let mut allowance_wait = false;
+        let mut stage_eligible = BTreeSet::new();
         let result = self
             .recommend_filtered(w, class, request, None, |options, passed| {
                 let mut skipped = BTreeSet::new();
                 let mut fits = Vec::new();
                 for b in options.into_iter().map(kept) {
                     match eligible(&b) {
-                        Ok(()) => fits.push(b),
+                        Ok(()) => {
+                            if let (Some(account), Some(model)) = (&b.account, &b.model) {
+                                stage_eligible.insert(Offered {
+                                    account: account.clone(),
+                                    model: model.clone(),
+                                });
+                            }
+                            fits.push(b);
+                        }
                         Err(why) => {
                             skipped.insert(why);
                         }
@@ -881,11 +891,15 @@ impl Pool<'_> {
                     {
                         p.why = Refusal::plain(format!("{}, {why}", p.why));
                     }
-                    if p.why.word() == Some(crate::For::Allowance)
+                    let word = p.why.word();
+                    if matches!(word, Some(crate::For::Room | crate::For::Allowance))
                         && let Some(b) = &p.binding
                         && let (Some(account), Some(model)) = (&b.account, &b.model)
                     {
-                        stage_waits.insert(Offered {
+                        if word == Some(crate::For::Allowance) {
+                            allowance_wait = true;
+                        }
+                        stage_eligible.insert(Offered {
                             account: account.clone(),
                             model: model.clone(),
                         });
@@ -937,9 +951,9 @@ impl Pool<'_> {
                 fits
             })
             .map(|r| r.binding);
-        if result.is_err() && !stage_waits.is_empty() {
+        if result.is_err() && allowance_wait && !stage_eligible.is_empty() {
             let offers = waiting.entry(w.role.clone()).or_default();
-            offers.extend(stage_waits);
+            offers.extend(stage_eligible);
         }
         result
     }
@@ -1330,6 +1344,14 @@ impl Pool<'_> {
         })
     }
 
+    fn offered_in(b: &Binding, allowed: &BTreeSet<Offered>) -> bool {
+        let (Some(account), Some(model)) = (&b.account, &b.model) else {
+            return false;
+        };
+        let matches = |o: &Offered| o.account == *account && o.model == *model;
+        allowed.iter().any(matches)
+    }
+
     /// Account claims of older active tasks' unbound review stages that fit in
     /// `counts`. First place all runnable stages jointly; any stage with no
     /// usable candidate or that cannot fit jointly alongside other runnable
@@ -1364,7 +1386,8 @@ impl Pool<'_> {
                 ) else {
                     continue;
                 };
-                let usable: Vec<Binding> = found.into_iter().map(|c| c.binding).collect();
+                let recorded = self.snapshot.waiting_for(&stage);
+                let mut usable: Vec<Binding> = found.into_iter().map(|c| c.binding).collect();
                 let mut by_account: BTreeMap<String, Vec<Binding>> = BTreeMap::new();
                 for p in passed {
                     if p.why.cause == Some(Cause::Off) {
@@ -1376,10 +1399,18 @@ impl Pool<'_> {
                         by_account.entry(login).or_default().push(b);
                     }
                 }
+                if let Some(allowed) = recorded {
+                    usable.retain(|b| Self::offered_in(b, allowed));
+                    for list in by_account.values_mut() {
+                        list.retain(|b| Self::offered_in(b, allowed));
+                    }
+                    by_account.retain(|_, list| !list.is_empty());
+                }
                 stages.push(StageClaims {
                     stage,
                     usable,
                     waiting: by_account.into_values().collect(),
+                    recorded: recorded.is_some(),
                 });
             }
         }
@@ -1403,12 +1434,11 @@ impl Pool<'_> {
                 match res {
                     Ok(()) => {
                         claim_id += 1;
-                        let kept = self.snapshot.waits_for_any(&entry.stage, &entry.usable);
                         if !entry.waiting.is_empty() {
                             saved_waiting.insert(entry.stage.clone(), entry.waiting);
                         }
                         fitted.push(Claim {
-                            waiting: kept,
+                            waiting: entry.recorded,
                             stage: entry.stage,
                             options: entry.usable,
                         });

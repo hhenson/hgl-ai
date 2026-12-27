@@ -1619,6 +1619,30 @@ fn add_complex_pair(f: &mut Fixture, writer: &str, reviewer: &str) {
     ]);
 }
 
+fn add_complex_fallback(f: &mut Fixture, writer: &str, preferred: &str, fallback: &str) {
+    add_complex_pair(f, writer, preferred);
+    f.rules
+        .mix
+        .last_mut()
+        .unwrap()
+        .models
+        .push(serde_json::from_value(offer("frontier", &[fallback])).unwrap());
+}
+
+fn pick_complex(f: &Fixture, issue: u64, role: &str) -> String {
+    let worker = task(issue).worker(role);
+    f.pool()
+        .recommend(&worker, Complexity::Complex, Request::Bind, None)
+        .unwrap()
+        .binding
+        .host
+}
+
+fn bind_complex(f: &mut Fixture, issue: u64, role: &str, host: &str, model: &str) {
+    f.bound(issue, role, host, model);
+    f.snapshot.tasks.get_mut(&task(issue)).unwrap().class = Some(Complexity::Complex);
+}
+
 #[test]
 fn a_task_waiting_for_an_account_only_holds_work_needing_that_account() {
     for mode in ["spent", "stop", "hold"] {
@@ -1792,43 +1816,17 @@ fn a_subsequent_review_pick_preserves_an_older_tasks_waiting_claim_through_reset
         spend(&mut f, 1, "final");
         wait_offer(&mut f, 1, "review-final", "b", "final");
         // Task 2 prefers b (usable for frontier) over e for its review.
-        add_complex_pair(&mut f, "d", "b");
-        f.rules
-            .mix
-            .last_mut()
-            .unwrap()
-            .models
-            .push(serde_json::from_value(offer("frontier", &["e"])).unwrap());
-        let start = f
-            .pool()
-            .recommend(
-                &task(2).worker("impl"),
-                Complexity::Complex,
-                Request::Bind,
-                None,
-            )
-            .unwrap();
-        assert_eq!(start.binding.host, "d", "{reset_before_bind}");
-        f.bound(2, "impl", "d", "balanced");
-        f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+        add_complex_fallback(&mut f, "d", "b", "e");
+        assert_eq!(pick_complex(&f, 2, "impl"), "d", "{reset_before_bind}");
+        bind_complex(&mut f, 2, "impl", "d", "balanced");
 
         // Cover both binding before reset and binding during the reset-to-bind
         // interval while task 1's final review is still unbound.
         if reset_before_bind {
             f.usage[1].exhaustion.clear();
         }
-        let review = f
-            .pool()
-            .recommend(
-                &task(2).worker("review"),
-                Complexity::Complex,
-                Request::Bind,
-                None,
-            )
-            .unwrap();
-        assert_eq!(review.binding.host, "e", "{reset_before_bind}");
-        f.bound(2, "review", "e", "frontier");
-        f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+        assert_eq!(pick_complex(&f, 2, "review"), "e", "{reset_before_bind}");
+        bind_complex(&mut f, 2, "review", "e", "frontier");
 
         f.usage[1].exhaustion.clear();
         let final_review = f.select(1, "review-final").unwrap();
@@ -1845,44 +1843,19 @@ fn a_subsequent_review_pick_preserves_a_joint_placement_through_reset() {
     f.rules.mix[2].models[0].accounts = vec!["b".into(), "d".into()];
     f.bound(1, "impl", "a", "balanced");
     spend(&mut f, 3, "final");
+    wait_offer(&mut f, 1, "review-final", "b", "final");
     wait_offer(&mut f, 1, "review-final", "d", "final");
 
     // Task 2 starts on c and its review prefers d (on frontier) over free e.
-    add_complex_pair(&mut f, "c", "d");
-    f.rules
-        .mix
-        .last_mut()
-        .unwrap()
-        .models
-        .push(serde_json::from_value(offer("frontier", &["e"])).unwrap());
-    let start = f
-        .pool()
-        .recommend(
-            &task(2).worker("impl"),
-            Complexity::Complex,
-            Request::Bind,
-            None,
-        )
-        .unwrap();
-    assert_eq!(start.binding.host, "c");
-    f.bound(2, "impl", "c", "balanced");
-    f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+    add_complex_fallback(&mut f, "c", "d", "e");
+    assert_eq!(pick_complex(&f, 2, "impl"), "c");
+    bind_complex(&mut f, 2, "impl", "c", "balanced");
 
     // d resets while both of task 1's review stages are still unbound. Task 2
     // must keep task 1's joint (b, d) placement intact and pick e.
     f.usage[3].exhaustion.clear();
-    let review = f
-        .pool()
-        .recommend(
-            &task(2).worker("review"),
-            Complexity::Complex,
-            Request::Bind,
-            None,
-        )
-        .unwrap();
-    assert_eq!(review.binding.host, "e");
-    f.bound(2, "review", "e", "frontier");
-    f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+    assert_eq!(pick_complex(&f, 2, "review"), "e");
+    bind_complex(&mut f, 2, "review", "e", "frontier");
 
     let first = f.select(1, "review").unwrap();
     assert_eq!(first.host, "b");
@@ -1905,26 +1878,9 @@ fn an_unrelated_exhausted_model_does_not_divert_another_tasks_review() {
 
     // Task 2 prefers e (usable for frontier) over c. Because task 1 never
     // waited for e, task 2 takes its preferred e.
-    add_complex_pair(&mut f, "d", "e");
-    f.rules
-        .mix
-        .last_mut()
-        .unwrap()
-        .models
-        .push(serde_json::from_value(offer("frontier", &["c"])).unwrap());
-    f.bound(2, "impl", "d", "balanced");
-    f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
-
-    let review = f
-        .pool()
-        .recommend(
-            &task(2).worker("review"),
-            Complexity::Complex,
-            Request::Bind,
-            None,
-        )
-        .unwrap();
-    assert_eq!(review.binding.host, "e");
+    add_complex_fallback(&mut f, "d", "e", "c");
+    bind_complex(&mut f, 2, "impl", "d", "balanced");
+    assert_eq!(pick_complex(&f, 2, "review"), "e");
 }
 
 #[test]

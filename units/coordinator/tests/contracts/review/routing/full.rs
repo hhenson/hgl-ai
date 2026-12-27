@@ -416,11 +416,13 @@ async fn a_bad_seat_document_holds_back_the_review_of_its_own_task_alone() {
     assert!(answering.findings().is_empty());
 }
 
-/// #6139: a review waiting for a spent account lets a disjoint task start, and
-/// takes first claim on its account when virtual time passes the reset.
-#[tokio::test]
-async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_reset() {
-    let (mut p, unit, ctx, m) = asking(false, |_| ()).await;
+/// Two-account asking fixture (`codex-b` with one slot and `codex-c` with
+/// `codex_c_workers` slots) shared by the waiting-account contract tests.
+async fn asking_two_codex(
+    codex_c_workers: usize,
+    edit: impl FnOnce(&mut Value),
+) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = asking(false, |_| ()).await;
     add_account(&p, &ctx, "codex-b", "codex-c").await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(3);
@@ -430,7 +432,18 @@ async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_rese
             .unwrap()
             .remove("models");
         r["accounts"]["codex-b"]["workers"] = json!(1);
-        r["accounts"]["codex-c"]["workers"] = json!(2);
+        r["accounts"]["codex-c"]["workers"] = json!(codex_c_workers);
+        edit(r);
+    })
+    .await;
+    (p, unit, ctx, m)
+}
+
+/// #6139: a review waiting for a spent account lets a disjoint task start, and
+/// takes first claim on its account when virtual time passes the reset.
+#[tokio::test]
+async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_reset() {
+    let (mut p, unit, ctx, m) = asking_two_codex(2, |r| {
         let mix = r["mix"].as_array_mut().unwrap();
         mix.retain(|row| row["role"] != "review-final");
         mix.extend([
@@ -498,24 +511,21 @@ async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_rese
     keeps_contracts(&mut p, &unit);
 }
 
-/// #6139: dispatch records only a waiting task's own refused stage offers in
-/// `doc.coordinator.allowances`, and preserves that claim across the
-/// reset-to-bind interval without leaking unrelated exhausted models.
+/// #6139: dispatch records only a waiting task's own policy-eligible stage
+/// offers in `doc.coordinator.allowances`, and preserves that claim across the
+/// reset-to-bind interval without leaking unrelated exhausted models or
+/// displacing onto a policy-ineligible fallback.
 #[tokio::test]
 async fn dispatch_preserves_only_refused_review_offers_through_reset() {
-    let (mut p, unit, ctx, m) = asking(false, |_| ()).await;
-    add_account(&p, &ctx, "codex-b", "codex-c").await;
-    revise(&p, "rules", "doc.rules.rules", |r| {
-        r["tasks_in_hand"] = json!(3);
-        r["dispatch_hold"]["holds"] = json!([]);
-        r["accounts"]["claude-a"]
-            .as_object_mut()
-            .unwrap()
-            .remove("models");
-        r["accounts"]["codex-b"]["workers"] = json!(1);
-        r["accounts"]["codex-c"]["workers"] = json!(1);
+    let (mut p, unit, ctx, m) = asking_two_codex(1, |r| {
+        // demo#12's review mix offers both NEON on codex-b (policy-eligible,
+        // spent) and CARBON on claude-b (independent and usable, but rejected
+        // by the stage policy).
         r["mix"] = json!([
-            {"role":"review","class":"complex","models":[{"model":NEON,"accounts":["codex-b"]}]},
+            {"role":"review","class":"complex","models":[
+                {"model":NEON,"accounts":["codex-b"]},
+                {"model":CARBON,"accounts":["claude-b"]}
+            ]},
             {"role":"review","class":"simple","models":[{"model":CARBON,"accounts":["codex-c"]}]},
             {"role":"impl","class":"complex","models":[{"model":"model-a","accounts":["claude-a"]}]},
             {"role":"impl","class":"standard","models":[{"model":"model-a","accounts":["claude-b"]}]},
@@ -540,8 +550,8 @@ async fn dispatch_preserves_only_refused_review_offers_through_reset() {
     let answering = p.answer_requests(&unit).await;
 
     // demo#12 parks waiting for (codex-b, NEON). Dispatch writes both spent
-    // offers for wakes, but records only demo#12's own refused review offer in
-    // `waiting`.
+    // offers for wakes, but records only demo#12's policy-eligible review
+    // offer in `waiting` (neither the rejected CARBON fallback nor codex-c).
     waits(&p, &ctx, &m, "allowance").await;
     let doc = ctx.hub.doc_get("doc.coordinator.allowances").await.unwrap();
     let doc = doc.unwrap();
@@ -564,37 +574,13 @@ async fn dispatch_preserves_only_refused_review_offers_through_reset() {
         .rfind(|b| b.body["worker"]["issue"] == 77)
         .unwrap();
     bridge_wrote(&p, &impl_bind).await;
-
-    let mut wrote = writer(0);
-    wrote.body["family"] = json!("gpt");
-    wrote.body["id"] = json!("20261220T090000Z-w77");
-    for key in ["seat", "task"] {
-        wrote.body[key]["issue"] = json!(77);
-    }
-    wrote.env.about = None;
-    let mut unlabelled = pr(0, "unlabelled", HEAD, None);
-    let mut opened = pr(0, "opened-with-files", HEAD, Some(77));
-    let mut main = pr(0, "read", HEAD, Some(77));
-    for ev in [&mut unlabelled, &mut opened, &mut main] {
-        ev.env.about.as_mut().unwrap().pr = Some(41);
-    }
-    for (n, ev) in [&mut wrote, &mut unlabelled, &mut opened, &mut main]
-        .into_iter()
-        .enumerate()
-    {
-        ev.env.id = format!("77-{n}");
-        inject(&p, ev);
-        give(&ctx, ev).await;
-    }
+    let mut ready_77 = prepare_pr(&p, &ctx, 77, 41).await;
 
     // Virtual time passes codex-b's reset before demo#12's wake is delivered.
     // demo#77 prefers codex-b over codex-c, yet keeps codex-b free for demo#12
-    // from the dispatch-produced allowances document and binds on codex-c.
+    // (cannot displace demo#12 onto the rejected CARBON offer on claude-b) and
+    // binds on codex-c.
     p.clock.advance(hour);
-    let mut ready_77 = ready(0, HEAD, Some(41));
-    ready_77.env.about.as_mut().unwrap().issue = Some(77);
-    ready_77.body = json!({"text": "Ready"});
-    ready_77.env.id = "77-ready".into();
     inject(&p, &mut ready_77);
     give(&ctx, &ready_77).await;
     let rev_77 = all(&p, "req.bridge.bind")

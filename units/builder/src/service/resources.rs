@@ -12,6 +12,24 @@ pub(crate) const IN_FORCE: &str = "doc.builder.resources.";
 
 type Applied = std::result::Result<Vec<String>, String>;
 
+fn test_slots(section: &Value, host: &str) -> std::result::Result<BTreeMap<String, u32>, String> {
+    let Some(hosts) = section.get("test_slots") else {
+        return Ok(BTreeMap::new());
+    };
+    let hosts = hosts
+        .as_object()
+        .ok_or("test_slots needs a table by host")?;
+    let Some(values) = hosts.get(host) else {
+        return Ok(BTreeMap::new());
+    };
+    let limits: BTreeMap<String, u32> =
+        serde_json::from_value(values.clone()).map_err(|e| format!("test_slots.{host}: {e}"))?;
+    if !limits.keys().all(|repo| hgl_ai_kit::hub::is_repo(repo)) {
+        return Err("invalid test_slots repository".into());
+    }
+    Ok(limits)
+}
+
 pub(crate) use hgl_ai_kit::hub::one_minute_load as load;
 
 struct Following {
@@ -232,6 +250,7 @@ impl Following {
             let pool = lane.pool();
             let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
                 |(cfg, unknown)| {
+                    let tests = test_slots(&section, &lane.cfg.host)?;
                     let artifacts = figures::artifacts(&cfg)?;
                     if let Some(pool) = pool {
                         pool.adjust(&cfg)?;
@@ -240,7 +259,7 @@ impl Following {
                         *lane.serial_jobs.write().unwrap() = rules;
                     }
                     lane.artifact_limit.set(artifacts);
-                    slots.resize(cfg.slots.unwrap_or(cfg.concurrency.max(1)));
+                    slots.resize(cfg.slots.unwrap_or(cfg.concurrency.max(1)), tests);
                     Ok(unknown)
                 },
             );
@@ -335,4 +354,40 @@ async fn live_slots_wake_the_line_and_drain_excess_without_revoking_places() {
     drop(second);
     drop(third.await.unwrap());
     assert_eq!(slots.counts(), (1, 0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_slots_follow_rules_by_host_and_repo_without_taking_a_place_while_waiting() {
+    let root = tempfile::tempdir().unwrap();
+    let following = Following::new(super::tests::worker(root.path()).await);
+    let slots = &following.worker.slots;
+    let change = async |n: Value| {
+        let section = json!({"slots":{"host-a":3},"test_slots":{"host-a":{"demo":n,"other":1},"host-b":{"demo":4}}});
+        following.apply(section).await.unwrap().0
+    };
+    let end = Cancel::default();
+    let job = |id: u64, repo: &str| json!({"id":id.to_string(),"repo":repo,"issue":id,"purpose":"iterate"});
+    let first = job(1, "demo");
+    let second = job(2, "demo");
+    let other = job(3, "other");
+    let mut one = Box::pin(slots.for_build(&first, &end));
+    assert!(futures::poll!(&mut one).is_pending());
+    change(json!(0)).await.unwrap();
+    assert!(futures::poll!(&mut one).is_pending());
+    let old = slots.beside_build(None, "old", Some("demo".into()));
+    change(json!(1)).await.unwrap();
+    assert!(futures::poll!(&mut one).is_pending());
+    drop(old);
+    let running = one.await.unwrap();
+    let mut two = Box::pin(slots.for_build(&second, &end));
+    assert!(futures::poll!(&mut two).is_pending());
+    let peer = slots.for_build(&other, &end).await.unwrap();
+    change(json!(0)).await.unwrap();
+    assert_eq!(slots.counts(), (3, 2, 1));
+    drop((running, peer));
+    assert!(change(json!(-1)).await.is_err());
+    assert!(futures::poll!(&mut two).is_pending());
+    change(json!(1)).await.unwrap();
+    drop(two.await.unwrap());
+    assert_eq!(slots.counts(), (3, 0, 0));
 }
