@@ -530,6 +530,14 @@ so a reply or a closure passes the notes that wait (#2538).
 that is not void is in force. Every rule on them is a function of the document
 read, and every write is guarded by its revision.
 
+Before publishing Ready, a worker saves the current EVT tail in
+`turn.ready_tail` under that revision. Ready can take only the next place.
+If the place is still open, the bridge handling `--over` takes it with
+`evt.bridge.fence` before replacing the binding. The fence says nothing
+about the turn's start or end. A Ready that won the place stays published.
+A worker that loses the place checks ownership again before retrying and
+reports a send failure after eight unsuccessful attempts.
+
 - `bindings.rs`: `req.bridge.bind`, debts, and which copies may go.
 - `work.rs`: a turn's request, its guarded start, and the one write that ends
   it. A bind can move the seat between any two writes, so the bridge checks

@@ -1708,6 +1708,38 @@ pub(super) async fn late(
     Ok(d.term().await?)
 }
 
+/// Consume only the place reserved for Ready. This says nothing about the
+/// turn's lifetime or whether the subsequent binding write succeeds. In
+/// particular, a fresh start would cancel an escalation and mislead renewal.
+pub(super) async fn fence_ready(bus: &Bus, turn: &str, tail: u64) -> Result<()> {
+    let body = json!({"turn":turn,"tail":tail});
+    bus.check("evt.bridge.fence.v1", &body)?;
+    let fence = Draft::new("evt.bridge.fence", body).expected_events_tail(tail);
+    let through = match bus.hub.publish(fence).await {
+        Ok(receipt) => receipt.place.seq,
+        Err(kit::HubError::Conflict { .. }) => bus.hub.events_tail().await?.seq,
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(through > tail, "Ready slot still open after {tail}");
+    Ok(())
+}
+
+/// A Ready in flight can only take the place immediately after its saved
+/// tail. A new reservation invalidates the seat write. Neither host's disk
+/// report is needed.
+pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Result<bool> {
+    let turn = &doc.value["turn"];
+    if next.get("turn").is_none()
+        && let Some(tail) = turn["ready_tail"].as_u64()
+        && bus.hub.events_tail().await?.seq <= tail
+    {
+        ensure!(completion::startable(bus, turn), "invalid Ready turn start");
+        let id = turn["id"].as_str().context("missing Ready turn id")?;
+        fence_ready(bus, id, tail).await?;
+    }
+    doc.save_if_current(bus, next).await
+}
+
 impl Bridge {
     /// Every worker and topic that a document gives this host work for.
     pub(super) async fn find_bound(&mut self) -> Result<()> {
@@ -2176,7 +2208,7 @@ impl Bridge {
                                 return Ok(Reply::refused(why));
                             }
                         }
-                        if doc.save_if_current(&self.bus, next).await? {
+                        if save_binding(&self.bus, &mut doc, next).await? {
                             break;
                         }
                     }
