@@ -730,14 +730,17 @@ impl Worker {
             }
         }
         self.lane.learn(&rows);
+        // A first stop can drop startup at any await. Keep replacements in
+        // the startup queue until all submissions have returned, so there
+        // is no active job to cancel if startup is interrupted.
+        for (next, run) in missing {
+            self.submit_replacement(h.clone(), &next, run).await;
+        }
         let queued = {
             let mut intake = self.intake.lock().await;
             *self.serving.lock().unwrap() = Some(h.clone());
             intake.starting.take().unwrap()
         };
-        for (next, run) in missing {
-            self.submit_replacement(h.clone(), &next, run).await;
-        }
         for id in queued {
             self.dispatch(id);
         }
@@ -1269,11 +1272,16 @@ impl Worker {
                 };
                 if worker.owns(&saved.value) {
                     if saved.value["status"] == "queued" {
-                        if restore && !*worker.quiet.borrow() {
-                            worker.dispatch(id.clone());
-                        } else {
-                            worker.count_return(&id);
+                        if restore {
+                            // Startup already indexed this run. Order only
+                            // its dispatch with closure, never the hub write.
+                            let _intake = worker.intake.lock().await;
+                            if !*worker.quiet.borrow() {
+                                worker.dispatch(id.clone());
+                                return Ok(Some(()));
+                            }
                         }
+                        worker.count_return(&id);
                     } else if !restore && saved.value["status"] == "running" {
                         // The timed-out write may still commit.
                         return Ok(None);

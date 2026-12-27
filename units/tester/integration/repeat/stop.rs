@@ -2,6 +2,59 @@
 use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, start_gated, until, waits};
 use super::*;
 
+#[tokio::test]
+async fn a_stop_during_the_second_replacement_leaves_the_first_queued() {
+    use crate::lock::FileLock;
+
+    let e = Examples::new();
+    for standby in [false, true] {
+        let p = Player::new(&e.roots()).unwrap();
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir().unwrap();
+        let first = "20261219-080000-000001";
+        let second = "20261219-080000-000002";
+        for (old, next) in [
+            ("20261218-172240-000001", first),
+            ("20261218-172240-000002", second),
+        ] {
+            let mut leader = fixture(&p, "doc.tester.run.v1", "ready-from-built.json");
+            leader["id"] = old.into();
+            leader["published"] = true.into();
+            let mut run = crate::plan::repeat(h.as_ref(), "test-a", next, &leader);
+            run["replaces"] = old.into();
+            leader["replacement"] = run;
+            leader["replaced"] = json!({"by":next,"override":format!("fresh-{next}")});
+            h.doc_create(&format!("doc.tester.run.{old}"), leader)
+                .await
+                .unwrap();
+        }
+        let blocked = p.hub.gate(&format!("create:doc.tester.run.{second}"));
+        let cfg = json!({"host":"test-a","root":dir.path()});
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let (stop, signals) = futures::channel::mpsc::unbounded();
+        let served = crate::cli::serve_lane(h.clone(), cfg, signals, Lane::new);
+        tokio::pin!(served);
+        if standby {
+            let lock = FileLock::try_lock(&dir.path().join("tester.lock"))
+                .unwrap()
+                .unwrap();
+            assert!(futures::poll!(&mut served).is_pending());
+            drop(lock);
+        }
+        tokio::select! {
+            _ = blocked.reached() => {}
+            _ = &mut served => panic!("startup ended before the second submission"),
+        }
+        stop.unbounded_send(()).unwrap();
+        served.await.unwrap();
+        let name = format!("doc.tester.run.{first}");
+        let saved = h.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(saved["status"], "queued", "{saved}");
+        assert!(events(&p, "evt.tester.run").is_empty());
+        assert!(events(&p, "evt.tester.not_run").is_empty());
+    }
+}
+
 /// The kit has not published up yet, but recovered work is already fetching.
 /// Stop must interrupt both waits. Losing the return write's reply and the
 /// next read must leave the durable queue intact.

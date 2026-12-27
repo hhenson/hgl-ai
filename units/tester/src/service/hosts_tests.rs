@@ -734,6 +734,58 @@ async fn startup_reads_published_runs_once_and_landing_only_visits_its_own_task(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_restored_fetch_cannot_dispatch_during_the_closure_write() -> Result<()> {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let w = &tester.jobs;
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let mut run = plan::repeat(h.as_ref(), "test-a", OLD, &old);
+    run["about"] = json!({"repo":"hgl-ai","issue":12});
+    run["status"] = "running".into();
+    run["taking"] = true.into();
+    let task = task(&run).unwrap();
+    let name = key(OLD);
+    h.doc_create(&name, run).await?;
+    let marker = w.return_marker(OLD);
+    std::fs::create_dir_all(marker.parent().unwrap())?;
+    std::fs::write(&marker, b"")?;
+    let restore = two.p.hub.gate(&format!("put:{name}"));
+    w.start(h.clone()).await?;
+    restore.reached().await;
+    assert!(w.intake.try_lock().is_ok());
+    let mut rows = h.doc_watch(&name).await?;
+    assert_eq!(rows.next().await.unwrap()?.value["status"], "running");
+
+    let tombstone = closing::closed(&task);
+    let fence = two.p.hub.gate(&format!("create:{tombstone}"));
+    let mut decision = two.example("evt.coordinator.decision.v2", "assign.json");
+    decision["env"]["about"] = task;
+    decision["body"]["action"] = "closed".into();
+    let close = message(&decision);
+    let closing = w.handle(h.as_ref(), &close);
+    tokio::pin!(closing);
+    tokio::select! {
+        _ = fence.reached() => {}
+        result = &mut closing => panic!("closure missed the fence: {result:?}"),
+    }
+    // Closure has already cancelled the jobs in its snapshot. The return
+    // can commit, but the job must not start before the tombstone exists.
+    restore.open();
+    assert_eq!(rows.next().await.unwrap()?.value["status"], "queued");
+    assert!(w.at_work().is_empty());
+    assert!(marker.exists());
+    fence.open();
+    closing.await?;
+    w.drained().await;
+    let ended = get(h.as_ref(), OLD).await?.value;
+    assert_eq!(ended["status"], "not-run");
+    assert_eq!(ended["gone"], true);
+    assert!(!marker.exists());
+    w.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn closure_finds_a_recovered_run_before_its_create_reply_arrives() -> Result<()> {
     let mut two = Two::new();
     let (h, tester) = two.tester("test-a", linux(), &[]);
