@@ -59,8 +59,14 @@ async fn a_review_that_needs_another_family_does_not_park_the_next_task() {
         r["models"][NEON]["family"] = json!("gemini");
         r["models"][SOL]["family"] = json!("gpt");
         r["accounts"]["codex-b"]["workers"] = json!(9);
-        r["accounts"]["codex-b"].as_object_mut().unwrap().remove("models");
-        r["mix"].as_array_mut().unwrap().retain(|row| row["role"] != "review-final");
+        r["accounts"]["codex-b"]
+            .as_object_mut()
+            .unwrap()
+            .remove("models");
+        r["mix"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["role"] != "review-final");
         r["mix"][0]["models"] = json!([
             {"model":NEON,"accounts":["codex-b"]},
             {"model":SOL,"accounts":["codex-b"]}
@@ -82,8 +88,14 @@ async fn a_review_that_needs_another_family_does_not_park_the_next_task() {
     assert_eq!(waits.len(), 1);
     assert_eq!(waits[0].env.about.as_ref().unwrap().issue, Some(12));
     let reason = waits[0].body["reason"].as_str().unwrap();
-    assert!(reason.contains("gemini") && reason.contains("gpt"), "{reason}");
-    assert!(reason.contains("Configure an independent review account"), "{reason}");
+    assert!(
+        reason.contains("gemini") && reason.contains("gpt"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("Configure an independent review account"),
+        "{reason}"
+    );
     assert_eq!(all(&p, "note.escalate").len(), 1);
 
     set(&p, false).await;
