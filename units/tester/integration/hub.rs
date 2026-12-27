@@ -54,6 +54,18 @@ const NOT_PASSED_ON: [&str; 7] = [
 /// The program as `identity` on `host`, with its files in `dir`. `more` is the
 /// rest of its settings.
 fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) -> Daemon {
+    daemon_of(&program(), live, identity, host, dir, more)
+}
+
+/// The same, with the program at a place of its own.
+fn daemon_of(
+    program: &Path,
+    live: &LaidOut,
+    identity: &str,
+    host: &str,
+    dir: &Path,
+    more: &str,
+) -> Daemon {
     let place = |name: &str| dir.join(name);
     fs::write(place("key"), live.credential(identity).render()).unwrap();
     // A tester that runs here already reads it.
@@ -87,7 +99,7 @@ fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) ->
     fs::create_dir_all(place("rustup/toolchains")).unwrap();
     let mut log = fs::OpenOptions::new();
     let log = log.create(true).append(true).open(place("log")).unwrap();
-    let program = Command::new(program())
+    let program = Command::new(program)
         .args(["test", "serve"])
         .env("HGL_AI_HOST_FILE", place("settings.toml"))
         .env("HGL_AI_CAP", place("cap"))
@@ -509,6 +521,38 @@ fn is_standby(health: &Value) -> bool {
 }
 
 const BUILDS: [&str; 2] = ["20261219-090500-ab12cd", "20261219-090501-ab12cd"];
+
+/// hgl-ai#6190: a roll replaces the program while the old one still has steps to start, and
+/// a way back that was cut off leaves none.
+#[tokio::test]
+async fn a_tester_whose_program_is_replaced_or_gone_starts_its_next_steps() {
+    guarded(async {
+        let mut site = Site::new().await;
+        let place = site.dir.path().join("installed");
+        fs::copy(program(), &place).unwrap();
+        let daemon = daemon_of(&place, &site.live, "tester", "test-a", site.dir.path(), "");
+        next(&mut site.ups).await;
+        for (n, id) in BUILDS.into_iter().enumerate() {
+            if n == 0 {
+                let other = site.dir.path().join("other");
+                fs::write(&other, "#!/bin/sh\nexit 9\n").unwrap();
+                fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::rename(&other, &place).unwrap();
+            } else {
+                fs::remove_file(&place).unwrap();
+            }
+            site.build(id).await;
+            site.running().await;
+            site.go();
+            passed(&mut site.results, id).await;
+        }
+        sigterm(&daemon);
+        site.ended(daemon).await;
+        let left = fs::read_dir(site.dir.path().join("root/program")).unwrap();
+        assert_eq!(left.count(), 0, "it takes its copy with it");
+    })
+    .await;
+}
 
 /// hgl-ai#4091: the service manager stops the program while a test runs.
 #[tokio::test]

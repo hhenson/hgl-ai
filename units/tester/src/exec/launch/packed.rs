@@ -64,7 +64,7 @@ fn cargo_binary(exe: &Path, split: Option<(&Path, &Path)>) -> io::Result<PathBuf
     dir.join("hgl-ai-tester").canonicalize()
 }
 
-fn executable() -> io::Result<PathBuf> {
+pub(super) fn executable() -> io::Result<PathBuf> {
     #[cfg(test)]
     {
         // Cargo builds the binary alongside the integration targets. In
@@ -116,12 +116,13 @@ pub(crate) fn command(
     script: &str,
     env: &BTreeMap<String, String>,
 ) -> io::Result<Command> {
-    command_in(cwd, cwd, script, env, &[])
+    command_in(&executable()?, cwd, cwd, script, env, &[])
 }
 
-/// Run `script` from `cwd`, a directory of the workspace `root`. `needs` are the compilers
+/// Run `script` by `program`, from `cwd`, a directory of the workspace `root`. `needs` are the compilers
 /// that the step has to have of its own: how its reason names each, and the program.
 pub(crate) fn command_in(
+    program: &Path,
     root: &Path,
     cwd: &Path,
     script: &str,
@@ -134,7 +135,7 @@ pub(crate) fn command_in(
     {
         return Err(io::Error::other("invalid test variable"));
     }
-    let mut cmd = Command::new(executable()?);
+    let mut cmd = Command::new(program);
     cmd.current_dir(cwd)
         .arg(ARG)
         .arg(root)

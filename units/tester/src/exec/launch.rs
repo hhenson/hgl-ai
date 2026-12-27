@@ -127,6 +127,8 @@ pub struct Launcher {
     pub(crate) marks: Vec<PathBuf>,
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
+    /// What the packed steps start by.
+    own: Option<Arc<super::own::Own>>,
 }
 
 struct Recorder {
@@ -311,6 +313,21 @@ impl Launcher {
                 records: Records::new(dir),
                 method,
             })),
+            own: None,
+        }
+    }
+
+    /// Start the packed steps by a copy of this program in `dir`, whatever becomes of its file.
+    pub fn keep_program(&mut self, dir: &Path) -> io::Result<()> {
+        self.own = Some(Arc::new(super::own::Own::keep(dir)?));
+        Ok(())
+    }
+
+    /// The program that a packed step starts by.
+    pub(super) fn program(&self) -> io::Result<PathBuf> {
+        match &self.own {
+            Some(own) => Ok(own.path().to_owned()),
+            None => packed::executable(),
         }
     }
 

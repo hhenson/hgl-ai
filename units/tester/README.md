@@ -223,6 +223,11 @@ ending the commands that were left finishes that first, and keeps the lock until
 (hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
 
+Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
+for that, in `program` of its `root`, from its start to its end. So a roll that replaces the
+installed program changes nothing for the steps of the old tester (hgl-ai#6190). A start
+removes the copies that no tester holds. One that cannot make its copy ends with the error.
+
 A step that fails is tried once more. If a stop cuts off that retry, the step
 keeps the exit, errors, tests and log of its first attempt, and its reason ends
 in `the retry was stopped`. It counts as failed if another step's failure

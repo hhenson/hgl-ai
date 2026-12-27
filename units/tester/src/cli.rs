@@ -156,7 +156,7 @@ pub(crate) async fn serve(
     cfg: Settings,
     stops: impl Stream<Item = ()> + Unpin,
 ) -> Result<Done> {
-    serve_lane(h, cfg, stops, Lane::new).await
+    serve_lane(h, cfg, stops, Lane::of_service).await
 }
 /// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
 pub(crate) async fn serve_lane(
