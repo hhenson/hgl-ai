@@ -223,6 +223,13 @@ ending the commands that were left finishes that first, and keeps the lock until
 (hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
 
+Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
+for that, in `program` of its `root`, from its start to its end. So a roll that replaces the
+installed program changes nothing for the steps of the old tester (hgl-ai#6190). A start
+removes the copies that no tester holds, and nothing else there. It also tries its own copy
+once, before it takes work. If it cannot make, lock or run one, as where `root` is mounted
+`noexec`, it ends with the error, and in a roll the old tester stays.
+
 A step that fails is tried once more. If a stop cuts off that retry, the step
 keeps the exit, errors, tests and log of its first attempt, and its reason ends
 in `the retry was stopped`. It counts as failed if another step's failure
@@ -443,6 +450,10 @@ before it starts (hgl-ai#4398). That is what the step was measured to use: the h
 `peak_bytes` of its last runs and a margin, but no more than its limit or the pool. The
 runs that count are those of the same repository, unit, step and purpose on this
 platform and processor, passed or failed. A step that was stopped does not count.
+
+On Linux and macOS, eligible `parallel_safe` steps in different Cargo groups
+can run together when their reservations fit. Dependencies and steps that require
+serial execution still govern when a step can start.
 
 - Before its first measured run a step reserves its recipe's `memcap_gb`, and without
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the

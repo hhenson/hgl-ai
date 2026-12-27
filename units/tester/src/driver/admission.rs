@@ -42,7 +42,7 @@ struct State {
     running: BTreeMap<u64, Running>,
     // Each ready step keeps its place across backfills, even within one build.
     queue: VecDeque<Waiting>,
-    // Time already spent eligible, saved across group and width changes.
+    // Time already spent eligible, saved across changes in group eligibility.
     paused: BTreeMap<(u64, usize), WaitTime>,
     waiter_dirty: bool,
     peaks: Peaks,
@@ -640,14 +640,6 @@ impl Host {
         self.profiles || self.session
     }
 
-    fn width(&self) -> usize {
-        if self.allows_slices || self.profiles {
-            8
-        } else {
-            1
-        }
-    }
-
     fn capacity(&self) -> std::io::Result<Capacity> {
         (self.sample)(&self.rules())
     }
@@ -865,16 +857,11 @@ impl std::fmt::Debug for BuildAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BuildAdmission")
             .field("pool_bytes", &self.host.rules().total)
-            .field("width", &self.host.width())
             .finish()
     }
 }
 
 impl BuildAdmission {
-    pub(super) fn width(&self) -> usize {
-        self.host.width()
-    }
-
     pub(super) fn client(&self, wake: impl Fn() + Send + Sync + 'static) -> Client {
         let mut state = self.host.state.lock().unwrap();
         let id = state.next_id;
@@ -2945,8 +2932,6 @@ mod tests {
     fn small_steps_pass_a_blocked_head_but_not_a_fundable_one() {
         let host = Host::new(100, 64, true);
         let policy = host.build();
-        assert_eq!(policy.width(), 8);
-        assert_eq!(Host::new(100, 64, false).build().width(), 1);
         let first = policy.client(|| {});
         let second = policy.client(|| {});
         let third = policy.client(|| {});

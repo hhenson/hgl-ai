@@ -127,6 +127,8 @@ pub struct Launcher {
     pub(crate) marks: Vec<PathBuf>,
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
+    /// What the packed steps start by.
+    own: Option<Arc<super::own::Own>>,
 }
 
 struct Recorder {
@@ -311,6 +313,21 @@ impl Launcher {
                 records: Records::new(dir),
                 method,
             })),
+            own: None,
+        }
+    }
+
+    /// Start the packed steps by a copy of `program` in `dir`, whatever becomes of its file.
+    pub fn keep_program(&mut self, dir: &Path, program: std::fs::File) -> io::Result<()> {
+        self.own = Some(Arc::new(super::own::Own::keep(dir, program)?));
+        Ok(())
+    }
+
+    /// The program that a packed step starts by.
+    pub(super) fn program(&self) -> io::Result<PathBuf> {
+        match &self.own {
+            Some(own) => Ok(own.path().to_owned()),
+            None => packed::executable(),
         }
     }
 
@@ -686,7 +703,7 @@ impl Launch {
             let mut ready = [0];
             let mut input = child.stdin.take().unwrap();
             let armed = if reader.read_exact(&mut ready).is_ok()
-                && ready == *b"R"
+                && ready == packed::THERE
                 && rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).is_ok()
             {
                 self.start_command(child.id(), leader, &mut input, cancel)

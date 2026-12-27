@@ -251,6 +251,13 @@ pub(super) fn service_path(home: &Path) -> String {
     format!("{h}/.local/bin/v3/bin:{h}/toolchain/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/cargo/bin")
 }
 
+/// The path of [`environment`], for a pair that launchd starts without a launcher.
+pub(crate) fn worker_path(home: &str, git: &str) -> String {
+    format!(
+        "{home}/.local/bin/v3/bin:{home}/toolchain/bin:{git}:{SYSTEM_PATH}:{home}/.local/bin:{home}/cargo/bin"
+    )
+}
+
 /// The path of the bridge and its roles on a person's own Mac, which `Bundle::role` writes
 /// too. cap grants a seat the toolchain and `.cargo/bin`, and not the workers' `cargo/bin`.
 pub(super) fn single_path(home: &Path) -> String {
