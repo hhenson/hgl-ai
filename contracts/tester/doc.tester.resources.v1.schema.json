@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Live figures and queue counts for one tester. A replacement can restore the last good rules from in_force.set.",
+  "type": "object",
+  "required": [
+    "host",
+    "in_force",
+    "refused",
+    "unknown"
+  ],
+  "properties": {
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The tester's host, as in the key."
+    },
+    "used": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "waiting": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "in_force": {
+      "description": "The set in force. Null before the first.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "figures",
+            "pool_bytes",
+            "since",
+            "rules_revision",
+            "set"
+          ],
+          "properties": {
+            "figures": {
+              "type": "object",
+              "description": "Each figure by its name, with its value in force, from the host's own file, the rules or the default."
+            },
+            "pool_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "The size of the step pool. Null: the lane has none."
+            },
+            "since": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+              "description": "Since when, in UTC."
+            },
+            "rules_revision": {
+              "description": "The revision of doc.rules that it came from. Null: none.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "set": {
+              "type": "object",
+              "description": "What the rules set for this host, by figure. Empty: nothing."
+            }
+          }
+        }
+      ]
+    },
+    "refused": {
+      "description": "Reason for keeping the last good settings, or null when nothing was refused.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "rules_revision",
+            "error"
+          ],
+          "properties": {
+            "rules_revision": {
+              "description": "The revision of doc.rules that it came from. Null: none.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "error": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "unknown": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The names in the rules' section that this tester does not know."
+    }
+  }
+}

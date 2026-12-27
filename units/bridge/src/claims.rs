@@ -29,6 +29,15 @@ pub(super) struct Claim {
     users: Vec<Value>,
 }
 
+impl Claim {
+    fn covers(&self, other: &Self) -> bool {
+        self.key == other.key
+            && other.users.iter().all(|user| {
+                identity(user).is_some_and(|id| self.users.iter().any(|u| identity(u) == Some(id)))
+            })
+    }
+}
+
 pub(super) enum Freed {
     /// None of its turns has the tree.
     Yes,
@@ -80,6 +89,8 @@ pub(super) struct Claims {
     tuning: tuning::Shown,
     shown: Shown,
     listed: Option<oneshot::Receiver<Vec<Value>>>,
+    /// Successful frees while the first listing could still name an old holder.
+    before_list: Vec<Claim>,
     frees: tokio::task::JoinSet<(Claim, Freed)>,
     /// Tried again at the next beat.
     waiting: Vec<Claim>,
@@ -120,6 +131,14 @@ impl Claims {
         self.free(bus, claim);
     }
 
+    fn listed(&mut self, bus: &Bus, mut claims: Vec<Claim>) {
+        claims.retain(|claim| !self.before_list.iter().any(|done| done.covers(claim)));
+        self.before_list.clear();
+        for claim in claims {
+            self.end(bus, claim);
+        }
+    }
+
     fn free(&mut self, bus: &Bus, claim: Claim) {
         let Some(tree) = self.tree.clone() else {
             return;
@@ -144,29 +163,30 @@ impl Claims {
     /// The next thing to act on. It can be dropped and asked again.
     pub async fn next(&mut self) -> Result<Step> {
         let Self { listed, frees, .. } = self;
-        loop {
-            let first = async {
-                match listed.as_mut() {
-                    Some(rows) => rows.await.ok(),
-                    None => futures::future::pending().await,
-                }
-            };
-            tokio::select! {
-                Some(freed) = frees.join_next() => {
-                    let (claim, freed) = freed?;
-                    return Ok(Step::Freed(claim, freed));
-                }
-                rows = first => {
-                    *listed = None;
-                    if let Some(rows) = rows {
-                        return Ok(Step::Listed(rows));
-                    }
-                }
+        let first = async {
+            match listed.as_mut() {
+                Some(rows) => rows.await.ok(),
+                None => futures::future::pending().await,
+            }
+        };
+        tokio::select! {
+            Some(freed) = frees.join_next() => {
+                let (claim, freed) = freed?;
+                Ok(Step::Freed(claim, freed))
+            }
+            rows = first => {
+                *listed = None;
+                Ok(Step::Listed(rows.unwrap_or_default()))
             }
         }
     }
 
     fn settle(&mut self, claim: Claim, freed: Freed) {
+        // A larger successful claim can settle a listing while its own
+        // attempt is still in flight. Ignore that attempt's late failure.
+        if !self.held.contains(&claim) {
+            return;
+        }
         let key = &claim.key;
         let mut shown = self.shown.0.lock().unwrap();
         let row = shown.iter().position(|(held, _)| *held == claim);
@@ -183,7 +203,15 @@ impl Claims {
             Freed::Refused(why) => {
                 tracing::warn!("the claim of a turn cut short on {key} is not freed: {why}");
             }
-            Freed::Yes => {}
+            Freed::Yes => {
+                self.held.retain(|other| !claim.covers(other));
+                self.waiting.retain(|other| !claim.covers(other));
+                shown.retain(|(other, _)| !claim.covers(other));
+                if self.listed.is_some() {
+                    self.before_list.push(claim);
+                }
+                return;
+            }
         }
         if let Some(at) = self.held.iter().position(|held| *held == claim) {
             self.held.swap_remove(at);
@@ -430,11 +458,14 @@ impl Bridge {
     /// Before anything starts: free what the recoveries since the last pass found.
     pub(super) fn free_left(&mut self) {
         let left = std::mem::take(&mut *self.bus.bound.left.lock().unwrap());
-        self.free_ended(left);
+        let left = self.ended_claims(left);
+        for claim in left {
+            self.claims.end(&self.bus, claim);
+        }
     }
 
-    /// Free those claims of `claims` whose turns do not run here.
-    fn free_ended(&mut self, claims: Vec<Claim>) {
+    /// Only claims whose turns do not run here.
+    fn ended_claims(&self, mut claims: Vec<Claim>) -> Vec<Claim> {
         // A turn is noted here before its command starts, so before it has a tree.
         let bound = self.bound.values().filter_map(|b| b.running.as_ref());
         let seats = self.seats.values().flat_map(|seat| {
@@ -443,14 +474,14 @@ impl Bridge {
         });
         let running: std::collections::BTreeSet<_> =
             bound.chain(seats).map(|run| run.job.clone()).collect();
-        for mut claim in claims {
+        for claim in &mut claims {
             claim.users.retain(|user| {
                 user["turn"]
                     .as_str()
                     .is_some_and(|id| !running.contains(id))
             });
-            self.claims.end(&self.bus, claim);
         }
+        claims
     }
 
     pub(super) fn claim_step(&mut self, step: Step) {
@@ -465,7 +496,8 @@ impl Bridge {
                 users: vec![row["user"].clone()],
             })
         });
-        self.free_ended(claims.collect());
+        let claims = self.ended_claims(claims.collect());
+        self.claims.listed(&self.bus, claims);
     }
 }
 
@@ -839,6 +871,50 @@ mod tests {
         }
         t.step().await;
         assert_eq!(t.state(), (tries + 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_listing_cannot_restore_a_freed_claim() {
+        let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
+        for answer in [freed(true), has(&build, KEY)] {
+            let mut t = T::new(vec![printed_has(&build, KEY), answer]);
+            let (_tx, rx) = oneshot::channel();
+            t.claims.listed = Some(rx);
+            t.claims.end(&t.bus, claim(&[CUT]));
+            t.step().await;
+            // Printed text alone never settles a claim for a late listing.
+            assert!(t.claims.before_list.is_empty());
+            assert_eq!(t.state(), (1, 1));
+            t.claims.again(&t.bus);
+            t.step().await;
+            let mut listed = claim(&[CUT]);
+            listed.users[0]["extra"] = json!(true);
+            t.claims.listed(&t.bus, vec![listed]);
+            t.claims.again(&t.bus);
+            assert_eq!(t.state(), (2, 0));
+            assert!(t.claims.frees.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_settles_an_overlapping_listing_in_either_order() {
+        for late in [false, true] {
+            let mut t = T::new(vec![]);
+            let both = claim(&[ALONE, CUT]);
+            let one = claim(&[ALONE]);
+            t.claims.held = vec![both.clone(), one.clone()];
+            if !late {
+                t.claims.settle(one.clone(), Freed::Later("locked".into()));
+            }
+            t.claims.settle(both, Freed::Yes);
+            if late {
+                t.claims.settle(one, Freed::Later("locked".into()));
+            }
+            assert!(t.claims.shown().check().line().starts_with("ok"));
+            t.claims.again(&t.bus);
+            assert_eq!(t.state(), (0, 0));
+            assert!(t.claims.frees.is_empty());
+        }
     }
 
     #[tokio::test]

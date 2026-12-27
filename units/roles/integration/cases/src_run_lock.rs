@@ -160,13 +160,24 @@ mod tests {
                 Ok(())
             });
         }
-        // Play cap's registration after setsid (#6069), using the same
-        // sidecar the bridge reads before any recovery scan by roles.
-        let path = PathBuf::from(std::env::var_os(registration::GROUPS).unwrap());
+        // Check the inputs consumed by cap's run_groups::prepare_record
+        // independently of the names used by the roles launcher.
+        let path = PathBuf::from(std::env::var_os("HGL_AI_RUN_GROUPS").unwrap());
+        assert!(path.is_absolute() && path.ends_with("host-a=demo=12.run.groups"));
         let guard = registration::acquire(&path, "register").unwrap();
+        let run = std::env::var("HGL_AI_RUN").unwrap();
+        assert!(!run.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("lock")).unwrap(),
+            run
+        );
         let kept: Kept = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(kept.boot, boot().unwrap());
+        // SAFETY: getpgrp reads no memory.
+        let supervisor = unsafe { libc::getpgrp() };
+        assert!(kept.groups.0.contains_key(&supervisor));
         let publish = registration::publisher(&path, kept.groups, guard).unwrap();
-        cmd.env_remove(registration::GROUPS);
+        cmd.env_remove("HGL_AI_RUN_GROUPS");
         // SAFETY: publisher only writes a prepared record and renames it.
         unsafe { cmd.pre_exec(publish) };
         let mut child = cmd.spawn().unwrap();

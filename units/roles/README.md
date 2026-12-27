@@ -25,16 +25,19 @@ the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,
 a new turn answers `in-use` and a round end stays owed. On macOS the
 supervisor records its group before exec in the boot-qualified
-`.run.groups` file that bridge checks. Roles passes its path in
-`HGL_AI_RUN_GROUPS` for cap to register the adaptor's separate session
-before exec (#6069). Recovery takes both registration locks before
+`.run.groups` file that bridge checks. Roles passes its absolute path in
+`HGL_AI_RUN_GROUPS`. Cap verifies the run ID and supervisor group, then
+adds the adaptor's group after `setsid` and before exec (#6069).
+Recovery takes both registration locks before
 reading the file. A group with no proven member blocks checkout until
 it empties. Linux keeps the plain run ID in the lock for bridge and
 records in `.run.since` the ID, boot, newest start tick seen
 before launch and the processes already present in that tick. A failed
 start time or environment lookup for a possible live writer blocks
 checkout and leaves the run ID for retry. An unreadable environment
-of a process known to predate the run does not block checkout.
+of a process known to predate the run does not block checkout. Recovery
+clears the run ID before deleting the snapshot so an interruption cannot
+leave a marked run without its launch information.
 If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout and the session directory from

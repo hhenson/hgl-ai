@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use hgl_ai_bus::Bus;
+use hgl_ai_bus::{Bus, TickClock, UtcClock};
 use hgl_ai_config::ReleaseCheck;
 use hgl_ai_proto::{Kind, Note, repo_key};
 use serde::{Deserialize, Serialize};
@@ -164,6 +164,8 @@ impl ReleaseAlerts for BusAlerts<'_> {
 /// Inputs of one release pass.
 pub struct PassOpts<'a> {
     pub builds: &'a dyn Fleet,
+    /// Sampled at the candidate push and when judging hosted results.
+    pub clock: &'a dyn TickClock,
     /// A publication pass may only release its own version commit and tag.
     pub expected: Option<(&'a str, &'a str)>,
     pub prepare: PrepareOpts<'a>,
@@ -184,6 +186,7 @@ impl<'a> PassOpts<'a> {
         let config = settings.release_config.as_ref();
         Self {
             builds: bus,
+            clock: &UtcClock,
             expected: None,
             checks: config
                 .and_then(|c| c.repos.get(&hgl_ai_proto::repo_key(prepare.repo)))
@@ -245,10 +248,16 @@ struct Pass<'a> {
     rec: ReleaseBackRecord,
     rev: u64,
     now: DateTime<Utc>,
+    clock: &'a dyn TickClock,
     tick: Option<ScheduledTick<'a>>,
 }
 
 impl Pass<'_> {
+    fn candidate_time(&self) -> Result<DateTime<Utc>> {
+        DateTime::from_timestamp(self.clock.now_secs(), 0)
+            .ok_or_else(|| invalid("invalid candidate clock"))
+    }
+
     async fn save(&mut self, step: &str) -> Result<()> {
         self.lease.confirm(step).await?;
         // Fenced by the lease's ownership epoch (#857): a displaced holder's write is refused.
@@ -386,8 +395,15 @@ impl Pass<'_> {
 
     /// Stop for a public `main` that is neither P nor R: alert once, push nothing.
     async fn foreign_main(&mut self, observed: Option<&str>) -> Result<PassOutcome> {
-        let a = self.attempt();
         let seen = observed.map_or("<absent>".to_string(), |s| short(s).to_string());
+        let Some(a) = &self.rec.attempt else {
+            let msg = format!(
+                "public main is {seen}, outside the release record; candidate cleanup stopped"
+            );
+            self.alert_record_once(&format!("foreign-main:{seen}"), &msg)
+                .await?;
+            return Ok(PassOutcome::Stopped(msg));
+        };
         let msg = format!(
             "public main is {seen}, neither P {} nor R {} of attempt {}; nothing is pushed or forced",
             short(&a.base_release),
@@ -405,11 +421,6 @@ impl Pass<'_> {
         r: &str,
         builds: Verdict,
     ) -> Result<Option<PassOutcome>> {
-        let seen = self
-            .attempt()
-            .candidate_seen_at
-            .clone()
-            .ok_or_else(|| invalid("stored attempt has no candidate push time"))?;
         let runs = match public_api.runs_at(&self.repo, r).await {
             Ok(runs) => runs,
             Err(Error::Unsupported(msg)) => {
@@ -419,16 +430,21 @@ impl Pass<'_> {
             }
             Err(e) => return Err(e),
         };
-        self.judge_candidate(&runs, &seen, builds).await
+        self.judge_candidate(&runs, builds).await
     }
 
     async fn judge_candidate(
         &mut self,
         runs: &[checks::WorkflowRun],
-        seen: &str,
         builds: Verdict,
     ) -> Result<Option<PassOutcome>> {
         let a = self.attempt();
+        // Older attempts only recorded the first observation.
+        let pushed = a
+            .candidate_push_at
+            .as_deref()
+            .or(a.candidate_seen_at.as_deref())
+            .ok_or_else(|| invalid("stored attempt has no candidate push time"))?;
         let r = a
             .release_commit
             .as_deref()
@@ -445,7 +461,7 @@ impl Pass<'_> {
             runs,
             &checks::candidate_branch(&a.id),
             r,
-            since(seen, self.now)?,
+            since(pushed, self.candidate_time()?)?,
         ) {
             CheckVerdict::Pending(left) => {
                 return Ok(Some(PassOutcome::Waiting(clean(&format!(
@@ -570,12 +586,6 @@ impl Remotes<'_> {
             .await?;
         lease.set_fork_epoch(next);
         Ok(())
-    }
-
-    async fn public_main(&mut self) -> Result<Option<String>> {
-        let ep = self.public.clone();
-        let branch = format!("refs/heads/{}", self.opts.prepare.branch);
-        self.ws().await?.remote_ref(&ep, &branch).await
     }
 
     async fn fork_public(&mut self, p: &str, r: &str) -> Result<ForkPublic> {
@@ -764,6 +774,7 @@ async fn pass_held(
         rec,
         rev,
         now,
+        clock: opts.clock,
         // An older delivery can reconcile a late push but must not replace a newer marker.
         tick: tick.filter(|_| !handled),
     };
@@ -781,7 +792,7 @@ async fn pass_held(
     }
     pass.flush_owed_alerts().await?;
 
-    let outcome = if let Some(outcome) = recovered {
+    let mut outcome = if let Some(outcome) = recovered {
         outcome
     } else if let Some(attempt) = &pass.rec.attempt {
         if pass.tick.is_some() {
@@ -796,8 +807,10 @@ async fn pass_held(
             None => drive(&mut pass, &mut remotes, fork_port, public_api, now).await?,
         }
     };
-    if !matches!(outcome, PassOutcome::Stopped(_)) {
-        sweep_candidates(&mut pass, &mut remotes).await?;
+    if !matches!(outcome, PassOutcome::Stopped(_))
+        && let Some(stop) = sweep_candidates(&mut pass, &mut remotes).await?
+    {
+        outcome = stop;
     }
 
     // Replies are reconciled on every pass. Trouble with them never hides what happened to
@@ -916,6 +929,7 @@ async fn start_attempt(
         created_at: Some(now.to_rfc3339()),
         parents: plan.parents.clone(),
         message: Some(plan.message.clone()),
+        candidate_push_at: None,
         candidate_seen_at: None,
         failure: None,
         alerted: Vec::new(),
@@ -1005,6 +1019,12 @@ async fn drive(
                     }
                     None => {
                         remotes.ensure_release_commit(&a).await?;
+                        // A stop before sending leaves the ref absent. Only a new
+                        // create can replace that intent. Rediscovering R above
+                        // keeps the original time even if the response was lost.
+                        pass.attempt_mut().candidate_push_at =
+                            Some(pass.candidate_time()?.to_rfc3339());
+                        pass.save("storing the candidate push intent").await?;
                         pass.lease.confirm("pushing the release candidate").await?;
                         remotes
                             .ws()
@@ -1023,8 +1043,14 @@ async fn drive(
                     }
                 }
                 if a.candidate_seen_at.is_none() {
-                    pass.attempt_mut().candidate_seen_at = Some(now.to_rfc3339());
-                    pass.save("storing the candidate push").await?;
+                    if pass.attempt().candidate_push_at.is_none() {
+                        pass.fail(format!("candidate {branch} at R has no recorded push time"))
+                            .await?;
+                        continue;
+                    }
+                    pass.attempt_mut().candidate_seen_at =
+                        Some(pass.candidate_time()?.to_rfc3339());
+                    pass.save("recording the candidate at R").await?;
                 }
                 if let Some(stop) = pass.check_candidate(public_api, &r, builds).await? {
                     return Ok(stop);
@@ -1125,41 +1151,86 @@ fn accepted_mains(rec: &ReleaseBackRecord) -> Vec<String> {
     }
 }
 
-/// Delete every `release/candidate-*` branch but the active attempt's, each only while it
-/// still names what was read. Only the release identity creates candidates (FORGE-10), so any
-/// other is a closed attempt's, including one a displaced holder's delayed create brought back
-/// after cleanup, however late. Runs only while public `main` is one the recovery table
-/// accepts: on a foreign main nothing is pushed or deleted.
-async fn sweep_candidates(pass: &mut Pass<'_>, remotes: &mut Remotes<'_>) -> Result<()> {
-    let main = remotes.public_main().await?;
-    let accepted = accepted_mains(&pass.rec);
-    if !main.is_some_and(|m| accepted.contains(&m)) {
-        return Ok(());
+/// The sweep needs independent evidence for the attempt's R and a fresh main
+/// before each conditional delete.
+trait CandidateRefs {
+    async fn candidates(&mut self) -> Result<Vec<(String, String)>>;
+    async fn archived(&mut self, id: &str) -> Result<Option<String>>;
+    async fn public_main(&mut self) -> Result<Option<String>>;
+    async fn delete(&mut self, name: &str, expected: &str) -> Result<()>;
+}
+
+impl CandidateRefs for Remotes<'_> {
+    async fn candidates(&mut self) -> Result<Vec<(String, String)>> {
+        let public = self.public.clone();
+        self.ws()
+            .await?
+            .remote_refs(&public, "refs/heads/release/candidate-*")
+            .await
     }
-    let active = pass.rec.attempt.as_ref().and_then(|a| {
-        let cleaned =
-            a.state == AttemptState::Failed || a.owed.as_ref().is_some_and(|o| o.candidate_deleted);
-        (!cleaned).then(|| format!("refs/heads/{}", checks::candidate_branch(&a.id)))
-    });
-    let public = remotes.public.clone();
-    let found = remotes
-        .ws()
-        .await?
-        .remote_refs(&public, "refs/heads/release/candidate-*")
-        .await?;
-    for (name, sha) in found {
-        // Only a ref whose whole suffix is an attempt id is a candidate: ls-remote's wildcard
-        // also matches nested names such as `release/candidate-tools/docs`, which are left alone.
-        let is_candidate = name
-            .strip_prefix("refs/heads/release/candidate-")
-            .is_some_and(|id| check_attempt_id(id).is_ok());
-        if !is_candidate || active.as_deref() == Some(name.as_str()) {
+
+    async fn archived(&mut self, id: &str) -> Result<Option<String>> {
+        let fork = self.fork.clone();
+        self.ws()
+            .await?
+            .remote_ref(&fork, &fork_release_ref(id))
+            .await
+    }
+
+    async fn public_main(&mut self) -> Result<Option<String>> {
+        let ep = self.public.clone();
+        let branch = format!("refs/heads/{}", self.opts.prepare.branch);
+        self.ws().await?.remote_ref(&ep, &branch).await
+    }
+
+    async fn delete(&mut self, name: &str, expected: &str) -> Result<()> {
+        let public = self.public.clone();
+        self.ws().await?.delete_ref(&public, name, expected).await
+    }
+}
+
+async fn delete_at_accepted_main(
+    pass: &mut Pass<'_>,
+    refs: &mut impl CandidateRefs,
+    name: &str,
+    r: &str,
+) -> Result<Option<PassOutcome>> {
+    let main = refs.public_main().await?;
+    if !main
+        .as_ref()
+        .is_some_and(|m| accepted_mains(&pass.rec).contains(m))
+    {
+        return pass.foreign_main(main.as_deref()).await.map(Some);
+    }
+    pass.lease.confirm("deleting the release candidate").await?;
+    refs.delete(name, r).await?;
+    Ok(None)
+}
+
+/// Step 4's create-only fork archive outlives the daily failure list. A delayed
+/// create can be cleaned up indefinitely, but a branch moved away from R stays.
+async fn sweep_candidates(
+    pass: &mut Pass<'_>,
+    refs: &mut impl CandidateRefs,
+) -> Result<Option<PassOutcome>> {
+    for (name, sha) in refs.candidates().await? {
+        let Some(id) = name.strip_prefix("refs/heads/release/candidate-") else {
+            continue;
+        };
+        // The wildcard also matches nested names. Fork recovery markers and
+        // the lease epoch are not attempt archives (§12.6).
+        if check_attempt_id(id).is_err()
+            || matches!(id, "epoch" | "closing" | "closed")
+            || pass.rec.attempt.as_ref().is_some_and(|a| a.id == id)
+            || refs.archived(id).await?.as_deref() != Some(&sha)
+        {
             continue;
         }
-        pass.lease.confirm("deleting a closed candidate").await?;
-        remotes.ws().await?.delete_ref(&public, &name, &sha).await?;
+        if let Some(stop) = delete_at_accepted_main(pass, refs, &name, &sha).await? {
+            return Ok(Some(stop));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Step 7's owed steps, each done once and stored.
@@ -1197,7 +1268,9 @@ async fn finish_owed(
         pass.save("storing the moved public").await?;
     }
     if !owed.candidate_deleted {
-        delete_candidate(pass, remotes, a, r).await?;
+        if let Some(stop) = delete_candidate(pass, remotes, a, r).await? {
+            return Ok(stop);
+        }
         pass.attempt_mut()
             .owed
             .get_or_insert_default()
@@ -1255,23 +1328,21 @@ async fn delete_candidate(
     remotes: &mut Remotes<'_>,
     a: &ReleaseAttempt,
     r: &str,
-) -> Result<()> {
+) -> Result<Option<PassOutcome>> {
     let full = format!("refs/heads/{}", checks::candidate_branch(&a.id));
     let public = remotes.public.clone();
     let current = remotes.ws().await?.remote_ref(&public, &full).await?;
     match current.as_deref() {
-        None => Ok(()),
-        Some(c) if c == r => {
-            pass.lease.confirm("deleting the release candidate").await?;
-            remotes.ws().await?.delete_ref(&public, &full, r).await
-        }
+        None => Ok(None),
+        Some(c) if c == r => delete_at_accepted_main(pass, remotes, &full, r).await,
         Some(other) => {
             let msg = format!(
                 "candidate {full} names {}, not R {}; left in place",
                 short(other),
                 short(r)
             );
-            pass.alert_once("candidate-moved", &msg).await
+            pass.alert_once("candidate-moved", &msg).await?;
+            Ok(None)
         }
     }
 }
@@ -1382,7 +1453,9 @@ async fn close_failed(
         ),
     )
     .await?;
-    delete_candidate(pass, remotes, a, r).await?;
+    if let Some(stop) = delete_candidate(pass, remotes, a, r).await? {
+        return Ok(stop);
+    }
     let closed = pass.rec.attempt.take().expect("closing a stored attempt");
     pass.rec.failures.push(FailedAttempt {
         id: a.id.clone(),
@@ -1466,11 +1539,115 @@ mod scripted {
         }
     }
 
+    fn checking(p: &str, r: &str) -> ReleaseBackRecord {
+        let mut rec = ReleaseBackRecord::from_baseline(p);
+        rec.attempt = Some(
+            serde_json::from_value(serde_json::json!({
+                "id":"one","base_release":p,"base_fork_commit":p,"fork_commit":"c".repeat(40),
+                "tree":"d".repeat(40),"history":"full","release_commit":r,"tag":"v1",
+                "manifest":{"from_fork_commit":p,"to_fork_commit":"c".repeat(40),"entries":[]},
+                "state":"checking","checks":[{"workflow":"ci.yml","job":"test"}]
+            }))
+            .unwrap(),
+        );
+        rec
+    }
+
+    #[tokio::test]
+    async fn sweep_checks_main_between_deletes_and_keeps_the_active_candidate() {
+        struct Refs {
+            main: String,
+            after_delete: Option<String>,
+            branches: Vec<(String, String)>,
+        }
+        impl CandidateRefs for Refs {
+            async fn candidates(&mut self) -> Result<Vec<(String, String)>> {
+                Ok(self.branches.clone())
+            }
+            async fn archived(&mut self, id: &str) -> Result<Option<String>> {
+                Ok(match id {
+                    "first" => Some("c".repeat(40)),
+                    "second" => Some("d".repeat(40)),
+                    "unrelated" => None,
+                    _ => panic!("unexpected archive read: {id}"),
+                })
+            }
+            async fn public_main(&mut self) -> Result<Option<String>> {
+                Ok(Some(self.main.clone()))
+            }
+            async fn delete(&mut self, name: &str, expected: &str) -> Result<()> {
+                let index = self.branches.iter().position(|(n, _)| n == name).unwrap();
+                assert_eq!(self.branches.remove(index).1, expected);
+                if let Some(x) = self.after_delete.take() {
+                    self.main = x;
+                }
+                Ok(())
+            }
+        }
+        let p = "a".repeat(40);
+        let r = "b".repeat(40);
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let clock = hgl_ai_bus::ScriptedClock::new(now.timestamp());
+        let branch = |id, sha| (format!("refs/heads/{}", checks::candidate_branch(id)), sha);
+        let active = branch("one", r.clone());
+        let unrelated = branch("unrelated", p.clone());
+        let second = branch("second", "d".repeat(40));
+        for foreign in [true, false] {
+            let store = MemoryReleaseStore::new();
+            let lease = store
+                .acquire_release_lease("demo", "test", None)
+                .await
+                .unwrap();
+            let alerts = Notices::default();
+            let mut pass = Pass {
+                lease: &lease,
+                store: &store,
+                alerts: &alerts,
+                repo: "demo".into(),
+                rec: checking(&p, &r),
+                rev: 0,
+                now,
+                clock: &clock,
+                tick: None,
+            };
+            let mut refs = Refs {
+                main: p.clone(),
+                after_delete: foreign.then(|| "e".repeat(40)),
+                branches: vec![
+                    active.clone(),
+                    unrelated.clone(),
+                    branch("first", "c".repeat(40)),
+                    second.clone(),
+                ],
+            };
+            let stop = sweep_candidates(&mut pass, &mut refs).await.unwrap();
+            if foreign {
+                assert!(matches!(stop, Some(PassOutcome::Stopped(_))));
+                (pass.rec, pass.rev) = store.load_record("demo").await.unwrap().unwrap();
+                assert!(matches!(
+                    sweep_candidates(&mut pass, &mut refs).await.unwrap(),
+                    Some(PassOutcome::Stopped(_))
+                ));
+                assert_eq!(
+                    refs.branches,
+                    [active.clone(), unrelated.clone(), second.clone()]
+                );
+                assert_eq!(alerts.0.lock().unwrap().len(), 1);
+            } else {
+                assert_eq!(stop, None);
+                assert_eq!(refs.branches, [active.clone(), unrelated.clone()]);
+                assert!(alerts.0.lock().unwrap().is_empty());
+            }
+            lease.release().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn candidate_results_survive_a_restart_and_foreign_main_alerts_once() {
         let p = "a".repeat(40);
         let r = "b".repeat(40);
         let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let clock = hgl_ai_bus::ScriptedClock::new(now.timestamp());
         for conclusion in ["failure", "success"] {
             let store = MemoryReleaseStore::new();
             let lease = store
@@ -1478,16 +1655,7 @@ mod scripted {
                 .await
                 .unwrap();
             let alerts = Notices::default();
-            let mut rec = ReleaseBackRecord::from_baseline(&p);
-            rec.attempt = Some(
-                serde_json::from_value(serde_json::json!({
-                    "id":"one","base_release":p,"base_fork_commit":p,"fork_commit":"c".repeat(40),
-                    "tree":"d".repeat(40),"history":"full","release_commit":r,"tag":"v1",
-                    "manifest":{"from_fork_commit":p,"to_fork_commit":"c".repeat(40),"entries":[]},
-                    "state":"checking","checks":[{"workflow":"ci.yml","job":"test"}]
-                }))
-                .unwrap(),
-            );
+            let rec = checking(&p, &r);
             let resume = |rec, rev| Pass {
                 lease: &lease,
                 store: &store,
@@ -1496,14 +1664,13 @@ mod scripted {
                 rec,
                 rev,
                 now,
+                clock: &clock,
                 tick: None,
             };
             let mut pass = resume(rec, 0);
-            let seen = now.to_rfc3339();
+            pass.attempt_mut().candidate_seen_at = Some(now.to_rfc3339());
             assert!(matches!(
-                pass.judge_candidate(&[], &seen, Verdict::Passed)
-                    .await
-                    .unwrap(),
+                pass.judge_candidate(&[], Verdict::Passed).await.unwrap(),
                 Some(PassOutcome::Waiting(_))
             ));
             let run = checks::WorkflowRun {
@@ -1519,7 +1686,7 @@ mod scripted {
                 }],
             };
             assert!(
-                pass.judge_candidate(&[run], &seen, Verdict::Passed)
+                pass.judge_candidate(&[run], Verdict::Passed)
                     .await
                     .unwrap()
                     .is_none()

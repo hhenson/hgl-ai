@@ -601,7 +601,7 @@ impl Drain {
 }
 
 impl Bridge {
-    async fn remember_holds(&mut self) -> Result<()> {
+    pub(super) async fn remember_holds(&mut self) -> Result<()> {
         let bus = self.bus.waiting();
         let host = &self.opts.host;
         loop {
@@ -733,7 +733,6 @@ impl Bridge {
         let _pass = self.waiting.pass().await;
         let bus = self.bus.waiting();
         self.free_left();
-        self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
         if !bus.stopping() {
             self.forget_sessions().await;
@@ -774,7 +773,7 @@ impl Bridge {
         let names: Vec<_> = self.seats.keys().cloned().collect();
         for name in names {
             // Read for each seat: one before it can have taken a tree.
-            let trees = self.trees();
+            let trees = self.trees().await;
             let seat = self.seats.get_mut(&name).unwrap();
             if seat.held.is_some() {
                 continue;
@@ -918,8 +917,9 @@ impl Bridge {
             if let Some(reply) = replay_wait(&doc.value, msg) {
                 return Ok(reply);
             }
-            let mut next = doc.value.clone();
-            let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
+            let mut scoped = doc.value.clone();
+            replies::scope_waits(&self.bus, &mut scoped).await?;
+            let Some(asks) = scoped.get("asks").and_then(Value::as_array) else {
                 return Ok(Reply::refused("seat is not waiting"));
             };
             let Some(i) = asks.iter().position(|a| {
@@ -938,7 +938,9 @@ impl Bridge {
                     format!("seat is waiting on {}", ids.join(", "))
                 }));
             };
-            asks.remove(i);
+            // Keep every other wait as originally asked, including omitted selectors.
+            let mut next = doc.value.clone();
+            next["asks"].as_array_mut().unwrap().remove(i);
             let most = self.state.tuning.wait_receipts;
             keep_receipt(&mut next, msg, self.bus.hub.clock().now(), most)?;
             doc.save(&self.bus, next).await?;

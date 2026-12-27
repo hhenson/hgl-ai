@@ -4,7 +4,7 @@ use super::{Groups, Kept, boot, taken};
 use anyhow::{Context as _, Result, ensure};
 use std::{ffi::CString, fs::File, io, os::fd::AsRawFd as _, path::Path};
 
-pub(super) const GROUPS: &str = "HGL_AI_RUN_GROUPS";
+const GROUPS: &str = "HGL_AI_RUN_GROUPS";
 
 pub(super) fn acquire(path: &Path, extension: &str) -> Result<File> {
     let guard = crate::turn::open_lock(&path.with_extension(extension))?;
