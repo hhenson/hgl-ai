@@ -22,6 +22,18 @@ pub struct Whole {
     pub input: Option<Value>,
 }
 
+impl Whole {
+    pub(super) fn bind_proof(&self, inputs: &mut Value, base: Option<&str>, id: &str) {
+        let mut proof = json!({"base_sha":base,"compared":self.compared});
+        if self.compared.is_none()
+            || base.is_some_and(|base| Some(base) != self.compared.as_deref())
+        {
+            proof["unshared"] = id.into();
+        }
+        inputs["repository_proof"] = proof;
+    }
+}
+
 /// Only a gate or Ready build of the unit `repository` has a plan of both files.
 pub(super) fn planned(unit: &str, purpose: &str) -> bool {
     unit == crate::unit::REPOSITORY && matches!(purpose, "gate" | "ready")
@@ -306,11 +318,6 @@ arch = ["aarch64"]
             assert_eq!(w.compared, base());
             w.input
         };
-        let plain = |name: &str| {
-            format!(
-                "repo='demo'\n[[step]]\nname='{name}'\nrun='true'\non=['nightly','pull-request']\n"
-            )
-        };
         let (build, tests) = (plain("build"), plain("test"));
         let input = Some(json!({"compared":base(),"full":false}));
         assert_eq!(files(&build, &tests), None);
@@ -318,6 +325,97 @@ arch = ["aarch64"]
         assert_eq!(files(&build, &format!("{tests}paths=['a']\n")), input);
         let release = "[release]\npaths=['releases']\nsteps=['test']\n";
         assert_eq!(files(&build, &format!("{tests}{release}")), input);
+
+        let unavailable = whole(TESTS, &change(&["src/a.rs"]), None, false);
+        let mut first = json!({});
+        let mut second = json!({});
+        unavailable.bind_proof(&mut first, None, "first");
+        unavailable.bind_proof(&mut second, None, "second");
+        assert_ne!(first, second);
+    }
+
+    fn plain(name: &str) -> String {
+        format!(
+            "repo='demo'\n[[step]]\nname='{name}'\nrun='true'\non=['nightly','pull-request']\n"
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plain_train_replays_only_a_producer_that_proves_its_base() {
+        use crate::admit::{Identity, LaneFacts};
+        use crate::exec::Cancel;
+        use crate::service::admit_work;
+        use hgl_ai_kit::hub::{Hub, memory::MemoryHub};
+
+        let (hub, _) = MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
+        let h = hub.connect("builder");
+        let [build, tests] = [plain("build"), plain("test")].map(|s| Recipe::parse(&s).unwrap());
+        let exec = change(&["src/a.rs"]);
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        let record = |id: &str, base: &str| {
+            let whole = plan(
+                &exec,
+                &ws(),
+                "x86_64",
+                (&build, &tests),
+                Some(base.into()),
+                false,
+            );
+            assert!(whole.input.is_none());
+            assert!(build.steps.iter().all(|step| !step.requires_base()));
+            assert_eq!(whole.compared.as_deref(), Some(base));
+            let head = "c".repeat(40);
+            let tree = "d".repeat(40);
+            let body = json!({"repo":"demo","unit":"repository","purpose":"gate",
+                "head":head,"base":base});
+            let mut inputs = json!({"tree":tree,"recipe":7});
+            whole.bind_proof(&mut inputs, Some(base), id);
+            let fingerprint = Identity::of(
+                &body,
+                &inputs,
+                &build,
+                &LaneFacts::default(),
+                None,
+                &Value::Null,
+            )
+            .key();
+            json!({"v":1,"id":id,"repo":"demo","unit":"repository","purpose":"gate",
+                "host":"host-a","platform":"linux","executor":"local","status":"running",
+                "started_at":"20261218T163500Z","log_dir":"","steps":[],
+                "head":head,"tree":tree,"base_sha":base,"compared":whole.compared,
+                "fingerprint":fingerprint,"asked":{"request":{"body":body}}})
+        };
+        let cancel = Cancel::default();
+        let admit = |r: Value| {
+            let (h, cancel) = (&h, &cancel);
+            async move {
+                admit_work(h, &r, r["fingerprint"].as_str().unwrap(), cancel)
+                    .await
+                    .unwrap()
+            }
+        };
+        let mut first = record("20261218-163500-4c2a19", &old);
+        let mut second = record("20261218-163500-4c2a20", &new);
+        for producer in [&mut first, &mut second] {
+            assert!(admit(producer.clone()).await.is_none());
+            producer["status"] = "pass".into();
+            let id = producer["id"].as_str().unwrap();
+            h.doc_create(&format!("doc.builder.build.{id}"), producer.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(first["tree"], second["tree"]);
+        let follower = record("20261218-163500-4c2a21", &new);
+        let (producer, _) = admit(follower).await.unwrap();
+        assert_eq!(producer.id.as_str(), second["id"].as_str().unwrap());
+        assert_eq!(producer.base_sha.as_deref(), Some(new.as_str()));
+        let saved = h
+            .doc_get(&format!("doc.builder.build.{}", producer.id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.value["compared"], new.as_str());
     }
 
     #[test]

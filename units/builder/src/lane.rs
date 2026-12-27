@@ -1361,6 +1361,11 @@ impl Lane {
             ..Default::default()
         };
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
+        if let Some(whole) = &whole {
+            // A repository gate's producer must prove the comparison even when
+            // it had no effect on step selection. Artifact reuse uses the work key above.
+            whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
+        }
         let ready_key = if purpose == "ready"
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())

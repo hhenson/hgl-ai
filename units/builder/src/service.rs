@@ -680,7 +680,12 @@ impl Worker {
     }
     // Only reuse successful stronger checks across purposes. A failed
     // change check must never stand in for an artifact build on main.
-    async fn successful_work(&self, h: &dyn Hub, proof: &Value) -> Result<Option<Summary>> {
+    async fn successful_work(
+        &self,
+        h: &dyn Hub,
+        proof: &Value,
+        compared: Option<&str>,
+    ) -> Result<Option<Summary>> {
         let leader = get(h, work(proof)).await?.value;
         // A Ready pass saved before #6137 can point to an iterate build.
         if leader["status"] != "pass"
@@ -689,6 +694,11 @@ impl Worker {
             || !leader["replaced"].is_null()
             || leader["removed"] == true
             || !leader["without"].is_null()
+            || compared.is_some_and(|base| {
+                proof["compared"] != base
+                    || leader["compared"] != base
+                    || (leader["purpose"] != "ready" && leader["base_sha"] != base)
+            })
             || !self
                 .lane
                 .cfg
@@ -715,19 +725,21 @@ impl Worker {
         let landed = self.landed_checks(&rows);
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
         let checks = tokio::task::spawn_blocking(move || lane.checks_choice(&repo, &landed));
-        let Some(k) = self.lane.ready_key(b, field(r, "base")?, &checks.await??) else {
+        let base = field(r, "base")?;
+        let Some(k) = self.lane.ready_key(b, base, &checks.await??) else {
             return Ok(None);
         };
+        let compared = (b["unit"] == crate::unit::REPOSITORY).then_some(base);
         for proof in rows.into_iter().rev() {
             if proof["purpose"] == "ready"
                 && proof["ready_key"] == k
                 && proof["status"] == "pass"
                 && (b["recipe_rev"].is_null() || b["recipe_rev"] == proof["recipe_rev"])
-                && let Some(leader) = self.successful_work(h, &proof).await?
+                && let Some(leader) = self.successful_work(h, &proof, compared).await?
             {
                 let own: Summary = serde_json::from_value(r.clone())?;
                 let mut answer = admit::answer(own, &leader, ReuseKind::Pass, h.clock().now());
-                answer.base_sha = Some(field(r, "base")?.into());
+                answer.base_sha = Some(base.into());
                 return Ok(Some((answer, proof)));
             }
         }
@@ -748,7 +760,7 @@ impl Worker {
             if gate["purpose"] == "gate"
                 && gate["status"] == "pass"
                 && gate["work_key"] == r["work_key"]
-                && let Some(leader) = self.successful_work(h, &gate).await?
+                && let Some(leader) = self.successful_work(h, &gate, None).await?
             {
                 return Ok(Some(leader));
             }
@@ -1579,7 +1591,7 @@ enum Admitted {
 /// One revision arbitrates the decision for a fingerprint. Follow only
 /// the work record, even when the statement that led here was reused.
 #[cfg(test)]
-async fn admit_work(
+pub(crate) async fn admit_work(
     h: &dyn Hub,
     r: &Value,
     name: &str,
