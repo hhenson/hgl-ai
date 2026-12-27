@@ -266,12 +266,15 @@ the command line.
    the current hub profile. Adding the scheduler alone reloads the hub and
    leaves all services running. Keep the issued `nats/credentials/scheduler.cred`
    in place.
-2. Choose **one** host. Stage `[program.scheduler]` there with the reviewed
-   `path`, `sha256` and `manifest` from step 3. Stage writes `[scheduler.hub]`
-   in `services/scheduler.toml`. The scheduler lease allows one generator.
-   On a Mac use a build whose manifest includes macOS (#6158) and privately
-   copy the scheduler key to `credentials/scheduler.cred` (0600).
-3. Start rules and deploy before the scheduler. Stop the scheduler first
+2. Stage `[program.scheduler]` on the Linux hub for the operator's commands
+   with the reviewed `path`, `sha256` and `manifest` from the staging instructions.
+   Stage writes `[scheduler.hub]` in `services/scheduler.toml`. It also updates
+   an existing `operator.toml` without restarting any service.
+3. Run the service on **one** host. If it runs on a Mac, keep the Linux
+   service disabled. Privately copy the scheduler key to the Mac's
+   `credentials/scheduler.cred` (0600) and stage the macOS build there
+   (#6158). The scheduler lease allows one generator.
+4. Start rules and deploy before the scheduler. Stop the scheduler first
    for a full shutdown. Disable it on the old host before moving it.
 
 | Host | Start | Stop and disable |
@@ -285,8 +288,18 @@ service or launchd job. On Linux it also asks a running scheduler for its
 lease and schedules. Use `rules show schedules` and `rules set schedules.NAME
 JSON --reason TEXT` to choose the cadence, grace and expiry. With no schedule
 there is no automatic tick. Each tick lets deploy consider a roll.
-`schedule trigger NAME` requires the running service. The operator's
-`schedule tick NAME --reason TEXT` during an outage is part of #6158.
+`schedule trigger NAME` requires the running service.
+
+If the scheduler is down, use the Linux service login with the staged CLI
+and scheduler from #6158. Give the schedule name and a one-line reason.
+
+```sh
+v3=$HOME/.local/share/hgl-v3
+HGL_AI_HOST_FILE=$v3/operator.toml "$v3/bin/hgl-ai" schedule tick NAME --reason "scheduler down"
+```
+
+The command refuses a held lease. Otherwise it gives one immediate tick,
+records the operator and reason, and leaves planned ticks unchanged.
 
 ## The build home of a Mac
 
@@ -562,8 +575,9 @@ instead: only it can say whether its saved evidence is complete. In both cases
 `lander evidence` must be ok before the next landing, with no place missing.
 
 **The operator's commands.** Stage writes `.local/share/hgl-v3/operator.toml`,
-which names the hub and the operator's key by path and holds no secret. As the
-service login:
+which holds paths to keys on the same hub. `[hub]` uses `operator.cred`.
+For an offline tick, `[scheduler.hub]` also names `scheduler.cred`.
+As the service login:
 
 ```sh
 v3=$HOME/.local/share/hgl-v3

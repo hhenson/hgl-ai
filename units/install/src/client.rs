@@ -1207,7 +1207,7 @@ impl Host {
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
         if self.role == Role::Hub {
-            bundle.operator(self, &s.endpoint)?;
+            bundle.operator(self, &settings)?;
         }
         let mut alone = vec![];
         for (role, input) in &s.program {

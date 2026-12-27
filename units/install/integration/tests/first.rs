@@ -195,8 +195,55 @@ impl Beside {
     }
 }
 
-// A Mac stages no service that has settings. What it does stage is replaced in
-// `a_staged_command_is_replaced_only_where_its_table_says_so`.
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "the hub's host is Linux only")]
+async fn restaging_adds_the_scheduler_key_to_the_pinned_operator_file() -> Result<()> {
+    let f = Beside::new().await?;
+    let table = "[limits]\nadaptor_seconds=600\n";
+    f.stage(table, false)?;
+    let file = f.base.join("operator.toml");
+    let wanted = fs::read_to_string(&file)?;
+    let mut cfg: toml::Table = toml::from_str(&wanted)?;
+    let scheduler = cfg.remove("scheduler").context("missing scheduler")?;
+    for (id, hub) in [("operator", &cfg["hub"]), ("scheduler", &scheduler["hub"])] {
+        let key = f.base.join(format!("nats/credentials/{id}.cred"));
+        assert_eq!(hub["url"].as_str(), Some(f.url().as_str()));
+        assert_eq!(hub["credential"].as_str(), key.to_str());
+        Credential::load(id, &key)?;
+    }
+    for unit in ["rules", "state", "usage", "lander"] {
+        assert_eq!(cfg[unit]["hub"], cfg["hub"]);
+    }
+
+    // Recreate the old file and its matching pin. A different pinned file
+    // must not grant the installer permission to change the operator's key.
+    let key = file.strip_prefix(&f.p.home)?.to_str().unwrap();
+    let pin = |text: &str| -> Result<()> {
+        let mut host = Host::open_at(f.p.home.clone(), false)?;
+        let mut settings = host.tables["install"].clone();
+        settings["files"][key]["sha"] = digest(text.as_bytes()).into();
+        host.save(&settings.try_into()?)?;
+        write(&file, text)
+    };
+    let old = toml::to_string(&cfg)?;
+    cfg["hub"]["credential"] = "other.cred".into();
+    pin(&toml::to_string(&cfg)?)?;
+    let err = f.stage(table, false).unwrap_err();
+    assert!(err.to_string().contains("staged artifact changed"), "{err}");
+    pin(&old)?;
+    INTERRUPT.set(Some("operator.toml"));
+    let interrupted = f.stage(table, false);
+    INTERRUPT.set(None);
+    assert!(interrupted.unwrap_err().to_string().contains("interrupted"));
+    assert_eq!(fs::read_to_string(&file)?, old);
+    f.stage(table, false)?;
+    assert_eq!(fs::read_to_string(&file)?, wanted);
+    let staged = f.files()?;
+    f.stage(table, false)?;
+    assert_eq!(f.files()?, staged);
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "services with settings are Linux only")]
 async fn a_staged_service_is_replaced_only_where_its_table_says_so() -> Result<()> {
@@ -723,6 +770,10 @@ async fn the_real_scheduler_serves_from_a_stage() -> Result<()> {
     let f = Beside::new().await?;
     let table = f.program("scheduler", &fs::read(bin.join("scheduler"))?, "")?;
     f.stage(&table, false)?;
+    let service: toml::Table = toml::from_str(&f.staged("scheduler.toml")?)?;
+    let commands: toml::Table = toml::from_str(&fs::read_to_string(f.base.join("operator.toml"))?)?;
+    assert_eq!(service.len(), 1);
+    assert_eq!(service["scheduler"], commands["scheduler"]);
     let unit = fs::read_to_string(
         f.p.home
             .join(".config/systemd/user/hgl-v3-scheduler.service"),
