@@ -6,6 +6,8 @@ pub mod command_player;
 pub mod contract;
 #[cfg(test)]
 pub(crate) mod data;
+#[cfg(unix)]
+pub mod forgotten_mark;
 pub mod hub_process;
 pub mod hub_suite;
 pub mod layout;

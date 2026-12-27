@@ -590,6 +590,27 @@ async fn a_rehearsal_is_the_newest_run_of_its_workflow_on_its_branch() {
         (FILE.to_owned(), branch.to_owned(), main.clone())
     );
 
+    let row = |id, status: &str, conclusion: Option<&str>| {
+        json!({
+            "id": id, "path": format!(".github/workflows/{FILE}"), "event": "workflow_dispatch",
+            "head_branch": branch, "head_sha": main, "status": status, "conclusion": conclusion,
+            "html_url": format!("{WEB}/runs/{id}"),
+        })
+    };
+    let old = row(11, "completed", Some("success"));
+    let mut latest = row(12, "in_progress", None);
+    w.hub.state().run_rows = Some(vec![old.clone(), latest.clone()]);
+    let running = look().await.unwrap().unwrap();
+    assert_eq!((running.id, running.over), (12, None));
+    latest.as_object_mut().unwrap().remove("head_branch");
+    w.hub.state().run_rows = Some(vec![old.clone(), latest]);
+    assert!(look().await.is_err());
+    w.hub.state().run_rows = Some(vec![old, row(12, "completed", Some("failure"))]);
+    let failed = look().await.unwrap().unwrap();
+    assert_eq!(failed.id, 12);
+    assert!(failed.over.unwrap().is_err());
+    w.hub.state().run_rows = None;
+
     // The branch goes forward with a new cut, and never back.
     let next = w.hub.state().store.commit(&[&main]);
     w.client.branch(REPO, branch, &next).await.unwrap();
@@ -783,6 +804,23 @@ async fn what_the_public_has_open_is_read_whole_and_nothing_else() {
     assert_eq!(w.calls(), ["GET issues"; 4]);
     let minted = w.hub.state().minted.clone();
     assert_eq!(minted, [(REPO.to_owned(), Step::Intake.rights())]);
+
+    let complete = w.hub.state().opened.clone();
+    for (at, field) in [(3, "author_association"), (1, "type"), (1, "user")] {
+        let mut rows = complete.clone();
+        let entry = &mut rows[at];
+        let object = match field {
+            "type" => &mut entry["user"],
+            _ => entry,
+        };
+        object.as_object_mut().unwrap().remove(field);
+        w.hub.state().opened = rows;
+        assert!(w.client.opened(REPO, from).await.is_err(), "{field}");
+    }
+    w.hub.state().opened = complete;
+    let restored = w.client.opened(REPO, from).await.unwrap();
+    let again: Vec<_> = restored.iter().map(|i| i.number).collect();
+    assert_eq!(again, numbers);
 }
 
 #[tokio::test]

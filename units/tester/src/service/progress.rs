@@ -1,5 +1,30 @@
 use super::*;
 
+/// Publish the latest file and byte counts at most once a second. Preparation
+/// never waits for this. Its next revision clears the last report.
+pub(super) async fn fetching(
+    h: &dyn Hub,
+    id: &str,
+    mut updates: tokio::sync::watch::Receiver<Value>,
+) {
+    let clock = h.clock();
+    while updates.changed().await.is_ok() {
+        let now = updates.borrow_and_update().clone();
+        if let Err(e) = amend(h, id, |r| {
+            ensure!(r["status"] == "running", "ended");
+            r["fetching"] = now.clone();
+            Ok(true)
+        })
+        .await
+        {
+            tracing::warn!(%id,%e,"fetch progress not stated");
+        }
+        clock
+            .until(clock.now() + chrono::Duration::seconds(1))
+            .await;
+    }
+}
+
 /// One statement of progress until it is sent. The rest of its event is the
 /// run's own and is added then, so a hub that is slow holds back no copies.
 pub(super) struct Change {
@@ -14,7 +39,7 @@ pub(super) struct Change {
 struct Rows {
     steps: Value,
     waiting_jobs: Value,
-    held_jobs: Value,
+    admission: Value,
     total: Option<u32>,
 }
 
@@ -23,7 +48,7 @@ impl Rows {
         Self {
             steps: json!(crate::client::summary::shared_steps(&s.steps, roots)),
             waiting_jobs: json!(s.waiting_jobs),
-            held_jobs: json!(s.held_jobs),
+            admission: json!(s.admission),
             total: s.total_steps,
         }
     }
@@ -92,14 +117,15 @@ async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver
                     ensure!(r["status"] == "running", "ended");
                     for (field, jobs) in [
                         ("waiting_jobs", &now.waiting_jobs),
-                        ("held_jobs", &now.held_jobs),
+                        ("admission", &now.admission),
                     ] {
-                        if jobs == &json!({}) {
+                        if jobs.is_null() || jobs == &json!({}) {
                             r.as_object_mut().unwrap().remove(field);
                         } else {
                             r[field] = jobs.clone();
                         }
                     }
+                    r.as_object_mut().unwrap().remove("held_jobs");
                     r["steps"] = now.steps.clone();
                     r["total_steps"] = json!(now.total.unwrap_or_default());
                     ensure!(fit_rows(r)?, "the rows exceed the hub message limit");

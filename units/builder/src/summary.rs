@@ -215,6 +215,7 @@ pub(crate) mod tests {
             tests: Tests::default(),
             warnings_total: 0,
             warnings: BTreeMap::new(),
+            cxx_cache_unsaved: None,
             admission: None,
         }
     }
@@ -338,6 +339,32 @@ pub(crate) mod tests {
         s.slot = Some(SlotUse::Warm);
         s.slot_reason = None;
         assert!(render(&s).contains("\n  warm: in the change's build slot\n"));
+    }
+
+    /// hgl-ai#6257: a cache that was not saved is one line, in the text, in the record that
+    /// `build status` prints and in the JSON.
+    #[test]
+    fn a_cache_that_was_not_saved_is_one_line() {
+        let mut s = sample();
+        let row = |s: &Summary| serde_json::to_value(bounded(s)).unwrap();
+        assert!(!render(&s).contains("C++ cache"));
+        assert!(row(&s).get("cxx_cache_unsaved").is_none());
+        s.cxx_cache_unsaved = Some("Invalid cross-device link\n(os error 18)".into());
+        let line = "C++ cache not saved: Invalid cross-device link";
+        for text in [render(&s), crate::render::status(&row(&s))] {
+            let found: Vec<_> = text.lines().filter(|l| l.contains("os error 18")).collect();
+            assert_eq!(found.len(), 1, "{text}");
+            assert!(found[0].trim_start().starts_with(line), "{text}");
+        }
+        // More steps than the text has room for do not cut it.
+        for i in 0..67 {
+            let mut step = StepSummary::new(format!("{i:0>40}"), StepStatus::Skipped);
+            step.reason = Some("its inputs did not change ".repeat(4));
+            s.steps.push(step);
+        }
+        let text = render(&s);
+        assert!(text.contains("... cut; read summary.json"), "{text}");
+        assert!(text.contains(line), "{text}");
     }
 
     /// hgl-ai#1662: a build answered from an identical execution names it, in the text

@@ -7,20 +7,25 @@ use crate::{
     again::{self, BIND},
     allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
+    evt::{At, Origin},
     wake::On,
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use hgl_ai_kit::{
-    Answer, Check, Ctx, Handled, Hub, HubError, Message, Reply, Revision, Running, Service, State,
-    Unit,
+    Answer, Check, Ctx, Handled, Hub, HubError, Message, Place, Reply, Revision, Running, Service,
+    State, Unit,
+    hub::EVENTS,
     settings::HubSettings,
     way::{Override, WayOutcome},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 mod closing;
 pub mod expected;
@@ -121,6 +126,8 @@ pub struct Dispatch {
 struct Handling<'a> {
     dispatch: &'a Dispatch,
     reading: Reading,
+    // The message itself, once it is known which copy counts.
+    given: Mutex<Option<Message>>,
 }
 
 impl<'a> Handling<'a> {
@@ -128,7 +135,26 @@ impl<'a> Handling<'a> {
         Self {
             dispatch,
             reading: Reading::new(&dispatch.kept, dispatch.tuning.get()),
+            given: Mutex::new(None),
         }
+    }
+
+    /// The place of what a step is made for, with its EVT. An `unskip` gives a
+    /// message of an EVT that has gone. Anything else is of today's. On the heap,
+    /// as `boxed_routed` in `routing.rs`, and so are the row's reads below.
+    fn place_of<'b>(&'b self, hub: &'b dyn Hub, seq: u64) -> BoxFuture<'b, Result<At>> {
+        Box::pin(async move {
+            let given = self.given.lock().unwrap().clone();
+            let given = given.filter(|m| m.place == Place::new(EVENTS, seq));
+            let origin = match given {
+                Some(m) => Origin::read(hub, &m).await?,
+                None => Origin::today(hub).await?,
+            };
+            Ok(At {
+                seq,
+                origin: Some(origin),
+            })
+        })
     }
 }
 
@@ -391,12 +417,18 @@ impl Row {
     }
 
     /// Find the EVT of each place that an earlier version saved without it,
-    /// where a step compares it with the lander's answers.
-    async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
-        self.refusals.date(hub).await?;
-        self.proofs.date(hub, &self.task).await?;
-        self.review.date(hub).await?;
-        self.routing.date(hub, &self.refusals).await
+    /// where a step compares it with one that came later.
+    fn date<'b>(&'b mut self, hub: &'b dyn Hub) -> BoxFuture<'b, Result<()>> {
+        Box::pin(async move {
+            self.review.date(hub, &self.task).await?;
+            let own = self.routing.own_ask(hub, &self.review).await?;
+            let born = |pr: Option<u64>| self.review.born(pr?);
+            self.refusals.date(hub, own, born).await?;
+            self.proofs.date(hub, &self.task, &self.review).await?;
+            let (said, history, proofs) = (&self.refusals, &self.review, &self.proofs);
+            let routing = &mut self.routing;
+            routing.date(hub, &self.task, said, history, proofs).await
+        })
     }
 
     /// State reads the same events and can be behind. That ends by itself, so
@@ -560,53 +592,55 @@ impl Row {
 
 impl Journal {
     // Only a fold passes its trigger, since only a fold always saves.
-    async fn load(
-        hub: &dyn Hub,
-        reading: &Reading,
-        task: &Task,
+    fn load<'b>(
+        hub: &'b dyn Hub,
+        reading: &'b Reading,
+        task: &'b Task,
         trigger: Option<u64>,
         history_reads: usize,
-    ) -> Result<(Self, Option<Revision>)> {
-        let loaded;
-        let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
-            Some((mut journal, revision)) => {
-                loaded = reading.loaded(hub, Some((revision, &journal.row))).await?;
-                if journal.row.task != *task {
-                    journal.row.archive(hub, revision).await?;
-                    journal.row = Row::read(hub, task).await?;
+    ) -> BoxFuture<'b, Result<(Self, Option<Revision>)>> {
+        Box::pin(async move {
+            let loaded;
+            let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
+                Some((mut journal, revision)) => {
+                    loaded = reading.loaded(hub, Some((revision, &journal.row))).await?;
+                    if journal.row.task != *task {
+                        journal.row.archive(hub, revision).await?;
+                        journal.row = Row::read(hub, task).await?;
+                    }
+                    (journal, Some(revision))
                 }
-                (journal, Some(revision))
-            }
-            None => {
-                loaded = reading.loaded(hub, None).await?;
-                let row = Row::read(hub, task).await?;
-                (
-                    Self {
-                        reservations: Vec::new(),
-                        reserved_asks: Vec::new(),
-                        row,
-                        reading: Reading::default(),
-                        loaded: 0,
-                        judged: None,
-                        held_by: None,
-                    },
-                    None,
-                )
-            }
-        };
-        journal.reading = reading.clone();
-        journal.loaded = loaded;
-        journal.row.date(hub).await?;
-        // A stop after saving a refusal leaves its timer or the next request
-        // to publish the wake before anything can replace the wait.
-        journal.row.renew_wait(hub).await?;
-        journal
-            .row
-            .review
-            .writers
-            .recover(hub, task, trigger, history_reads)
-            .await?;
-        Ok((journal, revision))
+                None => {
+                    loaded = reading.loaded(hub, None).await?;
+                    let row = Row::read(hub, task).await?;
+                    (
+                        Self {
+                            reservations: Vec::new(),
+                            reserved_asks: Vec::new(),
+                            row,
+                            reading: Reading::default(),
+                            loaded: 0,
+                            judged: None,
+                            held_by: None,
+                        },
+                        None,
+                    )
+                }
+            };
+            journal.reading = reading.clone();
+            journal.loaded = loaded;
+            journal.row.date(hub).await?;
+            // A stop after saving a refusal leaves its timer or the next request
+            // to publish the wake before anything can replace the wait.
+            journal.row.renew_wait(hub).await?;
+            journal
+                .row
+                .review
+                .writers
+                .recover(hub, task, trigger, history_reads)
+                .await?;
+            Ok((journal, revision))
+        })
     }
 
     async fn save(&self, hub: &dyn Hub, rev: Option<Revision>) -> Result<Revision> {
@@ -1731,7 +1765,14 @@ impl Handling<'_> {
         s: &mut Snapshot,
     ) -> Result<Result<crate::Recommendation, Refusal>> {
         let rules = rules(hub).await?;
-        self.reading.restore(hub, &worker.task, s).await?;
+        self.reading
+            .restore(
+                hub,
+                &worker.task,
+                s,
+                Some((&rules, &self.landing, self.tuning.get())),
+            )
+            .await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
         s.waiting_offers = waiting;
@@ -2271,6 +2312,7 @@ impl Handling<'_> {
             Fact::Refusal(r) => Some(&mut r.origin),
             Fact::Receipt(_, seen) => Some(&mut seen.origin),
             Fact::Withheld(_, said) => Some(&mut said.origin),
+            Fact::Pull(o) => Some(&mut o.origin),
             _ => None,
         };
         if let Some(origin) = origin {
@@ -2304,7 +2346,7 @@ impl Handling<'_> {
                 let keep = |r: &mut crate::refusal::Refusals| {
                     let status = matches!(a.what, crate::lander::What::Status(..));
                     let request = a.request.as_ref().filter(|_| status);
-                    let asked = request.is_some_and(|id| r.asked(id, a.seq));
+                    let asked = request.is_some_and(|id| r.asked(id, a.at()));
                     // What it says of the review counts once a step stands.
                     r.hear(a, None) | asked | r.dropped(a, None)
                 };
@@ -2582,8 +2624,8 @@ impl Handling<'_> {
         task: Task,
         initial: Option<crate::pull::Staged>,
     ) -> Result<Handled> {
-        let folded = self.fold_one(hub, m, fact, task.clone(), initial, false);
-        match Box::pin(folded).await {
+        let folded = self.boxed_fold_one(hub, m, fact, task.clone(), initial, false);
+        match folded.await {
             // A reopened issue waits for the bind of its earlier lifetime.
             Err(e) => {
                 self.bind_later(hub, &task, m.place.seq, e).await?;
@@ -2591,6 +2633,19 @@ impl Handling<'_> {
             }
             done => done,
         }
+    }
+
+    /// [`Self::fold_one`] on the heap. A replay holds one inside another.
+    fn boxed_fold_one<'b>(
+        &'b self,
+        hub: &'b dyn Hub,
+        m: &'b Message,
+        fact: Fact,
+        task: Task,
+        initial: Option<crate::pull::Staged>,
+        replay: bool,
+    ) -> BoxFuture<'b, Result<Handled>> {
+        Box::pin(self.fold_one(hub, m, fact, task, initial, replay))
     }
 
     /// With `replay`, of a lifetime that began before this event, only change
@@ -2786,8 +2841,12 @@ impl Handling<'_> {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
-                if let Some(order) = self.told_before(hub, row, m).await? {
-                    row.routing.repeated.push((trigger, order));
+                let at = At {
+                    seq: trigger,
+                    origin: Some(origin),
+                };
+                if let Some(order) = self.told_before(hub, row, m, at).await? {
+                    row.routing.repeat(at, order);
                 }
                 false
             }
@@ -2804,7 +2863,7 @@ impl Handling<'_> {
                 } else if row.review.knows(o.number) {
                     staged.pull
                 } else {
-                    staged.date(hub).await?;
+                    staged.date(hub, &task.repo).await?;
                     row.absorb(staged)
                 };
                 match row.review.observe(hub, &o, pull).await? {
@@ -2861,7 +2920,7 @@ impl Handling<'_> {
                 if let Some(request) = &a.request
                     && matches!(a.what, crate::lander::What::Status(..))
                 {
-                    row.refusals.asked(request, a.seq);
+                    row.refusals.asked(request, a.at());
                 }
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
@@ -3131,6 +3190,9 @@ impl Unit for Dispatch {
     }
     async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
         self.tuning.refresh();
+        if req.env.kind == crate::ready_placement::REQUEST {
+            return crate::ready_placement::answer(req, self.tuning.get());
+        }
         if req.env.kind == "req.coordinator.review" {
             return Box::pin(Handling::new(self).take_review(ctx.hub.as_ref(), req)).await;
         }
@@ -3150,6 +3212,7 @@ impl Unit for Dispatch {
             Err(outcome) => return outcome,
         };
         for (m, fact) in facts {
+            *pass.given.lock().unwrap() = Some(m.clone());
             // Boxed, as each large step below it: a debug build must fit in
             // the stack of a test's thread.
             match pass.boxed_handle_fact(hub, &m, fact).await {

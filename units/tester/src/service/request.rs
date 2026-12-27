@@ -87,6 +87,15 @@ impl Worker {
             // The kit gives a request taken in time again, however late.
             // Its saved submission keeps its answer. No new one is made.
             Err(e) if e.is::<Late>() => saved_submission(h, m).await?.ok_or(e)?,
+            Err(e) if m.env.kind == "req.tester.again" => {
+                // The source can change after the retry was accepted.
+                let saved = retry_unreachable(h, &m.env.id, || async {
+                    Ok(h.doc_get(&binding_name(m)).await?)
+                })
+                .await?;
+                let saved = saved.filter(|doc| doc.value["expired"] != true).ok_or(e)?;
+                submission_of(m, saved.value)?
+            }
             run => run?,
         };
         self.submit_bound(h, run).await
@@ -99,7 +108,7 @@ impl Worker {
             retry_unreachable(h, &m.env.id, || self.plan_request(h, m)),
         )
         .await?;
-        let id = Self::check_submission(&plan)?;
+        let (id, _) = Self::check_submission(&plan)?;
         bind(h, m, id, &plan).await
     }
 
@@ -161,8 +170,9 @@ impl Worker {
         };
         self.check_here(h, m, &run)?;
         // A refused collision must not leave work for startup to resurrect.
+        let id = field(&run, "id")?;
         ensure!(
-            !self.intake.lock().await.contains(field(&run, "id")?),
+            !self.intake.lock().await.reserved.contains(id),
             "replacement id reserved"
         );
         Ok(run)
@@ -176,12 +186,7 @@ impl Worker {
     // Startup does not wait for the kit to give an unfinished request again.
     // Each binding gets one attempt here. A missing reply must not hold
     // up dispatch or prevent the kit service from starting.
-    pub(super) async fn restore_requests(&self, h: &Bus, rows: Vec<Value>) {
-        let known = Arc::new(
-            rows.into_iter()
-                .filter_map(|r| r["id"].as_str().map(str::to_owned))
-                .collect(),
-        );
+    pub(super) async fn restore_requests(&self, h: &Bus, known: Arc<BTreeSet<String>>) {
         let discover = async |prefix: &str| {
             if let Err(e) = self.restore_prefix(h, prefix, &known).await {
                 tracing::warn!(%prefix, %e, "request list needs recovery");
@@ -266,24 +271,38 @@ impl Worker {
         }
         // Once a binding lands, let its queue write finish even on stop.
         if let Some(doc) = doc
-            && let Err(e) = self.queue_saved(h, doc, known).await
+            && let Err(e) = self.queue_saved(h, name, doc, known).await
         {
             return binding_error(name, e).map(Some);
         }
         Ok(Some(()))
     }
 
-    async fn queue_saved(&self, h: &dyn Hub, mut doc: Doc, known: &BTreeSet<String>) -> Result<()> {
+    async fn queue_saved(
+        &self,
+        h: &dyn Hub,
+        name: &str,
+        mut doc: Doc,
+        known: &BTreeSet<String>,
+    ) -> Result<()> {
         let run = doc.value["submission"].take();
         // Another host's run is its own to queue, and an expiry marker holds none.
         if !self.owns(&run) {
             return Ok(());
         }
         let id = field(&run, "id")?;
-        if known.contains(id) || self.intake.lock().await.contains(id) {
+        if known.contains(id) || self.intake.lock().await.reserved.contains(id) {
             return Ok(());
         }
         ensure!(doc.value["id"] == id, "binding names another run");
+        if let Some(request_id) = name.strip_prefix(AGAIN) {
+            let ask = &doc.value["ask"];
+            ensure!(
+                ask["env"]["id"] == request_id && ask["env"]["kind"] == "req.tester.again",
+                "request id names another retry"
+            );
+            check_retry(&run, field(&ask["body"], "id")?, request_id)?;
+        }
         // On a later attempt the run may already exist, including after
         // a lost create acknowledgement. Only resume a matching queued run.
         self.queue(h, run, false).await.map(|_| ())
@@ -418,6 +437,7 @@ fn submission_of(m: &Message, mut first: Value) -> Result<Value> {
     };
     if m.env.kind == "req.tester.again" {
         ensure!(saved == ask(m), "request id names another retry");
+        check_retry(&run, field(&m.body, "id")?, &m.env.id)?;
     } else {
         // The asker of a run names it.
         ensure!(
@@ -427,6 +447,14 @@ fn submission_of(m: &Message, mut first: Value) -> Result<Value> {
     }
     ensure!(run["id"] == id, "binding names another run");
     Ok(run)
+}
+
+fn check_retry(run: &Value, source: &str, request_id: &str) -> Result<()> {
+    ensure!(
+        run["retry_of"] == source && run["retry_request"] == request_id,
+        "submission is for another retry"
+    );
+    Ok(())
 }
 
 /// What an earlier delivery of a late request saved. An absent binding or an
@@ -457,4 +485,45 @@ async fn saved_submission(h: &dyn Hub, m: &Message) -> Result<Option<Value>> {
     };
     let doc = retry_unreachable(h, &m.env.id, settle).await?;
     doc.map(|d| submission_of(m, d.value)).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::examples::{Examples, example, message};
+    use hgl_ai_kit::testing::player::Player;
+
+    #[test]
+    fn a_retry_binding_holds_the_submission_for_its_own_ask() {
+        let examples = Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let mut m = message(&example(&p, "req.tester.again.v1", "coordinator.json"));
+        let run_id = next_id(&m, "again");
+        let binding = json!({
+            "id":run_id,
+            "ask":ask(&m),
+            "submission":{"id":run_id,"retry_of":m.body["id"],"retry_request":m.env.id},
+        });
+        m.env.until = m
+            .env
+            .until
+            .map(|until| until + chrono::Duration::seconds(60));
+        m.env.reply = Some("_INBOX.coordinator.renewed".into());
+        assert_eq!(
+            submission_of(&m, binding.clone()).unwrap(),
+            binding["submission"]
+        );
+        for (key, other) in [
+            ("retry_of", "20261218-172240-4b5c6e"),
+            ("retry_request", "another-retry"),
+        ] {
+            let mut wrong = binding.clone();
+            wrong["submission"][key] = other.into();
+            assert_eq!(
+                submission_of(&m, wrong).unwrap_err().to_string(),
+                "submission is for another retry",
+                "{key}"
+            );
+        }
+    }
 }

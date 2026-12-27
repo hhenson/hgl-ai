@@ -70,7 +70,7 @@ pub(crate) fn ahead_ref(base: &str) -> String {
 }
 
 /// The merge commit's author and committer.
-pub(crate) fn lander_identity() -> CommitIdentity {
+pub fn lander_identity() -> CommitIdentity {
     CommitIdentity {
         name: "hgl-ai lander".into(),
         email: "lander@hgl-ai.invalid".into(),
@@ -589,7 +589,14 @@ impl Remotes {
         train: &Train,
     ) -> Result<bool> {
         let range = format!("{previous}..{fence}");
-        let args = ["log", "--first-parent", "--reverse", "--format=%H", &range];
+        let args = [
+            "log",
+            "--topo-order",
+            "--first-parent",
+            "--reverse",
+            "--format=%H",
+            &range,
+        ];
         let commits = self.ws.run_checked(&args, None, None).await?;
         let next = commits.lines().next().context("missing train fence")?;
         ensure!(

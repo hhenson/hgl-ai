@@ -397,3 +397,30 @@ async fn a_long_review_escalation_is_cut_to_the_note_limit_and_names_its_decisio
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn ready_placement_uses_the_current_os_weights() {
+    let file = HostFile::new("ready-placement");
+    let (_p, _, ctx, mut request) = setup_route(19, true, false).await;
+    let d = file.start(service());
+    request.env.kind = "req.coordinator.ready-placement".into();
+    request.env.sender = "builder.linux".into();
+    request.env.v = 1;
+    let host = |label, platform, waiting| {
+        json!({
+            "host": label,
+            "platform": platform,
+            "build": {"slots": 4, "used": 0, "waiting": 0},
+            "test": {"slots": 3, "used": 0, "waiting": waiting}
+        })
+    };
+    request.body = json!({
+        "candidates": [host("linux", "linux", 0), host("mac", "macos", 1)]
+    });
+    let before = d.request(&ctx, &request).await;
+    assert_eq!(before.value, Some(json!({"host": "linux"})));
+
+    file.set("ready_macos_weight = 3");
+    let after = d.request(&ctx, &request).await;
+    assert_eq!(after.value, Some(json!({"host": "mac"})));
+}

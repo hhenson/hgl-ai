@@ -306,7 +306,7 @@ async fn gate_and_ready_on_active_recipe_authorize_cxx_cache_candidates() {
     for (purpose, active) in [("gate", true), ("ready", true), ("iterate", false)] {
         let job = repo.prepare(purpose, &ordinary);
         let origin = job.opts.cxx_origin.as_ref().expect("configured origin");
-        assert_eq!(origin.url, url);
+        assert_eq!(origin.url.as_ref(), Some(&url));
         assert_eq!(origin.active, active, "{purpose}");
     }
 
@@ -374,7 +374,7 @@ async fn gate_and_ready_on_active_recipe_authorize_cxx_cache_candidates() {
     assert!(repo.site.worker.lane.free_owned(FIRST).unwrap());
     assert!(!job.opts.cxx_origin.as_ref().unwrap().active);
 
-    let main_key = format!("{LINUX}={STD}");
+    let main_key = format!("{LINUX}={STD}={}", crate::lane::FIRST_POOL_TREE);
     repo.site.give(&repo.origin, STD, &main_key, &base_a);
     let mut body = ask(STD, FIRST, &base_a);
     body["purpose"] = "artifact".into();

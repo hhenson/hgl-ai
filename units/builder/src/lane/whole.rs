@@ -22,6 +22,17 @@ pub struct Whole {
     pub input: Option<Value>,
 }
 
+impl Whole {
+    pub(super) fn bind_proof(&self, inputs: &mut Value, base: Option<&str>, id: &str) {
+        let mut proof = json!({"base_sha":base,"compared":self.compared});
+        let compared = self.compared.as_deref();
+        if compared.is_none() || (base.is_some() && base != compared) {
+            proof["unshared"] = id.into();
+        }
+        inputs["repository_proof"] = proof;
+    }
+}
+
 /// Only a gate or Ready build of the unit `repository` has a plan of both files.
 pub(super) fn planned(unit: &str, purpose: &str) -> bool {
     unit == crate::unit::REPOSITORY && matches!(purpose, "gate" | "ready")
@@ -79,8 +90,14 @@ fn plan(
     );
     let compared = base.filter(|_| compared);
     let mut all = recipe.steps.iter().chain(&tests.steps);
-    let input = (release.is_some() || all.any(|s| s.paths.is_some()))
-        .then(|| json!({"compared":compared,"full":full}));
+    let input = (release.is_some() || all.any(|s| s.paths.is_some())).then(|| {
+        let mut input = json!({"compared":compared,"full":full});
+        if release.is_some() && compared.is_none() {
+            // Work from the old nightly-only fallback cannot prove this plan.
+            input["triggers"] = json!(["pull-request", "nightly"]);
+        }
+        input
+    });
     let (builds, tests) = rows.split_at(builds);
     Whole {
         compared,
@@ -291,6 +308,51 @@ arch = ["aarch64"]
     }
 
     #[test]
+    fn a_failed_release_diff_keeps_both_triggers_in_the_test_plan() {
+        let build = "repo = 'demo'\n[[step]]\nname = 'compile'\nrun = 'true'\n";
+        let tests = "
+repo = 'demo'
+[release]
+paths = ['releases']
+steps = ['full']
+[[step]]
+name = 'full'
+on = ['nightly']
+run = 'true'
+[[step]]
+name = 'quick'
+on = ['pull-request']
+run = 'true'
+[[step]]
+name = 'publish'
+on = ['release']
+run = 'true'
+";
+        let files = [build, tests].map(|text| Recipe::parse(text).unwrap());
+        let exec = FakeExec {
+            fail: Some(":(top,glob)releases"),
+            ..change(&["src/a", "src/b"])
+        };
+        let w = plan(
+            &exec,
+            &ws(),
+            "x86_64",
+            (&files[0], &files[1]),
+            base(),
+            false,
+        );
+        assert_eq!(w.compared, None);
+        assert_eq!(runs(&w), ["compile", "full", "quick"]);
+        let publish = &w.test_plan[2];
+        assert_eq!(publish["name"], "publish");
+        assert_eq!(publish["trigger_skip"], "release-only");
+        let input = w.input.unwrap();
+        assert!(input["compared"].is_null());
+        assert_eq!(input["full"], false);
+        assert_eq!(input["triggers"], json!(["pull-request", "nightly"]));
+    }
+
+    #[test]
     fn the_work_follows_the_comparison_only_where_the_plan_does() {
         let files = |build: &str, tests: &str| {
             let files = [build, tests].map(|text| Recipe::parse(text).unwrap());
@@ -306,11 +368,6 @@ arch = ["aarch64"]
             assert_eq!(w.compared, base());
             w.input
         };
-        let plain = |name: &str| {
-            format!(
-                "repo='demo'\n[[step]]\nname='{name}'\nrun='true'\non=['nightly','pull-request']\n"
-            )
-        };
         let (build, tests) = (plain("build"), plain("test"));
         let input = Some(json!({"compared":base(),"full":false}));
         assert_eq!(files(&build, &tests), None);
@@ -318,6 +375,19 @@ arch = ["aarch64"]
         assert_eq!(files(&build, &format!("{tests}paths=['a']\n")), input);
         let release = "[release]\npaths=['releases']\nsteps=['test']\n";
         assert_eq!(files(&build, &format!("{tests}{release}")), input);
+
+        let unavailable = whole(TESTS, &change(&["src/a.rs"]), None, false);
+        let mut first = json!({});
+        let mut second = json!({});
+        unavailable.bind_proof(&mut first, None, "first");
+        unavailable.bind_proof(&mut second, None, "second");
+        assert_ne!(first, second);
+    }
+
+    fn plain(name: &str) -> String {
+        let step =
+            "repo='demo'\n[[step]]\nname='STEP'\nrun='true'\non=['nightly','pull-request']\n";
+        step.replace("STEP", name)
     }
 
     #[test]

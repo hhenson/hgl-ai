@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(crate) fn not_run_reason(reason: &str) -> String {
+    crate::redact::single_line(reason, 240)
+}
+
 /// Summary and warm-job format version.
 pub const BUILD_VERSION: u32 = 1;
 /// Longest host-local worktree source path a job may carry.
@@ -550,6 +554,10 @@ pub struct Summary {
     /// Warnings counted by kind (a lint, a `-W` flag, a code).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub warnings: BTreeMap<String, u64>,
+    /// Why the builder could not save the C++ cache of a passing build that it saves for
+    /// later ones (hgl-ai#6257). Absent where it did, and where none was to be saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cxx_cache_unsaved: Option<String>,
     /// What a running build's next step waits for at the builder's step pool
     /// (hgl-ai#2904); never on a finished build.
     #[serde(default, skip_serializing_if = "Option::is_none")]

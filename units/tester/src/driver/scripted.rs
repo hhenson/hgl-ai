@@ -1395,8 +1395,8 @@ fn ready_steps_keep_cargo_groups_exclusive() {
             "small" => (3, "/groups/lint"),
             _ => unreachable!(),
         };
-        assert!(get("TMPDIR").ends_with(&format!("/s{index}")));
-        assert!(get("HOME").ends_with(&format!("/s{index}.home")));
+        assert!(std::path::Path::new(get("TMPDIR")).ends_with(format!("s{index}")));
+        assert!(std::path::Path::new(get("HOME")).ends_with(format!("s{index}.home")));
         let jobs = get("CARGO_BUILD_JOBS").parse::<usize>().unwrap();
         assert_eq!(jobs, 1);
         assert_eq!(get("RUST_TEST_THREADS"), jobs.min(2).to_string());
@@ -1521,6 +1521,12 @@ fn macos_session_steps_overlap_until_the_pool_is_full() {
         .run::<1>(&exec, &Cancel::default(), |summary| {
             if !waited_for_memory && summary.waiting_jobs.get(names[2]) == Some(&4) {
                 assert_eq!(statuses(summary), [StepStatus::Running; 2]);
+                let admission = summary.admission.as_ref().unwrap();
+                assert_eq!(admission.step, names[2]);
+                assert_eq!(admission.reason, "memory-pool");
+                assert_eq!(admission.request_bytes, 8 << 30);
+                assert_eq!(admission.available_bytes, None);
+                assert_eq!(admission.pool_free_bytes, Some(0));
                 tick(7);
                 waited_for_memory = true;
                 release_sdk.open();
@@ -1528,6 +1534,7 @@ fn macos_session_steps_overlap_until_the_pool_is_full() {
         })
         .summary;
     assert!(waited_for_memory);
+    assert!(summary.admission.is_none());
     assert_eq!(statuses(&summary), [StepStatus::Pass; 3]);
     for ((step, name), cap) in summary.steps.iter().zip(names).zip([2, 12, 8]) {
         assert_eq!(step.name, name);

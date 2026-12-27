@@ -18,6 +18,20 @@ impl Admin for Lane {
 }
 
 impl Worker {
+    /// `work` removes or uses a checkout for no build. Its thread goes on when nobody waits
+    /// for it any more, and [`Worker::recovery_ended`] waits until it is done.
+    pub(super) async fn on_checkout<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let working = self.checkouts.clone().read_owned().await;
+        let done = tokio::task::spawn_blocking(move || {
+            let _working = working;
+            work()
+        });
+        done.await?
+    }
+
     pub(super) async fn remove_override(&self, item: &Value) -> Result<Changed> {
         let host = field(item, "host")?;
         ensure!(host == self.lane.cfg.host, "different host");
@@ -39,7 +53,7 @@ impl Worker {
         // A queued build will find it removed when it tries to take it.
         let admin = self.admin.clone();
         let key = key.to_owned();
-        let result = tokio::task::spawn_blocking(move || admin.remove_place(&key)).await??;
+        let result = self.on_checkout(move || admin.remove_place(&key)).await?;
         Ok(Changed {
             before: Some(item.clone()),
             after: Some(result),

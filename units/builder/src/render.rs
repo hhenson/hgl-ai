@@ -230,6 +230,10 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
+    // Before the steps: a long list of them is cut at its end.
+    if let Some(why) = &s.cxx_cache_unsaved {
+        let _ = writeln!(o, "  C++ cache not saved: {}", cut(why, width));
+    }
     if !s.steps.is_empty() {
         let (passed, failed, skipped) = step_counts(s);
         let _ = writeln!(
@@ -1238,6 +1242,9 @@ fn status_warnings(out: &mut String, row: &Value) {
 }
 
 fn status_extras(out: &mut String, row: &Value) {
+    if let Some(why) = opt_str(row, "cxx_cache_unsaved") {
+        let _ = writeln!(out, "C++ cache not saved: {}", clean(why, 240));
+    }
     if let Some(plan) = row.get("test_plan").and_then(Value::as_array)
         && !plan.is_empty()
     {
@@ -1862,6 +1869,7 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         let want = "\
 waits on host-a (owner 1734540000000000000)
 WAIT            DURATION
+absent_for      45m
 alive_every     30s
 alive_for       2m
 artifact_copy   1m
