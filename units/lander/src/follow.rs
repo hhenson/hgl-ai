@@ -995,12 +995,11 @@ async fn stated_member(hub: &dyn Hub, repo: &str, pr: u64, head: &str, tip: &str
         let saved = hub.doc_get(&receipt).await?;
         let proof = saved.context("missing train landing")?;
         let row = json!({"pr":pr,"head":head,"merge":merge});
+        let published = proof.value["members"].as_array();
         ensure!(
             proof.value["repo"] == repo
                 && proof.value["tip"] == tip
-                && proof.value["members"]
-                    .as_array()
-                    .is_some_and(|rows| rows.contains(&row)),
+                && published.is_some_and(|rows| rows.contains(&row)),
             "conflicting train publication {receipt}"
         );
         return Ok(true);
