@@ -62,12 +62,13 @@ impl Trees {
             attrs.extend(chunk.iter().map(|p| p.as_os_str().to_owned()));
             let attrs = self.git.run_bytes_env(src, attrs, env)?;
             let fields: Vec<_> = attrs.split(|b| *b == 0).collect();
+            let (attributes, _) = fields.as_chunks::<6>();
 
             let mut add = ["--literal-pathspecs", "add", "--renormalize", "--"]
                 .map(OsString::from)
                 .to_vec();
-            for (path, attrs) in chunk.iter().zip(fields.chunks_exact(6)) {
-                if ![attrs[2], attrs[5]]
+            for (path, &[_, _, generated, _, _, fixture]) in chunk.iter().zip(attributes) {
+                if ![generated, fixture]
                     .into_iter()
                     .all(|v| matches!(v, b"unset" | b"unspecified" | b"false"))
                 {
