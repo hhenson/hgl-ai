@@ -156,11 +156,32 @@ pub(crate) async fn not_run(hub: &dyn Hub, task: &Task, place: u64, why: String)
     once(hub, task, id, place, "not-run", "park", why).await
 }
 
+/// A definite refusal ends the automatic offer instead of its route decision.
+pub(crate) fn refused_offer(task: &Task, trigger: u64) -> (String, &'static str) {
+    let scope = crate::review::scope(task);
+    (
+        format!("queue-refused-{trigger}-{scope}"),
+        "queue-bind-refused",
+    )
+}
+
 /// Report that the bridge refused a worker for the room that an event made.
-pub(crate) async fn unassigned(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> Result<()> {
-    let id = format!("unassigned-{at}-{}", crate::review::scope(task));
+pub(crate) async fn unassigned(
+    hub: &dyn Hub,
+    task: &Task,
+    at: u64,
+    admission: Option<u64>,
+    why: &str,
+) -> Result<()> {
     let reason = format!("bind refused: {why}");
-    once(hub, task, id, at, "queue-assign", "park", reason).await
+    let (id, rule) = match admission {
+        Some(trigger) => refused_offer(task, trigger),
+        None => (
+            format!("unassigned-{at}-{}", crate::review::scope(task)),
+            "queue-assign",
+        ),
+    };
+    once(hub, task, id, admission.unwrap_or(at), rule, "park", reason).await
 }
 
 /// Report that an operator's repeat of a review request did not go out.

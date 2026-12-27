@@ -504,6 +504,12 @@ impl Pool<'_> {
             .rules
             .tasks_in_hand
             .ok_or_else(|| Refusal::wrong("no tasks_in_hand configured"))?;
+        if limit == 0 {
+            return Err(Refusal::new(
+                crate::Cause::Pause,
+                "dispatch paused (tasks_in_hand is zero)",
+            ));
+        }
         if active.len() >= limit {
             let mut why = format!("tasks in hand: {} of {limit}", active.len());
             if !active.is_empty() {
@@ -540,7 +546,11 @@ impl Pool<'_> {
                 "cap reached: {repo} {count} of {limit} open pull requests, \
                  with the started tasks that have none yet"
             );
-            return Err(Refusal::limit(limit, why));
+            return Err(if limit == 0 {
+                Refusal::limit(limit, why)
+            } else {
+                Refusal::new(crate::Cause::RepoFull, why)
+            });
         }
         Ok(())
     }
