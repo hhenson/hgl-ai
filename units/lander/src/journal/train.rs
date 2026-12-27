@@ -305,6 +305,20 @@ impl Journal {
         Ok(owners)
     }
 
+    /// Whether this row of the roster can be of a reservation. A journal that reads and has
+    /// no mark of one shows that it is over: the mark is saved before the roster has the row.
+    /// One that is gone or does not read shows nothing.
+    pub(crate) async fn may_reserve(hub: &dyn Hub, repo: &str) -> Result<bool> {
+        let Ok(token) = queue::token(repo) else {
+            return Ok(false);
+        };
+        let Some(doc) = hub.doc_get(&format!("{DISPATCH}{token}")).await? else {
+            return Ok(true);
+        };
+        let (doc, _) = split(doc);
+        Ok(reserves(&doc.value) || Self::restore(repo, &doc.value).is_err())
+    }
+
     pub(crate) fn mended(&self) -> &Mended {
         &self.mended
     }

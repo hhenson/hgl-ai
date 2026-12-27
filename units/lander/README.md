@@ -710,7 +710,10 @@ Keep the newer readers through rollback. Before setting or reverting
    after release. This fences a delayed admission on takeover, even
    when switching to `followed`. A damaged roster is
    [rebuilt](#a-saved-document-that-cannot-be-read) at the next admission
-   or release. Individual repositories without a reservation skip it. Line 5
+   or release. That can bring back a place given up at that very moment:
+   the next admission that finds no place free drops each one whose
+   journal reads and marks none. Individual repositories without a
+   reservation skip it. Line 5
    reports a wait for capacity. Individual gates elsewhere are outside
    this count. Neither `gates_ahead` nor wide hours schedule trains.
 3. For a graceful stop, set `trains = 0` and let admitted trains finish.

@@ -274,40 +274,25 @@ async fn damaged_roster_does_not_stop_single_landings() -> Result<()> {
 
 #[tokio::test]
 async fn following_after_restart_releases_only_after_the_gate_finishes() -> Result<()> {
-    let (run, _) = repository(&["src/a"], 1).await?;
-    enable(&run, 16, 4)?;
-    idle(&run).await;
-    let tip = saved_tip(&run).await?;
-    super::super::super::follow::settings(&run.fleet, "followed=true")?;
-    let run = run.restarted().await?;
-    let hub = run.fleet.hub("lander");
-    idle(&run).await;
-    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
-    pass_tip(&run, &tip).await?;
-    idle(&run).await;
-    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
-    assert_eq!(run.fleet.asks().await?.as_array().unwrap().len(), 1);
-    assert!(attempts(&run.fleet.rig.primary).is_empty());
-    run.running.stop().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn following_with_a_damaged_reservation_drains_before_releasing_it() -> Result<()> {
-    for only_sent in [false, true] {
+    // The journal is whole, lacks the mark of its reservation, or has only the saved send.
+    for only_sent in [None, Some(false), Some(true)] {
         let (run, _) = repository(&["src/a"], 1).await?;
         enable(&run, 16, 4)?;
         idle(&run).await;
         let tip = saved_tip(&run).await?;
-        let lose = |raw: &mut Value| lose_place(raw, only_sent);
-        let (_, old) = super::super::super::queue_renew::edit(&run.fleet, lose).await?;
+        let mut unread = None;
+        if let Some(only_sent) = only_sent {
+            let lose = |raw: &mut Value| lose_place(raw, only_sent);
+            let (_, old) = super::super::super::queue_renew::edit(&run.fleet, lose).await?;
+            unread = only_sent.then_some(old);
+        }
         super::super::super::follow::settings(&run.fleet, "followed=true")?;
         let run = run.restarted().await?;
         let hub = run.fleet.hub("lander");
         idle(&run).await;
         assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
         assert_eq!(saved_tip(&run).await?, tip);
-        if only_sent {
+        if let Some(old) = unread {
             super::super::super::unread::rebuilt(&run.fleet, KEY, &old).await?;
         }
         pass_tip(&run, &tip).await?;
@@ -317,6 +302,7 @@ async fn following_with_a_damaged_reservation_drains_before_releasing_it() -> Re
             assert!(doc.get(key).is_none(), "{key}");
         }
         assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
+        assert_eq!(run.fleet.asks().await?.as_array().unwrap().len(), 1);
         assert!(attempts(&run.fleet.rig.primary).is_empty());
         run.running.stop().await?;
     }

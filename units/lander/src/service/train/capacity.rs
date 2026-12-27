@@ -48,8 +48,21 @@ async fn change(
     let (mut owners, revision) = roster(hub, journal).await?;
     match limit {
         Some(n) => {
-            if owners.iter().filter(|r| r.as_str() != repo).count() >= n as usize {
-                return Ok(false);
+            let full = |owners: &BTreeSet<String>| {
+                owners.iter().filter(|r| r.as_str() != repo).count() >= n as usize
+            };
+            if full(&owners) {
+                // A rebuild can bring back a place that its holder was just giving up, and
+                // nobody releases that again. The journals are read after the roster, so a
+                // reservation made meanwhile conflicts with the write below.
+                for other in owners.clone() {
+                    if other != repo && !Journal::may_reserve(hub, &other).await? {
+                        owners.remove(&other);
+                    }
+                }
+                if full(&owners) {
+                    return Ok(false);
+                }
             }
             journal.set_train_place(true).await?;
             // Even if already present, write a new revision to fence a
@@ -213,6 +226,63 @@ mod tests {
         assert!(why.contains("doc.lander.dispatch.c"), "{why}");
         assert_eq!(h.doc_get(KEY).await?.unwrap().revision, broken);
         assert!(a.train_place());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_place_given_up_during_a_rebuild_does_not_stay_taken() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let h = own.as_ref();
+        let take = |name| Journal::acquire(own.clone(), name, "one", seconds(60));
+        let (mut a, mut b) = (take("a").await?, take("b").await?);
+        assert!(admit(h, &mut a, "a", 1).await?);
+        // The release has left the roster, and its journal still has the mark.
+        let left = hub.gate(&format!("wrote:{KEY}"));
+        let cleared = Notify::new();
+        let giving_up = async {
+            let released = release(h, &mut a, "a").await;
+            cleared.notify_one();
+            released
+        };
+        let rebuilding = async {
+            left.reached().await;
+            spoil(h).await?;
+            // The rebuild has read the mark. It is cleared before the rebuild is written.
+            let rebuild = hub.gate(&format!("put:{KEY}"));
+            let clearing = async {
+                rebuild.reached().await;
+                left.open();
+                cleared.notified().await;
+                rebuild.open();
+            };
+            let (admitted, ()) = tokio::join!(admit(h, &mut b, "b", 1), clearing);
+            admitted
+        };
+        let (released, admitted) = tokio::join!(giving_up, rebuilding);
+        released?;
+        assert!(admitted?);
+        // Once by its own admission, and once by the rebuild.
+        let writes = hub.writes();
+        let of_a = |w: &&hgl_ai_kit::hub::memory::Write| w.name == KEY && w.value == json!(["a"]);
+        assert_eq!(writes.iter().filter(of_a).count(), 2);
+        assert_eq!(h.doc_get(KEY).await?.unwrap().value, json!(["b"]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_roster_keeps_the_place_of_a_journal_that_does_not_read() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let h = own.as_ref();
+        let take = |name| Journal::acquire(own.clone(), name, "one", seconds(60));
+        let (_over, mut b) = (take("over").await?, take("b").await?);
+        let lost = json!({"train_sent":"damaged"});
+        h.doc_create("doc.lander.dispatch.c", lost).await?;
+        h.doc_create(KEY, json!(["c", "over"])).await?;
+        assert!(!admit(h, &mut b, "b", 1).await?);
+        assert!(admit(h, &mut b, "b", 2).await?);
+        assert_eq!(h.doc_get(KEY).await?.unwrap().value, json!(["b", "c"]));
         Ok(())
     }
 
