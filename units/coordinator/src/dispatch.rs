@@ -2698,6 +2698,25 @@ impl Handling<'_> {
             }
             return Ok(Handled::Done);
         }
+        let live = (journal, revision);
+        Box::pin(self.fold_live(hub, m, fact, initial, replay, live)).await
+    }
+
+    /// `fold_one` of a task that has not ended. It has its own future, so that
+    /// a reopened issue, whose events are folded inside that of its opening,
+    /// does not hold this frame twice on one stack.
+    async fn fold_live(
+        &self,
+        hub: &dyn Hub,
+        m: &Message,
+        fact: Fact,
+        initial: Option<crate::pull::Staged>,
+        replay: bool,
+        (mut journal, revision): (Journal, Option<Revision>),
+    ) -> Result<Handled> {
+        let task = journal.row.task.clone();
+        let tuning = self.tuning.get();
+        let trigger = m.place.seq;
         if let Fact::Bound(_, seat) = &fact {
             // The bridge wrote the bind of a step that had no answer.
             if let Some(rev) = revision
