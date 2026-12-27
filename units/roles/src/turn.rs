@@ -472,17 +472,19 @@ impl Checkout {
     /// The request for the Ready `build` at `head`. The Ready comes in a later turn, which
     /// runs no model.
     fn ask_build(&self, j: &Job, head: &str, build: Value, said: note_send::Said) -> Result<Value> {
-        self.journal(|rec| {
+        let warnings = self.journal(|rec| {
             rec.unsent = None;
             let mut text = said.text;
-            if let Some(errors) = rec.format_errors(head) {
+            let warnings = rec.format_errors(head).map(str::to_owned);
+            if let Some(errors) = &warnings {
                 text.push_str("\n\nTurn-end formatter diagnostics\n");
                 text.push_str(errors);
             }
             rec.ready = Some((head.to_owned(), text));
             rec.headline = Some((head.to_owned(), said.headline));
+            warnings
         })?;
-        Ok(note_send::ready_build(j, head, build))
+        Ok(note_send::ready_build(j, head, build, warnings.as_deref()))
     }
     /// The Ready of a pin updater at `head`, its round end. None: main has all of the branch,
     /// so the pins are there and a pull request would be empty (hgl-ai#3081).

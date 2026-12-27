@@ -1,17 +1,14 @@
 //! Format only the regular Rust files selected for the turn-end commit.
 
 use super::{
-    Discard, Trees, WorkRecord, aside, discard_if_untouched, open_parent, os_path,
+    Discard, Trees, WorkRecord, aside, discard_if_untouched, open_parent, open_regular_at, os_path,
     parent_still_bound, regular_matches_expected, same_inode, stream_print, whole, write_work,
 };
 use crate::{Result, TreeError, child, limits::FORMAT_ANSWER};
-use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fstat, open, openat, renameat_with, statat,
-};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, Stat, fstat, open, renameat_with, statat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -103,7 +100,18 @@ impl Trees {
                 {
                     continue;
                 }
-                match format_file(src, dir, git_dir, path, &formatter, &self.git.stop, rec).await {
+                match format_file(
+                    src,
+                    dir,
+                    git_dir,
+                    path,
+                    &formatter,
+                    &self.git.stop,
+                    rec,
+                    errors,
+                )
+                .await
+                {
                     Ok(true) => {
                         changed = true;
                         let name = whole(path);
@@ -219,7 +227,13 @@ fn parent_id(st: &Stat) -> String {
     format!("{}:{}", st.st_dev, st.st_ino)
 }
 
-pub(super) fn recover(src: &Path, dir: &Path, git_dir: &Path, rec: &mut WorkRecord) -> Result<()> {
+pub(super) fn recover(
+    src: &Path,
+    dir: &Path,
+    git_dir: &Path,
+    rec: &mut WorkRecord,
+    errors: &mut String,
+) -> Result<()> {
     let Some(saved) = &rec.formatting else {
         return Ok(());
     };
@@ -238,11 +252,17 @@ pub(super) fn recover(src: &Path, dir: &Path, git_dir: &Path, rec: &mut WorkReco
                 false
             };
             if !restored {
-                return Err(TreeError::Invalid(format!(
-                    "rustfmt kept the original of {} at {}; the worktree slot could not be restored",
-                    whole(&saved.path),
-                    backup.display()
-                )));
+                let kept = format!("hgl-ai-rustfmt-original-{}", uuid::Uuid::new_v4());
+                renameat_with(&git, ORIGINAL, &git, kept.as_str(), RenameFlags::NOREPLACE)
+                    .map_err(|e| TreeError::io(&backup, e.into()))?;
+                report(
+                    errors,
+                    &format!(
+                        "rustfmt kept the original of {} at {} because its worktree slot could not be restored",
+                        whole(&saved.path),
+                        git_dir.join(kept).display()
+                    ),
+                );
             }
         }
         Err(Errno::NOENT) => {}
@@ -272,6 +292,7 @@ async fn format_file(
     formatter: &Formatter<'_>,
     stop: &child::Stop,
     rec: &mut WorkRecord,
+    errors: &mut String,
 ) -> anyhow::Result<bool> {
     use anyhow::{Context as _, bail};
     let file = src.join(os_path(path));
@@ -280,16 +301,13 @@ async fn format_file(
         return Ok(false);
     };
     let parent_state = fstat(&parent).map_err(std::io::Error::from)?;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let entry = match openat(&parent, &name, flags, Mode::empty()) {
-        Ok(fd) => File::from(fd),
-        Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => return Ok(false),
+    let (entry, state) = match open_regular_at(&parent, &name) {
+        Ok(Some(file)) => file,
+        Ok(None) | Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => {
+            return Ok(false);
+        }
         Err(e) => return Err(std::io::Error::from(e).into()),
     };
-    let state = fstat(&entry).map_err(std::io::Error::from)?;
-    if FileType::from_raw_mode(state.st_mode) != FileType::RegularFile {
-        return Ok(false);
-    }
     let mut original = Vec::new();
     (&entry)
         .take(state.st_size as u64 + 1)
@@ -346,7 +364,7 @@ async fn format_file(
     });
     write_work(dir, rec)?;
     if let Err(e) = renameat_with(&parent, &name, &git, ORIGINAL, RenameFlags::NOREPLACE) {
-        recover(src, dir, git_dir, rec)?;
+        recover(src, dir, git_dir, rec, errors)?;
         return Err(std::io::Error::from(e).into());
     }
     let backup = git_dir.join(ORIGINAL);
@@ -368,9 +386,8 @@ async fn format_file(
         || !parent_still_bound(&root, src, path, &parent_state)?
     {
         // Use the bound descriptor here even if its parent no longer has the same path.
-        renameat_with(&git, ORIGINAL, &parent, &name, RenameFlags::NOREPLACE)
-            .map_err(std::io::Error::from)?;
-        recover(src, dir, git_dir, rec)?;
+        let _ = renameat_with(&git, ORIGINAL, &parent, &name, RenameFlags::NOREPLACE);
+        recover(src, dir, git_dir, rec, errors)?;
         bail!("file changed while rustfmt was running");
     }
     let replacement_name = replacement
@@ -384,7 +401,7 @@ async fn format_file(
         &name,
         RenameFlags::NOREPLACE,
     ) {
-        recover(src, dir, git_dir, rec)?;
+        recover(src, dir, git_dir, rec, errors)?;
         return Err(std::io::Error::from(e).into());
     }
     let discarded = discard_if_untouched(
@@ -401,13 +418,21 @@ async fn format_file(
         true,
     )?;
     if let Discard::Kept(at) = discarded {
-        bail!(
-            "original changed during replacement and is kept at {}",
-            at.display()
-        );
+        if at != backup {
+            report(
+                errors,
+                &format!(
+                    "rustfmt kept the original of {} at {}",
+                    whole(path),
+                    at.display()
+                ),
+            );
+        }
+        recover(src, dir, git_dir, rec, errors)?;
+    } else {
+        rec.formatting = None;
+        write_work(dir, rec)?;
     }
-    rec.formatting = None;
-    write_work(dir, rec)?;
     if !parent_still_bound(&root, src, path, &parent_state)? {
         bail!("parent directory moved during replacement");
     }

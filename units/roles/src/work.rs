@@ -946,7 +946,8 @@ impl Trees {
                 Ok(Err(Refused::Busy(why.into())))
             };
         };
-        format::recover(&src, dir, &git_dir, rec)?;
+        let mut format_errors = String::new();
+        format::recover(&src, dir, &git_dir, rec, &mut format_errors)?;
         // A commit a stopped step journaled: finished, or found never applied.
         if let Some(j) = rec.committing.clone() {
             self.finish_journal(dir, &src, &git_dir, local, &j, rec, &mut locks, rules)?;
@@ -1007,7 +1008,6 @@ impl Trees {
         let ignored = own.map_or_else(Vec::new, |m| m.ignored.clone());
         let sizes = own.and_then(|m| m.sizes.clone());
         let behind = rec.behind.clone();
-        let mut format_errors = String::new();
         let prepared = self
             .prepare_commit(
                 &src,
@@ -4233,7 +4233,6 @@ fn open_staged_regular(
     root_path: &Path,
     path: &[u8],
 ) -> Result<(std::fs::File, rustix::fs::Stat)> {
-    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
     let full = root_path.join(os_path(path));
     let Some((parent, name)) = open_parent(root, root_path, path)? else {
         return Err(TreeError::Invalid(format!(
@@ -4241,17 +4240,28 @@ fn open_staged_regular(
             whole(path)
         )));
     };
+    open_regular_at(&parent, &name)
+        .map_err(|e| TreeError::io(&full, e.into()))?
+        .ok_or_else(|| {
+            TreeError::Invalid(format!(
+                "staged path is not a regular file: {}",
+                whole(path)
+            ))
+        })
+}
+
+fn open_regular_at(
+    parent: &std::os::fd::OwnedFd,
+    name: &OsStr,
+) -> rustix::io::Result<Option<(std::fs::File, rustix::fs::Stat)>> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = openat(&parent, name.as_os_str(), flags, Mode::empty())
-        .map_err(|e| TreeError::io(&full, std::io::Error::from(e)))?;
-    let st = fstat(&fd).map_err(|e| TreeError::io(&full, std::io::Error::from(e)))?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        return Err(TreeError::Invalid(format!(
-            "staged path is not a regular file: {}",
-            whole(path)
-        )));
-    }
-    Ok((std::fs::File::from(fd), st))
+    let fd = openat(parent, name, flags, Mode::empty())?;
+    let st = fstat(&fd)?;
+    Ok(
+        (FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+            .then(|| (std::fs::File::from(fd), st)),
+    )
 }
 
 fn record_dirty(dir: &Path, rec: &mut WorkRecord, path: &[u8]) -> Result<()> {

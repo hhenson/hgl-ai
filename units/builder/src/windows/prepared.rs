@@ -1,6 +1,7 @@
-//! Local intake for trusted, prepared trees. Only the intake process reads
+//! Local intake for trusted trees. Only the intake process reads
 //! requests. Each owner keeps its build claim until its checkout is free and
 //! its result is saved, even if intake is handed over or killed (#4955).
+mod fetch;
 use super::{BuilderRoot, Checkout, Directory, Lock, job};
 use crate::build::{BuildStatus, check_build_id};
 use anyhow::{Context, Result, bail, ensure};
@@ -16,7 +17,7 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0},
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
     System::{
         JobObjects::IsProcessInJob,
@@ -30,10 +31,20 @@ use windows_sys::Win32::{
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
-    Run { id: String, step: String },
-    Status { id: Option<String> },
-    Wait { id: String },
-    Cancel { id: String },
+    Run {
+        id: String,
+        step: Option<String>,
+        head: Option<String>,
+    },
+    Status {
+        id: Option<String>,
+    },
+    Wait {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
     Drain,
     Resume,
     Handover,
@@ -49,9 +60,20 @@ fn refused(error: impl std::fmt::Display) -> Value {
     json!({"status":"refused", "reason":error.to_string()})
 }
 
-/// An explicit local transport until the builder can verify a fetched head.
+enum Source {
+    Prepared(Directory),
+    Fetch(std::ffi::OsString),
+}
+
+/// Only the operator starting the service chooses a tree or Git source.
 /// Neither request input nor the reply stream is inherited by recipe steps.
-pub fn serve(root: &Path, tree: &Path) -> Result<()> {
+pub fn serve(root: &Path, flag: &OsStr, path: &OsStr) -> Result<()> {
+    let source = if flag == "--prepared" {
+        Source::Prepared(Directory::open(Path::new(path), false)?)
+    } else {
+        ensure!(flag == "--fetch", "expected --prepared or --fetch");
+        Source::Fetch(fetch::source(path)?)
+    };
     let storage = BuilderRoot::open(root)?;
     let lead = match storage.try_lead()? {
         Some(lead) => lead,
@@ -60,7 +82,6 @@ pub fn serve(root: &Path, tree: &Path) -> Result<()> {
             storage.lead()?
         }
     };
-    let tree = Directory::open(tree, false)?;
     let mut owners: Vec<Child> = Vec::new();
     let mut draining = false;
     let mut failed = false;
@@ -85,8 +106,8 @@ pub fn serve(root: &Path, tree: &Path) -> Result<()> {
         };
         let response = match request {
             Request::Run { .. } if draining => Ok(refused("draining")),
-            Request::Run { id, step } => {
-                start(root, &tree.path, &id, &step).map(|(owner, value)| {
+            Request::Run { id, step, head } => {
+                start(root, &source, &id, step, head).map(|(owner, value)| {
                     owners.push(owner);
                     value
                 })
@@ -121,14 +142,30 @@ pub fn serve(root: &Path, tree: &Path) -> Result<()> {
     Ok(())
 }
 
-fn start(root: &Path, tree: &Path, id: &str, step: &str) -> Result<(Child, Value)> {
+fn start(
+    root: &Path,
+    source: &Source,
+    id: &str,
+    step: Option<String>,
+    head: Option<String>,
+) -> Result<(Child, Value)> {
     check_build_id(id)?;
-    ensure!(crate::recipe::name_ok(step), "invalid step");
+    let (command, location, target) = match (source, step, head) {
+        (Source::Prepared(tree), Some(step), None) => {
+            ensure!(crate::recipe::name_ok(&step), "invalid step");
+            ("__prepared-owner", tree.path.as_os_str(), step)
+        }
+        (Source::Fetch(remote), None, Some(head)) => {
+            crate::revision::check_head(&head)?;
+            ("__fetch-owner", remote.as_os_str(), head)
+        }
+        _ => bail!("prepared runs require only step, fetch runs require only head"),
+    };
     let mut owner = Command::new(std::env::current_exe()?)
-        .arg("__prepared-owner")
+        .arg(command)
         .arg(root)
-        .arg(tree)
-        .args([id, step])
+        .arg(location)
+        .args([id, &target])
         .stdin(job::service_input()?)
         .stdout(Stdio::piped())
         .spawn()?;
@@ -144,13 +181,18 @@ fn start(root: &Path, tree: &Path, id: &str, step: &str) -> Result<(Child, Value
 
 // The cancellation address follows the locked file even when two starts
 // spell the root differently. An event from another root cannot cancel it.
-fn event_name(file: &File) -> Result<Vec<u16>> {
+fn identity(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: both the file and output buffer are live throughout the call.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    ensure!(info.nNumberOfLinks == 1, "aliased build file");
+    ensure!(info.nNumberOfLinks == 1, "aliased file");
+    Ok(info)
+}
+
+fn event_name(file: &File) -> Result<Vec<u16>> {
+    let info = identity(file)?;
     Ok(format!(
         "Local\\hgl-builder-{:08x}-{:08x}{:08x}\0",
         info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
@@ -220,12 +262,15 @@ fn inspect(root: &BuilderRoot, id: &str, wait: bool, stop: bool) -> Result<Value
     }
     let lock = Lock(file);
     let mut record = Vec::new();
-    // A result is just a status and an optional i32. Refuse oversized
-    // records rather than parsing a prefix as a completed build.
+    // Prepared records hold a status and exit code. Fetched records
+    // name the revision whose atomic publication holds the result.
     ensure!(lock.0.metadata()?.len() <= 1024, "invalid build result");
     (&lock.0).take(1024).read_to_end(&mut record)?;
     // An admission marker without a final row and without an owner means
     // interrupted work. Never start it again under the same ID.
+    if let Some(head) = record.strip_prefix(b"fetch ") {
+        return fetch::published(root, id, std::str::from_utf8(head)?);
+    }
     let result = match record.as_slice() {
         [] => bail!("unknown build"),
         b"\n" => Outcome {
@@ -237,7 +282,7 @@ fn inspect(root: &BuilderRoot, id: &str, wait: bool, stop: bool) -> Result<Value
     Ok(json!({"id":id, "status":result.status, "code":result.code}))
 }
 
-pub fn own(root: &Path, tree: &Path, id: &OsStr, step: &OsStr) -> Result<()> {
+pub fn own(root: &Path, location: &OsStr, id: &OsStr, target: &OsStr, fetch: bool) -> Result<()> {
     let mut accepted = false;
     let mut run = || -> Result<()> {
         let id = id.to_str().context("invalid build ID")?;
@@ -246,42 +291,27 @@ pub fn own(root: &Path, tree: &Path, id: &OsStr, step: &OsStr) -> Result<()> {
         let mut record = &build._file.0;
         ensure!(record.metadata()?.len() == 0, "build ID already used");
         let stop = cancellation(record)?;
+        let mut admit = |marker: &[u8]| -> Result<()> {
+            record.write_all(marker)?;
+            record.sync_data()?;
+            reply(json!({"id":id,"status":BuildStatus::Running}))?;
+            accepted = true;
+            Ok(())
+        };
+        if fetch {
+            let head = target.to_str().context("invalid revision")?;
+            return fetch::build(&root, id, location, head, &stop, admit);
+        }
+        let tree = Path::new(location);
         let mut checkout = Checkout::try_open(tree)?.context("checkout in use")?;
-        let mut worker = Command::new(std::env::current_exe()?)
+        let mut worker = Command::new(std::env::current_exe()?);
+        worker
             .arg("__prepared-step")
             .arg(tree)
-            .arg(step)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()?;
-        let job = job::assign(&worker)?;
-        // A single durable newline claims this ID before the acceptance.
-        // Append the JSON result after cleanup. The newline is valid whitespace.
-        record.write_all(b"\n")?;
-        record.sync_data()?;
-        let (ended, status) = checkout.supervise(|| {
-            let ended = (|| {
-                reply(json!({"id":id,"status":BuildStatus::Running}))?;
-                accepted = true;
-                worker.stdin.take().unwrap().write_all(&[1])?;
-                wait_for_end(&worker, &stop)
-            })();
-            // Even loss of the reply pipe must not strand the checkout.
-            job.finish()?;
-            Ok((ended, worker.wait()?))
-        })?;
+            .arg(target)
+            .stdout(Stdio::null());
+        let outcome = execute(&mut worker, &mut checkout, &stop, || admit(b"\n"))?;
         drop(checkout);
-        let stopped = ended?;
-        let outcome = Outcome {
-            status: if stopped {
-                BuildStatus::Stopped
-            } else if status.success() {
-                BuildStatus::Pass
-            } else {
-                BuildStatus::Fail
-            },
-            code: if stopped { None } else { status.code() },
-        };
         serde_json::to_writer(&mut record, &outcome)?;
         record.sync_data()?;
         Ok(())
@@ -289,6 +319,54 @@ pub fn own(root: &Path, tree: &Path, id: &OsStr, step: &OsStr) -> Result<()> {
     match run() {
         Err(e) if !accepted => reply(refused(e)),
         result => result,
+    }
+}
+
+fn execute(
+    command: &mut Command,
+    checkout: &mut Checkout,
+    stop: &OwnedHandle,
+    admit: impl FnOnce() -> Result<()>,
+) -> Result<Outcome> {
+    let mut worker = command.stdin(Stdio::piped()).spawn()?;
+    let job = job::assign(&worker)?;
+    let (ended, status) = checkout.supervise(|| {
+        let ended = (|| {
+            admit()?;
+            // Cancellation can arrive between Git and a step, or between
+            // steps. Check once before unblocking each new worker.
+            if stopping(stop)? {
+                return Ok(true);
+            }
+            worker.stdin.take().unwrap().write_all(&[1])?;
+            wait_for_end(&worker, stop)
+        })();
+        // Even loss of the reply pipe must not strand the checkout.
+        job.finish()?;
+        Ok((ended, worker.wait()?))
+    })?;
+    let stopped = ended?;
+    Ok(Outcome {
+        status: if stopped {
+            BuildStatus::Stopped
+        } else if status.success() {
+            BuildStatus::Pass
+        } else {
+            BuildStatus::Fail
+        },
+        code: if stopped { None } else { status.code() },
+    })
+}
+
+fn stopping(stop: &OwnedHandle) -> Result<bool> {
+    let service = io::stdin();
+    let handles = [stop.as_raw_handle(), service.as_raw_handle()];
+    // SAFETY: both handles are live and synchronizable. This is the
+    // admission check, performed once per worker.
+    match unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, 0) } {
+        WAIT_TIMEOUT => Ok(false),
+        n if n == WAIT_OBJECT_0 || n == WAIT_OBJECT_0 + 1 => Ok(true),
+        _ => Err(io::Error::last_os_error().into()),
     }
 }
 

@@ -2133,11 +2133,18 @@ esac
             & 0o777,
         0o600
     );
-    assert!(find(&result, "req.builder.run").is_some());
-    let journal = read(f.src.parent().unwrap().join("work.json"));
+    let request = find(&result, "req.builder.run").unwrap();
+    let work = f.src.parent().unwrap().join("work.json");
+    let mut journal = read(&work);
     assert_eq!(journal["ready"][0], f.head());
     let warnings = journal["ready"][1].as_str().unwrap();
     assert!(warnings.contains("unclosed delimiter"), "{warnings}");
+    assert!(
+        request["body"]["format_warnings"]
+            .as_str()
+            .unwrap()
+            .contains("unclosed delimiter")
+    );
     assert!(
         warnings.contains("rustfmt skipped mode.rs: file changed"),
         "{warnings}"
@@ -2147,9 +2154,36 @@ esac
     }
     assert_eq!(committed("broken.rs").trim(), "fn broken(");
 
+    // Simulate interruption after placement. The occupied slot and the held inode
+    // must both survive the next round end, and the transaction must clear.
+    use std::os::unix::fs::MetadataExt as _;
+    let parent = fs::metadata(&f.src).unwrap();
+    let git_dir = f.src.join(".git");
+    let held = git_dir.join("HGL_AI_RUSTFMT_ORIGINAL");
+    fs::write(&held, unformatted).unwrap();
+    journal["formatting"] = json!({
+        "path": b"changed-0.rs",
+        "parent": format!("{}:{}", parent.dev(), parent.ino())
+    });
+    fs::write(&work, serde_json::to_vec(&journal).unwrap()).unwrap();
+
     let mut next = assign();
     next["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
-    f.turn(&next);
+    f.pushed(&f.turn(&next));
+    assert!(read(&work).get("formatting").is_none());
+    assert!(!held.exists());
+    let kept = fs::read_dir(&git_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("hgl-ai-rustfmt-original-")
+        })
+        .unwrap();
+    assert_eq!(fs::read_to_string(kept.path()).unwrap(), unformatted);
+    assert_eq!(committed("changed-0.rs").trim(), "fn example() {}");
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
     assert!(prompt.contains("rustfmt skipped broken.rs"), "{prompt}");
     let notice = prompt
