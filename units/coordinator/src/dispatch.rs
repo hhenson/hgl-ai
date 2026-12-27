@@ -2520,6 +2520,11 @@ impl Handling<'_> {
                     .record(&m.env.id, *proof, tuning.round_evidence_bytes);
                 false
             }
+            Fact::Withheld(_, said) => {
+                row.proofs
+                    .withhold(&m.env.id, *said, tuning.round_evidence_bytes);
+                false
+            }
             Fact::Ready(_) => {
                 match row.review.ready(m) {
                     Err(why) => {

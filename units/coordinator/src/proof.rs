@@ -37,6 +37,78 @@ pub(crate) struct Proofs {
     // Unproved proofs already reported.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     reported: BTreeSet<String>,
+    // What architects said against a head, by the event's ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withheld: BTreeMap<String, Withheld>,
+}
+
+/// The role that signs a change off.
+pub(crate) const ARCHITECT: &str = "architect";
+
+/// An architect's word against a change at one head (#6103). It withdraws each
+/// earlier signoff of that head, whichever seat of the role gave it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Withheld {
+    seq: u64,
+    seat: String,
+    /// The head alone can name the change.
+    pr: Option<u64>,
+    head: String,
+    text: String,
+}
+
+impl Withheld {
+    /// The rule of the lander's `Objection::read`: it stands whoever sent it, also
+    /// from a revoked bridge. The caller has judged the sender and the body. None if
+    /// it is no architect's word on a head of a task.
+    pub fn read(m: &Message) -> Option<(Task, Self)> {
+        let about = m.env.about.as_ref()?;
+        // A refused commit is the role's word, and not the architect's.
+        if m.env.role.as_deref() != Some(ARCHITECT) || m.body.get("commit_refused").is_some() {
+            return None;
+        }
+        let seat = m.env.from_seat();
+        let topic = match &seat {
+            Some(Seat::Topic { issue, .. }) => Some(*issue),
+            _ => None,
+        };
+        let task = Task {
+            repo: about.repo.clone().filter(|r| hub::is_repo(r))?,
+            issue: about.issue.or(topic).filter(|n| *n > 0)?,
+        };
+        let said = Self {
+            seq: m.place.seq,
+            seat: seat.map_or_else(|| m.env.sender.clone(), |s| s.written()),
+            pr: about.pr,
+            head: about.head.clone().filter(|h| commit(h))?,
+            text: line(m.body["text"].as_str().unwrap_or_default()),
+        };
+        Some((task, said))
+    }
+
+    /// Its EVT place.
+    pub fn place(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn seat(&self) -> &str {
+        &self.seat
+    }
+
+    /// Its text as the row keeps it.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn objection(&self) -> Objection {
+        Objection {
+            seq: self.seq,
+            reviewer: self.seat.clone(),
+            role: ARCHITECT.into(),
+            model: String::new(),
+            summary: self.text.clone(),
+        }
+    }
 }
 
 /// Every place through this one was read, and this task's proofs folded.
@@ -166,12 +238,14 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
     })
 }
 
-/// What a send-back tells its author about one review.
+/// What a send-back tells its author about one review, or about an architect's
+/// objection.
 pub(crate) struct Objection {
     pub seq: u64,
     pub reviewer: String,
-    /// The reviewer's role, which names its stage.
+    /// The reviewer's role, which names its stage, or [`ARCHITECT`].
     pub role: String,
+    /// Empty for an architect's objection, which names none.
     pub model: String,
     pub summary: String,
 }
@@ -342,6 +416,9 @@ pub(crate) struct Checked<'a> {
     pub change: Change,
     pub receipts: Vec<Receipt>,
     pub signed: bool,
+    /// The newest objection of an architect at this head, with no later signoff
+    /// that counts here.
+    pub withheld: Option<&'a Withheld>,
     /// A signoff at this head earns no credit, since EVT lost a place that
     /// could hold an earlier copy.
     pub signoff_unproved: bool,
@@ -359,6 +436,19 @@ pub(crate) struct Checked<'a> {
 }
 
 impl Proofs {
+    /// Keep an architect's objection, with `evidence_bytes` of its text.
+    pub fn withhold(&mut self, id: &str, mut said: Withheld, evidence_bytes: usize) {
+        said.text = bound(said.text, evidence_bytes);
+        self.withheld.entry(id.into()).or_insert(said);
+    }
+
+    /// The newest objection of an architect at this head after that EVT place,
+    /// whether or not a later signoff answers it.
+    pub fn withheld(&self, pr: u64, head: &str, after: u64) -> Option<&Withheld> {
+        let here = |o: &&Withheld| o.head == head && o.seq > after && o.pr.is_none_or(|n| n == pr);
+        self.withheld.values().filter(here).max_by_key(|o| o.seq)
+    }
+
     /// Keep `evidence_bytes` of the evidence for a later round.
     pub fn record(&mut self, id: &str, mut seen: Seen, evidence_bytes: usize) {
         seen.evidence = bound(seen.evidence, evidence_bytes);
@@ -649,6 +739,7 @@ impl Proofs {
         let mut last_finding = None;
         let mut earlier_finding = None;
         let mut signed_at = 0;
+        let mut last_signoff = 0;
         let mut signoff_unproved = false;
         let mut conflict = false;
         let mut split = BTreeSet::new();
@@ -740,6 +831,7 @@ impl Proofs {
             if let Seat::Control { name } = reviewer {
                 if here && s.base.is_none() && s.architect(rules, name) {
                     signers.insert(s.family.clone());
+                    last_signoff = s.seq;
                     if s.seq > signoff_after {
                         signed_at = s.seq;
                     }
@@ -789,7 +881,9 @@ impl Proofs {
             }
             receipts.sort_by_key(|r| r.seq);
         }
-        let signed = signed_at > 0;
+        let withheld = self.withheld(c.pr, &c.head, after);
+        let withheld = withheld.filter(|o| o.seq > last_signoff);
+        let signed = signed_at > 0 && withheld.is_none();
         let change = Change {
             repo: Fact::Known(task.repo.clone()),
             authors: Fact::Known(c.writers.iter().cloned().collect()),
@@ -831,6 +925,7 @@ impl Proofs {
             change,
             receipts,
             signed,
+            withheld,
             signoff_unproved,
             objections,
             open_finding,

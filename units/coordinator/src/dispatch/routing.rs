@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     Bar, Candidate,
     again::Later,
-    proof::Checked,
+    proof::{Checked, Withheld},
     redact::single_line,
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
     review_judge::{Outcome, alternatives_for, judge_held, misses_last},
@@ -1120,6 +1120,9 @@ impl Handling<'_> {
         // Ready that a review asked for now is for.
         let mut known_reviewers = BTreeSet::new();
         let mut said_at = 0;
+        // The objection that a new sign-off request names, and the Ready that
+        // disputes it.
+        let mut contested = None;
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
         let pending = main.as_ref().filter(|d| d.value.get("train").is_some());
         let known = main.as_ref().and_then(|d| known_main(&d.value));
@@ -1234,8 +1237,20 @@ impl Handling<'_> {
             if let Ok(facts) = &checked {
                 known_reviewers = facts.reviewers();
             }
+            // Under any other bar the lander wants no sign-off, so an objection
+            // holds nothing.
+            let withheld = match &checked {
+                Ok(facts) => facts.withheld,
+                Err(_) => {
+                    let after = j.row.review.evidence_after();
+                    j.row.proofs.withheld(c.pr, &c.head, after)
+                }
+            };
+            let withheld = withheld
+                .filter(|_| c.assessment.bar == Some(Bar::Architect))
+                .cloned();
             if sendback.is_none() {
-                let objections: Vec<_> = checked
+                let mut objections: Vec<_> = checked
                     .as_ref()
                     .ok()
                     .filter(|facts| !facts.conflict)
@@ -1247,6 +1262,9 @@ impl Handling<'_> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(o.place());
+                let told = withheld.as_ref().filter(undisputed);
+                objections.extend(told.map(Withheld::objection));
                 // The implementor that takes over must leave the reviewer
                 // that may still be bound independent. Settle that bind first.
                 if let Some(order) = &j.row.routing.review
@@ -1276,13 +1294,24 @@ impl Handling<'_> {
                 let at = rules_doc.revision;
                 sendback = j.row.or_told(sendback, c, &rules, at, &tuning);
             }
+            let objected = withheld.is_some();
+            contested = withheld.and_then(|o| {
+                let ready = j.row.routing.contested(o.place())?;
+                Some((o, ready))
+            });
             let signed = c.assessment.bar != Some(Bar::Architect)
                 || checked.as_ref().is_ok_and(|v| v.signed);
-            if !signed {
+            // The author has an objection that no Ready disputes. The architect
+            // is asked again at a new head, or once a Ready at this one does.
+            if !signed && (contested.is_some() || !objected) {
                 signoff = Some(if independent {
-                    let mut why = "architect bar applies".to_owned();
+                    let mut why = match &contested {
+                        Some((o, ready)) => dispute::sign_again(o, *ready),
+                        None => "architect bar applies".to_owned(),
+                    };
                     let after = j.row.routing.signoff_after(visit.as_ref());
-                    if after > 0 {
+                    // With an objection, that is why the lander finds none.
+                    if after > 0 && contested.is_none() {
                         why += &format!(
                             "; the lander finds no signoff that counts (EVT {after}): sign again, a copy of the same text does not count"
                         );
@@ -1582,6 +1611,14 @@ impl Handling<'_> {
                     && known_reviewers.contains(&to)
                 {
                     i.words = Some(dispute::words(hub, said_at, &i.head, &tuning).await?);
+                }
+                if let Some(i) = &mut want
+                    && i.action == "signoff"
+                    && let Some((o, ready)) = &contested
+                {
+                    let objection = dispute::objected(hub, o, &tuning).await?;
+                    let answer = dispute::words(hub, *ready, &i.head, &tuning).await?;
+                    i.words = Some(objection + &answer);
                 }
                 let next = want.map(|intent| {
                     let bind = intent.reviewer.as_ref().is_some_and(|(w, b)| {

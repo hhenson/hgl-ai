@@ -905,5 +905,8 @@ mod order;
 #[path = "disputes.rs"]
 mod disputes;
 
+#[path = "objection.rs"]
+mod objection;
+
 #[path = "unmergeable.rs"]
 mod unmergeable;

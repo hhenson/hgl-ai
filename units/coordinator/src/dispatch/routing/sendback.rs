@@ -9,13 +9,13 @@ use super::*;
 use crate::{
     allowance::Offered,
     dispatch::step::note_open,
-    proof::Objection,
+    proof::{ARCHITECT, Objection},
     redact::quoted,
     refusal::{Conflicted, Fault, Refusal},
 };
 use hgl_ai_kit::{Place, hub};
 
-/// The rule of a send-back for review findings.
+/// The rule of a send-back for review findings or an architect's objection.
 pub(super) const FINDINGS: &str = "receipt-findings";
 
 /// A conflict that the forge alone stated.
@@ -194,17 +194,26 @@ async fn text(
                 .and_then(|m| m.body[k].as_str())
                 .filter(|s| !s.trim().is_empty())
         };
-        let evidence = shown(field("evidence").unwrap_or(&o.summary));
+        let signs = o.role == ARCHITECT;
+        let said = field(if signs { "text" } else { "evidence" });
+        let evidence = shown(said.unwrap_or(&o.summary));
         let mut parts = vec![format!("\n{evidence}")];
         if let Some(limits) = field("limitations") {
             parts.push(format!("\nLimitations:\n\n{}", shown(limits)));
         }
         items.push(Item {
             seq: o.seq,
-            head: format!(
-                "\nFindings from {} ({}), receipt at EVT {}:\n",
-                o.reviewer, o.model, o.seq
-            ),
+            head: if signs {
+                format!(
+                    "\nObjection of {} (architect) at EVT {}:\n",
+                    o.reviewer, o.seq
+                )
+            } else {
+                format!(
+                    "\nFindings from {} ({}), receipt at EVT {}:\n",
+                    o.reviewer, o.model, o.seq
+                )
+            },
             parts,
         });
     }
@@ -254,8 +263,12 @@ pub(super) async fn correct(
 ) -> Result<Option<Intent>> {
     let faults = row.faults(entry);
     let mut why = Vec::new();
-    if !objections.is_empty() {
+    // One rule for both: a Ready at the head disputes either.
+    if objections.iter().any(|o| o.role != ARCHITECT) {
         why.push((FINDINGS, "review findings"));
+    }
+    if objections.iter().any(|o| o.role == ARCHITECT) {
+        why.push((FINDINGS, "an architect's objection"));
     }
     for (fault, rule, what) in [
         (Fault::Conflict, "merge-conflict", "merge conflict"),
@@ -269,7 +282,7 @@ pub(super) async fn correct(
         return Ok(None);
     };
     let mut what = why.iter().map(|(_, w)| *w).collect::<Vec<_>>().join(", ");
-    // The reviewer has answered the author's dispute at this head.
+    // The reviewer or the architect has answered the author's dispute here.
     if objections
         .iter()
         .any(|o| row.routing.disputed(c.pr, &c.head, &o.role))

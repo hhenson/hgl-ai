@@ -4,24 +4,27 @@
 //! the change on. Findings go back once more, and then only a new head enters
 //! review again.
 //!
+//! An architect's objection goes the same way (#6103), but for the ask: the
+//! architect gets a new sign-off request at that head, which names the objection.
+//!
 //! What is disputed is saved in the row before anything is asked, so that a
 //! restart neither loses the round nor gives a second one.
 use super::sendback::{CUT, Item, encoded, fit};
 use super::*;
-use crate::{allowance::Offered, redact::quoted, review::Visit};
+use crate::{allowance::Offered, proof::ARCHITECT, redact::quoted, review::Visit};
 use hgl_ai_kit::{Place, hub};
 
-/// The findings of one reviewer at one head. It is kept once it is answered:
-/// each head and stage has one such round.
+/// The findings of one reviewer, or an architect's objection, at one head. It
+/// is kept once it is answered: each head and stage has one such round.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Dispute {
     pr: u64,
     head: String,
-    /// The reviewer's role, which names its stage.
+    /// The reviewer's role, which names its stage, or [`ARCHITECT`].
     role: String,
     /// The EVT place of the author's Ready.
     pub(super) ready: u64,
-    /// The EVT places of the receipts with the findings.
+    /// The EVT places of the receipts with the findings, or of the objection.
     findings: BTreeSet<u64>,
 }
 
@@ -58,7 +61,15 @@ impl Routing {
         self.disputes.iter().any(|d| d.findings.contains(&seq))
     }
 
-    /// The dispute of this visit that its reviewer has yet to answer.
+    /// The EVT place of the Ready that disputes the objection at this one.
+    pub(super) fn contested(&self, seq: u64) -> Option<u64> {
+        let mut all = self.disputes.iter();
+        all.find(|d| d.role == ARCHITECT && d.findings.contains(&seq))
+            .map(|d| d.ready)
+    }
+
+    /// The dispute of this visit that its reviewer has yet to answer. An
+    /// architect answers by the sign-off, and is asked for that.
     pub(super) fn dispute<'a>(
         &'a self,
         now: Option<&Visit>,
@@ -66,7 +77,8 @@ impl Routing {
         facts: &Checked<'_>,
     ) -> Option<&'a Dispute> {
         let now = now.filter(|_| !facts.conflict)?;
-        self.disputes.iter().find(|d| d.open(now, task, facts))
+        let mut reviews = self.disputes.iter().filter(|d| d.role != ARCHITECT);
+        reviews.find(|d| d.open(now, task, facts))
     }
 }
 
@@ -97,6 +109,18 @@ impl Row {
             if !self.routing.in_dispute(s.place()) {
                 found.entry(s.role()?).or_default().insert(s.place());
             }
+        }
+        // An objection that came after the send-back goes to the author first,
+        // once the findings that were sent back are disputed.
+        let sent = self.routing.sendback.as_ref();
+        let told = |at: u64| sent.is_some_and(|order| order.trigger >= at);
+        let after = self.review.evidence_after();
+        if c.assessment.bar == Some(Bar::Architect)
+            && let Some(o) = self.proofs.withheld(c.pr, &c.head, after)
+            && !self.routing.in_dispute(o.place())
+            && (told(o.place()) || found.is_empty())
+        {
+            found.entry(ARCHITECT).or_default().insert(o.place());
         }
         let last = found.values().flatten().max()?;
         // One that was sent before the findings came disputes none of them.
@@ -183,6 +207,31 @@ pub(super) fn ask(
             stop
         }
     }
+}
+
+/// Why the architect is asked again at a head that it objected to.
+pub(super) fn sign_again(o: &Withheld, ready: u64) -> String {
+    format!(
+        "architect bar applies; {} objected to this head at EVT {}, and the Ready at EVT {ready} \
+         disputes that: sign off only if the objection is settled, else object again",
+        o.seat(),
+        o.place()
+    )
+}
+
+/// The objection, for the note of the request that names it.
+pub(super) async fn objected(hub: &dyn Hub, o: &Withheld, tuning: &Tuning) -> Result<String> {
+    let whole = hub.read_at(&Place::new(hub::EVENTS, o.place())).await?;
+    let whole = whole.filter(|m| m.env.kind == "evt.roles.blocked");
+    let text = whole.as_ref().and_then(|m| m.body["text"].as_str());
+    let head = format!("\nThe objection of {}, at EVT {}:\n\n", o.seat(), o.place());
+    let room = tuning.sendback_evidence_bytes + encoded(&head) + encoded(CUT);
+    let item = Item {
+        seq: o.place(),
+        head,
+        parts: vec![quoted(text.unwrap_or(o.text()), usize::MAX)],
+    };
+    Ok(fit(String::new(), &[item], room))
 }
 
 /// The author's text of the Ready at this EVT place, for the note of a round
