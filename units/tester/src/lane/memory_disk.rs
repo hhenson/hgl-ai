@@ -4,13 +4,13 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs,
     io::ErrorKind,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
 const DISK: &str = "/usr/sbin/diskutil";
 const IMAGE: &str = "/usr/bin/hdiutil";
-const DF: &str = "/bin/df";
+type Mount = fn(&fs::File, &str) -> Result<Option<String>>;
 type Run<'a> = dyn Fn(&str, &[&str]) -> Result<String> + 'a;
 
 #[cfg(target_os = "macos")]
@@ -19,15 +19,15 @@ pub(super) fn prepare(cfg: &super::Settings) {
         return;
     };
     let run = |tool: &str, args: &[&str]| {
-        let out = std::process::Command::new(tool)
-            .args(args)
-            .env("LC_ALL", "C")
-            .output()
-            .with_context(|| format!("starting {tool}"))?;
-        ensure!(out.status.success(), "{tool} {}: {}", args[0], out.status);
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        let mut cmd = std::process::Command::new(tool);
+        cmd.args(args).env("LC_ALL", "C");
+        let (status, out) = crate::exec::apple::bounded_output(&mut cmd, 1 << 20)
+            .inspect_err(|e| tracing::warn!(tool, action = args[0], %e, "scratch helper failed"))
+            .with_context(|| format!("running {tool} {}", args[0]))?;
+        ensure!(status.success(), "{tool} {}: {status}", args[0]);
+        Ok(String::from_utf8_lossy(&out).into_owned())
     };
-    if let Err(e) = setup(path, cfg.scratch_memory_gib, &run) {
+    if let Err(e) = setup(path, cfg.scratch_memory_gib, mounted, &run) {
         tracing::warn!(scratch = %path.display(), error = %format!("{e:#}"), "cannot make scratch disk in memory");
     }
 }
@@ -42,35 +42,56 @@ fn name(path: &str) -> Option<&str> {
     })
 }
 
-fn setup(path: &Path, gib: u32, run: &Run<'_>) -> Result<()> {
+fn setup(path: &Path, gib: u32, mount_at: Mount, run: &Run<'_>) -> Result<()> {
     if gib == 0 {
         return Ok(());
     }
     let path = path.to_str().context("scratch path is not UTF-8")?;
-    if mounted(path, run)?.is_some() {
-        return Ok(());
+    match directory(path) {
+        Ok(dir) if mount_at(&dir, path)?.is_some() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let label = name(path).context("automatic memory disk requires /Volumes/<name>")?;
-    create(path, label, gib, run)
+    create(path, label, gib, mount_at, run)
 }
 
-/// Match the whole mount point, including spaces. An unreadable table is
-/// insufficient evidence to remove an existing directory.
-fn mounted(path: &str, run: &Run<'_>) -> Result<Option<String>> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-        Ok(m) => ensure!(m.is_dir(), "scratch is a link or not a directory"),
+fn directory(path: &str) -> std::io::Result<fs::File> {
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+}
+
+/// Ask the kernel about the open directory itself. Looking up the path again
+/// could report a new mount while the descriptor still points at the old one.
+#[cfg(target_os = "macos")]
+fn mounted(dir: &fs::File, path: &str) -> Result<Option<String>> {
+    use std::os::fd::AsRawFd;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: dir stays open and the result buffer holds one statfs.
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    let table = run(DF, &["-P", path])?;
-    let row = table.lines().nth(1).context("missing df row")?;
-    let fields = regex::Regex::new(r"^(\S+).*?\s+\d+\s+\d+\s+\d+\s+(?:\d+%|-)\s+(.+)$")?
-        .captures(row)
-        .context("unrecognised df row")?;
-    Ok((&fields[2] == path).then(|| fields[1].to_owned()))
+    // SAFETY: fstatfs succeeded and initialized the structure.
+    let info = unsafe { info.assume_init() };
+    let text = |field: &[libc::c_char]| -> Result<String> {
+        let end = field
+            .iter()
+            .position(|&c| c == 0)
+            .context("unterminated mount name")?;
+        Ok(String::from_utf8(
+            field[..end].iter().map(|&c| c as u8).collect(),
+        )?)
+    };
+    if text(&info.f_mntonname)? != path {
+        return Ok(None);
+    }
+    Ok(Some(text(&info.f_mntfromname)?))
 }
 
-fn create(path: &str, label: &str, gib: u32, run: &Run<'_>) -> Result<()> {
+fn create(path: &str, label: &str, gib: u32, mount_at: Mount, run: &Run<'_>) -> Result<()> {
     let existing = match fs::remove_dir(path) {
         Ok(()) => false,
         Err(e) if e.kind() == ErrorKind::NotFound => false,
@@ -102,12 +123,15 @@ fn create(path: &str, label: &str, gib: u32, run: &Run<'_>) -> Result<()> {
         }
         // Pin the directory while checking ownership so a later path
         // replacement cannot redirect chmod to another volume or a symlink.
-        let dir = fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(path)?;
-        let volume = mounted(path, run)?.context("volume did not mount at scratch")?;
+        let dir = directory(path)?;
+        let volume = mount_at(&dir, path)?.context("volume did not mount at scratch")?;
         ensure!(owns(dev, &volume, run), "foreign volume at scratch");
+        let pinned = dir.metadata()?;
+        let current = fs::symlink_metadata(path)?;
+        ensure!(
+            (current.dev(), current.ino()) == (pinned.dev(), pinned.ino()),
+            "scratch changed during volume verification"
+        );
         dir.set_permissions(fs::Permissions::from_mode(0o700))?;
         Ok(())
     };

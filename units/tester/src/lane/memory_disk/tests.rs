@@ -1,6 +1,10 @@
 use super::*;
 use std::cell::Cell;
 
+fn no_mount(_: &fs::File, _: &str) -> Result<Option<String>> {
+    panic!("unexpected mount lookup")
+}
+
 #[test]
 fn only_simple_volume_names_and_nonzero_sizes() {
     assert_eq!(name("/Volumes/Test 1_2.3-a"), Some("Test 1_2.3-a"));
@@ -18,12 +22,12 @@ fn only_simple_volume_names_and_nonzero_sizes() {
         assert_eq!(name(&format!("/Volumes/{bad}")), None);
     }
     let never = |_: &str, _: &[&str]| -> Result<String> { panic!("unexpected command") };
-    setup(Path::new("/Volumes/test"), 0, &never).unwrap();
+    setup(Path::new("/Volumes/test"), 0, no_mount, &never).unwrap();
     let root = tempfile::tempdir().unwrap();
-    assert!(setup(&root.path().join("missing"), 1, &never).is_err());
+    assert!(setup(&root.path().join("missing"), 1, no_mount, &never).is_err());
     let link = root.path().join("link");
     std::os::unix::fs::symlink(root.path(), &link).unwrap();
-    assert!(setup(&link, 1, &never).is_err());
+    assert!(setup(&link, 1, no_mount, &never).is_err());
 }
 
 #[test]
@@ -31,22 +35,18 @@ fn already_mounted_even_outside_volumes_is_left_alone() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("two  words");
     fs::create_dir(&dir).unwrap();
-    setup(&dir, 32, &|tool, args| {
-        assert_eq!(tool, DF);
-        assert_eq!(args, ["-P", dir.to_str().unwrap()]);
-        Ok(format!(
-            "Filesystem\n/dev/disk4s1  100 1 99  1%  {}\n",
-            dir.display()
-        ))
+    setup(&dir, 32, |_, _| Ok(Some("/dev/disk4s1".into())), &|_, _| {
+        panic!("unexpected command")
     })
     .unwrap();
 }
 
 #[test]
 fn only_the_new_volume_gets_private_permissions() {
-    for foreign in [false, true] {
+    for (foreign, replaced) in [(false, false), (true, false), (false, true)] {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("Test Disk");
+        let old = root.path().join("old");
         let path = dir.to_str().unwrap();
         fs::create_dir(&dir).unwrap();
         let detached = Cell::new(false);
@@ -59,9 +59,13 @@ fn only_the_new_volume_gets_private_permissions() {
                     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
                     Ok(String::new())
                 }
-                (DF, ["-P", _]) => Ok(format!("Filesystem\n/dev/disk10s1 100 1 99 1% {path}")),
                 (DISK, ["info", "/dev/disk10s1"]) => Ok("APFS Container: disk10".into()),
                 (DISK, ["info", "/dev/disk10"]) => {
+                    if replaced {
+                        fs::rename(&dir, &old)?;
+                        fs::create_dir(&dir)?;
+                        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+                    }
                     let store = if foreign { "disk90s1" } else { "disk9s1" };
                     Ok(format!("  APFS Physical Store:  {store}"))
                 }
@@ -72,10 +76,15 @@ fn only_the_new_volume_gets_private_permissions() {
                 _ => panic!("{tool} {args:?}"),
             }
         };
-        assert_eq!(create(path, "Test Disk", 32, &run).is_err(), foreign);
-        assert_eq!(detached.get(), foreign);
+        let volume = |_: &fs::File, _: &str| Ok(Some("/dev/disk10s1".into()));
+        let failed = foreign || replaced;
+        assert_eq!(create(path, "Test Disk", 32, volume, &run).is_err(), failed);
+        assert_eq!(detached.get(), failed);
+        if replaced {
+            assert_eq!(old.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        }
         let mode = dir.metadata().unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, if foreign { 0o755 } else { 0o700 });
+        assert_eq!(mode, if failed { 0o755 } else { 0o700 });
     }
 }
 
@@ -87,11 +96,16 @@ fn preserves_nonempty_directory_and_releases_image_on_erase_failure() {
     fs::create_dir(&path).unwrap();
     let keep = path.join(".keep");
     fs::write(&keep, "data").unwrap();
-    assert!(create(at, "test", 1, &|_, _| panic!("unexpected command")).is_err());
+    assert!(
+        create(at, "test", 1, no_mount, &|_, _| panic!(
+            "unexpected command"
+        ))
+        .is_err()
+    );
     assert_eq!(fs::read_to_string(&keep).unwrap(), "data");
     fs::remove_file(keep).unwrap();
     let forced = Cell::new(false);
-    let result = create(at, "test", 1, &|tool, args| match (tool, args) {
+    let result = create(at, "test", 1, no_mount, &|tool, args| match (tool, args) {
         (DISK, ["list"]) => Ok(String::new()),
         (IMAGE, ["attach", "-nomount", "ram://2097152"]) => Ok("/dev/disk7".into()),
         (DISK, ["erasevolume", "APFS", "test", "/dev/disk7"]) => bail!("erase failed"),
@@ -147,4 +161,15 @@ fn unexpected_attach_output_never_formats_and_only_detaches_a_proven_new_image()
         assert!(result.is_err());
         assert_eq!(detached.get(), detach);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mount_lookup_uses_the_descriptor_even_when_given_another_path() {
+    let root = directory("/").unwrap();
+    let devices = directory("/dev").unwrap();
+    assert!(mounted(&root, "/").unwrap().is_some());
+    assert!(mounted(&devices, "/dev").unwrap().is_some());
+    assert!(mounted(&root, "/dev").unwrap().is_none());
+    assert!(mounted(&devices, "/").unwrap().is_none());
 }
