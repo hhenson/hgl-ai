@@ -149,6 +149,7 @@ enum Slot {
 impl Row {
     fn review_offer(
         &self,
+        key: &str,
         worker: &Worker,
         binding: &Binding,
         rules: &Rules,
@@ -158,8 +159,7 @@ impl Row {
         let model = binding.model.as_deref().ok_or("no reviewer model")?;
         let family = rules.family(model)?;
         binding.account.as_ref().ok_or("no reviewer account")?;
-        let key = worker.seat().key().map_err(|why| why.to_string())?;
-        let receipt = self.prospective_receipt(&key, worker, binding, model, family, snapshot);
+        let receipt = self.prospective_receipt(key, worker, binding, model, family, snapshot);
         refuses(&receipt).map_or(Ok(()), Err)
     }
 
@@ -653,12 +653,13 @@ fn plan_item(
             }
             let w = row.task.worker(&row_stage.role(index));
             let seat = w.seat();
+            let key = seat.key()?;
             let b = pool.pick_reviewer_waiting(
                 &w,
                 c.class.complexity,
                 &mut stage_waits,
                 &mut allowance_wait,
-                |b| row.review_offer(&w, b, pool.rules, pool.snapshot, refuses),
+                |b| row.review_offer(&key, &w, b, pool.rules, pool.snapshot, refuses),
             )?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
             let family = b.model.as_deref().map(|m| pool.rules.family(m));
@@ -825,6 +826,7 @@ pub(super) fn review_claim_offers(
             let stage = &path.stage[index];
             let worker = row.task.worker(&stage.role(index));
             let eligible: &mut BTreeSet<_> = offers.entry(worker.clone()).or_default();
+            let key = worker.seat().key()?;
             let last_unread =
                 index + 1 == path.stage.len() && read.as_ref().is_some_and(|g| !g.open());
             let needs_main = main.is_none()
@@ -843,7 +845,7 @@ pub(super) fn review_claim_offers(
                             model: Some(offer.model.clone()),
                         };
                         if row
-                            .review_offer(&worker, &binding, rules, snapshot, refuses)
+                            .review_offer(&key, &worker, &binding, rules, snapshot, refuses)
                             .is_ok()
                         {
                             eligible.insert(crate::allowance::Offered {

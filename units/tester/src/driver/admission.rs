@@ -13,7 +13,7 @@ use std::time::Duration;
 
 // Unlike an Instant relative to service startup this epoch is shared by
 // the incoming and outgoing process on the same host.
-fn monotonic() -> Duration {
+pub(super) fn monotonic() -> Duration {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -279,6 +279,8 @@ pub struct Host {
     session: bool,
     #[cfg(test)]
     clock: Option<Clock>,
+    /// Where a test gives no `rss`: the live readings of the host.
+    readings: Option<Mutex<super::resident::Readings>>,
     rss: fn(&str) -> Option<u64>,
     state: Mutex<State>,
     /// What this pool holds beside the lane's other builder processes on the host.
@@ -287,33 +289,6 @@ pub struct Host {
     queued: std::sync::Condvar,
     #[cfg(feature = "integration")]
     pub(crate) blocked: tokio::sync::Notify,
-}
-
-// The cap command owns the cgroup name. The private record nonce
-// identifies the processes of one reservation across launcher restarts.
-fn live_rss(nonce: &str) -> Option<u64> {
-    if !cfg!(target_os = "linux") || !crate::container::valid_nonce(nonce) {
-        return None;
-    }
-    let mut bytes = 0u64;
-    for process in crate::container::nonce_carriers(nonce) {
-        let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", process.pid())) else {
-            continue;
-        };
-        if let Some(kib) = status.lines().find_map(|l| {
-            l.strip_prefix("RssAnon:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        }) && process
-            .carries(crate::container::NONCE_ENV, nonce)
-            .unwrap_or(false)
-        {
-            bytes = bytes.saturating_add(kib.saturating_mul(1024));
-        }
-    }
-    Some(bytes)
 }
 
 /// The host's memory, which bounds the pool.
@@ -493,7 +468,7 @@ impl Host {
         let scopes = crate::cap::Method::detect() == crate::cap::Method::Scope;
         let mut pool = Self::with_rules(rules, sample, scopes, Some(Ledger::open(ledger)?));
         let host = Arc::get_mut(&mut pool).expect("new pool");
-        host.rss = live_rss;
+        host.readings = super::resident::Readings::live().map(Mutex::new);
         host.profiles = profiles;
         #[cfg(target_os = "macos")]
         {
@@ -561,6 +536,7 @@ impl Host {
             session: false,
             #[cfg(test)]
             clock: None,
+            readings: None,
             rss: |_| None,
             allows_slices,
             state: Mutex::default(),
@@ -675,10 +651,21 @@ impl Host {
         }
         // Bracket MemAvailable with the same local and peer RSS reads.
         // Credit only residency observed on both sides of the sample.
-        let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
-        let mut free = self.capacity()?;
-        for (r, first) in running.iter().zip(before) {
-            free.deduct(&mut pool, r.bytes, first, r.rss(self.rss));
+        let mut free;
+        if let Some(readings) = &self.readings {
+            let mut readings = readings.lock().unwrap();
+            let reading = readings.get(|| self.now(monotonic), || self.capacity())?;
+            free = reading.free;
+            for r in &running {
+                let (before, after) = reading.of(r.slice.as_deref());
+                free.deduct(&mut pool, r.bytes, before, after);
+            }
+        } else {
+            let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
+            free = self.capacity()?;
+            for (r, first) in running.iter().zip(before) {
+                free.deduct(&mut pool, r.bytes, first, r.rss(self.rss));
+            }
         }
         #[cfg(target_os = "macos")]
         if let Some(records) = &self.records {
@@ -1044,6 +1031,7 @@ impl Client {
                     need,
                     clock(),
                     source.map_or("", |(_, s)| &s.name),
+                    false,
                 )
                 .unwrap_or_else(|e| {
                     tracing::warn!("step admission unavailable: {e}");
@@ -1102,7 +1090,8 @@ impl Client {
         permit
     }
 
-    /// Hold the registry lock across the sample, job sizing and publication.
+    /// Hold the registry lock across the sample, job sizing and publication. A reading
+    /// that serves many questions can only keep a step waiting; a start needs its own.
     fn reserve(
         &self,
         state: &mut State,
@@ -1110,6 +1099,7 @@ impl Client {
         need: Need,
         now: Duration,
         step: &str,
+        own: bool,
     ) -> std::io::Result<Option<Permit>> {
         let ledger = self.host.ledger.as_ref();
         if let Some(l) = ledger
@@ -1160,6 +1150,10 @@ impl Client {
         };
         if granted > free.bytes {
             return Ok(None);
+        }
+        if let Some(readings) = self.host.readings.as_ref().filter(|_| !own) {
+            readings.lock().unwrap().renew();
+            return self.reserve(state, key, need, now, step, true);
         }
         let id = state.next_id;
         state.next_id += 1;
@@ -2487,6 +2481,58 @@ mod tests {
             RSS.store(0, Ordering::SeqCst);
             assert!(c.take(2, false).is_some());
         }
+    }
+
+    /// hgl-ai#6298: a question costs no pass of its own, and a reading stays whole.
+    #[test]
+    fn one_reading_of_the_host_serves_the_questions_of_a_second() {
+        use super::super::resident::{Bytes, Readings};
+        static PASSES: AtomicU64 = AtomicU64::new(0);
+        static RSS: AtomicU64 = AtomicU64::new(20);
+        static FREE: AtomicU64 = AtomicU64::new(32);
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        fn pass() -> Bytes {
+            PASSES.fetch_add(1, Ordering::SeqCst);
+            Bytes::from([("held".into(), RSS.load(Ordering::SeqCst))])
+        }
+        let mut host = Host::with_ledger(
+            100,
+            || {
+                Ok(Capacity {
+                    bytes: FREE.load(Ordering::SeqCst),
+                })
+            },
+            true,
+            None,
+        );
+        let h = Arc::get_mut(&mut host).unwrap();
+        h.readings = Some(Mutex::new(Readings::by(pass)));
+        h.clock = Some(Box::new(|_| {
+            Duration::from_millis(NOW.load(Ordering::SeqCst))
+        }));
+        let held = host.build().client(|| {}).take(30, false).unwrap();
+        held.registration()
+            .record_start(Some("held".into()), Duration::ZERO);
+        NOW.store(1_000, Ordering::SeqCst);
+        PASSES.store(0, Ordering::SeqCst);
+
+        // 32 free, and 10 of the held 30 may still come. A step that waits costs no pass.
+        let asks = |bytes| host.build().client(|| {}).take(bytes, false).is_some();
+        for _ in 0..50 {
+            assert!(!asks(23));
+        }
+        assert_eq!(PASSES.load(Ordering::SeqCst), 2);
+        // Within the second the step lets its memory go, and other work takes it. The
+        // step may want it back, so a start on the reading of before would promise it twice.
+        RSS.store(0, Ordering::SeqCst);
+        assert!(!asks(22));
+        assert_eq!(PASSES.load(Ordering::SeqCst), 4);
+        assert!(!asks(3) && asks(2));
+        // It has more than it reserved: the pool is charged with that.
+        RSS.store(90, Ordering::SeqCst);
+        FREE.store(200, Ordering::SeqCst);
+        NOW.store(2_000, Ordering::SeqCst);
+        assert!(!asks(11) && asks(10));
     }
 
     #[test]
