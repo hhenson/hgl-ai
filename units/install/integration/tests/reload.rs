@@ -642,7 +642,7 @@ async fn a_seat_login_cannot_start_builder_or_tester_services_directly() -> Resu
             .arg(&config)
             .args([group, "serve"])
             .kill_on_drop(true);
-        // exception: guard against a hung service start, awaiting process exit.
+        // test-sleeps: exception: guard a hang while waiting for the service process to exit.
         let out = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
             .await
             .with_context(|| format!("{unit} did not exit"))??;
