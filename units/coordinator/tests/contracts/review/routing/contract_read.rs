@@ -572,7 +572,8 @@ async fn a_read_that_could_not_be_made_goes_to_a_person() {
             assert!(shown[0].contains(part), "{name}: {shown:?}");
         }
         if name == "short" {
-            assert!(shown[0].starts_with("Excerpt: "), "{shown:?}");
+            let excerpt = format!("Excerpt: EVT {} has the whole text", word.place.seq);
+            assert!(shown[0].contains(&excerpt), "{shown:?}");
         }
         assert!(all(&p, "note.sendback").is_empty() && asks(&p).is_empty());
         assert!(answering.findings().is_empty());
