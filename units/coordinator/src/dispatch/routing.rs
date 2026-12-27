@@ -216,7 +216,7 @@ impl Routing {
     }
 
     /// Find the EVT of each place that an earlier version saved without it.
-    async fn date_orders(
+    pub(super) async fn date_orders(
         &mut self,
         hub: &dyn Hub,
         history: &History,

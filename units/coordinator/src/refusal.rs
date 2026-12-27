@@ -291,12 +291,8 @@ impl Refusals {
         let undated: Vec<_> = self.asked.keys().filter(undated).cloned().collect();
         for request in undated {
             let seq = self.asked[&request];
-            let heard = self.heard.iter().map(|(id, a)| (id, a.at()));
-            let ended = self.ended.values().map(|r| (&r.request, r.at()));
-            let mut said = heard.chain(ended);
-            let known = said.find(|(id, at)| tries(id).0 == request && at.seq == seq);
-            let origin = match known {
-                Some((_, at)) => at.origin,
+            let origin = match self.said_at(&request, seq) {
+                Some(at) => at.origin,
                 None => Origin::past_end(hub, seq).await?,
             };
             if let Some(origin) = origin {
@@ -304,6 +300,15 @@ impl Refusals {
             }
         }
         Ok(())
+    }
+
+    /// The place of an answer to this request, or to a later try of it.
+    fn said_at(&self, request: &str, seq: u64) -> Option<At> {
+        let heard = self.heard.iter().map(|(id, a)| (id, a.at()));
+        let ended = self.ended.values().map(|r| (&r.request, r.at()));
+        let mut said = heard.chain(ended);
+        let known = said.find(|(id, at)| tries(id).0 == request && at.seq == seq);
+        known.map(|(_, at)| at)
     }
 
     /// Take over what came before the PR's task was proved.
