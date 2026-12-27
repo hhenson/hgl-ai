@@ -248,6 +248,11 @@ fn builder_hosts(doc: &Value, old: &Value) -> Result<()> {
                 hub::is_host(host) || old["builder"][figure].get(host) == Some(v),
                 "builder.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
             );
+            if figure == "test_slots" {
+                for (repo, _) in map(v) {
+                    ensure!(hub::is_repo(repo), "invalid test_slots repository");
+                }
+            }
         }
     }
     Ok(())

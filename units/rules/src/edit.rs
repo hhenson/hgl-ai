@@ -334,6 +334,18 @@ fn write(
     if let Some(f) = field {
         map = &mut map[f];
     }
+    if section == "builder" && field == Some("test_slots") {
+        let (host, repo) = k.split_once('.').context("expected test_slots.HOST.REPO")?;
+        ensure!(
+            hub::is_host(host) && hub::is_repo(repo),
+            "invalid host or repository"
+        );
+        replace(&mut map[host], repo, value);
+        if map[host].as_object().is_none_or(|v| v.is_empty()) {
+            replace(map, host, &Value::Null);
+        }
+        return Ok(());
+    }
     replace(map, k, value);
     Ok(())
 }
