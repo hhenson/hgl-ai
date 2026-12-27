@@ -354,3 +354,53 @@ async fn a_restart_at_any_write_of_a_disputed_objection_asks_once() {
         assert_eq!(waits(&p), 0, "{point} {after}");
     }
 }
+
+#[tokio::test]
+async fn long_findings_leave_room_for_the_objection_that_a_ready_disputes() {
+    let long = format!("{WHY}\n{}", "More of the objection.\n".repeat(400));
+    for (name, why) in [("short", WHY), ("long", long.as_str())] {
+        let file = HostFile::new(&format!("objection-{name}"));
+        file.set("sendback_note_bytes = 4096");
+        let (p, unit, ctx, _) = setup_route(14, true, true).await;
+        upgrade(&p, 20);
+        let _a = p.answer_requests(&unit).await;
+        let d = file.start(service());
+        let play = async |m: &Message| assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+        play(&said(&p, "ready-1", HEAD, "Ready")).await;
+        let mut finding = receipt(&asks(&p)[0], 0, NEON, "findings");
+        finding.env.id = "finding-1".into();
+        finding.body["evidence"] = json!("`src/b.rs:1` is wrong.\n".repeat(400));
+        inject(&p, &mut finding);
+        // The finding is kept, but its send-back is not: both go in one note.
+        let cut = file.start(service());
+        stopped_by(cut, &p, &ctx, &finding, "doc.coordinator.pool", 1).await;
+        assert!(all(&p, "note.sendback").is_empty());
+        let mut objection = against("objection-1");
+        objection.body["text"] = json!(why);
+        inject(&p, &mut objection);
+        play(&objection).await;
+        play(&finding).await;
+
+        let (_, note) = sent_back(&p, ["note", "decision"]);
+        assert!(note.body["text"].to_string().len() <= 4096 + 2);
+        for part in [
+            "review findings, an architect's objection",
+            at(&objection).as_str(),
+            "\n> `src/a.rs:3` breaks the agreed design.",
+            at(&finding).as_str(),
+            "\n> `src/b.rs:1` is wrong.",
+        ] {
+            assert!(text(&note).contains(part), "{name} {part}: {}", text(&note));
+        }
+
+        // One Ready disputes both, since the author was told of both.
+        play(&said(&p, "ready-2", HEAD, WORDS)).await;
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 2, "{name}");
+        give(&ctx, &answer(&p, &notes[1], "review-2", NEON, "clean")).await;
+        let signoffs = requests(&p);
+        assert_eq!(signoffs.len(), 1, "{name}");
+        assert!(text(&signoffs[0]).contains(&at(&objection)), "{name}");
+        assert_eq!(all(&p, "note.sendback").len(), 1, "{name}");
+    }
+}

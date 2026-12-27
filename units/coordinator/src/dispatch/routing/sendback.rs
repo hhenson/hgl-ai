@@ -169,6 +169,16 @@ pub(super) fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
     out + &tail
 }
 
+/// Whether the note states some of what the item with this head says, and not
+/// only that it was cut.
+fn states(note: &str, head: &str) -> bool {
+    note.split_once(head).is_some_and(|(_, said)| {
+        let cut = said.strip_suffix(CUT);
+        cut.is_none_or(|kept| kept.contains(|c: char| c != '>' && !c.is_whitespace()))
+    })
+}
+
+/// The note, and the EVT place of the architect's objection that it states.
 async fn text(
     hub: &dyn Hub,
     task: &Task,
@@ -177,12 +187,14 @@ async fn text(
     objections: &[Objection],
     faults: &[(Refusal, Fault)],
     tuning: &Tuning,
-) -> Result<String> {
+) -> Result<(String, Option<u64>)> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
-    let title = format!(
+    let max = tuning.sendback_note_bytes;
+    let mut note = format!(
         "[coord] Sendback {}#{} at {}: {what}.\n",
         task.repo, c.pr, c.head
     );
+    let mut stated = None;
     let mut items = Vec::new();
     for o in objections {
         // The saved receipt keeps one bounded line. Give the author the whole
@@ -201,7 +213,7 @@ async fn text(
         if let Some(limits) = field("limitations") {
             parts.push(format!("\nLimitations:\n\n{}", shown(limits)));
         }
-        items.push(Item {
+        let item = Item {
             seq: o.seq,
             head: if signs {
                 format!(
@@ -215,7 +227,15 @@ async fn text(
                 )
             },
             parts,
-        });
+        };
+        if signs {
+            // It comes first, in up to half of the note: a Ready disputes only
+            // what the author was told, however long the findings are.
+            note = fit(note, std::slice::from_ref(&item), max / 2);
+            stated = stated.or(states(&note, &item.head).then_some(o.seq));
+        } else {
+            items.push(item);
+        }
     }
     // The newest answer describes the head best.
     for (r, fault) in faults.iter().rev() {
@@ -235,7 +255,7 @@ async fn text(
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
     }
-    Ok(fit(title, &items, tuning.sendback_note_bytes))
+    Ok((fit(note, &items, max), stated))
 }
 
 /// Whether this visit's faults start an implementor for a pin update. `entry`
@@ -317,9 +337,9 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        intent.text = Some(text(by.0, &row.task, c, &what, objections, &faults, tuning).await?);
-        let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
-        intent.objection = signs.next().map(|o| o.seq);
+        let (note, stated) = text(by.0, &row.task, c, &what, objections, &faults, tuning).await?;
+        intent.text = Some(note);
+        intent.objection = stated;
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
             intent.conflict = r.main.clone();

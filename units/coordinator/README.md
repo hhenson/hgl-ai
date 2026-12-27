@@ -950,7 +950,9 @@ objection by its EVT place and quotes it, with the author's text of that Ready. 
 signoff moves the change on. An objection again goes back once more, and then only a
 new head enters review again.
 
-Only the objection that the send-back's note has can be disputed. A later one, also
+The objection comes first in the send-back's note, in up to half of
+`sendback_note_bytes`, so that long findings do not push it out. Only the objection
+that the note states can be disputed. A later one, also
 after other findings were sent back, goes to the author at the next Ready there, and
 only a Ready after that disputes it. If the architect signs without being asked, that
 signoff counts, but a send-back that is out stays until the next Ready or head. A
