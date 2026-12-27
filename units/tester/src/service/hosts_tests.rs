@@ -226,6 +226,29 @@ async fn a_request_bound_before_it_was_passed_on_is_the_same_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn service_failure_ends_a_registered_run_before_its_first_poll() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let ready = two.example("doc.tester.run.v2", "ready-worker.json");
+    let run = plan::repeat(h.as_ref(), "test-a", OLD, &ready);
+    h.doc_create(&key(OLD), run).await.unwrap();
+
+    // On this single-thread runtime start registers the job and returns
+    // without yielding again. Fail before the service opens, with no
+    // graceful stop or override to settle the job.
+    let w = &tester.jobs;
+    w.start(h.clone()).await.unwrap();
+    assert_eq!(w.at_work(), [OLD]);
+    w.shutdown().await;
+
+    let saved = get(h.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(saved["status"], "not-run");
+    assert_eq!(saved["not_run_cause"], "ended");
+    assert_eq!(saved["published"], true);
+    assert!(w.at_work().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_owner_ends_replaces_or_finishes_a_run() {
     let mut two = Two::new();
     let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);

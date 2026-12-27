@@ -993,7 +993,9 @@ impl Worker {
         // us and can cancel us even while we wait for this permit.
         tokio::select! {
             biased;
-            () = cancelled(cancel) => return Ok(()),
+            // Service failure also cancels jobs, without an end caller
+            // to settle them. Let dispatch publish the ended outcome.
+            () = cancelled(cancel) => bail!("ended"),
             permit = self.ending.get(id.into()).acquire_owned() => drop(permit?),
         }
         let mut d = get(h.as_ref(), id).await?;
