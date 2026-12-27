@@ -1569,6 +1569,7 @@ impl Lander {
                                 &asks,
                                 &s.figures,
                                 lane.train_tip.as_deref(),
+                                &mut BTreeSet::new(),
                             )
                             .await
                     {
@@ -1644,7 +1645,8 @@ impl Lander {
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
         let selected = s.train_repositories.contains(&lane.repo);
-        let visits = self
+        let mut refused_visits = BTreeSet::new();
+        let mut unseen = self
             .see(
                 &mut lane.visits,
                 &lane.repo,
@@ -1652,21 +1654,17 @@ impl Lander {
                 &asks,
                 &s.figures,
                 lane.train_tip.as_deref(),
+                &mut refused_visits,
             )
             .await;
-        let (refused_visits, unseen) = match visits {
-            Err(e) => (BTreeSet::new(), Err(e)),
-            Ok(refusals) => {
-                let unseen = match refusals.first() {
-                    Some(pr) if lane.train.is_none() && !selected => {
-                        let why = "the forge's receiver does not answer about it";
-                        Err(anyhow::anyhow!("the visit of #{pr} is not known: {why}"))
-                    }
-                    _ => Ok(()),
-                };
-                (refusals, unseen)
-            }
-        };
+        if unseen.is_ok()
+            && lane.train.is_none()
+            && !selected
+            && let Some(pr) = refused_visits.first()
+        {
+            let why = "the forge's receiver does not answer about it";
+            unseen = Err(anyhow::anyhow!("the visit of #{pr} is not known: {why}"));
+        }
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
             Ok(more) => (more, None),
@@ -1693,6 +1691,21 @@ impl Lander {
             train::capacity::release(self.hub.as_ref(), journal, &lane.repo).await?;
         }
         if live {
+            // Visit uncertainty forbids admission and dispatch. It need
+            // not reserve a place for a gate that nobody can still use.
+            if unseen.is_err() && lane.train_tip.is_some() {
+                let mut slot = r.slot.lock().await;
+                let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+                let queued = journal.queue().asks();
+                if let Some(gate) = journal.train_gate()
+                    && gate.members.iter().all(|m| {
+                        refused_visits.contains(&m.staged.pr)
+                            || !queued.iter().any(|a| a.request == m.request)
+                    })
+                {
+                    self.drain_train(journal, &lane.repo).await?;
+                }
+            }
             ensure!(
                 plan::whole(plan::rows(&file?, &lane.repo)),
                 "shared trains require a repository-only gate"
@@ -2198,8 +2211,9 @@ impl Lander {
     }
 
     /// Ask the receiver for the visit of each head that Forge has told of
-    /// since the last look. Return queued PRs with a definitive local refusal.
-    /// A receiver or history failure still blocks the whole train.
+    /// since the last look. Keep the queued refusals even on error so
+    /// withdrawn work can drain without allowing any new work.
+    #[allow(clippy::too_many_arguments)]
     async fn see(
         &self,
         seen: &mut Option<Visits>,
@@ -2208,7 +2222,8 @@ impl Lander {
         asks: &[(LandAsk, (usize, usize))],
         figures: &Figures,
         train_tip: Option<&str>,
-    ) -> Result<BTreeSet<u64>> {
+        unanswered: &mut BTreeSet<u64>,
+    ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
             let mut history = self.history.lock().await;
@@ -2221,25 +2236,42 @@ impl Lander {
             return Err(e);
         }
         let evt = known.evt().await?;
-        let (mut unseen, mut unanswered) = (Ok(()), BTreeSet::new());
+        let mut unseen = Ok(());
         let open = pulls.into_iter().filter_map(|(pr, told)| Some((pr, told?)));
         for (pr, told) in open {
             let known = self.visits(seen, repo).await?;
             if known.knows(pr, told, &evt) {
                 continue;
             }
+            let queued = asks.iter().any(|(ask, _)| ask.pr == pr);
             if !known.refused(pr, told, &evt) {
                 let asked = self
                     .asked(seen, repo, remotes, (pr, &[]), told, train_tip)
                     .await;
-                let Err(e) = asked else { continue };
+                let Err(mut e) = asked else { continue };
                 // Without a receiver the others need no question.
                 let receiver = remotes.identity().await?;
                 let refusal = e.downcast_ref::<NoAnswer>();
-                let fork = unseen.is_ok()
+                if unseen.is_ok()
                     && refusal.is_some_and(NoAnswer::missing_repository)
-                    && Self::confirms_base(remotes, &receiver, pr, asks).await?;
-                let Some(NoAnswer(said)) = refusal.filter(|no| fork || no.lasts(pr)) else {
+                    && Self::confirms_base(remotes, &receiver, pr, asks).await?
+                {
+                    // The base may have recovered between questions. Retry
+                    // queued PRs now and never cache an ambiguous miss.
+                    if !queued {
+                        continue;
+                    }
+                    let retry = self.asked(seen, repo, remotes, (pr, &[]), told, train_tip);
+                    let Err(err) = retry.await else { continue };
+                    let no = err.downcast_ref::<NoAnswer>();
+                    if no.is_some_and(NoAnswer::missing_repository) {
+                        unanswered.insert(pr);
+                        continue;
+                    }
+                    e = err;
+                }
+                let refusal = e.downcast_ref::<NoAnswer>().filter(|no| no.lasts(pr));
+                let Some(NoAnswer(said)) = refusal else {
                     unseen = Err(e.context(format!("the visit of #{pr} is not known")));
                     continue;
                 };
@@ -2250,7 +2282,7 @@ impl Lander {
                     return Err(e);
                 }
             }
-            if asks.iter().any(|(ask, _)| ask.pr == pr) {
+            if queued {
                 unanswered.insert(pr);
             }
         }
@@ -2259,7 +2291,7 @@ impl Lander {
             *seen = None;
             return Err(e);
         }
-        Ok(unanswered)
+        Ok(())
     }
 
     async fn visits<'a>(&self, seen: &'a mut Option<Visits>, repo: &str) -> Result<&'a mut Visits> {

@@ -49,12 +49,8 @@ async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_missing_fork_allows_an_unrelated_train_only_with_a_known_base() -> Result<()> {
-    let (run, _) = repository_play(TESTS, &["src/a"], 1, PASS).await?;
-    enable(&run, 16, 4)?;
+async fn missing_fork(run: &Run) -> Result<()> {
     let hooks = run.fleet.rig.primary.path().join("hooks");
-    std::fs::write(hooks.join("missing-base"), "")?;
     std::fs::write(hooks.join("missing-fork-36"), "")?;
     let opened = Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"}));
     let about = About {
@@ -63,7 +59,16 @@ async fn a_missing_fork_allows_an_unrelated_train_only_with_a_known_base() -> Re
         ..Default::default()
     };
     run.fleet.hub("forge").publish(opened.about(about)).await?;
-    caught_up(&run).await?;
+    caught_up(run).await
+}
+
+#[tokio::test]
+async fn a_missing_fork_allows_an_unrelated_train_only_with_a_known_base() -> Result<()> {
+    let (run, _) = repository_play(TESTS, &["src/a"], 1, PASS).await?;
+    enable(&run, 16, 4)?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    std::fs::write(hooks.join("missing-base"), "")?;
+    missing_fork(&run).await?;
     idle(&run).await;
     let hub = run.fleet.hub("lander");
     let seen = hub.doc_get(VISITS).await?.unwrap();
@@ -77,7 +82,58 @@ async fn a_missing_fork_allows_an_unrelated_train_only_with_a_known_base() -> Re
     run.until(landed).await?;
     assert_eq!(landings(&run.hub), [34]);
     let seen = hub.doc_get(VISITS).await?.unwrap();
-    assert_eq!(seen.value["refused"]["36"]["local"], json!(true));
+    assert!(seen.value["refused"]["36"].is_null());
+    run.running.stop().await?;
+    Ok(())
+}
+
+async fn observe_pull(run: &Run, pr: u64) -> Result<()> {
+    // The fixture normally puts told at u64::MAX. Let the initial
+    // Forge read and any later base edits advance it normally.
+    let hub = run.fleet.hub("lander");
+    let mut seen = hub.doc_get(VISITS).await?.unwrap();
+    seen.value["seen"][pr.to_string()]["told"] = json!(0);
+    hub.doc_update(VISITS, seen.value, seen.revision).await?;
+    Ok(())
+}
+
+async fn base_edit(run: &Run, pr: u64) -> Result<()> {
+    let edit = Draft::new(
+        "evt.forge.pr",
+        json!({"kind":"pull-request-edited","base_changed":true}),
+    )
+    .about(About {
+        repo: Some("demo".into()),
+        pr: Some(pr),
+        ..Default::default()
+    });
+    run.fleet.hub("forge").publish(edit).await?;
+    caught_up(run).await
+}
+
+#[tokio::test]
+async fn the_base_recovers_between_the_first_question_and_confirmation() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    observe_pull(&run, 34).await?;
+    enable(&run, 16, 1)?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    let once = hooks.join("missing-base-once-34");
+    std::fs::write(&once, "")?;
+    idle(&run).await;
+    assert!(!once.exists());
+    let questions = std::fs::read_to_string(hooks.join("questions"))?;
+    assert!(questions.contains("34\n35\n34\n"), "{questions}");
+    let hub = run.fleet.hub("lander");
+    let seen = hub.doc_get(VISITS).await?.unwrap();
+    assert!(seen.value["refused"]["34"].is_null());
+    let doc = hub.doc_get(KEY).await?.unwrap();
+    let members = doc.value["train_gate"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    let tip = saved_tip(&run).await?;
+    let run = run.restarted().await?;
+    pass_tip(&run, &tip).await?;
+    run.until(landed).await?;
+    assert_eq!(landings(&run.hub), [34, 35]);
     run.running.stop().await?;
     Ok(())
 }
@@ -85,27 +141,13 @@ async fn a_missing_fork_allows_an_unrelated_train_only_with_a_known_base() -> Re
 #[tokio::test]
 async fn retargeting_one_member_drains_the_gate_and_leaves_the_other_free() -> Result<()> {
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
-    // The fixture normally puts told at u64::MAX. Let the edit advance it.
-    let hub = run.fleet.hub("lander");
-    let mut seen = hub.doc_get(VISITS).await?.unwrap();
-    seen.value["seen"]["34"]["told"] = json!(hub.events_tail().await?.seq);
-    hub.doc_update(VISITS, seen.value, seen.revision).await?;
+    observe_pull(&run, 34).await?;
     enable(&run, 16, 4)?;
     idle(&run).await;
     let old = saved_tip(&run).await?;
     let hooks = run.fleet.rig.primary.path().join("hooks");
     std::fs::write(hooks.join("retargeted-34"), "")?;
-    let edit = Draft::new(
-        "evt.forge.pr",
-        json!({"kind":"pull-request-edited","base_changed":true}),
-    )
-    .about(About {
-        repo: Some("demo".into()),
-        pr: Some(34),
-        ..Default::default()
-    });
-    run.fleet.hub("forge").publish(edit).await?;
-    caught_up(&run).await?;
+    base_edit(&run, 34).await?;
     idle(&run).await;
     assert_eq!(gates(&run.hub).len(), 2);
     let status = told(&run.hub, 34);
@@ -572,8 +614,18 @@ async fn draining_shows_an_unrecorded_hand_merge() -> Result<()> {
 
 #[tokio::test]
 async fn a_front_refusal_and_a_withdrawn_gate_each_continue_without_a_clock_tick() -> Result<()> {
+    withdrawn_gate(false).await
+}
+
+#[tokio::test]
+async fn an_unseen_fork_cannot_keep_a_fully_retargeted_gate_in_the_roster() -> Result<()> {
+    withdrawn_gate(true).await
+}
+
+async fn withdrawn_gate(retarget: bool) -> Result<()> {
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
-    enable(&run, 16, 4)?;
+    observe_pull(&run, 35).await?;
+    enable(&run, 16, 1)?;
     let rig = &run.fleet.rig;
     let other = with_text(&rig.primary, &rig.staged.main, "src/a", "other\n").await?;
     rig.primary
@@ -583,7 +635,19 @@ async fn a_front_refusal_and_a_withdrawn_gate_each_continue_without_a_clock_tick
     assert_eq!(stated(&run.hub, REFUSED).len(), 1);
     assert_eq!(saved_tip(&run).await?.pr, 35);
     assert_eq!(gates(&run.hub).len(), 2);
-    stack::leaves(&run, 35).await?;
+    if retarget {
+        let hooks = rig.primary.path().join("hooks");
+        std::fs::write(hooks.join("retargeted-35"), "")?;
+        base_edit(&run, 35).await?;
+    } else {
+        stack::leaves(&run, 35).await?;
+    }
+    missing_fork(&run).await?;
+    idle(&run).await;
+    let shown = health(&run.fleet).await?;
+    assert!(shown.contains("the visit of #36 is not known"), "{shown}");
+    let hub = run.fleet.hub("lander");
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
     let builder = run.fleet.hub("builder");
     for m in stated(&run.hub, GATE) {
         let key = format!("doc.builder.build.{}", m.body["id"].as_str().unwrap());
@@ -592,8 +656,9 @@ async fn a_front_refusal_and_a_withdrawn_gate_each_continue_without_a_clock_tick
         builder.doc_update(&key, job.value, job.revision).await?;
     }
     idle(&run).await;
-    let hub = run.fleet.hub("lander");
+    assert!(hub.doc_get(KEY).await?.unwrap().value["train_gate"].is_null());
     assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert_eq!(gates(&run.hub).len(), 2);
     assert!(attempts(&run.fleet.rig.primary).is_empty());
     run.running.stop().await?;
     Ok(())

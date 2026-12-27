@@ -65,7 +65,8 @@ if [ -n "$probe" ]; then
   if [ -n "$pr" ]; then
     echo "$pr" >>"$here/questions"
     # As the receiver says it: only a refusal of a push has a line of its own.
-    if [ -e "$here/missing-base" ]; then
+    if [ -e "$here/missing-base" ] || [ -e "$here/missing-base-once-$pr" ]; then
+      rm -f "$here/missing-base-once-$pr"
       echo "Error: the forge has no repository 1" >&2
       exit 1
     fi
