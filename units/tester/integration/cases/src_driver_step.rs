@@ -1114,7 +1114,24 @@ fn a_relative_compiler_is_looked_for_in_the_steps_own_workspace() {
     std::fs::write(bin.join("cc"), "#!/bin/sh\n").unwrap();
     let mode = std::fs::Permissions::from_mode(0o755);
     std::fs::set_permissions(bin.join("cc"), mode).unwrap();
+    // A second suite, which has a compiler where the first has none.
+    let sub = root.join("pack/sub");
+    for dir in ["tests", "late"] {
+        std::fs::create_dir_all(sub.join(dir)).unwrap();
+    }
+    std::fs::copy(root.join("pack/tests/check"), sub.join("tests/check")).unwrap();
+    std::fs::copy(bin.join("cc"), sub.join("late/cc")).unwrap();
     let mut recipe = "repo='fixture'\n".to_owned();
+    for (name, path) in [
+        ("never", "./empty"),
+        ("later", "./late"),
+        ("first", "./bin"),
+    ] {
+        recipe.push_str(&format!(
+            "[[step]]\nname='{name}'\nneeds=['tool:cc']\nenv={{PATH='{path}:/usr/bin'}}\n\
+             run='tests/check {name} && cd sub && tests/check {name}-sub'\n"
+        ));
+    }
     for (name, more) in [
         ("empty", "needs=['tool:cc']\nenv={PATH='./empty:/usr/bin'}"),
         ("named", "env={CC='./empty/cc'}"),
@@ -1148,8 +1165,13 @@ fn a_relative_compiler_is_looked_for_in_the_steps_own_workspace() {
     use StepStatus::{NotRun, Pass};
     let steps = &done.summary.steps;
     let ended: Vec<_> = steps.iter().map(|s| s.status).collect();
-    assert_eq!(ended, [NotRun, NotRun, Pass, Pass], "{:?}", done.summary);
-    for (step, need) in steps.iter().zip(["tool:cc", "CC=./empty/cc"]) {
+    let want = [NotRun, Pass, Pass, NotRun, NotRun, Pass, Pass];
+    assert_eq!(ended, want, "{:?}", done.summary);
+    for name in ["later", "later-sub", "first", "first-sub"] {
+        assert!(mark.join(name).exists(), "{name} did not run");
+    }
+    let none = steps.iter().filter(|s| s.status == NotRun);
+    for (step, need) in none.zip(["tool:cc", "tool:cc", "CC=./empty/cc"]) {
         let why = step.reason.as_deref().unwrap();
         let want = format!("needs {need}: no C compiler. Repair: ");
         assert!(why.starts_with(&want), "{why}");

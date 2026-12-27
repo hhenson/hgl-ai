@@ -154,43 +154,55 @@ pub(crate) fn is_compiler(tool: &str) -> bool {
 /// Where a Mac has the programs that only look for Apple's own.
 const SYSTEM: &str = "/usr/bin";
 
-/// Whether this account can run the file `p`.
-fn runs(p: &Path) -> bool {
+/// The file that this account runs as `p`, links resolved.
+fn real(p: &Path) -> Option<PathBuf> {
     use rustix::fs::{Access, access};
-    p.is_file() && access(p, Access::EXEC_OK).is_ok()
+    let runs = p.is_file() && access(p, Access::EXEC_OK).is_ok();
+    runs.then(|| p.canonicalize().unwrap_or_else(|_| p.to_owned()))
 }
 
 /// Whether a step with this `path` needs the compiler `tool`, a name or a path, and a host
 /// without Apple's does not have it. `cwd` is where the step's program starts. Before the
 /// pack is there it is `None`, and what is relative to it is not called missing.
 pub(crate) fn lacks(tool: &str, path: &OsStr, cwd: Option<&Path>) -> bool {
-    is_missing(tool, path, cwd, Path::new(SYSTEM), runs)
+    is_missing(tool, path, cwd, Path::new(SYSTEM), real)
 }
 
 /// [`lacks`]: `path` has none, or has first the one in `system`, which only looks for
-/// Apple's. A search skips what `runs` refuses, as the system's does.
+/// Apple's, by whatever name. A search skips what is not `real`, as the system's does.
 fn is_missing(
     tool: &str,
     path: &OsStr,
     cwd: Option<&Path>,
     system: &Path,
-    runs: impl Fn(&Path) -> bool,
+    real: impl Fn(&Path) -> Option<PathBuf>,
 ) -> bool {
     if !is_compiler(tool) {
         return false;
     }
+    let of_system = |p: &Path| {
+        p.parent() == Some(system) || real(p).is_some_and(|p| p.parent() == Some(system))
+    };
     // No search finds a name with a slash.
     if tool.contains('/') {
         let program = Path::new(tool);
-        return program.parent() == Some(system)
-            || program.is_relative() && cwd.is_some_and(|cwd| !runs(&cwd.join(program)));
+        if program.is_absolute() {
+            return of_system(program);
+        }
+        let there = cwd.map(|cwd| cwd.join(program));
+        return there.is_some_and(|p| real(&p).is_none() || of_system(&p));
     }
-    std::env::split_paths(path)
-        .find(|dir| match cwd {
-            None => dir.is_relative() || runs(&dir.join(tool)),
-            Some(cwd) => runs(&cwd.join(dir).join(tool)),
-        })
-        .is_none_or(|dir| dir == system)
+    for dir in std::env::split_paths(path) {
+        let program = match cwd {
+            None if dir.is_relative() => return false,
+            None => dir.join(tool),
+            Some(cwd) => cwd.join(dir).join(tool),
+        };
+        if real(&program).is_some() {
+            return of_system(&program);
+        }
+    }
+    true
 }
 
 /// The tools below `dir`, or what is wrong with it.
@@ -334,9 +346,12 @@ mod tests {
     #[test]
     fn a_compiler_is_missing_where_only_the_systems_own_is_found() {
         let look = |cwd: Option<&str>, path: &str, tool: &str, there: &[&str]| {
-            let runs = |p: &Path| there.iter().any(|name| p == Path::new(name));
+            let real = |p: &Path| {
+                let there = there.iter().any(|name| p == Path::new(name));
+                there.then(|| p.to_owned())
+            };
             let system = Path::new("/usr/bin");
-            is_missing(tool, path.as_ref(), cwd.map(Path::new), system, runs)
+            is_missing(tool, path.as_ref(), cwd.map(Path::new), system, real)
         };
         let search = |path: &str, tool: &str, there: &[&str]| look(None, path, tool, there);
         let missing = |tool: &str, there: &[&str]| search("/recipe:/own:/usr/bin", tool, there);
@@ -358,5 +373,28 @@ mod tests {
         // Another tool is no matter of Apple's compiler.
         assert!(!missing("git", &["/usr/bin/git"]));
         assert!(!missing("g++-15", &[]));
+    }
+    #[test]
+    fn the_systems_own_compiler_is_known_by_any_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (work, system) = (root.join("work"), root.join("system"));
+        for dir in [&work.join("bin"), &work.join("links"), &system] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        program(&system.join("cc"), 0o755);
+        program(&work.join("bin/cc"), 0o755);
+        std::os::unix::fs::symlink(&system, work.join("away")).unwrap();
+        std::os::unix::fs::symlink(system.join("cc"), work.join("links/cc")).unwrap();
+        let missing =
+            |tool: &str, path: &str| is_missing(tool, path.as_ref(), Some(&work), &system, real);
+        for dir in ["../system", "away", "links"] {
+            assert!(missing("cc", &format!("{dir}:bin")), "{dir}");
+            assert!(missing(&format!("{dir}/cc"), "bin"), "{dir}");
+            let whole = work.join(dir).display().to_string();
+            assert!(missing("cc", &format!("{whole}:bin")), "{dir}");
+        }
+        assert!(!missing("cc", "bin:../system"));
+        assert!(!missing("./bin/cc", "../system"));
     }
 }

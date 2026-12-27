@@ -4,6 +4,7 @@
 use crate::{
     Task,
     events::{Landing, commit, timestamp},
+    proof::Withheld,
     refusal::Refusals,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -188,6 +189,18 @@ impl Observation {
         Self::owner(hub, (repo, pr), keep).await
     }
 
+    /// The task proved to own the PR that an architect objects to. Until one is
+    /// proved, keep the objection with the PR.
+    pub async fn withheld(
+        hub: &dyn Hub,
+        (repo, pr): (&str, u64),
+        id: &str,
+        said: &Withheld,
+    ) -> Result<Option<Task>> {
+        let keep = |s: &mut Stage| s.withheld.insert(id.into(), said.clone()).is_none();
+        Self::owner(hub, (repo, pr), keep).await
+    }
+
     /// The task proved to own this PR.
     pub async fn task_of(hub: &dyn Hub, (repo, pr): (&str, u64)) -> Result<Owner> {
         let key = stage_key(repo, pr)?;
@@ -291,6 +304,9 @@ struct Stage {
     // Landings that named the PR alone, by EVT place.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     landings: BTreeMap<u64, Landing>,
+    // Objections of an architect that named the PR alone, by event ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withheld: BTreeMap<String, Withheld>,
 }
 
 /// What a task takes over with its PR.
@@ -298,6 +314,7 @@ pub(crate) struct Staged {
     pub pull: Pull,
     pub refusals: Refusals,
     pub landings: BTreeMap<u64, Landing>,
+    pub withheld: BTreeMap<String, Withheld>,
 }
 
 impl From<Stage> for Staged {
@@ -306,6 +323,7 @@ impl From<Stage> for Staged {
             pull: s.pull,
             refusals: s.refusals,
             landings: s.landings,
+            withheld: s.withheld,
         }
     }
 }

@@ -607,8 +607,10 @@ after the first installation. Without a compiler the check `steps' compiler` of 
 warns. A step that needs `cc`, `c++`, `clang`, `clang++`, `gcc` or `g++` is then not run
 and says why, unless its `PATH` has another one, and the others run. A step needs what its
 `needs` has as `tool:NAME`, and what its own `env` has as `CC` or `CXX`. What is
-relative to the step's directory counts once the pack is unpacked, just before the first
-program starts.
+relative counts once the pack is unpacked, from the directory where a program of `run`
+starts. Of several programs one that finds the compiler is enough, as nothing says which of
+them needs it. If none does, the step ends before the first of them, or, where `run` unpacks
+more between them, before the last that could have had it.
 No step has the host's Cargo home either, so a packed test brings its own crates and
 index. The builder's `a_real_cargo_fetch_repairs_corrupt_locked_archive` still reads the
 host's. It is to change in hgl-ai#4317, as a change here may not touch that unit (`one-area`).

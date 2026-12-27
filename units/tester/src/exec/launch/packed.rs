@@ -268,6 +268,30 @@ fn reraise_signal(status: ExitStatus) -> Option<i32> {
     (status.signal() == Some(libc::SIGKILL)).then_some(libc::SIGKILL)
 }
 
+/// Whether a program of `commands`, which follow from `cwd`, can still find the compiler
+/// `tool`. What is not unpacked or made yet can have it.
+fn finds_later(
+    commands: &[Vec<String>],
+    boundary: &Boundary,
+    cwd: &Path,
+    tool: &str,
+    search: &std::ffi::OsStr,
+) -> bool {
+    let mut cwd = cwd.to_owned();
+    for command in commands {
+        match command[0].as_str() {
+            "tar" => return true,
+            "cd" => match boundary.resolve(&cwd.join(&command[1])) {
+                Ok(dir) => cwd = dir,
+                Err(_) => return true,
+            },
+            _ if !super::super::apple::lacks(tool, search, Some(&cwd)) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn execute() -> io::Result<ExitStatus> {
     use std::io::{Read, Write};
     // This helper only runs once cap has installed its signal handlers.
@@ -301,7 +325,8 @@ fn execute() -> io::Result<ExitStatus> {
         None => Vec::new(),
     };
     let mut cwd = boundary.resolve(&std::env::current_dir()?)?;
-    for command in super::super::local::packed_command(&script)? {
+    let commands = super::super::local::packed_command(&script)?;
+    for (index, command) in commands.iter().enumerate() {
         let program = match command[0].as_str() {
             "cd" => {
                 cwd = boundary.named(&cwd, &command[1])?;
@@ -322,12 +347,16 @@ fn execute() -> io::Result<ExitStatus> {
                 // Keep the name given: a program can go by its own link.
                 let program = cwd.join(path);
                 boundary.named(&cwd, path)?;
-                // All is unpacked, and no program of the step has run.
-                let search = env.get("PATH").map_or("", String::as_str);
-                for (need, tool) in std::mem::take(&mut needs) {
-                    if super::super::apple::lacks(&tool, search.as_ref(), Some(&cwd)) {
-                        return Err(io::Error::other(Blocked(need)));
-                    }
+                // A need is the step's, and nothing says which program has it: one that
+                // finds the compiler is enough.
+                let search = Path::new(env.get("PATH").map_or("", String::as_str)).as_os_str();
+                needs.retain(|(_, tool)| super::super::apple::lacks(tool, search, Some(&cwd)));
+                let rest = &commands[index + 1..];
+                let lost = needs
+                    .iter()
+                    .find(|(_, tool)| !finds_later(rest, &boundary, &cwd, tool, search));
+                if let Some((need, _)) = lost {
+                    return Err(io::Error::other(Blocked(need.clone())));
                 }
                 program
             }
