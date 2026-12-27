@@ -1,6 +1,7 @@
 //! Closes what the lander has landed (#3695): one comment on the pull request with
 //! the landed commit, then the pull request, and the task's issue if the pull
-//! request says that it closes it. The landing is saved first, so a forge that is
+//! request says that it closes it, plus the issues in its Also settles line. The
+//! landing is saved first, so a forge that is
 //! away holds back no other event, and one worker writes. Once it is settled
 //! nothing is closed again, so what a person opens later stays open.
 use super::{
@@ -366,7 +367,7 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         };
         landed.issue = issue;
     }
-    let closed = close(repo, writer, &ingress.main_branch, &landed, None).await;
+    let closed = close(hub, repo, writer, &ingress.main_branch, &landed, None).await;
     copy(ingress, &landed);
     match closed {
         Ok(task) => landed.found(&ingress.landings, task),
@@ -530,7 +531,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             landed.left_open = true;
         } else {
             let main = &ingress.main_branch;
-            let closed = close(repo, writer, main, &landed, held.as_mut()).await;
+            let closed = close(hub, repo, writer, main, &landed, held.as_mut()).await;
             copy(ingress, &landed);
             match closed {
                 Ok(task) => landed.found(&ingress.landings, task),
@@ -631,6 +632,7 @@ enum Task {
 
 /// With `held` a skip that comes first stops each write that is still to come.
 async fn close(
+    hub: &dyn Hub,
     repo: &ForgejoForge,
     writer: u64,
     main: &str,
@@ -649,6 +651,34 @@ async fn close(
         return Err("the forge answered with another pull request".into());
     }
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
+    let body = pull["body"].as_str().unwrap_or_default();
+    let mut lines = body.lines();
+    let first = lines.next();
+    let keeps_open = landed
+        .issue
+        .is_some_and(|issue| first.is_some_and(|line| line == format!("Part of #{issue}")));
+    let mut extra = BTreeSet::new();
+    if head == landed.head
+        && (keeps_open
+            || landed
+                .issue
+                .is_some_and(|issue| first.is_some_and(|line| line == format!("Closes #{issue}"))))
+        && let Some(references) = lines
+            .next()
+            .and_then(|line| line.strip_prefix(ready::closing::ALSO_SETTLES))
+        && body
+            .lines()
+            .any(|line| line.starts_with("<!-- forge-task-") && line.ends_with(" -->"))
+    {
+        for reference in references.split(',').map(str::trim) {
+            let issue = ready::closing::issue_number(reference).ok_or_else(|| {
+                "the Also settles line must use only issue numbers from this repository".to_owned()
+            })?;
+            if Some(issue) != landed.issue {
+                extra.insert(issue);
+            }
+        }
+    }
     // One that the forge shows as merged has the commit already, but no mark of an override.
     if !pull["merged"].as_bool().ok_or(PULL)? || landed.by_override().is_some() {
         comment(repo, &api, writer, main, landed, head, held.as_deref_mut()).await?;
@@ -656,6 +686,9 @@ async fn close(
     if is_open(&pull).ok_or(PULL)? {
         let what = format!("#{}", landed.pr);
         shut(repo, &path, &what, held.as_deref_mut()).await?;
+    }
+    for issue in extra {
+        settle_extra(hub, repo, writer, landed, issue, held.as_deref_mut()).await?;
     }
     let Some(issue) = landed.issue else {
         return Ok(Task::Left);
@@ -676,6 +709,9 @@ async fn close(
             tracing::warn!(pr=%landed.name(), issue, "a landing names a pull request as its issue");
             return Ok(Task::Left);
         }
+        if keeps_open {
+            return Ok(Task::Left);
+        }
         let closes = risk::closes(repo, landed.pr, issue).await;
         if !closes.map_err(|_| "the issue's record of the pull request could not be read")? {
             return Ok(Task::Left);
@@ -683,6 +719,53 @@ async fn close(
         shut(repo, &path, &format!("issue #{issue}"), held).await?;
     }
     Ok(Task::Closed)
+}
+
+/// Record each result as it completes, so a later failure does not cause an
+/// issue that someone has since reopened to be closed again.
+async fn settle_extra(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    writer: u64,
+    landed: &Landed,
+    issue: u64,
+    mut held: Option<&mut ready::Held<'_>>,
+) -> Result<(), String> {
+    let mark = digest(&(&landed.repo, landed.pr, &landed.merge, issue));
+    let key = format!("doc.forge.landing-issue.{mark}");
+    if hub.doc_get(&key).await.map_err(|_| HUB)?.is_some() {
+        return Ok(());
+    }
+    let api = repo.repo_api(&repo.repo).map_err(|err| err.to_string())?;
+    let path = format!("{api}/issues/{issue}");
+    let row = repo
+        .get_opt("issue to settle", &path, MAX_JSON)
+        .await
+        .map_err(|_| format!("issue #{issue} could not be read"))?;
+    let Some(row) = row.filter(|row| row["number"] == issue && row["pull_request"].is_null())
+    else {
+        return Err(format!("#{issue} is not an issue in {}", landed.repo));
+    };
+    if is_open(&row).ok_or_else(|| format!("issue #{issue} has no readable state"))? {
+        let text = format!(
+            "Settled by pull request #{} in merge {}.",
+            landed.pr, landed.merge
+        );
+        let marker = format!("<!-- forge-settled-{mark} -->");
+        comment_once(
+            repo,
+            &api,
+            writer,
+            issue,
+            &text,
+            &marker,
+            held.as_deref_mut(),
+        )
+        .await?;
+        shut(repo, &path, &format!("issue #{issue}"), held).await?;
+    }
+    hub.doc_create(&key, json!(true)).await.map_err(|_| HUB)?;
+    Ok(())
 }
 
 fn is_open(row: &Value) -> Option<bool> {

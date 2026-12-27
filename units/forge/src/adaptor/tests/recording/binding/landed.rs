@@ -1316,3 +1316,82 @@ async fn a_landing_that_comes_again_does_not_wait_for_a_slow_close() {
     assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
     assert_eq!(rig.trouble(), QUIET);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_settles_extra_issues_once_and_keeps_its_own_task_open() {
+    for lose_at in [2, 3] {
+        let mut rig = Rig::bound().await;
+        rig.pull(|pull| {
+            let marker = pull["body"].as_str().unwrap().lines().last().unwrap();
+            pull["body"] = json!(format!("Part of #12\nAlso settles #41, #43\n\n{marker}"));
+        });
+        rig.forge(|f| {
+            let mut closed = issue(43);
+            closed["state"] = json!("closed");
+            f.extra_issues.insert(43, closed);
+            f.plain = lose_at;
+            f.write_answers = vec![None];
+        });
+        assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
+        rig.restart().await;
+        assert_eq!(
+            rig.written(),
+            [COMMENT, PULL, "POST issues/41/comments", "PATCH issues/41"]
+        );
+        assert_eq!(rig.states(), ["closed", "open"]);
+        rig.forge(|f| {
+            assert_eq!(f.extra_issues[&41]["state"], "closed");
+            let comments = f.extra_comments[&41].as_array().unwrap();
+            assert_eq!(comments.len(), 1);
+            let text = comments[0]["body"].as_str().unwrap();
+            assert!(text.contains("pull request #40"));
+            assert!(text.contains(MERGE));
+            f.extra_issues.get_mut(&41).unwrap()["state"] = json!("open");
+        });
+        assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
+        rig.restart().await;
+        assert_eq!(rig.written().len(), 4);
+        rig.forge(|f| assert_eq!(f.extra_issues[&41]["state"], "open"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_resumes_remaining_issues_after_one_was_reopened() {
+    let mut rig = Rig::bound().await;
+    rig.pull(|pull| {
+        let marker = pull["body"].as_str().unwrap().lines().last().unwrap();
+        pull["body"] = json!(format!("Closes #12\nAlso settles #41, #43\n\n{marker}"));
+    });
+    rig.forge(|f| {
+        f.plain = 4;
+        f.write_answers = vec![Some(403)];
+    });
+    rig.hear(event(Some(12))).await;
+    rig.forge(|f| {
+        assert_eq!(f.extra_issues[&41]["state"], "closed");
+        f.extra_issues.get_mut(&41).unwrap()["state"] = json!("open");
+    });
+    rig.restart().await;
+    rig.forge(|f| {
+        assert_eq!(f.extra_issues[&41]["state"], "open");
+        assert_eq!(f.extra_issues[&43]["state"], "closed");
+    });
+    assert_eq!(rig.states(), ["closed", "closed"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_foreign_reference_in_the_landed_description_is_refused() {
+    let rig = Rig::bound().await;
+    rig.pull(|pull| {
+        let marker = pull["body"].as_str().unwrap().lines().last().unwrap();
+        pull["body"] = json!(format!(
+            "Closes #12\nAlso settles #41, other/repo#43\n\n{marker}"
+        ));
+    });
+    rig.hear(event(Some(12))).await;
+    assert!(
+        rig.trouble()
+            .contains("only issue numbers from this repository")
+    );
+    assert!(rig.written().is_empty());
+}

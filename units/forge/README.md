@@ -161,12 +161,12 @@ since: the settings, or its worker was cleared.
 takes the branch of the task's saved claim. The main branch and a branch that
 another task has claimed are refused.
 
-**Closing lines.** Put each `Closes #N` on its own line in the Ready text.
-On Ready, the adaptor replaces its generated closing line with those lines in
-order. Use `Refs #TASK` on its own line to keep the task open when there are no
-issues to close. A Ready without directives leaves the description alone.
-The adaptor refuses unknown issues, closed issues and references to another
-repository, and reports the reason to the worker.
+**Closing lines.** In a Ready, use `Closes #N` or `Also settles #N, #M`
+to name other issues settled in the same repository. The adaptor writes them
+on one `Also settles` line below the generated task line. Use `Part of #TASK`
+or `Refs #TASK` to replace the task's closing line with `Part of #TASK`.
+A Ready without directives leaves the description alone. The worker receives a
+refusal for unknown issues and references to another repository.
 
 **A refusal** says its cause and what to do, in the log and in the health check
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a
@@ -508,7 +508,9 @@ landed commit and the head, and closes it. It closes the task's issue only if th
 pull request says that it closes it: the last thing that the forge recorded on the
 issue about this pull request is a closing reference. The pull request that the
 adaptor makes says `Closes #N` by default.
-No other issue is closed.
+For the landed head, the adaptor also closes the open issues in the generated
+`Also settles` line. It comments on each with the pull request and merge, and
+records each result so retries can resume. Already closed issues are left alone.
 
 An edit of the title or the text needs no new Ready: `pull-request-edited` then
 states `base_changed` as false, and the comparison stands. After a change of the base

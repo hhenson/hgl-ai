@@ -14,7 +14,7 @@ pub(super) struct Edit {
 
 pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
     let refs = format!("Refs #{issue}");
-    let mut keep_open = false;
+    let part = format!("Part of #{issue}");
     let mut closes = Vec::new();
     let mut fence = None;
     for line in text.lines() {
@@ -36,19 +36,28 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
         if fence.is_some() {
             continue;
         }
-        if trimmed.strip_suffix('.').unwrap_or(trimmed) == refs
-            && !line.starts_with(char::is_whitespace)
-        {
-            keep_open = true;
-        }
-        if let Some(target) = line.strip_prefix("Closes ").map(str::trim_end)
-            && target.split_whitespace().count() == 1
-            && target.contains('#')
+        let directive = trimmed.strip_suffix('.').unwrap_or(trimmed);
+        if !line.starts_with(char::is_whitespace) && (directive == refs || directive == part) {
+            closes.push(part.clone());
+        } else if line.starts_with(ALSO_SETTLES)
+            || line.strip_prefix("Closes ").is_some_and(|target| {
+                target.split_whitespace().count() == 1 && target.contains('#')
+            })
         {
             closes.push(line.to_owned());
         }
     }
-    (keep_open || !closes.is_empty()).then_some(closes)
+    (!closes.is_empty()).then_some(closes)
+}
+
+pub(in crate::adaptor) const ALSO_SETTLES: &str = "Also settles ";
+
+pub(in crate::adaptor) fn issue_number(reference: &str) -> Option<u64> {
+    reference
+        .strip_prefix('#')
+        .filter(|n| n.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 fn worker(cause: Cause, why: String) -> Stop {
@@ -61,57 +70,67 @@ impl Ready<'_> {
             return Ok(None);
         };
         let api = self.api()?;
+        let own = self.work.issue;
+        let part = format!("Part of #{own}");
+        let mut keep_open = lines.is_empty();
+        let mut targets = Vec::new();
         for line in lines {
-            let target = line.strip_prefix("Closes ").unwrap_or_default().trim_end();
-            let number = target
-                .strip_suffix('.')
-                .unwrap_or(target)
-                .strip_prefix('#')
-                .filter(|n| n.bytes().all(|byte| byte.is_ascii_digit()))
-                .and_then(|n| n.parse::<u64>().ok())
-                .filter(|&n| n > 0);
-            let Some(number) = number else {
-                return Err(worker(
-                    Cause::Closed,
-                    format!(
-                        "{} must name an issue in this repository as Closes #N",
-                        shown(line, self.quoted)
-                    ),
-                ));
-            };
-            if number == self.work.issue {
-                // The Ready's normal live checks already verify its own issue.
+            if line == &part {
+                keep_open = true;
                 continue;
             }
-            let issue = self
-                .repo
-                .get_opt(
-                    "Ready closing issue",
-                    &format!("{api}/issues/{number}"),
-                    MAX_JSON,
-                )
-                .await
-                .map_err(|_| unread("an issue the Ready closes"))?;
-            let Some(issue) =
-                issue.filter(|issue| issue["number"] == number && issue["pull_request"].is_null())
-            else {
-                return Err(worker(
-                    Cause::Closed,
-                    format!("#{number} is not an issue in {}", self.work.repo),
-                ));
-            };
-            if issue["state"] != "open" {
-                return Err(worker(
-                    Cause::Closed,
-                    format!("#{number} in {} is not open", self.work.repo),
-                ));
+            let target = line
+                .strip_prefix("Closes ")
+                .or_else(|| line.strip_prefix(ALSO_SETTLES))
+                .unwrap_or_default()
+                .trim_end();
+            let target = target.strip_suffix('.').unwrap_or(target);
+            for reference in target.split(',').map(str::trim) {
+                let Some(number) = issue_number(reference) else {
+                    return Err(worker(
+                        Cause::Closed,
+                        format!(
+                            "{} must name issues in this repository using #N",
+                            shown(line, self.quoted)
+                        ),
+                    ));
+                };
+                if number == own || targets.contains(&number) {
+                    continue;
+                }
+                let issue = self
+                    .repo
+                    .get_opt(
+                        "Ready issue to settle",
+                        &format!("{api}/issues/{number}"),
+                        MAX_JSON,
+                    )
+                    .await
+                    .map_err(|_| unread("an issue the Ready settles"))?;
+                if !issue
+                    .is_some_and(|row| row["number"] == number && row["pull_request"].is_null())
+                {
+                    return Err(worker(
+                        Cause::Closed,
+                        format!("#{number} is not an issue in {}", self.work.repo),
+                    ));
+                }
+                targets.push(number);
             }
         }
-        Ok(Some(if lines.is_empty() {
-            String::new()
+        let mut block = if keep_open {
+            part
         } else {
-            format!("{}\n\n", lines.join("\n"))
-        }))
+            format!("Closes #{own}")
+        };
+        if !targets.is_empty() {
+            let references = targets
+                .iter()
+                .map(|number| format!("#{number}"))
+                .collect::<Vec<_>>();
+            block += &format!("\n{ALSO_SETTLES}{}", references.join(", "));
+        }
+        Ok(Some(format!("{block}\n\n")))
     }
 
     pub(super) async fn write_closing(

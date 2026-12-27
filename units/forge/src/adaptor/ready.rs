@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 mod claims;
-mod closing;
+pub(super) mod closing;
 mod life;
 mod provider;
 mod queue;

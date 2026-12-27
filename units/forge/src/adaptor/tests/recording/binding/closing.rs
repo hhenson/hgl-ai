@@ -3,8 +3,12 @@ use super::*;
 #[tokio::test(start_paused = true)]
 async fn ready_updates_the_generated_closing_block() {
     for (text, expected) in [
-        ("Closes #41\nCloses #12", "Closes #41\nCloses #12"),
-        ("Refs #12", ""),
+        (
+            "Closes #41\nAlso settles #43, #41\nCloses #12",
+            "Closes #12\nAlso settles #41, #43",
+        ),
+        ("Refs #12", "Part of #12"),
+        ("Part of #12\nCloses #41", "Part of #12\nAlso settles #41"),
         ("Ready.", "Closes #12"),
         ("Ready.\n\n```text\nCloses #404\n```", "Closes #12"),
     ] {
@@ -15,23 +19,22 @@ async fn ready_updates_the_generated_closing_block() {
         assert_eq!(apply(&ingress, &first).await, Handled::Done);
         let rest = {
             let mut state = state.lock().unwrap();
-            let body = state.pulls[0]["body"].as_str().unwrap();
+            let body = state.pulls.iter_mut().find(|p| p["number"] == 40).unwrap()["body"]
+                .as_str()
+                .unwrap();
             let marker = body.strip_prefix("Closes #12\n\n").unwrap();
             let rest = format!("Scope details.\n\n{marker}\n\nMore details.");
-            state.pulls[0]["body"] = json!(format!("Closes #12\n\n{rest}"));
+            state.pulls.iter_mut().find(|p| p["number"] == 40).unwrap()["body"] =
+                json!(format!("Closes #12\n\n{rest}"));
             rest
         };
         let mut second = ready_note(&ingress);
         second.env.id = "closing-ready".into();
         second.body["text"] = json!(text);
         assert_eq!(apply(&ingress, &second).await, Handled::Done, "{text}");
-        let prefix = if expected.is_empty() {
-            String::new()
-        } else {
-            format!("{expected}\n\n")
-        };
+        let expected_body = format!("{expected}\n\n{rest}");
         let state = state.lock().unwrap();
-        assert_eq!(state.pulls[0]["body"], format!("{prefix}{rest}"));
+        assert_eq!(state.pulls.last().unwrap()["body"], expected_body);
         assert_eq!(
             state.written.contains(&"PATCH pulls/40".into()),
             expected != "Closes #12"
@@ -43,10 +46,9 @@ async fn ready_updates_the_generated_closing_block() {
 async fn invalid_closing_targets_are_refused_to_the_worker_before_creating_a_pr() {
     for (line, reason) in [
         ("Closes #404", "#404 is not an issue in demo"),
-        ("Closes #42", "#42 in demo is not open"),
         (
             "Closes other/repo#41",
-            "must name an issue in this repository",
+            "must name issues in this repository",
         ),
     ] {
         let (bus, _) = MemoryHub::scripted();
@@ -77,9 +79,9 @@ async fn a_lost_closing_edit_reply_is_recovered_on_the_first_ready() {
     let state = state.lock().unwrap();
     assert_eq!(state.written, ["PATCH pulls/40"]);
     assert!(
-        state.pulls[0]["body"]
+        state.pulls.last().unwrap()["body"]
             .as_str()
             .unwrap()
-            .starts_with("Closes #41\n\n<!-- forge-task-")
+            .starts_with("Closes #12\nAlso settles #41\n\n<!-- forge-task-")
     );
 }

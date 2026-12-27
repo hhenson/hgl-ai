@@ -141,6 +141,8 @@ struct Forge {
     issue_timeline: Value,
     /// Each comment and closure, as `METHOD path`, and the answers to the next ones.
     written: Vec<String>,
+    extra_issues: std::collections::BTreeMap<u64, Value>,
+    extra_comments: std::collections::BTreeMap<u64, Value>,
     write_answers: Vec<Option<u16>>,
     /// So many of them are done first, each with its answer.
     plain: usize,
@@ -203,6 +205,8 @@ impl Default for Forge {
             label_answers: vec![],
             issue_timeline: json!([]),
             written: vec![],
+            extra_issues: Default::default(),
+            extra_comments: Default::default(),
             write_answers: vec![],
             plain: 0,
             change: None,
@@ -250,8 +254,22 @@ impl Forge {
             return Ok(Reply::new(status, "{}"));
         }
         if method == Method::Post {
-            assert_eq!(path, "issues/40/comments");
-            let rows = self.comments.as_array_mut().unwrap();
+            let number = path
+                .strip_prefix("issues/")
+                .unwrap()
+                .strip_suffix("/comments")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let comments = match number {
+                40 => &mut self.comments,
+                41 | 43 => self
+                    .extra_comments
+                    .entry(number)
+                    .or_insert_with(|| json!([])),
+                _ => panic!("unexpected write {path}"),
+            };
+            let rows = comments.as_array_mut().unwrap();
             rows.push(json!({"id":rows.len() + 1,"user":{"id":self.actor},"body":input["body"]}));
         } else if path == "pulls/40" && input["body"].is_string() {
             self.pulls.iter_mut().find(|p| p["number"] == 40).unwrap()["body"] =
@@ -260,6 +278,15 @@ impl Forge {
             assert_eq!(*input, json!({"state":"closed"}));
             let (row, number) = match path {
                 "issues/12" => (&mut self.issue, 12),
+                "issues/41" | "issues/43" => {
+                    let number = path["issues/".len()..].parse().unwrap();
+                    (
+                        self.extra_issues
+                            .entry(number)
+                            .or_insert_with(|| issue(number)),
+                        number,
+                    )
+                }
                 "pulls/40" => (
                     self.pulls.iter_mut().find(|p| p["number"] == 40).unwrap(),
                     40,
@@ -364,7 +391,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         if req.method == Method::Post && path == "issues/40/labels" {
             return f.add_label(req.body.unwrap());
         }
-        if req.method == Method::Patch || path == "issues/40/comments" {
+        if req.method == Method::Patch
+            || (req.method == Method::Post && path.ends_with("/comments"))
+        {
             return f.write(req.method, path, req.body.unwrap());
         }
         if req.method == Method::Post {
@@ -426,7 +455,17 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             });
         }
         let value = match path {
-            "issues/40/comments?limit=50" | "issues/41/comments?limit=50" => f.comments.clone(),
+            "issues/40/comments?limit=50" => f.comments.clone(),
+            "issues/41/comments?limit=50" => f
+                .extra_comments
+                .get(&41)
+                .cloned()
+                .unwrap_or_else(|| f.comments.clone()),
+            "issues/43/comments?limit=50" => f
+                .extra_comments
+                .get(&43)
+                .cloned()
+                .unwrap_or_else(|| json!([])),
             "pulls/41/reviews?page=0" => json!([]),
             "pulls/41" => f.pulls.iter().find(|p| p["number"] == 41).unwrap().clone(),
             _ if path.starts_with("commits/") => {
@@ -450,8 +489,16 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues/12" if f.issue.is_null() => return Ok(Reply::new(404, "")),
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
-            "issues/41" => issue(41),
-            "issues/42" => json!({"number":42,"state":"closed"}),
+            "issues/41" => f
+                .extra_issues
+                .get(&41)
+                .cloned()
+                .unwrap_or_else(|| issue(41)),
+            "issues/43" => f
+                .extra_issues
+                .get(&43)
+                .cloned()
+                .unwrap_or_else(|| issue(43)),
             "issues/404" => return Ok(Reply::new(404, "")),
             "issues/40" if !f.pulls.iter().any(|p| p["number"] == task.pr) => {
                 return Ok(Reply::new(404, ""));
