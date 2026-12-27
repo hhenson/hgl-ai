@@ -3628,7 +3628,7 @@ fn stop_slice(record: &hgl_ai_cap::slice_record::SliceRecord) {
         let uid = unsafe { libc::getuid() };
         cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
     }
-    let _ = cmd.args(["--user", "stop", &record.slice]).output();
+    let _ = cmd.args(["--user", "stop", record.slice()]).output();
 }
 
 /// The command finds the record of the slice it is in, with a share of the host and without.
@@ -3639,11 +3639,14 @@ fn a_command_reads_the_record_of_its_own_slice() {
     if !records() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
     for pooled in [false, true] {
-        let path = dir.path().join(format!("record-{pooled}"));
+        let path = dir.join(format!("record-{pooled}"));
         let file = path.to_str().unwrap();
-        let script = r#"cat "$1" && cat /proc/self/cgroup"#;
+        // Without the report cap still knows that the command started.
+        let script = r#"cat "$1" /proc/self/cgroup && find "$TMPDIR" -type f -delete"#;
+        let scratch = tempfile::tempdir().unwrap();
         let args = [
             "512M",
             "--slice-record",
@@ -3656,6 +3659,7 @@ fn a_command_reads_the_record_of_its_own_slice() {
             file,
         ];
         let mut cmd = outermost(cap(&args));
+        cmd.env("TMPDIR", scratch.path());
         if pooled {
             cmd.env(hgl_ai_cap::POOLED_ENV, "1");
         }
@@ -3663,17 +3667,18 @@ fn a_command_reads_the_record_of_its_own_slice() {
         let run = check(&args, &out);
         assert_eq!(run["exit"], 0, "{run}");
         assert_eq!(run["result"]["method"], "scope", "{run}");
+        assert_eq!(run["result"]["started"], true, "{run}");
         let text = String::from_utf8(out.stdout).unwrap();
         let (first, groups) = text.split_once('\n').unwrap();
         let seen: Value = serde_json::from_str(first).unwrap();
         let record = SliceRecord::read(&path).unwrap();
         assert_eq!(
             seen,
-            json!({"slice": record.slice, "cgroup": record.cgroup, "boot_id": record.boot_id})
+            json!({"slice": record.slice(), "cgroup": record.cgroup(), "boot_id": record.boot_id()})
         );
-        assert_eq!(Some(&record.boot_id), hgl_ai_kit::way::boot_id().as_ref());
+        assert_eq!(hgl_ai_kit::way::boot_id().unwrap(), record.boot_id());
         let own = groups.lines().find_map(|l| l.strip_prefix("0::")).unwrap();
-        assert!(own.starts_with(&format!("{}/", record.cgroup)), "{text}");
+        assert!(own.starts_with(&format!("{}/", record.cgroup())), "{text}");
         assert_eq!(record.state(), SliceState::Empty);
     }
 }
@@ -3694,8 +3699,9 @@ fn a_run_without_its_recorded_slice_starts_nothing() {
         assert!(error.contains(why), "{why}: {run}");
         assert!(error.ends_with("; the command did not run"), "{run}");
     };
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("record");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let file = dir.join("record");
     let (_no_scope, path) = in_place_of("systemd-run", "exit 1");
     refused(&file, &path, "starts no scope here");
     if !records() {
@@ -3708,13 +3714,17 @@ fn a_run_without_its_recorded_slice_starts_nothing() {
     refused(&file, &path, "cannot read the cgroup of the slice");
     assert!(!file.exists());
     let path = std::env::var("PATH").unwrap();
-    let nowhere = dir.path().join("none/record");
+    let nowhere = dir.join("none/record");
     refused(&nowhere, &path, "cannot write the slice record");
-    let script = r#"case " $* " in *--property=MemoryMax=*) exit 1;; esac; exit 0"#;
-    let (_failed_scope, path) = in_place_of("systemd-run", script);
-    refused(&file, &path, "the scope failed before the command started");
-    let left = SliceRecord::read(&file).unwrap();
-    assert_eq!(left.state(), SliceState::Empty);
+    // Launchers that pass the probe and then end before the scope has the reporter.
+    for end in ["exit 1", "kill -KILL $$"] {
+        let script = format!(r#"case " $* " in *--property=MemoryMax=*) {end};; esac; exit 0"#);
+        let (_failed_scope, path) = in_place_of("systemd-run", &script);
+        refused(&file, &path, "the scope failed before the command started");
+        let left = SliceRecord::read(&file).unwrap();
+        assert_eq!(left.state(), SliceState::Empty);
+        std::fs::remove_file(&file).unwrap();
+    }
 }
 
 /// A child with a session of its own, no descriptor and no environment outlives the command
@@ -3726,8 +3736,9 @@ fn a_hidden_child_of_a_killed_cap_is_found_and_ended_by_the_record() {
     if !records() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let (path, fifo) = (dir.path().join("record"), dir.path().join("fifo"));
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let (path, fifo) = (dir.join("record"), dir.join("fifo"));
     let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
     assert!(made.success());
     // The child waits in the open of a pipe that nobody writes. The command ends with its
@@ -3756,10 +3767,9 @@ fn a_hidden_child_of_a_killed_cap_is_found_and_ended_by_the_record() {
     std::io::Read::read_to_string(&mut stdout, &mut text).unwrap();
     let record = SliceRecord::read(&path).unwrap();
     assert_eq!(record.state(), SliceState::Populated);
-    let earlier = SliceRecord {
-        boot_id: "another".into(),
-        ..record.clone()
-    };
+    let mut earlier = serde_json::to_value(&record).unwrap();
+    earlier["boot_id"] = json!("another");
+    let earlier: SliceRecord = serde_json::from_value(earlier).unwrap();
     let wait = std::time::Duration::from_secs(60);
     assert_eq!(earlier.state(), SliceState::Empty);
     assert_eq!(earlier.end(wait), SliceState::Empty);
@@ -3783,8 +3793,9 @@ echo held
 read -r line
 next "$@""#;
     let (_held, path) = in_place_of("systemd-run", script);
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("record");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let file = dir.join("record");
     let mut run = outermost(cap(&["512M", "--slice-record"]))
         .arg(&file)
         .args(["--", "echo", "ran"])

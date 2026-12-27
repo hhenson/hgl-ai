@@ -261,15 +261,11 @@ fn run(args: Args) -> std::io::Result<i32> {
     if method == Method::Scope {
         hgl_ai_cap::set_scope_reporter(std::env::current_exe()?)?;
     }
-    hgl_ai_cap::run_command(
-        &spec,
-        method,
-        &cmd,
-        soft,
-        launch.as_ref(),
-        share.as_ref(),
-        args.slice_record.as_deref(),
-    )
+    let (launch, share) = (launch.as_ref(), share.as_ref());
+    match &args.slice_record {
+        Some(record) => hgl_ai_cap::run_recorded(&spec, method, &cmd, soft, launch, share, record),
+        None => hgl_ai_cap::run_command(&spec, method, &cmd, soft, launch, share),
+    }
 }
 
 #[derive(Parser)]

@@ -42,6 +42,9 @@ const SAMPLE: Duration = Duration::from_millis(500);
 /// How long the scope's reporter may outlive the KILL of its command, to write its report.
 const REPORT_GRACE: Duration = Duration::from_secs(2);
 const REPORT_ENV: &str = "HGL_AI_CAP_REPORT";
+/// Names the descriptor on which the reporter of a [`CapCommand::tied`] run says that it
+/// starts the command.
+const STARTED_ENV: &str = "HGL_AI_CAP_STARTED";
 /// Names the turn slice a nested cap puts its scope in ([`CapCommand::slice`]).
 pub const SLICE_ENV: &str = "HGL_AI_SLICE";
 /// Names the share of the host an admitted cap runs under, for the caps inside it
@@ -602,9 +605,12 @@ fn signal_group(cg: &Path, sig: libc::c_int) -> bool {
 /// KILL what is in the cgroup, and what it still starts, until none is left or `wait` is
 /// over.
 fn kill_group(cg: &Path, wait: Duration) {
-    let mut expired = after(wait);
-    while signal_group(cg, libc::SIGKILL) && !expired() {
-        std::thread::sleep(POLL);
+    let start = Instant::now();
+    while signal_group(cg, libc::SIGKILL) {
+        std::thread::sleep(POLL.min(wait.saturating_sub(start.elapsed())));
+        if start.elapsed() >= wait {
+            break;
+        }
     }
 }
 
@@ -681,12 +687,13 @@ pub fn scope_reporter(command: &[OsString]) -> i32 {
         return 125;
     };
     let _handlers = Forwarding::install();
-    if file.write_all(b"started\n").is_err() {
+    if file.write_all(b"started\n").is_err() || !say_started() {
         return 125;
     }
     let status = match Command::new(program)
         .args(args)
         .env_remove(REPORT_ENV)
+        .env_remove(STARTED_ENV)
         .status()
     {
         Ok(status) => status,
@@ -723,6 +730,25 @@ pub fn scope_reporter(command: &[OsString]) -> i32 {
     code
 }
 
+/// Tell cap on the pipe of [`STARTED_ENV`], if there is one, that the command starts now.
+/// The pipe is closed before that, so nothing the command does can change what was said.
+fn say_started() -> bool {
+    use std::io::Write as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    let Some(fd) = std::env::var_os(STARTED_ENV) else {
+        return true;
+    };
+    let fd = fd.to_str().and_then(|fd| fd.parse::<libc::c_int>().ok());
+    // SAFETY: F_GETFD only asks whether the descriptor is open.
+    let Some(fd) = fd.filter(|fd| *fd > 2 && unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0)
+    else {
+        return false;
+    };
+    // SAFETY: cap opened it for this process alone, and nothing else here uses it.
+    let mut pipe = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    pipe.write_all(b"started").is_ok()
+}
+
 /// A command prepared to run under a cap.
 ///
 /// The wrapped [`Command`]'s program, arguments, environment changes and
@@ -744,6 +770,7 @@ pub struct CapCommand {
     cap_slice: Option<(String, Duration)>,
     /// The kernel kills `systemd-run` if this process dies before the reporter is in the
     /// scope: a slice in a [`slice_record`] that is empty after cap's death stays empty.
+    /// The reporter says on a pipe that it starts the command ([`CapChild::begun`]).
     #[cfg(target_os = "linux")]
     tied: bool,
     /// The slice is the command's recorded container ([`container`]): `systemd-run`
@@ -994,9 +1021,15 @@ impl CapCommand {
             cmd.process_group(0);
         }
         #[cfg(target_os = "linux")]
-        if self.tied {
+        let begun = self.tied.then(io::pipe).transpose()?;
+        #[cfg(target_os = "linux")]
+        if let Some((_, pipe)) = &begun {
+            use std::os::fd::AsRawFd as _;
+            let pipe = pipe.as_raw_fd();
+            cmd.env(STARTED_ENV, pipe.to_string());
             let cap = std::process::id();
-            // SAFETY: prctl and getppid are async-signal-safe.
+            // SAFETY: prctl, getppid and fcntl are async-signal-safe. `begun` keeps the
+            // descriptor open until the child is spawned.
             unsafe {
                 cmd.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
@@ -1005,6 +1038,9 @@ impl CapCommand {
                     // It may have died before the call.
                     if std::os::unix::process::parent_id() != cap {
                         return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    if libc::fcntl(pipe, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
                     }
                     Ok(())
                 });
@@ -1043,6 +1079,10 @@ impl CapCommand {
             spec: self.spec,
             method: self.method,
             report,
+            #[cfg(target_os = "linux")]
+            begun: begun.map(|(said, _)| said),
+            #[cfg(not(target_os = "linux"))]
+            begun: None,
             started: Instant::now(),
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,
@@ -1100,6 +1140,8 @@ pub struct CapChild {
     spec: CapSpec,
     method: Method,
     report: Option<tempfile::NamedTempFile>,
+    /// Holds a word once the reporter of a [`CapCommand::tied`] run starts the command.
+    begun: Option<io::PipeReader>,
     started: Instant,
     stop: Arc<AtomicBool>,
     /// The turn slice this run made, stopped when it ends.
@@ -1820,12 +1862,19 @@ impl CapChild {
                 r.own_slice(&events, &local, scope_peak(cg));
             }
             let ended_by_cap = time_limit || stopped || forwarded;
-            outcome.started = running
-                || command_started(
-                    text.as_deref().ok(),
-                    file.as_file().metadata().is_ok_and(|m| m.nlink() > 0),
-                    status.signal().is_some() && !ended_by_cap,
-                );
+            outcome.started = match self.begun.take() {
+                // Said or not, whatever became of the report. A pipe that cannot be read
+                // proves nothing.
+                Some(pipe) => written(pipe).is_none_or(|said| !said.is_empty()),
+                None => {
+                    running
+                        || command_started(
+                            text.as_deref().ok(),
+                            file.as_file().metadata().is_ok_and(|m| m.nlink() > 0),
+                            status.signal().is_some() && !ended_by_cap,
+                        )
+                }
+            };
             outcome.peak_bytes = r.peak.or(peak);
             outcome.local_oom = r.local_oom;
             outcome.scope_kills_reported = r.local_kills_reported;
@@ -2494,7 +2543,7 @@ fn run_in(
 }
 
 /// Where a command runs: the share of the host its cap has, and the file that names its
-/// slice before it starts ([`run_command`]).
+/// slice before it starts ([`run_recorded`]).
 #[derive(Clone, Copy)]
 struct Place<'a> {
     share: Option<&'a Admitted>,
@@ -2503,8 +2552,7 @@ struct Place<'a> {
 
 /// A prepared command, possibly wrapped by a sandbox. Keep the launch alive
 /// through supervision, including a scope startup retry. `share` is what the host gave it,
-/// as for [`run_admitted`]. With `record` the command runs in a slice of this cap, named in
-/// that file before it starts (`slice_record`), or it does not run: an error says why.
+/// as for [`run_admitted`].
 pub fn run_command(
     spec: &CapSpec,
     method: Method,
@@ -2512,7 +2560,39 @@ pub fn run_command(
     soft: SoftLimits,
     sandbox: Option<&sandbox::Launch>,
     share: Option<&Admitted>,
-    record: Option<&Path>,
+) -> io::Result<i32> {
+    let place = Place {
+        share,
+        record: None,
+    };
+    run_alone(spec, method, base, soft, sandbox, place)
+}
+
+/// [`run_command`] in a slice of this cap, which the file `record` names before the command
+/// starts (`slice_record`). Without that it does not run, and an error says why.
+pub fn run_recorded(
+    spec: &CapSpec,
+    method: Method,
+    base: &Command,
+    soft: SoftLimits,
+    sandbox: Option<&sandbox::Launch>,
+    share: Option<&Admitted>,
+    record: &Path,
+) -> io::Result<i32> {
+    let place = Place {
+        share,
+        record: Some(record),
+    };
+    run_alone(spec, method, base, soft, sandbox, place)
+}
+
+fn run_alone(
+    spec: &CapSpec,
+    method: Method,
+    base: &Command,
+    soft: SoftLimits,
+    sandbox: Option<&sandbox::Launch>,
+    place: Place,
 ) -> io::Result<i32> {
     // Only the standalone command owns every child of this process.
     #[cfg(target_os = "linux")]
@@ -2521,7 +2601,6 @@ pub fn run_command(
         return Err(io::Error::last_os_error());
     }
     let subreaper = cfg!(target_os = "linux");
-    let place = Place { share, record };
     run_prepared(spec, method, base, soft, sandbox, place, subreaper)
 }
 

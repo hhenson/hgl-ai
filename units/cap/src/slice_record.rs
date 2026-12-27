@@ -5,25 +5,74 @@
 //! While cap itself runs, an empty slice may still get its command. Once cap is gone, a
 //! slice found empty stays empty.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::fd::AsRawFd as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use serde::{Deserialize, Serialize};
 
 const CGROUPS: &str = "/sys/fs/cgroup";
 
-/// The slice of one run.
+/// The slice of one run. Each value names the slice of a cap, however it was made: what is
+/// in there can be killed ([`SliceRecord::end`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Unchecked")]
 pub struct SliceRecord {
-    /// The name of the unit.
-    pub slice: String,
-    /// Its cgroup below `/sys/fs/cgroup`, with a leading slash as in `/proc/PID/cgroup`.
-    pub cgroup: String,
-    /// The boot it was made in: no slice outlives that.
-    pub boot_id: String,
+    slice: String,
+    cgroup: String,
+    boot_id: String,
+}
+
+/// A [`SliceRecord`] as a file has it.
+#[derive(Deserialize)]
+struct Unchecked {
+    slice: String,
+    cgroup: String,
+    boot_id: String,
+}
+
+impl TryFrom<Unchecked> for SliceRecord {
+    type Error = &'static str;
+
+    fn try_from(from: Unchecked) -> Result<Self, Self::Error> {
+        let Unchecked {
+            slice,
+            cgroup,
+            boot_id,
+        } = from;
+        if !names_a_cap(&slice, &cgroup) {
+            return Err("the record names no slice of a cap");
+        }
+        Ok(Self {
+            slice,
+            cgroup,
+            boot_id,
+        })
+    }
+}
+
+/// Whether `slice` is that of one cap, and `cgroup` its group.
+fn names_a_cap(slice: &str, cgroup: &str) -> bool {
+    let own_level = slice
+        .strip_suffix(".slice")
+        .and_then(|s| s.rsplit('-').next())
+        .is_some_and(|level| level.starts_with(&crate::cap_level("")));
+    let group = Path::new(cgroup);
+    own_level
+        && crate::valid_slice(slice)
+        && group.is_absolute()
+        && !group.components().any(|c| c == Component::ParentDir)
+        && group.file_name().is_some_and(|n| n == slice)
+}
+
+/// Open for reading, with no link anywhere in `path`.
+fn open(path: &Path, flags: OFlags) -> io::Result<File> {
+    let flags = flags | OFlags::RDONLY | OFlags::CLOEXEC;
+    let fd = openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+    Ok(fd.into())
 }
 
 /// What is in the slice of a [`SliceRecord`].
@@ -37,36 +86,32 @@ pub enum SliceState {
 }
 
 impl SliceRecord {
-    /// Read the file that `--slice-record` wrote. A link, and a record that names no slice
-    /// of a cap, are errors.
+    /// The name of the unit.
+    pub fn slice(&self) -> &str {
+        &self.slice
+    }
+
+    /// Its cgroup below `/sys/fs/cgroup`, with a leading slash as in `/proc/PID/cgroup`.
+    pub fn cgroup(&self) -> &str {
+        &self.cgroup
+    }
+
+    /// The boot it was made in: no slice outlives that.
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    /// Read the file that `--slice-record` wrote. A link anywhere in `path`, and a record
+    /// that names no slice of a cap, are errors.
     pub fn read(path: &Path) -> io::Result<SliceRecord> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
+        let file = open(path, OFlags::NONBLOCK)?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("the slice record is not a regular file"));
         }
-        let record: SliceRecord = serde_json::from_reader(io::Read::take(file, crate::SMALL_READ))?;
-        if !record.names_a_cap() {
-            return Err(io::Error::other("the record names no slice of a cap"));
-        }
-        Ok(record)
-    }
-
-    /// Whether this is the slice of one cap. [`SliceRecord::end`] kills all that is in it.
-    fn names_a_cap(&self) -> bool {
-        let own_level = self
-            .slice
-            .strip_suffix(".slice")
-            .and_then(|s| s.rsplit('-').next())
-            .is_some_and(|level| level.starts_with(&crate::cap_level("")));
-        let group = Path::new(&self.cgroup);
-        own_level
-            && crate::valid_slice(&self.slice)
-            && group.is_absolute()
-            && !group.components().any(|c| c == Component::ParentDir)
-            && group.file_name().is_some_and(|n| n == self.slice.as_str())
+        Ok(serde_json::from_reader(io::Read::take(
+            file,
+            crate::SMALL_READ,
+        ))?)
     }
 
     fn dir(&self, root: &Path) -> PathBuf {
@@ -112,22 +157,28 @@ impl SliceRecord {
         self.state()
     }
 
-    /// Whole or not at all, also after a crash. `path` itself is never opened: the rename
-    /// replaces a link, and does not follow it.
+    /// Whole or not at all, also after a crash. No link in the way to the directory is
+    /// followed. That one directory gets the new file, the rename and the sync, whatever
+    /// takes its name meanwhile. The rename replaces a link at `path` itself.
     fn write(&self, path: &Path) -> io::Result<()> {
-        let dir = match path.parent() {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("the path names no file"))?;
+        let parent = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
         };
+        let dir = open(parent, OFlags::DIRECTORY)?;
+        let held = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let mut file = tempfile::Builder::new()
             .prefix(".slice-record-")
-            .tempfile_in(dir)?;
+            .tempfile_in(&held)?;
         let mut text = serde_json::to_vec(self)?;
         text.push(b'\n');
         file.write_all(&text)?;
         file.as_file().sync_all()?;
-        file.persist(path).map_err(|e| e.error)?;
-        File::open(dir)?.sync_all()
+        file.persist(held.join(name)).map_err(|e| e.error)?;
+        dir.sync_all()
     }
 }
 
@@ -152,22 +203,16 @@ fn locate(name: &str) -> io::Result<SliceRecord> {
         .ok_or_else(|| io::Error::other("it has none"))?;
     let events = crate::group_events(&dir)?.ok_or_else(|| io::Error::other("it is not there"))?;
     crate::populated(&events)?;
-    let record = SliceRecord {
+    let cgroup = dir
+        .to_str()
+        .and_then(|d| d.strip_prefix(CGROUPS))
+        .ok_or_else(|| io::Error::other("its path is not below /sys/fs/cgroup"))?;
+    let made = Unchecked {
         slice: name.to_owned(),
-        cgroup: dir
-            .to_str()
-            .and_then(|d| d.strip_prefix(CGROUPS))
-            .ok_or_else(|| io::Error::other("its path is not below /sys/fs/cgroup"))?
-            .to_owned(),
+        cgroup: cgroup.to_owned(),
         boot_id: hgl_ai_kit::way::boot_id().ok_or_else(|| io::Error::other("no boot id"))?,
     };
-    if !record.names_a_cap() {
-        return Err(io::Error::other(format!(
-            "{} is no cap's",
-            record.cgroup.escape_debug()
-        )));
-    }
-    Ok(record)
+    SliceRecord::try_from(made).map_err(io::Error::other)
 }
 
 #[cfg(test)]
@@ -184,27 +229,46 @@ mod tests {
 
     #[test]
     fn a_record_replaces_a_link_and_is_not_read_through_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, other) = (dir.path().join("record"), dir.path().join("other"));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let (path, other) = (dir.join("record"), dir.join("other"));
         std::fs::write(&other, "kept").unwrap();
         std::os::unix::fs::symlink(&other, &path).unwrap();
         sample().write(&path).unwrap();
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "kept");
         assert_eq!(SliceRecord::read(&path).unwrap(), sample());
-        let link = dir.path().join("link");
+        let link = dir.join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(SliceRecord::read(&link).is_err());
         // One that cannot take its place leaves nothing behind.
-        let taken = dir.path().join("taken");
+        let taken = dir.join("taken");
         std::fs::create_dir(&taken).unwrap();
         assert!(sample().write(&taken).is_err());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn no_link_on_the_way_to_a_record_is_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let real = dir.join("real");
+        std::fs::create_dir_all(real.join("below")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("alias")).unwrap();
+        for (direct, linked) in [
+            ("real/record", "alias/record"),
+            ("real/below/record", "alias/below/record"),
+        ] {
+            let (direct, linked) = (dir.join(direct), dir.join(linked));
+            assert!(sample().write(&linked).is_err());
+            assert!(!direct.exists());
+            sample().write(&direct).unwrap();
+            assert!(SliceRecord::read(&linked).is_err());
+            assert_eq!(SliceRecord::read(&direct).unwrap(), sample());
+        }
     }
 
     #[test]
     fn a_record_of_anything_but_a_caps_slice_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("record");
         let group = sample().cgroup;
         let outside = format!("/..{group}");
         for (slice, cgroup) in [
@@ -215,14 +279,16 @@ mod tests {
             ("app-hgl_ai_cap_1_0_2.slice", outside.as_str()),
             ("app-hgl_ai_cap_1_0_2-x.slice", group.as_str()),
         ] {
-            let record = SliceRecord {
-                slice: slice.into(),
-                cgroup: cgroup.into(),
-                ..sample()
-            };
-            record.write(&path).unwrap();
-            assert!(SliceRecord::read(&path).is_err(), "{slice} {cgroup}");
+            // `read` parses the file in the same way.
+            let text = serde_json::json!({"slice": slice, "cgroup": cgroup, "boot_id": "this"});
+            let read = serde_json::from_value::<SliceRecord>(text);
+            assert!(read.is_err(), "{slice} {cgroup}");
         }
+        let own = serde_json::to_value(sample()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SliceRecord>(own).unwrap(),
+            sample()
+        );
     }
 
     #[test]

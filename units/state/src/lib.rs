@@ -373,7 +373,7 @@ fn valid_turn(b: &Value) -> bool {
     // A probe has no note or trigger and emits only its end.
     if notes.is_empty() {
         if b["phase"] == "started" {
-            return repeats_close(b);
+            return repeats_close(b) || starts_ready(b);
         }
         return b["note"].is_null()
             && rows(&b["trigger"]).is_empty()
@@ -400,6 +400,23 @@ fn repeats_close(b: &Value) -> bool {
         && b["note"].is_null()
         && rows(&b["trigger"]).is_empty()
         && b["override"].is_null()
+        && b["from_turn"].is_null()
+}
+
+// The start of the turn that a `ready` override asked for. The request is its
+// cause in place of a note. Only an implementor has one: it runs no model,
+// writes nothing and takes up no debt.
+fn starts_ready(b: &Value) -> bool {
+    b["phase"] == "started"
+        && rows(&b["notes"]).is_empty()
+        && b["override"].is_string()
+        && b["seat"]["kind"] == "worker"
+        && b["seat"]["role"] == "impl"
+        && b["role"] == "implementor"
+        && b["can_write"] == false
+        && b["family"].is_null()
+        && b["note"].is_null()
+        && rows(&b["trigger"]).is_empty()
         && b["from_turn"].is_null()
 }
 

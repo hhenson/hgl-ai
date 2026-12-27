@@ -58,7 +58,8 @@ v1 beside v2 until its last reader, installed or kept, has gone (hgl-ai#5003).
 before the command starts. Cap makes the slice, writes `PATH` and only then starts the
 command in it: `{"slice":NAME,"cgroup":PATH,"boot_id":ID}`, the cgroup as below
 `/sys/fs/cgroup`. The file is written whole or not at all, and replaces what `PATH` names,
-also a link. With the flag the command runs in that slice or not at all. If the slice
+also a link. A link in the directories before it is refused, so a caller resolves its path
+first. With the flag the command runs in that slice or not at all. If the slice
 cannot be made, its cgroup cannot be read, the record cannot be written or the scope fails
 first, cap ends with status 1 and an error line that says which and ends with
 `; the command did not run`. The flag does not go with `--dry-run`, and macOS refuses it.
