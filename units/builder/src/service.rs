@@ -1741,6 +1741,11 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
     }
     let id = field(r, "id")?;
     let mut body = r.clone();
+    if r["purpose"] == "ready"
+        && let Some(warnings) = asked_body(&r["asked"])["format_warnings"].as_str()
+    {
+        body["format_warnings"] = warnings.into();
+    }
     let about = change(r);
     for k in [
         "taking_tree",

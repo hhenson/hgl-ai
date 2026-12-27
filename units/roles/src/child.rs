@@ -41,6 +41,9 @@ impl Stop {
     pub fn set(&self, on: bool) {
         self.on.send_replace(on);
     }
+    pub(crate) fn stopped(&self) -> bool {
+        *self.on.borrow()
+    }
     pub(crate) async fn asked(&self) {
         let _ = self.on.subscribe().wait_for(|on| *on).await;
     }
@@ -52,7 +55,17 @@ pub async fn output(
     stop: &Stop,
     limit: Option<&Wait>,
 ) -> io::Result<Result<Output, String>> {
-    run(cmd, stop, limit, Child::wait_with_output).await
+    output_with_input(cmd, stop, limit, Stdio::null()).await
+}
+
+/// Capture a child that receives its input from an already prepared descriptor.
+pub async fn output_with_input(
+    cmd: &mut Command,
+    stop: &Stop,
+    limit: Option<&Wait>,
+    input: Stdio,
+) -> io::Result<Result<Output, String>> {
+    run(cmd, stop, limit, input, Child::wait_with_output).await
 }
 
 /// [`output`] with at most the first `most` bytes that the child prints. Then its output is
@@ -63,7 +76,10 @@ pub async fn first(
     limit: Option<&Wait>,
     most: u64,
 ) -> io::Result<Result<Output, String>> {
-    run(cmd, stop, limit, |child| start_of(child, most)).await
+    run(cmd, stop, limit, Stdio::null(), |child| {
+        start_of(child, most)
+    })
+    .await
 }
 
 async fn start_of(mut child: Child, most: u64) -> io::Result<Output> {
@@ -88,10 +104,14 @@ async fn run<F: Future<Output = io::Result<Output>>>(
     cmd: &mut Command,
     stop: &Stop,
     limit: Option<&Wait>,
+    input: Stdio,
     read: impl FnOnce(Child) -> F,
 ) -> io::Result<Result<Output, String>> {
+    if stop.stopped() {
+        return Ok(Err("stopped by a controller's end".into()));
+    }
     let child = cmd
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)

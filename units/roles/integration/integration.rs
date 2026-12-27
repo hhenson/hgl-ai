@@ -2092,7 +2092,14 @@ fn turn_end_formats_only_changed_source_and_keeps_a_file_rustfmt_refuses() {
         .run(&f.src, ["push", "origin", "HEAD:refs/heads/q12-fix"])
         .unwrap();
     fs::write(f.root.join("task-main"), start).unwrap();
-    fs::write(f.src.join("changed.rs"), unformatted).unwrap();
+    let mut formatted = (0..10)
+        .map(|n| format!("changed-{n}.rs"))
+        .collect::<Vec<_>>();
+    formatted.push(format!("{}.rs", "z".repeat(210)));
+    for path in &formatted {
+        fs::write(f.src.join(path), unformatted).unwrap();
+    }
+    fs::write(f.src.join("mode.rs"), "fn mode(){}\n").unwrap();
     fs::write(f.src.join("broken.rs"), "fn broken(\n").unwrap();
     script(
         &f.root.join("bin/rustup"),
@@ -2100,6 +2107,7 @@ fn turn_end_formats_only_changed_source_and_keeps_a_file_rustfmt_refuses() {
 [ "$*" = "run 1.100.99 rustfmt --edition 2024 --emit stdout" ]
 case "$(cat)" in
     'fn broken(') echo 'unclosed delimiter' >&2; exit 1 ;;
+    'fn mode(){}') chmod 600 mode.rs; printf 'fn mode() {}\n' ;;
     'fn example(){}') printf 'fn example() {}\n' ;;
     *) exit 1 ;;
 esac
@@ -2113,7 +2121,26 @@ esac
             .run(&f.forge, ["show", &format!("q12-fix:{path}")])
             .unwrap()
     };
-    assert_eq!(committed("changed.rs").trim(), "fn example() {}");
+    for path in &formatted {
+        assert_eq!(committed(path).trim(), "fn example() {}");
+    }
+    assert_eq!(committed("mode.rs").trim(), "fn mode(){}");
+    assert_eq!(
+        fs::metadata(f.src.join("mode.rs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let warnings = find(&result, "req.builder.run").unwrap()["body"]["format_warnings"]
+        .as_str()
+        .unwrap();
+    assert!(warnings.contains("unclosed delimiter"), "{warnings}");
+    assert!(
+        warnings.contains("rustfmt skipped mode.rs: file changed"),
+        "{warnings}"
+    );
     for path in untouched {
         assert_eq!(committed(path).trim(), unformatted.trim());
     }
@@ -2123,8 +2150,11 @@ esac
     next["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
     f.turn(&next);
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
-    assert!(
-        prompt.contains("The previous round end ran rustfmt on changed.rs."),
-        "{prompt}"
-    );
+    let notice = prompt
+        .lines()
+        .find(|line| line.starts_with("The previous round end ran rustfmt"))
+        .unwrap();
+    for path in &formatted {
+        assert!(notice.contains(path), "{notice}");
+    }
 }

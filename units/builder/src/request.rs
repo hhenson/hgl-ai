@@ -248,6 +248,7 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
             .all(|k| a["env"][k] == b["env"][k])
         && [
             "measurement",
+            "format_warnings",
             "id",
             "repo",
             "head",

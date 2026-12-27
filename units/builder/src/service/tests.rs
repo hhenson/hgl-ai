@@ -1556,6 +1556,20 @@ fn release_takes_each_local_unit_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ready_build_result_carries_turn_end_formatter_diagnostics() {
+    let (memory, h) = hub();
+    let mut build = record(FIRST, "fail");
+    let warnings = "rustfmt skipped broken.rs: unclosed delimiter";
+    build["purpose"] = "ready".into();
+    build["asked"] = json!({"request":{"env":{"id":"ask"},"body":{"format_warnings":warnings}}});
+    h.doc_create(&key(FIRST), build.clone()).await.unwrap();
+    publish(h.as_ref(), &build).await.unwrap();
+    let event = memory.stored()[0].decode().unwrap();
+    assert_eq!(event.body["format_warnings"], warnings);
+    assert_eq!(event.body["status"], "fail");
+}
+
+#[tokio::test(start_paused = true)]
 async fn publication_fills_missing_change_metadata_from_the_build() {
     for (purpose, asked, status) in [
         ("artifact", json!({"event":{"id":"landed"}}), "pass"),

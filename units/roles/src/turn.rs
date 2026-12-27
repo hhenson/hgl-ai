@@ -471,11 +471,20 @@ impl Checkout {
     }
     /// The request for the Ready `build` at `head`. The Ready comes in a later turn, which
     /// runs no model.
-    fn ask_build(&self, j: &Job, head: &str, build: Value, said: note_send::Said) -> Result<Value> {
+    fn ask_build(
+        &self,
+        j: &Job,
+        head: &str,
+        mut build: Value,
+        said: note_send::Said,
+    ) -> Result<Value> {
         self.journal(|rec| {
             rec.unsent = None;
             rec.ready = Some((head.to_owned(), said.text));
             rec.headline = Some((head.to_owned(), said.headline));
+            if let Some(errors) = rec.format_errors(head) {
+                build["format_warnings"] = json!(errors);
+            }
         })?;
         Ok(note_send::ready_build(j, head, build))
     }
@@ -1080,6 +1089,16 @@ async fn run_held(
     } else {
         // No run takes the lock that the round end waits for.
         drop(idle);
+    }
+    if run.prompt_delivered
+        && kept.formatted.is_some()
+        && let Err(e) = ck.journal(|rec| {
+            if rec.formatted == kept.formatted {
+                rec.formatted = None;
+            }
+        })
+    {
+        tracing::warn!("the next turn shows the formatter notice again: {e}");
     }
     // No early return from launch can bypass the writer's round end. It
     // commits only once every process of the run is gone (PROTO-28 step 3).

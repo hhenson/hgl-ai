@@ -117,8 +117,8 @@ pub fn build(c: Context<'_>) -> String {
     if let Some(reason) = c.held {
         let _ = writeln!(s, "The previous round end was held. {reason}");
     }
-    if let Some(line) = c.formatted {
-        let _ = writeln!(s, "{line}");
+    if let Some(paths) = c.formatted {
+        let _ = writeln!(s, "The previous round end ran rustfmt on {paths}.");
     }
     if let Some(merge) = c.merge {
         merging(&mut s, merge);

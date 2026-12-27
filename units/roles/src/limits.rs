@@ -79,6 +79,13 @@ pub const RELAY_ANSWER: Wait = Wait {
     least: 61,
     most: 600,
 };
+/// The longest a toolchain probe or a single Rust source formatting attempt may take.
+pub const FORMAT_ANSWER: Wait = Wait {
+    name: "format_answer",
+    default: 10,
+    least: 1,
+    most: 60,
+};
 /// For another git process in the checkout to end, before the commit of a round end is
 /// given up (hgl-ai#4242). 0 tries once.
 pub const CHECKOUT_GIT: Wait = Wait {
