@@ -527,7 +527,8 @@ pub fn import(
     check_dir(&login.join("sessions/.forgotten"))
         .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let mark = forgotten_mark(login, b);
-    let backup = clear_import_mark(&mark, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let backup =
+        clear_import_mark(&mark, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
     let installed = install_import(login, b, &tag, &text, &encoded, time);
     if let Some(backup) = backup
         && installed.is_err()
