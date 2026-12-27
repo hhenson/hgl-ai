@@ -860,3 +860,497 @@ async fn a_seat_document_with_a_refused_end_is_read() {
     let check = checks.iter().find(|c| c.name == "seat-documents").unwrap();
     assert_eq!(check.level, hgl_ai_kit::Level::Ok, "{}", check.detail);
 }
+
+use hgl_ai_coordinator::expected::Monitor;
+
+pub(super) fn work_events(p: &Player, kind: &str) -> Vec<Message> {
+    p.hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .filter(|m| {
+            m.env.kind == kind
+                && (kind == "evt.coordinator.alert" || m.body["rule"] == "recheck-queue")
+        })
+        .collect()
+}
+
+pub(super) async fn check_queue(monitor: &mut Monitor, ctx: &Ctx) {
+    monitor
+        .check(ctx.hub.as_ref(), &Default::default(), Default::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn resuming_offers_each_eligible_task_once_and_keeps_owner_questions() {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 0).await;
+    let answering = p.answer_requests(&unit).await;
+    super::question::ask(&p, "q-0123abcd", Some("hgl-ai#99")).await;
+    for (place, issue) in [(1, 66), (2, 77), (3, 88), (4, 99)] {
+        let next = label(&p, &m, place, ("hgl-ai", issue)).await;
+        assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    }
+    assert_eq!(waits_for(&p), ["hold", "hold", "hold", "owner"]);
+    let parks = p
+        .hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .filter(|m| m.body["paused"] == true)
+        .count();
+    assert_eq!(parks, 3);
+    let mut monitor = Monitor::default();
+    check_queue(&mut monitor, &ctx).await;
+    check_queue(&mut monitor, &ctx).await;
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts.len(), 2);
+    assert!(alerts.iter().any(|m| m.body["cause"] == "pause"));
+    assert!(alerts.iter().any(|m| m.body["cause"] == "owner_question"));
+    assert!(assigned(&p).is_empty());
+    // No rules event or scheduler tick. Lose ready between the wake and delivery.
+    roomy(&p, 4).await;
+    check_queue(&mut monitor, &ctx).await;
+    revise(&p, "state", "doc.state.task.hgl-ai.88", |row| {
+        row.as_object_mut().unwrap().remove("queue");
+    })
+    .await;
+    let wakes = work_events(&p, "evt.coordinator.decision");
+    assert_eq!(wakes.len(), 1);
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &wakes[0]).await, Handled::Done);
+    }
+    p.clock.advance(chrono::Duration::days(10));
+    check_queue(&mut Monitor::default(), &ctx).await;
+    for wake in work_events(&p, "evt.coordinator.decision") {
+        assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    }
+    assert_eq!(assigned(&p), [66, 77]);
+    assert_eq!(bind_requests(&p).len(), 2);
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts.len(), 3);
+    assert_eq!(alerts[2].body["cause"], "pause");
+    assert_eq!(alerts[2].body["state"], "recovered");
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+async fn current_rules_change(ctx: &Ctx, seq: u64) -> Message {
+    let doc = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    let mut rules = super::start_labels::rules_changed(seq);
+    rules.body["revision"] = json!(doc.revision.0);
+    rules
+}
+
+#[tokio::test]
+async fn replaying_a_resume_preserves_its_park_even_when_room_opens() {
+    replay_resume(false).await;
+}
+
+#[tokio::test]
+async fn replaying_a_rules_change_preserves_its_park_even_when_room_opens() {
+    replay_resume(true).await;
+}
+
+async fn replay_resume(by_rules: bool) {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 0).await;
+    let answering = p.answer_requests(&unit).await;
+    for (place, issue) in [(1, 66), (2, 77)] {
+        let next = label(&p, &m, place, ("hgl-ai", issue)).await;
+        assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    }
+    let mut monitor = Monitor::default();
+    check_queue(&mut monitor, &ctx).await;
+    roomy(&p, 1).await;
+    let wake = if by_rules {
+        let mut rules = current_rules_change(&ctx, 3).await;
+        inject(&p, &mut rules);
+        rules
+    } else {
+        check_queue(&mut monitor, &ctx).await;
+        work_events(&p, "evt.coordinator.decision").remove(0)
+    };
+    // The decision is published but its note is still due on this delivery.
+    let mut interrupted = dispatch();
+    interrupted.notes = Arc::new(CutDelivery);
+    let cut = interrupted.handle(&ctx, &wake).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    assert!(assigned(&p).is_empty());
+    assert_eq!(bind_requests(&p).len(), 1);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [66]);
+    assert_eq!(waits_for(&p), ["hold", "hold", "room"]);
+
+    // Lose the acknowledgement. The old wake has already decided both tasks.
+    roomy(&p, 2).await;
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [66]);
+    assert_eq!(bind_requests(&p).len(), 1);
+    assert_eq!(parked(&p), 3);
+
+    check_queue(&mut Monitor::default(), &ctx).await;
+    let mut wakes = work_events(&p, "evt.coordinator.decision");
+    assert_eq!(wakes.len(), if by_rules { 1 } else { 2 });
+    let next = wakes.pop().unwrap();
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(assigned(&p), [66, 77]);
+    assert_eq!(bind_requests(&p).len(), 2);
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
+#[tokio::test]
+async fn restart_and_progress_checks_do_not_repeat_an_unknown_bind() {
+    let (p, unit, ctx, m) = full().await;
+    roomy(&p, 3).await;
+    // A separate waiting task makes recovery run even with an unanswered bind.
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &end(&m, 9, true), "host-a").await,
+        Handled::Done
+    );
+    let before = bind_requests(&p).len();
+    assert_eq!(assigned(&p), [FIRST, 66]);
+    // Answer any unexpected request so the assertion reports the extra bind.
+    let answering = p.answer_requests(&unit).await;
+    roomy(&p, 1).await;
+    let waiting = label(&p, &m, 12, ("hgl-ai", 88)).await;
+    assert_eq!(dispatch().handle(&ctx, &waiting).await, Handled::Done);
+    for _ in 0..2 {
+        p.clock.advance(chrono::Duration::seconds(600));
+        check_queue(&mut Monitor::default(), &ctx).await;
+        for wake in work_events(&p, "evt.coordinator.decision") {
+            assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        }
+    }
+    assert_eq!(bind_requests(&p).len(), before);
+    assert!(answering.findings().is_empty());
+    assert!(!work_events(&p, "evt.coordinator.decision").is_empty());
+    assert_eq!(assigned(&p), [FIRST, 66]);
+}
+
+#[tokio::test]
+async fn one_capacity_alert_for_the_full_fleet_until_progress_reopens_it() {
+    let (mut p, unit, ctx, _) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut monitor = Monitor::default();
+    for _ in 0..2 {
+        check_queue(&mut monitor, &ctx).await;
+    }
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].body["cause"], "capacity");
+    assert!(alerts[0].body.get("repo").is_none());
+    let wakes = work_events(&p, "evt.coordinator.decision");
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(dispatch().handle(&ctx, &wakes[0]).await, Handled::Done);
+    roomy(&p, 3).await;
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        rules["expected_work"] = json!({"progress_seconds":7})
+    })
+    .await;
+    p.clock.advance(chrono::Duration::seconds(7));
+    check_queue(&mut monitor, &ctx).await;
+    let wakes = work_events(&p, "evt.coordinator.decision");
+    assert_eq!(wakes.len(), 2);
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &wakes[1]).await, Handled::Done);
+    }
+    check_queue(&mut monitor, &ctx).await;
+    assert_eq!(assigned(&p), [FIRST, 77, 66]);
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[1].body["state"], "recovered");
+    assert_eq!(alerts[1].body["opening"], alerts[0].env.id);
+    assert!(answering.findings().is_empty());
+    assert!(p.check_published(&unit).is_empty());
+}
+
+#[tokio::test]
+async fn recheck_restores_a_cut_state_wait_before_deferring_to_it() {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 0).await;
+    let answering = p.answer_requests(&unit).await;
+    let other = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    for event in [&m, &other] {
+        assert_eq!(dispatch().handle(&ctx, event).await, Handled::Done);
+    }
+    let doc = super::late_state::unwritten(&p, &m).await;
+    roomy(&p, 2).await;
+    check_queue(&mut Monitor::default(), &ctx).await;
+    let wake = work_events(&p, "evt.coordinator.decision").remove(0);
+    p.hub.cut("doc.coordinator.waits", 0);
+    let cut = dispatch().handle(&ctx, &wake).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    super::late_state::written(&p, doc).await;
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    }
+    assert_eq!(assigned(&p), [77]);
+    let caught = super::late_state::woken(&p, &ctx).await;
+    assert_eq!(dispatch().handle(&ctx, &caught).await, Handled::Done);
+    assert_eq!(assigned(&p), [77, FIRST]);
+    assert!(answering.findings().is_empty());
+}
+
+pub(crate) fn refused_offers(p: &Player) -> Vec<u64> {
+    p.hub
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .filter(|m| m.body["rule"] == "queue-bind-refused")
+        .map(|m| {
+            assert_eq!(m.body["state"], "not-acted");
+            assert_eq!(m.body["action"], "park");
+            m.body["trigger"].as_u64().unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn replay_a_refused_relabel_after_a_cut_before_publication() {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 0).await;
+    let first = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
+    assert_eq!(waits_for(&p), ["hold"]);
+    roomy(&p, 1).await;
+    let again = relabel(&p, &m, 3, 77, &["priority"]).await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    p.hub.cut("evt.coordinator.decision", 0);
+    let cut = dispatch().handle(&ctx, &again).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    assert!(refused_offers(&p).is_empty());
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &again).await, Handled::Done);
+        assert_eq!(refused_offers(&p), [3]);
+        assert_eq!(bind_requests(&p).len(), 1);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn recheck_and_rules_share_one_resume_even_on_a_refused_bind() {
+    for watch_first in [true, false] {
+        let (mut p, unit, ctx, m) = setup().await;
+        roomy(&p, 0).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        let mut monitor = Monitor::default();
+        check_queue(&mut monitor, &ctx).await;
+        roomy(&p, 1).await;
+        let mut rules = current_rules_change(&ctx, 2).await;
+        if !watch_first {
+            inject(&p, &mut rules);
+        }
+        check_queue(&mut monitor, &ctx).await;
+        let wake = work_events(&p, "evt.coordinator.decision").remove(0);
+        if watch_first {
+            inject(&p, &mut rules);
+        }
+        let pair = if watch_first {
+            [&wake, &rules]
+        } else {
+            [&rules, &wake]
+        };
+        p.fixtures = p
+            .fixtures
+            .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+        let answering = p.answer_requests(&unit).await;
+        for event in pair.into_iter().cycle().take(4) {
+            assert_eq!(dispatch().handle(&ctx, event).await, Handled::Done);
+            assert_eq!(bind_requests(&p).len(), 1, "watch first {watch_first}");
+        }
+        p.clock.advance(chrono::Duration::seconds(301));
+        check_queue(&mut monitor, &ctx).await;
+        assert!(
+            work_events(&p, "evt.coordinator.alert")
+                .iter()
+                .any(|m| m.body["cause"] == "progress" && m.body["state"] == "open")
+        );
+        let next = work_events(&p, "evt.coordinator.decision").remove(1);
+        assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+        assert_eq!(bind_requests(&p).len(), 2);
+        assert_eq!(refused_offers(&p), [pair[0].place.seq, next.place.seq]);
+        roomy(&p, 0).await;
+        check_queue(&mut monitor, &ctx).await;
+        let pause = work_events(&p, "evt.coordinator.decision").remove(2);
+        assert_eq!(dispatch().handle(&ctx, &pause).await, Handled::Done);
+        assert_eq!(waits_for(&p).iter().filter(|w| *w == "hold").count(), 2);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn recheck_registers_a_new_question_on_the_only_paused_task() {
+    enum Resume {
+        BeforeCheck,
+        BeforeAnswer,
+        AfterAnswer,
+    }
+    for resume in [
+        Resume::BeforeCheck,
+        Resume::BeforeAnswer,
+        Resume::AfterAnswer,
+    ] {
+        let (p, unit, ctx, m) = setup().await;
+        roomy(&p, 0).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        let mut monitor = Monitor::default();
+        check_queue(&mut monitor, &ctx).await;
+        let q = "q-0123abcd";
+        super::question::ask(&p, q, Some("hgl-ai#2385")).await;
+        if matches!(resume, Resume::BeforeCheck) {
+            roomy(&p, 1).await;
+            check_queue(&mut monitor, &ctx).await;
+        } else {
+            for _ in 0..5 {
+                p.clock.advance(chrono::Duration::seconds(60));
+                check_queue(&mut monitor, &ctx).await;
+            }
+        }
+        let wake = work_events(&p, "evt.coordinator.decision").remove(0);
+        let answering = p.answer_requests(&unit).await;
+        assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        assert!(bind_requests(&p).is_empty());
+        assert_eq!(waits_for(&p), ["hold", "owner"]);
+        if matches!(resume, Resume::BeforeAnswer) {
+            roomy(&p, 1).await;
+        }
+        super::question::answer(&p, q, "answered").await;
+        let over = super::question::over(&p, &ctx, 1).await;
+        assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+        if matches!(resume, Resume::AfterAnswer) {
+            assert_eq!(waits_for(&p), ["hold", "owner", "hold"]);
+            // Lose the ack for the answer. Only a fresh wake may use the new place.
+            roomy(&p, 1).await;
+            assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+            assert!(bind_requests(&p).is_empty());
+            assert_eq!(waits_for(&p), ["hold", "owner", "hold"]);
+            check_queue(&mut monitor, &ctx).await;
+            let next = work_events(&p, "evt.coordinator.decision").remove(1);
+            assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+        }
+        assert_eq!(assigned(&p), [FIRST]);
+        assert_eq!(bind_requests(&p).len(), 1);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn recheck_replaces_a_legacy_owner_park_during_pause() {
+    let (p, _, ctx, m) = setup().await;
+    roomy(&p, 0).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+        d["row"]["parked"] = json!("owner")
+    })
+    .await;
+    check_queue(&mut Monitor::default(), &ctx).await;
+    let wake = work_events(&p, "evt.coordinator.decision").remove(0);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    check_queue(&mut Monitor::default(), &ctx).await;
+    assert_eq!(work_events(&p, "evt.coordinator.decision").len(), 1);
+    assert_eq!(waits_for(&p), ["hold", "hold"]);
+    assert!(bind_requests(&p).is_empty());
+}
+
+#[tokio::test]
+async fn recheck_retires_capacity_when_start_labels_exclude_the_waiters() {
+    let (p, _, ctx, _) = full().await;
+    check_queue(&mut Monitor::default(), &ctx).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["start_labels"] = json!({"hgl-ai":["unit:none"]})
+    })
+    .await;
+    check_queue(&mut Monitor::default(), &ctx).await;
+    assert_eq!(work_events(&p, "evt.coordinator.decision").len(), 1);
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts[1].body["state"], "recovered");
+}
+
+#[tokio::test]
+async fn recheck_validates_a_preexisting_wake() {
+    let (_p, _, ctx, _) = full().await;
+    let revision = async |key| ctx.hub.doc_get(key).await.unwrap().unwrap().revision.0;
+    let slot = ctx.hub.clock().now().timestamp() / 300;
+    let id = format!(
+        "queue-{}-{}-{slot}",
+        revision("doc.rules.rules").await,
+        revision("doc.coordinator.pool").await
+    );
+    ctx.hub
+        .publish(Draft::new("evt.coordinator.decision", json!({})).id(id))
+        .await
+        .unwrap();
+    assert!(
+        Monitor::default()
+            .check(ctx.hub.as_ref(), &Default::default(), Default::default())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn recheck_ignores_a_followed_repository() {
+    let (p, _, ctx, _) = full().await;
+    let landing =
+        toml::from_str("[github.gate.hgl-ai]\nfollowed = true\n[landing]\noverriders = []")
+            .unwrap();
+    check_queue(&mut Monitor::new(&landing), &ctx).await;
+    assert!(work_events(&p, "evt.coordinator.alert").is_empty());
+    assert!(work_events(&p, "evt.coordinator.decision").is_empty());
+}
+
+#[tokio::test]
+async fn recheck_coalesces_wakes_queued_across_a_pause_until_progress() {
+    let (mut p, unit, ctx, _) = full().await;
+    let mut monitor = Monitor::default();
+    roomy(&p, 0).await;
+    check_queue(&mut monitor, &ctx).await;
+    p.clock.advance(chrono::Duration::seconds(301));
+    roomy(&p, 3).await;
+    check_queue(&mut monitor, &ctx).await;
+    let wakes = work_events(&p, "evt.coordinator.decision");
+    assert_eq!(wakes.len(), 2);
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let before = bind_requests(&p).len();
+    for wake in wakes {
+        assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        assert_eq!(bind_requests(&p).len(), before + 2);
+    }
+    p.clock.advance(chrono::Duration::seconds(300));
+    check_queue(&mut monitor, &ctx).await;
+    let next = work_events(&p, "evt.coordinator.decision").remove(2);
+    assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
+    assert_eq!(bind_requests(&p).len(), before + 4);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn recheck_retires_capacity_when_the_bridge_refuses_a_free_place() {
+    let (mut p, unit, ctx, _) = full().await;
+    check_queue(&mut Monitor::default(), &ctx).await;
+    roomy(&p, 3).await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let wake = work_events(&p, "evt.coordinator.decision").remove(0);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    check_queue(&mut Monitor::default(), &ctx).await;
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts[0].body["cause"], "capacity");
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.body["opening"] == alerts[0].env.id && a.body["state"] == "recovered")
+    );
+    assert!(answering.findings().is_empty());
+}

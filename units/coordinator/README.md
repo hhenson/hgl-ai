@@ -233,9 +233,9 @@ The `park` of a refusal states what the task waits for in `for` (#3886):
 | --- | --- |
 | `room` | `tasks_in_hand`, the repository cap or a limit of `accounts` is full |
 | `allowance` | usage holds the account: at the rules' figure, spent, reserved, or no reading that says |
-| `hold` | a dispatch hold, or a host whose bridge gives no answer to a bind |
+| `hold` | a dispatch hold, a host whose bridge gives no answer to a bind, or a fleet pause (`paused: true` when `tasks_in_hand` is zero) |
 | `family` | no account of a family that may review, whatever stands against one |
-| `owner` | something is wrong or missing, or no place ever comes free: a limit is 0, control seats hold all of it, or it is too small for the task's own author and reviews |
+| `owner` | something is wrong or missing, or no place ever comes free because a repository or account limit is zero, control seats hold all of it, or it is too small for the task's own author and reviews |
 
 One of several accounts is enough, so the first in this order counts. All that
 stands against one account must end, and the author and each review need a
@@ -379,6 +379,47 @@ The service in it is the release build. The tests are built in Cargo's test
 profile, as the gate builds them, so that v3's tester and the gate see the same
 failures (hgl-ai#3833).
 
+## Expected work and resuming dispatch
+
+`doc.rules.expected_work.jobs` lists one expectation per repository and
+schedule (#5874). Set `enabled` to false to suspend it. Each slot falls at
+`first_due` (UTC) plus a multiple of `every_seconds`. Allow `grace_seconds`
+for the tick and result. The coordinator watches the rules and checks on its
+own clock every `check_seconds` (default 60). Missing rules, repositories,
+seats and schedules appear in `doc.coordinator.work` and health.
+
+An automatic tick identifies the slot. Manual triggers do not count. Triage
+reports new issues at the start of the daily pass. A daily job names its
+reporting unit and gives the tick ID and count in `work-pass.v1`. Keep one
+key per tick so later results cannot erase an unseen failure. Triage records
+the size of its set of new issues before clearing it. An explicit zero
+counts. Older passes without a measurement cannot certify an empty pass.
+
+The coordinator retains automatic ticks by schedule and due time, and
+triage results by repository and originating event place. It checks missed
+slots in order after a restart. A late tick or result opens an alert even
+if the same check can report recovery. A tick whose pass has yet to start
+or finish stays under observation. A late result cannot close an alert
+for a newer slot. Changing grace keeps the checked slots. Resuming skips
+slots that fell during suspension. An unreadable result holds back only
+its own job. The last checked slots and pending alerts are saved together,
+in parts when necessary.
+Nightly tests show as switched off until the second step of #5874.
+
+At startup, on leaving a pause and every `progress_seconds` (default 300),
+the coordinator can ask the event consumer to reconsider waiting tasks.
+It reads the current queue, bindings, questions and holds through ordinary
+admission. No wait expires a question or authorizes repeating a bind.
+Existing retry timers (#3908) continue to own outstanding requests.
+If admission succeeds but the bridge definitely refuses the bind, a
+`queue-bind-refused` park names the automatic offer's trigger. This ends
+an earlier admission wait without assigning a worker. Operator steps and
+repeated requests leave that wait alone.
+
+`evt.coordinator.alert` opens once per cause and names the same opening on
+recovery. A pause affects the fleet. Capacity may affect the fleet or a
+repository. Only a current question has a question ID.
+
 ## Triage passes
 
 The coordinator starts each pass of the triage seat over the open issues of one
@@ -404,7 +445,7 @@ One pass of a repository runs at a time. It ends when a turn that names its note
 ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
 note that is moved still waits. Issues that are opened meanwhile count for the next
 pass, and if there are enough, the end of this one starts it. A tick meanwhile
-starts nothing and is not kept. A pass that failed is not tried again: the next
+starts no additional pass. The monitor still records the automatic tick. A pass that failed is not tried again: the next
 cause starts another.
 
 `doc.coordinator.triage.<repo>` holds the last pass and the issues that count. It is

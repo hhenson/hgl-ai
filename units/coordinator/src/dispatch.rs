@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod closing;
+pub mod expected;
 mod held;
 mod helper;
 mod landing;
@@ -189,6 +190,10 @@ struct Row {
     ended_asks: BTreeMap<String, BTreeSet<String>>,
     label_id: Option<String>,
     pending: Option<Step>,
+    // A replacement publishes under its new admission trigger. Remember
+    // the scoped deliveries it consumed, which have no decision of their own.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    replaced_offers: BTreeSet<u64>,
     deferred: Option<Waiting>,
     // Refused for want of room, held by `start_labels`, or of a repository
     // that is only followed. None has an event of its own that offers the task
@@ -209,6 +214,12 @@ struct Row {
     // What the last refusal on record says that the task waits for (#3886).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parked: Option<For>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repo_full: bool,
+    // Rules delivery and the independent wake can both see one resume.
+    // Save the revision and time with the reservation, before the bind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<expected::Offer>,
     // The last note that this unit sent to the implementor. Older rows go by
     // the decision that bound it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +300,10 @@ struct Unassigned {
     /// The bind was for an offer of room. It is not made again for the same
     /// event: only a later one tries the task again.
     offered: bool,
+    /// The automatic offer that passed admission. A retry can have a
+    /// different delivery place. Operator steps and repeats have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<u64>,
     /// The park is on record.
     told: bool,
     /// No bind: a reviewer was to be asked again.
@@ -297,6 +312,12 @@ struct Unassigned {
     /// No bind: the controller's one more turn did not go out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     turn: bool,
+}
+
+impl Step {
+    fn admission(&self) -> Option<u64> {
+        (self.asked.is_none() && self.resent.is_none()).then_some(self.trigger)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -336,12 +357,15 @@ impl Row {
             ended_asks: BTreeMap::new(),
             label_id: None,
             pending: None,
+            replaced_offers: BTreeSet::new(),
             deferred: None,
             wants_room: false,
             awaits: None,
             renewal: None,
             short: None,
             parked: None,
+            repo_full: false,
+            resume: None,
             last_note: None,
             stepped: None,
             refused_binds: BTreeMap::new(),
@@ -471,6 +495,10 @@ impl Row {
     /// The EVT place of the opening that began this lifetime. None in the first.
     fn life(&self) -> Option<u64> {
         Some(self.closing.started).filter(|at| *at > 0)
+    }
+
+    fn eligible(&self, rules: &Rules, followed: bool) -> bool {
+        self.wants_room && !followed && rules.starts(&self.task.repo, self.review.labels())
     }
 
     fn key(task: &Task) -> String {
@@ -1115,6 +1143,10 @@ impl Handling<'_> {
         let step = journal.row.pending.as_ref().context("missing step")?;
         let replay = step.delivery();
         let scope = step.scope.clone();
+        let mut admission = step.admission();
+        // Scoped wakes can be offered again on redelivery, even when the
+        // preceding refusal ("yet to clear", for example) had no park word.
+        let record_admission = scope.is_some() || journal.row.parked.is_some();
         // Both labels and turn ends can arrive while the delivery is
         // skipped. Recheck the queue through the newest such trigger.
         let labels = journal.row.work.labels_at;
@@ -1130,19 +1162,30 @@ impl Handling<'_> {
         {
             // The void is proven. Replace the old reservation and consume
             // the trigger together, before asking for a fresh bind.
+            if scope.is_some() && admission.is_some() {
+                journal.row.replaced_offers.insert(replay);
+            }
             Box::pin(self.admit(hub, journal, (trigger, false), held_class)).await?;
             outcome = if let Some(next) = &mut journal.row.pending {
                 next.replay = Some(replay);
                 // It is still for the room, if the first one was.
                 next.scope = scope;
+                admission = next.admission();
                 revision = journal.save(hub, Some(revision)).await?;
                 Box::pin(self.resolve(hub, journal, &mut revision, false)).await?
             } else {
                 Handled::Done
             };
         }
-        if let (Some(at), Handled::Refused(why)) = (offer, &outcome) {
-            journal.row.unassigned = Some(self.unassigned(at, why, true));
+        // Save the decision with the removal of the pending step. State
+        // also needs a direct refusal when it supersedes a queue park.
+        if let Handled::Refused(why) = &outcome
+            && let Some(at) = offer.or(admission.filter(|_| record_admission))
+        {
+            journal.row.unassigned = Some(Unassigned {
+                admission,
+                ..self.unassigned(at, why, offer.is_some())
+            });
         }
         revision = journal.save(hub, Some(revision)).await?;
         Ok((outcome, revision))
@@ -1160,9 +1203,12 @@ impl Handling<'_> {
         trigger: u64,
     ) -> Result<Option<(Handled, Revision)>> {
         match Box::pin(self.finish(hub, journal, revision, retry, offer)).await {
-            Ok(done) => {
+            Ok((outcome, mut rev)) => {
+                if offer.is_none() && matches!(outcome, Handled::Refused(_)) {
+                    rev = self.park(hub, journal, rev).await?;
+                }
                 self.bind_over(hub, &journal.row.task).await?;
-                Ok(Some(done))
+                Ok(Some((outcome, rev)))
             }
             Err(e) => {
                 let task = &journal.row.task;
@@ -1417,6 +1463,7 @@ impl Handling<'_> {
             at,
             why: crate::redact::single_line(why, self.tuning.get().escalation_bytes),
             offered,
+            admission: None,
             told: false,
             review: false,
             turn: false,
@@ -1433,7 +1480,7 @@ impl Handling<'_> {
         } else if owed.review {
             crate::wake::unasked(hub, &j.row.task, owed.at, &owed.why).await?;
         } else {
-            crate::wake::unassigned(hub, &j.row.task, owed.at, &owed.why).await?;
+            crate::wake::unassigned(hub, &j.row.task, owed.at, owed.admission, &owed.why).await?;
         }
         owed.told = true;
         j.save(hub, Some(rev)).await
@@ -1528,6 +1575,10 @@ impl Handling<'_> {
                             journal.row.refused_binds.insert(asked.request.clone(), why);
                         } else if step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
+                            // Admission succeeded. No earlier admission wait
+                            // describes the bridge's refusal to bind.
+                            journal.row.parked = None;
+                            journal.row.repo_full = false;
                         }
                         journal.row.pending = None;
                         return Ok(Handled::Refused(reason));
@@ -1539,6 +1590,8 @@ impl Handling<'_> {
             hub.publish(decision).await?;
         }
         journal.row.parked = step.choice.as_ref().err().and_then(Refusal::word);
+        journal.row.repo_full =
+            step.choice.as_ref().err().and_then(|r| r.cause) == Some(crate::Cause::RepoFull);
         if step.choice.is_ok() {
             // The note can outlive JetStream's duplicate window.
             let note = step.note();
@@ -1721,6 +1774,7 @@ impl Handling<'_> {
             }
             queued = Some(
                 doc["queue"].is_object()
+                    && doc["withdrawn"] != true
                     && doc.get("closed_at").is_none()
                     && doc.get("landed").is_none(),
             );
@@ -1808,6 +1862,17 @@ impl Handling<'_> {
     /// A bind that gets no answer leaves its task for later, and the others are
     /// still offered the room (#4239).
     async fn fill_room(&self, hub: &dyn Hub, trigger: u64, causes: bool) -> Result<()> {
+        self.offer_room(hub, trigger, causes, None).await
+    }
+
+    async fn offer_room(
+        &self,
+        hub: &dyn Hub,
+        trigger: u64,
+        causes: bool,
+        event: Option<&Message>,
+    ) -> Result<()> {
+        let recovery = event.is_some_and(|m| m.env.kind == "evt.coordinator.decision");
         let Some((mut all, mut revision)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
@@ -1818,7 +1883,7 @@ impl Handling<'_> {
         let stopped = all.iter().filter(|r| r.stopped() || resumes(r));
         let stopped = stopped.filter(|r| !held.contains(&r.task));
         let stopped: Vec<_> = stopped.map(|r| r.task.clone()).collect();
-        if !stopped.is_empty() {
+        if !recovery && !stopped.is_empty() {
             for task in &stopped {
                 Box::pin(self.route(hub, task, trigger)).await?;
             }
@@ -1833,7 +1898,8 @@ impl Handling<'_> {
             .filter(|r| served(r))
             .filter_map(|r| Some((r.task.clone(), r.stopped_for_usage()?.clone())));
         let kept: Vec<_> = kept.collect();
-        let rules = rules(hub).await?;
+        let doc = hub.doc_get(RULES).await?.context("no rules document")?;
+        let rules: Rules = serde_json::from_value(doc.value.clone())?;
         // What the tasks tried here wait for. It is the whole list, written
         // once at the end: every task that an allowance can help is tried,
         // unless N is full.
@@ -1859,9 +1925,7 @@ impl Handling<'_> {
                 None => {
                     let refused = r.unassigned.as_ref();
                     !refused.is_some_and(|u| u.offered && u.at >= trigger)
-                        && r.wants_room
-                        && served(r)
-                        && rules.starts(&r.task.repo, r.review.labels())
+                        && r.eligible(&rules, !served(r))
                 }
             })
             // An open step holds its place already. Finish it before the full
@@ -1887,14 +1951,78 @@ impl Handling<'_> {
             self.park(hub, &mut j, rev).await?;
         }
         for (.., task) in waiting {
+            // A due retry no longer appears in held(). Its bind still
+            // belongs to #3908 until the retry handler resolves it.
+            if recovery && again::lists(&BIND, hub, &task).await? {
+                continue;
+            }
             let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
             let mut rev = rev.context("missing task pool")?;
             let retry = j.row.pending.is_some();
+            if recovery
+                && j.row
+                    .pending
+                    .as_ref()
+                    .is_some_and(|step| step.delivery() != trigger)
+            {
+                // Another writer owns this bind. Only its own delivery or
+                // existing retry handler may resolve it.
+                continue;
+            }
             let mut at_limit = false;
             if !retry {
+                // An outstanding state wake, including a renewal recovered
+                // by journal load, owns its offer (#5819).
+                if recovery && j.row.awaits.is_some() {
+                    // The row and the watch list are two durable writes.
+                    crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
+                    continue;
+                }
+                if recovery && (!j.row.wants_room || j.row.begun() || j.row.work.ended) {
+                    continue;
+                }
+                if let (Some(event), Some(last)) = (event, &j.row.resume)
+                    && last.repeats(event, &doc)
+                {
+                    tried(&j.row);
+                    continue;
+                }
                 let class = j.row.work.class;
                 let before = j.row.short.is_some();
-                let in_hand = Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?;
+                let Some(in_hand) =
+                    Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?
+                else {
+                    tried(&j.row);
+                    continue;
+                };
+                if event.is_some()
+                    && j.row
+                        .pending
+                        .as_ref()
+                        .is_some_and(|step| step.choice.is_ok())
+                {
+                    // No reservation has escaped. Give a concurrent withdrawal
+                    // or rules edit a new reading on redelivery.
+                    let docs = self
+                        .reading
+                        .slots(hub, &mut Snapshot::default())
+                        .await?
+                        .of(&task);
+                    let [state] = docs.as_slice() else {
+                        bail!("ambiguous task revision")
+                    };
+                    ensure!(
+                        hub.doc_get(&state.name)
+                            .await?
+                            .is_some_and(|d| d.revision == state.revision)
+                            && hub
+                                .doc_get(RULES)
+                                .await?
+                                .is_some_and(|d| d.revision == doc.revision),
+                        "task or rules changed during admission"
+                    );
+                    j.row.resume = Some(expected::Offer::new(&doc, hub.clock().now()));
+                }
                 let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
                 at_limit =
                     refused.is_some() && rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit);
@@ -1903,12 +2031,15 @@ impl Handling<'_> {
                 let word = refused.and_then(|s| s.choice.as_ref().err()?.word());
                 let told = word == j.row.parked;
                 if let Some(step) = refused
-                    && ((j.row.closing.replayed != trigger && told)
-                        || hub.fetch(&step.id()).await?.is_some())
+                    && j.row.closing.replayed != trigger
+                    && told
                 {
                     // Its refusal is on record. Say nothing new, but keep what
                     // it waits for now.
-                    if before || j.row.short.is_some() {
+                    let repo_full = step.choice.as_ref().err().and_then(|r| r.cause)
+                        == Some(crate::Cause::RepoFull);
+                    if before || j.row.short.is_some() || j.row.repo_full != repo_full {
+                        j.row.repo_full = repo_full;
                         j.row.pending = None;
                         j.save(hub, Some(rev)).await?;
                     }
@@ -1953,14 +2084,49 @@ impl Handling<'_> {
         allowance::replace(hub, &short).await
     }
 
-    /// Pick a worker for the task, if it is due one. Gives the tasks in hand.
+    /// A park or a refused bind leaves the task waiting for a new offer.
+    /// The row keeps only the last refusal, so check both published IDs.
+    async fn offer_decided(hub: &dyn Hub, task: &Task, trigger: u64) -> Result<bool> {
+        for (id, rule) in [
+            (Step::offer_id(trigger, task), "queue-assign"),
+            crate::wake::refused_offer(task, trigger),
+        ] {
+            let Some(m) = hub.fetch(&id).await? else {
+                continue;
+            };
+            ensure!(
+                m.env.sender == hub.identity()
+                    && m.env.kind == "evt.coordinator.decision"
+                    && m.env.v == 2
+                    && m.env.about.as_ref().is_some_and(|a| {
+                        a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue)
+                    })
+                    && m.body["rule"] == rule
+                    && m.body["trigger"] == trigger,
+                "decision id already used"
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Pick a worker for the task, if it is due one. Gives the tasks in hand,
+    /// or None for an offer already decided on an earlier delivery.
     async fn admit(
         &self,
         hub: &dyn Hub,
         journal: &mut Journal,
         (trigger, freed): (u64, bool),
         previous_class: Option<Complexity>,
-    ) -> Result<usize> {
+    ) -> Result<Option<usize>> {
+        // Room offers, state wakes and cleared workers all use a scoped ID.
+        // Pending steps go straight to finish.
+        if freed
+            && (journal.row.replaced_offers.contains(&trigger)
+                || Self::offer_decided(hub, &journal.row.task, trigger).await?)
+        {
+            return Ok(None);
+        }
         loop {
             let mut snapshot = journal.taken(hub).await?;
             let unread = journal.unread(&snapshot);
@@ -1996,7 +2162,7 @@ impl Handling<'_> {
                     journal.reserve(&worker, &binding)?;
                 }
             }
-            return Ok(snapshot.in_hand().len());
+            return Ok(Some(snapshot.in_hand().len()));
         }
     }
 
@@ -2160,6 +2326,18 @@ impl Handling<'_> {
         if m.env.kind == "evt.bridge.turn" {
             allowance::ran_out(hub, &m.body).await?;
         }
+        if m.env.kind == "evt.coordinator.decision"
+            && m.env.sender == hub.identity()
+            && m.body["rule"] == expected::RECHECK
+            && m.body["state"] == "not-acted"
+            && m.body["action"] == "again"
+        {
+            Box::pin(self.offer_room(hub, m.place.seq, true, Some(m))).await?;
+            return Ok(Handled::Done);
+        }
+        if m.env.kind == "evt.scheduler.tick" {
+            expected::observe(hub, m).await?;
+        }
         Box::pin(self.triage(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
@@ -2249,7 +2427,7 @@ impl Handling<'_> {
                 .await?;
             // An end makes room, and so can other rules.
             if rules || landed || began {
-                Box::pin(self.fill_room(hub, m.place.seq, rules)).await?;
+                Box::pin(self.offer_room(hub, m.place.seq, rules, rules.then_some(m))).await?;
             }
             return Ok(result);
         }
@@ -2377,6 +2555,12 @@ impl Handling<'_> {
             .await
         };
         let (mut journal, mut revision) = load().await?;
+        // A cut after a direct refusal can leave only its publication owed.
+        if let Some(rev) = revision
+            && journal.row.unassigned.as_ref().is_some_and(|u| !u.told)
+        {
+            revision = Some(self.park(hub, &mut journal, rev).await?);
+        }
         if !replay && journal.row.closing.replay.is_some() {
             self.replay(hub, &task, trigger).await?;
             (journal, revision) = load().await?;
@@ -2482,7 +2666,7 @@ impl Handling<'_> {
         // under an old trigger if the rules have changed in the meantime.
         let mut changed = false;
         let mut woken = false;
-        let attempt = match fact {
+        let mut attempt = match fact {
             Fact::Seat(_) => {
                 self.judge_or_keep(hub, row, m).await?;
                 false
@@ -2725,7 +2909,9 @@ impl Handling<'_> {
             // The room is offered once, when all is folded.
             journal.row.wants_room = true;
         } else if attempt {
-            Box::pin(self.admit(hub, &mut journal, (trigger, woken), previous_class)).await?;
+            attempt = Box::pin(self.admit(hub, &mut journal, (trigger, woken), previous_class))
+                .await?
+                .is_some();
         }
         let row = &mut journal.row;
         if (changed || attempt) && !replay && !row.work.ended && row.review.active() {
@@ -2801,7 +2987,16 @@ impl Unit for Dispatch {
         let hub = ctx.hub.as_ref();
         let documents = Handling::new(self).seat_documents(hub).await;
         let not_run = crate::unrun::check(hub, rules.as_ref().ok(), &self.tuning.get()).await;
-        let triage = triage::check(hub, rules.as_ref().ok()).await;
+        let mut triage = triage::check(hub, rules.as_ref().ok()).await;
+        let expected = expected::health(hub, &mut triage)
+            .await
+            .unwrap_or_else(|_| {
+                Some(Check::warn(
+                    "expected-work",
+                    "unreadable work report",
+                    "check the rules and hub",
+                ))
+            });
         let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
@@ -2822,7 +3017,7 @@ impl Unit for Dispatch {
                 "check rules and coordinator settings",
             ),
         };
-        vec![
+        let mut checks = vec![
             check,
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
@@ -2836,7 +3031,10 @@ impl Unit for Dispatch {
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
             triage,
-        ]
+            Check::ok("nightly", "switched off"),
+        ];
+        checks.extend(expected);
+        checks
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
         self.tuning.refresh();
