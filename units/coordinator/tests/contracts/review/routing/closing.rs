@@ -443,9 +443,13 @@ async fn asked(p: &Player, n: usize) {
 
 /// Ask for a review whose bind gets no answer. Gives the request.
 async fn unanswered(p: &Player, ctx: &Ctx, m: &Message) -> Message {
+    unanswered_at(p, ctx, m, 1).await
+}
+
+async fn unanswered_at(p: &Player, ctx: &Ctx, m: &Message, n: usize) -> Message {
     let d = service();
     let (outcome, request) = tokio::join!(d.handle(ctx, m), async {
-        asked(p, 1).await;
+        asked(p, n).await;
         let request = all(p, "req.bridge.bind").pop().unwrap();
         p.clock.set(request.env.until.unwrap());
         request
@@ -622,9 +626,25 @@ async fn clear(p: &Player, seq: u64, worker: &Value) -> Message {
     m
 }
 
+async fn capacity(p: &Player, n: u64) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(n)
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
-    for cleared_first in [true, false] {
+    #[derive(PartialEq)]
+    enum Clear {
+        BeforeLabel,
+        AfterLabel,
+        CutNote,
+        Paused,
+    }
+    use Clear::*;
+    for order in [BeforeLabel, AfterLabel, CutNote, Paused] {
+        let cleared_first = order == BeforeLabel;
         let (p, unit, ctx, labelled) = setup().await;
         let answering = p.answer_requests(&unit).await;
         let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
@@ -646,8 +666,31 @@ async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
             play(&ctx, &rules).await;
             assert_eq!(binds().len(), 1);
             let cleared = clear(&p, 25, &impl_).await;
-            play(&ctx, &cleared).await;
-            play(&ctx, &cleared).await;
+            if order == Paused {
+                capacity(&p, 0).await;
+                play(&ctx, &cleared).await;
+                let park = decisions(&p, "park").pop().unwrap();
+                assert_eq!(park.body["trigger"], 25);
+                assert_eq!(park.body["paused"], true);
+                // Lose the ack. Only a new trigger may take the place.
+                capacity(&p, 1).await;
+                play(&ctx, &cleared).await;
+                assert_eq!(binds().len(), 1);
+                let resume = event("rules/evt.rules.changed.v1.examples/ok/set", 26);
+                play(&ctx, &resume).await;
+            } else {
+                if order == CutNote {
+                    // A published assignment still owes its note after a cut.
+                    let mut interrupted = service();
+                    interrupted.notes = Arc::new(CutDelivery);
+                    let cut = interrupted.handle(&ctx, &cleared).await;
+                    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+                    assert_eq!(binds().len(), 2);
+                    assert_eq!(all(&p, "note.assign").len(), 1);
+                }
+                play(&ctx, &cleared).await;
+                play(&ctx, &cleared).await;
+            }
         }
         play(&ctx, &again).await;
         assert_eq!(binds().len(), 2, "{cleared_first}");
@@ -659,6 +702,107 @@ async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
         assert_eq!(all(&p, "note.assign").len(), 2, "{cleared_first}");
         assert!(answering.findings().is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_cleared_worker_is_not_bound_twice_when_reporting_a_refusal_is_cut() {
+    for paused in [true, false] {
+        for replay_first in [true, false] {
+            refused_clear(paused, Retry::Room { replay_first }).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_relabelled_replacement_consumes_the_cleared_delivery() {
+    refused_clear(false, Retry::Relabel).await;
+}
+
+enum Retry {
+    Room { replay_first: bool },
+    Relabel,
+}
+
+async fn refused_clear(paused: bool, retry: Retry) {
+    use crate::room::refused_offers;
+
+    let (mut p, unit, ctx, labelled) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let (worker, at) = taken_back(&p, &ctx, &labelled).await;
+    play(&ctx, &at(22, "issue-opened")).await;
+    let label = at(23, "labelled");
+    let next = at(26, "labelled");
+    drop(at);
+    fold(&p, &label).await;
+    let cleared = if paused {
+        // The document is ahead of the cleared event when the label parks.
+        let cleared = clear(&p, 25, &worker).await;
+        capacity(&p, 0).await;
+        play(&ctx, &label).await;
+        assert_eq!(decisions(&p, "park").pop().unwrap().body["paused"], true);
+        capacity(&p, 1).await;
+        cleared
+    } else {
+        play(&ctx, &label).await;
+        assert!(wait(&p).contains("yet to clear"));
+        clear(&p, 25, &worker).await
+    };
+    assert!(answering.findings().is_empty());
+    drop(answering);
+
+    if matches!(retry, Retry::Relabel) {
+        let request = unanswered_at(&p, &ctx, &cleared, 2).await;
+        assert_eq!(request.body["number"], 2);
+        fold(&p, &next).await;
+        play(&ctx, &next).await;
+        let doc = format!("doc.bridge.seat.{}", key(&worker));
+        revise(&p, "bridge.host-b", &doc, |d| d["voided"] = json!([2])).await;
+    }
+
+    let refused = Reply::refused("tree in use");
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+    let answering = p.answer_requests(&unit).await;
+    let binds = || all(&p, "req.bridge.bind").len();
+    p.hub.cut("evt.coordinator.decision", 0);
+    let cut = service().handle(&ctx, &cleared).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    assert!(refused_offers(&p).is_empty());
+    let Retry::Room { replay_first } = retry else {
+        let numbers = || {
+            all(&p, "req.bridge.bind")
+                .into_iter()
+                .map(|m| m.body["number"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(), [1, 2, 2, 3]);
+        for event in [&cleared, &next, &cleared] {
+            let outcome = service().handle(&ctx, event).await;
+            assert_eq!(numbers(), [1, 2, 2, 3], "{outcome:?}");
+            assert_eq!(outcome, Handled::Done);
+            assert_eq!(refused_offers(&p), [26]);
+        }
+        assert!(answering.findings().is_empty());
+        return;
+    };
+    assert_eq!(binds(), 2);
+    if replay_first {
+        for _ in 0..2 {
+            play(&ctx, &cleared).await;
+            assert_eq!(binds(), 2);
+            assert_eq!(refused_offers(&p), [25]);
+        }
+    }
+
+    let room = event("rules/evt.rules.changed.v1.examples/ok/set", 26);
+    play(&ctx, &room).await;
+    assert_eq!(binds(), 3);
+    assert_eq!(refused_offers(&p), [25, 26]);
+    // The row now remembers 26. The published decision still covers 25.
+    play(&ctx, &cleared).await;
+    play(&ctx, &room).await;
+    assert_eq!(binds(), 3);
+    assert_eq!(refused_offers(&p), [25, 26]);
+    assert!(answering.findings().is_empty());
 }
 
 /// The document shows the worker cleared until the bridge has written the
@@ -673,13 +817,7 @@ async fn an_unanswered_bind_of_a_task_opened_again_is_asked_again() {
     let again = at(23, "labelled");
     fold(&p, &again).await;
     drop(answering);
-    let d = service();
-    let (outcome, ()) = tokio::join!(d.handle(&ctx, &again), async {
-        asked(&p, 2).await;
-        let request = all(&p, "req.bridge.bind").pop().unwrap();
-        p.clock.set(request.env.until.unwrap());
-    });
-    assert_eq!(outcome, Handled::Done);
+    unanswered_at(&p, &ctx, &again, 2).await;
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &again).await;
     let binds = all(&p, "req.bridge.bind");
@@ -776,10 +914,7 @@ async fn an_operators_step_binds_the_cleared_worker_of_a_task_opened_again() {
     let (p, unit, ctx, labelled) = setup().await;
     let answering = p.answer_requests(&unit).await;
     let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
-    revise(&p, "rules", "doc.rules.rules", |r| {
-        r["tasks_in_hand"] = json!(0)
-    })
-    .await;
+    capacity(&p, 0).await;
     play(&ctx, &at(22, "issue-opened")).await;
     let again = at(23, "labelled");
     fold(&p, &again).await;

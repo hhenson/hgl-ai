@@ -1484,7 +1484,7 @@ impl Journal {
             gates: part(value, "gates")?.unwrap_or_default(),
             train: part(value, "train")?.unwrap_or_default(),
             // Damage can drop the mark alone. The gate still owns its place.
-            train_place: value["train_place"] == true || train_gate.is_some(),
+            train_place: part(value, "train_place")?.unwrap_or(false) || train_gate.is_some(),
             train_gate,
             train_jobs,
             train_answers,

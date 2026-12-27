@@ -511,7 +511,7 @@ such copy.
 | `doc.lander.place` | from the dispatch document in the same way. An ask from the same place that meets it first deletes it |
 | `doc.lander.newest.<repo>.<pr>` | from the dispatch document in the same way. An ask for that pull request that meets it first deletes it: the forge's head still decides what lands |
 | `doc.lander.trains` | from the dispatch documents: each with `train_place`, or with a gate in `train_gate` or `train_sent`, has its place. One that cannot be read and names none of these may hide a place: the health check `landing` names it, and no train is admitted or gives up its place until it reads again. Individual landings go on |
-| `doc.lander.dispatch.<repo>` of a followed repository, where only a part of its train reads | the train alone, from `train_gate`, `train_jobs` and `train_sent`, so that it drains and gives up its place. Copies that contradict each other and any other damage stay as they are. On a served repository `queue-renew` does this |
+| `doc.lander.dispatch.<repo>` of a followed repository, where only a part of its train reads | the train alone, from `train_gate`, `train_jobs` and `train_sent`, so that it drains and gives up its place. A `train_place` that cannot be read counts as set. Copies that contradict each other and any other damage stay as they are. On a served repository `queue-renew` does this |
 | `doc.lander.fence.<repo>.<pr>.<task>.<head>` | from the dispatch document in the same way. An ask of the coordinator that meets it first is refused, and the head counts as dropped at that time. A landing, also one that `queue-renew` states, ends it |
 
 The evidence head:

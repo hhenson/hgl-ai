@@ -274,17 +274,18 @@ async fn damaged_roster_does_not_stop_single_landings() -> Result<()> {
 
 #[tokio::test]
 async fn following_after_restart_releases_only_after_the_gate_finishes() -> Result<()> {
-    // The journal is whole, lacks the mark of its reservation, or has only the saved send.
-    for only_sent in [None, Some(false), Some(true)] {
+    let losses = [Loss::Mark, Loss::MarkDamaged, Loss::AllButSent];
+    for loss in std::iter::once(None).chain(losses.map(Some)) {
         let (run, _) = repository(&["src/a"], 1).await?;
         enable(&run, 16, 4)?;
         idle(&run).await;
         let tip = saved_tip(&run).await?;
         let mut unread = None;
-        if let Some(only_sent) = only_sent {
-            let lose = |raw: &mut Value| lose_place(raw, only_sent);
+        if let Some(loss) = loss {
+            let lose = |raw: &mut Value| lose_place(raw, loss);
             let (_, old) = super::super::super::queue_renew::edit(&run.fleet, lose).await?;
-            unread = only_sent.then_some(old);
+            // Without the mark alone it still reads.
+            unread = (loss != Loss::Mark).then_some(old);
         }
         super::super::super::follow::settings(&run.fleet, "followed=true")?;
         let run = run.restarted().await?;
@@ -316,7 +317,7 @@ async fn a_renewed_queue_keeps_the_place_of_a_gate_left_in_the_saved_send() -> R
     enable(&run, 16, 4)?;
     idle(&run).await;
     let tip = saved_tip(&run).await?;
-    let (at, _) = edit(&run.fleet, |raw| lose_place(raw, true)).await?;
+    let (at, _) = edit(&run.fleet, |raw| lose_place(raw, Loss::AllButSent)).await?;
     enable(&run, 0, 4)?;
     let run = run.restarted().await?;
     done(renewal(&run.fleet, at).await?);
@@ -337,15 +338,27 @@ async fn a_renewed_queue_keeps_the_place_of_a_gate_left_in_the_saved_send() -> R
     Ok(())
 }
 
-/// Drop the mark of the reservation, and also all of the train but the saved send.
-fn lose_place(raw: &mut Value, only_sent: bool) {
+/// What the journal lost of its reservation.
+#[derive(Clone, Copy, PartialEq)]
+enum Loss {
+    Mark,
+    MarkDamaged,
+    /// All of the train but the saved send.
+    AllButSent,
+}
+
+fn lose_place(raw: &mut Value, loss: Loss) {
     let raw = raw.as_object_mut().unwrap();
     assert_eq!(raw.remove("train_place"), Some(json!(true)));
-    if only_sent {
-        for key in ["train_gate", "train_jobs", "train_answers"] {
-            raw.remove(key);
+    match loss {
+        Loss::Mark => {}
+        Loss::MarkDamaged => _ = raw.insert("train_place".into(), json!("damaged")),
+        Loss::AllButSent => {
+            for key in ["train_gate", "train_jobs", "train_answers"] {
+                raw.remove(key);
+            }
+            assert!(raw["train_sent"]["train_gate"].is_object());
         }
-        assert!(raw["train_sent"]["train_gate"].is_object());
     }
 }
 

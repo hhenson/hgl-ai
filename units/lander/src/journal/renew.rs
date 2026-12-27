@@ -1417,7 +1417,14 @@ impl Sorter<'_> {
             }
         };
         // A gate owns its place in the roster, whichever copy it came from.
-        kept.train_place = raw["train_place"] == true || kept.train_gate.is_some();
+        kept.train_place = match part(raw, "train_place") {
+            Ok(mark) => mark.unwrap_or(false) || kept.train_gate.is_some(),
+            // It is only ever saved as set. A release of a place that is not there does no harm.
+            Err(e) => {
+                dropped.push(format!("train_place: {e:#}. It counts as set"));
+                true
+            }
+        };
         match part::<crate::plan::Asked>(raw, "train_answers") {
             Ok(Some(mut replies)) => {
                 let original = replies.len();

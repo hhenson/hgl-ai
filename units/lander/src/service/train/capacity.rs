@@ -212,15 +212,51 @@ mod tests {
         Ok(())
     }
 
+    /// The journal of `c`, whole but for the mark of its reservation.
+    async fn damaged_mark() -> Result<Value> {
+        let own: Arc<dyn Hub> = Arc::new(MemoryHub::scripted().0.connect("lander"));
+        let mut c = Journal::acquire(own.clone(), "c", "one", seconds(60)).await?;
+        c.set_train_place(true).await?;
+        let mut raw = own.doc_get("doc.lander.dispatch.c").await?.unwrap().value;
+        raw.as_object_mut().unwrap().remove("_lease");
+        assert_eq!(raw["train_place"], true);
+        raw["train_place"] = json!("damaged");
+        Ok(raw)
+    }
+
     /// Journals that do not read and do not say whether they have a reservation. Without its
     /// lease the second is like an empty one.
-    fn unreadable() -> [Value; 2] {
-        [json!({"train_sent":"damaged"}), json!({"_lease":"damaged"})]
+    async fn unreadable() -> Result<[Value; 3]> {
+        Ok([
+            json!({"train_sent":"damaged"}),
+            json!({"_lease":"damaged"}),
+            damaged_mark().await?,
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_followed_repository_gives_up_a_place_whose_mark_is_damaged() -> Result<()> {
+        let (hub, _) = MemoryHub::scripted();
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let h = own.as_ref();
+        let ttl = seconds(60);
+        h.doc_create("doc.lander.dispatch.c", damaged_mark().await?)
+            .await?;
+        h.doc_create(KEY, json!(["c"])).await?;
+        assert!(Journal::needs_drain(h, "c").await?);
+        let mended = Mended::default();
+        Journal::mend_train(own.clone(), "c", "one", ttl, &mended).await?;
+        assert_eq!(mended.lines().len(), 1);
+        let mut c = Journal::acquire(own.clone(), "c", "one", ttl).await?;
+        release(h, &mut c, "c").await?;
+        assert_eq!(h.doc_get(KEY).await?.unwrap().value, json!([]));
+        assert!(!Journal::needs_drain(h, "c").await?);
+        Ok(())
     }
 
     #[tokio::test]
     async fn a_journal_that_may_hide_a_reservation_holds_the_rebuild() -> Result<()> {
-        for lost in unreadable() {
+        for lost in unreadable().await? {
             let (hub, _) = MemoryHub::scripted();
             let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
             let h = own.as_ref();
@@ -279,7 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_roster_keeps_the_place_of_a_journal_that_does_not_read() -> Result<()> {
-        for lost in unreadable() {
+        for lost in unreadable().await? {
             let (hub, _) = MemoryHub::scripted();
             let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
             let h = own.as_ref();

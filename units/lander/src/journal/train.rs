@@ -228,24 +228,30 @@ fn reserved(repo: &str, doc: Doc) -> Result<bool> {
     Ok(false)
 }
 
-/// The dispatch document with both copies of the train as [repair_ownership] has them.
+/// The dispatch document with its place marked, and with both copies of the train as
+/// [repair_ownership] has them where they do not agree.
 fn with_ownership(repo: &str, raw: &Value) -> Result<Value> {
-    let (gate, jobs) = repair_ownership(raw)?;
+    ensure!(raw.is_object(), "the dispatch state is no object");
     let mut new = raw.clone();
     new["train_place"] = json!(true);
-    new["train_gate"] = json!(gate);
-    new["train_jobs"] = json!(jobs);
-    new["train_sent"] = json!({"train_gate":gate, "train_jobs":jobs});
+    if ownership(raw).is_err() {
+        let (gate, jobs) = repair_ownership(raw)?;
+        new["train_gate"] = json!(gate);
+        new["train_jobs"] = json!(jobs);
+        new["train_sent"] = json!({"train_gate":gate, "train_jobs":jobs});
+    }
     Journal::restore(repo, &new)?;
     Ok(new)
 }
 
 impl Journal {
-    /// Following a repository must not create a dispatch journal.
+    /// Following a repository must not create a dispatch journal. A mark that does not read
+    /// was set once.
     pub(crate) async fn needs_drain(hub: &dyn Hub, repo: &str) -> Result<bool> {
         let name = format!("{DISPATCH}{}", queue::token(repo)?);
         let doc = hub.doc_get(&name).await?;
-        Ok(doc.is_some_and(|d| reserves(&d.value)))
+        Ok(doc
+            .is_some_and(|d| reserves(&d.value) || part::<bool>(&d.value, "train_place").is_err()))
     }
 
     /// Restore a train that only a part of the dispatch document still has. A followed

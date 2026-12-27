@@ -916,7 +916,9 @@ impl Pool<'_> {
         let mut admission = None;
         if start {
             admission = self.check_admission(&w.task, &active).err();
-            if let Some(why) = admission.take_if(|why| why.cause.is_none()) {
+            if let Some(why) =
+                admission.take_if(|why| why.cause.is_none() || why.cause == Some(Cause::Pause))
+            {
                 return Err(why);
             }
         }

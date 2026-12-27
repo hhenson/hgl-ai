@@ -345,6 +345,15 @@ impl LandingSettings {
         self.github.gate.get(repo).is_some_and(|gate| gate.followed)
     }
 
+    pub(crate) fn followed_repos(&self) -> BTreeSet<String> {
+        self.github
+            .gate
+            .keys()
+            .filter(|repo| self.followed(repo))
+            .cloned()
+            .collect()
+    }
+
     /// Each repository of the settings, and whether it is followed.
     pub(crate) fn shown(&self) -> String {
         let each = self.github.gate.iter().map(|(repo, gate)| {
