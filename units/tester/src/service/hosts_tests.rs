@@ -735,27 +735,82 @@ async fn closure_finds_a_recovered_run_before_its_create_reply_arrives() -> Resu
         result = &mut restore => panic!("create was not held: {result:?}"),
         row = writes.next() => assert_eq!(row.unwrap()?.value["status"], "queued"),
     }
+    let ended = close_pending_run(&two, w, &cut, &t).await?;
+    reply.send(()).unwrap();
+    assert_eq!(restore.await?, Some(()));
+    check_closed_run(w, h.as_ref(), ended).await
+}
+
+async fn close_pending_run(
+    two: &Two,
+    w: &Worker,
+    cut: &crate::cut::Cut,
+    t: &Value,
+) -> Result<Value> {
     assert!(w.intake.try_lock().is_ok());
     let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
     close["env"]["about"] = t.clone();
     close["body"]["action"] = "closed".into();
     cut.exhaust_next_listing(PREFIX);
-    w.handle(cut.as_ref(), &message(&close)).await?;
-    let ended = get(h.as_ref(), OLD).await?.value;
+    w.handle(cut, &message(&close)).await?;
+    let ended = get(cut, OLD).await?.value;
     assert_eq!(ended["status"], "not-run");
     assert_eq!(ended["closed"], true);
     assert_eq!(ended["gone"], true);
+    closing::open_again(cut, t, 2).await?;
+    Ok(ended)
+}
 
-    closing::open_again(h.as_ref(), &t, 2).await?;
-    reply.send(()).unwrap();
-    assert_eq!(restore.await?, Some(()));
+async fn check_closed_run(w: &Worker, h: &dyn Hub, ended: Value) -> Result<()> {
     assert!(w.at_work().is_empty());
-    assert_eq!(get(h.as_ref(), OLD).await?.value, ended);
+    assert_eq!(get(h, OLD).await?.value, ended);
     let intake = w.intake.lock().await;
     assert!(intake.creating.is_empty());
     assert!(intake.by_task.as_ref().unwrap().is_empty());
     drop(intake);
     w.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn closure_finds_a_transfer_before_its_reply_even_if_the_watch_stops() -> Result<()> {
+    for (before_write, lost) in [(true, false), (false, false), (false, true)] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+        let w = &tester.jobs;
+        let mut run = interrupted(&two, &h);
+        run["about"] = json!({"repo":"hgl-ai","issue":12});
+        let t = task(&run).unwrap();
+        let name = key(OLD);
+        h.doc_create(&name, run).await?;
+        two.p.clock.advance(chrono::Duration::seconds(300));
+        let write = before_write.then(|| two.p.hub.gate(&format!("put:{name}")));
+        let reply = two.p.hub.gate(&format!("wrote:{name}"));
+        w.start(h.clone()).await?;
+        w.finish_discovery().await;
+        let cut = crate::cut::Cut::new(h.clone());
+        let close = close_pending_run(&two, w, &cut, &t);
+        tokio::pin!(close);
+        if let Some(write) = write {
+            write.reached().await;
+            // The old owner's row is visible but cannot settle the transfer.
+            assert!(futures::poll!(&mut close).is_pending());
+            write.open();
+        }
+        reply.reached().await;
+        assert_eq!(get(h.as_ref(), OLD).await?.value["host"], "test-a");
+        let queue = w.queues.get(OLD.into());
+        if lost {
+            let watch = w.rescue.lock().unwrap().take().unwrap();
+            watch.abort();
+            assert!(watch.await.unwrap_err().is_cancelled());
+        }
+        let ended = close.await?;
+        reply.open();
+        // The writer releases this permit only after it handles the reply.
+        drop(queue.acquire().await?);
+        check_closed_run(w, h.as_ref(), ended).await?;
+    }
     Ok(())
 }
 
@@ -1273,7 +1328,8 @@ async fn one_rescuer_wins_and_a_late_result_cannot_follow_the_run_back_home() {
     let (c, second) = two.tester("test-c", linux(), &peers);
     let (b, former) = two.tester("test-b", linux(), &[("test-c", linux())]);
     let name = key(OLD);
-    let r = interrupted(&two, &b);
+    let mut r = interrupted(&two, &b);
+    r["about"] = json!({"repo":"hgl-ai","issue":12});
     let mut pass: Summary = serde_json::from_value(r.clone()).unwrap();
     pass.status = BuildStatus::Pass;
     let old_dir = former.jobs.lane.take(&r).unwrap();
@@ -1283,10 +1339,12 @@ async fn one_rescuer_wins_and_a_late_result_cannot_follow_the_run_back_home() {
     let write = two.p.hub.gate(&format!("put:{name}"));
     let (lost, ()) = tokio::join!(first.jobs.rescue_one(a.as_ref(), &name), async {
         write.reached().await;
+        assert!(!first.jobs.intake.lock().await.creating.is_empty());
         second.jobs.rescue_one(c.as_ref(), &name).await.unwrap();
         write.open();
     });
     lost.unwrap();
+    assert!(first.jobs.intake.lock().await.creating.is_empty());
     let won = get(b.as_ref(), OLD).await.unwrap();
     assert_eq!(won.value["host"], "test-c");
     assert_eq!(won.value["claims"][0]["revision"], json!(rev));

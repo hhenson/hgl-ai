@@ -40,7 +40,7 @@ pub(super) async fn opened_since(h: &dyn Hub, t: &Value, place: u64) -> Result<b
 
 impl Worker {
     /// Hold intake from the last check of this task through the closure write.
-    /// An in-flight create is resolved by the visible row or by the end of
+    /// A create or transfer is resolved by a new revision or by the end of
     /// its writer. Neither wait may block intake for unrelated tasks.
     pub(super) async fn intake_for_close(
         &self,
@@ -49,7 +49,7 @@ impl Worker {
         place: u64,
     ) -> Result<Option<tokio::sync::MutexGuard<'_, Intake>>> {
         let name = t.to_string();
-        let mut checked = BTreeSet::new();
+        let mut checked = BTreeMap::new();
         let mut lock = self.intake.lock().await;
         loop {
             // Check again after every wait. A later assignment takes priority.
@@ -68,9 +68,13 @@ impl Worker {
             let Some(ids) = lock.creating.get(&name) else {
                 return Ok(Some(lock));
             };
-            let Some(id) = ids.difference(&checked).next().cloned() else {
+            let Some((id, &previous)) = ids
+                .iter()
+                .find(|&(id, rev)| checked.get(id) != Some(rev))
+            else {
                 return Ok(Some(lock));
             };
+            let id = id.clone();
             drop(lock);
             let doc = key(&id);
             let queue = self.queues.get(id.clone());
@@ -82,17 +86,19 @@ impl Worker {
                     let permit = permit?;
                     (h.doc_get(&doc).await?, Some(permit))
                 }
-                visible = visible_run(h, &doc) => (Some(visible?), None),
+                visible = visible_after(h, &doc, previous) => (Some(visible?), None),
             };
             lock = self.intake.lock().await;
+            // Another writer can have registered a different revision while
+            // intake was free. Resolve that write separately.
+            if lock.creating.get(&name).and_then(|ids| ids.get(&id)) != Some(&previous) {
+                continue;
+            }
             if let Some(row) = row {
-                if let Some(ids) = lock.creating.get(&name)
-                    && ids.contains(&id)
-                    && task(&row.value).as_ref() == Some(t)
-                {
+                if task(&row.value).as_ref() == Some(t) {
                     self.track_output(&mut lock, &row.value);
                 }
-                checked.insert(id);
+                checked.insert(id, previous);
             } else {
                 lock.finish_create(&name, &id);
             }

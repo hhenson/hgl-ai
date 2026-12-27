@@ -187,8 +187,14 @@ async fn advance(
 }
 
 async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
+    visible_after(h, name, None).await
+}
+
+// A transfer starts with a visible row. Only a later revision can settle it.
+async fn visible_after(h: &dyn Hub, name: &str, previous: Option<Revision>) -> Result<Doc> {
+    let visible = |doc: &Doc| !doc.is_deleted() && Some(doc.revision) > previous;
     // A renewal can use a committed row even at the pull consumer limit.
-    if let Some(doc) = h.doc_get(name).await? {
+    if let Some(doc) = h.doc_get(name).await?.filter(visible) {
         return Ok(doc);
     }
     // Watch setup can spend seconds waiting for a consumer slot. Keep
@@ -197,12 +203,14 @@ async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
         let rows = h.doc_watch(name).await;
         // A concurrent create can be skipped during setup or land just
         // before setup fails. Only the row proves the writer's result.
-        if let Ok(Some(doc)) = h.doc_get(name).await {
+        if let Ok(Some(doc)) = h.doc_get(name).await
+            && visible(&doc)
+        {
             return Some(doc);
         }
         if let Ok(mut rows) = rows {
             while let Some(Ok(doc)) = rows.next().await {
-                if !doc.is_deleted() {
+                if visible(&doc) {
                     return Some(doc);
                 }
             }
@@ -217,8 +225,7 @@ async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
         std::future::pending(),
         || async {
             match h.doc_get(name).await {
-                Ok(None) => Ok(None),
-                Ok(Some(doc)) => Ok(Some(Ok(doc))),
+                Ok(doc) => Ok(doc.filter(visible).map(Ok)),
                 Err(e @ HubError::Unreachable { .. }) => Err(e.into()),
                 Err(e) => Ok(Some(Err(e.into()))),
             }
@@ -548,9 +555,9 @@ struct Intake {
     // A replacement owns its id from the leader write through creation,
     // including any interval where the write's outcome is unknown.
     reserved: BTreeSet<String>,
-    // Registered before the create. A hub can expose the row before the
-    // writer gets its reply, or lose that reply altogether.
-    creating: HashMap<String, BTreeSet<String>>,
+    // Task and run ID to the revision before a transfer, or None for a create.
+    // The hub can expose a write before its reply, or lose the reply altogether.
+    creating: HashMap<String, BTreeMap<String, Option<Revision>>>,
     // Only local runs with output still to retire. None until startup.
     by_task: Option<HashMap<String, BTreeSet<String>>>,
     // Recovery can queue a gate retry after the single history read.
@@ -566,19 +573,15 @@ impl Intake {
         }
     }
 
-    fn remove(index: &mut HashMap<String, BTreeSet<String>>, name: &str, id: &str) -> bool {
-        let Some(ids) = index.get_mut(name) else {
+    fn finish_create(&mut self, name: &str, id: &str) -> bool {
+        let Some(ids) = self.creating.get_mut(name) else {
             return false;
         };
-        let present = ids.remove(id);
+        let present = ids.remove(id).is_some();
         if ids.is_empty() {
-            index.remove(name);
+            self.creating.remove(name);
         }
         present
-    }
-
-    fn finish_create(&mut self, name: &str, id: &str) -> bool {
-        Self::remove(&mut self.creating, name, id)
     }
 
     fn remember(&mut self, r: &Value) {
@@ -591,8 +594,13 @@ impl Intake {
     }
 
     fn forget(&mut self, task: &str, id: &str) {
-        if let Some(index) = &mut self.by_task {
-            Self::remove(index, task, id);
+        if let Some(index) = &mut self.by_task
+            && let Some(ids) = index.get_mut(task)
+        {
+            ids.remove(id);
+            if ids.is_empty() {
+                index.remove(task);
+            }
         }
     }
 }
@@ -1035,7 +1043,7 @@ impl Worker {
                 !intake.reserved.contains(id) || plan::is_replacement(r),
                 "replacement id reserved"
             );
-            self.begin_create(&mut intake, id, r)
+            self.begin_write(&mut intake, id, r, None)
         };
         let old;
         let saved = match h.doc_create(&key(id), r.clone()).await {
@@ -1069,14 +1077,20 @@ impl Worker {
 
     // The caller holds the per-ID permit through registration. Leave the
     // entry for closure to reconcile if the outcome of the write is unknown.
-    fn begin_create(&self, intake: &mut Intake, id: &str, r: &Value) -> Option<String> {
+    fn begin_write(
+        &self,
+        intake: &mut Intake,
+        id: &str,
+        r: &Value,
+        previous: Option<Revision>,
+    ) -> Option<String> {
         let name = task(r).filter(|_| self.owns(r))?.to_string();
         let ids = intake.creating.entry(name.clone()).or_default();
-        ids.insert(id.into());
+        ids.insert(id.into(), previous);
         Some(name)
     }
 
-    // Call only after creation or a verified replay. Closure may already
+    // Call only after a committed write or a verified replay. Closure may already
     // have taken responsibility for the row before the reply arrived.
     fn register_create(
         &self,

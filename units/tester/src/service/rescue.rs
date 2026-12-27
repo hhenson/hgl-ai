@@ -145,6 +145,16 @@ impl Worker {
     }
 
     pub(super) async fn rescue_one(&self, h: &dyn Hub, name: &str) -> Result<()> {
+        // Serialize the read, possible transfer and registration with other
+        // writers of this run. A busy ID stays on the watch for another pass.
+        let _permit = if let Some(id) = name.strip_prefix(PREFIX) {
+            let Ok(permit) = self.queues.get(id.into()).try_acquire_owned() else {
+                return Ok(());
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let Some(d) = h.doc_get(name).await? else {
             return Ok(());
         };
@@ -204,24 +214,40 @@ impl Worker {
                     next.as_object_mut().unwrap().remove(k);
                 }
             }
+            let writing = if night {
+                None
+            } else {
+                let mut intake = self.intake.lock().await;
+                self.begin_write(&mut intake, &id, &next, Some(d.revision))
+            };
             match h.doc_update(name, next.clone(), d.revision).await {
-                Ok(_) => self.resume_claim(&id, &next, night).await,
-                Err(HubError::Conflict { .. }) => {}
+                Ok(_) => self.resume_claim(&id, &next, night, writing).await,
+                Err(HubError::Conflict { .. }) => {
+                    if let Some(task) = writing {
+                        self.intake.lock().await.finish_create(&task, &id);
+                    }
+                }
+                // An uncertain write stays indexed until closure or readback.
                 Err(e) => return Err(e.into()),
             }
         } else if Self::resumable(&d.value) {
             // Also covers a successful update whose reply was lost.
-            self.resume_claim(&id, &d.value, night).await;
+            self.resume_claim(&id, &d.value, night, None).await;
         }
         Ok(())
     }
 
-    async fn resume_claim(&self, id: &str, row: &Value, night: bool) {
+    async fn resume_claim(&self, id: &str, row: &Value, night: bool, writing: Option<String>) {
         if night {
             self.queue_night(id.into());
         } else if row["status"] == "queued" {
             let mut intake = self.intake.lock().await;
-            self.register(&mut intake, id, row);
+            if writing.is_none()
+                && let Some(t) = task(row)
+            {
+                intake.finish_create(&t.to_string(), id);
+            }
+            self.register_create(&mut intake, writing, id, row);
         }
     }
 }
