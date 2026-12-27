@@ -3591,6 +3591,246 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
     assert!(first.wait().unwrap().success());
 }
 
+/// Whether a run gets a slice to record here.
+#[cfg(target_os = "linux")]
+fn records() -> bool {
+    if confined() {
+        return false;
+    }
+    let scope = method() == "scope";
+    if !scope {
+        eprintln!("skipped: systemd-run --user --scope is not available here");
+    }
+    scope
+}
+
+/// A directory with an executable `name` of this shell script, and a `PATH` that finds it
+/// first. In it `next` becomes the real one.
+#[cfg(target_os = "linux")]
+fn in_place_of(name: &str, script: &str) -> (tempfile::TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(name);
+    let next = format!("next() {{ PATH=${{PATH#*:}}; exec {name} \"$@\"; }}");
+    std::fs::write(&file, format!("#!/bin/sh\n{next}\n{script}\n")).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", dir.path().display());
+    (dir, path)
+}
+
+/// Stop the slice of a cap that was killed: nobody else does.
+#[cfg(target_os = "linux")]
+fn stop_slice(record: &hgl_ai_cap::slice_record::SliceRecord) {
+    let mut cmd = Command::new("systemctl");
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|d| d.is_empty()) {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+    }
+    let _ = cmd.args(["--user", "stop", &record.slice]).output();
+}
+
+/// The command finds the record of the slice it is in, with a share of the host and without.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_command_reads_the_record_of_its_own_slice() {
+    use hgl_ai_cap::slice_record::{SliceRecord, SliceState};
+    if !records() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for pooled in [false, true] {
+        let path = dir.path().join(format!("record-{pooled}"));
+        let file = path.to_str().unwrap();
+        let script = r#"cat "$1" && cat /proc/self/cgroup"#;
+        let args = [
+            "512M",
+            "--slice-record",
+            file,
+            "--",
+            "sh",
+            "-c",
+            script,
+            "sh",
+            file,
+        ];
+        let mut cmd = outermost(cap(&args));
+        if pooled {
+            cmd.env(hgl_ai_cap::POOLED_ENV, "1");
+        }
+        let out = cmd.output().unwrap();
+        let run = check(&args, &out);
+        assert_eq!(run["exit"], 0, "{run}");
+        assert_eq!(run["result"]["method"], "scope", "{run}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let (first, groups) = text.split_once('\n').unwrap();
+        let seen: Value = serde_json::from_str(first).unwrap();
+        let record = SliceRecord::read(&path).unwrap();
+        assert_eq!(
+            seen,
+            json!({"slice": record.slice, "cgroup": record.cgroup, "boot_id": record.boot_id})
+        );
+        assert_eq!(Some(&record.boot_id), hgl_ai_kit::way::boot_id().as_ref());
+        let own = groups.lines().find_map(|l| l.strip_prefix("0::")).unwrap();
+        assert!(own.starts_with(&format!("{}/", record.cgroup)), "{text}");
+        assert_eq!(record.state(), SliceState::Empty);
+    }
+}
+
+/// Each way to fail before the command starts ends cap, which says which one it was.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_run_without_its_recorded_slice_starts_nothing() {
+    use hgl_ai_cap::slice_record::{SliceRecord, SliceState};
+    let refused = |file: &Path, path: &str, why: &str| {
+        let file = file.to_str().unwrap();
+        let args = ["512M", "--slice-record", file, "--", "echo", "ran"];
+        let out = cap(&args).env("PATH", path).output().unwrap();
+        let run = check(&args, &out);
+        assert_eq!(run["exit"], 1, "{run}");
+        assert!(out.stdout.is_empty(), "{why}: {run}");
+        let error = run["error"].as_str().unwrap();
+        assert!(error.contains(why), "{why}: {run}");
+        assert!(error.ends_with("; the command did not run"), "{run}");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("record");
+    let (_no_scope, path) = in_place_of("systemd-run", "exit 1");
+    refused(&file, &path, "starts no scope here");
+    if !records() {
+        return;
+    }
+    let (_no_slice, path) = in_place_of("busctl", "exit 1");
+    refused(&file, &path, "could not make a slice");
+    let script = r#"case " $* " in *ControlGroup*) exit 1;; esac; next "$@""#;
+    let (_no_group, path) = in_place_of("systemctl", script);
+    refused(&file, &path, "cannot read the cgroup of the slice");
+    assert!(!file.exists());
+    let path = std::env::var("PATH").unwrap();
+    let nowhere = dir.path().join("none/record");
+    refused(&nowhere, &path, "cannot write the slice record");
+    let script = r#"case " $* " in *--property=MemoryMax=*) exit 1;; esac; exit 0"#;
+    let (_failed_scope, path) = in_place_of("systemd-run", script);
+    refused(&file, &path, "the scope failed before the command started");
+    let left = SliceRecord::read(&file).unwrap();
+    assert_eq!(left.state(), SliceState::Empty);
+}
+
+/// A child with a session of its own, no descriptor and no environment outlives the command
+/// and its killed cap. The record still finds it, and ends it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_hidden_child_of_a_killed_cap_is_found_and_ended_by_the_record() {
+    use hgl_ai_cap::slice_record::{SliceRecord, SliceState};
+    if !records() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (path, fifo) = (dir.path().join("record"), dir.path().join("fifo"));
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    // The child waits in the open of a pipe that nobody writes. The command ends with its
+    // input.
+    let script = r#"setsid env -i /bin/sh -c 'exec <&- >&- 2>&-; read -r x <"$1"' sh "$1" &
+        echo ready
+        read -r line"#;
+    let mut run = outermost(cap(&["512M", "--slice-record"]))
+        .arg(&path)
+        .args(["--", "sh", "-c", script, "sh"])
+        .arg(&fifo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(run.stdout.take().unwrap());
+    let mut text = String::new();
+    stdout.read_line(&mut text).unwrap();
+    assert_eq!(text, "ready\n");
+    let input = run.stdin.take();
+    run.kill().unwrap();
+    run.wait().unwrap();
+    drop(input);
+    // Its end: the command and its reporter have exited, and the child has closed its copy.
+    std::io::Read::read_to_string(&mut stdout, &mut text).unwrap();
+    let record = SliceRecord::read(&path).unwrap();
+    assert_eq!(record.state(), SliceState::Populated);
+    let earlier = SliceRecord {
+        boot_id: "another".into(),
+        ..record.clone()
+    };
+    let wait = std::time::Duration::from_secs(60);
+    assert_eq!(earlier.state(), SliceState::Empty);
+    assert_eq!(earlier.end(wait), SliceState::Empty);
+    assert_eq!(record.state(), SliceState::Populated, "it was signalled");
+    assert_eq!(record.end(wait), SliceState::Empty);
+    assert_eq!(record.state(), SliceState::Empty);
+    stop_slice(&record);
+}
+
+/// Where cap is killed after the record and before the scope, the command never starts: a
+/// slice found empty then stays so.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cap_killed_before_its_scope_starts_no_command_later() {
+    use hgl_ai_cap::slice_record::{SliceRecord, SliceState};
+    if !records() {
+        return;
+    }
+    let script = r#"case " $* " in *--property=MemoryMax=*) ;; *) exit 0;; esac
+echo held
+read -r line
+next "$@""#;
+    let (_held, path) = in_place_of("systemd-run", script);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("record");
+    let mut run = outermost(cap(&["512M", "--slice-record"]))
+        .arg(&file)
+        .args(["--", "echo", "ran"])
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(run.stdout.take().unwrap());
+    let mut text = String::new();
+    stdout.read_line(&mut text).unwrap();
+    assert_eq!(text, "held\n");
+    let input = run.stdin.take();
+    run.kill().unwrap();
+    run.wait().unwrap();
+    // One that still lived would go on now.
+    drop(input);
+    std::io::Read::read_to_string(&mut stdout, &mut text).unwrap();
+    assert_eq!(text, "held\n");
+    let record = SliceRecord::read(&file).unwrap();
+    assert_eq!(record.state(), SliceState::Empty);
+    stop_slice(&record);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_slice_record_is_refused_on_macos() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("record");
+    let args = [
+        "512M",
+        "--slice-record",
+        file.to_str().unwrap(),
+        "--",
+        "echo",
+        "ran",
+    ];
+    let out = cap(&args).output().unwrap();
+    let run = check(&args, &out);
+    assert_eq!(run["exit"], 1, "{run}");
+    assert!(out.stdout.is_empty() && !file.exists(), "{run}");
+    let error = run["error"].as_str().unwrap();
+    assert!(error.contains("--slice-record needs Linux"), "{run}");
+}
+
 /// A cap inside a sandboxed run has no bus. It takes the other method and does not fail.
 #[test]
 #[cfg(target_os = "linux")]

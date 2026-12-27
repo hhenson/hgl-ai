@@ -93,6 +93,10 @@ pub struct Args {
     /// other profiles have them. Alone it selects the seat sandbox, on both systems.
     #[arg(long)]
     terminal: bool,
+    /// Name the run's slice in this file before the command starts, as JSON. The command
+    /// then runs in that slice or not at all. Linux only.
+    #[arg(long, value_name = "PATH", conflicts_with = "dry_run")]
+    slice_record: Option<PathBuf>,
     /// Validate flags, limits, admission, and sandbox plan without running the command.
     #[arg(long)]
     dry_run: bool,
@@ -162,6 +166,11 @@ fn admit(bytes: u64) -> std::io::Result<Admission> {
 }
 
 fn run(args: Args) -> std::io::Result<i32> {
+    if cfg!(not(target_os = "linux")) && args.slice_record.is_some() {
+        return Err(std::io::Error::other(
+            "--slice-record needs Linux: this system has no slices; the command did not run",
+        ));
+    }
     let spec = CapSpec {
         mem_bytes: args.size,
         time: args.time,
@@ -252,7 +261,15 @@ fn run(args: Args) -> std::io::Result<i32> {
     if method == Method::Scope {
         hgl_ai_cap::set_scope_reporter(std::env::current_exe()?)?;
     }
-    hgl_ai_cap::run_command(&spec, method, &cmd, soft, launch.as_ref(), share.as_ref())
+    hgl_ai_cap::run_command(
+        &spec,
+        method,
+        &cmd,
+        soft,
+        launch.as_ref(),
+        share.as_ref(),
+        args.slice_record.as_deref(),
+    )
 }
 
 #[derive(Parser)]
