@@ -10,9 +10,9 @@ use crate::{
     events::AskedBy,
     evt::{At, Origin},
     lander::{ANSWERS, Answer as Said, Review, Signoff, What},
-    proof::Checked,
+    proof::{Checked, Proofs},
     refusal::{Refusal, Refusals},
-    review::Visit,
+    review::{History, Visit},
     review_judge::{Held, judge_held},
     review_policy::PolicyDoc,
     tuning::Tuning,
@@ -82,7 +82,7 @@ pub(super) struct Land {
     state: Standing,
 }
 
-/// The EVT of a step's places of the lander's word.
+/// The EVT of each of a step's places.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Origins {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +95,12 @@ struct Origins {
     unsigned: Option<Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signoff: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visit: Option<Origin>,
 }
 
 /// An answer of the lander that EVT holds.
@@ -173,6 +179,9 @@ enum Standing {
     /// The lander did not take the request itself.
     Denied {
         seq: u64,
+        /// The EVT that `seq` is of.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
         main: Option<String>,
         reason: String,
     },
@@ -209,13 +218,34 @@ impl Land {
     }
 
     fn covers(&self, now: &Visit) -> bool {
-        self.pr == now.pr && self.head == now.head && now.holds(self.visit)
+        self.pr == now.pr && self.head == now.head && now.holds(self.visit_at())
     }
 
     /// Whether this request made the entry that the step stands in. A new
     /// entry replaces one that ended, whose late events say nothing of it.
     fn names(&self, request: Option<&str>) -> bool {
         request == Some(self.entry.as_ref().unwrap_or(&self.request))
+    }
+
+    fn trigger_at(&self) -> At {
+        At {
+            seq: self.trigger,
+            origin: self.origins.trigger,
+        }
+    }
+
+    fn visit_at(&self) -> At {
+        At {
+            seq: self.visit,
+            origin: self.origins.visit,
+        }
+    }
+
+    fn seen_at(&self) -> At {
+        At {
+            seq: self.seen,
+            origin: self.origins.seen,
+        }
     }
 
     fn status_at(&self) -> At {
@@ -258,7 +288,38 @@ impl Land {
     }
 
     /// Find the EVT of each place that an earlier version saved without it.
-    async fn date(&mut self, hub: &dyn Hub, said: &Refusals) -> Result<()> {
+    async fn date(&mut self, hub: &dyn Hub, said: &Refusals, history: &History) -> Result<()> {
+        if self.origins.visit.is_none() {
+            self.origins.visit = history.ready_origin(hub, &self.head, self.visit).await?;
+        }
+        if self.origins.trigger.is_none() {
+            self.origins.trigger = Origin::past_end(hub, self.trigger).await?;
+        }
+        if self.origins.seen.is_none() && self.seen > 0 {
+            self.origins.seen = match said.ended_at(self.seen) {
+                Some(r) => r.origin,
+                None => Origin::past_end(hub, self.seen).await?,
+            };
+        }
+        match &mut self.state {
+            Standing::Refused(r) if r.origin.is_none() => {
+                let known = said
+                    .ended_at(r.seq)
+                    .filter(|there| r.says((*there).clone()));
+                r.origin = match known {
+                    Some(there) => there.origin,
+                    None => {
+                        let same = |m: &Message| Refusal::read(m).is_ok_and(|there| r.says(there));
+                        Some(Origin::of_place(hub, &ANSWERS, r.seq, same).await?)
+                    }
+                };
+            }
+            Standing::Denied { seq, origin, .. } if origin.is_none() => {
+                *origin = Origin::past_end(hub, *seq).await?;
+            }
+            _ => (),
+        }
+
         // The status as it was saved, with its EVT, tells more than the step.
         let entry = self.entry.as_ref().unwrap_or(&self.request);
         let heard = said.heard(entry).filter(|a| {
@@ -479,11 +540,15 @@ impl Land {
     /// that our ask joined. A console can also have asked again since our own
     /// ask ended.
     fn missed(&self, r: &Refusal) -> bool {
-        r.seq > self.seen
+        let since = |at: At| r.at().newer(&at);
+        since(self.seen_at())
             && match &self.state {
                 Standing::Queued => self.entry.is_none(),
-                Standing::Refused(old) => r.seq > old.seq,
-                Standing::Denied { seq, .. } => r.seq > *seq,
+                Standing::Refused(old) => since(old.at()),
+                Standing::Denied { seq, origin, .. } => since(At {
+                    seq: *seq,
+                    origin: *origin,
+                }),
                 _ => false,
             }
     }
@@ -494,7 +559,7 @@ impl Land {
         !self.names(Some(&r.request))
             && match &self.state {
                 Standing::Asking | Standing::Queued => true,
-                Standing::Refused(newer) => newer.seq > r.seq,
+                Standing::Refused(newer) => newer.at().newer(&r.at()),
                 _ => false,
             }
     }
@@ -511,7 +576,7 @@ impl Land {
 
     /// Whether something that this answer lacked has since arrived.
     fn renewed(&self, ask: &Ask<'_>) -> bool {
-        let (evidence, main) = (ask.evidence, ask.main);
+        let (newest, main) = (ask.newest, ask.main);
         if self.wanted.is_some() && self.ended_by_lander() {
             return true;
         }
@@ -524,16 +589,22 @@ impl Land {
             Standing::Refused(r) if r.failure == "build_not_run" => {
                 let due = self.unrun.done < ask.limits.tries
                     && self.unrun.due.is_some_and(|at| at <= ask.now);
-                due || ask.change.ready_at > r.seq || (r.main.is_some() && r.outdated(ask.known))
+                due || ask.ready.newer(&r.at()) || (r.main.is_some() && r.outdated(ask.known))
             }
             // Only a new head mends an author's fault. One found on an older
             // `main` went back to nobody, so it needs a fresh gate.
             Standing::Refused(r) if r.fault().is_some() => r.outdated(ask.known),
             Standing::Refused(r) if waits(r) => {
-                (r.main.is_some() && moved(&r.main)) || (r.failure == "review" && evidence > r.seq)
+                (r.main.is_some() && moved(&r.main))
+                    || (r.failure == "review" && newest.newer(&r.at()))
             }
-            Standing::Refused(r) => evidence > r.seq,
-            Standing::Denied { seq, main, .. } => evidence > *seq || moved(main),
+            Standing::Refused(r) => newest.newer(&r.at()),
+            Standing::Denied {
+                seq, origin, main, ..
+            } => {
+                let (seq, origin) = (*seq, *origin);
+                newest.newer(&At { seq, origin }) || moved(main)
+            }
             // The operator's word holds for this head.
             Standing::Dropped => false,
             Standing::Asking | Standing::Queued | Standing::Landed(_) | Standing::Closed(_) => {
@@ -695,16 +766,17 @@ pub(super) fn reviewed(
     }
 }
 
-/// A change with its review and signoff, and the newest place of either.
+/// A change with its review and signoff.
 pub(super) struct Ask<'a> {
     pub change: &'a Candidate,
-    pub evidence: u64,
-    /// The same across an EVT that was remade.
+    /// The Ready that it rests on.
+    pub ready: At,
+    /// The newest place of that Ready, the review and the signoff.
     pub newest: At,
     pub rules: Revision,
     pub main: Option<&'a str>,
     /// The newest `main` that a lander event named, and its place.
-    pub known: Option<(u64, &'a str)>,
+    pub known: Option<(At, &'a str)>,
     pub limits: Limits,
     pub now: Time,
 }
@@ -717,10 +789,34 @@ impl routing::Routing {
         }
     }
 
+    /// The request of the step, with the place of the Ready that it rests on.
+    pub(super) async fn own_ask(
+        &self,
+        hub: &dyn Hub,
+        history: &History,
+    ) -> Result<Option<(String, At)>> {
+        let Some(land) = &self.land else {
+            return Ok(None);
+        };
+        let mut at = land.visit_at();
+        if at.origin.is_none() {
+            at.origin = history.ready_origin(hub, &land.head, at.seq).await?;
+        }
+        Ok(Some((land.request.clone(), at)))
+    }
+
     /// See `Row::date`.
-    pub(super) async fn date(&mut self, hub: &dyn Hub, said: &Refusals) -> Result<()> {
+    pub(super) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        task: &Task,
+        said: &Refusals,
+        history: &History,
+        proofs: &Proofs,
+    ) -> Result<()> {
+        self.date_orders(hub, task, history, proofs).await?;
         match &mut self.land {
-            Some(land) => land.date(hub, said).await,
+            Some(land) => land.date(hub, said, history).await,
             None => Ok(()),
         }
     }
@@ -888,7 +984,11 @@ impl routing::Routing {
         }
         // Without request proof, both the step and any adopted entry
         // must already have been known at the bound.
-        if land.visit > after || land.trigger > after {
+        let bound = At {
+            seq: after,
+            origin: Some(Origin::of(created)),
+        };
+        if land.visit_at().newer(&bound) || land.trigger_at().newer(&bound) {
             return None;
         }
         let entry = land.entry.as_ref().unwrap_or(&land.request);
@@ -981,7 +1081,7 @@ impl Handling<'_> {
         &self,
         hub: &dyn Hub,
         row: &Row,
-        at: (u64, Revision),
+        at: (At, Revision),
         ask: &Ask<'_>,
         same: Option<&Land>,
     ) -> Result<Box<Land>> {
@@ -993,7 +1093,8 @@ impl Handling<'_> {
         };
         let now = row.review.visit().context("missing visit")?;
         let last = row.refusals.last(&now, row.task.issue);
-        let (trigger, rev) = at;
+        let (from, rev) = at;
+        let trigger = from.seq;
         Ok(Box::new(Land {
             id: format!(
                 "land-{trigger}-{}-{}",
@@ -1022,13 +1123,16 @@ impl Handling<'_> {
             origins: Origins {
                 denied: same.and_then(|l| l.origins.denied),
                 signoff: same.and_then(|l| l.origins.signoff),
+                seen: last.and_then(|r| r.origin),
+                trigger: from.origin,
+                visit: ask.ready.origin,
                 ..Origins::default()
             },
             seen: last.map_or(0, |r| r.seq),
             fault: None,
             unrun: match same.and_then(|l| Some((l, l.unrun()?))) {
                 // A new Ready and the operator's word begin the count anew.
-                Some((l, r)) if l.wanted.is_none() && c.ready_at <= r.seq => Unrun {
+                Some((l, r)) if l.wanted.is_none() && !ask.ready.newer(&r.at()) => Unrun {
                     done: l.unrun.done + 1,
                     known: l.unrun.known || l.unrun.told,
                     ..Unrun::default()
@@ -1060,6 +1164,7 @@ impl Handling<'_> {
         let now = j.row.review.visit().context("missing visit")?;
         // The lander's record comes before our memory of what we asked.
         let entry = listed(hub, &task, c.pr, &c.head).await?;
+        let from = self.place_of(hub, trigger).await?;
         let mut fresh = false;
         let mut same = j.row.routing.land.clone().filter(|l| l.covers(&now));
         // An entry that somebody else made can have ended before any step
@@ -1068,7 +1173,7 @@ impl Handling<'_> {
             && let Some(last) = j.row.refusals.last(&now, task.issue)
             && entry.as_ref().is_none_or(|e| e.request == last.request)
         {
-            let mut found = self.begin(hub, &j.row, (trigger, rev), ask, None).await?;
+            let mut found = self.begin(hub, &j.row, (from, rev), ask, None).await?;
             found.end(last);
             // The operator's word renews it at once.
             found.wanted = found.asked.take();
@@ -1078,7 +1183,7 @@ impl Handling<'_> {
         let mut land = match same {
             Some(l) if !l.renewed(ask) => l,
             old => {
-                let at = (trigger, rev);
+                let at = (from, rev);
                 let next = self.begin(hub, &j.row, at, ask, old.as_deref()).await?;
                 fresh = true;
                 next
@@ -1102,7 +1207,7 @@ impl Handling<'_> {
         let met = match &entry {
             // One whose answer is on record has only yet to leave the queue.
             Some(entry) if land.open() && j.row.refusals.ended(&now, &entry.request).is_none() => {
-                land.meet(hub, entry, ask, trigger, &j.row.refusals).await?
+                land.meet(hub, entry, ask, from, &j.row.refusals).await?
             }
             _ => None,
         };
@@ -1223,7 +1328,7 @@ impl Handling<'_> {
             State::Refused => {
                 let reason = reply.reason.unwrap_or_default();
                 let reason = crate::redact::single_line(&reason, tuning.lander_text_bytes);
-                land.denied(ask, trigger, reason);
+                land.denied(ask, from, reason);
                 put(hub, j, &land, rev).await?;
                 Ok(Asked::Changed)
             }
@@ -1294,7 +1399,7 @@ impl Land {
         hub: &dyn Hub,
         e: &Entry,
         ask: &Ask<'_>,
-        trigger: u64,
+        trigger: At,
         said: &Refusals,
     ) -> Result<Option<bool>> {
         let asking = matches!(self.state, Standing::Asking);
@@ -1339,9 +1444,11 @@ impl Land {
         Ok(before != known(self))
     }
 
-    fn denied(&mut self, ask: &Ask<'_>, trigger: u64, reason: String) {
+    fn denied(&mut self, ask: &Ask<'_>, trigger: At, reason: String) {
+        let at = trigger.or_newer(ask.newest);
         self.state = Standing::Denied {
-            seq: trigger.max(ask.evidence),
+            seq: at.seq,
+            origin: at.origin,
             main: ask.main.map(str::to_owned),
             reason,
         };
@@ -1374,7 +1481,7 @@ async fn unchanged(hub: &dyn Hub, rules: Revision, rev: Revision) -> Result<()> 
 
 async fn put(hub: &dyn Hub, j: &mut Journal, land: &Land, rev: Revision) -> Result<Revision> {
     // Our own request belongs to this visit, however old its trigger is.
-    let at = land.trigger.max(land.visit);
+    let at = land.trigger_at().or_newer(land.visit_at());
     j.row.refusals.asked(&land.request, at);
     j.row.routing.land = Some(Box::new(land.clone()));
     j.save(hub, Some(rev)).await
