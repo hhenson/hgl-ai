@@ -1970,6 +1970,12 @@
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "v2's [limits] turn_timeout (Limits): the hard limit of an agent turn. v2's value: 2h."
         },
+        "silent_turn_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "v2's [limits] silent_turn_minutes (Limits, crates/config/src/lib.rs, default 15, hgl-ai#5709, hgl-ai#5886): uninterrupted minutes with no agent event during a turn of any v3 role before notifying the operator with the running process while the turn continues. Must be positive; absent uses 15."
+        },
         "disk_alert_every": {
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
