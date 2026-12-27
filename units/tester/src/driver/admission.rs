@@ -660,10 +660,13 @@ impl Host {
         if state.running.values().any(|r| r.exclusive) {
             pool = 0;
         }
-        // Bracket MemAvailable with the same local and peer RSS reads.
-        // Credit only residency observed on both sides of the sample.
         let mut free;
-        if let Some(readings) = &self.readings {
+        if running.iter().all(|r| r.bytes == 0) {
+            // The idle watch commits its maximum and can end a step. Read current
+            // capacity even inside FRESH. No reservation needs RSS credit here.
+            free = self.capacity()?;
+        } else if let Some(readings) = &self.readings {
+            // Credit only residency observed on both sides of MemAvailable.
             let mut readings = readings.lock().unwrap();
             let reading = readings.get(|| self.now(monotonic), || self.capacity())?;
             free = reading.free;
@@ -1200,7 +1203,8 @@ impl Client {
             true => (granted.min(free.bytes), total),
             false => (granted, granted),
         };
-        if let Some(readings) = self.host.readings.as_ref().filter(|_| !own) {
+        // An empty pool already took this request's own reading for the watch.
+        if let Some(readings) = self.host.readings.as_ref().filter(|_| !own && left < total) {
             readings.lock().unwrap().renew();
             return self.reserve(state, key, need, now, step, true);
         }
@@ -1796,6 +1800,56 @@ mod tests {
         let mut host = Host::with_ledger(total << 30, sample, true, None);
         let at = host.script_clock();
         (host, at, move |n| gib.store(n, Ordering::SeqCst))
+    }
+
+    /// Exercise the Linux cache with scripted host memory and millisecond ticks.
+    fn cached_pool() -> (Arc<Host>, impl Fn(u64), impl Fn(u64)) {
+        use super::super::resident::{Bytes, Readings};
+        let (mut host, _, free) = sampled(32);
+        let millis = Arc::new(AtomicU64::new(0));
+        let read = millis.clone();
+        let h = Arc::get_mut(&mut host).unwrap();
+        h.clock = Some(Box::new(move |_| {
+            Duration::from_millis(read.load(Ordering::SeqCst))
+        }));
+        h.readings = Some(Mutex::new(Readings::by(Bytes::new)));
+        (host, move |ms| millis.store(ms, Ordering::SeqCst), free)
+    }
+
+    #[test]
+    fn the_empty_pool_watch_excludes_the_high_reading_before_release() {
+        let (host, at, free) = cached_pool();
+        measured(&host, 30, 8);
+        let client = host.build().client(|| {});
+        let work = step("memory_per_job_mib=1024");
+        let ask = || client.admit_ready(0, "demo", &work).unwrap();
+        let held = client.take(1 << 30, false).unwrap();
+        assert!(client.take(32 << 30, false).is_none()); // Cache the high reading.
+        at(100);
+        free(20);
+        assert!(ask().is_none());
+        drop(held);
+        at(500);
+        assert!(ask().is_none());
+        at(500 + REACH_WATCH.as_secs() * 1000);
+        assert_eq!(ask().unwrap().reserved, 20 << 30);
+    }
+
+    #[test]
+    fn the_empty_pool_watch_rechecks_a_shortfall_at_expiry() {
+        let (host, at, free) = cached_pool();
+        let client = host.build().client(|| {});
+        let work = step("jobs=24\nmemory_per_job_mib=1024");
+        let ask = || client.admit_ready(0, "demo", &work).unwrap();
+        let end = REACH_WATCH.as_secs() * 1000;
+        free(13);
+        assert!(ask().is_none()); // Queue.
+        assert!(ask().is_none()); // Begin the watch.
+        at(end - 500);
+        assert!(ask().is_none());
+        at(end);
+        free(32);
+        assert_eq!(ask().unwrap().reserved, 24 << 30);
     }
 
     /// hgl-ai#4604: memory that others use now comes free again, so the step waits for it.
