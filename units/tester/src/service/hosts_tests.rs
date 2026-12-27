@@ -1404,7 +1404,8 @@ async fn a_restart_after_transfer_observes_the_lander_stop_before_running() {
     let activate = restart.jobs.prepare(h.clone()).await.unwrap();
     assert!(restart.jobs.at_work().is_empty());
     assert!(restart.jobs.rescue.lock().unwrap().is_none());
-    assert_eq!(get(h.as_ref(), OLD).await.unwrap().value["status"], "queued");
+    let before = get(h.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(before["status"], "queued");
     activate();
     assert!(restart.jobs.rescue.lock().unwrap().is_some());
     restart.jobs.drained().await;
