@@ -19,6 +19,7 @@ pub(super) enum At {
 struct Entry {
     id: String,
     task: Option<String>,
+    gate: bool,
     at: At,
 }
 
@@ -64,10 +65,16 @@ impl Line {
         true
     }
 
+    fn insert(&mut self, entry: Entry) {
+        // Stable arrival order within each class, including a task becoming eligible.
+        let at = self.entries.partition_point(|e| e.gate || !entry.gate);
+        self.entries.insert(at, entry);
+    }
+
     fn step(&mut self, id: &str, at: At) {
         if let Some(i) = self.entries.iter().position(|e| e.id == id) {
             let e = self.entries.remove(i);
-            self.entries.push(Entry { at, ..e });
+            self.insert(Entry { at, ..e });
         }
     }
 
@@ -150,6 +157,7 @@ pub(super) fn clear(r: &mut Value) {
     if let Some(r) = r.as_object_mut() {
         r.remove("waiting_jobs");
         r.remove("held_jobs");
+        r.remove("admission");
         r.remove("queue_position");
         r.remove("reason");
     }
@@ -171,15 +179,21 @@ pub(super) async fn state(h: &dyn Hub, id: &str, at: Option<usize>, why: &str) -
 }
 
 impl Worker {
+    #[cfg(test)]
     pub(super) fn enter(&self, id: &str, task: Option<String>) -> Turn {
+        self.enter_run(id,task,false)
+    }
+
+    pub(super) fn enter_run(&self, id: &str, task: Option<String>, gate: bool) -> Turn {
         let at = if task.is_some() { At::Task } else { At::Place };
         let id = id.to_owned();
         let entry = Entry {
             id: id.clone(),
             task,
+            gate,
             at,
         };
-        self.line.send_modify(|line| line.entries.push(entry));
+        self.line.send_modify(|line| line.insert(entry));
         Turn {
             line: self.line.clone(),
             id,
@@ -244,6 +258,7 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
         line.entries.push(Entry {
             id: id.into(),
             task: Some(task.into()),
+            gate: false,
             at,
         })
     };
@@ -267,4 +282,23 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
     assert_eq!(of(&line, "b"), Some((2, place.into())));
     let two = line.of("d", "test-a", 2).unwrap().1;
     assert!(two.ends_with("test-a has 2 test runs at a time"), "{two}");
+}
+
+#[test]
+fn a_gate_takes_the_next_place_even_after_a_task_wait() {
+    let mut line = Line::new(1);
+    for (id, gate, at) in [("used",false,At::Runs),("ordinary",false,At::Place),
+        ("gate",true,At::Task),("first",true,At::Place)] {
+        line.insert(Entry{id:id.into(),task:None,gate,at});
+    }
+    line.step("gate", At::Place);
+    assert_eq!(line.of("ordinary","test-a",1).unwrap().0,3);
+    assert!(!line.take("first"));
+    line.entries.retain(|e| e.id!="used");
+    for id in ["first","gate"] {
+        assert!(!line.take("ordinary"));
+        assert!(line.take(id));
+        line.entries.retain(|e| e.id!=id);
+    }
+    assert!(line.take("ordinary"));
 }

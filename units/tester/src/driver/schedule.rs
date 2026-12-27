@@ -49,7 +49,7 @@ struct Schedule<'a> {
     /// How many rows had ended at the last progress.
     stated: usize,
     shown_jobs: std::collections::BTreeMap<String, usize>,
-    shown_holders: std::collections::BTreeMap<String, usize>,
+    shown_wait: Option<crate::build::Admission>,
 }
 
 impl<'a> Schedule<'a> {
@@ -120,7 +120,7 @@ impl<'a> Schedule<'a> {
             unreachable: false,
             stated: 0,
             shown_jobs: Default::default(),
-            shown_holders: Default::default(),
+            shown_wait: Default::default(),
         }
     }
 
@@ -317,7 +317,7 @@ impl<'a> Schedule<'a> {
         width: usize,
     ) -> Result<Dispatch, Idle> {
         self.summary.waiting_jobs.clear();
-        self.summary.held_jobs.clear();
+        self.summary.admission = None;
         if self.unreachable || (admission.is_none() && running >= width) {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
@@ -389,8 +389,8 @@ impl<'a> Schedule<'a> {
                             .iter()
                             .any(|s| s.step.name == *name && s.group() != group)
                     });
-                    if self.summary.waiting_jobs.is_empty() {
-                        self.summary.held_jobs.clear();
+                    if self.summary.admission.as_ref().is_some_and(|a| !self.summary.waiting_jobs.contains_key(&a.step)) {
+                        self.summary.admission = None;
                     }
                     return Ok(self.dispatch(i, Some(permit)));
                 }
@@ -398,7 +398,7 @@ impl<'a> Schedule<'a> {
                     blocked = true;
                     if let Ok(jobs) = policy.host.jobs(step) {
                         if self.summary.waiting_jobs.is_empty() {
-                            self.summary.held_jobs = client.holders();
+                            self.summary.admission = client.wait();
                         }
                         self.summary.waiting_jobs.insert(step.name.clone(), jobs);
                     }
@@ -433,7 +433,7 @@ impl<'a> Schedule<'a> {
     }
 
     fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
-        self.shown_holders.clone_from(&self.summary.held_jobs);
+        self.shown_wait.clone_from(&self.summary.admission);
         self.shown_jobs.clone_from(&self.summary.waiting_jobs);
         self.stated = self.ended();
         self.snapshot();
@@ -450,7 +450,7 @@ impl<'a> Schedule<'a> {
         if !self.unreachable
             && (self.ended() != self.stated
                 || self.shown_jobs != self.summary.waiting_jobs
-                || self.shown_holders != self.summary.held_jobs)
+                || self.shown_wait != self.summary.admission)
         {
             self.publish(progress);
         }
@@ -772,7 +772,7 @@ pub(super) fn run(
         }
     });
     state.summary.waiting_jobs.clear();
-    state.summary.held_jobs.clear();
+    state.summary.admission = None;
     state.snapshot();
     if !state.unreachable {
         state.summary.status = if state.summary.reason.as_deref() == Some(HOST_OOM) {

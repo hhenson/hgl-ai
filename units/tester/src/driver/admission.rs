@@ -84,6 +84,7 @@ impl Reserves {
 /// What a step waits for.
 #[derive(Clone, Copy, PartialEq)]
 struct Need {
+    small: bool,
     jobs: usize,
     /// What it reserves for the entire grant.
     minimum: u64,
@@ -111,6 +112,8 @@ type Deadline = (Duration, Duration);
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct Protection {
+    #[serde(default)]
+    gate: bool,
     head: Deadline,
     earlier: Vec<Deadline>,
 }
@@ -174,7 +177,8 @@ impl State {
     // A later join only affects peers if it expires before every earlier
     // join. Keep each such deadline paired with its own FIFO timestamp.
     fn protection(&self, bound: Duration) -> Option<Protection> {
-        let mut pairs = self.queue.iter().map(|w| {
+        let gate = self.queue.front()?.gate;
+        let mut pairs = self.queue.iter().take_while(|w| w.gate == gate).map(|w| {
             let remaining = bound.saturating_sub(w.prior.queued);
             (w.since, w.since.saturating_add(remaining))
         });
@@ -187,7 +191,7 @@ impl State {
                 earlier.push(pair);
             }
         }
-        Some(Protection { head, earlier })
+        Some(Protection { gate, head, earlier })
     }
 
     fn notify(&mut self) {
@@ -211,6 +215,7 @@ impl WaitTime {
 }
 
 struct Waiting {
+    gate: bool,
     source: Option<(String, Box<Step>)>,
     key: (u64, usize),
     need: Need,
@@ -422,6 +427,7 @@ impl Host {
             None => job.map_or(0, |_| minimum),
         };
         Ok(Need {
+            small: !measured.is_empty() && peak <= rules.small && rules.small != 0,
             jobs,
             minimum,
             peak,
@@ -627,7 +633,7 @@ impl Host {
         since: Option<Duration>,
         now: Duration,
     ) -> std::io::Result<Capacity> {
-        self.free_in_pool(state, since, now)
+        self.free_in_pool(state, since, now, false)
             .map(|(free, _, _)| free)
     }
 
@@ -638,15 +644,16 @@ impl Host {
         state: &State,
         since: Option<Duration>,
         now: Duration,
-    ) -> std::io::Result<(Capacity, u64, Vec<Running>)> {
+        gate: bool,
+    ) -> std::io::Result<(Capacity, u64, bool)> {
         let mut pool = self.rules().total;
         let mut running: Vec<_> = state.running.values().cloned().collect();
         let peers = match &self.ledger {
-            Some(ledger) => ledger.peers(&mut running, since, now)?,
+            Some(ledger) => ledger.peers(&mut running, since, now, gate)?,
             None => Peers::default(),
         };
         // The pool may be larger now than the one that a reduced grant holds whole.
-        if peers.blocked || state.running.values().any(|r| r.exclusive) {
+        if state.running.values().any(|r| r.exclusive) {
             pool = 0;
         }
         // Bracket MemAvailable with the same local and peer RSS reads.
@@ -691,7 +698,7 @@ impl Host {
         }
         let left = pool;
         free.bytes = free.bytes.min(pool);
-        Ok((free, left, running))
+        Ok((free, left, peers.blocked))
     }
 
     /// Whether a waiting build must look again on its own: another process's release
@@ -829,7 +836,7 @@ impl Host {
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
-        BuildAdmission { host: self.clone() }
+        BuildAdmission { host: self.clone(), gate:false }
     }
 }
 
@@ -837,6 +844,7 @@ impl Host {
 /// proxy/container lanes have no policy and remain sequential.
 #[derive(Clone)]
 pub struct BuildAdmission {
+    gate: bool,
     pub(super) host: Arc<Host>,
 }
 
@@ -849,13 +857,19 @@ impl std::fmt::Debug for BuildAdmission {
 }
 
 impl BuildAdmission {
+    pub(crate) fn for_gate(mut self, gate: bool) -> Self {
+        self.gate = gate;
+        self
+    }
+
     pub(super) fn client(&self, wake: impl Fn() + Send + Sync + 'static) -> Client {
         let mut state = self.host.state.lock().unwrap();
         let id = state.next_id;
         state.next_id += 1;
         Client {
             run: String::new(),
-            holders: Mutex::default(),
+            gate:self.gate,
+            wait: Mutex::default(),
             host: self.host.clone(),
             id,
             wake: Arc::new(wake),
@@ -865,7 +879,8 @@ impl BuildAdmission {
 
 pub(super) struct Client {
     run: String,
-    holders: Mutex<BTreeMap<String, usize>>,
+    gate: bool,
+    wait: Mutex<Option<crate::build::Admission>>,
     host: Arc<Host>,
     id: u64,
     wake: Wake,
@@ -877,9 +892,8 @@ impl Client {
         self
     }
 
-    /// The grants in the local and peer pools at the last admission check.
-    pub(super) fn holders(&self) -> BTreeMap<String, usize> {
-        self.holders.lock().unwrap().clone()
+    pub(super) fn wait(&self) -> Option<crate::build::Admission> {
+        self.wait.lock().unwrap().clone()
     }
 
     pub(super) fn end_wait(&self, index: usize) -> Option<u64> {
@@ -918,7 +932,7 @@ impl Client {
         scope: &str,
         step: &Step,
     ) -> Result<Option<Permit>, HostError> {
-        self.holders.lock().unwrap().clear();
+        *self.wait.lock().unwrap() = None;
         let attempted = self.host.now(monotonic);
         let mut state = self.host.state.lock().unwrap();
         self.host.follow_source(&mut state);
@@ -931,6 +945,11 @@ impl Client {
             .measure(scope, step, &state.peaks, &rules)
             .map_err(HostError::Failed)?;
         let minimum = need.minimum;
+        // Also covers a failed sample or an unavailable ledger.
+        *self.wait.lock().unwrap() = Some(crate::build::Admission {
+            step: step.name.clone(), reason: if minimum > rules.total {"memory-pool"} else {"paused"}.into(),
+            request_bytes: minimum, pool_bytes: rules.total, available_bytes: None, ahead_bytes: None,
+        });
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
         if !state.queue.iter().any(|w| w.key == key) {
@@ -998,6 +1017,7 @@ impl Client {
         queue: bool,
     ) -> Option<Permit> {
         let need = Need {
+            small: false,
             jobs: 0,
             minimum,
             peak: 0,
@@ -1064,7 +1084,9 @@ impl Client {
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
                 waiter.need = need;
             } else if queue {
-                state.queue.push_back(Waiting {
+                let at = state.queue.partition_point(|w| w.gate || !self.gate);
+                state.queue.insert(at, Waiting {
+                    gate: self.gate,
                     source: source.map(|(scope, s)| (scope.to_owned(), Box::new(s.clone()))),
                     key,
                     need,
@@ -1107,16 +1129,12 @@ impl Client {
         let rules = self.host.rules();
         let total = rules.total;
         let since = state.queue.iter().find(|w| w.key == key).map(|w| w.since);
-        let (free, left, running) = self.host.free_in_pool(state, since, now)?;
-        *self.holders.lock().unwrap() = running
-            .into_iter()
-            .filter_map(|r| Some((r.holder?, r.jobs)))
-            .collect();
+        let (free, left, peer_ahead) = self.host.free_in_pool(state, since, now, self.gate)?;
         // Where the sample is of memory that is available (Linux), it can be less than the
         // pool even when nothing runs, and a step that asks for more would wait for good
         // (hgl-ai#4528). With no step in the pool it waits for no more than comes free
         // (hgl-ai#4604), and has what is free.
-        let reach = if left >= total {
+        let reach = if left >= total && !need.small && !peer_ahead {
             Some(state.watch(key, need, free.bytes, total, now))
         } else {
             if let Some(w) = state.queue.iter_mut().find(|w| w.key == key) {
@@ -1124,30 +1142,33 @@ impl Client {
             }
             None
         };
-        let fits =
-            |n: &Need| reach.map_or(n.minimum, |reach| n.alone(reach, total / 2)) <= free.bytes;
-        // Processors hold no step back: it gets the jobs it asks for, and the operating
-        // system shares the processors among all that run. Only memory is waited for.
-        if !fits(&need)
-            || state.queue.iter().take_while(|w| w.key != key).any(|w| {
-                w.need.minimum <= total
-                    && (fits(&w.need) || w.elapsed(now).queued >= rules.backfill)
+        let request = |n: &Need| reach.map_or(n.minimum, |reach| n.alone(reach, total / 2));
+        // A gate need never wait for an ordinary request, even a protected one.
+        // A small measured step still records its full grant for subsequent checks.
+        let ahead = state.queue.iter().take_while(|w| w.key != key).find(|w| {
+            w.need.minimum <= total && (if self.gate != w.gate { w.gate } else {
+                request(&w.need) <= free.bytes || w.elapsed(now).queued >= rules.backfill
             })
-        {
+        });
+        if !need.small && (peer_ahead || ahead.is_some() || request(&need) > free.bytes) {
+            if let Some(wait) = self.wait.lock().unwrap().as_mut() {
+                wait.reason = if peer_ahead || ahead.is_some() {"backfill"}
+                    else if request(&need) > left {"memory-pool"} else {"mem-available"}.into();
+                wait.ahead_bytes = ahead.map(|w| w.need.minimum);
+                wait.available_bytes = Some(free.bytes);
+                wait.request_bytes = request(&need);
+            }
             return Ok(None);
         }
         // An exclusive step keeps its job count even when its peak asked for
         // more. It may still use more than that, so it holds the whole pool: what comes
         // free while it runs is for no other step, here or in a peer.
         let (jobs, granted) = (need.jobs, need.minimum);
-        let exclusive = need.minimum > free.bytes;
+        let exclusive = !need.small && need.minimum > free.bytes;
         let (granted, bytes) = match exclusive {
             true => (granted.min(free.bytes), total),
             false => (granted, granted),
         };
-        if granted > free.bytes {
-            return Ok(None);
-        }
         let id = state.next_id;
         state.next_id += 1;
         state.running.insert(
@@ -1458,7 +1479,7 @@ impl Ledger {
         }
         let path = waiter(&self.path);
         if let Some(protection) = state.protection(bound) {
-            if protection.earlier.is_empty() {
+            if !protection.gate && protection.earlier.is_empty() {
                 std::fs::write(path, serde_json::to_vec(&protection.head)?)?;
                 remove_if_present(deadlines(&self.path))?;
             } else {
@@ -1530,6 +1551,7 @@ impl Ledger {
         running: &mut Vec<Running>,
         since: Option<Duration>,
         now: Duration,
+        gate: bool,
     ) -> std::io::Result<Peers> {
         let mut peers = Peers::default();
         for entry in std::fs::read_dir(&self.dir)? {
@@ -1578,7 +1600,6 @@ impl Ledger {
                         now >= deadline
                             && since.is_none_or(|ours| (start, &path) < (ours, &self.path))
                     };
-                    peers.blocked |= blocks(head);
                     // A legacy owner reusing the path leaves any torn
                     // supplement behind. Only a marked head claims it.
                     if data.starts_with(WITH_DEADLINES) {
@@ -1590,7 +1611,13 @@ impl Ledger {
                                 "waiter and supplemental deadlines disagree",
                             ));
                         }
-                        peers.blocked |= extra.earlier.into_iter().any(blocks);
+                        peers.blocked |= if gate != extra.gate {
+                            extra.gate
+                        } else {
+                            blocks(head) || extra.earlier.into_iter().any(blocks)
+                        };
+                    } else if !gate {
+                        peers.blocked |= blocks(head);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2181,6 +2208,58 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_passes_an_aged_ordinary_waiter_here_and_across_handover() {
+        for peer in [false,true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a=shared_gib(dir.path(),12);
+            let mut b=shared_gib(dir.path(),12);
+            let clocks=[a.script_clock(),b.script_clock()];
+            let ordinary=a.build().client(||{});
+            let gate=if peer {&b} else {&a}.build().for_gate(true).client(||{});
+            let held=ordinary.take(8<<30,false).unwrap();
+            assert!(ordinary.take(9<<30,true).is_none());
+            clocks.iter().for_each(|at| at(121));
+            assert!(gate.take(5<<30,true).is_none());
+            assert!(gate.take(4<<30,false).is_some());
+            drop(held);
+            assert!(ordinary.take(9<<30,true).is_none());
+            let first=gate.take(5<<30,true).unwrap();
+            assert!(ordinary.take(9<<30,true).is_none());
+            drop(first);
+            assert!(ordinary.take(9<<30,true).is_some());
+        }
+    }
+
+    #[test]
+    fn live_figures_scale_only_measured_reservations_and_bypass_at_the_raw_peak() {
+        let (host,set)=adjustable(12);
+        let work=step("memcap_gb=8");
+        let other=host.build().client(||{});
+        let client=host.build().client(||{});
+        let ask=||client.admit_ready(0,"demo",&work).unwrap();
+        let full=other.take(12<<30,false).unwrap();
+        assert!(ask().is_none());
+        set(&|r|{r.count_percent=50;r.small=0;});
+        assert!(ask().is_none());
+        assert_eq!(client.wait().unwrap().request_bytes,8<<30);
+        measured(&host,1,8);
+        assert!(ask().is_none());
+        let wait=client.wait().unwrap();
+        assert_eq!(wait.reason,"memory-pool");
+        assert_eq!((wait.available_bytes,wait.request_bytes),(Some(0),640<<20));
+        set(&|r|r.small=1023<<20);
+        assert!(ask().is_none());
+        set(&|r|r.small=1024<<20);
+        let grant=ask().unwrap();
+        assert_eq!(grant.reserved,640<<20);
+        assert_eq!(grant.session_limit(work.memcap_bytes()),8<<30);
+        drop(full);
+        assert!(other.take(12<<30,false).is_none());
+        drop(grant);
+        assert!(other.take(12<<30,false).is_some());
+    }
+
+    #[test]
     fn a_profile_grant_blocks_a_second_full_request_across_handover() {
         let dir = tempfile::tempdir().unwrap();
         let pool = || {
@@ -2718,6 +2797,7 @@ mod tests {
         std::fs::remove_file(deadlines(path)).unwrap();
         assert!(fresh.take(20, false).is_none());
         let other = Protection {
+            gate: false,
             head: (Duration::ZERO, legacy.1),
             earlier: vec![(Duration::from_secs(903), Duration::from_secs(920))],
         };

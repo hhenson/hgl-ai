@@ -442,6 +442,19 @@ impl SlotUse {
     }
 }
 
+/// The first ready step waiting at the pool (summary.v1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admission {
+    pub step: String,
+    pub reason: String,
+    pub request_bytes: u64,
+    pub pool_bytes: u64,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub ahead_bytes: Option<u64>,
+}
+
 /// What a build reports (BUILD-4): in `summary.json`, a `receipt` body and `run.<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -527,6 +540,8 @@ pub struct Summary {
     /// Jobs held at admission, keyed by run ID and step name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub held_jobs: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<Admission>,
     /// Planned steps for this build's platform (`planned.len()` in the driver).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_steps: Option<u32>,

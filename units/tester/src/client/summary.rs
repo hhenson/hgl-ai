@@ -39,6 +39,7 @@ pub fn shared(s: &Summary, roots: &[&Path]) -> Summary {
     if b.status != BuildStatus::Running {
         b.waiting_jobs.clear();
         b.held_jobs.clear();
+        b.admission = None;
     }
     b.errors.truncate(SHOWN);
     let mut of_step = HashMap::<String, usize>::new();
@@ -124,6 +125,7 @@ fn clean_steps(steps: &mut [StepSummary], roots: &[&Path]) {
 pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
     s.waiting_jobs.clear();
     s.held_jobs.clear();
+        s.admission = None;
     s.status = BuildStatus::NotRun;
     s.reason = Some(reason.into());
     s.ended_at = Some(utc_now_stamp());

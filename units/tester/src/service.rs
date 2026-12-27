@@ -1021,7 +1021,7 @@ impl Worker {
         let r = &d.value;
         let of = task(r).map(|t| t.to_string());
         let lock = of.clone().map(|t| self.tasks.get(t));
-        let turn = self.enter(id, of);
+        let turn = self.enter_run(id, of, crate::lane::landing(r));
         let _task = match &lock {
             Some(l) => Some(self.wait_for(h.as_ref(), id, l, cancel).await?),
             None => None,
