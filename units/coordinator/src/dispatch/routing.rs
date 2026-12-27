@@ -357,6 +357,16 @@ impl Intent {
     fn refused(c: &Candidate, rules: &Rules, why: Refusal, max_bytes: usize) -> Self {
         let waits = why.wait();
         if waits.is_none() {
+            if why.word() == Some(For::Family) {
+                let reason = format!(
+                    "Configure an independent review account or change which writer families the review rule allows. {}",
+                    why.why
+                );
+                return Self {
+                    waits: Some(For::Family),
+                    ..Self::escalate(c, rules, reason.into(), max_bytes)
+                };
+            }
             return Self::escalate(c, rules, why.why.into(), max_bytes);
         }
         Self {
@@ -394,7 +404,8 @@ impl Order {
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
-        revision.is_none_or(|r| self.revision == r)
+        (want.waits == Some(For::Family) || revision.is_none_or(|r| self.revision == r))
+            && old.waits == want.waits
             && old.action == want.action
             && old.pr == want.pr
             && old.head == want.head
@@ -431,9 +442,11 @@ impl Order {
         };
         let mut body = json!({"trigger":self.trigger,"action":i.action,"rule":i.rule.as_deref().unwrap_or("ready-review"),
             "to":to,"reason":format!("rules r{}: {}",self.revision.0,i.reason),"candidates":[],
-            "state":if i.recipient.is_some()||i.waits.is_some(){"applied"}else{"not-acted"}});
+            "state":if i.recipient.is_some()||i.action=="park"&&i.waits.is_some(){"applied"}else{"not-acted"}});
         // State reads what a task waits for from an applied decision alone.
-        if let Some(word) = i.waits {
+        if i.action == "park"
+            && let Some(word) = i.waits
+        {
             body["for"] = json!(word);
         }
         if let Some((w, b)) = &i.reviewer {
@@ -1373,7 +1386,9 @@ impl Handling<'_> {
             // Any account that is back can help, also where a full one is the
             // first cause. A dispute waits for its own.
             let mut asked = [&review, &sendback].into_iter().flatten();
-            if dispute.is_none() && asked.any(|i| i.waits.is_some()) {
+            if dispute.is_none()
+                && asked.any(|i| matches!(i.waits, Some(For::Room | For::Allowance)))
+            {
                 spent = rules.spent(&usage, &signed_out, now);
             }
         }
@@ -1833,6 +1848,22 @@ impl Handling<'_> {
                 j.row
                     .proofs
                     .sent(seq, order.trigger, &order.intent.head, order.visit, w, b)
+            }
+        }
+        if order.intent.action == "escalate" && order.intent.waits == Some(For::Family) {
+            // Record the family wait after the alarm so it is the visible wait.
+            let park = Draft::new(
+                "evt.coordinator.decision",
+                json!({"trigger":order.trigger,"action":"park","rule":"ready-review",
+                    "state":"applied","for":"family","to":null,"candidates":[],
+                    "reason":order.intent.reason}),
+            )
+            .v(2)
+            .id(format!("family-{}", order.id))
+            .about(order.about(&j.row.task));
+            if published(hub, &park, None).await?.is_none() {
+                check(*rev).await?;
+                hub.publish(park).await?;
             }
         }
         Ok(Delivery::Sent)
