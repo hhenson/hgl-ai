@@ -129,7 +129,7 @@ impl Worker {
         let about = change(r);
         let (worker, mut doc) = (self.clone(), d.clone());
         let run = move || -> Result<(Summary, Doc)> {
-            lane.remember_log_at(&id, &job.opts.log_dir, &job.ws.src)?;
+            lane.remember_log(&id, &job.opts.log_dir)?;
             let mut row = Row::of(&mut doc);
             let expect = |r: &mut Value| {
                 if let Some(ms) = usual {

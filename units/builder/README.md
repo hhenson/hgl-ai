@@ -1106,8 +1106,3 @@ the checkout gone.
 `serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll,
 and stops it by real signals (#4090). It runs on Linux only: its cap double says that
 it used a scope, which macOS does not have.
-
-Failed build notes carry redacted step excerpts. Set
-`HGL_AI_FAILURE_LOG_BYTES` in the builder's service environment to change the
-total excerpt budget (24 KiB by default, or 0 to omit excerpts). The message
-size limit can reduce the available budget.

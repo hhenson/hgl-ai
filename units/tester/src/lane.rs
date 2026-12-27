@@ -816,14 +816,7 @@ impl Lane {
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;
         let (host, step) = (&self.cfg.host, body["step"].as_str());
-        let bytes = body["bytes"].as_str();
-        if let Some(scratch) = &self.scratch
-            && bytes.is_none()
-        {
-            crate::log::saved_redacted_at(&dir, id, host, step, None, &scratch.run_paths(id))
-        } else {
-            crate::log::saved_redacted(&dir, id, host, step, bytes)
-        }
+        crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
     }
     pub fn remove(&self, t: &Value, ids: &[String]) -> Result<()> {
         // Derive deletion targets from the task and the run records,

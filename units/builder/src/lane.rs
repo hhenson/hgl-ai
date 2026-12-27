@@ -1641,27 +1641,18 @@ impl Lane {
         Ok(())
     }
     pub fn remember_log(&self, id: &str, path: &Path) -> Result<()> {
-        self.remember_log_at(id, path, "")
-    }
-    pub fn remember_log_at(&self, id: &str, path: &Path, checkout: &str) -> Result<()> {
         crate::build::check_build_id(id)?;
-        let path = path.to_str().context("invalid log path")?;
-        ensure!(
-            !path.contains('\n') && !checkout.contains('\n'),
-            "invalid log index"
-        );
-        let entry = format!("{path}\n{checkout}");
-        self.install(&self.cfg.root.join("log-index"), id, entry.as_bytes())
+        self.install(
+            &self.cfg.root.join("log-index"),
+            id,
+            path.to_str().context("invalid log path")?.as_bytes(),
+        )
     }
     pub fn log_dir(&self, id: &str) -> Result<PathBuf> {
-        self.log_location(id).map(|(path, _)| path)
-    }
-    pub(crate) fn log_location(&self, id: &str) -> Result<(PathBuf, String)> {
         crate::build::check_build_id(id)?;
-        let entry = fs::read_to_string(self.cfg.root.join("log-index").join(id))
-            .context("log unavailable")?;
-        let (path, checkout) = entry.split_once('\n').unwrap_or((&entry, ""));
-        Ok((path.into(), checkout.into()))
+        Ok(fs::read_to_string(self.cfg.root.join("log-index").join(id))
+            .context("log unavailable")?
+            .into())
     }
     pub fn refresh_recipe(&self, repo: &str, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");

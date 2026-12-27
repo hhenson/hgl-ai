@@ -794,9 +794,9 @@ async fn replay_after_each_publication_and_ack_boundary() {
             memory.grant("builder", "note.>");
             memory.cut(point, 0);
         }
-        assert!(publish(&h, &done, None).await.is_err(), "{point}");
+        assert!(publish(&h, &done).await.is_err(), "{point}");
         memory.grant("builder", "note.>");
-        publish(&h, &done, None).await.unwrap();
+        publish(&h, &done).await.unwrap();
         let calls: Vec<_> = memory.stored().iter().map(|s| s.subject.clone()).collect();
         assert_eq!(calls, ["evt.builder.built", "note.seat-a"], "{point}");
         assert_eq!(get(&h, FIRST).await.unwrap().value["published"], true);
@@ -1572,7 +1572,7 @@ async fn publication_fills_missing_change_metadata_from_the_build() {
         build["purpose"] = purpose.into();
         build["asked"] = asked;
         h.doc_create(&key(FIRST), build.clone()).await.unwrap();
-        publish(h.as_ref(), &build, None).await.unwrap();
+        publish(h.as_ref(), &build).await.unwrap();
         let event = memory.stored()[0].decode().unwrap();
         let about = event.env.about.unwrap();
         assert_eq!(about.repo.as_deref(), Some("demo"));
@@ -1742,7 +1742,7 @@ async fn a_result_with_a_comparison_or_a_plan_goes_out_as_v2() {
                 let (memory, h) = hub();
                 let name = key(field(&row, "id").unwrap());
                 h.doc_create(&name, row.clone()).await.unwrap();
-                publish(h.as_ref(), &row, None).await.unwrap();
+                publish(h.as_ref(), &row).await.unwrap();
                 let [event] = &memory.stored()[..] else {
                     panic!("{:?}", memory.sent_calls());
                 };

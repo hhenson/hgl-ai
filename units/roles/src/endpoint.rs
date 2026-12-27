@@ -42,9 +42,8 @@ struct Request {
 /// `draft` is `note send`'s, `ask` is `ask`'s, `act` is `act`'s, `merge_again` is
 /// `roles merge-again`'s, `run_tests` is `roles run-tests`'s, `run_build` is
 /// `roles run-build`'s and `record` is `record`'s. The others are the bridge's.
-const OPERATIONS: [&str; 15] = [
+const OPERATIONS: [&str; 14] = [
     "draft",
-    "note_log",
     "ask",
     "act",
     "merge_again",
@@ -192,18 +191,6 @@ impl Endpoint {
         let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
-            "note_log" => {
-                let draft = given::<Draft>(value)?;
-                let (kind, id) = draft
-                    .log_request()
-                    .map_err(|e| e.to_string())?
-                    .ok_or("expected a missing-log report")?;
-                if handler.job.control() {
-                    return Err("a missing-log report is for a worker".into());
-                }
-                let request = serde_json::json!({"kind":kind,"body":{"id":id}});
-                return relay::pass(bridge, handler.job, "send", &request).await;
-            }
             "ask" => {
                 let words = given::<Words>(value)?;
                 crate::deputy::look(bridge, handler.job, &handler.out, words.thread()).await?;
@@ -271,7 +258,6 @@ pub async fn submit(
     let longest = match name {
         "merge_again" | "ask" | "act" => GIT_TIMEOUT,
         "record" => RECORD_TIMEOUT,
-        "note_log" => GIT_TIMEOUT + EXCHANGE_TIMEOUT,
         _ => EXCHANGE_TIMEOUT,
     };
     timeout(longest, exchange).await?

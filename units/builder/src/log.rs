@@ -17,7 +17,7 @@ pub fn read(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, false, "")
+    read_in(&dir, summary, step, bytes, false)
 }
 
 /// Read a local excerpt for a shared transcript. The original files stay intact.
@@ -28,7 +28,7 @@ pub fn read_redacted(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, true, "")
+    read_in(&dir, summary, step, bytes, true)
 }
 
 /// Read a run under a trusted local root, without following symlinks in the run path.
@@ -51,17 +51,6 @@ pub(crate) fn saved_redacted(
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    saved_redacted_at(dir, id, host, step, bytes, "")
-}
-
-pub(crate) fn saved_redacted_at(
-    dir: &Path,
-    id: &str,
-    host: &str,
-    step: Option<&str>,
-    bytes: Option<&str>,
-    checkout: &str,
-) -> Result<Vec<u8>, String> {
     let parent = dir.parent().ok_or("no log parent")?;
     let root = open_dir(parent).map_err(|e| e.to_string())?;
     let dir = open_file(&root, Path::new(id)).map_err(|e| e.to_string())?;
@@ -69,7 +58,7 @@ pub(crate) fn saved_redacted_at(
         .map_err(|e| e.to_string())?
         .filter(|s| s.id == id && s.host == host)
         .ok_or("log unavailable")?;
-    read_in(&dir, &summary, step, bytes, true, checkout)
+    read_in(&dir, &summary, step, bytes, true)
 }
 fn read_saved(
     dir: &std::fs::File,
@@ -82,7 +71,7 @@ fn read_saved(
         .ok()
         .flatten()
         .filter(|s| s.id == id && s.host == host)?;
-    Some(read_in(dir, &s, step, bytes, false, ""))
+    Some(read_in(dir, &s, step, bytes, false))
 }
 
 /// The refusal of a step without a log. A worker has no `status` to find the names.
@@ -111,7 +100,6 @@ fn read_in(
     step: Option<&str>,
     bytes: Option<&str>,
     redact: bool,
-    checkout: &str,
 ) -> Result<Vec<u8>, String> {
     let step = match step {
         Some(s) => s,
@@ -185,7 +173,7 @@ fn read_in(
     let len = metadata.len();
     let range = byte_range(bytes, len)?;
     if redact {
-        return redacted_reader(f.take(len), range, checkout).map_err(|e| e.to_string());
+        return redacted_reader(f.take(len), range).map_err(|e| e.to_string());
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -199,7 +187,7 @@ fn read_in(
 // Snapshot length bounds a live read. A private-key block can start far
 // before the requested bytes. Track it while streaming complete lines.
 // A line too large to inspect safely is masked, even across buffers.
-fn redacted_reader(input: impl Read, range: Range<u64>, checkout: &str) -> io::Result<Vec<u8>> {
+fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
     let mut output = Vec::new();
@@ -252,11 +240,6 @@ fn redacted_reader(input: impl Read, range: Range<u64>, checkout: &str) -> io::R
                 if !private && line[stop - 1] == b'\n' {
                     output.push(b'\n');
                 }
-            } else if start == 0
-                && stop == n
-                && let Some(relative) = hgl_ai_kit::failure_log::repository_line(text, checkout)
-            {
-                output.extend(redacted_excerpt(&relative, 0..relative.len()));
             } else {
                 output.extend(redacted_excerpt(text, start..stop));
             }
