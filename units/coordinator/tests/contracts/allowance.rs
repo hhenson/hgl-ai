@@ -461,6 +461,68 @@ async fn a_quota_end_spends_only_the_login_on_the_host_of_the_turn() {
 }
 
 #[tokio::test]
+async fn a_quota_end_blocks_both_logins_until_a_later_shared_reading() {
+    for target in ["claude-b", "other"] {
+        shared_quota_end(target, false).await;
+    }
+}
+
+#[tokio::test]
+async fn a_guarded_peer_waits_for_a_reading_after_the_unguarded_writer_ran_out() {
+    shared_quota_end("other", true).await;
+}
+
+// claude-b ran out on host-a. It writes the reading in the unguarded case.
+async fn shared_quota_end(target: &str, unguarded_writer: bool) {
+    let (p, unit, ctx, m) = quota_end("host-a").await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["other"] = r["accounts"]["claude-b"].clone();
+        r["accounts"]["other"]["host"] = json!("host-b");
+        r["mix"][0]["models"][0]["accounts"] = json!([target]);
+        let guard = |login| {
+            json!({
+                "runtime":"claude","profile":login,"model":"claude-opus-5-5",
+                "account":"000000000001","max_age_s":1800,
+                "limits":[{"scope":"all","window":"week","stop_at_pct":90}]
+            })
+        };
+        r["usage_dispatch"] = json!({"guards":{"peer":guard("other")}});
+        if !unguarded_writer {
+            r["usage_dispatch"]["guards"]["b"] = guard("claude-b");
+        }
+    })
+    .await;
+    let key = "doc.usage.account.claude.000000000001";
+    let ended = ctx.hub.clock().now();
+    let second = chrono::Duration::seconds(1);
+    for at in [ended - second, ended, ended + second] {
+        p.clock.set(at.max(ended));
+        revise(&p, "usage", key, |r| {
+            if !unguarded_writer {
+                r["host"] = json!("host-b");
+                r["login"] = json!("other");
+            }
+            r["observed_at"] = json!(utc_stamp(at));
+            r["collected_at"] = json!(utc_stamp(at));
+        })
+        .await;
+        if at < ended {
+            assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+            assert_eq!(binds(&p), 0);
+            assert_eq!(waiting(&ctx).await.len(), 1);
+        } else {
+            hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+            assert_eq!(resets(&p).len(), usize::from(at > ended));
+        }
+    }
+    let wake = resets(&p).remove(0);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_reading_one_second_ahead_wakes_the_task_without_another_write() {
     let (p, unit, ctx, m) = quota_end("host-a").await;
     let answering = p.answer_requests(&unit).await;

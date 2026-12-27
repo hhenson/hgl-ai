@@ -5,11 +5,20 @@ if [ "$1" = health ]; then
 fi
 set -eu
 root=${0%/*}
+# "-12" for a request that is of task 12: a test can leave an answer for that task alone.
+task() {
+  sed -n -e 's/.*"issue":\([0-9][0-9]*\).*/-\1/p;t' \
+    -e 's/.*"key":"[^"]*=[^"]*=\([0-9][0-9]*\)".*/-\1/p' "$1"
+}
 case "$1" in
   make|copy)
     cat "$4" > "$root/$1.json"
-    if [ -f "$root/$1-response.json" ]; then
+    if [ -f "$root/main.json" ] && grep -q '"kind":"main"' "$4"; then
+      cat "$root/main.json"
+    elif [ -f "$root/$1-response.json" ]; then
       cat "$root/$1-response.json"
+    elif [ -f "$root/response$(task "$4").json" ]; then
+      cat "$root/response$(task "$4").json"
     else
       cat "$root/response.json"
     fi ;;
@@ -17,7 +26,11 @@ case "$1" in
     [ "$#" = 4 ] && [ "$2" = --json ] && [ "$3" = --request ] || exit 2
     cat "$4" >> "$root/freed"
     printf '\n' >> "$root/freed"
-    cat "$root/free.json"
+    if [ -f "$root/free$(task "$4").json" ]; then
+      cat "$root/free$(task "$4").json"
+    else
+      cat "$root/free.json"
+    fi
     if [ -f "$root/free.exit" ]; then exit "$(cat "$root/free.exit")"; fi ;;
   remove)
     if [ "$#" = 3 ] && [ "$3" = --json ]; then

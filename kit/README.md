@@ -8,6 +8,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 
 | Module | |
 | --- | --- |
+| `admission` | Tester and builder queue markers during pool handover. |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
@@ -20,6 +21,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
+| `windows` | Windows only. Pinned directories and file locks. `job` assigns a waiting worker to a private Job Object with a tree-wide commit limit and drains it before reuse. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
@@ -261,6 +263,24 @@ alive_every = "60s"   # the default; from 1s to 600s
   identity per host has one, and so no sign of the kit's.
 - A unit that consumes `alive.v1` reads `doc.*.alive.>`: these keys of each unit's bucket and
   no other. The harness gives it the examples under the names that their values have.
+
+## Windows services
+
+For an own-process service call `service::scm::dispatch` from main before starting
+the runtime. Its callback runs one worker. In this mode `Service` reports running
+after publishing `up` and passing the same checks as for systemd. A healthy standby
+qualifies. Match the instance ID of `up` and health to verify takeover separately.
+
+Feed `Stop::recv` into the worker’s orderly stop path. Stop and preshutdown together
+produce one signal. Call `scm::progress` on actual startup or drain milestones.
+At startup the host reads `[kit]` settings `scm_start_hint` (default `90s`) and
+`scm_stop_hint` (default `60s`). Set each to cover the longest expected gap
+between progress reports for that phase. Both accept 1 to 4294967 seconds.
+These estimates do not change the worker’s deadlines.
+
+Finish cleanup before returning. Only success after a stop reports a clean exit.
+Configure SCM restart actions and `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` so a
+reported failure also restarts the service. The dispatcher never restarts a worker.
 
 ## Ready, for systemd
 

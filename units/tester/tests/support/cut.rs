@@ -22,6 +22,7 @@ pub(crate) struct Cut {
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
     pub empty_read: Notify,
+    pub stop_on_read: Mutex<Option<(String, Arc<Notify>)>>,
     denied_watches: Mutex<Option<String>>,
     pub watch_denied: Notify,
     unreadable: Mutex<Option<(String, usize)>>,
@@ -52,6 +53,7 @@ impl Cut {
             delayed: Mutex::default(),
             readback: Mutex::default(),
             empty_read: Notify::new(),
+            stop_on_read: Mutex::default(),
             denied_watches: Mutex::default(),
             watch_denied: Notify::new(),
             unreadable: Mutex::default(),
@@ -92,17 +94,17 @@ impl Cut {
         tx
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn deny_watches(&self, prefix: &str) {
         *self.denied_watches.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn commit_during_watch(&self, name: &str) {
         *self.watch_gap.lock().unwrap() = Some(name.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn hold_watch_setup(&self) -> oneshot::Sender<()> {
         let (tx, rx) = oneshot::channel();
         *self.watch_setup.lock().unwrap() = Some(rx);
@@ -113,7 +115,7 @@ impl Cut {
         *self.full_list.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn delay_create(&self, name: &str) -> oneshot::Receiver<Value> {
         let (tx, rx) = oneshot::channel();
         *self.delayed.lock().unwrap() = Some((name.into(), tx));
@@ -136,7 +138,7 @@ impl Cut {
     }
 
     /// From now on no event of `kind` gets an answer.
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn stall_publish(&self, kind: &str) {
         *self.stalled.lock().unwrap() = Some(kind.into());
     }
@@ -201,6 +203,14 @@ impl Hub for Cut {
             return Err(lost());
         }
         let doc = self.hub.doc_get(name).await?;
+        if let Some((_, stop)) = self
+            .stop_on_read
+            .lock()
+            .unwrap()
+            .take_if(|(key, _)| key == name)
+        {
+            stop.notify_one();
+        }
         if doc.is_none()
             && self
                 .readback

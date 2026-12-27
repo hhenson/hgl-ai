@@ -1,0 +1,35 @@
+{
+  "args": [
+    "--account",
+    "codex-a",
+    "--serves",
+    "impl-demo#14",
+    "--binding",
+    "binding.json",
+    "--cwd",
+    "src",
+    "--model",
+    "gpt-5"
+  ],
+  "env": {
+    "HGL_AI_SEAT": "impl-demo#14",
+    "HGL_AI_ROLE": "implementor",
+    "HGL_AI_TASK_DIR": "work/demo-14",
+    "HGL_AI_NOTE_KIND": "note.assign"
+  },
+  "exit": 0,
+  "lines": [
+    {
+      "line": "agent"
+    }
+  ],
+  "result": {
+    "line": "result",
+    "session_id": "00000000-0000-4000-8000-000000000002",
+    "result_ok": true,
+    "ended": {
+      "kind": "exited",
+      "status": 0
+    }
+  }
+}

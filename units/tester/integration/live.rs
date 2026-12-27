@@ -198,7 +198,7 @@ esac
 echo "test $1 ... ok"
 "#;
     let mut recipe = tests.to_vec();
-    recipe.resize(65540, b' ');
+    recipe.resize((512 << 10) + 4, b' ');
     let files = BTreeMap::from([
         ("artifacts/pack/tests.toml".into(), recipe),
         ("artifacts/pack/tests/check".into(), program.to_vec()),

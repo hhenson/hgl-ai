@@ -69,3 +69,5 @@ fn installed_program_reads_a_unit_recipe() {
         ]
     );
 }
+
+mod packed_service;

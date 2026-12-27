@@ -568,7 +568,7 @@ redacted and escaped with `redact::line`.
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note, the author's text in a review's, and one receipt's findings in the review of a landed head |
-| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
+| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The send-back evidence budget in encoded bytes. A designer’s edits can extend it within the note limit. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
@@ -843,11 +843,12 @@ The edits go to the author as findings do (#6151, "Send-backs" below), with the 
 `contract-read`, or `receipt-findings` where review findings or an architect's
 objection go with them. If a send-back for this head was out before the designer's
 turn was over, one more takes its place, with the edits and what else still stands.
-The note has the designer's text whole, up to `sendback_note_bytes`. What goes with
-it keeps the room that it needs, up to a quarter. If it is cut there, or EVT no
-longer has it, the note says so, and the round does not count as the author's. The
-decision of the send-back and that of an `escalate` begin with the EVT place of the
-text, since a reason is cut at `escalation_bytes`. The comment with the text on the
+The note can extend past `sendback_note_bytes` to carry the designer's full text
+within the note limit. Other findings keep up to a quarter of the ordinary
+budget when there is room after the designer’s text. If the text is cut or EVT no longer has it, the note says so and the round
+does not count as the author's. The send-back and escalation decisions name the
+EVT place of the text. An escalation whose reason cuts the designer's text starts
+with `Excerpt:`. The comment with the text on the
 pull request is for `units/forge` (#6152). Only a new head gets a new request: a
 Ready at the same one disputes nothing and records one wait. The next refusal on
 this pull request then goes to a person, until a read has held.
@@ -996,6 +997,13 @@ reviewer answers for its own findings. With `after_findings` on an earlier
 stage, as in the policy of 2026-12-19, a clean answer of the final reviewer
 still leaves that earlier review due again, and then the final one: the lander
 counts no receipt from before a finding.
+
+A finding or an objection is told by its place and the EVT of that (#6135). After
+EVT is remade another one can come at the place of one that was sent back or
+disputed. It goes to the author first. If a send-back is out, that is at the next
+Ready there, which then disputes nothing. The send-back's row lists the findings
+that its note is for, so one that the author has is told from one that came since.
+A Ready of an earlier EVT disputes nothing of a later one, however high its place is.
 
 The request for each round after a reviewer's first, at a new head too, ends
 with the author's text of the Ready that it is for, read from EVT at its place,
@@ -1406,6 +1414,15 @@ a later denial, whatever their places (#6079). For a row that an earlier
 version saved, EVT itself tells: a place that no longer holds that same answer,
 to a request that the step knows, is of an earlier EVT. A copy of a receipt or
 signoff is as old as its original, also if that is of an earlier EVT.
+
+The same holds for all that the row compares with a visit: its start, the Ready
+that a request, a send-back or a landing step rests on, the first place of each
+land ask, an operator's drop and an answer that ended an ask (#6119). A refusal
+or a review of an earlier EVT says nothing of a visit that began in a later one.
+The judge of a review knows no EVT. It gets the places as they are while all are
+of one EVT, and else numbers in the same order. What the forge said of a pull
+request is folded in that order too, and an event keeps its own entry where one of
+a later EVT has the same place.
 
 Keep an operator's drop as a fact of its head, even if no step knows the
 entry yet or the PR's task is not proved. It counts for the task that the

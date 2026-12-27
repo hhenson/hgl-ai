@@ -14,7 +14,7 @@ use crate::hub::{Message, Place, key_token};
 mod parts;
 
 pub use parts::{Cut, InParts, Part, Side, Whole};
-pub(crate) use parts::{short_refusal, short_way};
+pub(crate) use parts::{encode, short_refusal, short_way};
 
 /// A field that may hold JSON `null`: absent is `None`, `null` is `Some(Value::Null)`.
 mod present {

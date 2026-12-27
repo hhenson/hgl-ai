@@ -134,6 +134,12 @@ impl Drop for Lane {
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
 
+struct ListedCheckout {
+    key: String,
+    dir: Result<String>,
+    user: Value,
+}
+
 pub struct Lane {
     pub cfg: Settings,
     pub exec: Arc<dyn Executor>,
@@ -242,14 +248,23 @@ pub(crate) fn omitted(
 }
 
 pub fn digest(input: &[u8]) -> u64 {
-    u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
+    crate::digest(input)
+}
+
+/// A landed build has no task of its own. Borrow a detached task checkout
+/// exactly as Ready does. Tree accepts 19 decimal digits, while forge issue
+/// numbers are signed 64-bit. Reuse the lowest free number on each host.
+pub(crate) const FIRST_POOL_TREE: u64 = 9_300_000_000_000_000_000;
+
+pub(crate) fn pooled(r: &Value) -> bool {
+    matches!(r["purpose"].as_str(), Some("artifact" | "release"))
 }
 
 pub(crate) fn task_issue(r: &Value) -> Option<u64> {
     let about = &r["asked"]["request"]["env"]["about"];
     if r["purpose"] == "gate" {
         about["issue"].as_u64().or_else(|| about["pr"].as_u64())
-    } else if matches!(r["purpose"].as_str(), Some("artifact" | "release")) {
+    } else if pooled(r) {
         None
     } else {
         about["issue"].as_u64().or_else(|| r["issue"].as_u64())
@@ -760,16 +775,21 @@ impl Lane {
         Ok(outcome)
     }
 
-    /// Have tree move the checkout `key`, unless a former command may still write there.
-    fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
+    /// Settle any former writer before asking tree to move checkout `key`.
+    fn before_change(&self, key: &str, borrower: Option<&Value>) -> Result<bool> {
         if self.exec.unsettled() {
             let mut others = Vec::new();
             let mut listed = false;
-            for (row, dir) in self.checkouts()? {
-                if row == key {
-                    self.settle(&dir?)?;
+            for row in self.checkouts()? {
+                if row.key == key {
+                    // A kept writer on another user's claimed checkout
+                    // cannot prevent a borrower from trying the next one.
+                    if !row.user.is_null() && borrower.is_some_and(|user| *user != row.user) {
+                        return Ok(false);
+                    }
+                    self.settle(&row.dir?)?;
                     listed = true;
-                } else if let Ok(dir) = dir {
+                } else if let Ok(dir) = row.dir {
                     others.push(dir);
                 }
             }
@@ -777,7 +797,39 @@ impl Lane {
                 self.settle_new(others)?;
             }
         }
+        Ok(true)
+    }
+
+    fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
+        self.before_change(key, None)?;
         self.tree(cmd, &[], Some(request))
+    }
+
+    fn take_pooled(
+        &self,
+        repo: &str,
+        head: &str,
+        user: &Value,
+        cancel: &Cancel,
+    ) -> Result<(String, Value)> {
+        // Tree arbitrates even across builder handover. Only a definite refusal
+        // of this place lets us try another checkout. On a lost reply recovery must
+        // find and free this user's claim before any further make.
+        for issue in FIRST_POOL_TREE..=9_999_999_999_999_999_999 {
+            ensure!(!cancel.is_cancelled(), "ended");
+            let key = format!("{}={repo}={issue}", self.cfg.host);
+            if !self.before_change(&key, Some(user))? {
+                continue;
+            }
+            let request = json!({"task":{"repo":repo,"issue":issue},"user":user,"at":head});
+            let (exit, result) = self.tree_command("make", &[], Some(request))?;
+            if exit == Some(1) && matches!(result["code"].as_str(), Some("in-use" | "removed")) {
+                continue;
+            }
+            ensure!(exit == Some(0), "tree make: {}", field(&result, "error")?);
+            return Ok((key, result));
+        }
+        bail!("no free artifact checkout")
     }
 
     /// Before tree makes a new checkout, beside the listed ones `others`. Only tree knows
@@ -802,7 +854,7 @@ impl Lane {
         let _one = self.looking.lock().unwrap_or_else(|e| e.into_inner());
         let free = || {
             let listed = self.checkouts()?.into_iter();
-            self.settle_new(listed.filter_map(|(_, dir)| dir.ok()).collect())
+            self.settle_new(listed.filter_map(|row| row.dir.ok()).collect())
         };
         let refuses = self.ssh.is_none() && self.exec.unsettled() && free().is_err();
         self.refuses
@@ -841,13 +893,17 @@ impl Lane {
     }
 
     /// The key and directory of each checkout that tree lists for this host.
-    fn checkouts(&self) -> Result<Vec<(String, Result<String>)>> {
+    fn checkouts(&self) -> Result<Vec<ListedCheckout>> {
         let rows = self.tree("list", &[], None)?;
         let mut found = Vec::new();
         for row in rows.as_array().context("invalid tree list")? {
             if row["host"] == self.cfg.host {
                 let dir = self.checkout_dir(&json!({"dir":row["path"]}));
-                found.push((field(row, "key")?.to_owned(), dir));
+                found.push(ListedCheckout {
+                    key: field(row, "key")?.to_owned(),
+                    dir,
+                    user: row["user"].clone(),
+                });
             }
         }
         Ok(found)
@@ -856,7 +912,7 @@ impl Lane {
     /// Before tree removes the checkouts of `place`.
     pub(crate) fn settle_place(&self, place: &str) -> Result<()> {
         if self.exec.unsettled() {
-            for (key, dir) in self.checkouts()? {
+            for ListedCheckout { key, dir, .. } in self.checkouts()? {
                 if key
                     .strip_prefix(place)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
@@ -886,16 +942,15 @@ impl Lane {
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
         let user = json!({"kind":"build","build":id});
-        let main = matches!(field(record, "purpose")?, "artifact" | "release");
+        let purpose = field(record, "purpose")?;
+        let main = pooled(record);
         let mut expected = format!("{}={repo}", self.cfg.host);
         let mut base_sha = None;
         self.taking.lock().unwrap().insert(id.into());
         let result = if main {
-            self.change_tree(
-                "make",
-                &expected,
-                json!({"user":user,"kind":"main","repo":repo,"at":head}),
-            )?
+            let (key, checkout) = self.take_pooled(repo, head, &user, cancel)?;
+            expected = key;
+            checkout
         } else {
             let issue = task_issue(record).context("no task")?;
             expected.push_str(&format!("={issue}"));
@@ -919,7 +974,7 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
                 )?
-            } else if record["purpose"] == "custom"
+            } else if purpose == "custom"
                 && record["asked"]["request"]["env"]["about"]["head"]
                     .as_str()
                     .is_some_and(|p| p != head)
@@ -930,7 +985,7 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":"test","at":head})),
                 )?
-            } else if record["purpose"] != "ready"
+            } else if purpose != "ready"
                 && let Some(base) = record["base"].as_str()
             {
                 crate::check_head(base)?;
@@ -1022,31 +1077,8 @@ impl Lane {
         self.version_at(src, dir, "HEAD")
     }
 
-    /// The last commit of `rev`'s first parents that changed `dir`. For a unit, a commit
-    /// of the kit that only refreshed the unit's lock does not count: its landing builds
-    /// no artifact, so a release would wait for one for good (hgl-ai#2689).
     pub(crate) fn version_at(&self, src: &str, dir: &str, rev: &str) -> Result<String> {
-        let log = ["log", "--first-parent", "-m", "--format=%H"];
-        let last = |of: &[&str]| self.git(src, &[&log[..], &["-1", rev, "--"], of].concat());
-        let version = last(&[dir])?;
-        crate::check_head(&version)?;
-        if !dir.starts_with("units/") {
-            return Ok(version);
-        }
-        let lock = format!("{dir}/Cargo.lock");
-        let own = last(&[dir, &format!(":(exclude){lock}")])?;
-        if own == version || own.is_empty() {
-            return Ok(version);
-        }
-        // The commits since then changed no more of the unit than its lock.
-        let range = format!("{own}..{rev}");
-        let since = |path: &str| self.git(src, &[&log[..], &[&range, "--", path]].concat());
-        let kit = since(crate::unit::KIT)?;
-        let kit: std::collections::HashSet<_> = kit.lines().collect();
-        if let Some(own) = since(&lock)?.lines().find(|commit| !kit.contains(commit)) {
-            return Ok(own.into());
-        }
-        Ok(own)
+        crate::history::version_at(dir, rev, |args| self.git(src, args))
     }
 
     // A Ready result can pre-empt a gate checkout only when the merge
@@ -1198,6 +1230,15 @@ impl Lane {
             base.clone()
         } else if matches!(purpose, "artifact" | "release") {
             head.to_owned()
+        } else if let Some(main) = record["resolved"]["main"].as_str() {
+            // The former builder of this build chose it. Main only goes on from there.
+            crate::check_head(main)?;
+            let landed = ["merge-base", "--is-ancestor", main, fetched_main.as_str()];
+            ensure!(
+                main == fetched_main || self.exec.git(&ws.src, &landed).is_ok_and(|out| out.ok),
+                "the main that the former builder of this build used is not on main"
+            );
+            main.to_owned()
         } else {
             fetched_main.clone()
         };
@@ -1275,6 +1316,12 @@ impl Lane {
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
             ensure!(rev == recipe_rev, "stale recipe");
+        }
+        if let Some(rev) = record["resolved"]["recipe_rev"].as_u64() {
+            ensure!(
+                rev == recipe_rev,
+                "the recipe is not the one that the former builder of this build used"
+            );
         }
         if proof {
             self.pins_landed(&ws, &pins, cancel)?;
@@ -1361,6 +1408,11 @@ impl Lane {
             ..Default::default()
         };
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
+        if let Some(whole) = &whole {
+            // A repository gate's producer must prove the comparison even when
+            // it had no effect on step selection. Artifact reuse uses the work key above.
+            whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
+        }
         let ready_key = if purpose == "ready"
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())
@@ -1374,6 +1426,10 @@ impl Lane {
             None
         };
         let log_dir = self.logs(&ws, id, meta.issue.is_some())?;
+        // A build that moved away and came back has the files of its former attempt there.
+        if record["moved"].is_array() && log_dir.exists() {
+            fs::remove_dir_all(&log_dir)?;
+        }
         fs::create_dir_all(&log_dir)?;
         self.install(&log_dir, "unit", unit.as_bytes())?;
         if !pins.is_empty() {
@@ -1447,8 +1503,8 @@ impl Lane {
             only,
             plan: whole.as_ref().map(|w| w.steps.clone()),
             main: known,
-            cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
-                url: url.clone(),
+            cxx_origin: Some(driver::CxxOrigin {
+                url: self.cfg.git_urls.get(repo).cloned(),
                 active: cxx_active,
             }),
             env,
@@ -1456,7 +1512,8 @@ impl Lane {
             log_dir,
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
-            admission: (self.admission.as_ref()).map(|a| a.build().of(Turn::of(purpose))),
+            admission: (self.admission.as_ref())
+                .map(|a| a.build().of(Turn::of(purpose)).for_run(id)),
             measured_as: driver::peaks::scope(record),
             artifact_limit: self.artifact_limit.clone(),
             waits: self.cfg.waits.clone(),
@@ -1624,7 +1681,9 @@ impl Lane {
             }
         }
         if let Some(candidate) = cxx_candidate {
-            candidate.finish(&job.ws, summary.status, cancel);
+            summary.cxx_cache_unsaved = candidate.finish(&job.ws, summary.status, cancel);
+        } else if summary.status != BuildStatus::Pass {
+            summary.cxx_cache_unsaved = None;
         }
         self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;

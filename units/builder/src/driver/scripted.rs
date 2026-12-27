@@ -402,7 +402,7 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
         b.opts.gate = true;
         b.opts.sdk_authority = super::SdkAuthority::Current;
         b.opts.cxx_origin = Some(super::CxxOrigin {
-            url: lane.path().display().to_string(),
+            url: Some(lane.path().display().to_string()),
             active,
         });
         let cache = b.tmp.path().join("ccache");
@@ -547,7 +547,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
         b.opts.gate = true;
         b.opts.sdk_authority = super::SdkAuthority::Current;
         b.opts.cxx_origin = Some(super::CxxOrigin {
-            url: lane.path().display().to_string(),
+            url: Some(lane.path().display().to_string()),
             active,
         });
         let job_root = b.tmp.path().to_path_buf();
@@ -638,6 +638,9 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
         let (summary, cache_kept) = run_gate(active, fail_step, trimmed, false);
         assert_eq!(summary.status, want_status, "{want_reason}");
         assert_eq!(cache_kept, want_cache_kept, "{want_reason}");
+        // Only a cache that was to be saved and could not be is in the summary (#6257).
+        let unsaved = trimmed.then_some(want_reason);
+        assert_eq!(summary.cxx_cache_unsaved.as_deref(), unsaved);
         let log = sink.take();
         assert!(log.contains("WARN"), "{log}");
         assert!(log.contains("skipping C++ cache candidate"), "{log}");
@@ -655,6 +658,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
     // unpromoted until its tree appears on main's first-parent history.
     let (first, cache_kept) = run_gate(true, None, false, false);
     assert_eq!(first.status, BuildStatus::Pass);
+    assert_eq!(first.cxx_cache_unsaved, None);
     assert!(!cache_kept);
     let log = sink.take();
     assert!(log.contains("published C++ cache candidate"), "{log}");
@@ -713,7 +717,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
         b.opts.gate = true;
         b.opts.sdk_authority = super::SdkAuthority::Current;
         b.opts.cxx_origin = Some(super::CxxOrigin {
-            url: lane.path().display().to_string(),
+            url: Some(lane.path().display().to_string()),
             active: true,
         });
         let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
@@ -722,13 +726,46 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
         let log = sink.take();
         assert!(log.contains("skipping C++ cache candidate"), "{log}");
         assert!(log.contains("ccache unavailable"), "{log}");
+        assert_eq!(s.cxx_cache_unsaved, None);
+    }
+    // A cache was made and there is nowhere to save it, or one compiler had none: the
+    // summary of a build that passed says so (hgl-ai#6271).
+    for (partly, passes, reason) in [
+        (true, true, "ccache tool unavailable for a selected step"),
+        (true, false, "build did not pass"),
+        (false, true, "the builder has no Git URL of the repository"),
+        (false, false, "build did not pass"),
+    ] {
+        let mut recipe = recipe.clone();
+        if partly {
+            let mut other = recipe.sources[0].clone();
+            other.name = "unavailable".into();
+            recipe.sources.push(other);
+            recipe.steps[1].cxx_cache.as_mut().unwrap().source = "unavailable".into();
+        }
+        let mut b = Build::from_recipe(recipe);
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: partly.then(|| lane.path().display().to_string()),
+            active: true,
+        });
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| StepRun {
+            exit: Some(i32::from(step.name == "post-check" && !passes)),
+            ..Default::default()
+        });
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status == BuildStatus::Pass, passes);
+        assert_eq!(s.cxx_cache_unsaved.as_deref(), passes.then_some(reason));
+        let log = sink.take();
+        assert!(log.contains(reason), "{log}");
     }
     {
         let mut b = Build::from_recipe(recipe.clone());
         b.opts.gate = true;
         b.opts.sdk_authority = super::SdkAuthority::Current;
         b.opts.cxx_origin = Some(super::CxxOrigin {
-            url: lane.path().display().to_string(),
+            url: Some(lane.path().display().to_string()),
             active: true,
         });
         let skipped = crate::selection::StepPlan {
@@ -752,7 +789,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
         b.opts.sdk_authority = super::SdkAuthority::Current;
         b.opts.env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         b.opts.cxx_origin = Some(super::CxxOrigin {
-            url: lane.path().display().to_string(),
+            url: Some(lane.path().display().to_string()),
             active: true,
         });
         let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
@@ -772,7 +809,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
         b.opts.gate = true;
         b.opts.sdk_authority = super::SdkAuthority::Current;
         b.opts.cxx_origin = Some(super::CxxOrigin {
-            url: deferred_lane.path().display().to_string(),
+            url: Some(deferred_lane.path().display().to_string()),
             active: true,
         });
         let path = b.tmp.path().display().to_string();
@@ -814,7 +851,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
                 .unwrap()
                 .is_none()
         );
-        pending.finish(&ws, final_status, &cancel);
+        assert_eq!(pending.finish(&ws, final_status, &cancel), None);
         let log = sink.take();
         if final_status == BuildStatus::Pass {
             assert!(!cache.exists());

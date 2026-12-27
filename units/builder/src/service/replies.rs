@@ -78,7 +78,7 @@ impl Pending {
 }
 
 struct Registration<'a> {
-    worker: &'a Worker,
+    worker: &'a Journal,
     hub: &'a Bus,
     ask: &'a Ask,
     saved: Option<Pending>,
@@ -201,7 +201,7 @@ impl Take {
 
 // A reserve write may have committed even if the delivery is deferred or cancelled.
 struct ReserveWrite<'a> {
-    worker: &'a Worker,
+    worker: &'a Journal,
     hub: &'a Bus,
     name: &'a str,
     key: &'a str,
@@ -209,7 +209,7 @@ struct ReserveWrite<'a> {
 }
 
 impl<'a> ReserveWrite<'a> {
-    fn new(worker: &'a Worker, hub: &'a Bus, name: &'a str, key: &'a str) -> Self {
+    fn new(worker: &'a Journal, hub: &'a Bus, name: &'a str, key: &'a str) -> Self {
         Self {
             worker,
             hub,
@@ -265,7 +265,7 @@ impl<T> EditFailure<T> {
 
 fn gone_key((sender, id): &Ask) -> (String, String) {
     let key = format!("{sender}/{id}");
-    let shard = crate::lane::digest(key.as_bytes()) as u8;
+    let shard = crate::digest(key.as_bytes()) as u8;
     (format!("{CLEANUP}{shard:02x}"), key)
 }
 
@@ -358,10 +358,65 @@ async fn edit_shard_with<T>(
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Journal {
+    host: String,
+    waits: crate::waits::Live,
+    replies: Arc<Replies>,
+    shutdown: futures::future::Shared<futures::future::BoxFuture<'static, ()>>,
+}
+
+#[cfg(unix)]
 impl Worker {
+    pub(super) fn journal(&self) -> Journal {
+        let stop = self.shutdown.clone();
+        Journal::new(
+            self.lane.cfg.host.clone(),
+            self.lane.cfg.waits.clone(),
+            self.replies.clone(),
+            async move { cancelled(&stop).await },
+        )
+    }
+
+    pub(crate) fn resume_piece_cleanup(&self, hub: Bus) {
+        self.journal().resume_piece_cleanup(hub);
+    }
+}
+
+impl Journal {
+    #[cfg(any(windows, test))]
+    pub(crate) fn standalone(
+        host: String,
+        waits: crate::waits::Live,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        Self::new(host, waits, Default::default(), shutdown)
+    }
+
+    fn new(
+        host: String,
+        waits: crate::waits::Live,
+        replies: Arc<Replies>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        use futures::FutureExt;
+        Self {
+            host,
+            waits,
+            replies,
+            shutdown: shutdown.boxed().shared(),
+        }
+    }
+
+    async fn result_pause(&self, hub: &dyn Hub) {
+        self.waits
+            .pause(hub.clock().as_ref(), |w| w.result_retry)
+            .await;
+    }
+
     pub(super) fn reply_deadline(&self, h: &dyn Hub, request: &Message) -> Time {
         let now = h.clock().now();
-        let retry = now + self.lane.cfg.waits.get().result_retry;
+        let retry = now + self.waits.get().result_retry;
         request
             .env
             .until
@@ -369,7 +424,7 @@ impl Worker {
             .map_or(retry, |until| until.min(retry))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn checkpoint(&self, h: &dyn Hub, ask: &Ask, until: Option<Time>) -> hub::Result<()> {
         let (name, key) = gone_key(ask);
         self.checkpoint_at(h, &name, &key, until, None).await
@@ -383,7 +438,7 @@ impl Worker {
         close_until: Option<Time>,
         inbox: Option<&Pending>,
     ) -> hub::Result<()> {
-        let skew = self.lane.cfg.waits.get().reply_kept;
+        let skew = self.waits.get().reply_kept;
         edit_shard(hub, name, |shard, now| {
             let entry = shard.entry(key.to_owned()).or_default();
             let mut changed = false;
@@ -405,7 +460,7 @@ impl Worker {
     }
 
     async fn remember(&self, h: &Bus, request: &Message, ask: &Ask) -> hub::Result<Option<Reply>> {
-        let mut saved = Pending::new(&self.lane.cfg.host, request)?;
+        let mut saved = Pending::new(&self.host, request)?;
         let (name, key) = gone_key(ask);
         // A cancellation or lost acknowledgement can leave a committed active inbox.
         let mut registration = Registration {
@@ -473,7 +528,7 @@ impl Worker {
             let clock = h.clock();
             tokio::spawn(async move {
                 tokio::select! {
-                    () = cancelled(&worker.shutdown) => {}
+                    () = worker.shutdown.clone() => {}
                     () = sweep(&worker, clock) => {}
                 }
             });
@@ -518,7 +573,7 @@ impl Worker {
         key: &str,
         seed: &Take,
     ) -> std::result::Result<Take, EditFailure<Take>> {
-        let skew = self.lane.cfg.waits.get().reply_kept;
+        let skew = self.waits.get().reply_kept;
         edit_shard_with(hub, name, |shard, now| {
             let entry = shard.entry(key.to_owned()).or_default();
             let mut changed = !entry.active.is_empty();
@@ -615,7 +670,7 @@ impl Worker {
                 .map(|_| Reply::refused(GONE)));
         }
         let mut write = ReserveWrite::new(self, hub, &reserve, &key);
-        let covered = Take::one(Pending::new(&self.lane.cfg.host, request)?);
+        let covered = Take::one(Pending::new(&self.host, request)?);
         // A registration can commit after the take's final primary read. Keep
         // this inbox protected even if its own primary answer never checkpoints.
         let saved = write.save(&covered).await?;
@@ -633,7 +688,7 @@ impl Worker {
         covered: &Take,
         finalizing: bool,
     ) -> hub::Result<Take> {
-        let skew = self.lane.cfg.waits.get().reply_kept;
+        let skew = self.waits.get().reply_kept;
         edit_shard_with(hub, name, |shard, now| {
             let mut repair = Take {
                 until: covered.until,
@@ -744,14 +799,13 @@ impl Worker {
                 }
             };
             tokio::select! {
-                () = cancelled(&worker.shutdown) => {}
+                () = worker.shutdown.clone() => {}
                 () = recover => {}
             }
         });
     }
 
-    pub(super) async fn late_piece(&self, hub: &Bus, request: &Message) -> Result<Reply> {
-        self.check_identity(hub.as_ref())?;
+    pub(crate) async fn late_piece(&self, hub: &Bus, request: &Message) -> Result<Reply> {
         let deadline = self.reply_deadline(hub.as_ref(), request);
         let clock = hub.clock();
         tokio::select! {
@@ -763,7 +817,7 @@ impl Worker {
         }
     }
 
-    pub(super) async fn piece_asked(&self, h: &Bus, m: &Message) -> Result<Option<Reply>> {
+    pub(crate) async fn piece_asked(&self, h: &Bus, m: &Message) -> Result<Option<Reply>> {
         let (Some(until), Some(subject)) = (m.env.until, &m.env.reply) else {
             return Ok(None);
         };
@@ -831,7 +885,7 @@ impl Worker {
             .map_err(Into::into)
     }
 
-    pub(super) async fn answer_piece(
+    pub(crate) async fn answer_piece(
         &self,
         hub: &Bus,
         request: &Message,
@@ -905,7 +959,7 @@ impl Worker {
                 .fold(request_until, Time::max)
         };
         let (name, key) = gone_key(ask);
-        let saved = Pending::new(&self.lane.cfg.host, request)?;
+        let saved = Pending::new(&self.host, request)?;
         let job = (name, key, saved.subject().to_owned());
         let checkpoint = tokio::select! {
             biased;
@@ -985,7 +1039,7 @@ impl Worker {
         key: &str,
         subject: &str,
     ) -> hub::Result<Expiry> {
-        let grace = self.lane.cfg.waits.get().reply_kept;
+        let grace = self.waits.get().reply_kept;
         edit_shard_with(hub, name, |shard, now| {
             let Some(entry) = shard.get_mut(key) else {
                 return (false, Expiry::Absent);
@@ -1048,7 +1102,7 @@ impl Worker {
             };
             tokio::select! {
                 biased;
-                () = cancelled(&worker.shutdown) => {
+                () = worker.shutdown.clone() => {
                     worker.replies.cleaning.lock().unwrap().remove(&job);
                 }
                 () = work => {}
@@ -1076,7 +1130,7 @@ impl Worker {
                 while shards.next().await.is_some() {}
             };
             tokio::select! {
-                () = cancelled(&worker.shutdown) => {}
+                () = worker.shutdown.clone() => {}
                 () = recover => {}
             }
         });
@@ -1111,13 +1165,13 @@ impl Worker {
                     );
                 }
                 for saved in entry.active.into_values() {
-                    if saved.host == self.lane.cfg.host {
+                    if saved.host == self.host {
                         self.track(h, ask.clone(), saved, true);
                     }
                 }
             }
             for (subject, pending) in entry.pending {
-                if pending.host == self.lane.cfg.host {
+                if pending.host == self.host {
                     self.queue_replacement(h, (name.clone(), key.clone(), subject), false);
                 }
             }
@@ -1163,8 +1217,8 @@ async fn replace_one(
     Ok(true)
 }
 
-async fn sweep(worker: &Worker, clock: Arc<dyn hgl_ai_kit::Clock>) {
-    let (replies, waits) = (&worker.replies, &worker.lane.cfg.waits);
+async fn sweep(worker: &Journal, clock: Arc<dyn hgl_ai_kit::Clock>) {
+    let (replies, waits) = (&worker.replies, &worker.waits);
     let mut shown = waits.changes();
     let mut checkpoints = FuturesUnordered::new();
     loop {
@@ -1220,7 +1274,7 @@ enum Expiry {
     Pending(Pending),
 }
 
-async fn save_due(worker: &Worker, ask: Ask, inbox: Inbox, taken: bool) {
+async fn save_due(worker: &Journal, ask: Ask, inbox: Inbox, taken: bool) {
     let (name, key) = gone_key(&ask);
     let subject = inbox.saved.subject();
     let covered = taken.then(|| Take::one(inbox.saved.clone()));
@@ -1285,7 +1339,7 @@ async fn save_due(worker: &Worker, ask: Ask, inbox: Inbox, taken: bool) {
         }
     }
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::service::tests::{
@@ -1360,7 +1414,11 @@ mod tests {
 
     async fn serve(worker: &Worker, hub: &Bus, m: &Message) -> Reply {
         let reply = worker.request(hub.clone(), m).await.unwrap();
-        worker.answer_piece(hub, m, reply.clone()).await.unwrap();
+        worker
+            .journal()
+            .answer_piece(hub, m, reply.clone())
+            .await
+            .unwrap();
         reply
     }
 
@@ -2076,7 +2134,8 @@ mod tests {
         };
         serve_next(&mut asks, "a", early).await;
         let grace = reader.lane.cfg.waits.get().reply_kept;
-        let mut sweep = std::pin::pin!(sweep(&reader, hub.clock()));
+        let journal = reader.journal();
+        let mut sweep = std::pin::pin!(sweep(&journal, hub.clock()));
         clock.set(early + grace);
         assert!(futures::poll!(&mut sweep).is_pending());
         let healthy_until = late + grace;
@@ -2137,7 +2196,8 @@ mod tests {
 
         let grace = site.reader.lane.cfg.waits.get().reply_kept;
         site.clock.set(short + grace);
-        let mut sweeping = std::pin::pin!(sweep(&site.reader, site.hub.clock()));
+        let journal = site.reader.journal();
+        let mut sweeping = std::pin::pin!(sweep(&journal, site.hub.clock()));
         assert!(futures::poll!(&mut sweeping).is_pending());
         let mut freed = site.reader.replies.freed.subscribe();
         freed.wait_for(|count| *count == 1).await.unwrap();
@@ -2146,6 +2206,7 @@ mod tests {
         let reply = reading.await.unwrap();
         assert_eq!(reply.state, State::Done);
         site.reader
+            .journal()
             .answer_piece(&site.hub, &request, reply)
             .await
             .unwrap();
@@ -2166,7 +2227,8 @@ mod tests {
         let (site, second) = two_inboxes().await;
         let grace = site.reader.lane.cfg.waits.get().reply_kept;
         let mut freed = site.reader.replies.freed.subscribe();
-        let mut sweeping = std::pin::pin!(sweep(&site.reader, site.hub.clock()));
+        let journal = site.reader.journal();
+        let mut sweeping = std::pin::pin!(sweep(&journal, site.hub.clock()));
         site.clock.set(site.a.env.until.unwrap() + grace);
         assert!(futures::poll!(&mut sweeping).is_pending());
         let (name, key) = gone_key(&ask_of(&site.a));
@@ -2205,6 +2267,7 @@ mod tests {
         let peer_hub = Faulty::with_clock(&hub, Arc::new(fast));
         let successor = worker(root.path()).await;
         successor
+            .journal()
             .checkpoint(
                 peer_hub.as_ref(),
                 &peer_ask,
@@ -2597,7 +2660,8 @@ mod tests {
             [site.a.env.reply.as_ref().unwrap()]
         .clone();
         let held_sweep = site.memory.gate(&format!("put:{primary}"));
-        let mut swept = std::pin::pin!(save_due(&site.reader, ask_id, inbox, true));
+        let journal = site.reader.journal();
+        let mut swept = std::pin::pin!(save_due(&journal, ask_id, inbox, true));
         assert!(futures::poll!(&mut swept).is_pending());
         held_sweep.reached().await;
         verification.open();
@@ -2689,6 +2753,7 @@ mod tests {
             let faulty = Faulty::at(&site.hub, "get", &primary, Fault::Away, 1);
             assert!(
                 site.reader
+                    .journal()
                     .answer_piece(&faulty, &later, Reply::refused(GONE))
                     .await
                     .is_err()
@@ -2746,7 +2811,8 @@ mod tests {
         let (name, key) = gone_key(&ask_of(&site.a));
         site.clock
             .set(site.a.env.until.unwrap() + site.reader.lane.cfg.waits.get().reply_kept);
-        let mut sweeping = std::pin::pin!(sweep(&site.reader, site.hub.clock()));
+        let journal = site.reader.journal();
+        let mut sweeping = std::pin::pin!(sweep(&journal, site.hub.clock()));
         let _ = futures::poll!(&mut sweeping);
         let (_, shard) = load_gone(site.hub.as_ref(), &name).await.unwrap();
         assert!(
@@ -2764,6 +2830,7 @@ mod tests {
         let _unsettled = failed_renewal(&mut site).await;
         let (name, key) = gone_key(&ask_of(&site.a));
         site.reader
+            .journal()
             .answer_piece(&site.hub, &site.a, Reply::refused(GONE))
             .await
             .unwrap();
@@ -2833,7 +2900,7 @@ mod tests {
             .cloned();
         if let Some(inbox) = local {
             assert_eq!(inbox.saved.until, renewed.env.until.unwrap());
-            save_due(&site.reader, ask.clone(), inbox, true).await;
+            save_due(&site.reader.journal(), ask.clone(), inbox, true).await;
         }
         assert!(
             !site
@@ -2968,7 +3035,11 @@ mod tests {
             result => {
                 let reply = result.unwrap();
                 assert_eq!(reply.state, State::Done);
-                successor.answer_piece(&site.hub, &b, reply).await.unwrap();
+                successor
+                    .journal()
+                    .answer_piece(&site.hub, &b, reply)
+                    .await
+                    .unwrap();
                 expect_data(answer).await;
                 carrier.ack().await.unwrap();
             }
@@ -3037,7 +3108,8 @@ mod tests {
         let (_, journal) = load_gone(hub.as_ref(), &name).await.unwrap();
         assert_eq!(journal[&key].active.len(), 1);
         clock.set(until + reader.lane.cfg.waits.get().reply_kept);
-        let mut sweeping = std::pin::pin!(sweep(&reader, hub.clock()));
+        let journal = reader.journal();
+        let mut sweeping = std::pin::pin!(sweep(&journal, hub.clock()));
         let _ = futures::poll!(&mut sweeping);
         let (_, journal) = load_gone(hub.as_ref(), &name).await.unwrap();
         assert!(
@@ -3064,11 +3136,9 @@ mod tests {
         let held = site
             .memory
             .gate(&format!("answer:{}", site.a.env.reply.as_ref().unwrap()));
-        let mut answer = std::pin::pin!(site.reader.answer_piece(
-            &site.hub,
-            &site.a,
-            Reply::refused(GONE)
-        ));
+        let journal = site.reader.journal();
+        let mut answer =
+            std::pin::pin!(journal.answer_piece(&site.hub, &site.a, Reply::refused(GONE)));
         assert!(futures::poll!(&mut answer).is_pending());
         held.reached().await;
         let (fresh, next) = ask(
@@ -3106,7 +3176,8 @@ mod tests {
         let (shard, key) = gone_key(&ask_of(&site.a));
         let checkpoint = site.memory.gate(&format!("put:{shard}"));
         let grace = site.reader.lane.cfg.waits.get().reply_kept;
-        let mut sweeping = std::pin::pin!(sweep(&site.reader, site.hub.clock()));
+        let journal = site.reader.journal();
+        let mut sweeping = std::pin::pin!(sweep(&journal, site.hub.clock()));
         site.clock.set(site.a.env.until.unwrap() + grace);
         assert!(futures::poll!(&mut sweeping).is_pending());
         checkpoint.reached().await;
@@ -3282,6 +3353,7 @@ mod tests {
             let (shard, key) = gone_key(&ask_of(&request));
             let saved = Pending::new(&former.lane.cfg.host, &request).unwrap();
             former
+                .journal()
                 .checkpoint_at(hub.as_ref(), &shard, &key, None, Some(&saved))
                 .await
                 .unwrap();

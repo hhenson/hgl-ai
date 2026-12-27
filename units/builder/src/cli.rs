@@ -6,7 +6,7 @@ use crate::{
     recipe::unit_ok,
     render::{self, SpeedRow},
     service::{
-        Builder, CLAIMS, Worker, check_identity, claim_doc, follow_waits, records,
+        Builder, CLAIMS, PREFIX, Worker, check_identity, claim_doc, follow_waits, records,
         resources::IN_FORCE, restore_waits, saved_host, stand_in, standby, waits_doc,
     },
     waits::Live,
@@ -234,7 +234,7 @@ async fn clear_handover(h: &dyn Hub, key: &str) -> Result<()> {
 }
 /// Serve until the first of `stops`, a handover or a failure, and then until the last
 /// build that runs has ended. While another builder has `builder.lock`, this one is a
-/// standby.
+/// standby. The lock goes as soon as only the builds that run are left.
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
     cfg: Settings,
@@ -276,7 +276,7 @@ pub(crate) async fn serve(
                 Some(lock) => lock,
                 None => {
                     let lock = standby::lock(path).await?;
-                    tracing::info!("the other builder has ended: taking work");
+                    tracing::info!("builder.lock is free: taking work");
                     unit.starting();
                     clear_handover(h.as_ref(), &key).await?;
                     lock
@@ -300,7 +300,7 @@ pub(crate) async fn serve(
             Some(()) = stops.next() => Ok(None),
         }
     };
-    let (_lock, lane) = match begun {
+    let (lock, lane) = match begun {
         Ok(Some(begun)) => begun,
         // No build runs yet.
         other => {
@@ -313,6 +313,9 @@ pub(crate) async fn serve(
             return display(json!({"stopped":true}));
         }
     };
+    // A remote obeys only the newest start, so there the lock stays until the last build ends.
+    let local = lane.cfg.remote.is_none();
+    let mut lock = Some(lock);
     let worker = Worker::new(lane);
     // From here on a start can run builds, so a stop waits for it and for them.
     let obeying = tokio::spawn(obey(worker.clone(), stops));
@@ -365,6 +368,9 @@ pub(crate) async fn serve(
         Ok(())
     }
     .await;
+    // A handover or a failure is no signal, and requests can take long to end. A build that
+    // needs a place again goes back to the queue from now on.
+    worker.close();
     // Without a finished start this builder has given no sign of life.
     if owning.is_some()
         && let Err(error) = worker.withdraw(h.as_ref()).await
@@ -385,7 +391,28 @@ pub(crate) async fn serve(
     }
     tracing::info!("no request is taken any more: exiting after the running builds");
     worker.quiesce();
-    worker.drained().await;
+    // After a start that failed the lock stays: it may have left more than its builds.
+    if let Some(ownership) = &mut owning
+        && local
+        && worker.hand_over(h.as_ref(), ownership).await
+    {
+        // Last of all: the next builder starts at once.
+        drop(lock.take());
+        tracing::info!("builder.lock is free: another builder takes work");
+        worker.finish_held(h.as_ref()).await;
+    } else {
+        tokio::select! {
+            biased;
+            () = worker.drained() => {}
+            () = worker.ended_running() => {
+                // It can be at the end of a build that waits for the hub.
+                if let Some(ownership) = &owning {
+                    ownership.abort();
+                }
+                worker.drained().await;
+            }
+        }
+    }
     worker.share_peaks(h.as_ref()).await;
     if let Some(ownership) = owning
         && !ownership.is_finished()
@@ -676,7 +703,7 @@ impl Filter {
         }
         Ok(filter)
     }
-    fn apply(&self, rows: &mut Vec<Value>) {
+    fn matches(&self, row: &Value) -> bool {
         let wanted = [
             ("unit", self.unit.as_deref()),
             ("repo", self.repo.as_deref()),
@@ -685,18 +712,47 @@ impl Filter {
             ("host", self.host.as_deref()),
             ("purpose", self.purpose.as_deref()),
         ];
-        rows.retain(|r| {
-            wanted
-                .iter()
-                .all(|(key, want)| want.is_none_or(|want| r[*key] == want))
-        });
-        if let Some(limit) = self.limit {
-            // An ID starts with the time it was made.
-            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
-            rows.truncate(limit);
+        wanted
+            .iter()
+            .all(|(key, want)| want.is_none_or(|want| row[*key] == want))
+    }
+
+    async fn newest(&self, h: &dyn Hub, limit: usize) -> Result<Vec<Value>> {
+        let builds = h.doc_keys(PREFIX).await?;
+        let claims = h.doc_keys(CLAIMS).await?;
+        let mut names = BTreeMap::new();
+        for name in &claims {
+            if let Some(id) = name.strip_prefix(CLAIMS) {
+                names.entry(id).or_insert((None, None)).1 = Some(name);
+            }
         }
+        for name in &builds {
+            if let Some(id) = name.strip_prefix(PREFIX) {
+                names.entry(id).or_insert((None, None)).0 = Some(name);
+            }
+        }
+
+        let mut rows = Vec::new();
+        // The ID starts with the time of the request and is the suffix of both keys.
+        for (id, (build, claim)) in names.into_iter().rev() {
+            let mut row = match build {
+                Some(name) => h.doc_get(name).await?.map(|doc| doc.value),
+                None => None,
+            };
+            if let (None, Some(name)) = (&row, claim) {
+                row = h.doc_get(name).await?.map(|doc| untaken(id, &doc.value));
+            }
+            if let Some(row) = row.filter(|r| self.matches(r)) {
+                rows.push(row);
+                if rows.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
     }
 }
+
 const SPEED: &str = "speed [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--limit N]";
 /// Platform selector for `speed`: an OS alone, or `<os>-<arch>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -991,20 +1047,25 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
     match cmd {
         "list" => {
             let filter = Filter::parse(args)?;
-            let mut rows = records(h).await?;
-            let known: BTreeSet<_> = rows
-                .iter()
-                .filter_map(|r| r["id"].as_str().map(str::to_owned))
-                .collect();
-            for name in h.doc_keys(CLAIMS).await? {
-                if let Some(id) = name.strip_prefix(CLAIMS)
-                    && !known.contains(id)
-                    && let Some(claim) = h.doc_get(&name).await?
-                {
-                    rows.push(untaken(id, &claim.value));
+            let mut rows = if let Some(limit) = filter.limit {
+                filter.newest(h, limit).await?
+            } else {
+                let mut rows = records(h).await?;
+                let known: BTreeSet<_> = rows
+                    .iter()
+                    .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                    .collect();
+                for name in h.doc_keys(CLAIMS).await? {
+                    if let Some(id) = name.strip_prefix(CLAIMS)
+                        && !known.contains(id)
+                        && let Some(claim) = h.doc_get(&name).await?
+                    {
+                        rows.push(untaken(id, &claim.value));
+                    }
                 }
-            }
-            filter.apply(&mut rows);
+                rows.retain(|row| filter.matches(row));
+                rows
+            };
             // `status` has the texts of an artifact's files.
             for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                 row.remove("files");
@@ -1133,6 +1194,9 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                         }
                     }
                 };
+            }
+            if cmd == "artifact" && b["bytes"].is_string() {
+                b["large"] = true.into();
             }
             if cmd == "run" && b["id"].is_null() {
                 b["id"] = new_build_id().into();
@@ -1433,6 +1497,14 @@ mod tests {
         ] {
             let want: Vec<_> = want.iter().map(|n| id(*n)).collect();
             assert_eq!(list(line).await, want, "{line}");
+        }
+
+        // A short list has enough matches before it reaches this older build.
+        let old = hub.gate(&format!("get:doc.builder.build.{}", id(0)));
+        tokio::select! {
+            biased;
+            () = old.reached() => panic!("the limited list read an older build"),
+            shown = list("--status fail --limit 1") => assert_eq!(shown, vec![id(3)]),
         }
     }
 

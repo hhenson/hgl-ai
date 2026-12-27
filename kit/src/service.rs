@@ -3,8 +3,8 @@
 //! (`skip`, `unskip`). Keeps `doc.<unit>.aside.<id>`, publishes `evt.<unit>.override`
 //! and records each override once for its id in `doc.<unit>.override.<id>`. Its first
 //! write for an override, before anything is done, is `doc.<unit>.override-claim.<id>`.
-//! While it runs it writes `doc.<unit>.alive.<host>` (`alive`). It tells systemd once it is
-//! ready (`ready`).
+//! While it runs it writes `doc.<unit>.alive.<host>` (`alive`). It tells systemd or the
+//! Windows service control manager once it is ready (`ready`).
 //!
 //! A message that the unit cannot get past stays where it is and is tried again on the
 //! hub's clock, so nothing behind it is lost; `skip` sets it aside (v2's dead-letter
@@ -12,7 +12,7 @@
 //! on. The build stamp, the start time and the stop between units of work are v2's
 //! (`crates/bus/src/upgrade.rs`).
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +37,8 @@ use crate::way::{
 
 mod alive;
 mod ready;
+#[cfg(any(windows, test))]
+pub mod scm;
 mod stopping;
 
 pub(crate) use ready::omit_socket;
@@ -258,7 +260,7 @@ pub struct Service {
     retry: chrono::Duration,
     history: usize,
     host_file: Option<PathBuf>,
-    notify: Option<OsString>,
+    notify: Option<ready::Target>,
 }
 
 impl Service {
@@ -278,7 +280,7 @@ impl Service {
             retry: chrono::Duration::seconds(30),
             history: 1024,
             host_file: settings::process_path().ok(),
-            notify: ready::socket(),
+            notify: ready::target(),
         }
     }
 
@@ -355,7 +357,7 @@ impl Service {
     /// The socket of the service manager, in place of the process's own `NOTIFY_SOCKET`. It
     /// gets `READY=1` once the service takes its requests and no check of its health fails.
     pub fn notify_socket(mut self, name: &OsStr) -> Self {
-        self.notify = Some(name.to_owned());
+        self.notify = Some(ready::Target::Socket(name.to_owned()));
         self
     }
 

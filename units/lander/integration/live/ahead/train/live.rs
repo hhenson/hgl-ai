@@ -49,6 +49,164 @@ async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
     Ok(())
 }
 
+async fn missing_fork(run: &Run) -> Result<()> {
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    std::fs::write(hooks.join("missing-fork-36"), "")?;
+    let opened = Draft::new("evt.forge.pr", json!({"kind":"pull-request-opened"}));
+    let about = About {
+        repo: Some("demo".into()),
+        pr: Some(36),
+        ..Default::default()
+    };
+    run.fleet.hub("forge").publish(opened.about(about)).await?;
+    caught_up(run).await
+}
+
+#[tokio::test]
+async fn a_missing_fork_allows_an_unrelated_train_only_with_a_known_base() -> Result<()> {
+    let (run, _) = repository_play(TESTS, &["src/a"], 1, PASS).await?;
+    enable(&run, 16, 4)?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    std::fs::write(hooks.join("missing-base"), "")?;
+    missing_fork(&run).await?;
+    idle(&run).await;
+    let hub = run.fleet.hub("lander");
+    let seen = hub.doc_get(VISITS).await?.unwrap();
+    assert!(seen.value["refused"]["36"].is_null());
+    assert!(gates(&run.hub).is_empty());
+    assert!(landings(&run.hub).is_empty());
+
+    // The identity probe works in both cases. Only the question about
+    // queued PR 34 now proves the base exists. PR 36 remains unqueued.
+    std::fs::remove_file(hooks.join("missing-base"))?;
+    run.until(landed).await?;
+    assert_eq!(landings(&run.hub), [34]);
+    let seen = hub.doc_get(VISITS).await?.unwrap();
+    assert!(seen.value["refused"]["36"].is_null());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_fork_keeps_its_lost_visit_cutoff_after_restart() -> Result<()> {
+    use hgl_ai_lander::visits::Visits;
+
+    // PR 35 is either unqueued or asked twice while its fork is missing.
+    for queued in [1, 2] {
+        let (run, _) = repository(&["src/a", "src/b"], queued).await?;
+        enable(&run, 16, 1)?;
+        let hub = run.fleet.hub("lander");
+        let mut doc = hub.doc_get(VISITS).await?.unwrap();
+        doc.value["seen"]["35"] = json!("damaged");
+        hub.doc_update(VISITS, doc.value, doc.revision).await?;
+        let hooks = run.fleet.rig.primary.path().join("hooks");
+        let missing = hooks.join("missing-fork-35");
+        std::fs::write(&missing, "")?;
+        idle(&run).await;
+        assert_eq!(saved_tip(&run).await?.pr, 34);
+        let saved = hub.doc_get(VISITS).await?.unwrap().value;
+        assert!(saved["unsure"].is_null());
+        let row = &saved["refused"]["35"];
+        assert_eq!(row["local"], json!(false));
+        assert_eq!(row["unsure"], json!(true));
+
+        // The same head becomes visible without another Forge event.
+        let run = run.restarted().await?;
+        std::fs::remove_file(missing)?;
+        let before = hub.events_tail().await?.seq;
+        idle(&run).await;
+        let visits = Visits::load(hub, "demo").await?;
+        let after = visits.after(35, visits.evt().await?.created).unwrap();
+        assert!(after >= before);
+        assert_eq!(visits.began(35), Some(after + 1));
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+async fn observe_pull(run: &Run, pr: u64) -> Result<()> {
+    // The fixture normally puts told at u64::MAX. Let the initial
+    // Forge read and any later base edits advance it normally.
+    let hub = run.fleet.hub("lander");
+    let mut seen = hub.doc_get(VISITS).await?.unwrap();
+    seen.value["seen"][pr.to_string()]["told"] = json!(0);
+    hub.doc_update(VISITS, seen.value, seen.revision).await?;
+    Ok(())
+}
+
+async fn base_edit(run: &Run, pr: u64) -> Result<()> {
+    let edit = Draft::new(
+        "evt.forge.pr",
+        json!({"kind":"pull-request-edited","base_changed":true}),
+    )
+    .about(About {
+        repo: Some("demo".into()),
+        pr: Some(pr),
+        ..Default::default()
+    });
+    run.fleet.hub("forge").publish(edit).await?;
+    caught_up(run).await
+}
+
+#[tokio::test]
+async fn the_base_recovers_between_the_first_question_and_confirmation() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    observe_pull(&run, 34).await?;
+    enable(&run, 16, 1)?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    let once = hooks.join("missing-base-once-34");
+    std::fs::write(&once, "")?;
+    idle(&run).await;
+    assert!(!once.exists());
+    let questions = std::fs::read_to_string(hooks.join("questions"))?;
+    assert!(questions.contains("34\n35\n34\n"), "{questions}");
+    let hub = run.fleet.hub("lander");
+    let seen = hub.doc_get(VISITS).await?.unwrap();
+    assert!(seen.value["refused"]["34"].is_null());
+    let doc = hub.doc_get(KEY).await?.unwrap();
+    let members = doc.value["train_gate"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    let tip = saved_tip(&run).await?;
+    let run = run.restarted().await?;
+    pass_tip(&run, &tip).await?;
+    run.until(landed).await?;
+    assert_eq!(landings(&run.hub), [34, 35]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retargeting_one_member_drains_the_gate_and_leaves_the_other_free() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    observe_pull(&run, 34).await?;
+    enable(&run, 16, 4)?;
+    idle(&run).await;
+    let old = saved_tip(&run).await?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    std::fs::write(hooks.join("retargeted-34"), "")?;
+    base_edit(&run, 34).await?;
+    idle(&run).await;
+    assert_eq!(gates(&run.hub).len(), 2);
+    let status = told(&run.hub, 34);
+    let reason = row(status.last().unwrap(), 5).1;
+    assert!(reason.contains("receiver refused"), "{reason}");
+    let run = run.restarted().await?;
+    pass_tip(&run, &old).await?;
+    idle(&run).await;
+    assert_eq!(gates(&run.hub).len(), 4);
+    let next = saved_tip(&run).await?;
+    assert_eq!(next.pr, 35);
+    assert_eq!(next.main, run.fleet.rig.staged.main);
+    assert_ne!(next.merge, old.merge);
+    pass_tip(&run, &next).await?;
+    idle(&run).await;
+    assert_eq!(landings(&run.hub), [35]);
+    assert_eq!(run.fleet.asks().await?[0]["pr"], 34);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn pause_after_restart_drains_before_releasing_the_repository() -> Result<()> {
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
@@ -196,21 +354,6 @@ async fn saved_tip(run: &Run) -> Result<Staged> {
     )?)
 }
 
-async fn pass_jobs(run: &Run, jobs: &[Message], tree: &str) -> Result<()> {
-    for m in jobs {
-        answer_gate(
-            run.fleet.hub("builder").as_ref(),
-            run.fleet.hub("tester").as_ref(),
-            Work::Planned(TESTS, &[("unit", false)]),
-            m,
-            m.body["id"].as_str().unwrap(),
-            tree,
-        )
-        .await?;
-    }
-    caught_up(run).await
-}
-
 #[tokio::test]
 async fn individual_work_drains_but_its_history_and_pass_do_not_control_handoff() -> Result<()> {
     let (run, _) = repository(&["src/a"], 1).await?;
@@ -227,7 +370,7 @@ async fn individual_work_drains_but_its_history_and_pass_do_not_control_handoff(
             .contains("individual")
     );
     assert!(hub.doc_get(ROSTER).await?.is_none());
-    pass_jobs(&run, &jobs, &run.fleet.rig.staged.tree).await?;
+    answer_jobs(&run, &jobs, &run.fleet.rig.staged.tree, PASS).await?;
     let tester = run.fleet.hub("tester");
     let verdict = &stated(&run.hub, "evt.tester.verdict")[0];
     let key = format!("doc.tester.run.{}", verdict.body["id"].as_str().unwrap());
@@ -388,7 +531,7 @@ async fn id_taken_retries_and_lands_without_waiting_for_or_stopping_the_foreign_
     let jobs = stated(&run.hub, GATE);
     assert_eq!(jobs.len(), 3);
     assert_eq!(jobs[2].body["platform"], first.body["platform"]);
-    pass_jobs(&run, &jobs[1..], &members[0].tree).await?;
+    answer_jobs(&run, &jobs[1..], &members[0].tree, PASS).await?;
     assert!(run.lander.exercise_train("demo").await?);
     assert_eq!(builder.doc_get(&key).await?.unwrap().revision, revision);
     assert!(
@@ -424,7 +567,38 @@ async fn isolation_runs_the_next_probe_before_waiting_and_honours_a_pause() -> R
         assert_eq!(doc.value["train_gate"]["search"].is_object(), !pause);
         assert_eq!(gates(&run.hub).len(), if pause { 2 } else { 4 });
         assert!(stated(&run.hub, REFUSED).is_empty());
-        run.running.stop().await?;
+        if pause {
+            idle(&run).await;
+            let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+            assert!(doc.value["train_gate"].is_null());
+            let run = run.restarted().await?;
+            enable(&run, 16, 4)?;
+            idle(&run).await;
+            let jobs = stated(&run.hub, GATE);
+            assert_eq!(jobs.len(), 4);
+            for job in &jobs[2..] {
+                assert_eq!(job.body["head"], tip.merge);
+                let id = &job.body["id"];
+                assert!(jobs[..2].iter().all(|old| &old.body["id"] != id));
+            }
+            answer_jobs(&run, &jobs[2..], &tip.tree, Work::BuildFails).await?;
+            idle(&run).await;
+            let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+            let member = &doc.value["train_gate"]["members"][0];
+            let first: Staged = serde_json::from_value(member["staged"].clone())?;
+            assert_eq!(gates(&run.hub).len(), 6);
+            pass_tip(&run, &first).await?;
+            idle(&run).await;
+            assert_eq!(stated(&run.hub, REFUSED)[0].body["request"], "land-35");
+            let jobs = stated(&run.hub, GATE);
+            assert_eq!(jobs.len(), 8);
+            answer_jobs(&run, &jobs[6..], &first.tree, PASS).await?;
+            run.until(landed).await?;
+            assert_eq!(landings(&run.hub), [34]);
+            run.running.stop().await?;
+        } else {
+            run.running.stop().await?;
+        }
     }
     Ok(())
 }
@@ -477,8 +651,18 @@ async fn draining_shows_an_unrecorded_hand_merge() -> Result<()> {
 
 #[tokio::test]
 async fn a_front_refusal_and_a_withdrawn_gate_each_continue_without_a_clock_tick() -> Result<()> {
+    withdrawn_gate(false).await
+}
+
+#[tokio::test]
+async fn an_unseen_fork_cannot_keep_a_fully_retargeted_gate_in_the_roster() -> Result<()> {
+    withdrawn_gate(true).await
+}
+
+async fn withdrawn_gate(retarget: bool) -> Result<()> {
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
-    enable(&run, 16, 4)?;
+    observe_pull(&run, 35).await?;
+    enable(&run, 16, 1)?;
     let rig = &run.fleet.rig;
     let other = with_text(&rig.primary, &rig.staged.main, "src/a", "other\n").await?;
     rig.primary
@@ -488,7 +672,19 @@ async fn a_front_refusal_and_a_withdrawn_gate_each_continue_without_a_clock_tick
     assert_eq!(stated(&run.hub, REFUSED).len(), 1);
     assert_eq!(saved_tip(&run).await?.pr, 35);
     assert_eq!(gates(&run.hub).len(), 2);
-    stack::leaves(&run, 35).await?;
+    if retarget {
+        let hooks = rig.primary.path().join("hooks");
+        std::fs::write(hooks.join("retargeted-35"), "")?;
+        base_edit(&run, 35).await?;
+    } else {
+        stack::leaves(&run, 35).await?;
+    }
+    missing_fork(&run).await?;
+    idle(&run).await;
+    let shown = health(&run.fleet).await?;
+    assert!(shown.contains("the visit of #36 is not known"), "{shown}");
+    let hub = run.fleet.hub("lander");
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
     let builder = run.fleet.hub("builder");
     for m in stated(&run.hub, GATE) {
         let key = format!("doc.builder.build.{}", m.body["id"].as_str().unwrap());
@@ -497,8 +693,9 @@ async fn a_front_refusal_and_a_withdrawn_gate_each_continue_without_a_clock_tick
         builder.doc_update(&key, job.value, job.revision).await?;
     }
     idle(&run).await;
-    let hub = run.fleet.hub("lander");
+    assert!(hub.doc_get(KEY).await?.unwrap().value["train_gate"].is_null());
     assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert_eq!(gates(&run.hub).len(), 2);
     assert!(attempts(&run.fleet.rig.primary).is_empty());
     run.running.stop().await?;
     Ok(())

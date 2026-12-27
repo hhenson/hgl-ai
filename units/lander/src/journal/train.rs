@@ -356,6 +356,29 @@ pub(crate) fn train_key(repo: &str, tip: &str) -> Result<String> {
     Ok(format!("doc.lander.overlaps.{}.{tip}", queue::token(repo)?))
 }
 
+pub(crate) fn publication_key(repo: &str, tip: &str) -> Result<String> {
+    ensure!(crate::git::full_head(tip), "invalid published train tip");
+    let token = queue::token(repo)?;
+    Ok(format!("doc.lander.published.{token}.{tip}"))
+}
+
+/// Renewal can archive membership before stating the events. Keep a
+/// separate receipt only after every member's publication was verified.
+pub(super) async fn published<'a>(
+    h: &dyn Hub,
+    repo: &str,
+    tip: &str,
+    members: impl Iterator<Item = (u64, &'a str, &'a str)>,
+) -> Result<()> {
+    let key = publication_key(repo, tip)?;
+    let mut rows = Vec::new();
+    for (pr, head, merge) in members {
+        rows.push(json!({"pr":pr,"head":head,"merge":merge}));
+    }
+    let receipt = json!({"repo":repo,"tip":tip,"members":rows});
+    write_once(h, &key, receipt).await
+}
+
 /// A later dispatch replaces the record. Keep membership even without
 /// overlaps so a replacement lacking the train mark can recognise it.
 pub(super) async fn archive_overlaps(
@@ -409,6 +432,12 @@ impl Record {
     pub(super) async fn archive_overlaps(&self, h: &dyn Hub) -> Result<()> {
         if let Some(saved) = &self.train {
             archive_overlaps(h, &self.ask.repo, &saved.attempt, &saved.overlaps).await?;
+            let land = &saved.attempt.land;
+            let members = land
+                .members
+                .iter()
+                .map(|m| (m.pr, m.head.as_str(), m.merge.as_str()));
+            published(h, &self.ask.repo, &land.tip, members).await?;
         }
         Ok(())
     }

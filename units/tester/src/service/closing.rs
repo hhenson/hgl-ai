@@ -38,6 +38,69 @@ pub(super) async fn opened_since(h: &dyn Hub, t: &Value, place: u64) -> Result<b
     Ok(doc.is_some_and(|d| at(&d, "opened") > Some(place)))
 }
 
+impl Worker {
+    /// Hold intake from the last check of this task through the closure write.
+    /// An in-flight create is resolved by the visible row or by the end of
+    /// its writer. Neither wait may block intake for unrelated tasks.
+    pub(super) async fn intake_for_close(
+        &self,
+        h: &dyn Hub,
+        t: &Value,
+        place: u64,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, Intake>>> {
+        let name = t.to_string();
+        let mut checked = BTreeSet::new();
+        let mut lock = self.intake.lock().await;
+        loop {
+            // Check again after every wait. A later assignment takes priority.
+            if opened_since(h, t, place).await? {
+                return Ok(None);
+            }
+            // A handler used before start has no snapshot yet.
+            if lock.by_task.is_none() {
+                let rows = records(h).await?;
+                lock.by_task = Some(HashMap::new());
+                for r in rows.iter().filter(|r| self.owns(r)) {
+                    lock.remember(r);
+                }
+                continue;
+            }
+            let Some(ids) = lock.creating.get(&name) else {
+                return Ok(Some(lock));
+            };
+            let Some(id) = ids.difference(&checked).next().cloned() else {
+                return Ok(Some(lock));
+            };
+            drop(lock);
+            let doc = key(&id);
+            let queue = self.queues.get(id.clone());
+            let (row, _permit) = tokio::select! {
+                biased;
+                permit = queue.acquire() => {
+                    // A failed create can leave no row. Keep a new attempt
+                    // out until we have removed the old entry.
+                    let permit = permit?;
+                    (h.doc_get(&doc).await?, Some(permit))
+                }
+                visible = visible_run(h, &doc) => (Some(visible?), None),
+            };
+            lock = self.intake.lock().await;
+            if let Some(row) = row {
+                if let Some(ids) = lock.creating.get(&name)
+                    && ids.contains(&id)
+                    && self.owns(&row.value)
+                    && task(&row.value).as_ref() == Some(t)
+                {
+                    lock.remember(&row.value);
+                }
+                checked.insert(id);
+            } else {
+                lock.finish_create(&name, &id);
+            }
+        }
+    }
+}
+
 /// The decision at `place` ended the task.
 pub(super) async fn close(h: &dyn Hub, t: &Value, place: u64) -> Result<()> {
     let mut over = t.clone();

@@ -6,11 +6,12 @@ use crate::{
     exec::{Cancel, FileVersion, StepSpec, Workspace},
     lane::cleanup,
 };
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry as MapEntry},
     fs,
     io::{Error, ErrorKind, Result},
-    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -18,9 +19,12 @@ use std::{
 #[derive(Clone, PartialEq)]
 enum Kind {
     Dir,
+    #[cfg(unix)]
     Link(PathBuf),
     /// Any write or chmod changes one of the times.
     File {
+        #[cfg(windows)]
+        digest: [u8; 32],
         id: (u64, u64),
         len: u64,
         mtime: (i64, i64),
@@ -217,6 +221,9 @@ struct Plan {
 impl Plan {
     /// The unpacked files. They are only read: a retry checks them again.
     fn pack(&mut self, from: &Path, name: &'static str) -> Result<()> {
+        #[cfg(windows)]
+        let mode = 0o700;
+        #[cfg(unix)]
         let mode = fs::metadata(from)?.mode() & 0o7777;
         let kind = Kind::Dir;
         self.sources.push((from.to_owned(), name));
@@ -291,11 +298,14 @@ impl Plan {
             let index = self.from[path];
             let (from, place) = &self.sources[index];
             let dest = root.join(path);
+            #[cfg(windows)]
+            let _pin = hgl_ai_kit::windows::Directory::open(dest.parent().unwrap(), false)?;
             match &entry.kind {
                 Kind::Dir => {
                     fs::create_dir(&dest)?;
                     dirs.push((dest, entry.mode));
                 }
+                #[cfg(unix)]
                 Kind::Link(target) => {
                     // A link to its own workspace keeps its place in this one.
                     let target = target
@@ -333,12 +343,17 @@ fn discard(root: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     /// Each path whose mode this thread set.
     static CHMODS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(windows)]
+fn chmod(_: &Path, _: u32) -> Result<()> {
+    Ok(())
+}
+#[cfg(unix)]
 fn chmod(path: &Path, mode: u32) -> Result<()> {
     #[cfg(test)]
     CHMODS.with_borrow_mut(|set| set.push(path.to_owned()));
@@ -357,6 +372,52 @@ enum Access {
 }
 
 /// Every directory, link and file below `root`, parents first.
+#[cfg(windows)]
+fn scan(root: &Path, _: Access) -> Result<Tree> {
+    use hgl_ai_kit::windows::Directory;
+    let mut tree = Tree::new();
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
+        let pin = Directory::open(&root.join(&dir), false)?;
+        for entry in fs::read_dir(pin.path())? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| ErrorKind::InvalidInput)?;
+            let path = dir.join(&name);
+            let kind = if entry.file_type()?.is_dir() {
+                dirs.push(path.clone());
+                Kind::Dir
+            } else {
+                let file = pin.read(&name)?;
+                let (volume, index, len, time, _) = super::windows::version(&file)?;
+                use sha2::{Digest, Sha256};
+                let mut digest = Sha256::new();
+                std::io::copy(&mut &file, &mut digest)?;
+                Kind::File {
+                    digest: digest.finalize().into(),
+                    id: (volume, index),
+                    len,
+                    mtime: (time, 0),
+                    ctime: (0, 0),
+                }
+            };
+            tree.insert(path, Entry { kind, mode: 0o700 });
+        }
+    }
+    Ok(tree)
+}
+
+#[cfg(windows)]
+fn copy(from: &Path, to: &Path, _: u32, _: (i64, i64)) -> Result<()> {
+    let mut input = super::windows::read(from)?;
+    let mut output = fs::File::create_new(to)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.set_modified(input.metadata()?.modified()?)
+}
+
+#[cfg(unix)]
 fn scan(root: &Path, access: Access) -> Result<Tree> {
     let mut tree = Tree::new();
     let mut dirs = vec![PathBuf::new()];
@@ -399,6 +460,7 @@ fn scan(root: &Path, access: Access) -> Result<Tree> {
 }
 
 /// The filesystem shares the bytes where it can.
+#[cfg(unix)]
 fn copy(from: &Path, to: &Path, mode: u32, (sec, nsec): (i64, i64)) -> Result<()> {
     use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
     // Two names of the plan can be one name to a filesystem that folds case.
@@ -418,7 +480,7 @@ fn copy(from: &Path, to: &Path, mode: u32, (sec, nsec): (i64, i64)) -> Result<()
     Ok(utimensat(CWD, to, &times, AtFlags::empty())?)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
