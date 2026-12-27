@@ -55,7 +55,7 @@ pub(crate) async fn unmark(ctx: &Ctx) {
         "ready_origin",
         "visit_origin",
         "trigger_origin",
-        "objection_origin",
+        "objected",
     ];
     fn strip(v: &mut Value) {
         match v {
@@ -918,14 +918,38 @@ async fn a_review_of_todays_evt_renews_an_ask_that_an_older_answer_ended() {
     }
 }
 
+fn closed(seq: u64) -> Message {
+    let mut m = pr(seq, "opened", HEAD, None);
+    m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+    m
+}
+
 #[tokio::test]
 async fn an_undated_ask_of_an_earlier_visit_faults_no_later_one() {
     // The row has the step of the ask, or has it no more. The answer can come at
-    // the very place that the ask had.
-    for (stands, place) in [(true, 90), (false, 90), (true, 81), (false, 81)] {
+    // the very place that the ask had. Another pull request, all of today's EVT, can
+    // be followed at the upgrade: its age tells nothing of the ask.
+    for (stands, place, second) in [
+        (true, 90, false),
+        (false, 90, false),
+        (true, 81, false),
+        (false, 81, false),
+        (false, 90, true),
+    ] {
         let (mut p, unit, ctx, _a) = queued_at(|_| (), 81).await;
         let mut late = re(&p, refusal(0, "checks_failed", "BLOCKED", false));
         late.env.id = "late".into();
+        if second {
+            give(&ctx, &closed(85)).await;
+        }
+        remake(&p);
+        queue(&p, None).await;
+        if second {
+            let opened = pr(0, "opened-with-files", HEAD, Some(12));
+            give(&ctx, &on_41(&p, opened, "opened-41")).await;
+            let read = pr(0, "read", HEAD, Some(12));
+            give(&ctx, &on_41(&p, read, "read-41")).await;
+        }
         unmark(&ctx).await;
         if !stands {
             revise(&p, "coordinator", "doc.coordinator.pool", |v| {
@@ -933,15 +957,19 @@ async fn an_undated_ask_of_an_earlier_visit_faults_no_later_one() {
             })
             .await;
         }
-        remake(&p);
-        queue(&p, None).await;
         // Today's EVT is past the place of the ask already.
         upgrade(&p, place - 2);
         inject(&p, &mut late);
         assert_eq!(late.place.seq, place);
         upgrade(&p, 100);
+        if second {
+            let mut shut = closed(45);
+            shut.env.about.as_mut().unwrap().pr = Some(41);
+            give(&ctx, &shut).await;
+            give(&ctx, &pr(46, "opened", HEAD, Some(12))).await;
+        }
         returns(&ctx).await;
-        let case = format!("{stands} {place}");
+        let case = format!("{stands} {place} {second}");
         assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{case}");
         give(&ctx, &late).await;
         assert!(all(&p, "note.sendback").is_empty(), "{case}");
@@ -955,9 +983,7 @@ async fn an_undated_ask_of_an_earlier_visit_faults_no_later_one() {
 async fn a_ready_that_names_no_pull_request_counts_after_a_higher_old_close() {
     for marked in [true, false] {
         let (p, _, ctx, _a) = queued(|_| ()).await;
-        let mut close = pr(80, "opened", HEAD, None);
-        close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
-        give(&ctx, &close).await;
+        give(&ctx, &closed(80)).await;
         if !marked {
             unmark(&ctx).await;
         }
@@ -1039,45 +1065,6 @@ fn on_41(p: &Player, mut m: Message, id: &str) -> Message {
     }
     inject(p, &mut m);
     m
-}
-
-#[tokio::test]
-async fn the_age_of_another_pull_request_dates_no_ask() {
-    let closed = |mut m: Message| {
-        m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
-        m
-    };
-    let (mut p, unit, ctx, _a) = queued_at(|_| (), 81).await;
-    let mut late = re(&p, refusal(0, "checks_failed", "BLOCKED", false));
-    late.env.id = "late".into();
-    give(&ctx, &closed(pr(85, "opened", HEAD, None))).await;
-    remake(&p);
-    queue(&p, None).await;
-    // All that is known of the second one is of today's EVT.
-    for (m, id) in [
-        (pr(0, "opened-with-files", HEAD, Some(12)), "opened-41"),
-        (pr(0, "read", HEAD, Some(12)), "read-41"),
-    ] {
-        give(&ctx, &on_41(&p, m, id)).await;
-    }
-    unmark(&ctx).await;
-    revise(&p, "coordinator", "doc.coordinator.pool", |v| {
-        v["row"]["routing"]["land"] = Value::Null;
-    })
-    .await;
-    upgrade(&p, 88);
-    inject(&p, &mut late);
-    assert_eq!(late.place.seq, 90);
-    upgrade(&p, 100);
-    let mut shut = closed(pr(45, "opened", HEAD, None));
-    shut.env.about.as_mut().unwrap().pr = Some(41);
-    give(&ctx, &shut).await;
-    give(&ctx, &pr(46, "opened", HEAD, Some(12))).await;
-    returns(&ctx).await;
-    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
-    give(&ctx, &late).await;
-    assert!(all(&p, "note.sendback").is_empty());
-    keeps_contracts(&mut p, &unit);
 }
 
 #[tokio::test]

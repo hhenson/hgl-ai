@@ -154,10 +154,18 @@ impl Withheld {
         &self.text
     }
 
+    pub fn named(&self) -> Named {
+        let what = Sha256::digest(format!("{}\n{}", self.seat, self.text));
+        Named {
+            at: self.at(),
+            what: format!("{what:x}"),
+        }
+    }
+
     pub fn objection(&self) -> Objection {
         Objection {
             seq: self.seq,
-            origin: self.origin,
+            named: self.named(),
             reviewer: self.seat.clone(),
             role: ARCHITECT.into(),
             model: String::new(),
@@ -308,34 +316,60 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
     })
 }
 
+/// A finding or an objection, as a send-back or a dispute saves it. Where two EVTs
+/// have gone, the place does not tell theirs apart, so its content does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Named {
+    pub at: At,
+    /// Empty where an earlier version left more than one that it can be. Then it is
+    /// none of them.
+    #[serde(default)]
+    what: String,
+}
+
+impl Named {
+    pub fn is(&self, other: &Self) -> bool {
+        !self.what.is_empty() && self.what == other.what && self.at.is(&other.at)
+    }
+}
+
 /// What a send-back tells its author about one review, or about an architect's
 /// objection.
 pub(crate) struct Objection {
     pub seq: u64,
-    /// The EVT that `seq` is of.
-    pub origin: Option<Origin>,
     pub reviewer: String,
     /// The reviewer's role, which names its stage, or [`ARCHITECT`].
     pub role: String,
     /// Empty for an architect's objection, which names none.
     pub model: String,
     pub summary: String,
+    pub named: Named,
 }
 
 impl Objection {
     pub fn at(&self) -> At {
-        At {
-            seq: self.seq,
-            origin: self.origin,
-        }
+        self.named.at
     }
 }
 
 impl Seen {
+    pub fn named(&self) -> Named {
+        // A very old row has no digest of the whole.
+        let what = if self.original.is_empty() {
+            &self.evidence
+        } else {
+            &self.original
+        };
+        Named {
+            at: self.at(),
+            what: what.clone(),
+        }
+    }
+
     pub fn objection(&self, model_bytes: usize) -> Objection {
         Objection {
             seq: self.seq,
-            origin: self.origin,
+            named: self.named(),
             reviewer: self
                 .reviewer
                 .as_ref()
@@ -585,31 +619,37 @@ impl Proofs {
         all.reduce(|a, b| if a.at().newer(&b.at()) { a } else { b })
     }
 
-    /// The EVT of what this role said against the head at a place that an earlier
-    /// version saved alone. Those have to be dated first. If two EVTs each have such
-    /// a word there, or none is known, it is of one that has gone.
-    pub fn said_origin(&self, pr: u64, head: &str, role: &str, seq: u64) -> Origin {
-        let found: Vec<_> = if role == ARCHITECT {
+    /// What this role said against the head at a place that an earlier version saved
+    /// alone. Those have to be dated first. If two EVTs each have such a word there,
+    /// or none is known, it is none of them.
+    pub fn said(&self, pr: u64, head: &str, role: &str, seq: u64) -> Named {
+        let mut found: Vec<_> = if role == ARCHITECT {
             let held = self.withheld.values();
             held.filter(|o| o.seq == seq && o.head == head)
-                .map(|o| o.origin)
+                .map(Withheld::named)
                 .collect()
         } else {
             let seen = self.seen.values();
             seen.filter(|s| s.seq == seq && s.pr == pr && s.head == head)
                 .filter(|s| s.role() == Some(role))
-                .map(|s| s.origin)
+                .map(Seen::named)
                 .collect()
         };
-        match found[..] {
-            [Some(origin)] => origin,
-            _ => Origin::GONE,
+        match found.pop() {
+            Some(one) if found.is_empty() => one,
+            _ => Named {
+                at: At {
+                    seq,
+                    origin: Some(Origin::GONE),
+                },
+                what: String::new(),
+            },
         }
     }
 
-    /// The places of the findings at this head that a send-back's note names. One
+    /// The findings at this head that a send-back's note names. One
     /// whose heading fits another as well is not taken to be named.
-    pub fn named_in(&self, note: &str, pr: u64, head: &str) -> Vec<At> {
+    pub fn named_in(&self, note: &str, pr: u64, head: &str) -> Vec<Named> {
         // A quoted line begins with its mark, so none can pass for a heading.
         let named = |s: &&Seen| {
             let Some(seat) = &s.reviewer else {
@@ -632,7 +672,7 @@ impl Proofs {
             let alike = |o: &&&Seen| o.seq == s.seq && o.reviewer == s.reviewer;
             found.iter().filter(alike).count() == 1
         });
-        one.map(|s| s.at()).collect()
+        one.map(|s| s.named()).collect()
     }
 
     /// Keep `evidence_bytes` of the evidence for a later round.
@@ -1220,8 +1260,8 @@ impl Checked<'_> {
     }
 
     /// Whether this reviewer gave one of these findings under this binding.
-    pub fn found_by(&self, reviewer: &Seat, b: &Binding, findings: &[At]) -> bool {
-        let named = |s: &&&Seen| findings.iter().any(|f| f.is(&s.at()));
+    pub fn found_by(&self, reviewer: &Seat, b: &Binding, findings: &[Named]) -> bool {
+        let named = |s: &&&Seen| findings.iter().any(|f| f.is(&s.named()));
         let mut mine = self.past.iter().filter(named);
         mine.any(|s| {
             let request = s.request.and_then(|q| self.requests.get(&q));
@@ -1236,7 +1276,7 @@ impl Checked<'_> {
         reviewer: &Seat,
         c: &Candidate,
         task: &Task,
-        findings: &[At],
+        findings: &[Named],
     ) -> Value {
         let mine = self
             .past
@@ -1244,7 +1284,7 @@ impl Checked<'_> {
             .filter(|s| s.reviewer.as_ref() == Some(reviewer));
         let heads: BTreeSet<_> = mine.clone().map(|s| &s.head).collect();
         let disputed: Vec<_> = mine
-            .filter(|s| s.head == c.head && findings.iter().any(|f| f.is(&s.at())))
+            .filter(|s| s.head == c.head && findings.iter().any(|f| f.is(&s.named())))
             .copied()
             .collect();
         match disputed.last() {
@@ -1307,21 +1347,28 @@ mod tests {
             format!("Sendback\n\nFindings from {seat} (model-a), receipt at EVT 53:\n\n> P2\n");
         let mut proofs = Proofs::default();
         proofs.seen.insert("old".into(), old.clone());
-        assert_eq!(proofs.named_in(&note, 40, HEAD), [old.at()]);
+        assert_eq!(proofs.named_in(&note, 40, HEAD), [old.named()]);
         let quoted = format!("> {}", note.lines().nth(2).unwrap());
         assert!(proofs.named_in(&quoted, 40, HEAD).is_empty());
 
-        let other = finding("review-final", today);
-        proofs.seen.insert("other".into(), other);
-        assert_eq!(proofs.named_in(&note, 40, HEAD), [old.at()]);
-        let origin = |p: &Proofs, role| p.said_origin(40, HEAD, role, 53);
-        assert_eq!(origin(&proofs, "review"), Origin::GONE);
-        assert_eq!(origin(&proofs, "review-final"), today);
+        // Another reviewer's is not told, also if both EVTs have gone.
+        for origin in [today, Origin::GONE] {
+            let other = finding("review-final", origin);
+            proofs.seen.insert("other".into(), other.clone());
+            assert_eq!(proofs.named_in(&note, 40, HEAD), [old.named()]);
+            assert!(!old.named().is(&other.named()));
+            assert_eq!(proofs.said(40, HEAD, "review", 53), old.named());
+            assert_eq!(proofs.said(40, HEAD, "review-final", 53), other.named());
+        }
 
         // The same reviewer at the same place: which one it was is not known.
-        let again = finding("review", today);
-        proofs.seen.insert("again".into(), again);
+        let mut again = finding("review", Origin::GONE);
+        again.original = "again".into();
+        proofs.seen.insert("again".into(), again.clone());
         assert!(proofs.named_in(&note, 40, HEAD).is_empty());
-        assert_eq!(origin(&proofs, "review"), Origin::GONE);
+        let unknown = proofs.said(40, HEAD, "review", 53);
+        for one in [&old, &again] {
+            assert!(!unknown.is(&one.named()) && one.named().is(&one.named()));
+        }
     }
 }

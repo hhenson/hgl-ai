@@ -476,10 +476,10 @@ pub(super) async fn correct(
         intent.excerpt = excerpt;
         let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
         if let Some(o) = signs.next() {
-            (intent.objection, intent.objection_origin) = (Some(o.seq), o.origin);
+            (intent.objection, intent.objected) = (Some(o.seq), Some(o.named.clone()));
         }
         let findings = objections.iter().filter(|o| o.role != ARCHITECT);
-        intent.told_findings = Some(findings.map(Objection::at).collect());
+        intent.told_findings = Some(findings.map(|o| o.named.clone()).collect());
         intent.untold = intent.objection.is_some() && !told;
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {

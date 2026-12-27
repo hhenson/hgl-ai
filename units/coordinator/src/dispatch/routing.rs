@@ -7,7 +7,7 @@ use crate::{
     Bar, Candidate,
     again::Later,
     evt::{At, Origin},
-    proof::{Checked, Proofs, Withheld},
+    proof::{Checked, Named, Proofs, Withheld},
     redact::single_line,
     review::History,
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
@@ -318,13 +318,13 @@ struct Intent {
     // The EVT place of the architect's objection that a send-back is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     objection: Option<u64>,
-    // The EVT that this place is of.
+    // The same objection, told from any other at that place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    objection_origin: Option<Origin>,
-    // The EVT places of the findings that a send-back's note is for. An earlier
+    objected: Option<Named>,
+    // The findings that a send-back's note is for. An earlier
     // version did not save them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    told_findings: Option<Vec<At>>,
+    told_findings: Option<Vec<Named>>,
     // The EVT place of the designer's edits that a send-back has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edits: Option<u64>,
@@ -425,7 +425,7 @@ impl Intent {
             conflict: None,
             clash: None,
             objection: None,
-            objection_origin: None,
+            objected: None,
             told_findings: None,
             edits: None,
             excerpt: false,
@@ -510,11 +510,11 @@ impl Order {
                 None => self.sent.then_some(Origin::GONE),
             };
         }
-        if self.intent.objection_origin.is_none()
+        if self.intent.objected.is_none()
             && let Some(at) = self.intent.objection
         {
-            let origin = proofs.said_origin(pr, head, crate::proof::ARCHITECT, at);
-            self.intent.objection_origin = Some(origin);
+            let said = proofs.said(pr, head, crate::proof::ARCHITECT, at);
+            self.intent.objected = Some(said);
         }
         if self.intent.action == "sendback" && self.intent.told_findings.is_none() {
             // Its own text tells. The row has no finding yet that came since.
@@ -543,7 +543,7 @@ impl Order {
             _ => {
                 let mut old = old.planned();
                 // An earlier version saved less of what the note is for.
-                old.objection_origin = old.objection_origin.or(want.objection_origin);
+                old.objected = old.objected.or_else(|| want.objected.clone());
                 // The text says which findings those are.
                 old.told_findings.clone_from(&want.told_findings);
                 if let (Some(clash), Some(new)) = (&mut old.clash, &want.clash) {
@@ -1445,13 +1445,13 @@ impl Handling<'_> {
                     .filter(|facts| !facts.conflict)
                     .map(|facts| {
                         let found = facts.objections.iter();
-                        let found = found.filter(|s| !j.row.routing.in_dispute(&s.at()));
+                        let found = found.filter(|s| !j.row.routing.in_dispute(&s.named()));
                         found
                             .map(|s| s.objection(tuning.review_value_bytes))
                             .collect()
                     })
                     .unwrap_or_default();
-                let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(&o.at());
+                let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(&o.named());
                 let told = withheld.as_ref().filter(undisputed);
                 objections.extend(told.map(Withheld::objection));
                 let raised = sendback::Raised {
@@ -1497,7 +1497,7 @@ impl Handling<'_> {
             }
             let objected = withheld.is_some();
             contested = withheld.and_then(|o| {
-                let ready = j.row.routing.contested(&o.at())?;
+                let ready = j.row.routing.contested(&o.named())?;
                 Some((o, ready))
             });
             let signed = c.assessment.bar != Some(Bar::Architect)

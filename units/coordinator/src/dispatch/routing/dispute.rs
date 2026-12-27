@@ -14,7 +14,7 @@ use super::*;
 use crate::{
     allowance::Offered,
     evt::{event_at, in_order},
-    proof::ARCHITECT,
+    proof::{ARCHITECT, Named},
     redact::quoted,
     review::Visit,
 };
@@ -37,12 +37,13 @@ pub(super) struct Dispute {
     /// The same with the EVT of each, oldest first. Two EVTs can each give one
     /// place. An earlier version saved the places alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    finding_places: Vec<At>,
+    finding_places: Vec<Named>,
 }
 
 impl Dispute {
     fn open(&self, now: &Visit, task: &Task, facts: &Checked<'_>) -> bool {
-        let last = self.finding_places.last().copied().unwrap_or_default();
+        let last = self.finding_places.last();
+        let last = last.map(|named| named.at).unwrap_or_default();
         self.pr == now.pr
             && self.head == now.head
             && now.holds(self.ready())
@@ -57,8 +58,8 @@ impl Dispute {
         }
     }
 
-    fn has(&self, item: &At) -> bool {
-        self.finding_places.iter().any(|at| at.is(item))
+    fn has(&self, item: &Named) -> bool {
+        self.finding_places.iter().any(|named| named.is(item))
     }
 
     /// Find the EVT of its places if an earlier version saved it without them.
@@ -72,10 +73,7 @@ impl Dispute {
             self.ready_origin = history.ready_origin(hub, &self.head, self.ready).await?;
         }
         if self.finding_places.is_empty() {
-            let place = |&seq| At {
-                seq,
-                origin: Some(proofs.said_origin(self.pr, &self.head, &self.role, seq)),
-            };
+            let place = |&seq| proofs.said(self.pr, &self.head, &self.role, seq);
             self.finding_places = self.findings.iter().map(place).collect();
         }
         Ok(())
@@ -101,12 +99,12 @@ impl Routing {
 
     /// Whether the receipt at this EVT place was disputed. It sends nothing
     /// back again: the answer to the dispute does.
-    pub(super) fn in_dispute(&self, item: &At) -> bool {
+    pub(super) fn in_dispute(&self, item: &Named) -> bool {
         self.disputes.iter().any(|d| d.has(item))
     }
 
     /// The EVT place of the Ready that disputes the objection at this one.
-    pub(super) fn contested(&self, item: &At) -> Option<At> {
+    pub(super) fn contested(&self, item: &Named) -> Option<At> {
         let mut all = self.disputes.iter();
         all.find(|d| d.role == ARCHITECT && d.has(item))
             .map(Dispute::ready)
@@ -155,22 +153,22 @@ impl Row {
         // unless the note has it. So does one whose EVT is not known.
         let made = sent.and_then(|order| order.trigger_origin);
         let told = sent.and_then(|order| order.intent.told_findings.as_ref());
-        let untold_yet = |at: &At| {
-            let evts = at.origin.zip(made);
+        let untold_yet = |item: &Named| {
+            let evts = item.at.origin.zip(made);
             !evts.is_some_and(|(origin, made)| origin.same_evt(&made))
-                && !told.is_some_and(|told| told.iter().any(|t| t.is(at)))
+                && !told.is_some_and(|told| told.iter().any(|t| t.is(item)))
         };
-        let mut found: BTreeMap<&str, Vec<At>> = BTreeMap::new();
+        let mut found: BTreeMap<&str, Vec<Named>> = BTreeMap::new();
         let mut news = false;
         for s in &facts.objections {
-            let at = s.at();
-            if self.routing.in_dispute(&at) {
+            let item = s.named();
+            if self.routing.in_dispute(&item) {
                 continue;
             }
-            if untold_yet(&at) {
+            if untold_yet(&item) {
                 news = true;
             } else {
-                found.entry(s.role()?).or_default().push(at);
+                found.entry(s.role()?).or_default().push(item);
             }
         }
         // Only the objection that the author has can be disputed. One that came
@@ -178,25 +176,20 @@ impl Row {
         let live = facts
             .withheld
             .filter(|_| c.assessment.bar == Some(Bar::Architect))
-            .map(Withheld::at);
+            .map(Withheld::named);
         if sent.is_some_and(|order| order.intent.edits.is_some()) {
             return None;
         }
         let untold = sent.is_some_and(|order| order.intent.untold);
-        let sent = sent.and_then(|order| {
-            Some(At {
-                seq: order.intent.objection?,
-                origin: order.intent.objection_origin,
-            })
-        });
+        let sent = sent.and_then(|order| order.intent.objected.as_ref());
         let stands = sent.zip(live).is_some_and(|(sent, live)| sent.is(&live));
-        if let Some(at) = sent.filter(|_| stands && !untold) {
-            found.entry(ARCHITECT).or_default().push(at);
+        if let Some(item) = sent.filter(|_| stands && !untold) {
+            found.entry(ARCHITECT).or_default().push(item.clone());
         }
         // Without findings the objection was signed away or has a newer one.
         // One that stands and was not told keeps its send-back.
-        let over = sent.filter(|_| !stands || news);
-        let known = found.values().flatten().copied();
+        let over = sent.filter(|_| !stands || news).map(|item| item.at);
+        let known = found.values().flatten().map(|item| item.at);
         let last = known.reduce(At::or_newer).or(over);
         // One that was sent before the findings came disputes none of them. Nor
         // does one of an EVT that has gone, however high its place is.
@@ -223,8 +216,8 @@ impl Row {
             role: role.to_owned(),
             ready: ready.seq,
             ready_origin: ready.origin,
-            findings: findings.iter().map(|at| at.seq).collect(),
-            finding_places: in_order(findings, |at| *at),
+            findings: findings.iter().map(|item| item.at.seq).collect(),
+            finding_places: in_order(findings, |item| item.at),
         });
         Some(each.collect())
     }
@@ -268,7 +261,7 @@ pub(super) fn ask(
             )
         }
     });
-    let places: Vec<_> = items.iter().map(|at| at.seq.to_string()).collect();
+    let places: Vec<_> = items.iter().map(|item| item.at.seq.to_string()).collect();
     let what = format!(
         "the Ready at EVT {} disputes the findings at EVT {}",
         d.ready,
