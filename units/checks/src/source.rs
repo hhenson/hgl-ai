@@ -89,15 +89,17 @@ fn windows_component(part: &str) -> bool {
 /// genuine I/O or permission error.
 fn absent_path_error(err: &std::io::Error) -> bool {
     #[cfg(target_os = "linux")]
-    let too_long = err.raw_os_error() == Some(36);
+    let invalid_name = err.raw_os_error() == Some(36);
     #[cfg(target_os = "macos")]
-    let too_long = err.raw_os_error() == Some(63);
+    let invalid_name = err.raw_os_error() == Some(63);
+    // An overlong NTFS component can give ERROR_INVALID_NAME (123) as well
+    // as ERROR_FILENAME_EXCED_RANGE (206).
     #[cfg(windows)]
-    let too_long = err.raw_os_error() == Some(206);
+    let invalid_name = matches!(err.raw_os_error(), Some(123 | 206));
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let too_long = false;
+    let invalid_name = false;
 
-    too_long
+    invalid_name
         || matches!(
             err.kind(),
             std::io::ErrorKind::NotFound
@@ -567,7 +569,11 @@ mod tests {
         #[cfg(target_os = "macos")]
         assert!(absent_path_error(&Error::from_raw_os_error(63)));
         #[cfg(windows)]
-        assert!(absent_path_error(&Error::from_raw_os_error(206)));
+        {
+            assert!(absent_path_error(&Error::from_raw_os_error(123)));
+            assert!(absent_path_error(&Error::from_raw_os_error(206)));
+            assert!(!absent_path_error(&Error::from_raw_os_error(5))); // Access denied.
+        }
         assert!(!absent_path_error(&Error::from(
             ErrorKind::PermissionDenied
         )));

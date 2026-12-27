@@ -269,7 +269,7 @@ The Git fixtures use temporary repositories. The gate script fixture is Unix-onl
 ```powershell
 cargo build --locked --release --bin hgl-ai-checks
 cargo test --locked
-cargo test --locked --features integration --test 'integration_git_*'
+cargo test --locked --no-fail-fast --features integration --test 'integration_git_*'
 ```
 
 The program is `hgl-ai-checks.exe`. Give `--root` a native path and name files
