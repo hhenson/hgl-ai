@@ -114,9 +114,16 @@ type Deadline = (Duration, Duration);
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct Protection {
     #[serde(default)]
-    gate: Option<(Deadline, u64)>,
+    gate: Option<Gate>,
     head: Deadline,
     earlier: Vec<Deadline>,
+}
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct Gate {
+    head: Deadline,
+    minimum: u64,
+    alone: u64,
 }
 
 const MAX_POOL_BYTES: u64 = (u32::MAX as u64) << 30;
@@ -177,7 +184,8 @@ impl State {
 
     // A later join only affects peers if it expires before every earlier
     // join. Keep each such deadline paired with its own FIFO timestamp.
-    fn protection(&self, bound: Duration) -> Option<Protection> {
+    fn protection(&self, rules: &Rules) -> Option<Protection> {
+        let bound = rules.backfill;
         let gate = self.queue.front()?.gate;
         let mut pairs = self.queue.iter().take_while(|w| w.gate == gate).map(|w| {
             let remaining = bound.saturating_sub(w.prior.queued);
@@ -196,14 +204,24 @@ impl State {
         // expired ordinary waiter. New peers also get its real FIFO timestamps
         // and the least memory needed for any waiting gate to start.
         let priority = gate.then(|| {
-            let least = self
-                .queue
-                .iter()
-                .take_while(|w| w.gate)
-                .map(|w| if w.need.small { 0 } else { w.need.minimum })
-                .min()
-                .unwrap();
-            (head, least)
+            let mut gate = Gate {
+                head,
+                minimum: u64::MAX,
+                alone: u64::MAX,
+            };
+            let reach = self.reach.unwrap_or(rules.total);
+            for w in self.queue.iter().take_while(|w| w.gate) {
+                let need = &w.need;
+                if need.minimum <= rules.total {
+                    gate.minimum = gate.minimum.min(if need.small { 0 } else { need.minimum });
+                    gate.alone = gate.alone.min(if need.small {
+                        0
+                    } else {
+                        need.alone(reach, rules.total / 2)
+                    });
+                }
+            }
+            gate
         });
         Some(Protection {
             gate: priority,
@@ -761,7 +779,7 @@ impl Host {
         if stale {
             ledger.publish_state(&state)?;
         }
-        ledger.publish_waiter(&mut state, self.rules().backfill)?;
+        ledger.publish_waiter(&mut state, &self.rules())?;
         if check_profiles {
             self.free(&state, None, monotonic())?;
         }
@@ -802,7 +820,7 @@ impl Host {
             && let Some(l) = &self.ledger
             && let Err(e) = l
                 .gate()
-                .and_then(|_gate| l.publish_waiter(state, self.rules().backfill))
+                .and_then(|_gate| l.publish_waiter(state, &self.rules()))
         {
             tracing::warn!("step queue update: {e}");
         }
@@ -817,7 +835,7 @@ impl Host {
         if state.queue.is_empty() {
             return;
         }
-        let before = state.protection(self.rules().backfill);
+        let before = state.protection(&self.rules());
         let len = state.queue.len();
         let now = self.now(monotonic);
         state.queue.retain(|w| {
@@ -834,7 +852,7 @@ impl Host {
     }
 
     fn waiters_changed(&self, state: &mut State, before: Option<Protection>) {
-        if self.ledger.is_some() && state.protection(self.rules().backfill) != before {
+        if self.ledger.is_some() && state.protection(&self.rules()) != before {
             state.waiter_dirty = true;
             self.publish_dirty_waiter(state);
         }
@@ -855,16 +873,21 @@ impl Host {
     pub(super) fn record(&self, scope: &str, run: &str, step: &crate::build::StepSummary) {
         let mut state = self.state.lock().unwrap();
         state.peaks.record(scope, run, step);
-        self.refresh_waiters(&mut state, &self.rules());
-        state.notify();
+        self.refresh_peaks(&mut state);
     }
 
     /// Count what former runs were measured to use.
     pub(crate) fn learn(&self, runs: Peaks) {
         let mut state = self.state.lock().unwrap();
         state.peaks.merge(runs);
-        self.refresh_waiters(&mut state, &self.rules());
-        state.notify();
+        self.refresh_peaks(&mut state);
+    }
+
+    fn refresh_peaks(&self, state: &mut State) {
+        let rules = self.rules();
+        let before = state.protection(&rules);
+        self.refresh_waiters(state, &rules);
+        self.waiters_changed(state, before);
     }
 
     /// A gate attached to an ordinary leader. Reorder its pending requests
@@ -875,7 +898,12 @@ impl Host {
             for waiter in &mut state.queue {
                 waiter.gate |= waiter.run == run;
             }
-            state.queue.make_contiguous().sort_by_key(|w| !w.gate);
+            // Peers compare the original join time, including for a promoted
+            // request. A different local order could form a cycle across pools.
+            state
+                .queue
+                .make_contiguous()
+                .sort_by_key(|w| (!w.gate, w.since));
             state.waiter_dirty = true;
             self.publish_dirty_waiter(&mut state);
             state.notify();
@@ -1104,7 +1132,7 @@ impl Client {
         let clock = || self.host.now(&clock);
         let requested = clock();
         let key = (self.id, index);
-        let before = state.protection(self.host.rules().backfill);
+        let before = state.protection(&self.host.rules());
         let ledger = self.host.ledger.as_ref();
         let gate = ledger.map(Ledger::gate).transpose();
         let mut permit = match &gate {
@@ -1171,9 +1199,9 @@ impl Client {
             state.wakes.insert(self.id, self.wake.clone());
         }
         if let Some(l) = ledger {
-            state.waiter_dirty |= state.protection(self.host.rules().backfill) != before;
+            state.waiter_dirty |= state.protection(&self.host.rules()) != before;
             if gate.is_ok()
-                && let Err(e) = l.publish_waiter(state, self.host.rules().backfill)
+                && let Err(e) = l.publish_waiter(state, &self.host.rules())
             {
                 tracing::warn!("step queue update: {e}");
             }
@@ -1209,7 +1237,14 @@ impl Client {
         let available = (!self.host.session).then_some(free.bytes);
         free.bytes = free.bytes.min(left);
         let peer_ahead = if need.small {
-            peers.gate_minimum.is_some_and(|min| min <= free.bytes)
+            peers.gates.iter().any(|gate| {
+                let request = if left >= total {
+                    gate.alone
+                } else {
+                    gate.minimum
+                };
+                request <= free.bytes
+            })
         } else {
             peers.blocked
         };
@@ -1231,7 +1266,15 @@ impl Client {
         let ahead = state.queue.iter().take_while(|w| w.key != key).find(|w| {
             w.need.minimum <= total
                 && (if need.small {
-                    !gate && w.gate && (w.need.small || request(&w.need) <= free.bytes)
+                    let gate_request = if left >= total {
+                        // A small retry can inspect a gate's exclusive grant without
+                        // starting or advancing its empty-pool watch.
+                        w.need
+                            .alone(state.reach.unwrap_or(total).max(free.bytes), total / 2)
+                    } else {
+                        w.need.minimum
+                    };
+                    !gate && w.gate && (w.need.small || gate_request <= free.bytes)
                 } else if gate != w.gate {
                     w.gate
                 } else {
@@ -1435,7 +1478,7 @@ impl Drop for Permit {
             let written = ledger.gate().and_then(|_gate| {
                 // A failed waiter update stays dirty. The outgoing heartbeat
                 // may already have stopped, so always publish the release.
-                let waiter = ledger.publish_waiter(&mut state, self.host.rules().backfill);
+                let waiter = ledger.publish_waiter(&mut state, &self.host.rules());
                 let charge = ledger.publish_state(&state);
                 if let Err(e) = waiter {
                     tracing::warn!("step queue update: {e}");
@@ -1535,7 +1578,7 @@ fn details(path: &std::path::Path) -> std::path::PathBuf {
 #[derive(Default)]
 struct Peers {
     blocked: bool,
-    gate_minimum: Option<u64>,
+    gates: Vec<Gate>,
     paused: bool,
     #[cfg(target_os = "macos")]
     unmapped_full_hold: bool,
@@ -1575,12 +1618,12 @@ impl Ledger {
         crate::lock::FileLock::lock(&self.dir.join(LEDGER_GATE))
     }
 
-    fn publish_waiter(&self, state: &mut State, bound: Duration) -> std::io::Result<()> {
+    fn publish_waiter(&self, state: &mut State, rules: &Rules) -> std::io::Result<()> {
         if !state.waiter_dirty {
             return Ok(());
         }
         let path = waiter(&self.path);
-        if let Some(protection) = state.protection(bound) {
+        if let Some(protection) = state.protection(rules) {
             if protection.gate.is_none() && protection.earlier.is_empty() {
                 std::fs::write(path, serde_json::to_vec(&protection.head)?)?;
                 remove_if_present(deadlines(&self.path))?;
@@ -1713,13 +1756,17 @@ impl Ledger {
                                 "waiter and supplemental deadlines disagree",
                             ));
                         }
-                        let (real, minimum) = extra.gate.unwrap_or((head, 0));
-                        if !gate && extra.gate.is_some() {
-                            peers.gate_minimum =
-                                Some(peers.gate_minimum.unwrap_or(u64::MAX).min(minimum));
-                            peers.blocked = true;
-                        } else if gate == extra.gate.is_some() {
-                            peers.blocked |= blocks(real) || extra.earlier.into_iter().any(blocks);
+                        match (gate, extra.gate) {
+                            (false, Some(priority)) => {
+                                peers.gates.push(priority);
+                                peers.blocked = true;
+                            }
+                            (true, None) => {}
+                            (_, priority) => {
+                                let real = priority.map_or(head, |p| p.head);
+                                peers.blocked |=
+                                    blocks(real) || extra.earlier.into_iter().any(blocks);
+                            }
                         }
                     } else if !gate {
                         peers.blocked |= blocks(head);
@@ -2421,6 +2468,114 @@ mod tests {
         };
         assert!(!blocks(120));
         assert!(blocks(122));
+    }
+
+    #[test]
+    fn promoted_and_native_gates_drain_in_the_same_order_on_both_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut local = shared_gib(dir.path(), 12);
+        let mut peer = shared_gib(dir.path(), 12);
+        let times = [local.script_clock(), peer.script_clock()];
+        let at = |n| times.iter().for_each(|t| t(n));
+        let a = local.build().client(|| {}).for_run("a");
+        let b = peer.build().for_gate(true).client(|| {});
+        let c = local.build().for_gate(true).client(|| {});
+        let ask = |client: &Client| client.take(12 << 30, true);
+        let held = ask(&a).unwrap();
+        at(1);
+        assert!(ask(&a).is_none());
+        at(60);
+        assert!(ask(&b).is_none());
+        at(120);
+        assert!(ask(&c).is_none());
+        local.promote("a");
+        drop(held);
+        at(241);
+        assert!(ask(&c).is_none());
+        assert!(ask(&b).is_none());
+        assert!(ask(&a).is_some());
+        assert!(ask(&c).is_none());
+        assert!(ask(&b).is_some());
+        assert!(ask(&c).is_some());
+    }
+
+    #[test]
+    fn small_retries_compare_the_gates_exclusive_request_here_and_on_a_peer() {
+        for peer in [false, true] {
+            for available in [29, 30] {
+                let dir = tempfile::tempdir().unwrap();
+                let pool = || {
+                    Host::with_ledger(
+                        32 << 30,
+                        move || {
+                            Ok(Capacity {
+                                bytes: available << 30,
+                            })
+                        },
+                        true,
+                        Some(Ledger::open(dir.path()).unwrap()),
+                    )
+                };
+                let a = pool();
+                let b = pool();
+                measured(&a, 30, 8);
+                let gate = a.build().for_gate(true).client(|| {});
+                let ordinary_host = if peer { &b } else { &a };
+                let ordinary = ordinary_host.build().client(|| {});
+                let work = step("memory_per_job_mib=1024");
+                let held = ordinary.take(2 << 30, false).unwrap();
+                assert!(gate.admit_ready(0, "demo", &work).unwrap().is_none());
+                drop(held);
+                let mut passed =
+                    crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+                (passed.peak_bytes, passed.jobs) = (Some(1 << 30), Some(8));
+                ordinary_host.record("small", "run", &passed);
+                let small = ordinary.admit_ready(0, "small", &step("")).unwrap();
+                assert_eq!(small.is_some(), available == 29);
+                if available == 30 {
+                    assert_eq!(
+                        gate.admit_ready(0, "demo", &work)
+                            .unwrap()
+                            .unwrap()
+                            .reserved,
+                        30 << 30
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_peak_updates_the_gate_minimum_before_a_peer_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = shared_gib(dir.path(), 32);
+        let b = shared_gib(dir.path(), 32);
+        {
+            let mut rules = a.rules.write().unwrap();
+            rules.margin = 0;
+            rules.least_margin = 0;
+            rules.peak_runs = 1;
+        }
+        measured(&a, 32, 8);
+        measured(&b, 1, 8);
+        let gate = a.build().for_gate(true).client(|| {});
+        let ordinary = b.build().client(|| {});
+        let _held = ordinary.take(24 << 30, false).unwrap();
+        let release = ordinary.take(2 << 30, false).unwrap();
+        let ask = || gate.admit_ready(0, "demo", &step("")).unwrap();
+        assert!(ask().is_none());
+        let mut passed = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
+        (passed.peak_bytes, passed.jobs) = (Some(8 << 30), Some(8));
+        a.record("demo", "second", &passed);
+        assert!(ask().is_none());
+        drop(release);
+        assert!(
+            ordinary
+                .admit_ready(0, "demo", &step(""))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(ask().unwrap().reserved, 8 << 30);
     }
 
     #[test]
