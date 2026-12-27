@@ -144,6 +144,8 @@ impl World {
             reconciled: self.reconciled,
             despite: self.despite.map(|why| ("operator", why)),
         };
+        // As a run does with what it reads first.
+        self.record.read_back(&self.seen.rule);
         self.record.judge(&self.rules, &look, to, self.now)
     }
 
@@ -1132,6 +1134,33 @@ fn the_record_has_both_lists_before_and_after_each_write() {
     w.seen.rule[PUSH] = json!([]);
     w.record.read_back(&w.seen.rule);
     assert_ne!(w.record.writes[1].after, Some(lists(&[], &["v2-bot"])));
+}
+
+#[test]
+fn a_write_that_was_never_sent_pushes_no_other_out_of_the_record() {
+    let mut w = World::stopped();
+    w.judge(V2);
+    let one = w.record.writes.pop().unwrap();
+    let after = Some(one.before.clone());
+    let old = |at| Written {
+        at,
+        after: after.clone(),
+        ..one.clone()
+    };
+    let full: Vec<_> = (0..WINDOWS as i64).map(|n| old(100 + n)).collect();
+    let mut w = World::stopped();
+    w.record.writes = full.clone();
+    assert_eq!(w.judge(V2).next, Next::Write(Holder::None));
+    let mut unsent = w.record.clone();
+    unsent.unsent();
+    assert_eq!(unsent.writes, full);
+    // Once it may have been sent, it takes the place of the oldest.
+    w.store(Holder::None);
+    assert!(w.record.read_back(&w.seen.rule));
+    assert_eq!(w.record.writes.len(), WINDOWS);
+    assert_eq!(w.record.writes[..WINDOWS - 1], full[1..]);
+    assert_eq!(w.record.writes[WINDOWS - 1].at, w.now);
+    assert!(!w.record.read_back(&w.seen.rule));
 }
 
 /// Each landing of a train names the `main` after all of them.

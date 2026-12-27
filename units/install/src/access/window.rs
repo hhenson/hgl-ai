@@ -68,6 +68,26 @@ pub struct Mark {
     pub lands: bool,
 }
 
+/// Before the rule as a look or the first read after a write has it, and before why the rest
+/// of that did not go well.
+const RULE: &str = "rule: ";
+const FAILED: &str = "failed: ";
+
+/// What `Look` and `Write` said: the rule as they read it first, if they came to that, and
+/// all that they saw.
+pub fn heard(said: &[String]) -> (Option<Value>, Result<Seen>) {
+    let rule = said.iter().find_map(|line| line.strip_prefix(RULE));
+    let rule = rule.and_then(|rule| serde_json::from_str(rule).ok());
+    let seen = || -> Result<Seen> {
+        let last = said.last().context("the forge's part said nothing")?;
+        if let Some(why) = last.strip_prefix(FAILED) {
+            bail!("{why}");
+        }
+        serde_json::from_str(last).context("the forge's part gave no answer")
+    };
+    (rule, seen())
+}
+
 fn commit(value: &Value, what: &str) -> Result<String> {
     let sha = value.as_str().unwrap_or_default();
     let full = sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit());
@@ -80,7 +100,7 @@ impl Request {
         format!("/repos/{}/branch_protections/{}", self.repo, self.main)
     }
 
-    fn look(&self, api: &Api) -> Result<Seen> {
+    fn rule(&self, api: &Api) -> Result<Value> {
         let (repo, main) = (&self.repo, &self.main);
         let rule = api.get(&self.rule_path())?;
         let mut rule = rule.with_context(|| format!("{main} of {repo} is not protected"))?;
@@ -88,6 +108,20 @@ impl Request {
         fields
             .with_context(|| format!("the forge shows the rule of {main} in an unknown form"))?
             .remove("updated_at");
+        Ok(rule)
+    }
+
+    /// A look that says the rule as soon as it has it, in a line of its own ([`RULE`]). What
+    /// goes wrong after that takes nothing from it.
+    fn told(&self, api: &Api) -> Result<Seen> {
+        let rule = self.rule(api)?;
+        report!("{RULE}{rule}");
+        self.look(api, rule)
+    }
+
+    /// All that goes with this rule.
+    fn look(&self, api: &Api, rule: Value) -> Result<Seen> {
+        let (repo, main) = (&self.repo, &self.main);
         // The mark first: what it fences is in this `main`, or never will be.
         let mark = self.mark(api)?;
         let branch = api.get(&format!("/repos/{repo}/branches/{main}"))?;
@@ -181,7 +215,7 @@ impl Request {
                 api.admin.name == self.door.administrator,
                 "another run has its administrator here by now. Nothing was written"
             );
-            let now = self.look(&api)?;
+            let now = self.look(&api, self.rule(&api)?)?;
             ensure!(
                 now == change.seen,
                 "the rule of {}, {0} itself, v3's mark, a right to write or a status changed \
@@ -203,7 +237,7 @@ impl Request {
         if matches!(sent, Ok((200..=499, _))) {
             report!("answered");
         }
-        let after = self.look(&api)?;
+        let after = self.told(&api)?;
         if !holds(&after.rule, &change.fields) {
             return match sent? {
                 (200..=499, _) => Ok(Some(after)),
@@ -234,12 +268,17 @@ impl Request {
                 let name = self.earlier.as_deref().context("no administrator")?;
                 return self.door.retire(sys, name);
             }
-            Step::Look => Some(self.look(&self.door.api(sys)?)?),
-            Step::Write => self.write(sys)?,
+            Step::Look => self.door.api(sys).and_then(|api| self.told(&api)).map(Some),
+            Step::Write => self.write(sys),
         };
-        if let Some(seen) = seen {
-            let said = serde_json::to_string(&seen)?;
-            report!("{said}");
+        // An error of this program would take the lines before it along.
+        match seen {
+            Ok(Some(seen)) => {
+                let said = serde_json::to_string(&seen)?;
+                report!("{said}");
+            }
+            Ok(None) => (),
+            Err(e) => report!("{FAILED}{e:#}"),
         }
         Ok(())
     }
@@ -271,6 +310,8 @@ mod tests {
         asked: RefCell<Vec<String>>,
         /// Whether the last step said that its write had an answer.
         answered: Cell<bool>,
+        /// The rule that it said before all the rest.
+        first: RefCell<Option<Value>>,
     }
 
     fn sha(c: char) -> String {
@@ -381,6 +422,7 @@ mod tests {
             gate: Cell::new("v2-bot"),
             asked: Default::default(),
             answered: Default::default(),
+            first: Default::default(),
         };
         let request = Request {
             step: Step::Look,
@@ -401,11 +443,13 @@ mod tests {
         let said = crate::MESSAGES.take().unwrap();
         done.map_err(|e| format!("{e:#}"))?;
         assert!(!said.concat().contains("admintoken"));
+        let (rule, seen) = heard(&said);
+        forge.first.replace(rule);
         forge.answered.set(said[0] == "answered");
         if said[0].starts_with("unsent: ") {
             return Err(said[0].clone());
         }
-        Ok(serde_json::from_str(said.last().unwrap()).unwrap())
+        seen.map_err(|e| format!("{e:#}"))
     }
 
     fn change(r: &Request, seen: Seen) -> Request {
@@ -558,9 +602,24 @@ mod tests {
         forge.lose.set(true);
         let why = step(&forge, &change(&r, seen.clone())).unwrap_err();
         assert!(why.contains("answered 502"), "{why}");
+        // The rule that was there is said all the same, here and where the read ends badly.
+        let first = || {
+            let rule = forge.first.take().unwrap();
+            listed(&rule, "push_whitelist_usernames")
+        };
+        assert_eq!(
+            first(),
+            listed(&forge.rule.borrow(), "push_whitelist_usernames")
+        );
         forge.drop.set(false);
         forge.meddles.set(true);
         let why = step(&forge, &change(&r, seen)).unwrap_err();
         assert!(why.contains("more of the rule of main changed"), "{why}");
+        assert_eq!(first(), ["v3-lander"]);
+        // Nor does a look that fails after it keep the rule back.
+        forge.mark.replace(json!({"v": 3}));
+        let why = step(&forge, &r).unwrap_err();
+        assert!(why.contains("states no attempt"), "{why}");
+        assert_eq!(first(), ["v3-lander"]);
     }
 }

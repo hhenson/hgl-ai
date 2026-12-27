@@ -22,7 +22,7 @@ const PUSH: &str = "push_whitelist_usernames";
 const MERGE: &str = "merge_whitelist_usernames";
 const CONTEXTS: &str = "status_check_contexts";
 const LANDED: &str = "evt.lander.landed";
-/// So many of the last windows stay in the record.
+/// So many of the last windows, and of the last writes, stay in the record.
 const WINDOWS: usize = 50;
 
 /// Whose window it is.
@@ -491,11 +491,17 @@ impl Record {
         }
     }
 
-    /// The rule was read after the last write.
-    pub fn read_back(&mut self, rule: &Value) {
-        if let Some(last) = self.writes.last_mut() {
-            last.after.get_or_insert_with(|| Lists::of(rule));
-        }
+    /// The rule was read. Whether that was the first time after the last write, which is
+    /// then kept. Older ones go only here: until then the last can turn out to be unsent.
+    pub fn read_back(&mut self, rule: &Value) -> bool {
+        let last = self.writes.last_mut().filter(|w| w.after.is_none());
+        let Some(last) = last else {
+            return false;
+        };
+        last.after = Some(Lists::of(rule));
+        let over = self.writes.len().saturating_sub(WINDOWS);
+        self.writes.drain(..over);
+        true
     }
 
     /// The write that was asked for last was never sent.
@@ -620,8 +626,6 @@ impl Record {
         let seen = look.forge;
         let rule = &seen.rule;
         let mark = seen.mark.as_ref();
-        // Of a write whose run did not come to it.
-        self.read_back(rule);
         let has = [V2, V3].map(|stack| rules.may(stack, rule));
         let (bare, kept) = rules.bare(rule);
         let there = holds(&bare, &rules.fields(to));
@@ -882,8 +886,6 @@ impl Record {
             before: Lists::of(rule),
             after: None,
         });
-        let over = self.writes.len().saturating_sub(WINDOWS);
-        self.writes.drain(..over);
         (self.late, self.fenced) = (Some(look.sender.clone()), None);
         self.closed = Some(at);
         self.intent = Some(write);

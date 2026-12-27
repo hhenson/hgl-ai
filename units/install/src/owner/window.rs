@@ -5,7 +5,7 @@
 //! root's here takes. `install landing` leaves the rule of a shared repository alone.
 use super::{Plan as Landing, *};
 use crate::{
-    access::window::{Change, Request, Seen, Step},
+    access::window::{Change, Request, Step, heard},
     window::{
         Ask, AskLanded, Halt, Holder, Landed, Lander, Look, Next, Record, Rules, Sender, Side,
         Words,
@@ -377,10 +377,6 @@ impl Owner<'_> {
                 ..request.clone()
             })
         };
-        let seen = |said: Vec<String>| -> Result<Seen> {
-            let last = said.last().context("the forge's part said nothing")?;
-            serde_json::from_str(last).context("the forge's part gave no answer")
-        };
         let close = || ask_forge(Step::Close, None);
         let _temporary = Temporary {
             close: &close,
@@ -466,7 +462,13 @@ impl Owner<'_> {
                 said.map_err(|e| format!("{e:#}"))
             };
             let forge_since = self.started(&plan.receiver.service)?;
-            let forge = seen(ask_forge(Step::Look, None)?)?;
+            let (rule, forge) = heard(&ask_forge(Step::Look, None)?);
+            // The first read after a write whose run did not come to it. It is kept here,
+            // also by a run without --to and whatever comes of the rest.
+            if rule.is_some_and(|rule| record.read_back(&rule)) {
+                self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
+            }
+            let forge = forge?;
             let look = Look {
                 forge: &forge,
                 guard: guarded.as_deref().map_err(String::as_str),
@@ -572,9 +574,12 @@ impl Owner<'_> {
                     } else if first == "answered" {
                         record.late = None;
                     }
-                    let written = said.and_then(seen);
-                    if let Ok(after) = &written {
-                        record.read_back(&after.rule);
+                    let (rule, written) = match &said {
+                        Ok(said) => heard(said),
+                        Err(e) => (None, Err(anyhow::anyhow!("{e:#}"))),
+                    };
+                    if let Some(rule) = &rule {
+                        record.read_back(rule);
                     }
                     self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
                     if let Some(why) = unsent {
@@ -925,6 +930,7 @@ fn released(answer: &str, ok: bool, hub: &str, halt: &mut Halt) {
 mod tests {
     use super::super::tests::Host as Shared;
     use super::*;
+    use crate::access::window::Seen;
     use crate::sys::{Input, Output};
     use hgl_ai_kit::testing::hub_process::OwnedDir;
 
@@ -1235,6 +1241,10 @@ mod tests {
         Answer,
         /// Nothing shows that the forge has the write.
         Request,
+        /// The write is done and answered, and the read after it ends badly past the rule.
+        Rest,
+        /// The next look does so.
+        Look,
     }
 
     /// The host of `install landing` with a forge and both stacks, for whole runs.
@@ -1290,13 +1300,24 @@ mod tests {
                         }
                         let push = access::listed(&seen.rule, "push_whitelist_usernames");
                         self.writes.borrow_mut().push(push);
-                        if self.lose.take() == Lost::Answer {
+                        if self.lose.get() == Lost::Answer {
+                            self.lose.take();
                             return Ok(Output::success(""));
                         }
                     }
                 }
                 let writes = request.step == Step::Write;
-                let mut said = vec![serde_json::to_string(&*seen).unwrap()];
+                let bad = match request.step {
+                    Step::Look => self.lose.get() == Lost::Look,
+                    _ => writes && self.lose.get() == Lost::Rest,
+                };
+                let mut said = vec![format!("rule: {}", seen.rule)];
+                if bad {
+                    self.lose.take();
+                    said.push("failed: v3's mark moves right now".into());
+                } else {
+                    said.push(serde_json::to_string(&*seen).unwrap());
+                }
                 if writes {
                     said.insert(0, "answered".into());
                 }
@@ -1579,6 +1600,49 @@ mod tests {
         assert_eq!(word.why, "an urgent fix of v2");
         assert!(!word.who.is_empty() && word.at > 0);
         assert_eq!((word.to, word.mark.as_str()), (Holder::V2, "m1"));
+    }
+
+    /// Whatever comes of the run that reads it, and also where that run is a look.
+    #[test]
+    fn the_first_read_after_a_write_is_the_one_that_is_kept() {
+        for (lost, look) in [
+            (Lost::Answer, Lost::Nothing),
+            (Lost::Answer, Lost::Look),
+            (Lost::Rest, Lost::Nothing),
+        ] {
+            let w = Whole::new();
+            w.follow(true);
+            w.lander.borrow_mut().recovery = Some(crate::window::Recovery {
+                receiver: "r1".into(),
+                mark: "m1".into(),
+            });
+            let last = || {
+                let path = w
+                    .host
+                    .file(&format!("base{STATE}/{}", record_name(&w.repo)));
+                let text = fs::read_to_string(path).unwrap();
+                let mut kept: Record = serde_json::from_str(&text).unwrap();
+                let write = kept.writes.pop().unwrap();
+                (write.after.map(|l| l.push), kept.late.is_some())
+            };
+            w.lose.set(lost);
+            let said = w.go(Some(Holder::V2), Some(C1)).unwrap_err();
+            assert!(said.contains("did not end well"), "{said}");
+            assert_eq!(w.writes.borrow().len(), 1);
+            let answered = lost == Lost::Rest;
+            assert_eq!(last(), (answered.then(Vec::new), !answered));
+            w.lose.set(look);
+            let said = w.go(None, None);
+            if look == Lost::Look {
+                assert!(said.unwrap_err().contains("mark moves right now"));
+            }
+            assert_eq!(last().0, Some(vec![]));
+            // Then a person changes the lists, and the next run finds that.
+            w.seen.borrow_mut().rule["push_whitelist_usernames"] = serde_json::json!(["owner"]);
+            w.go(Some(Holder::V2), None).unwrap_err();
+            assert_eq!(w.writes.borrow().len(), 1);
+            assert_eq!(last().0, Some(vec![]));
+        }
     }
 
     #[test]

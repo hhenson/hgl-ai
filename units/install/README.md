@@ -1406,7 +1406,8 @@ moment at most one can land, and mostly none.
 - **A person** must not change the protection while this runs. The forge takes the two lists
   whole and with no condition, so who is added to them in the moment of a write is lost. Nobody
   gets a right back that was just taken. The record has both lists as they were at the last read
-  before each write, and at the first read after it, for the last 50 writes. A name that was
+  before each write, and at the first read after it, for the last 50 writes. That
+  read is kept also by a run without `--to`, and by one that fails after it. A name that was
   added in between is in neither: whoever added it makes the edit again. This rest is accepted
   (#2674, the operator's ruling on the two lists).
 - **`receiver.shared`** in the file of `install landing` has to name the repository. That

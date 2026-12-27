@@ -610,7 +610,7 @@ impl Door {
     pub fn retire(&self, sys: &dyn System, name: &str) -> Result<()> {
         ensure!(
             name.starts_with(TEMPORARY),
-            "{name} is no temporary administrator"
+            "the administrator is not this command's: it has no name of a temporary one"
         );
         if self.is_there(sys, name)? {
             // The answer counts for nothing. The list does.
@@ -696,20 +696,7 @@ impl Door {
         let Some(admin) = self.token_file()? else {
             return Ok(());
         };
-        let name = &admin.name;
-        ensure!(
-            name.starts_with(TEMPORARY),
-            "{} is not this command's",
-            self.admin_token.display()
-        );
-        if self.is_there(sys, name)? {
-            // The answer counts for nothing. The list and the token do.
-            let _ = sys.run(&self.admin(&["delete", "--username", name])?);
-            ensure!(
-                !self.is_there(sys, name)?,
-                "the forge did not delete the administrator {name}"
-            );
-        }
+        self.retire(sys, &admin.name)?;
         // With no answer the forge is down, and it has no such user any more.
         if !admin.token.is_empty() {
             let api = Api {
