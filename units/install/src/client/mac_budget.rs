@@ -17,14 +17,6 @@ struct Resources {
     step_max_parallel: Option<u32>,
 }
 
-// Same step token as builder and tester recipe::name_ok.
-fn step_name(name: &str) -> bool {
-    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
-    name.len() <= 40
-        && name.bytes().next().is_some_and(plain)
-        && name.bytes().all(|c| plain(c) || b"_.-".contains(&c))
-}
-
 impl Resources {
     fn read(name: &str, settings: &toml::Table, ram: u64) -> Result<Self> {
         let resources = settings
@@ -37,11 +29,9 @@ impl Resources {
             r.concurrency > 0
                 && r.slots != Some(0)
                 && (1..=1024).contains(&r.step_jobs)
-                && r.jobs_by_step
-                    .iter()
-                    .all(|(step, j)| step_name(step) && (1..=r.step_jobs).contains(j))
+                && r.jobs_by_step.is_empty()
                 && r.step_max_parallel == (name == "builder").then_some(1),
-            "invalid {name} concurrency, slots, jobs, step override or parallelism (builder needs step_max_parallel=1)"
+            "invalid {name} concurrency, slots, jobs or parallelism (no named overrides, builder needs step_max_parallel=1)"
         );
         let reserve = r.step_reserve_gib.map_or(ram / 8, |g| u64::from(g) * GIB);
         ensure!(
@@ -288,20 +278,14 @@ mod tests {
     }
 
     #[test]
-    fn both_workers_validate_step_names_in_the_plan_and_at_admission() {
+    fn neither_worker_accepts_named_overrides_in_the_plan_or_at_admission() {
         for step in ["step_jobs = 2", "step_jobs = 4"] {
-            for (name, ok) in [
-                ("bad name", false),
-                ("_bad", false),
-                ("a.b-c_1", true),
-                ("12345678901234567890123456789012345678901", false),
-            ] {
+            for name in ["bad name", "build"] {
                 let text = STAGE.replace(step, &format!("{step}\njobs_by_step.\"{name}\"=1"));
                 let stage = toml::from_str(&text).unwrap();
-                assert_eq!(plan(&stage, 8).is_ok(), ok, "{step} {name}");
-                assert_eq!(
-                    check(&stage, 96 * GIB, 16, 0, 8, "").is_ok(),
-                    ok,
+                assert!(plan(&stage, 8).is_err(), "{step} {name}");
+                assert!(
+                    check(&stage, 96 * GIB, 16, 0, 8, "").is_err(),
                     "{step} {name}"
                 );
             }

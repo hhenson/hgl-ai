@@ -652,6 +652,7 @@ if [ "$mode" = back ]; then
     back
     exit 0
 fi
+if [ "$fresh_install" = yes ] && [ -n "$lane" ]; then stop_retired; fi
 if ! there "$units"; then mkdir -m 755 "$units"; fi
 protected_dir "$units"
 tmp=$(mktemp -d "$units/.tmp.XXXXXXXX")

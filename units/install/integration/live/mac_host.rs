@@ -310,10 +310,12 @@ sudo)
                 services=$root/Library/fixture-v3/build/services
                 mkdir -p "$services"
                 cp "$root/builder.toml" "$root/tester.toml" "$services/"
+            elif [ -f "$state/fail-deploy" ]; then exit 1
             fi
             [ ! -f "$state/fail-stage" ] || exit 1 ;;
         *'exec tar'*) cat >/dev/null ;;
         *'install mac-build-check'*)
+            if [ -f "$state/age" ]; then echo stale > "$root/retired.json"; fi
             if [ -f "$state/restage" ]; then
                 echo 'changed after preflight' > "$root/Library/fixture-v3/build/services/tester.toml"
             fi ;;
@@ -604,6 +606,7 @@ esac
         .unwrap();
     ok(&dry);
     let preview = String::from_utf8(dry.stdout).unwrap();
+    assert!(preview.find("stage deploy.toml").unwrap() < preview.find("disable system/").unwrap());
     for part in [
         "disable system/example.builder",
         "24 GiB",
@@ -684,21 +687,16 @@ esac
     assert!(!parent.exists() && !root.join("state/_v3build").exists());
     let interrupt = root.join("state/interrupt");
     write(&interrupt, "");
-    write(&root.join("state/refuse"), "refuse");
-    run("--apply", "STOPPED at stop retired");
-    assert!(old.exists() && !root.join("state/_v3build").exists());
-    fs::remove_file(root.join("state/refuse")).unwrap();
-    write(&old, &idle_job);
-    run("--back", "DONE: initial boot jobs");
-    assert!(fs::read_to_string(&old).unwrap().contains("pid = 52"));
-    write(&root.join("state/refuse"), "refuse");
-    run("--apply", "STOPPED at stop retired");
-    fs::remove_file(root.join("state/refuse")).unwrap();
-    write(&old, &idle_job);
+    let untouched = || {
+        assert_eq!(fs::read_to_string(&old).unwrap(), job);
+        assert!(!root.join("state/off.example.builder").exists());
+        assert!(!parent.join("v2.saved").exists() && !parent.join("units").exists());
+    };
     let partial = root.join("state/partial");
     write(&partial, "");
     run("--apply", "STOPPED at build role");
-    assert!(!old.exists() && !root.join("state/_v3build").exists());
+    untouched();
+    assert!(!root.join("state/_v3build").exists());
     let tag = root.join("state/_v3build.uuid");
     let ours = fs::read_to_string(&tag).unwrap();
     write(&tag, "foreign");
@@ -710,6 +708,7 @@ esac
     let stage_error = root.join("state/fail-stage");
     write(&stage_error, "");
     run("--apply", "STOPPED at build role");
+    untouched();
     assert!(root.join("state/_v3build").exists());
     write(&parent.join("build/kept"), "work");
     run("--retire-plan", "STOPPED at retire failed plan");
@@ -764,15 +763,40 @@ esac
         write(&root.join(name), "corrected");
     }
     executable("mac.sh", &corrected);
+    let deploy_error = root.join("state/fail-deploy");
+    write(&deploy_error, "");
+    run("--apply", "STOPPED at deploy role");
+    untouched();
+    assert!(parent.join("build.staged").exists() && !parent.join("deploy.staged").exists());
+    fs::remove_file(deploy_error).unwrap();
     let restage = root.join("state/restage");
     let tester = services.join("tester.toml");
     let reviewed = fs::read_to_string(root.join("tester.toml")).unwrap();
     write(&restage, "");
     run("--apply", "STOPPED at install and verify");
-    assert!(!parent.join("units").exists());
+    untouched();
     assert!(!root.join("state/org.hgl-ai.v3.builder-a").exists());
     fs::remove_file(restage).unwrap();
     write(&tester, &reviewed);
+    let age = root.join("state/age");
+    write(&age, "");
+    run("--apply", "STOPPED at install and verify");
+    untouched();
+    fs::remove_file(age).unwrap();
+    write(&root.join("retired.json"), "idle");
+    write(&root.join("state/refuse"), "refuse");
+    run("--apply", "STOPPED at install and verify");
+    assert!(old.exists() && root.join("state/off.example.builder").exists());
+    assert!(parent.join("build.staged").exists() && parent.join("deploy.staged").exists());
+    assert!(!parent.join("units").exists());
+    fs::remove_file(root.join("state/refuse")).unwrap();
+    write(&old, &idle_job);
+    run("--back", "DONE: initial boot jobs");
+    assert!(fs::read_to_string(&old).unwrap().contains("pid = 52"));
+    write(&root.join("state/refuse"), "refuse");
+    run("--apply", "STOPPED at install and verify");
+    fs::remove_file(root.join("state/refuse")).unwrap();
+    write(&old, &idle_job);
     run("--apply", "STOPPED at install and verify");
     assert!(!old.exists() && root.join("state/off.example.builder").exists());
     assert!(root.join("state/org.hgl-ai.v3.builder-a").exists());

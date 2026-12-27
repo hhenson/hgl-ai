@@ -39,15 +39,15 @@ explain() {
         echo "Check retired.json for $lane and the PID of $v2 ($olduser UID $olduid). Require fresh idle heartbeats for every lane of this daemon after retirement."
     fi
     echo "Create or verify $parent and pin this plan."
-    if [ -n "$lane" ]; then
-        echo "Record original enabled job, disable system/$v2, bootout and verify absent. Leave v2 files in place."
-    fi
     echo "Place the reviewed installer and helpers under $parent."
     echo "Create or verify hidden @BUILD@ (@BUILD_UID@), extract build.tar as that user and stage build.toml."
     echo "Create or verify hidden @DEPLOY@ (@DEPLOY_UID@), extract deploy.tar as that user and stage deploy.toml."
     echo "Verify private toolchain, commands, SDK and prompt-free forge read."
     case " $services " in *' bridge '*) echo "Check all three Codex programs as @DEPLOY@." ;; esac
     echo "Lock both stages, compare both worker settings and check for pending rolls."
+    if [ -n "$lane" ]; then
+        echo "Recheck the pinned v2 job and idle report, record it, disable system/$v2, bootout and verify absent. Leave v2 files in place."
+    fi
     for unit in $services deploy; do
         echo "Prepare $units/$unit and verify its helper, program, private stage and journal."
         if [ "$unit" != deploy ]; then
@@ -293,17 +293,17 @@ if [ -n "$lane" ]; then
     absent "$v2-next" && ! exists "$daemons/$v2-next.plist" &&
         [ "$(override "$v2-next")" = default ] || exit 1
     old_job
-    state=$(override "$v2")
+    v2_state=$(override "$v2")
     if exists "$journal"; then
         file "$journal" 600
         [ "$(cat "$journal")" = "$oldsha" ] || exit 1
-        case "$state" in
-            enabled) [ "$prepared" = no ] || [ "$mode" = --back ] || exit 1 ;;
+        case "$v2_state" in
+            enabled) ! exists "$units" || [ "$mode" = --back ] || exit 1 ;;
             disabled) ;;
             *) exit 1 ;;
         esac
     else
-        [ "$state" = enabled ] && [ -n "$oldpid" ] || exit 1
+        [ "$v2_state" = enabled ] && [ -n "$oldpid" ] || exit 1
     fi
 elif [ "$mode" != --back ]; then
     [ -f "$config" ] && [ ! -L "$config" ] || exit 1
@@ -405,11 +405,33 @@ fi
 if [ "$prepared" = yes ]; then pairs check; fi
 step='fixed shares'
 ./install install mac-budget build.toml @BUDGET@ < "$config"
-if [ -n "$lane" ] && [ -n "$oldpid" ]; then
-    step='v2 retirement and settlement'
+settled() {
+    [ -n "$lane" ] && [ -n "$oldpid" ] || return 0
     file retired.json 600
     ./install install mac-retired "$lane" "$oldpid" < retired.json
-fi
+}
+# Called by pairs with both stages locked, after all private staging and checks.
+stop_retired() (
+    cd "$kit"
+    previous=$registered:$oldpid
+    old_job
+    overrides=$(launchctl print-disabled system)
+    [ "$previous" = "$registered:$oldpid" ] && [ "$(override "$v2")" = "$v2_state" ] &&
+        [ "$(sum "$oldplist")" = "$oldsha" ] || exit 1
+    settled
+    if ! exists "$journal"; then
+        new=$(mktemp "$parent/.v2.XXXXXXXX")
+        echo "$oldsha" > "$new"
+        mv "$new" "$journal"
+    fi
+    if [ "$v2_state" = enabled ]; then launchctl disable "system/$v2"; fi
+    overrides=$(launchctl print-disabled system)
+    [ "$(override "$v2")" = disabled ] || exit 1
+    if [ "$registered" = yes ]; then launchctl bootout "system/$v2" || :; fi
+    absent "$v2" || exit 1
+)
+step='v2 retirement and settlement'
+settled
 if [ "$mode" = --check ]; then
     echo 'DONE: read-only root checks. Role tools, stage and service health require apply.'
     exit 0
@@ -431,22 +453,6 @@ fi
 if exists "$parent/undone"; then
     file "$parent/undone" 600
     rm "$parent/undone"
-fi
-if [ -n "$lane" ]; then
-    step='stop retired v2 builder'
-    if ! exists "$journal"; then
-        new=$(mktemp "$parent/.v2.XXXXXXXX")
-        echo "$oldsha" > "$new"
-        mv "$new" "$journal"
-    fi
-    previous=$registered:$oldpid
-    old_job
-    [ "$previous" = "$registered:$oldpid" ] || exit 1
-    if [ "$state" = enabled ]; then launchctl disable "system/$v2"; fi
-    overrides=$(launchctl print-disabled system)
-    [ "$(override "$v2")" = disabled ] || exit 1
-    if [ "$registered" = yes ]; then launchctl bootout "system/$v2" || :; fi
-    absent "$v2" || exit 1
 fi
 # Stage and the tool checks take their own locks. Pairs verifies again under both.
 exec 8<&- 7<&-

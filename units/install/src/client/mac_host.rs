@@ -289,7 +289,7 @@ impl Plan {
         let plan = if self.bridge {
             "Keep the v2 builder and bridge serving. Check the private v2 builder share."
         } else {
-            "Require v2 routing retired and settled. Disable and unload only the pinned v2 builder. Keep its plist, account and files. No AI login or bridge."
+            "Require v2 routing retired and settled. Preserve the pinned v2 builder’s account and files. No AI login or bridge."
         };
         Ok(include_str!("mac-fresh.sh")
             .replace("@PARENT@", parent)

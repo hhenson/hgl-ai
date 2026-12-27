@@ -343,9 +343,7 @@ after its own `step_reserve_gib`. Memory scratch comes out of the tester's
 pool once. It must leave space for tests.
 
 Budget `V3_JOBS` across both workers. Each uses `slots` (default
-`concurrency`) times `step_jobs`. The check refuses a higher named override
-or an invalid step name. Names start with a lowercase ASCII letter or digit,
-may also contain `._-` and have at most 40 characters.
+`concurrency`) times `step_jobs`. Leave `jobs_by_step` empty on both workers.
 Recipes and live rules can still exceed these defaults (#6180, #6181).
 Keep a host requiring a strict ceiling out of routing until that is enforced.
 
@@ -439,8 +437,11 @@ jq -se --arg lane "$lane" --arg at "$at" '
 Include only `retired.json` in the kit from this step. Root requires
 each lane to be reachable, retired and idle with the local PID, updated
 after retirement and less than 120 seconds ago. Refresh the report if stale.
-The script disables and unloads that job before creating v3 logins.
-It keeps the plist and work. A seat host keeps its v2 builder running.
+The script stages both private homes with the reviewed installer under
+their respective logins and checks the tools while v2 is still running.
+Under both stage locks it rechecks the worker settings, job and retirement
+report before disabling and unloading v2. If the report ages out, refresh
+it and rerun. The plist and work stay in place. A seat host keeps v2 running.
 
 For an authorized run use one noninteractive root invocation in a protected
 root-owned 0700 kit directory. Use single-link root copies, 0700 for
