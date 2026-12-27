@@ -6,6 +6,9 @@ use super::*;
 
 const WHY: &str = "[claude] (arch) Withheld.\n`src/a.rs:3` breaks the agreed design.";
 
+/// What makes an objection another message.
+type Change = fn(&mut Message);
+
 /// An architect's word against HEAD, before EVT holds it.
 fn against(id: &str) -> Message {
     let mut m = event("roles/evt.roles.blocked.v1.examples/ok/blocked", 0);
@@ -172,7 +175,7 @@ async fn an_objection_after_a_reviewers_findings_is_told_before_it_is_disputed()
 
 #[tokio::test]
 async fn only_an_architects_word_at_this_head_under_its_bar_goes_back() {
-    let cases: [(&str, fn(&mut Message)); 5] = [
+    let cases: [(&str, Change); 5] = [
         ("designer", |m| m.env.role = Some("designer".into())),
         ("head", |m| {
             m.env.about.as_mut().unwrap().head = Some(NEXT.into())
