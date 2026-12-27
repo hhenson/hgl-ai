@@ -362,6 +362,60 @@ pub(super) fn author_ran_out(p: &Player) -> Message {
 }
 
 #[tokio::test]
+async fn retry_keeps_the_failed_result_excerpt_for_the_same_worker() {
+    for (kind, sender, excerpt) in [
+        (
+            "build",
+            "builder.lab1",
+            "    Diff in src/lib.rs:10:\n    -fn f(){}\n    +fn f() {}",
+        ),
+        (
+            "test",
+            "tester.tester-a",
+            "    assertion failed\n    left: 41",
+        ),
+    ] {
+        let (mut p, unit, ctx) = writing(&["claude-a"]).await;
+        let answering = p.answer_requests(&unit).await;
+        let result = event(
+            &format!("roles/note.{kind}.v1.examples/ok/fail-with-excerpts"),
+            0,
+        );
+        let seat = serde_json::from_value(writer(3).body["seat"].clone()).unwrap();
+        let id = format!("{kind}-result");
+        let about = result.env.about.unwrap();
+        let sent = p
+            .connect(sender)
+            .send_note_to(
+                &seat,
+                Draft::new(format!("note.{kind}"), result.body)
+                    .id(id.clone())
+                    .about(about),
+            )
+            .await
+            .unwrap();
+        let end = failed(&p, "crash-1", |m| {
+            m.body["notes"] = json!([{
+                "id":id,"seq":sent.place.seq,"kind":kind,"from":sender
+            }]);
+            m.body["note"] = json!({"seq":sent.place.seq,"kind":kind,"from":sender});
+        });
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+        }
+        let notes = all(&p, "note.assign");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].env.recipient(), Some(seat));
+        let text = notes[0].body["text"].as_str().unwrap();
+        assert!(text.contains(excerpt), "{text}");
+        let command = format!("hgl-ai {kind} log");
+        assert!(text.find(excerpt).unwrap() < text.find(&command).unwrap());
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
 async fn an_implementor_that_ran_out_goes_on_under_the_next_account() {
     let (mut p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
     let answering = p.answer_requests(&unit).await;
