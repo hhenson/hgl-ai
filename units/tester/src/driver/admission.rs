@@ -279,6 +279,8 @@ pub struct Host {
     session: bool,
     #[cfg(test)]
     clock: Option<Clock>,
+    /// Where a test gives no `rss`: the live readings of the host.
+    readings: Option<Mutex<super::resident::Readings>>,
     rss: fn(&str) -> Option<u64>,
     state: Mutex<State>,
     /// What this pool holds beside the lane's other builder processes on the host.
@@ -466,7 +468,7 @@ impl Host {
         let scopes = crate::cap::Method::detect() == crate::cap::Method::Scope;
         let mut pool = Self::with_rules(rules, sample, scopes, Some(Ledger::open(ledger)?));
         let host = Arc::get_mut(&mut pool).expect("new pool");
-        host.rss = super::resident::bytes;
+        host.readings = super::resident::Readings::live().map(Mutex::new);
         host.profiles = profiles;
         #[cfg(target_os = "macos")]
         {
@@ -534,6 +536,7 @@ impl Host {
             session: false,
             #[cfg(test)]
             clock: None,
+            readings: None,
             rss: |_| None,
             allows_slices,
             state: Mutex::default(),
@@ -648,10 +651,21 @@ impl Host {
         }
         // Bracket MemAvailable with the same local and peer RSS reads.
         // Credit only residency observed on both sides of the sample.
-        let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
-        let mut free = self.capacity()?;
-        for (r, first) in running.iter().zip(before) {
-            free.deduct(&mut pool, r.bytes, first, r.rss(self.rss));
+        let mut free;
+        if let Some(readings) = &self.readings {
+            let mut readings = readings.lock().unwrap();
+            let reading = readings.get(|| self.now(monotonic), || self.capacity())?;
+            free = reading.free;
+            for r in &running {
+                let (before, after) = reading.of(r.slice.as_deref());
+                free.deduct(&mut pool, r.bytes, before, after);
+            }
+        } else {
+            let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
+            free = self.capacity()?;
+            for (r, first) in running.iter().zip(before) {
+                free.deduct(&mut pool, r.bytes, first, r.rss(self.rss));
+            }
         }
         #[cfg(target_os = "macos")]
         if let Some(records) = &self.records {
@@ -2460,6 +2474,53 @@ mod tests {
             RSS.store(0, Ordering::SeqCst);
             assert!(c.take(2, false).is_some());
         }
+    }
+
+    /// hgl-ai#6298: a question costs no pass of its own, and a reading stays whole.
+    #[test]
+    fn one_reading_of_the_host_serves_the_questions_of_a_second() {
+        use super::super::resident::{Bytes, Readings};
+        static PASSES: AtomicU64 = AtomicU64::new(0);
+        static RSS: AtomicU64 = AtomicU64::new(20);
+        static FREE: AtomicU64 = AtomicU64::new(32);
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        fn pass() -> Bytes {
+            PASSES.fetch_add(1, Ordering::SeqCst);
+            Bytes::from([("held".into(), RSS.load(Ordering::SeqCst))])
+        }
+        let mut host = Host::with_ledger(
+            100,
+            || Ok(Capacity { bytes: FREE.load(Ordering::SeqCst) }),
+            true,
+            None,
+        );
+        let h = Arc::get_mut(&mut host).unwrap();
+        h.readings = Some(Mutex::new(Readings::by(pass)));
+        h.clock = Some(Box::new(|_| Duration::from_millis(NOW.load(Ordering::SeqCst))));
+        let held = host.build().client(|| {}).take(30, false).unwrap();
+        held.registration()
+            .record_start(Some("held".into()), Duration::ZERO);
+        NOW.store(1_000, Ordering::SeqCst);
+        PASSES.store(0, Ordering::SeqCst);
+
+        // 32 free, and 10 of the held 30 may still come.
+        let asks = |bytes| host.build().client(|| {}).take(bytes, false).is_some();
+        for _ in 0..50 {
+            assert!(!asks(23));
+        }
+        assert_eq!(PASSES.load(Ordering::SeqCst), 2);
+        // The step lets its memory go within the second: nothing is promised twice.
+        RSS.store(0, Ordering::SeqCst);
+        FREE.store(52, Ordering::SeqCst);
+        NOW.store(1_999, Ordering::SeqCst);
+        assert!(!asks(23) && asks(22));
+        NOW.store(2_000, Ordering::SeqCst);
+        assert!(!asks(23) && asks(22));
+        assert_eq!(PASSES.load(Ordering::SeqCst), 4);
+        // It grows past its reservation: the pool is charged with what it has.
+        RSS.store(90, Ordering::SeqCst);
+        NOW.store(3_000, Ordering::SeqCst);
+        assert!(!asks(11) && asks(10));
     }
 
     #[test]
