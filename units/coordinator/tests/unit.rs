@@ -1708,76 +1708,35 @@ fn a_task_waiting_for_an_account_only_holds_work_needing_that_account() {
 }
 
 #[test]
-fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
+fn a_task_without_an_open_final_reviewer_does_not_reserve_either_account() {
     let mut f = five_accounts(1);
     f.rules.mix[2].models[0].accounts = vec!["b".into(), "d".into()];
+    f.bound(1, "impl", "a", "balanced");
+    f.bound(1, "review", "c", "frontier");
+    for (idx, account) in [(1, "b"), (3, "d")] {
+        spend(&mut f, idx, "final");
+        wait_offer(&mut f, 1, "review-final", account, "final");
+    }
 
-    // Task 9 (higher issue number than task 2) is active and waits for b or d,
-    // both exhausted for model `final` while usable for `balanced`/`frontier`.
-    f.bound(9, "impl", "a", "balanced");
-    f.bound(9, "review", "c", "frontier");
-    let exhausted = || {
-        serde_json::from_value(json!([{"scope":"final","resets_at":"20261215T000000Z"}])).unwrap()
-    };
-    f.usage[1].exhaustion = exhausted();
-    f.usage[3].exhaustion = exhausted();
-
-    // A new task needing b for impl (non-exhausted model) is held for task 9.
-    let base_len = f.rules.mix.len();
-    add_complex_pair(&mut f, "b", "e");
-    let held_impl = f
+    let waiting = f
         .pool()
-        .recommend(
-            &task(2).worker("impl"),
-            Complexity::Complex,
-            Request::Bind,
-            None,
-        )
+        .recommend(&task(1).worker("review-final"), CLASS, Request::Bind, None)
         .unwrap_err();
-    assert_eq!(held_impl.word(), Some(For::Room), "{held_impl:?}");
-    assert_eq!(
-        held_impl.why, "impl Complex: b is held for demo#9 review-final",
-        "{held_impl:?}"
-    );
-
-    // If task 2 also has an uncontended impl account e, it skips b and starts.
-    f.rules.mix[base_len].models[0].accounts.push("e".into());
-    f.rules.mix[base_len + 1].models[0].accounts = vec!["c".into()];
-    let picked = f
-        .pool()
-        .recommend(
-            &task(2).worker("impl"),
-            Complexity::Complex,
-            Request::Bind,
-            None,
-        )
-        .unwrap();
-    assert_eq!(picked.binding.host, "e");
-
-    // A new task needing d for its review (non-exhausted model) is held for
-    // task 9 on d as well.
-    f.rules.mix[base_len].models[0].accounts = vec!["e".into()];
-    f.rules.mix[base_len + 1].models[0].accounts = vec!["d".into()];
-    let held_review = f
-        .pool()
-        .recommend(
-            &task(2).worker("impl"),
-            Complexity::Complex,
-            Request::Bind,
-            None,
-        )
-        .unwrap_err();
-    assert_eq!(held_review.word(), Some(For::Room), "{held_review:?}");
+    assert_eq!(waiting.word(), Some(For::Allowance), "{waiting:?}");
     assert!(
-        held_review.why.contains("demo#2 review")
-            && held_review.why.contains("held for demo#9 review-final"),
-        "{held_review:?}"
+        waiting.why.starts_with("demo#1 review-final"),
+        "{waiting:?}"
     );
+    assert!(waiting.why.contains("account spent"), "{waiting:?}");
 
-    // With room for both on d (workers = 2), task 2 starts while leaving
-    // task 9 its slot on d.
-    f.limit("d", 2);
-    let ok = f
+    // Both accounts still take other models. Task 2 can use them for its
+    // implementor and reviewer while task 1 waits for the final model.
+    add_complex_pair(&mut f, "b", "d");
+    assert_eq!(pick_complex(&f, 2, "impl"), "b");
+
+    // Once b reopens for the final model, task 1 can claim that slot.
+    f.usage[1].exhaustion.clear();
+    let held = f
         .pool()
         .recommend(
             &task(2).worker("impl"),
@@ -1785,8 +1744,12 @@ fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
             Request::Bind,
             None,
         )
-        .unwrap();
-    assert_eq!(ok.binding.host, "e");
+        .unwrap_err();
+    assert_eq!(held.word(), Some(For::Room), "{held:?}");
+    assert!(
+        held.why.contains("held for demo#1 review-final"),
+        "{held:?}"
+    );
 }
 
 fn spend(f: &mut Fixture, idx: usize, scope: &str) {
@@ -1808,7 +1771,7 @@ fn wait_offer(f: &mut Fixture, issue: u64, role: &str, account: &str, model: &st
 }
 
 #[test]
-fn a_subsequent_review_pick_preserves_an_older_tasks_waiting_claim_through_reset() {
+fn a_subsequent_review_pick_protects_the_older_tasks_claim_after_reset() {
     for reset_before_bind in [false, true] {
         let mut f = five_accounts(2);
         f.bound(1, "impl", "a", "balanced");
@@ -1825,12 +1788,12 @@ fn a_subsequent_review_pick_preserves_an_older_tasks_waiting_claim_through_reset
         if reset_before_bind {
             f.usage[1].exhaustion.clear();
         }
-        assert_eq!(pick_complex(&f, 2, "review"), "e", "{reset_before_bind}");
-        bind_complex(&mut f, 2, "review", "e", "frontier");
-
-        f.usage[1].exhaustion.clear();
-        let final_review = f.select(1, "review-final").unwrap();
-        assert_eq!(final_review.host, "b", "{reset_before_bind}");
+        let expected = if reset_before_bind { "e" } else { "b" };
+        assert_eq!(
+            pick_complex(&f, 2, "review"),
+            expected,
+            "{reset_before_bind}"
+        );
     }
 }
 
@@ -1884,13 +1847,8 @@ fn an_unrelated_exhausted_model_does_not_divert_another_tasks_review() {
 }
 
 #[test]
-fn a_jointly_displaced_stage_keeps_its_claim_on_its_waiting_alternative() {
-    // Cover both orders: flexible stage after fixed stage, and flexible stage
-    // sorting before the fixed stage (`review-final` before `review`).
-    for (flexible_final, scope, expected_holder) in [
-        (false, "frontier", "demo#1 review"),
-        (true, "final", "demo#1 review-final"),
-    ] {
+fn a_jointly_displaced_stage_cannot_claim_its_closed_alternative() {
+    for (flexible_final, scope) in [(false, "frontier"), (true, "final")] {
         let mut f = five_accounts(1);
         if flexible_final {
             f.rules.mix[1].models[0].accounts = vec!["b".into()];
@@ -1901,21 +1859,7 @@ fn a_jointly_displaced_stage_keeps_its_claim_on_its_waiting_alternative() {
         f.bound(1, "impl", "a", "balanced");
         spend(&mut f, 3, scope);
         add_complex_pair(&mut f, "d", "e");
-        let why = f
-            .pool()
-            .recommend(
-                &task(2).worker("impl"),
-                Complexity::Complex,
-                Request::Bind,
-                None,
-            )
-            .unwrap_err();
-        assert_eq!(why.word(), Some(For::Room), "{flexible_final}: {why:?}");
-        assert_eq!(
-            why.why,
-            format!("impl Complex: d is held for {expected_holder}"),
-            "{flexible_final}"
-        );
+        assert_eq!(pick_complex(&f, 2, "impl"), "d");
     }
 }
 
@@ -1926,6 +1870,17 @@ fn a_family_blocked_task_does_not_hold_another_stages_account() {
     // Task 1 also wrote with family "two", barring its entire `review` mix,
     // while `review-final` (family "three") still offers b (1 slot).
     f.wrote("two");
+    let waiting = f
+        .pool()
+        .recommend(&task(1).worker("review"), CLASS, Request::Bind, None)
+        .unwrap_err();
+    assert_eq!(waiting.word(), Some(For::Family), "{waiting:?}");
+    assert!(waiting.why.starts_with("demo#1 review"), "{waiting:?}");
+    assert!(
+        waiting.why.contains("family two wrote the change"),
+        "{waiting:?}"
+    );
+
     add_complex_pair(&mut f, "b", "e");
     let pick = f
         .pool()
@@ -1937,6 +1892,17 @@ fn a_family_blocked_task_does_not_hold_another_stages_account() {
         )
         .unwrap();
     assert_eq!(pick.binding.host, "b");
+}
+
+#[test]
+fn a_task_without_an_implementor_cannot_claim_an_account_for_a_future_review() {
+    let mut f = five_accounts(1);
+    f.bound(1, "review", "c", "frontier");
+    f.snapshot.tasks.get_mut(&task(1)).unwrap().control = Some("ctl".into());
+    assert!(f.snapshot.in_hand().contains(&task(1)));
+
+    add_complex_pair(&mut f, "b", "e");
+    assert_eq!(pick_complex(&f, 2, "impl"), "b");
 }
 
 #[test]
