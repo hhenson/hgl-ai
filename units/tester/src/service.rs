@@ -439,6 +439,7 @@ enum Recovery {
     BindingList(Arc<BTreeSet<String>>),
     Binding(Arc<BTreeSet<String>>, Option<Revision>),
     Run,
+    Return,
     Finish(Box<Result<Summary>>),
     Replacement(Value),
 }
@@ -643,6 +644,15 @@ impl Worker {
         for r in &rows {
             let Ok(id) = field(r, "id") else { continue };
             if self.owns(r)
+                && r["status"] == "running"
+                && crate::build::check_build_id(id).is_ok()
+                && self.return_marker(id).try_exists()?
+            {
+                if let Err(e) = self.restore_return(h.as_ref(), id).await {
+                    tracing::warn!(%id, %e, "queue return needs recovery");
+                    self.retry(h.clone(), id.into(), Recovery::Return);
+                }
+            } else if self.owns(r)
                 && r["status"] != "queued"
                 && let Err(e) = self.recover(h.as_ref(), id).await
             {
@@ -718,6 +728,7 @@ impl Worker {
                                 .await;
                         }
                         Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
+                        Recovery::Return => worker.restore_return(h.as_ref(), &id).await,
                         Recovery::Run => worker.recover(h.as_ref(), &id).await,
                         Recovery::Replacement(run) => {
                             worker.submit(h.as_ref(), run.clone()).await.map(|_| ())
@@ -985,6 +996,12 @@ impl Worker {
         if d.value["status"] != "queued" || !self.owns(&d.value) {
             return Ok(());
         }
+        // Retire the previous attempt before this one can become running.
+        if let Err(e) = std::fs::remove_file(self.return_marker(id))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             bail!(reason);
         }
@@ -1083,6 +1100,34 @@ impl Worker {
         Ok(())
     }
 
+    fn return_marker(&self, id: &str) -> std::path::PathBuf {
+        self.lane.cfg.root.join("index").join(format!("{id}.return"))
+    }
+
+    async fn restore_return(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        let saved = self.requeue(h, id, None).await?;
+        if saved.value["status"] == "queued" {
+            self.dispatch(id.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn requeue(&self, h: &dyn Hub, id: &str, cancel: Option<&Cancel>) -> Result<Doc> {
+        // One compare-and-set per attempt, even under continuous contention.
+        // A later attempt retires the marker before writing "running".
+        let mut d = get(h, id).await?;
+        if d.value["status"] == "running"
+            && self.owns(&d.value)
+            && !cancel.is_some_and(Cancel::is_cancelled)
+            && self.return_marker(id).try_exists()?
+        {
+            d.value["status"] = "queued".into();
+            d.value.as_object_mut().unwrap().remove("taking");
+            d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        }
+        Ok(d)
+    }
+
     /// Keep the task and place until partial files are gone. A concurrent
     /// cancellation or terminal write must never be undone by a hand-over.
     async fn give_back(
@@ -1093,46 +1138,43 @@ impl Worker {
         cancel: &Cancel,
     ) -> Result<()> {
         let (lane, run) = (self.lane.clone(), id.to_owned());
+        let marker = self.return_marker(id);
         tokio::task::spawn_blocking(move || -> Result<()> {
             lane.clear_scratch(Some(&run));
             crate::lane::cleanup::task(&dir)?;
-            std::fs::remove_file(lane.cfg.root.join("index").join(run))?;
+            // Leave proof for the next lock holder that no step ran, even
+            // if the hub never answers or the update loses its reply.
+            std::fs::rename(lane.cfg.root.join("index").join(run), marker)?;
             Ok(())
         })
         .await??;
-        let requeue = || {
-            amend(h, id, |row| {
-                if row["status"] != "running" || cancel.is_cancelled() {
-                    return Ok(false);
+        let clock = h.clock();
+        let until = clock.now() + chrono::Duration::seconds(5);
+        let attempts = async {
+            for _ in 0..2 {
+                let result = self.requeue(h, id, Some(cancel)).await;
+                let retry = result.as_ref().is_err_and(|e| {
+                    matches!(
+                        e.downcast_ref::<HubError>(),
+                        Some(HubError::Unreachable { .. } | HubError::Conflict { .. })
+                    )
+                });
+                if !retry {
+                    return result;
                 }
-                row["status"] = "queued".into();
-                row.as_object_mut().unwrap().remove("taking");
-                Ok(true)
-            })
+            }
+            self.requeue(h, id, Some(cancel)).await
         };
-        // A lost acknowledgement can leave the row queued already. A hub
-        // error here is never a test outcome. Reconcile until the row is
-        // known or a second stop leaves recovery to the next process.
-        let initial = match requeue().await {
-            Err(e) if unreachable(&e) => requeue().await,
-            result => result,
+        let result = tokio::select! {
+            biased;
+            () = clock.until(until) => Err(anyhow::anyhow!("queue return timed out")),
+            result = attempts => result,
         };
-        let saved = match initial {
+        let saved = match result {
             Ok(d) => d,
             Err(e) => {
-                tracing::warn!(%id, %e, "checking the return to the queue");
-                let mut stop = self.stop.subscribe();
-                let stopped = async {
-                    let _ = stop.wait_for(|s| *s).await;
-                    None
-                };
-                let clock = h.clock();
-                let retry = || async { requeue().await.map(|d| Some(Some(d))) };
-                let now = clock.now();
-                match retry_on_clock(clock, now, id, stopped, retry).await {
-                    Some(doc) => doc,
-                    None => return Ok(()),
-                }
+                tracing::warn!(%id, %e, "leaving queue return for the next tester");
+                return Ok(());
             }
         };
         if saved.value["status"] == "running" && cancel.is_cancelled() {
@@ -1153,7 +1195,7 @@ impl Worker {
         turn: Option<&mut line::Turn>,
     ) -> Result<Option<Doc>> {
         let mut started = false;
-        let d = amend(h, id, |r| {
+        let mut result = amend(h, id, |r| {
             started = r["status"] == "queued" && !*self.quiet.borrow();
             if started {
                 line::clear(r);
@@ -1163,10 +1205,27 @@ impl Worker {
             }
             Ok(started)
         })
-        .await?;
-        if let Some(turn) = turn {
-            turn.queued = d.value["status"] == "queued";
+        .await;
+        // A lost reply need not mean the run is still queued. Only count
+        // confirmed returns, never an error going to finish_job.
+        if started && result.as_ref().is_err_and(unreachable) {
+            let readback = match get(h, id).await {
+                Err(e) if unreachable(&e) => get(h, id).await,
+                other => other,
+            };
+            match readback {
+                Ok(d) if d.value["status"] == "queued" && !*self.quiet.borrow() => {}
+                Ok(d) => {
+                    started = d.value["status"] == "running" && self.owns(&d.value);
+                    result = Ok(d);
+                }
+                Err(e) => result = Err(e),
+            }
         }
+        if let Some(turn) = turn {
+            turn.queued = result.as_ref().is_ok_and(|d| d.value["status"] == "queued");
+        }
+        let d = result?;
         if !started {
             return Ok(None);
         }

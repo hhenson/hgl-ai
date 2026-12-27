@@ -831,7 +831,7 @@ pub(crate) async fn client(
                 {
                     row["load"] = json!(load);
                 }
-                if let Some(reason) = resources::handover(h, &mut row) {
+                if let Some(reason) = resources::handover(h, &mut row).await {
                     row["reason"] = reason.into();
                 }
                 rows.push(row);
@@ -850,7 +850,7 @@ pub(crate) async fn client(
             if matches!(r["status"].as_str(), Some("queued" | "running"))
                 && let Some(host) = r["host"].as_str()
                 && let Ok(Some(mut row)) = h.doc_get(&format!("{IN_FORCE}{host}")).await
-                && let Some(reason) = resources::handover(h, &mut row.value)
+                && let Some(reason) = resources::handover(h, &mut row.value).await
             {
                 if r["status"] == "queued" {
                     r["reason"] = reason.clone().into();

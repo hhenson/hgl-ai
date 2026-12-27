@@ -22,6 +22,7 @@ pub(crate) struct Cut {
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
     lose_update: Mutex<Option<String>>,
+    pub offline: Mutex<Option<String>>,
     pub empty_read: Notify,
     denied_watches: Mutex<Option<String>>,
     pub watch_denied: Notify,
@@ -53,6 +54,7 @@ impl Cut {
             delayed: Mutex::default(),
             readback: Mutex::default(),
             lose_update: Mutex::default(),
+            offline: Mutex::default(),
             empty_read: Notify::new(),
             denied_watches: Mutex::default(),
             watch_denied: Notify::new(),
@@ -84,7 +86,6 @@ impl Cut {
         *self.writer.lock().unwrap() = Some((by, name.into()));
     }
 
-    #[cfg(feature = "integration")]
     pub fn lose_update_and_readback(&self, name: &str) {
         *self.lose_update.lock().unwrap() = Some(name.into());
     }
@@ -189,6 +190,9 @@ impl Hub for Cut {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        if self.offline.lock().unwrap().as_deref() == Some(name) {
+            return Err(lost());
+        }
         if self
             .unreadable
             .lock()

@@ -107,8 +107,9 @@ async fn a_pair_hands_sixteen_pending_reads_to_the_next_slot() {
     }
     let mut resources = h.doc_watch("doc.tester.resources.test-a").await.unwrap();
     until(&mut resources, |r| r["used"] == 16).await;
+    let mut lease = h.doc_watch("doc.tester.standby.test-a").await.unwrap();
     let (end, second) = start_slot();
-    until(&mut resources, |r| r["standby_pid"].is_number()).await;
+    until(&mut lease, |r| r["standby_pid"].is_number()).await;
     let shown = crate::cli::client(h.as_ref(), "resources", &[], None)
         .await
         .unwrap();

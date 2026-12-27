@@ -445,50 +445,43 @@ pub(crate) async fn waiting(h: &dyn Hub, lane: &Lane) {
 }
 
 pub(crate) async fn standby(h: &dyn Hub, lane: &Lane, waiting: bool) -> Result<()> {
-    let name = format!("{IN_FORCE}{}", lane.cfg.host);
+    // A legacy holder replaces the entire resource row on every change.
+    // Keep the lease in a separate document owned by the standby.
+    let name = format!("doc.tester.standby.{}", lane.cfg.host);
     let pid = std::process::id();
-    while let Some(mut d) = h.doc_get(&name).await? {
-        if waiting {
-            // Older holders write only counts. Their live locks include
-            // queued runs too, so check the records before naming the work.
-            if !d.value["slot_pid"].is_number() {
-                let live = lane.live.others()?;
-                let mut running = Vec::new();
-                for id in live.runs.keys() {
-                    if let Some(r) = h.doc_get(&key(id)).await?
-                        && r.value["status"] == "running"
-                    {
-                        running.push(id);
-                    }
-                }
-                d.value["holder_pid"] = json!(live.outgoing().map(|(pid, _)| pid));
-                d.value["holder_runs"] = json!(running);
-            }
-            let until = h.clock().now() + chrono::Duration::seconds(3 * REFRESH);
-            d.value["standby_pid"] = pid.into();
-            d.value["standby_until"] = utc_stamp(until).into();
-        } else if d.value["standby_pid"] == pid {
-            clear_standby(&mut d.value);
-        } else {
-            break;
-        }
-        match h.doc_update(&name, d.value, d.revision).await {
-            Err(HubError::Conflict { .. }) => continue,
-            result => {
-                result?;
+    if !waiting {
+        while let Some(d) = h.doc_get(&name).await? {
+            if d.value["standby_pid"] != pid {
                 break;
             }
+            match h.doc_delete(&name, d.revision).await {
+                Err(HubError::Conflict { .. }) => continue,
+                result => return result.map_err(Into::into),
+            }
         }
+        return Ok(());
     }
-    Ok(())
-}
-
-fn clear_standby(row: &mut Value) {
-    if let Some(fields) = row.as_object_mut() {
-        for field in ["standby_pid", "standby_until", "holder_pid", "holder_runs"] {
-            fields.remove(field);
+    let holder = format!("{IN_FORCE}{}", lane.cfg.host);
+    let Some(d) = h.doc_get(&holder).await? else {
+        return Ok(());
+    };
+    let mut lease = json!({"standby_pid":pid,"slot_pid":d.value["slot_pid"]});
+    if !lease["slot_pid"].is_number() {
+        let live = lane.live.others()?;
+        let mut running = Vec::new();
+        for id in live.runs.keys() {
+            if let Some(r) = h.doc_get(&key(id)).await?
+                && r.value["status"] == "running"
+            {
+                running.push(id);
+            }
         }
+        lease["holder_pid"] = json!(live.outgoing().map(|(pid, _)| pid));
+        lease["holder_runs"] = json!(running);
     }
+    let until = h.clock().now() + chrono::Duration::seconds(3 * REFRESH);
+    lease["standby_until"] = utc_stamp(until).into();
+    replace(h, &name, &lease).await
 }
 
 fn present(h: &dyn Hub, row: &Value) -> bool {
@@ -499,16 +492,18 @@ fn present(h: &dyn Hub, row: &Value) -> bool {
             .is_some_and(|until| until > h.clock().now())
 }
 
-pub(crate) fn handover(h: &dyn Hub, row: &mut Value) -> Option<String> {
-    if !present(h, row) {
-        clear_standby(row);
+pub(crate) async fn handover(h: &dyn Hub, row: &mut Value) -> Option<String> {
+    let host = row["host"].as_str()?;
+    let name = format!("doc.tester.standby.{host}");
+    let mut lease = h.doc_get(&name).await.ok()??.value;
+    if !present(h, &lease) || lease["slot_pid"] != row["slot_pid"] {
         return None;
     }
-    // Give the CLI the same fields across versions. Only the actual holder
-    // may persist slot_pid and running in the shared resource document.
-    if !row["slot_pid"].is_number() && row["holder_pid"].is_number() {
-        row["slot_pid"] = row["holder_pid"].take();
-        row["running"] = row["holder_runs"].take();
+    row["standby_pid"] = lease["standby_pid"].take();
+    row["standby_until"] = lease["standby_until"].take();
+    if !row["slot_pid"].is_number() && lease["holder_pid"].is_number() {
+        row["slot_pid"] = lease["holder_pid"].take();
+        row["running"] = lease["holder_runs"].take();
     }
     let pid = row["slot_pid"].as_u64()?;
     let runs = row["running"]
@@ -529,14 +524,7 @@ pub(crate) fn handover(h: &dyn Hub, row: &mut Value) -> Option<String> {
 async fn replace(h: &dyn Hub, name: &str, v: &Value) -> Result<()> {
     loop {
         let wrote = match h.doc_get(name).await? {
-            Some(d) => {
-                let mut next = v.clone();
-                if d.value["slot_pid"] == v["slot_pid"] && present(h, &d.value) {
-                    next["standby_pid"] = d.value["standby_pid"].clone();
-                    next["standby_until"] = d.value["standby_until"].clone();
-                }
-                h.doc_update(name, next, d.revision).await
-            }
+            Some(d) => h.doc_update(name, v.clone(), d.revision).await,
             None => h.doc_create(name, v.clone()).await,
         };
         match wrote {
@@ -691,20 +679,21 @@ mod tests {
         following.show(h).await;
         let row = site.row().await;
         assert_ne!(row["idle_since"], since);
-        assert_eq!(row["standby_pid"], std::process::id());
         w.quiesce();
         drop(waiting);
         following.show(h).await;
         let mut row = site.row().await;
         assert_eq!(row["waiting"], 1);
         assert_eq!(row["used"], 0);
-        let reason = handover(h, &mut row).unwrap();
+        let reason = handover(h, &mut row).await.unwrap();
+        assert_eq!(row["standby_pid"], std::process::id());
         assert!(reason.contains("waits for the other slot to end"));
         assert_eq!(row["idle_since"], utc_stamp(site.clock.now()));
         site.clock.advance(chrono::Duration::seconds(3 * REFRESH));
         w.line.send_modify(|line| line.starts += 1);
         following.show(h).await;
-        assert!(site.row().await["standby_pid"].is_null());
+        let mut row = site.row().await;
+        assert!(handover(h, &mut row).await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -726,6 +715,89 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_outage_throughout_drain_leaves_the_return_for_the_next_holder() {
+        let site = Site::new();
+        let w = site.start();
+        let id = "20261218-181500-000018";
+        let row = json!({"id":id,"host":"test-a","status":"running","taking":true});
+        let dir = w.lane.take(&row).unwrap();
+        let h = site.h.as_ref();
+        h.doc_create(&key(id), row).await.unwrap();
+        let cut = crate::cut::Cut::new(site.h.clone());
+        *cut.offline.lock().unwrap() = Some(key(id));
+        w.quiesce();
+        w.give_back(cut.as_ref(), id, dir, &Cancel::default())
+            .await
+            .unwrap();
+        assert_eq!(get(h, id).await.unwrap().value["status"], "running");
+        let next = site.start();
+        assert!(next.return_marker(id).exists());
+        // Keep the returned record visible through the startup scan.
+        next.quiesce();
+        next.start(site.h.clone()).await.unwrap();
+        next.shutdown().await;
+        let saved = get(h, id).await.unwrap().value;
+        assert_eq!(saved["status"], "queued");
+        assert!(saved["taking"].is_null());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_return_releases_the_slot_at_the_deadline() {
+        let site = Site::new();
+        let w = site.start();
+        let id = "20261218-181500-000020";
+        let row = json!({"id":id,"host":"test-a","status":"running"});
+        let dir = w.lane.take(&row).unwrap();
+        let h = site.h.as_ref();
+        h.doc_create(&key(id), row).await.unwrap();
+        let gate = site.memory.gate(&format!("put:{}", key(id)));
+        w.quiesce();
+        let cancel = Cancel::default();
+        let returning = w.give_back(h, id, dir, &cancel);
+        tokio::pin!(returning);
+        tokio::select! {
+            _ = gate.reached() => {}
+            _ = &mut returning => panic!("no queue update"),
+        }
+        site.clock.advance(chrono::Duration::seconds(5));
+        returning.await.unwrap();
+        assert!(w.return_marker(id).exists());
+        assert_eq!(get(h, id).await.unwrap().value["status"], "running");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_begin_reply_during_drain_does_not_create_a_waiter() {
+        let site = Site::new();
+        let w = site.start();
+        let id = "20261218-181500-000019";
+        let h = site.h.as_ref();
+        let row = json!({"id":id,"host":"test-a","status":"queued","sent_start":true});
+        h.doc_create(&key(id), row).await.unwrap();
+        let cut = crate::cut::Cut::new(site.h.clone());
+        cut.lose_update_and_readback(&key(id));
+        let mut turn = w.enter(id, None);
+        turn.acquire(&Cancel::default()).await.unwrap();
+        let gate = site.memory.gate(&format!("wrote:{}", key(id)));
+        {
+            let begin = w.begin(cut.as_ref(), id, Some(&mut turn));
+            tokio::pin!(begin);
+            tokio::select! {
+                _ = gate.reached() => {}
+                _ = &mut begin => panic!("begin returned before the write"),
+            }
+            w.quiesce();
+            gate.open();
+            assert!(begin.await.unwrap().is_some());
+        }
+        drop(turn);
+        assert_eq!(get(h, id).await.unwrap().value["status"], "running");
+        Following::new(&w).take(h, None).await.unwrap();
+        let row = site.row().await;
+        assert_eq!(row["waiting"], 0);
+        assert!(row["idle_since"].is_null());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_standby_reports_an_old_holders_live_runs_until_its_lease_expires() {
         let site = Site::new();
         let h = site.h.as_ref();
@@ -733,7 +805,7 @@ mod tests {
         let next = site.start();
         let row = json!({"host":"test-a","used":16,"waiting":1,"in_force":null,
             "refused":null,"unknown":[]});
-        h.doc_create(ROW, row).await.unwrap();
+        h.doc_create(ROW, row.clone()).await.unwrap();
         let mut held = Vec::new();
         let mut ids = Vec::new();
         for n in 0..16 {
@@ -752,6 +824,10 @@ mod tests {
             "status":"queued","reason":reason,"queue_position":1});
         h.doc_create(&key(id), run).await.unwrap();
         standby(h, &next.lane, true).await.unwrap();
+        // The older holder rewrites all counts before the next refresh.
+        let mut legacy = row;
+        legacy["waiting"] = 2.into();
+        replace(h, ROW, &legacy).await.unwrap();
         let args = [id.to_owned()];
         let status = crate::cli::client(h, "status", &args, None).await.unwrap();
         let table = crate::cli::client(h, "resources", &[], None).await.unwrap();

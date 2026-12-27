@@ -230,17 +230,23 @@ ending the commands that were left finishes that first, and keeps the lock until
 (hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
 
+When a fetch stops before its first step, the tester removes partial files
+and marks the run for return in the host index. It allows up to five seconds
+for the queue update. If the hub stays unavailable, the next lock holder
+uses the marker to return the run without publishing a verdict.
+
 During hand-over, `test resources` and `test status RUN` show the outgoing
 process ID and the run IDs it still holds. When an older tester reports only
 counts, the standby reads the live locks and checks which runs have started.
-The standby refreshes its marker every 10 seconds. After 30 seconds without
-a refresh, the commands show the run's own queue reason again.
+The standby keeps its marker separate from the counts and refreshes it
+every 10 seconds. After 30 seconds without a refresh, the commands show
+the run's own queue reason again.
 
-The host row records when a queue
-first has a free place and resets that time on a step start. It also reports
-the threshold for the queue alert tracked in #6292. Set `queue_stall_seconds`
-under `[tester]` and restart to change the default of 180 seconds. Zero
-disables the alert.
+The host row records when a queue first has a free place and resets that
+time on a step start. It also reports the threshold for the queue alert.
+Set `queue_stall_seconds` under `[tester]` and restart to change the default
+of 180 seconds. The watcher work in #6292 covers raising and clearing the
+alert and treating zero as disabled.
 
 Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
 for that, in `program` of its `root`, from its start to its end. So a roll that replaces the
