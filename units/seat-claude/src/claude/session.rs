@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use rustix::fs::{CWD, Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -203,6 +204,20 @@ fn current(dir: &Path, session: &str) -> Option<Tag> {
     read_tag(dir).filter(|t| t.name == session || t.id == session)
 }
 
+/// Check the mark's parents in order before changing anything under them.
+fn check_mark_dirs(login: &Path) -> std::io::Result<()> {
+    let sessions = login.join("sessions");
+    for path in [&sessions, &sessions.join(".forgotten")] {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(std::io::Error::other("invalid forgotten mark directory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// The text of a forgotten mark, from a regular file alone. `None`: there is no mark.
 fn read_mark(mark: &Path) -> std::io::Result<Option<String>> {
     let file = match open_regular(mark, std::fs::OpenOptions::new().read(true)) {
@@ -212,13 +227,37 @@ fn read_mark(mark: &Path) -> std::io::Result<Option<String>> {
     std::io::read_to_string(file).map(Some)
 }
 
+/// Read through directory handles so a substituted parent cannot redirect the lookup.
+fn read_forgotten(login: &Path, b: &Binding) -> std::io::Result<String> {
+    let traverse = OFlags::DIRECTORY | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let traverse = traverse | OFlags::PATH;
+    let login = openat(CWD, login, traverse, Mode::empty())?;
+    let traverse = traverse | OFlags::NOFOLLOW;
+    let sessions = openat(&login, "sessions", traverse, Mode::empty())?;
+    let marks = openat(&sessions, ".forgotten", traverse, Mode::empty())?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = std::fs::File::from(openat(&marks, b.key().as_str(), flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    std::io::read_to_string(file)
+}
+
 /// Whether `session` (a name or an id) was forgotten under this binding. A mark that is no
 /// regular file is an error. One that may not be read says nothing: a run's sandbox can
 /// deny it.
 fn forgotten(login: &Path, b: &Binding, session: &str) -> Result<bool, Refusal> {
-    match read_mark(&forgotten_mark(login, b)) {
-        Ok(text) => Ok(text.is_some_and(|t| t.lines().any(|l| l == session))),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+    match read_forgotten(login, b) {
+        Ok(text) => Ok(text.lines().any(|l| l == session)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(false)
+        }
         Err(e) => Err(Refusal::io("the forgotten mark", e)),
     }
 }
@@ -419,6 +458,7 @@ pub fn import(
     let held = renewal::Held::lock(login).map_err(|e| Refusal::io("the login's lock", e))?;
     // A new copy is not a forgotten one. This comes first: a mark that cannot be cleared
     // refuses the import with no session changed.
+    check_mark_dirs(login).map_err(|e| Refusal::io("the forgotten mark", e))?;
     let mark = forgotten_mark(login, b);
     let old = clear_mark(&mark, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
     let done = install(login, &held, b, &tag, &text, &encoded_tag);
@@ -599,6 +639,7 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> std::io::Resu
 /// are kept until [`expire`] deletes them. `false`: there was nothing to forget. The caller
 /// holds the login's lock ([`renewal::settle`]), as an [`import`] does.
 pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<bool> {
+    check_mark_dirs(login)?;
     let dir = binding_dir(login, b);
     if std::fs::symlink_metadata(&dir).is_err() {
         return Ok(false);
@@ -979,6 +1020,64 @@ mod tests {
             .open(&marks[0])
             .unwrap();
         refused("a FIFO with a reader");
+    }
+
+    #[test]
+    fn a_symlink_in_the_forgotten_mark_parents_is_refused() {
+        for parent in ["sessions", "sessions/.forgotten"] {
+            let d = tempfile::tempdir().unwrap();
+            let login = d.path();
+            let one = binding(1);
+            let dir = prepare(login, &one).unwrap();
+            session(&dir, "/w/src", "id-1", "m");
+            let file = find(&dir, "id-1").unwrap();
+            let bundle = std::fs::read(&file).unwrap();
+            let mark = forgotten_mark(login, &one);
+            private_dir(mark.parent().unwrap()).unwrap();
+            std::fs::write(&mark, "old\nid-1\n").unwrap();
+
+            let parent = login.join(parent);
+            let outside = login.join("outside");
+            std::fs::rename(&parent, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &parent).unwrap();
+
+            let refused = |e: Refusal| {
+                assert_eq!(e.code, None);
+                assert!(e.error.starts_with("the forgotten mark:"), "{e:?}");
+            };
+            refused(resume(login, &one, &dir, "old", Path::new("/w/src")).unwrap_err());
+            refused(export(login, &one, "old", &login.join("bundle")).unwrap_err());
+            refused(import(login, &one, &bundle, Level::Full, "m", "1", "m").unwrap_err());
+            assert!(forget(login, &one, at(0)).is_err());
+
+            let outside_mark = outside.join(mark.strip_prefix(&parent).unwrap());
+            assert_eq!(std::fs::read_to_string(outside_mark).unwrap(), "old\nid-1\n");
+            assert_eq!(std::fs::read(file).unwrap(), bundle);
+            assert!(!login.join("bundle").exists());
+        }
+    }
+
+    #[test]
+    fn resume_can_continue_when_the_forgotten_mark_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let dir = prepare(login, &one).unwrap();
+        let mark = forgotten_mark(login, &one);
+        private_dir(mark.parent().unwrap()).unwrap();
+        std::fs::write(&mark, "id-1\n").unwrap();
+        std::fs::set_permissions(&mark, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_eq!(
+            resume(login, &one, &dir, "id-1", Path::new("/w/src")).unwrap(),
+            "id-1"
+        );
     }
 
     /// Review of hgl-ai#6115: what is no regular file in place of the login's lock refuses an
