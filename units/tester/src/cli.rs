@@ -748,18 +748,28 @@ pub(crate) async fn client(
     match cmd {
         "list" => {
             let filter = parse_list_args(args)?;
-            let mut rows = records(h).await?;
-            rows.retain(|r| {
+            // Keys are ordered by run id. Stop at the newest N matches,
+            // then display those in the same order as an unlimited list.
+            let mut rows = Vec::new();
+            let matches = |r: &Value| {
                 filter.unit.is_none_or(|u| r["unit"].as_str() == Some(u))
                     && filter.repo.is_none_or(|v| r["repo"].as_str() == Some(v))
                     && filter.status.is_none_or(|s| r["status"] == s.as_str())
                     && filter.platform.is_none_or(|p| p.matches(r))
                     && filter.host.is_none_or(|v| r["host"] == v)
                     && filter.purpose.is_none_or(|v| r["purpose"] == v)
-            });
-            if let Some(drop) = filter.limit.and_then(|n| rows.len().checked_sub(n)) {
-                rows.drain(..drop);
+            };
+            for name in h.doc_keys(crate::service::PREFIX).await?.into_iter().rev() {
+                if let Some(doc) = h.doc_get(&name).await?
+                    && matches(&doc.value)
+                {
+                    rows.push(doc.value);
+                    if Some(rows.len()) == filter.limit {
+                        break;
+                    }
+                }
             }
+            rows.reverse();
             let text = crate::render::runs(&rows);
             Ok(Done::new(rows.into(), text))
         }
@@ -1289,6 +1299,18 @@ mod list_and_speed {
         assert_eq!(got, ["20261218-100003-000003"]);
         let got = list(&["--platform=macos-aarch64"]).await;
         assert_eq!(got, ["20261218-100003-000003"]);
+        // The third newest record must never be read for either limit.
+        let cut = crate::cut::Cut::new(Arc::new(hub.connect("tester")));
+        let older = "doc.tester.run.20261218-100003-000003";
+        cut.fail_next_read(older);
+        for args in [
+            words(&["--limit", "2"]),
+            words(&["--repo", "other", "--limit", "1"]),
+        ] {
+            let done = client(cut.as_ref(), "list", &args, None).await.unwrap();
+            assert_eq!(done.value[0]["id"], "20261218-100004-000004");
+        }
+        assert!(cut.doc_get(older).await.is_err());
         let got = list(&["--limit", "2"]).await;
         let two = ["20261218-100004-000004", "20261218-100005-000005"];
         assert_eq!(got, two);

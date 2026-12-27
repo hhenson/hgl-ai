@@ -9,8 +9,6 @@ pub(super) const WAITS_FOR_RUN: &str = "waits for test run ";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum At {
-    /// Another run of the same task goes first.
-    Task,
     /// Every place of this host is taken.
     Place,
     Runs,
@@ -18,7 +16,6 @@ pub(super) enum At {
 
 struct Entry {
     id: String,
-    task: Option<String>,
     at: At,
 }
 
@@ -64,13 +61,6 @@ impl Line {
         true
     }
 
-    fn step(&mut self, id: &str, at: At) {
-        if let Some(i) = self.entries.iter().position(|e| e.id == id) {
-            let e = self.entries.remove(i);
-            self.entries.push(Entry { at, ..e });
-        }
-    }
-
     /// The position of a run that waits, from 1, and what it waits for.
     fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
         let own = self.entries.iter().find(|e| e.id == id)?;
@@ -85,15 +75,6 @@ impl Line {
                 let why =
                     format!("waits for a free place: {host} has {places} test {runs} at a time");
                 Some((ahead(At::Place) + 1, why))
-            }
-            // It joins the others only once its task is free.
-            At::Task => {
-                let mut others = self.entries.iter().filter(|e| e.task == own.task);
-                let why = match others.find(|e| e.at != At::Task) {
-                    Some(first) => format!("{WAITS_FOR_RUN}{} of the same task", first.id),
-                    None => "waits for another test run of the same task".into(),
-                };
-                Some((ahead(At::Place) + ahead(At::Task) + 1, why))
             }
         }
     }
@@ -120,10 +101,6 @@ impl Turn {
                 changed = changes.changed() => changed?,
             }
         }
-    }
-
-    pub fn step(&self, at: At) {
-        self.line.send_modify(|line| line.step(&self.id, at));
     }
 }
 
@@ -171,31 +148,17 @@ pub(super) async fn state(h: &dyn Hub, id: &str, at: Option<usize>, why: &str) -
 }
 
 impl Worker {
-    pub(super) fn enter(&self, id: &str, task: Option<String>) -> Turn {
-        let at = if task.is_some() { At::Task } else { At::Place };
+    pub(super) fn enter(&self, id: &str) -> Turn {
         let id = id.to_owned();
         let entry = Entry {
             id: id.clone(),
-            task,
-            at,
+            at: At::Place,
         };
         self.line.send_modify(|line| line.entries.push(entry));
         Turn {
             line: self.line.clone(),
             id,
         }
-    }
-
-    /// `acquire`, and until then the record states what the run waits for. A
-    /// hub that does not take that holds up no run.
-    pub(super) async fn wait_for<'a>(
-        &self,
-        h: &dyn Hub,
-        id: &str,
-        permits: &'a tokio::sync::Semaphore,
-        cancel: &Cancel,
-    ) -> Result<tokio::sync::SemaphorePermit<'a>> {
-        beside(acquire(permits, cancel), self.keep_stated(h, id)).await
     }
 
     pub(super) async fn wait_for_place(
@@ -239,32 +202,23 @@ impl Worker {
 
 #[test]
 fn each_run_that_waits_has_its_own_position_and_reason() {
-    let mut line = Line::default();
-    let mut add = |id: &str, task: &str, at| {
+    let mut line = Line::new(1);
+    for id in ["a", "b", "c"] {
         line.entries.push(Entry {
             id: id.into(),
-            task: Some(task.into()),
-            at,
-        })
-    };
-    add("a", "one", At::Runs);
-    add("b", "one", At::Task);
-    add("c", "two", At::Place);
-    add("d", "three", At::Place);
+            at: At::Place,
+        });
+    }
+    assert!(line.take("a"));
     let of = |line: &Line, id: &str| line.of(id, "test-a", 1);
     let place = "waits for a free place: test-a has 1 test run at a time";
     assert_eq!(of(&line, "a"), None);
-    let task = "waits for test run a of the same task";
-    assert_eq!(of(&line, "b"), Some((3, task.into())));
-    assert_eq!(of(&line, "c"), Some((1, place.into())));
-    assert_eq!(of(&line, "d"), Some((2, place.into())));
-    // Free of its task, a run goes behind those that waited for a place.
+    assert_eq!(of(&line, "b"), Some((1, place.into())));
+    assert_eq!(of(&line, "c"), Some((2, place.into())));
     line.entries.retain(|e| e.id != "a");
-    line.step("c", At::Runs);
-    line.step("b", At::Place);
-    assert_eq!(of(&line, "c"), None);
-    assert_eq!(of(&line, "d"), Some((1, place.into())));
-    assert_eq!(of(&line, "b"), Some((2, place.into())));
-    let two = line.of("d", "test-a", 2).unwrap().1;
+    assert!(!line.take("c"));
+    assert!(line.take("b"));
+    assert_eq!(of(&line, "c"), Some((1, place.into())));
+    let two = line.of("c", "test-a", 2).unwrap().1;
     assert!(two.ends_with("test-a has 2 test runs at a time"), "{two}");
 }

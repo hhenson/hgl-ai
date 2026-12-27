@@ -186,6 +186,10 @@ mod tests {
 
     /// The run `id` of a gate build that was asked for at `time`, with that build's record.
     async fn run(p: &Player, id: &str, build: &str, time: &str) -> Value {
+        run_unit(p, id, build, time, "builder").await
+    }
+
+    async fn run_unit(p: &Player, id: &str, build: &str, time: &str, unit: &str) -> Value {
         let example = |contract: &str, name: &str| {
             let (ok, _) = p.contracts.examples(contract).unwrap();
             let found = ok.into_iter().find(|e| e.file.ends_with(name));
@@ -193,6 +197,7 @@ mod tests {
         };
         let mut built = example("evt.builder.built.v1", "gate-task.json");
         built["body"]["id"] = build.into();
+        built["body"]["unit"] = unit.into();
         built["body"]["platform"] = std::env::consts::OS.into();
         built["body"]["arch"] = std::env::consts::ARCH.into();
         let mut doc = built["body"].clone();
@@ -204,6 +209,57 @@ mod tests {
         let place = hgl_ai_kit::Place::new("examples", 1);
         let m = Message::decode(&serde_json::to_vec(&built).unwrap(), place).unwrap();
         plan::event(p.connect("tester").as_ref(), "test-a", id, &m, &m.body).unwrap()
+    }
+
+    /// #5974 had thirteen runs of one task. With no other task present,
+    /// one place models the old task semaphore. Replay the same arrivals
+    /// with spare places, holding every decision before any run can finish.
+    #[tokio::test(start_paused = true)]
+    async fn thirteen_units_of_one_task_can_fill_the_available_places() -> Result<()> {
+        let e = Examples::new();
+        for slots in [1usize, 2, 13] {
+            let p = Player::new(&e.roots()).unwrap();
+            let h = p.connect("tester");
+            let dir = tempfile::tempdir()?;
+            let cfg = json!({"host":"test-a","root":dir.path(),"resources":{"slots":slots}});
+            let w = Worker::new(Lane::new(serde_json::from_value(cfg)?)?);
+            let mut held = Vec::new();
+            let mut started = 0;
+            for n in 0..13 {
+                let id = format!("20261219-101502-{n:06}");
+                let build = format!("20261219-090500-{n:06}");
+                let unit = format!("unit-{n}");
+                let run = run_unit(&p, &id, &build, "20261219T090000Z", &unit).await;
+                assert_eq!(task(&run), Some(json!({"repo":"demo","issue":12})));
+                h.doc_create(&key(&id), run).await?;
+                // First write records the fingerprint. The next says either
+                // running or queued with a reason. No program is launched.
+                let point = format!("wrote:{}", key(&id));
+                p.hub.gate(&point).open();
+                let decision = p.hub.gate(&point);
+                let (worker, bus, name) = (w.clone(), h.clone(), id.clone());
+                let mut job = Box::pin(async move {
+                    let cancel = Cancel::default();
+                    let begun = AtomicBool::new(false);
+                    worker.run_job(bus, &name, &cancel, &begun).await
+                });
+                tokio::select! {
+                    result = &mut job => panic!("ended before admission: {result:?}"),
+                    () = decision.reached() => {}
+                }
+                held.push(job);
+                let row = get(h.as_ref(), &id).await?.value;
+                if row["status"] == "running" {
+                    started += 1;
+                } else {
+                    assert_eq!(row["status"], "queued");
+                    assert!(field(&row, "reason")?.starts_with("waits for a free place"));
+                }
+            }
+            assert_eq!(started, slots);
+            assert_eq!(w.line.borrow().counts(), (slots, 13 - slots));
+        }
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -364,7 +420,7 @@ mod tests {
             let id = "20261219-101502-bbbbbb";
             let new = run(&p, id, "20261219-090500-bbbbbb", "20261219T091000Z").await;
             let w = worker(dir.path());
-            let place = w.enter("busy", None);
+            let place = w.enter("busy");
             place.acquire(&Cancel::default()).await.unwrap();
             let leader = "20261219-101501-cccccc";
             if result {

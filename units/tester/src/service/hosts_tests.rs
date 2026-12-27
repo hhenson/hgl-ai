@@ -535,7 +535,7 @@ async fn an_attempt_that_lost_to_a_tester_that_is_back_changes_nothing() {
         assert!(run["replaced"].is_null() && run["ended_by"].is_null());
         assert_eq!(run["status"] == "running", way == "end");
         // Its reservation is given back.
-        assert!(tester.jobs.intake.lock().await.is_empty());
+        assert!(tester.jobs.intake.lock().await.reserved.is_empty());
     }
 }
 
@@ -614,6 +614,61 @@ async fn the_log_of_a_run_is_gone_only_with_the_life_of_its_task() {
     closing::open_again(h.as_ref(), &t, 8).await.unwrap();
     assert!(!answers(OLD).await);
     assert!(answers(former).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_reads_published_runs_once_and_landing_only_visits_its_own_task() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let other = "20261218-172241-4b5c6d";
+    let peer = "20261218-172242-4b5c6d";
+    let rows = [
+        (OLD, "test-a", 12),
+        (other, "test-a", 13),
+        (peer, "test-b", 12),
+    ];
+    for (id, host, issue) in rows {
+        two.row(id, host, &linux(), |r| {
+            r["purpose"] = "gate".into();
+            r["about"]["issue"] = issue.into();
+        })
+        .await;
+    }
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.fail_read_after(&key(other), 1);
+    tester.jobs.start(cut.clone()).await.unwrap();
+    tester.jobs.finish_discovery().await;
+    let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = json!({"repo":"hgl-ai","issue":12});
+    close["body"]["action"] = "landed".into();
+    let close = message(&close);
+    cut.exhaust_next_listing(PREFIX);
+    tester.jobs.handle(cut.as_ref(), &close).await.unwrap();
+    assert_eq!(get(h.as_ref(), OLD).await.unwrap().value["gone"], true);
+    for id in [other, peer] {
+        assert_ne!(get(h.as_ref(), id).await.unwrap().value["gone"], true);
+    }
+    assert!(cut.doc_get(&key(other)).await.is_err());
+    assert!(cut.doc_keys(PREFIX).await.is_err());
+    // A repeated decision has no work left, even if its old row cannot be read.
+    cut.fail_next_read(&key(OLD));
+    tester.jobs.handle(cut.as_ref(), &close).await.unwrap();
+    assert!(cut.doc_get(&key(OLD)).await.is_err());
+    tester.jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_record_accepts_only_one_write_at_a_revision() {
+    let mut two = Two::new();
+    let (h, _tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |_| {}).await;
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.compete(&key(OLD), 0, |r| r["freed"] = true.into());
+    publish::mark(cut.as_ref(), OLD, "closed").await.unwrap();
+    assert!(cut.competed());
+    let saved = get(h.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(saved["freed"], true);
+    assert_eq!(saved["closed"], true);
 }
 
 /// hgl-ai#4642: the closure was skipped, the task was given out again, and then the
@@ -892,7 +947,7 @@ async fn a_stopped_preferred_peer_cannot_own_an_unclaimed_event() {
     let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
     let (peer, other) = two.tester("test-b", linux(), &[("test-a", linux())]);
     peer_sign(peer.as_ref()).await;
-    let held = tester.jobs.enter("held", None);
+    let held = tester.jobs.enter("held");
     held.acquire(&Cancel::default()).await.unwrap();
     let m = message(&two.example("evt.builder.built.v2", "gate-test-plan.json"));
     let id = next_id(&m, m.body["id"].as_str().unwrap());
@@ -916,7 +971,7 @@ async fn the_free_peer_claims_the_night_and_keeps_it_on_replay() {
     let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
     let (peer, other) = two.tester("test-b", linux(), &[("test-a", linux())]);
     peer_sign(peer.as_ref()).await;
-    let held = tester.jobs.enter("held", None);
+    let held = tester.jobs.enter("held");
     held.acquire(&Cancel::default()).await.unwrap();
     let mut tick = two.example("evt.scheduler.tick.v1", "slot.json");
     tick["body"]["schedule"] = "nightly".into();
@@ -977,7 +1032,7 @@ async fn a_silent_leader_leaves_the_free_peer_next_in_line() {
     c.doc_create("doc.tester.alive.test-c", json!({"at":at,"every_s":60}))
         .await
         .unwrap();
-    let held = full.jobs.enter("held", None);
+    let held = full.jobs.enter("held");
     held.acquire(&Cancel::default()).await.unwrap();
     a.doc_create("doc.tester.alive.test-a", json!({"at":at,"every_s":60}))
         .await
