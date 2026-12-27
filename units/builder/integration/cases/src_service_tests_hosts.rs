@@ -25,11 +25,14 @@ mod execution {
         fn checkout_for(&self, origin: &Path, repo: &str, task: bool) {
             let root = self.root.path().canonicalize().unwrap();
             git(&root, &["clone", "-q", origin.to_str().unwrap(), "src"]);
-            let key = format!(
-                "{}={repo}{}",
-                self.h.host().unwrap(),
-                if task { "=12" } else { "" }
-            );
+            let main = format!("{}={repo}", self.h.host().unwrap());
+            let issue = if task { 12 } else { crate::lane::FIRST_POOL_TREE };
+            let key = format!("{main}={issue}");
+            fs::write(
+                root.join("main.json"),
+                json!({"key":main,"dir":root}).to_string(),
+            )
+            .unwrap();
             std::os::unix::fs::symlink(
                 Path::new("tests/support/tree").canonicalize().unwrap(),
                 root.join("tree"),
@@ -875,10 +878,10 @@ mod execution {
         site.worker.drained().await;
     }
 
-    /// hgl-ai#3563: the producer needs the main checkout and a slot, so the release has none.
+    /// hgl-ai#3563: the release waits for its producer without a slot.
     #[tokio::test(start_paused = true)]
     async fn a_release_waits_for_the_build_that_replaces_its_input() {
-        // The second time the input is replaced while the release waits for the checkout.
+        // The second time the input is replaced while the release waits for activation.
         for late in [false, true] {
             let (memory, _) = fleet();
             let site = Site::new(&memory, LINUX).await;
@@ -898,7 +901,7 @@ mod execution {
             };
             let free = worker.slots.available_permits();
             let held = if late {
-                Some(worker.slots.try_main().unwrap())
+                Some(worker.slots.try_activation().unwrap())
             } else {
                 replace().await;
                 None
@@ -915,12 +918,12 @@ mod execution {
                     assert_eq!(row["status"], "queued", "{row}");
                 };
                 if late {
-                    says("waits for the checkout").await;
+                    says("waits for recipe activation").await;
                     replace().await;
                     drop(held);
                 }
                 says(SECOND).await;
-                assert!(worker.slots.try_main().is_some());
+                assert!(worker.slots.try_activation().is_some());
                 assert_eq!(worker.slots.available_permits(), free);
                 let mut done = next.clone();
                 done["status"] = "pass".into();
@@ -1021,7 +1024,7 @@ mod execution {
                 let looks = memory.gate(&format!("get:{id}"));
                 looks.reached().await;
                 looks.open();
-                assert!(worker.slots.try_main().is_some());
+                assert!(worker.slots.try_activation().is_some());
                 next["status"] = "pass".into();
                 owner::replace(h, &id, next).await.unwrap();
                 id

@@ -142,6 +142,14 @@ Start the replacement alongside the old service. Standby answers health
 and published reads. Ctrl+Break to the old service group drains its current
 build and leaves queued IDs for the replacement.
 
+For Windows Service Control Manager (SCM), use
+`hgl-ai-builder.exe builder serve --service` in each own-process entry.
+A and B share the builder account, `HGL_AI_HOST_FILE` and root. Both report
+running once healthy, including standby. Check the instance ID from `up`
+against health to identify the active builder. Stop or preshutdown drains
+like Ctrl+Break. The old builder holds `builder.lock` through drain. Set
+`[kit] scm_stop_hint` to cover the longest build left to finish.
+
 ## Running
 
 `hgl-ai-builder builder serve` reads the kit's hub settings and
@@ -490,6 +498,23 @@ A gate whose checkout is in use changes the order of no other build.
 Within a step pool gates also pass ordinary requests, even after their
 backfill window expires.
 
+Artifact and release builds take turns by repository, unit, platform and
+architecture across hosts. Each host records its intent before checking for
+running builds and earlier intents in hub revision order. A waiting peer
+returns its slot and names the build it waits for.
+Different units can run together. Each borrows the first free detached task
+checkout from 9300000000000000000 upwards, above the signed forge issue
+range. These numbers appear in `tree list`. Tree owns the claim as for Ready,
+and the builder verifies the exact head and its ancestry on main. The real
+landing keeps its own task number for cleanup.
+
+Before starting a queued artifact the builder checks for a later landing of
+that unit for the same platform and architecture. A queued submission in the
+ownership record counts even before its build record exists. The older build ends as
+`not-run` and names the newer build. Explicit retries keep their turn.
+Recipe activation uses the dedicated main checkout. Builds arriving during
+the refresh wait without a slot until the recipe has been checked.
+
 Local builds of one gate can use up to `resources.concurrency` places. Once
 the first unit verifies the merge and starts execution, units with the same
 repository, task, life, head and base can read that checkout together. Each
@@ -511,7 +536,7 @@ task. Nothing acts on these fields. A write of them that fails ends no build,
 and the next one makes it good.
 
 - **Queued and waiting:** `reason` says for what, in words: the checkout, a
-  place on the host, a build that replaces an input of a release, or the end of
+  place on the host, recipe activation, a build that replaces an input of a release, or the end of
   a drain. `queue_position` is its place among the waiting builds of its host.
   Those whose checkout is free come first, and among them gates (see above).
   Those that wait for a checkout follow in the order asked, with gates first

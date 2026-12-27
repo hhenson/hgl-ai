@@ -13,16 +13,20 @@ enum For {
     Slot,
     TestSlot,
     Tree(String),
+    Activation,
     Inputs,
     Resume,
 }
 
-/// The task whose checkout a build takes, with its repository. `None`: that of main.
+/// Positive numbers identify task checkouts. Zero serializes one landed
+/// unit while it borrows a checkout. None is a missing task identity.
 pub(super) type Tree = Option<(String, u64)>;
 
 /// What a build asks for.
 enum Ask {
     Build(Tree, String, Option<Gate>, Option<String>),
+    /// A build of this unit already starting or running on a peer.
+    Peer(String),
     /// The end of a build that replaces an input. Like the next, nothing here gives it.
     Inputs,
     /// The end of a drain.
@@ -54,6 +58,8 @@ pub(super) struct Held {
     writers: BTreeMap<String, bool>,
     /// The last number given to a build.
     last: u64,
+    /// Last arrival before recipe refresh began.
+    activating: Option<u64>,
     /// Who waits, by number, so in the order asked.
     line: BTreeMap<u64, (Turn, Ask)>,
     attached: BTreeMap<String, usize>,
@@ -113,17 +119,23 @@ impl Held {
                 priority(*turn, ask)
             })
         };
+        let after_activation = |n: u64, ask: &Ask| {
+            self.activating.is_some_and(|last| n > last) && matches!(ask, Ask::Build(..))
+        };
         let can_start = |ask: &Ask| match ask {
             Ask::Build(tree, _, gate, _) => {
                 !self.capped(ask) && self.trees.get(tree).is_none_or(|users| users.accepts(gate))
             }
-            Ask::Inputs | Ask::Resume => false,
+            Ask::Inputs | Ask::Resume | Ask::Peer(_) => false,
             #[cfg(test)]
             Ask::Slot => true,
         };
         let mut order = Vec::new();
         let mut taken = BTreeMap::new();
         for (n, (_, ask)) in line(&can_start) {
+            if after_activation(*n, ask) {
+                continue;
+            }
             // A free checkout goes to the first request. A shared checkout
             // can serve every compatible reader in slot order.
             let first = match ask {
@@ -142,11 +154,15 @@ impl Held {
         // The others keep the order asked. A gate goes first only among those that wait
         // for the same checkout.
         let mut waits = Vec::new();
-        let mut capped = Vec::new();
+        let mut deferred = Vec::new();
         let mut same: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (n, (turn, ask)) in &self.line {
-            if self.capped(ask) {
-                capped.push((*n, For::TestSlot));
+            if let Ask::Peer(id) = ask {
+                deferred.push((*n, For::Tree(id.clone())));
+            } else if after_activation(*n, ask) {
+                deferred.push((*n, For::Activation));
+            } else if self.capped(ask) {
+                deferred.push((*n, For::TestSlot));
             } else if let Ask::Build(tree, ..) = ask
                 && !starts.contains(n)
             {
@@ -171,7 +187,7 @@ impl Held {
                 .unwrap_or_default();
             order.extend(next.map(|(n, _)| (n, For::Tree(blocker))));
         }
-        order.extend(capped);
+        order.extend(deferred);
         let inputs = line(&|ask| matches!(ask, Ask::Inputs));
         order.extend(inputs.into_iter().map(|(n, _)| (*n, For::Inputs)));
         let drained = line(&|ask| matches!(ask, Ask::Resume));
@@ -192,6 +208,7 @@ pub(super) struct Hold {
 }
 
 enum What {
+    Activation,
     Place(Option<String>),
     Writer(String, Option<Tree>),
     Tree(Tree, String, bool),
@@ -227,6 +244,7 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         self.places.0.send_modify(|held| match &self.what {
+            What::Activation => held.activating = None,
             What::Writer(id, tree) => {
                 held.writers.remove(id);
                 if let Some(tree) = tree {
@@ -295,13 +313,14 @@ impl Asker<'_> {
     }
 
     /// The build that ended last of those with its checkout, and when, if each of them has
-    /// `ended` and none lends it. That of main is left out: nobody asks again for a landed
-    /// artifact that was not run.
+    /// `ended` and none lends it. A unit turn has no fixed physical checkout.
     fn left_by(&self, held: &Held, ended: impl Fn(&str) -> Option<Time>) -> Option<(Time, String)> {
         let (_, Ask::Build(tree, _, gate, _)) = held.line.get(&self.asked)? else {
             return None;
         };
-        tree.as_ref()?;
+        if tree.as_ref()?.1 == 0 {
+            return None;
+        }
         let users = held.trees.get(tree).filter(|users| !users.accepts(gate))?;
         let mut last = None;
         for id in users.counts.keys() {
@@ -418,6 +437,7 @@ impl Places {
             trees: Default::default(),
             writers: Default::default(),
             last: 0,
+            activating: None,
             line: Default::default(),
             attached: Default::default(),
         })))
@@ -663,19 +683,19 @@ impl Places {
             .expect("places alive");
     }
 
-    /// The checkout of main, if no build has it or waits for it.
-    pub(super) fn try_main(&self) -> Option<Hold> {
+    /// Only activations use main now. The refresh owns this guard even
+    /// when its async caller has gone away. No execution slot is needed.
+    pub(super) fn try_activation(&self) -> Option<Hold> {
         let free = self.0.send_if_modified(|held| {
-            let waits = |(_, ask): &(Turn, Ask)| matches!(ask, Ask::Build(None, ..));
-            let free = !held.line.values().any(waits) && !held.trees.contains_key(&None);
-            if free {
-                held.enter(&None, "");
+            if held.activating.is_some() {
+                return false;
             }
-            free
+            held.activating = Some(held.last);
+            true
         });
         free.then(|| Hold {
             places: self.clone(),
-            what: What::Tree(None, String::new(), false),
+            what: What::Activation,
         })
     }
 
@@ -693,7 +713,12 @@ impl Places {
 
 /// The checkout that a build takes.
 pub(super) fn tree(r: &Value) -> Tree {
-    task_issue(r).map(|n| (r["repo"].as_str().unwrap_or_default().into(), n))
+    let repo = r["repo"].as_str().unwrap_or_default();
+    if crate::lane::pooled(r) {
+        let unit = r["unit"].as_str().unwrap_or_default();
+        return Some((format!("{repo}={unit}"), 0));
+    }
+    task_issue(r).map(|n| (repo.into(), n))
 }
 
 pub(super) fn test_repo(r: &Value) -> Option<&str> {
@@ -711,11 +736,13 @@ impl Worker {
         let host = self.lane.cfg.host.clone();
         let tree = tree(r);
         let in_tree = match &tree {
+            Some((unit, 0)) => unit.clone(),
             Some((repo, n)) => format!("{repo}#{n}"),
             None => "main".into(),
         };
         // `input` is the build that replaces an input, if it waits for that.
         match (what, self.slots.limit()) {
+            (For::Activation, _) => format!("waits for recipe activation on {host}"),
             (For::TestSlot, _) => format!(
                 "waits for a TEST slot (builder.test_slots.{host}.{})",
                 r["repo"].as_str().unwrap_or_default()
@@ -729,6 +756,9 @@ impl Worker {
                  `hgl-ai build list` shows it"
             ),
             (For::Tree(id), _) if id.is_empty() => format!("waits for the checkout of {in_tree}"),
+            (For::Tree(id), _) if crate::lane::pooled(r) => {
+                format!("waits for build {id} of the same unit")
+            }
             (For::Tree(id), _) => format!("waits for the checkout of {id}"),
             (For::Slot, 1) => {
                 format!("waits for its turn on {host}, which runs one build at a time")
@@ -784,8 +814,12 @@ impl Worker {
         asked: u64,
         cancel: &Cancel,
         stop: impl Future<Output = ()>,
+        peer_turn: Option<Hold>,
     ) -> Result<Option<(Option<Hold>, Hold)>> {
         let asker = self.slots.build(asked, &row.doc.value)?;
+        // Rejoin at the original number before releasing the unit. Even a
+        // concurrently polled retry now sees this build ahead of it.
+        drop(peer_turn);
         let taken = async {
             tokio::select! {
                 biased;
@@ -921,7 +955,18 @@ impl Worker {
         let _end = cancel.hook(move || wake.notify_one());
         let wake = stop.clone();
         let _closing = self.closing.hook(move || wake.notify_one());
+        // A successor can inherit a queued announcement from a stopped
+        // process. It competes afresh, including if this host is drained.
+        if d.value
+            .as_object_mut()
+            .unwrap()
+            .remove("starting_unit")
+            .is_some()
+        {
+            self.save(h, d).await?;
+        }
         let turn = turn(&d.value);
+        let mut peer_turn = None;
         let mut row = Row::of(d);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
@@ -958,6 +1003,7 @@ impl Worker {
             if row.doc.value["unit"] == "release"
                 && let Some(input) = self.replaced_input(h, &row.doc.value).await?
             {
+                drop(peer_turn.take());
                 let ended = async {
                     tokio::select! {
                         ended = self.replacement_changed(h, &input, &stop) => ended,
@@ -968,9 +1014,15 @@ impl Worker {
                 self.wait_for(h, &mut row, &asker, &input.id, ended).await?;
                 continue;
             }
-            // All the units of a landing use the same main tree. A build that waits for
-            // it takes no place on the host.
-            let taken = self.wait_for_build(h, &mut row, asked, cancel, self.none_starts());
+            // A build waiting for its unit takes no place on the host.
+            let taken = self.wait_for_build(
+                h,
+                &mut row,
+                asked,
+                cancel,
+                self.none_starts(),
+                peer_turn.take(),
+            );
             let Some((tree, slot)) = taken.await? else {
                 return Ok(None);
             };
@@ -988,8 +1040,59 @@ impl Worker {
                 continue;
             }
             self.settle(h, &mut row).await?;
-            // The hub's answers above can have taken long enough for a stop to come.
+            let fleet = h.host().is_some() && crate::lane::pooled(&row.doc.value);
+            if fleet {
+                row.doc.value["starting_unit"] = true.into();
+                self.save(h, row.doc).await?;
+            }
+            if fleet || row.doc.value["landing"].is_u64() {
+                let decision = self.unit_turn(h, row.doc).await?;
+                row.doc
+                    .value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("starting_unit");
+                match decision {
+                    landing::UnitTurn::Superseded(by) => {
+                        let reason = format!("newer landing in build {by}");
+                        waits_no_more(&mut row.doc.value);
+                        row.doc.value["superseded_by"] = by.into();
+                        drop((tree, slot));
+                        self.conclude(h, row.doc.clone(), Some(&reason)).await?;
+                        return Ok(None);
+                    }
+                    landing::UnitTurn::Wait(id) => {
+                        // Only the local unit turn is held during a peer wait.
+                        // The physical checkout is borrowed after admission.
+                        peer_turn = tree;
+                        drop(slot);
+                        self.save(h, row.doc).await?;
+                        deadline::queued();
+                        let ended = async {
+                            let mut updates = h.doc_watch(&key(&id)).await?;
+                            loop {
+                                tokio::select! {
+                                    () = stop.notified() => return Ok(()),
+                                    () = self.slots.closed() => return Ok(()),
+                                    next = updates.next() => {
+                                        if !landing::starting_or_running(&next.context("build stream ended")??.value) {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let asker = self.slots.ask(asked, turn, Ask::Peer(id.clone()));
+                        self.wait_for(h, &mut row, &asker, "", ended).await?;
+                        continue;
+                    }
+                    landing::UnitTurn::Start => {}
+                }
+            }
             if self.starts_none() {
+                if fleet {
+                    self.save(h, row.doc).await?;
+                }
                 return Ok(None);
             }
             // Before the record says so: the next builder tells by the file whether the
@@ -997,6 +1100,9 @@ impl Worker {
             let id = field(&row.doc.value, "id")?;
             if !self.live.take(id).context("cannot hold the build")? {
                 tracing::error!(%id, "another process of this host runs this queued build");
+                if fleet {
+                    self.save(h, row.doc).await?;
+                }
                 return Ok(None);
             }
             waits_no_more(&mut row.doc.value);

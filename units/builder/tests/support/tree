@@ -8,7 +8,9 @@ root=${0%/*}
 case "$1" in
   make|copy)
     cat "$4" > "$root/$1.json"
-    if [ -f "$root/$1-response.json" ]; then
+    if [ -f "$root/main.json" ] && grep -q '"kind":"main"' "$4"; then
+      cat "$root/main.json"
+    elif [ -f "$root/$1-response.json" ]; then
       cat "$root/$1-response.json"
     else
       cat "$root/response.json"

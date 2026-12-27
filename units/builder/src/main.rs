@@ -19,17 +19,20 @@ fn main() -> anyhow::Result<()> {
         "builder requires Windows x64 MSVC"
     );
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [command, action] = args.as_slice()
+    if let [command, action, options @ ..] = args.as_slice()
         && command == "builder"
         && action == "serve"
     {
-        return hgl_ai_builder::windows::prepared::hub::serve();
-    }
-    if let [command, action, flag, root, tree] = args.as_slice()
-        && command == "builder"
-        && action == "serve"
-    {
-        return prepared::serve(Path::new(root), flag, tree);
+        match options {
+            [] => return prepared::hub::serve(None),
+            [flag] if flag == "--service" => {
+                return Ok(hgl_ai_kit::service::scm::dispatch(|stop| {
+                    prepared::hub::serve(Some(stop))
+                })?);
+            }
+            [flag, root, tree] => return prepared::serve(Path::new(root), flag, tree),
+            _ => {}
+        }
     }
     if let [command, tree, source, head, unit, version] = args.as_slice()
         && command == "__fetch-revision"
@@ -81,7 +84,7 @@ fn main() -> anyhow::Result<()> {
             None,
         );
     }
-    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
+    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve [--service] | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
     let [command, tree, name] = args.as_slice() else {
         anyhow::bail!(usage);
     };
