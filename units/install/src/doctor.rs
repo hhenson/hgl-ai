@@ -8,7 +8,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Answer, Check, Draft, Hub, UtcClock, hub::nats::NatsHub, testing::schema::Schemas,
+    Answer, Check, Draft, Hub, UtcClock,
+    hub::nats::NatsHub,
+    testing::{layout::Layout, schema::Schemas},
 };
 use serde_json::Value;
 use std::{
@@ -350,7 +352,16 @@ fn check_sender(sender: &str, unit: &str, host: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Check>> {
+/// The hub of this host, once it is known to be the one that was set up.
+struct Connected {
+    layout: Layout,
+    hosts: Vec<String>,
+    /// As its administrator, and as its operator.
+    js: async_nats::jetstream::Context,
+    operator: NatsHub,
+}
+
+async fn connected(host: &Host, s: &Settings) -> Result<Connected> {
     let layout = hub::contracts()?;
     let (keys, hosts, expected) = host.audit(s)?;
     let (name, js) = keys.admin(&s.endpoint).await?;
@@ -360,7 +371,27 @@ async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Che
         .iter()
         .find(|k| k.identity == layout.operator)
         .context("missing operator")?;
-    let client = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
+    let operator = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
+    Ok(Connected {
+        layout,
+        hosts,
+        js,
+        operator,
+    })
+}
+
+/// The hub of this host, as its operator.
+pub(crate) async fn operator(host: &Host, s: &Settings) -> Result<NatsHub> {
+    Ok(connected(host, s).await?.operator)
+}
+
+async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Check>> {
+    let Connected {
+        layout,
+        hosts,
+        js,
+        operator: client,
+    } = connected(host, s).await?;
     let req = js.get_stream("REQ").await?;
     // A disconnected process can leave a pull behind until its expiry.
     let local = components::watch(before, |unit| components::read(host, &[unit]));
