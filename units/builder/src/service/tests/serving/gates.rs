@@ -1,0 +1,566 @@
+use super::*;
+use crate::lane::scripted::MAIN;
+
+async fn submit(site: &Site, id: &str, unit: &str) {
+    site.worker
+        .submit(site.h.clone(), gate(site, id, unit))
+        .await
+        .unwrap();
+}
+
+fn gate(site: &Site, id: &str, unit: &str) -> Value {
+    let mut ask = site.ask(id)["asked"].take();
+    ask["request"]["env"]["about"] = json!({"repo":"hgl-ai","issue":12});
+    let b = &mut ask["request"]["body"];
+    b["purpose"] = "gate".into();
+    b["unit"] = unit.into();
+    b["base"] = MAIN.into();
+    site.worker.initial(site.h.as_ref(), id, ask)
+}
+
+async fn kit() -> Site {
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| r.concurrency = 3).await;
+    site.script
+        .kit
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let second = site.root.path().join("task/src/units/second");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("tests.toml"), "").unwrap();
+    site
+}
+
+#[tokio::test(start_paused = true)]
+async fn kit_units_read_one_checkout_and_the_last_returns_it() {
+    let site = kit().await;
+    let (started, mut steps) = tokio::sync::mpsc::unbounded_channel();
+    site.run(move |ws, _, _, _| {
+        let (go, resume) = oneshot::channel();
+        started.send((ws.clone(), go)).unwrap();
+        let _ = futures::executor::block_on(resume);
+        Script::pass()
+    });
+    let go = site
+        .hold_phase(&site.script.make, FIRST, submit(&site, FIRST, "demo"))
+        .await;
+    submit(&site, SECOND, "second").await;
+    waits_for_owner(&site, SECOND).await;
+    assert_eq!(site.worker.slots.available_permits(), 2);
+    go.send(()).unwrap();
+    let mut running = BTreeMap::new();
+    for _ in 0..2 {
+        tokio::select! {
+            Some((ws, resume)) = steps.recv() => {
+                running.insert(ws.tmp.split('/').next_back().unwrap().to_owned(), (ws, resume));
+            }
+            row = site.ended(FIRST) => panic!("first ended before overlap: {row}"),
+            row = site.ended(SECOND) => panic!("second ended before overlap: {row}"),
+        }
+    }
+    let (one, finish_one) = running.remove(FIRST).unwrap();
+    let (two, finish_two) = running.remove(SECOND).unwrap();
+    assert_eq!(one.src, two.src);
+    assert_ne!(one.tmp, two.tmp);
+    assert!(!Path::new(&two.build).starts_with(&one.build));
+    assert_eq!(site.worker.slots.available_permits(), 1);
+
+    // Neither another merge nor a later life may borrow this checkout.
+    for change in ["head", "base", "life", "tree"] {
+        let mut r = gate(&site, THIRD, "demo");
+        match change {
+            "life" => r["asked"]["request"]["body"]["life"] = 2.into(),
+            "tree" => r["asked"]["request"]["body"]["tree"] = "other".into(),
+            _ => r[change] = "ffffffffffffffffffffffffffffffffffffffff".into(),
+        }
+        let end = Cancel::default();
+        let both = site.worker.slots.for_build(&r, &end);
+        assert!(both.now_or_never().is_none(), "{change}");
+    }
+    finish_one.send(()).unwrap();
+    let done = site.ended(FIRST).await;
+    assert_eq!(done["status"], "pass", "{done}");
+    assert_eq!(done["taking_tree"], true);
+    assert!(
+        !site
+            .worker
+            .free_owned(site.h.as_ref(), FIRST)
+            .await
+            .unwrap()
+    );
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    site.worker.quiesce();
+    finish_two.send(()).unwrap();
+    let done = site.ended(SECOND).await;
+    assert_eq!(done["status"], "pass", "{done}");
+    site.worker.drained().await;
+    assert!(site.worker.reserved.lock().unwrap().is_empty());
+    assert_retired(&site).await;
+    let events = &site.script.tree.lock().unwrap().events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["user"]["build"], FIRST);
+    assert_eq!(site.worker.slots.available_permits(), 3);
+}
+
+async fn assert_retired(site: &Site) {
+    let worker = &site.worker;
+    assert!(site.saved(FIRST).await["taking_tree"].is_null());
+    assert!(!worker.kept.has(FIRST));
+    assert!(!worker.lane.holds(FIRST));
+    assert!(worker.lane.returned_owner(FIRST).is_none());
+    assert!(!worker.lane.cfg.root.join("live").join(FIRST).exists());
+}
+
+async fn granted(site: &Site) -> hgl_ai_kit::hub::memory::Gate {
+    site.h
+        .doc_create(&key(SECOND), gate(site, SECOND, "second"))
+        .await
+        .unwrap();
+    let claiming = site.memory.gate(&format!("wrote:{}", key(SECOND)));
+    site.worker.dispatch(site.h.clone(), SECOND.into());
+    claiming.reached().await;
+    assert_eq!(site.saved(SECOND).await["status"], "running");
+    claiming
+}
+
+async fn first_running(site: &Site) -> oneshot::Sender<()> {
+    let (started, finish) = site.hold_step();
+    submit(site, FIRST, "demo").await;
+    tokio::select! {
+        result = started => result.unwrap(),
+        row = site.ended(FIRST) => panic!("first never ran: {row}"),
+    }
+    finish
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_release_can_win_the_race_with_an_incoming_reader() {
+    let site = kit().await;
+    let finish = first_running(&site).await;
+    let claiming = granted(&site).await;
+    finish.send(()).unwrap();
+    assert_eq!(site.ended(FIRST).await["status"], "pass");
+    site.script.freed.notified().await;
+    claiming.open();
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+    let users: Vec<_> = site
+        .script
+        .tree
+        .lock()
+        .unwrap()
+        .events
+        .iter()
+        .map(|e| e["user"]["build"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(users, [FIRST, SECOND]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_owner_cannot_return_the_checkout_under_a_reader() {
+    let site = kit().await;
+    let _held = first_running(&site).await;
+    site.clock.advance(chrono::Duration::minutes(5));
+    let go = site
+        .hold_phase(&site.script.pack, SECOND, submit(&site, SECOND, "second"))
+        .await;
+    site.clock.advance(chrono::Duration::minutes(10));
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    site.worker.slots.writer_done(FIRST).await;
+    assert!(
+        !site
+            .worker
+            .free_owned(site.h.as_ref(), FIRST)
+            .await
+            .unwrap()
+    );
+    assert_eq!(site.script.tree.lock().unwrap().events, [json!("exited")]);
+    drop(go);
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+    assert_retired(&site).await;
+    let events = &site.script.tree.lock().unwrap().events;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1]["user"]["build"], FIRST);
+}
+
+async fn waits_for_owner(site: &Site, id: &str) {
+    let rows = site.h.doc_watch(&key(id)).await.unwrap();
+    let row = rows
+        .filter(|row| {
+            let r = &row.as_ref().unwrap().value;
+            std::future::ready(!pending(r) || r["reason"].is_string())
+        })
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(row["status"], "queued", "{row}");
+    assert_eq!(row["reason"], format!("waits for the checkout of {FIRST}"));
+    assert!(!site.root.path().join("task/tmp").join(id).exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_granted_reader_must_settle_before_touching_the_checkout() {
+    let site = kit().await;
+    let finish = first_running(&site).await;
+    let claiming = granted(&site).await;
+    // No release has run. Even an outstanding grant must check for a lost writer.
+    site.script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    claiming.open();
+    waits_for_owner(&site, SECOND).await;
+    assert_eq!(site.worker.slots.available_permits(), 2);
+    site.script
+        .kept
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    finish.send(()).unwrap();
+    assert_eq!(site.ended(FIRST).await["status"], "pass");
+    assert_eq!(site.ended(SECOND).await["status"], "pass");
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_settle_withdraws_the_offer_until_the_checkout_is_released() {
+    let site = kit().await;
+    let finish = first_running(&site).await;
+    site.script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    finish.send(()).unwrap();
+    let ended = site.ended(FIRST).await;
+    assert_eq!(ended["taking_tree"], true, "{ended}");
+    site.worker.drained().await;
+    let late = gate(&site, SECOND, "second");
+    let slots = &site.worker.slots;
+    assert!(
+        slots
+            .for_build(&late, &Cancel::default())
+            .now_or_never()
+            .is_none()
+    );
+    site.worker.submit(site.h.clone(), late).await.unwrap();
+    waits_for_owner(&site, SECOND).await;
+    assert_eq!(slots.available_permits(), 3);
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    site.script
+        .kept
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    site.worker.free_kept(site.h.as_ref(), None).await;
+    assert!(site.saved(FIRST).await["taking_tree"].is_null());
+    assert_eq!(site.ended(SECOND).await["status"], "pass");
+    site.worker.drained().await;
+    assert!(site.worker.reserved.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grant_cannot_survive_the_owners_failed_settle() {
+    let site = kit().await;
+    let finish = first_running(&site).await;
+    let claiming = granted(&site).await;
+    site.script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    finish.send(()).unwrap();
+    assert_eq!(site.ended(FIRST).await["taking_tree"], true);
+    claiming.open();
+    waits_for_owner(&site, SECOND).await;
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    site.script
+        .kept
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    site.worker.free_kept(site.h.as_ref(), None).await;
+    assert_eq!(site.ended(SECOND).await["status"], "pass");
+    site.worker.drained().await;
+}
+
+async fn prepare_pair(site: &Site) {
+    let worker = &site.worker;
+    let slots = &worker.slots;
+    let cancel = Cancel::default();
+    for (id, unit, reader) in [(FIRST, "demo", false), (SECOND, "second", true)] {
+        let r = gate(site, id, unit);
+        let (tree, _slot) = slots.for_build(&r, &cancel).await.unwrap();
+        assert_eq!(tree.as_ref().unwrap().reader(), reader);
+        worker.reserve_checkout(id, tree);
+        let job = worker
+            .prepare(site.h.as_ref(), &r, &[], &cancel)
+            .await
+            .unwrap();
+        slots.share(&r, worker.lane.share_gate(&r, &job).unwrap());
+    }
+}
+
+async fn lender(site: &Site, status: &str) -> Value {
+    prepare_pair(site).await;
+    let mut row = gate(site, FIRST, "demo");
+    row["status"] = status.into();
+    row["taking_tree"] = true.into();
+    site.h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    assert!(site.worker.live.take(FIRST).unwrap());
+    row
+}
+
+fn active<'a>(worker: &'a Worker, id: &'a str) -> deadline::Active<'a> {
+    worker
+        .active
+        .lock()
+        .unwrap()
+        .insert(id.into(), Cancel::default());
+    deadline::Active(worker, id)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_reader_drains_only_after_the_lenders_recovery_writer() {
+    drain_with_recovery_writer(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_reader_waits_for_recovery_while_the_lender_publishes() {
+    drain_with_recovery_writer(true).await;
+}
+
+async fn kept_lender(site: &Site) -> Value {
+    let row = lender(site, "pass").await;
+    let worker = &site.worker;
+    let lent = worker.lane.release(PLACE, FIRST).unwrap();
+    assert_eq!(lent, Outcome::Lent);
+    worker.returned(FIRST, lent);
+    worker.keep(site.h.as_ref(), &row).await;
+    row
+}
+
+async fn drain_with_recovery_writer(publishing: bool) {
+    let site = kit().await;
+    let worker = &site.worker;
+    let owner = publishing.then(|| active(worker, FIRST));
+    let reader = active(worker, SECOND);
+    kept_lender(&site).await;
+
+    // A sweep lost its waiter. Only its blocking writer remains.
+    let writer = worker.slots.releasing(FIRST).await.unwrap();
+    let recovery = worker.live.recovery(FIRST).unwrap();
+    let freed = worker.lane.release(PLACE, SECOND).unwrap();
+    assert!(worker.returned(SECOND, freed));
+    worker.quiesce();
+    let mut finish = std::pin::pin!(async {
+        worker.retire_lender(site.h.as_ref(), SECOND).await;
+        drop(reader);
+    });
+    let first_poll = finish.as_mut().now_or_never();
+    // Successful publication drops Active without scheduling release_after_stop.
+    drop(owner);
+    assert!(worker.kept.has(FIRST));
+    assert!(worker.drained().now_or_never().is_none());
+    assert!(first_poll.is_none());
+    drop(recovery);
+    drop(writer);
+    finish.await;
+    worker.drained().await;
+    assert_retired(&site).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sweep_cannot_start_a_late_writer_for_a_retired_lender() {
+    const EARLIER: &str = "20261218-163500-4c2a18";
+    let site = kit().await;
+    let worker = &site.worker;
+    let owner = active(worker, FIRST);
+    let reader = active(worker, SECOND);
+    let mut row = kept_lender(&site).await;
+    let place = owner::place(&row);
+    row["id"] = EARLIER.into();
+    site.h.doc_create(&key(EARLIER), row.clone()).await.unwrap();
+    worker.kept.add(&row);
+
+    // The sweep has selected both builds but is still clearing the first.
+    let clearing = site.memory.gate(&format!("wrote:{}", key(EARLIER)));
+    let mut sweep = Box::pin(worker.free_kept(site.h.as_ref(), Some(&place)));
+    tokio::select! {
+        () = clearing.reached() => {}
+        () = &mut sweep => panic!("sweep missed the earlier build"),
+    }
+    worker.quiesce();
+    assert!(worker.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    drop(reader);
+    assert!(!worker.kept.has(FIRST));
+    assert!(worker.lane.cfg.root.join("live").join(FIRST).exists());
+
+    // Resume the stale snapshot, then finish publication and cancel the waiter.
+    let changes = worker.slots.changes();
+    clearing.open();
+    let _ = sweep.as_mut().now_or_never();
+    drop(owner);
+    worker.drained().await;
+    drop(sweep);
+    worker.slots.writer_done(FIRST).await;
+    assert!(!worker.kept.has(EARLIER));
+    assert_retired(&site).await;
+    assert!(!changes.has_changed().unwrap(), "admitted a stale writer");
+}
+
+async fn stop_lender(site: &Site, writer_exited: bool) {
+    let row = lender(site, "running").await;
+    let worker = &site.worker;
+    let owner = active(worker, FIRST);
+    let mut writer = Some(worker.writing(&row).unwrap());
+    // The build limit drops the waiter before it observes Lent.
+    assert_eq!(worker.lane.release(PLACE, FIRST).unwrap(), Outcome::Lent);
+    assert!(worker.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    if writer_exited {
+        drop(writer.take());
+    }
+    let d = get(site.h.as_ref(), FIRST).await.unwrap();
+    worker
+        .finish(site.h.as_ref(), d, Some("build limit"))
+        .await
+        .unwrap();
+    assert_eq!(worker.kept.has(FIRST), !writer_exited);
+    worker.release_after_stop(site.h.clone(), FIRST.into());
+    let mut others = crate::live::Live::new(&worker.lane.cfg.root)
+        .others()
+        .unwrap();
+    let held = others.builds.pop().unwrap();
+    assert_eq!(held.build, FIRST);
+    drop(owner);
+    drop(writer);
+    assert!(held.released().await.unwrap().is_none());
+    assert!(worker.reserved.lock().unwrap().is_empty());
+    assert_retired(site).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_lender_keeps_its_retry_until_the_free_writer_exits() {
+    stop_lender(&kit().await, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_lender_retires_its_reservation_if_the_writer_already_exited() {
+    stop_lender(&kit().await, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_reader_can_finish_before_the_owner_resumes() {
+    let site = kit().await;
+    lender(&site, "running").await;
+    let worker = &site.worker;
+    let mut d = get(site.h.as_ref(), FIRST).await.unwrap();
+    let active = active(worker, FIRST);
+    let released = worker.lane.release(PLACE, FIRST).unwrap();
+    assert_eq!(released, Outcome::Lent);
+    assert!(worker.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    assert_eq!(
+        site.script.tree.lock().unwrap().events[0]["user"]["build"],
+        FIRST
+    );
+    assert!(!worker.returned(FIRST, released));
+    assert!(worker.reserved.lock().unwrap().is_empty());
+    // The reader must not race the pending owner's final revision.
+    assert_eq!(site.saved(FIRST).await["taking_tree"], true);
+    d.value["status"] = "pass".into();
+    worker.finish(site.h.as_ref(), d, None).await.unwrap();
+    assert!(worker.lane.cfg.root.join("live").join(FIRST).exists());
+    drop(active);
+    assert_retired(&site).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_reclaims_only_the_settled_readers_private_output() {
+    let site = kit().await;
+    prepare_pair(&site).await;
+    site.list_build();
+    let scratch = site.root.path().join("task/tmp");
+    let output = scratch.join(SECOND).join("build/target");
+    fs::write(&output, "private").unwrap();
+    let cfg = site.worker.lane.cfg.clone();
+    drop(site.worker);
+    let next = Worker::new(Lane::new(cfg).await.unwrap());
+    site.script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!next.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    assert!(output.exists());
+    site.script
+        .kept
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(!next.free_owned(site.h.as_ref(), FIRST).await.unwrap());
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    assert!(next.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    assert!(!scratch.join(SECOND).exists());
+    assert!(scratch.join(FIRST).exists());
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    assert!(next.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    assert!(next.free_owned(site.h.as_ref(), FIRST).await.unwrap());
+    assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
+}
+
+async fn restart_owner_first(owner_status: &str, reader_status: &str) {
+    let mut site = kit().await;
+    prepare_pair(&site).await;
+    site.list_build();
+    for (id, unit, status) in [
+        (FIRST, "demo", owner_status),
+        (SECOND, "second", reader_status),
+    ] {
+        let mut r = gate(&site, id, unit);
+        r["status"] = status.into();
+        r["taking_tree"] = true.into();
+        site.h.doc_create(&key(id), r).await.unwrap();
+    }
+    let scratch = site.root.path().join("task/tmp").join(SECOND);
+    let marker = site.worker.lane.cfg.root.join("gate-readers").join(SECOND);
+    assert!(scratch.join("build").is_dir() && marker.exists());
+    let (sent, seen) = oneshot::channel();
+    let script = Arc::downgrade(&site.script);
+    *site.script.free.lock().unwrap() = Some(Box::new(move || {
+        sent.send((scratch.exists(), marker.exists())).unwrap();
+        // Startup rechecks its original list after reconciling running jobs.
+        script.upgrade().unwrap().tree.lock().unwrap().list = Some(json!([]));
+    }));
+    site.worker = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
+    let owner = site.worker.start(site.h.clone()).await.unwrap();
+    owner.abort();
+    assert_eq!(seen.now_or_never(), Some(Ok((false, false))));
+    assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
+    assert_retired(&site).await;
+    assert!(site.saved(SECOND).await["taking_tree"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn listed_owner_stays_until_the_reader_recovers() {
+    restart_owner_first("pass", "running").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconciling_owner_stays_until_the_reader_recovers() {
+    restart_owner_first("running", "running").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn kept_owner_stays_until_the_reader_recovers() {
+    restart_owner_first("pass", "pass").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fenced_lender_leaves_without_waiting_for_a_writer() {
+    let site = kit().await;
+    prepare_pair(&site).await;
+    let worker = &site.worker;
+    assert!(worker.live.take(FIRST).unwrap());
+    worker.fenced.cancel();
+    let mut wake = site.h.doc_watch(&owner::late_doc("host-a")).await.unwrap();
+    tokio::select! {
+        () = worker.leave(site.h.as_ref(), FIRST) => {}
+        _ = wake.next() => panic!("lent checkout treated as an unproven writer"),
+    }
+    assert!(worker.lane.holds(FIRST));
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    worker.quiesce();
+    worker.leave(site.h.as_ref(), SECOND).await;
+    assert!(!worker.lane.holds(FIRST));
+    assert!(!worker.lane.cfg.root.join("live").join(FIRST).exists());
+    assert_eq!(site.script.tree.lock().unwrap().events.len(), 1);
+}

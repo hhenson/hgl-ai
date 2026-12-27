@@ -113,7 +113,9 @@ impl Worker {
                 .unwrap()
                 .insert(held.build.clone());
             let row = h.doc_get(&key(&held.build)).await?;
-            let place = self.slots.beside(row.map(|d| queue::tree(&d.value)));
+            let place = self
+                .slots
+                .beside_build(row.map(|d| queue::tree(&d.value)), &held.build);
             beside.builds.push((held, place));
         }
         Ok(beside)
