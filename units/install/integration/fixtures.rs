@@ -381,6 +381,7 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
             "operator",
             "receiver",
             "rules",
+            "scheduler",
             "state",
             "tester",
             "usage"
@@ -1286,6 +1287,7 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     let manager = FixtureManager::new(&dir, server, &p);
     run(&p, &manager, Mode::Apply).await?;
     without(&paths, "console")?;
+    without(&paths, "scheduler")?;
     let old = without(&paths, "notifier")?;
     manager.launch(&old);
     let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
@@ -1336,6 +1338,7 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     assert_eq!(manager.reloads.get(), 0);
     assert_ne!(read()?, old);
     assert!(connect("notifier").await.is_err());
+    assert!(connect("scheduler").await.is_err());
     assert!(connect("console").await.is_err());
     assert!(run(&p, &manager, Mode::Verify).await.is_err());
     run(&p, &manager, Mode::Apply).await?;
@@ -1349,6 +1352,12 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
 
     // The one that waited gets its request, and no connection was lost.
     connect("console").await?;
+    let scheduler = connect("scheduler").await?;
+    scheduler.doc_get("doc.rules.rules").await?;
+    scheduler
+        .doc_create("doc.scheduler.begun", serde_json::json!({}))
+        .await?;
+    check_app(&p.home, &paths.managed, "scheduler", false)?;
     let notifier = connect("notifier").await?;
     notifier
         .doc_create("doc.notifier.begun", serde_json::json!({}))

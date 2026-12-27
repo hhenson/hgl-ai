@@ -400,6 +400,83 @@ echo confined
     }
 
     #[test]
+    fn the_scheduler_runs_from_either_mac_home_with_the_fleet_key() -> Result<()> {
+        use single_user::tests::{Mac, login};
+        let layout = crate::hub::contracts()?;
+        let code = r#"#!/bin/sh
+set -eu
+[ "$*" = serve ]
+[ "$HGL_AI_HOST_FILE" = "$HOME/services/scheduler.toml" ]
+echo serving
+"#;
+        for dirs in [SEAT_DIRS, SINGLE_DIRS] {
+            let f = Fixture::new(dirs)?;
+            let home = &f.home.path;
+            let key = home.join("credentials/scheduler.cred");
+            let table = f.table("scheduler", code, "")?;
+            let named = f.table("scheduler.one", code, "")?;
+            f.refused(&layout, &named, "role does not match")?;
+            put(&key, &Credential::generate("bridge.one")?.render(), 0o600)?;
+            f.refused(&layout, &table, "wrong credential")?;
+            put(&key, &Credential::generate("scheduler")?.render(), 0o600)?;
+            let queue = home.join("queue-scheduler");
+            if dirs == SEAT_DIRS {
+                put(&queue.join("ready"), "", 0o600)?;
+                f.refused(&layout, &table, "would start it")?;
+                assert!(!home.join("bin/scheduler").exists());
+                fs::remove_file(queue.join("ready"))?;
+            }
+            f.stage(&layout, &table, false)?;
+            let state = f.state()?;
+            f.stage(&layout, &table, false)?;
+            assert_eq!(state, f.state()?);
+            let file = fs::read_to_string(home.join("services/scheduler.toml"))?;
+            let settings: toml::Value = toml::from_str(&file)?;
+            let hub = &settings["scheduler"]["hub"];
+            assert_eq!(hub["credential"].as_str(), key.to_str());
+            assert_eq!(hub["url"].as_str(), Some("nats://127.0.0.1:0"));
+            assert_eq!(f.launch("scheduler", SYSTEM_PATH)?, "serving\n");
+            if dirs == SINGLE_DIRS {
+                let person = home.parent().context("home")?;
+                files::directory(&person.join("Library"), true)?;
+                let mac = Mac::new(person);
+                let host = f.home.open()?;
+                let login = login(&host)?;
+                let s = host.settings()?;
+                login.apply(&mac, &host, &s, None)?;
+                let rows = single_user::rows(&mac, &host, &s);
+                assert!(rows.iter().any(|row| row.name == "scheduler LaunchAgent"
+                    && row.level == hgl_ai_kit::Level::Ok
+                    && row.detail.contains("running")));
+                let plist =
+                    person.join("Library/LaunchAgents/org.hgl-ai.v3.single.scheduler.plist");
+                assert!(fs::read_to_string(&plist)?.contains("/bin/scheduler</string>"));
+                #[cfg(target_os = "macos")]
+                {
+                    // Run the actual property list, including the private log opener.
+                    let out = Command::new("/usr/bin/plutil")
+                        .args(["-convert", "json", "-o", "-"])
+                        .arg(&plist)
+                        .output()?;
+                    ensure!(out.status.success(), "invalid LaunchAgent");
+                    let job: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+                    let args: Vec<String> =
+                        serde_json::from_value(job["ProgramArguments"].clone())?;
+                    ensure!(Command::new(&args[0]).args(&args[1..]).run()?.success());
+                    assert_eq!(
+                        fs::read_to_string(home.join("logs/scheduler.log"))?,
+                        "serving\n"
+                    );
+                }
+                drop(host);
+                login.stop(&mac, &["scheduler"])?;
+                assert!(!plist.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn one_persons_stack_takes_the_bridge_and_both_workers() -> Result<()> {
         use single_user::tests::{Mac, login};
         let f = Fixture::new(SINGLE_DIRS)?;
@@ -453,7 +530,7 @@ echo confined
         f.stage(&layout, &all, false)?;
         assert_eq!(f.state()?, state);
         assert!(fs::read_to_string(home.join("host.toml"))?.contains("[bridge.hub]"));
-        for app in single_user::SERVICES {
+        for app in single_user::CAP_USERS {
             f.launch(app, SYSTEM_PATH)?;
         }
 
@@ -474,7 +551,7 @@ echo confined
             .partition(|(path, _)| path.starts_with(home.join("logs")));
         assert_eq!(rest, state);
         let empty = |app: &str| logs[&home.join(format!("logs/{app}.log"))].1.is_empty();
-        assert!(logs.len() == 3 && single_user::SERVICES.into_iter().all(empty));
+        assert!(logs.len() == 3 && single_user::CAP_USERS.into_iter().all(empty));
         let state = applied;
         let agents = person.join("Library/LaunchAgents");
         assert_eq!(fs::read_dir(&agents)?.count(), 3);
@@ -494,7 +571,7 @@ echo confined
         // cap holds what all of them run, so none may be there while it is replaced.
         let new = f.table("cap", &format!("{CAP}# new\n"), "replace=true\n")?;
         let replace = || f.stage_by(&layout, &new, |h, app| single_user::stopped(&mac, h, app));
-        for left in single_user::SERVICES {
+        for left in single_user::CAP_USERS {
             let state = f.state()?;
             let e = replace().err().context("one runs")?.to_string();
             assert!(e.contains(left) && e.contains("cap is replaced"), "{e}");

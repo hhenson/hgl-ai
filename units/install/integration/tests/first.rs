@@ -714,6 +714,84 @@ impl Drop for Running {
     }
 }
 
+/// The staged launcher and the operator command use distinct keys. A real
+/// scheduler answers doctor and publishes a tick deploy can read.
+#[tokio::test]
+#[ignore = "needs the scheduler program: sh real.sh"]
+async fn the_real_scheduler_serves_from_a_stage() -> Result<()> {
+    let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
+    let f = Beside::new().await?;
+    let table = f.program("scheduler", &fs::read(bin.join("scheduler"))?, "")?;
+    f.stage(&table, false)?;
+    let unit = fs::read_to_string(
+        f.p.home
+            .join(".config/systemd/user/hgl-v3-scheduler.service"),
+    )?;
+    assert!(unit.contains("After=hgl-v3-rules.service hgl-v3-deploy.service "));
+    assert!(unit.contains("hgl-v3-rules-b.service"));
+    assert!(unit.contains("ExecStart=%h/.local/share/hgl-v3/bin/scheduler\n"));
+    let connect = async |id: &str| -> Result<NatsHub> {
+        let key = Credential::load(id, &f.base.join(format!("nats/credentials/{id}.cred")))?;
+        Ok(NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?)
+    };
+    let operator = connect("operator").await?;
+    let deploy = connect("deploy").await?;
+    let rules = connect("rules").await?;
+    let now = rules.clock().now();
+    let at = hgl_ai_kit::clock::utc_stamp(now);
+    // No automatic slot can race this manual one.
+    let later = now.timestamp() + 86400;
+    rules
+        .doc_create(
+            "doc.rules.rules",
+            json!({"schedules": {"roll": {
+                "name": "roll", "by": "operator", "at": at,
+                "spec": {"schedule": {"at": {"at": later}},
+                         "grace": 60, "not_after": 120}
+            }}}),
+        )
+        .await?;
+    let child = Command::new(f.base.join("bin/scheduler"))
+        .env_clear()
+        .env("HOME", &f.p.home)
+        .spawn()?;
+    let _running = Running(vec![("scheduler", child)]);
+    let checks =
+        crate::doctor::service_within(&operator, "scheduler", None, Duration::from_secs(120))
+            .await?;
+    assert!(
+        checks
+            .iter()
+            .any(|row| row.name == "scheduler lease" && row.detail.starts_with("held"))
+    );
+    let command =
+        f.p.home
+            .join(".local/bin/v3/units/scheduler/bin/hgl-ai-scheduler");
+    let mut ticks = deploy
+        .consume("deploy", &["evt.scheduler.tick".into()])
+        .await?;
+    let out = tokio::process::Command::new(command)
+        .args(["schedule", "trigger", "roll"])
+        .env_clear()
+        .env("HOME", &f.p.home)
+        .env("HGL_AI_HOST_FILE", f.base.join("operator.toml"))
+        .output()
+        .await?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tick = ticks.next().await.context("no tick")??;
+    let event = tick.message.as_ref().ok().context("malformed tick")?;
+    assert_eq!(event.env.kind, "evt.scheduler.tick");
+    assert_eq!(event.env.sender, "scheduler");
+    assert_eq!(event.body["schedule"], "roll");
+    assert_eq!(event.body["manual"], true);
+    tick.ack().await?;
+    Ok(())
+}
+
 const COMMANDS: [&str; 7] = [
     "cap",
     "tree",
@@ -723,7 +801,7 @@ const COMMANDS: [&str; 7] = [
     "seat-claude",
     "seat-codex",
 ];
-const SERVICES: [&str; 11] = [
+const SERVICES: [&str; 12] = [
     "rules",
     "state",
     "usage",
@@ -734,6 +812,7 @@ const SERVICES: [&str; 11] = [
     "deploy",
     "notifier",
     "console",
+    "scheduler",
     "forge",
 ];
 
@@ -978,6 +1057,7 @@ async fn real_services() -> Result<()> {
         &["rules", "show"][..],
         &["status"],
         &["usage", "show"],
+        &["schedule", "list"],
         &["build", "list"],
         &["test", "list"],
     ] {
