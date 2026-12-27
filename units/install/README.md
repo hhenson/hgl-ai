@@ -373,6 +373,10 @@ it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
 worker that runs also reports on its own settings. Its health on the hub is
 asked on the hub's host, where the operator's key is.
 
+Once root has moved a service to its own directory (`install mac-pairs`), its row, also of
+the bridge and of deploy's agent in the seat home, says which slot launchd runs. Both at once
+is right for a unit that hands over its work.
+
 ## One person's own Mac
 
 `--single-user` runs the staged bridge, workers and optional fleet scheduler

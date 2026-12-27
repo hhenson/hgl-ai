@@ -715,7 +715,8 @@ impl Login {
                 out.push(Check::fail(format!("{app} log"), e.to_string(), fix));
             }
             if runs && WORKERS.contains(&app) {
-                out.extend(mac::health(sys, host, app));
+                let program = host.base.join("services/bin").join(app);
+                out.extend(mac::health(sys, host, app, &program));
             }
             for profile in profiles(app).iter().filter(|_| staged) {
                 let name = format!("single-user Seatbelt {profile}");

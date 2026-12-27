@@ -681,6 +681,9 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         if matches!(host.role, Role::Build | Role::Seat) {
             checks.extend(mac::rows(&system, host, &s));
         }
+        if host.role == Role::Seat {
+            checks.extend(mac::seat_rows(&system, host, &s));
+        }
         if host.role == Role::Single {
             let workers = requests::WORKERS;
             if workers.iter().any(|app| s.program.contains_key(*app)) {
