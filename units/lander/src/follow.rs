@@ -1014,11 +1014,43 @@ async fn stated_member(hub: &dyn Hub, repo: &str, pr: u64, head: &str, tip: &str
 async fn own_push(hub: &dyn Hub, repo: &str, merge: &str) -> Result<bool> {
     let doc = hub.doc_get(&dispatch_key(repo)?).await?;
     Ok(doc.is_some_and(|doc| {
-        let attempt = &doc.value["attempt"];
-        let prefix = attempt["train"]["prefix"].as_array().into_iter().flatten();
-        (attempt["staged"]["merge"] == merge
-            || prefix.into_iter().any(|m| m["staged"]["merge"] == merge))
-            && (attempt["state"] == "Dispatched" || attempt["state"] == "Landed")
+        let raw = &doc.value;
+        let names = |record: &Value| {
+            record["staged"]["merge"] == merge
+                || record["train"]["prefix"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|m| m["staged"]["merge"] == merge)
+        };
+        let attempt = &raw["attempt"];
+        if names(attempt) && (attempt["state"] == "Dispatched" || attempt["state"] == "Landed") {
+            return true;
+        }
+        // Until renewal settles the push, Forge may report the common
+        // tip for any member, even one already published by its own ID.
+        let pending = |id: &Value| {
+            id.is_string()
+                && (raw["dropping"]["request"] == *id
+                    || raw["asks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|a| a["under_way"] == true && a["request"] == *id))
+        };
+        for gate in [&raw["train_gate"], &raw["train_sent"]["train_gate"]] {
+            if let Some(members) = gate["members"].as_array()
+                && members.iter().any(|m| pending(&m["request"]))
+                && members.iter().any(|m| m["staged"]["merge"] == merge)
+            {
+                return true;
+            }
+        }
+        raw["drops"].as_array().into_iter().flatten().any(|drop| {
+            pending(&drop["ask"]["request"])
+                && drop["aside"]["outcome"] == "landed"
+                && (drop["aside"]["merge"] == merge || names(&drop["confirmed"]))
+        })
     }))
 }
 
