@@ -286,14 +286,12 @@ impl Receipts {
                     BLOCKED,
                     "doc.forge.contract-read-blocked",
                     "a blocked contract read among them may not be on its pull request",
-                )
-                .starting_now(),
+                ),
                 Missed::new(
                     DONE,
                     "doc.forge.contract-read-done",
                     "a passed contract read among them may not be on its pull request",
-                )
-                .starting_now(),
+                ),
             ],
         }
     }

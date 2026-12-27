@@ -416,6 +416,58 @@ async fn only_a_bridges_designer_contract_read_for_a_ready_repository_is_posted(
     assert!(rig.comments().is_empty());
 }
 
+fn read_draft(m: Message) -> Draft {
+    Draft::new(m.env.kind, m.body)
+        .v(m.env.v)
+        .id(m.env.id)
+        .about(m.env.about.unwrap())
+        .from_parts(
+            hgl_ai_kit::Seat::Topic {
+                name: "designer".into(),
+                repo: "demo".into(),
+                issue: 12,
+            },
+            "designer",
+        )
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_start_recovers_both_kinds_of_retained_designer_read() {
+    let mut rig = Rig::new().await;
+    rig.bus
+        .rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    rig.bus.grant("bridge", "evt.roles.>");
+    let bridge = rig.bus.connect("bridge.host-a");
+    let mut reads = [
+        designer_read(receipts::BLOCKED, "before-blocked", 0, "Earlier edits."),
+        designer_read(receipts::DONE, "before-passed", 0, "Earlier approval."),
+    ];
+    for read in &mut reads {
+        read.place = bridge
+            .publish(read_draft(read.clone()))
+            .await
+            .unwrap()
+            .place;
+    }
+
+    rig.restart().await;
+    for read in &reads {
+        assert_eq!(rig.hear(read).await, Handled::Done);
+    }
+    rig.restart().await;
+
+    let comments = rig.comments();
+    assert_eq!(comments.len(), 2);
+    for read in &reads {
+        let text = comments
+            .iter()
+            .find(|text| text.ends_with(&marker(&read.env.id)))
+            .unwrap();
+        assert!(text.contains(&format!("at EVT {}.", read.place.seq)));
+        assert!(text.contains(read.body["text"].as_str().unwrap()));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_later_receipt_does_not_skip_a_designer_read_on_restart() {
     let mut rig = Rig::new().await;
@@ -423,24 +475,10 @@ async fn a_later_receipt_does_not_skip_a_designer_read_on_restart() {
         .rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
     rig.bus.grant("bridge", "evt.roles.>");
     let bridge = rig.bus.connect("bridge.host-a");
-    let send = |m: Message| {
-        Draft::new(m.env.kind, m.body)
-            .v(m.env.v)
-            .id(m.env.id)
-            .about(m.env.about.unwrap())
-            .from_parts(
-                hgl_ai_kit::Seat::Topic {
-                    name: "designer".into(),
-                    repo: "demo".into(),
-                    issue: 12,
-                },
-                "designer",
-            )
-    };
     rig.restart().await;
     // The consumer only gives the later receipt. Restart reads the missed block.
     let m = designer_read(receipts::BLOCKED, "missed-read", 2, "Later edits.");
-    let read = bridge.publish(send(m)).await.unwrap().place;
+    let read = bridge.publish(read_draft(m)).await.unwrap().place;
     let receipt = bridge.publish(draft("later-receipt")).await.unwrap().place;
     rig.hear(&example("later-receipt", receipt.seq)).await;
     assert_eq!(rig.comments().len(), 1);

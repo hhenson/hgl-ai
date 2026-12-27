@@ -737,8 +737,8 @@ closing issues there. After 60000 characters it is cut, and the comment says so.
 
 A designer's passed or blocked contract read also gets one comment with its text. The
 first line names the head that was read and its event place as `EVT N`. The same masking,
-display limit and retry apply. Each kind of designer result starts with new events and
-has its own recovery cursor.
+display limit and retry apply. The first start reads designer results still held in EVT.
+Each kind of designer result has its own recovery cursor.
 
 - The comment is saved in `doc.forge.receipt.*` first, by the event's ID, and one worker
   writes it. A repeat finds it by its marker and the author. Once it is settled it is not

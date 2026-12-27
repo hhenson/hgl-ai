@@ -54,6 +54,18 @@ const NOT_PASSED_ON: [&str; 7] = [
 /// The program as `identity` on `host`, with its files in `dir`. `more` is the
 /// rest of its settings.
 fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) -> Daemon {
+    daemon_of(&program(), live, identity, host, dir, more)
+}
+
+/// The same, with the program at a place of its own.
+fn daemon_of(
+    program: &Path,
+    live: &LaidOut,
+    identity: &str,
+    host: &str,
+    dir: &Path,
+    more: &str,
+) -> Daemon {
     let place = |name: &str| dir.join(name);
     fs::write(place("key"), live.credential(identity).render()).unwrap();
     // A tester that runs here already reads it.
@@ -87,7 +99,7 @@ fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) ->
     fs::create_dir_all(place("rustup/toolchains")).unwrap();
     let mut log = fs::OpenOptions::new();
     let log = log.create(true).append(true).open(place("log")).unwrap();
-    let program = Command::new(program())
+    let program = Command::new(program)
         .args(["test", "serve"])
         .env("HGL_AI_HOST_FILE", place("settings.toml"))
         .env("HGL_AI_CAP", place("cap"))
@@ -386,6 +398,10 @@ impl Drop for Site {
 
 impl Site {
     async fn new() -> Self {
+        Self::with_steps(1).await
+    }
+    /// Each build's pack has so many steps, all of the one test program.
+    async fn with_steps(steps: usize) -> Self {
         let contracts = examples::Examples::new();
         let [root] = contracts.roots();
         let layout = Layout::read(&root).unwrap();
@@ -406,6 +422,11 @@ impl Site {
         let (gate, reached) = (fifo("gate"), fifo("reached"));
         // Each test fails if the one before it still runs.
         let mut pack = packed();
+        let step = pack[0].1.find("[[step]]").unwrap();
+        let step = pack[0].1.split_off(step);
+        for n in 0..steps {
+            pack[0].1 += &step.replace("\"unit\"", &format!("\"unit{n}\""));
+        }
         pack[1].1 = format!(
             "#!/bin/sh\ncd '{}' || exit 1\n\
              if [ -e pid ] && kill -0 \"$(cat pid)\"; then echo 'test packed ... FAILED'; exit 1; fi\n\
@@ -509,6 +530,45 @@ fn is_standby(health: &Value) -> bool {
 }
 
 const BUILDS: [&str; 2] = ["20261219-090500-ab12cd", "20261219-090501-ab12cd"];
+
+/// hgl-ai#6190: a roll replaces the program while a run of the old one still has steps to
+/// start, and a way back that was cut off leaves none.
+#[tokio::test]
+async fn a_tester_whose_program_is_replaced_or_gone_starts_the_next_steps_of_its_run() {
+    guarded(async {
+        let mut site = Site::with_steps(3).await;
+        let place = site.dir.path().join("installed");
+        fs::copy(program(), &place).unwrap();
+        let daemon = daemon_of(&place, &site.live, "tester", "test-a", site.dir.path(), "");
+        next(&mut site.ups).await;
+        for id in BUILDS {
+            site.build(id).await;
+            for step in 0..3 {
+                let mut line = String::new();
+                tokio::select! {
+                    read = site.reached.0.read_line(&mut line) => assert_ne!(read.unwrap(), 0),
+                    end = next(&mut site.results) => panic!("step {step} did not run: {end}"),
+                }
+                // While this step runs, so before the next one of this run starts.
+                if id == BUILDS[0] && step == 0 {
+                    let other = site.dir.path().join("other");
+                    fs::write(&other, "#!/bin/sh\nexit 9\n").unwrap();
+                    fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+                    fs::rename(&other, &place).unwrap();
+                } else if id == BUILDS[0] && step == 1 {
+                    fs::remove_file(&place).unwrap();
+                }
+                site.go();
+            }
+            passed(&mut site.results, id).await;
+        }
+        sigterm(&daemon);
+        site.ended(daemon).await;
+        let left = fs::read_dir(site.dir.path().join("root/program")).unwrap();
+        assert_eq!(left.count(), 0, "it takes its copy with it");
+    })
+    .await;
+}
 
 /// hgl-ai#4091: the service manager stops the program while a test runs.
 #[tokio::test]
