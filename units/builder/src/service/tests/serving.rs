@@ -1332,6 +1332,60 @@ async fn wait_for_checkout(before_registration: bool) {
     site.worker.drained().await;
 }
 
+/// #5993. The writer of an expired build may never end. Its checkout stays reserved, but a
+/// queued build of the change does not hold the landing line behind it for good.
+#[tokio::test(start_paused = true)]
+async fn a_checkout_that_is_never_freed_ends_the_builds_that_wait_for_it() {
+    const FOURTH: &str = "20261218-163500-4c2a22";
+    let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let make = site.hold_make().await;
+    site.submit(SECOND).await;
+    site.worker.slots.asked().await;
+    // The wait behind a build that still runs does not count.
+    site.clock.advance(chrono::Duration::minutes(15));
+    assert_eq!(site.ended(FIRST).await["status"], "not-run");
+    let limit = std::time::Duration::from_secs(20 * 60);
+    site.worker.lane.cfg.waits.set(crate::waits::Waits {
+        build_limit: limit,
+        ..Default::default()
+    });
+    let whole = chrono::Duration::from_std(limit).unwrap();
+    while site.armed.recv().await.unwrap() != whole {}
+    assert_eq!(site.saved(SECOND).await["status"], "queued");
+
+    site.clock.advance(whole);
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    // The coordinator asks again for a host fault, not for a build that was ended.
+    assert!(row["not_run_cause"].is_null(), "{row}");
+    let reason = row["reason"].as_str().unwrap();
+    assert!(reason.contains(FIRST) && reason.contains("1200s"), "{row}");
+    // Another try does not wait as long again.
+    site.submit(THIRD).await;
+    assert_eq!(site.ended(THIRD).await["status"], "not-run");
+    site.worker.drained().await;
+    assert!(site.worker.kept.has(FIRST));
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    let told = |id: &str| {
+        let stored = site.memory.stored();
+        let of = |s: &&hgl_ai_kit::hub::memory::Stored| {
+            s.subject == "evt.builder.not_run" && s.decode().unwrap().body["id"] == id
+        };
+        stored.iter().filter(of).count()
+    };
+    assert_eq!([told(FIRST), told(SECOND), told(THIRD)], [1, 1, 1]);
+
+    drop(make);
+    let rows = site.h.doc_watch(&key(FIRST)).await.unwrap();
+    let mut free =
+        rows.filter(|row| std::future::ready(row.as_ref().unwrap().value["taking_tree"].is_null()));
+    free.next().await.unwrap().unwrap();
+    site.submit(FOURTH).await;
+    assert_eq!(site.ended(FOURTH).await["status"], "pass");
+    site.worker.drained().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_new_recipe_keeps_the_units_longer_limit_until_its_first_pass() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;

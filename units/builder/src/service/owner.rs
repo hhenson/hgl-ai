@@ -1,6 +1,7 @@
 //! Fence the v2 remote owner before reclaiming interrupted work.
 use super::*;
 use crate::waits::{Live, Shown};
+use hgl_ai_kit::clock::Time;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -76,9 +77,9 @@ pub(super) fn place(r: &Value) -> Place {
 }
 
 /// The ended builds whose checkout an unproven command may still write. Each one's record
-/// keeps `taking_tree`, so a restart finds it again.
+/// keeps `taking_tree`, so a restart finds it again. With when each one ended.
 #[derive(Default)]
-pub(super) struct Kept(Mutex<BTreeMap<String, Place>>);
+pub(super) struct Kept(Mutex<BTreeMap<String, (Place, Option<Time>)>>);
 
 impl Kept {
     /// Keep the build of the ended row `r` if its checkout is not free yet.
@@ -91,12 +92,18 @@ impl Kept {
     /// Keep the build of `r`, whose checkout tree lists, whatever its row says.
     fn hold(&self, r: &Value) {
         if let Some(id) = r["id"].as_str() {
-            self.0.lock().unwrap().insert(id.into(), place(r));
+            let ended = r["ended_at"].as_str().and_then(crate::parse_stamp);
+            self.0.lock().unwrap().insert(id.into(), (place(r), ended));
         }
     }
 
     pub(super) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
+    }
+
+    /// When the build `id` ended, if its checkout is still not free.
+    pub(super) fn since(&self, id: &str) -> Option<Time> {
+        self.0.lock().unwrap().get(id)?.1
     }
 }
 
@@ -333,12 +340,12 @@ impl Worker {
     /// not free stays for the next try.
     pub(super) async fn free_kept(&self, h: &dyn Hub, only: Option<&Place>) {
         let mut builds = self.kept.0.lock().unwrap().clone();
-        builds.retain(|_, place| only.is_none_or(|only| only == place));
+        builds.retain(|_, (place, _)| only.is_none_or(|only| only == place));
         // After restart an ended owner can sort before its ended readers.
         // Revisit it once if this pass released another build of its place.
         let mut lent = Vec::new();
         let mut freed = BTreeSet::new();
-        for (id, place) in builds {
+        for (id, (place, _)) in builds {
             match self.free_kept_build(h, &id).await {
                 Outcome::Lent => lent.push((id, place)),
                 Outcome::Freed => {

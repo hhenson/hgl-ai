@@ -2,6 +2,7 @@
 //! for resume. A successor takes them through startup reconciliation.
 use super::*;
 use crate::{lane::gates::Gate, turn::gates_first};
+use hgl_ai_kit::clock::Time;
 use std::pin::pin;
 use std::sync::Weak;
 use tokio::sync::watch;
@@ -282,6 +283,22 @@ impl Asker<'_> {
         let at = order.iter().position(|(asked, _)| *asked == self.asked);
         let at = at.expect("it waits");
         (at + 1, order[at].1.clone())
+    }
+
+    /// The build that ended last of those with its checkout, and when, if each of them has
+    /// `ended` and none lends it. That of main is left out: nobody asks again for a landed
+    /// artifact that was not run.
+    fn left_by(&self, held: &Held, ended: impl Fn(&str) -> Option<Time>) -> Option<(Time, String)> {
+        let (_, Ask::Build(tree, _, gate, _)) = held.line.get(&self.asked)? else {
+            return None;
+        };
+        tree.as_ref()?;
+        let users = held.trees.get(tree).filter(|users| !users.accepts(gate))?;
+        let mut last = None;
+        for id in users.counts.keys() {
+            last = last.max(Some((ended(id)?, id.clone())));
+        }
+        last
     }
 
     /// Take what it asks for, if it is the next to start.
@@ -667,6 +684,37 @@ impl Worker {
         }
     }
 
+    /// Wait until the checkout has been left unfree for the build limit by builds that have
+    /// ended. Their writer may never end, and the queue has no limit of its own: a gate
+    /// would hold the landing line for good, and nobody would be told.
+    async fn never_freed(&self, h: &dyn Hub, asker: &Asker<'_>) -> anyhow::Error {
+        let mut line = self.slots.changes();
+        // A build is kept before it leaves `active`.
+        let mut finished = self.finished.subscribe();
+        let (start, budget) = watch::channel(None);
+        let mut limit = pin!(self.limit(h, budget));
+        let mut holder = String::new();
+        loop {
+            let left = asker.left_by(&line.borrow_and_update(), |id| self.kept.since(id));
+            start.send_replace(left.map(|(at, id)| {
+                holder = id;
+                deadline::Budget::from(at)
+            }));
+            tokio::select! {
+                biased;
+                _ = line.changed() => {}
+                _ = finished.changed() => {}
+                after = &mut limit => {
+                    return anyhow::anyhow!(
+                        "builder host fault: the checkout of {holder} is not free {}s after that \
+                         build ended: a command may still write there",
+                        after.as_secs()
+                    );
+                }
+            }
+        }
+    }
+
     /// A promoted follower competes for the same checkout and slot again.
     pub(super) async fn wait_for_build(
         &self,
@@ -682,6 +730,7 @@ impl Worker {
                 biased;
                 taken = asker.taken(cancel) => taken.map(Some),
                 () = stop => Ok(None),
+                error = self.never_freed(h, &asker) => Err(error),
             }
         };
         self.wait_for(h, row, &asker, "", taken).await

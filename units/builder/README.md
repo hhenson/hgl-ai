@@ -420,6 +420,12 @@ and the next one makes it good.
 Expiry ends the build as a host fault (`evt.builder.not_run`), eligible for
 the coordinator's automatic retry. The slot is free. The checkout stays
 reserved until its writer returns and the executor proves its commands gone.
+A queued build of the same change waits for that checkout, but no longer than
+`build_limit` (15 minutes at zero) from the end of the last build that had it.
+Then it ends as a host fault too, and its reason names that build. The
+coordinator tries again a few times and then tells the controller once. Builds
+of main wait on, as nobody asks again for a landed artifact that was not run.
+See [Past a stall](#past-a-stall).
 A stopped cap gets TERM and CONT, then KILL after `cap_grace` if still there.
 The writer keeps the live build lock through shutdown. Each cleanup attempt
 outside the build gets its own `build_limit` (15 minutes at zero). An expired

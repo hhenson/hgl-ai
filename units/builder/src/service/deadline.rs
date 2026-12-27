@@ -7,12 +7,17 @@ use std::{panic::AssertUnwindSafe, time::Duration};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy)]
-struct Budget {
+pub(super) struct Budget {
     start: Time,
     usual: Option<u64>,
 }
 
 impl Budget {
+    /// The limit counted from `start`, without a history.
+    pub(super) fn from(start: Time) -> Self {
+        Self { start, usual: None }
+    }
+
     fn limit(self, configured: Duration) -> Duration {
         if !configured.is_zero() {
             return configured;
@@ -143,7 +148,12 @@ impl Worker {
         .await
     }
 
-    async fn limit(&self, h: &dyn Hub, mut budget: watch::Receiver<Option<Budget>>) -> Duration {
+    /// Wait until the budget is spent. Nothing counts while there is none.
+    pub(super) async fn limit(
+        &self,
+        h: &dyn Hub,
+        mut budget: watch::Receiver<Option<Budget>>,
+    ) -> Duration {
         let clock = h.clock();
         let mut settings = self.lane.cfg.waits.changes();
         loop {
@@ -229,10 +239,7 @@ impl Worker {
         }
         let stop = crate::exec::BuildStop::default();
         let mut guard = RecoveryStop(Some(stop.clone()));
-        let (_budget, changes) = watch::channel(Some(Budget {
-            start: h.clock().now(),
-            usual: None,
-        }));
+        let (_budget, changes) = watch::channel(Some(Budget::from(h.clock().now())));
         tokio::select! {
             biased;
             limit = self.limit(h, changes) => {
