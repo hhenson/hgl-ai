@@ -1548,6 +1548,17 @@ async fn only_the_local_tester_can_opt_in_to_a_file() {
         );
     }
     ask.env.sender = "tester.host-a".into();
+    std::fs::write(&file, b"").unwrap();
+    ask.body["bytes"] = "0-65536".into();
+    let first = read(&ask).await;
+    assert_eq!(first["path"], json!(file));
+    assert_eq!(first["size"], 0);
+    ask.body["bytes"] = "65536-131072".into();
+    let later = read(&ask).await;
+    assert!(later.get("path").is_none());
+    assert_eq!(later["data"], "");
+    assert_eq!(later["size"], 0);
+    ask.body["bytes"] = "0-65536".into();
     std::fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink(root.path().join("logs").join(FIRST).join("check.log"), file)
         .unwrap();

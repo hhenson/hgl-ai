@@ -2651,8 +2651,8 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         }
         let root = site.root.path();
         let landed = HEAD;
-        let first = crate::lane::FIRST_POOL_TREE;
-        let checkout = format!("host-a=hgl-ai={}", first + 1);
+        let first_tree = crate::lane::FIRST_POOL_TREE;
+        let checkout = format!("host-a=hgl-ai={}", first_tree + 1);
         {
             let mut tree = site.script.tree.lock().unwrap();
             tree.busy = 1;
@@ -2740,7 +2740,7 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         {
             let tree = site.script.tree.lock().unwrap();
             assert_eq!(tree.makes.len(), 2);
-            for (make, issue) in tree.makes.iter().zip([first, first + 1]) {
+            for (make, issue) in tree.makes.iter().zip([first_tree, first_tree + 1]) {
                 assert_eq!(make["task"], json!({"repo":"hgl-ai","issue":issue}));
                 assert_eq!(make["at"], HEAD);
                 assert_eq!(make["user"]["build"], id);
