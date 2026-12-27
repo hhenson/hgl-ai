@@ -202,7 +202,7 @@
             "document": {
               "type": "string",
               "pattern": "^doc\\.lander\\.waiver\\.([A-Za-z0-9-]|_5f|_2e){1,100}\\.[A-Za-z0-9_-]{1,160}\\.[1-9][0-9]{0,8}$",
-              "description": "The saved decision of one push, doc.lander.waiver.<repo>.<request>.<attempt>, with `<repo>` in key-token.v1: `hgl_std` is `hgl_5fstd`. In this event it is the push that landed."
+              "description": "The saved decision of one push, doc.lander.waiver.<repo>.<request>.<attempt>, with `<repo>` in key-token.v1: `my_repo` is `my_5frepo`. In this event it is the push that landed."
             },
             "sha256": {
               "type": "string",
