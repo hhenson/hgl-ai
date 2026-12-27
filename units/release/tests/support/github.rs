@@ -135,6 +135,8 @@ pub struct State<S> {
     pub bypass: bool,
     /// How a workflow ends. `None`: it goes on.
     pub ends: Option<&'static str>,
+    /// A scripted reply in place of the generated workflow runs.
+    pub run_rows: Option<Vec<Value>>,
     /// How often a new workflow is not known yet.
     pub unknown_for: usize,
     /// The files of the workflows that a tag of the App starts.
@@ -236,6 +238,7 @@ impl<S: Store> GitHub<S> {
             rules: vec!["pull_request"],
             bypass: true,
             ends: Some("success"),
+            run_rows: None,
             unknown_for: 0,
             tag_starts: vec!["hgl-ai-proof.yml"],
             ends_of: BTreeMap::new(),
@@ -407,6 +410,9 @@ impl<S: Store> GitHub<S> {
     /// The runs at a commit: those of each tag, and then those that were started.
     fn runs(&self, commit: &str) -> Vec<Value> {
         let state = self.state();
+        if let Some(rows) = &state.run_rows {
+            return rows.clone();
+        }
         let refs = state.store.refs();
         let tags = refs.iter().filter(|(_, at)| *at == commit);
         let tags = tags.filter_map(|(name, _)| name.strip_prefix("refs/tags/"));

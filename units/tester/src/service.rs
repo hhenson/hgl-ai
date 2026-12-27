@@ -312,6 +312,7 @@ impl Unit for Tester {
             lane.figures_check(),
             lane.rustup_check(),
         ];
+        #[cfg(unix)]
         checks.extend(lane.apple_check());
         if self.jobs.serving.lock().unwrap().is_none() {
             checks.push(Check::ok("standby", "no work until the other tester ends"));
@@ -625,12 +626,17 @@ impl Worker {
         let held = self.root_cleanup.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _held = held;
-            let survey = lane.launcher.take_over()?;
-            ensure!(
-                survey.live == 0 && survey.unproven.is_empty(),
-                "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
-                survey.kept.join(" ")
-            );
+            #[cfg(unix)]
+            {
+                let survey = lane.launcher.take_over()?;
+                ensure!(
+                    survey.live == 0 && survey.unproven.is_empty(),
+                    "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
+                    survey.kept.join(" ")
+                );
+            }
+            #[cfg(windows)]
+            lane.launcher.take_over()?;
             lane.prepare_scratch();
             // What a kill left: the commands of those runs have ended.
             lane.clear_scratch(None);
@@ -2025,6 +2031,7 @@ mod tests {
         assert_eq!(run["tests"]["failures"].as_array().unwrap().len(), 20);
     }
 
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn takeover_keeps_tree_claim_and_queued_work_until_cap_is_proven() {
         let examples = Examples::new();

@@ -139,6 +139,19 @@ fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
 }
+#[cfg(windows)]
+fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let mut handover = tokio::signal::windows::ctrl_break()?;
+    Ok(stream::poll_fn(move |cx| {
+        if interrupt.poll_recv(cx).is_ready() || handover.poll_recv(cx).is_ready() {
+            Poll::Ready(Some(()))
+        } else {
+            Poll::Pending
+        }
+    }))
+}
+#[cfg(unix)]
 /// SIGTERM, as from the service manager, and SIGINT. Each one is a stop.
 fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -163,13 +176,16 @@ pub(crate) async fn serve(
     serve_lane(h, cfg, stops, |cfg| Lane::of_service(cfg, program)).await
 }
 /// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
-pub(crate) async fn serve_lane(
+pub async fn serve_lane(
     h: Arc<dyn Hub>,
     cfg: Settings,
     mut stops: impl Stream<Item = ()> + Unpin,
     lane: impl FnOnce(Settings) -> Result<Lane>,
 ) -> Result<Done> {
     let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+    #[cfg(windows)]
+    let _root = hgl_ai_kit::windows::Directory::open(&cfg.root, true)?;
+    #[cfg(unix)]
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;

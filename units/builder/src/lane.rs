@@ -242,7 +242,7 @@ pub(crate) fn omitted(
 }
 
 pub fn digest(input: &[u8]) -> u64 {
-    u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
+    crate::digest(input)
 }
 
 pub(crate) fn task_issue(r: &Value) -> Option<u64> {
@@ -1022,31 +1022,8 @@ impl Lane {
         self.version_at(src, dir, "HEAD")
     }
 
-    /// The last commit of `rev`'s first parents that changed `dir`. For a unit, a commit
-    /// of the kit that only refreshed the unit's lock does not count: its landing builds
-    /// no artifact, so a release would wait for one for good (hgl-ai#2689).
     pub(crate) fn version_at(&self, src: &str, dir: &str, rev: &str) -> Result<String> {
-        let log = ["log", "--first-parent", "-m", "--format=%H"];
-        let last = |of: &[&str]| self.git(src, &[&log[..], &["-1", rev, "--"], of].concat());
-        let version = last(&[dir])?;
-        crate::check_head(&version)?;
-        if !dir.starts_with("units/") {
-            return Ok(version);
-        }
-        let lock = format!("{dir}/Cargo.lock");
-        let own = last(&[dir, &format!(":(exclude){lock}")])?;
-        if own == version || own.is_empty() {
-            return Ok(version);
-        }
-        // The commits since then changed no more of the unit than its lock.
-        let range = format!("{own}..{rev}");
-        let since = |path: &str| self.git(src, &[&log[..], &[&range, "--", path]].concat());
-        let kit = since(crate::unit::KIT)?;
-        let kit: std::collections::HashSet<_> = kit.lines().collect();
-        if let Some(own) = since(&lock)?.lines().find(|commit| !kit.contains(commit)) {
-            return Ok(own.into());
-        }
-        Ok(own)
+        crate::history::version_at(dir, rev, |args| self.git(src, args))
     }
 
     // A Ready result can pre-empt a gate checkout only when the merge
@@ -1361,6 +1338,11 @@ impl Lane {
             ..Default::default()
         };
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
+        if let Some(whole) = &whole {
+            // A repository gate's producer must prove the comparison even when
+            // it had no effect on step selection. Artifact reuse uses the work key above.
+            whole.bind_proof(&mut inputs, meta.base_sha.as_deref(), id);
+        }
         let ready_key = if purpose == "ready"
             && compare::ready_reusable(&recipe, &ws)
             && whole.as_ref().is_none_or(|w| w.compared.is_some())

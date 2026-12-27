@@ -591,6 +591,25 @@ two count for nothing, and all is as before.
   After a cap that ended without its result it stays until then, as a command may still use
   it. Each `root` has a directory of its own in `scratch` and removes nothing else there.
 
+## Windows x64
+
+Use `hgl-ai-tester test serve` with a private tester root and the hub
+settings for its host. Start the replacement from a separate installation.
+Its health shows standby until the current tester drains and releases
+`tester.lock`. Send Ctrl+Break to the old process group to start the drain.
+
+Use trusted packs. Each step runs in its own copy, with prerequisite
+outputs and no checkout. Use `run.windows` for Windows PowerShell and
+`& ./tests/example.exe` for a packed program. The tester rejects reparse
+points in the pack. It assigns the worker to the kit job with the step
+memory limit before launching PowerShell. The job controls resource use
+and process lifetime. Steps run with the tester account's permissions.
+
+If a job loses its supervisor or drain fails, a marker remains under
+`records/jobs`. A replacement refuses takeover before scratch or claim
+cleanup. Verify the old job and all descendants have exited before
+removing its marker and restarting the service.
+
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`

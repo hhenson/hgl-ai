@@ -2015,10 +2015,21 @@ A host that is named again later gets a new key.
 
 Singleton wildcard durables can cause JetStream 10100 even after a stop.
 Doctor checks each staged singleton independently. A persistent worker
-health ask requires both a waiting pull on that route and an active local
-service. Doctor reports remote worker liveness as unverified and skips
-those asks. During a per-host switch it requires the complete reader set
-for both workers before sending asks.
+health ask requires a waiting pull on its route and either an active local
+service or a fresh per-host worker heartbeat on the hub. The heartbeat
+comes from the worker itself, including on a build-only host. During a
+per-host switch doctor requires the complete reader set for both workers
+before sending asks.
+
+For a host that can sleep or go offline, set `intermittent_hosts = ["portable-build"]`
+at the top level of the hub's `install stage` input. Use labels already in
+the hub's `other_hosts`. Stage can take this setting on its own and an empty
+list clears it. The exemption applies to the current registration. Stage
+the list again to exempt a host that has been removed and registered anew.
+An expired heartbeat on a listed host gives an away warning and doctor
+queues no health request. A fresh heartbeat lets doctor check
+health again. Expired heartbeats on required hosts, missing or malformed
+heartbeats, reader errors, and failed health checks still fail.
 A staged singleton pins its credential in the private service file. `prepare`
 and `apply` refuse grants that this file does not fit, before they withdraw a
 grant or retire a reader.

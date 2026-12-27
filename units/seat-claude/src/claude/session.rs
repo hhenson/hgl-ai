@@ -19,17 +19,21 @@
 //! moved into the project directory of the run's cwd. The stand-in of the integration tier
 //! behaves as this module expects.
 
-use std::io::Write as _;
+use std::io::{self, Write as _};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, mkdirat, openat, renameat, unlinkat};
+use rustix::io::Errno;
+use rustix::path::Arg;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{auth, renewal};
 use hgl_ai_kit::adaptor::binding::Binding;
-use hgl_ai_kit::adaptor::login::{binding_dir, forgotten_mark, private_dir};
+use hgl_ai_kit::adaptor::login::{binding_dir, private_dir};
 use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 /// The adaptor's tag of the session a binding's directory keeps.
@@ -152,27 +156,21 @@ pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> 
     Ok(buf)
 }
 
-fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
+fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_file_name(format!(".hgl-tmp-{}", uuid::Uuid::new_v4()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&tmp)?;
+    save_at(CWD, path, &tmp, bytes)
+}
+
+fn save_at(dir: impl AsFd, name: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file = std::fs::File::from(openat(&dir, tmp, flags, Mode::RUSR | Mode::WUSR)?);
     let written = file.write_all(bytes);
     drop(file);
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    let saved = written.and_then(|()| renameat(&dir, tmp, &dir, name).map_err(io::Error::from));
+    if saved.is_err() {
+        let _ = unlinkat(&dir, tmp, AtFlags::empty());
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    saved
 }
 
 fn encode_tag(tag: &Tag) -> std::io::Result<Vec<u8>> {
@@ -203,22 +201,57 @@ fn current(dir: &Path, session: &str) -> Option<Tag> {
     read_tag(dir).filter(|t| t.name == session || t.id == session)
 }
 
-/// The text of a forgotten mark, from a regular file alone. `None`: there is no mark.
-fn read_mark(mark: &Path) -> std::io::Result<Option<String>> {
-    let file = match open_regular(mark, std::fs::OpenOptions::new().read(true)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        file => file?,
-    };
-    std::io::read_to_string(file).map(Some)
+#[cfg(target_os = "linux")]
+const DIRECTORY: OFlags = OFlags::DIRECTORY.union(OFlags::CLOEXEC).union(OFlags::PATH);
+#[cfg(not(target_os = "linux"))]
+const DIRECTORY: OFlags = OFlags::DIRECTORY.union(OFlags::CLOEXEC);
+
+fn open_mark_parent(at: impl AsFd, name: impl Arg + Copy, create: bool) -> io::Result<OwnedFd> {
+    let flags = DIRECTORY | OFlags::NOFOLLOW;
+    match openat(&at, name, flags, Mode::empty()) {
+        Err(Errno::NOENT) if create => {
+            match mkdirat(&at, name, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            openat(&at, name, flags, Mode::empty()).map_err(Into::into)
+        }
+        result => result.map_err(Into::into),
+    }
+}
+
+fn open_mark_dir(login: &Path, create: bool) -> io::Result<OwnedFd> {
+    let login = open_mark_parent(CWD, login, false)?;
+    let sessions = open_mark_parent(&login, "sessions", create)?;
+    open_mark_parent(&sessions, ".forgotten", create)
+}
+
+fn open_mark(dir: &OwnedFd, key: &str, access: OFlags) -> io::Result<std::fs::File> {
+    let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = std::fs::File::from(openat(dir, key, flags, Mode::RUSR | Mode::WUSR)?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("invalid forgotten mark"));
+    }
+    Ok(file)
 }
 
 /// Whether `session` (a name or an id) was forgotten under this binding. A mark that is no
 /// regular file is an error. One that may not be read says nothing: a run's sandbox can
 /// deny it.
 fn forgotten(login: &Path, b: &Binding, session: &str) -> Result<bool, Refusal> {
-    match read_mark(&forgotten_mark(login, b)) {
-        Ok(text) => Ok(text.is_some_and(|t| t.lines().any(|l| l == session))),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+    let text = open_mark_dir(login, false)
+        .and_then(|dir| open_mark(&dir, &b.key(), OFlags::RDONLY))
+        .and_then(io::read_to_string);
+    match text {
+        Ok(text) => Ok(text.lines().any(|l| l == session)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(false)
+        }
         Err(e) => Err(Refusal::io("the forgotten mark", e)),
     }
 }
@@ -419,14 +452,19 @@ pub fn import(
     let held = renewal::Held::lock(login).map_err(|e| Refusal::io("the login's lock", e))?;
     // A new copy is not a forgotten one. This comes first: a mark that cannot be cleared
     // refuses the import with no session changed.
-    let mark = forgotten_mark(login, b);
-    let old = clear_mark(&mark, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let key = b.key();
+    let saved = match open_mark_dir(login, false) {
+        Ok(dir) => clear_mark(&dir, &key, &tag).map(|old| old.map(|old| (dir, old))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+    .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let done = install(login, &held, b, &tag, &text, &encoded_tag);
-    if let Some(old) = old {
+    if let Some((dir, old)) = saved {
         if done.is_ok() {
-            let _ = std::fs::remove_file(&old);
+            let _ = unlinkat(&dir, old.as_str(), AtFlags::empty());
         } else {
-            std::fs::rename(&old, &mark)
+            renameat(&dir, old.as_str(), &dir, key.as_str())
                 .map_err(|e| Refusal::io("putting the forgotten mark back", e))?;
         }
     }
@@ -436,20 +474,26 @@ pub fn import(
 /// Take the lines of `tag`'s session out of the forgotten mark. The result is the mark as
 /// it was, under another name beside it, so that putting it back needs no space on the
 /// disk. `None`: the mark has no such line and is as it was.
-fn clear_mark(mark: &Path, tag: &Tag) -> std::io::Result<Option<PathBuf>> {
-    let of_tag = |l: &str| l == tag.name || l == tag.id;
-    let Some(text) = read_mark(mark)?.filter(|t| t.lines().any(of_tag)) else {
-        return Ok(None);
+fn clear_mark(dir: &OwnedFd, key: &str, tag: &Tag) -> io::Result<Option<String>> {
+    let file = match open_mark(dir, key, OFlags::RDONLY) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
     };
+    let text = io::read_to_string(file)?;
+    let of_tag = |l: &str| l == tag.name || l == tag.id;
+    if !text.lines().any(of_tag) {
+        return Ok(None);
+    }
     let kept: String = text
         .lines()
         .filter(|l| !of_tag(l))
         .map(|l| format!("{l}\n"))
         .collect();
-    let old = mark.with_file_name(format!(".hgl-tmp-{}", uuid::Uuid::new_v4()));
-    std::fs::hard_link(mark, &old)?;
-    if let Err(e) = save(mark, kept.as_bytes()) {
-        let _ = std::fs::remove_file(&old);
+    let old = format!(".hgl-tmp-{}", uuid::Uuid::new_v4());
+    linkat(dir, key, dir, old.as_str(), AtFlags::empty())?;
+    let tmp = format!(".hgl-tmp-{}", uuid::Uuid::new_v4());
+    if let Err(e) = save_at(dir, Path::new(key), Path::new(&tmp), kept.as_bytes()) {
+        let _ = unlinkat(dir, old.as_str(), AtFlags::empty());
         return Err(e);
     }
     Ok(Some(old))
@@ -599,17 +643,26 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> std::io::Resu
 /// are kept until [`expire`] deletes them. `false`: there was nothing to forget. The caller
 /// holds the login's lock ([`renewal::settle`]), as an [`import`] does.
 pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<bool> {
+    let marks = match open_mark_dir(login, false) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let dir = binding_dir(login, b);
     if std::fs::symlink_metadata(&dir).is_err() {
         return Ok(false);
     }
     let tag = read_tag(&dir);
-    let mark = forgotten_mark(login, b);
-    if let Some(parent) = mark.parent() {
-        private_dir(parent)?;
-    }
+    let marks = match marks {
+        Some(dir) => dir,
+        None => open_mark_dir(login, true)?,
+    };
     if let Some(tag) = &tag {
-        let mut f = open_regular(&mark, std::fs::OpenOptions::new().create(true).append(true))?;
+        let mut f = open_mark(
+            &marks,
+            &b.key(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND,
+        )?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
     keep(login, b, &dir, now)?;
@@ -621,6 +674,7 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<
 mod tests {
     use super::*;
     use hgl_ai_kit::adaptor::binding::session_name;
+    use hgl_ai_kit::adaptor::login::forgotten_mark;
 
     fn binding(n: u64) -> Binding {
         Binding::from_value(&json!({
@@ -930,6 +984,42 @@ mod tests {
         assert!(forgotten(login, &one, &session_name(m, "impl-demo#12")).unwrap());
     }
 
+    fn forgotten_fixture(login: &Path, one: &Binding) -> (PathBuf, Vec<u8>) {
+        let dir = prepare(login, one).unwrap();
+        session(&dir, "/w/src", "id-1", "m");
+        let bundle = std::fs::read(find(&dir, "id-1").unwrap()).unwrap();
+        private_dir(forgotten_mark(login, one).parent().unwrap()).unwrap();
+        (dir, bundle)
+    }
+
+    fn assert_forgotten_refused(
+        login: &Path,
+        one: &Binding,
+        target: &Binding,
+        dir: &Path,
+        bundle: &[u8],
+        what: &str,
+    ) {
+        let target_dir = binding_dir(login, target);
+        let target_existed = target_dir.exists();
+        let no_code = |e: Refusal| {
+            assert_eq!(e.code, None, "{what}");
+            assert!(e.error.starts_with("the forgotten mark:"), "{what}: {e:?}");
+        };
+        let out = login.join("bundle");
+        no_code(resume(login, one, dir, "old", Path::new("/w/src")).unwrap_err());
+        no_code(export(login, one, "old", &out).unwrap_err());
+        no_code(import(login, target, bundle, Level::Full, "m", "1", "m").unwrap_err());
+        assert!(forget(login, one, at(0)).is_err(), "{what}");
+        assert!(!out.exists(), "{what}");
+        assert_eq!(target_dir.exists(), target_existed, "{what}");
+        assert_eq!(
+            std::fs::read(find(dir, "id-1").unwrap()).unwrap(),
+            bundle,
+            "{what}"
+        );
+    }
+
     /// hgl-ai#6108: what is no regular file in place of the forgotten mark is refused by
     /// every command that uses the mark, at once and with nothing changed.
     #[test]
@@ -939,23 +1029,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let login = d.path();
         let (one, new) = (binding(1), binding(2));
-        let dir = prepare(login, &one).unwrap();
-        session(&dir, "/w/src", "id-1", "m");
-        let bundle = std::fs::read(find(&dir, "id-1").unwrap()).unwrap();
-        let refused = |what: &str| {
-            let no_code = |e: Refusal| {
-                assert_eq!(e.code, None, "{what}");
-                assert!(e.error.starts_with("the forgotten mark:"), "{what}: {e:?}");
-            };
-            no_code(resume(login, &one, &dir, "old", Path::new("/w/src")).unwrap_err());
-            no_code(export(login, &one, "old", &login.join("bundle")).unwrap_err());
-            no_code(import(login, &new, &bundle, Level::Full, "m", "1", "m").unwrap_err());
-            assert!(!binding_dir(login, &new).exists(), "{what}");
-            assert!(forget(login, &one, at(0)).is_err(), "{what}");
-            assert!(find(&dir, "id-1").is_some(), "{what}");
-        };
+        let (dir, bundle) = forgotten_fixture(login, &one);
+        let refused = |what| assert_forgotten_refused(login, &one, &new, &dir, &bundle, what);
         let marks = [forgotten_mark(login, &one), forgotten_mark(login, &new)];
-        private_dir(marks[0].parent().unwrap()).unwrap();
         let clear = || marks.iter().for_each(|m| std::fs::remove_file(m).unwrap());
 
         let other = login.join("other");
@@ -979,6 +1055,54 @@ mod tests {
             .open(&marks[0])
             .unwrap();
         refused("a FIFO with a reader");
+    }
+
+    #[test]
+    fn a_symlink_in_the_forgotten_mark_parents_is_refused() {
+        for parent in ["sessions", "sessions/.forgotten"] {
+            let d = tempfile::tempdir().unwrap();
+            let login = d.path();
+            let one = binding(1);
+            let (dir, bundle) = forgotten_fixture(login, &one);
+            let mark = forgotten_mark(login, &one);
+            std::fs::write(&mark, "old\nid-1\n").unwrap();
+
+            let parent = login.join(parent);
+            let outside = login.join("outside");
+            std::fs::rename(&parent, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &parent).unwrap();
+
+            assert_forgotten_refused(login, &one, &one, &dir, &bundle, "a linked parent");
+
+            let outside_mark = outside.join(mark.strip_prefix(&parent).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(outside_mark).unwrap(),
+                "old\nid-1\n"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_can_continue_when_the_forgotten_mark_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let dir = prepare(login, &one).unwrap();
+        let mark = forgotten_mark(login, &one);
+        private_dir(mark.parent().unwrap()).unwrap();
+        std::fs::write(&mark, "id-1\n").unwrap();
+        std::fs::set_permissions(&mark, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_eq!(
+            resume(login, &one, &dir, "id-1", Path::new("/w/src")).unwrap(),
+            "id-1"
+        );
     }
 
     /// Review of hgl-ai#6115: what is no regular file in place of the login's lock refuses an
@@ -1096,6 +1220,22 @@ mod tests {
         let e = import(login, &one, bundle, Level::Replay, "m-a", "1", "m-b").unwrap_err();
         assert_eq!(e.code, Some("bad-bundle"));
         assert!(!binding_dir(login, &one).exists());
+    }
+
+    #[test]
+    fn save_replaces_a_file_in_a_write_search_only_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let path = dir.join(TAG);
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let saved = save(&path, b"new");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        saved.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
     }
 
     #[test]

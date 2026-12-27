@@ -1467,18 +1467,20 @@ on = ["main", "release"]
         );
         text.push(b' ');
         std::fs::write(&path, &text).unwrap();
-        let args = ["recipe".to_owned(), path.display().to_string()];
         let error = read(&path).unwrap_err().to_string();
         assert_eq!(error, "recipe: longer than 1048576 bytes");
-        // The command reads by the same rule, even from a source without an end.
-        for endless in [args[1].as_str(), "/dev/zero"] {
+        let check_command = |source: &std::path::Path| {
             let ctx = hgl_ai_kit::command::Ctx {
-                args: vec![args[0].clone(), endless.into()],
+                args: vec!["recipe".into(), source.display().to_string()],
                 ..Default::default()
             };
             let told = hgl_ai_kit::command::Command::run(&crate::cli::Test, &ctx);
             assert_eq!(told.unwrap_err().to_string(), error);
-        }
+        };
+        check_command(&path);
+        // Also exercise a source without an end on Unix.
+        #[cfg(unix)]
+        check_command(std::path::Path::new("/dev/zero"));
         std::fs::write(&path, b"repo='\xff'").unwrap();
         let error = read(&path).unwrap_err().to_string();
         assert_eq!(error, "recipe: not UTF-8");

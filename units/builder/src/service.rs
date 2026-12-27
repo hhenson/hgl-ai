@@ -35,13 +35,14 @@ mod inventory;
 mod landing;
 pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
+pub(crate) use crate::waits::follow_waits;
 #[cfg(test)]
 pub(crate) use owner::replace;
-pub(crate) use owner::{follow_waits, restore_waits, waits_doc};
+pub(crate) use owner::{restore_waits, waits_doc};
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
 mod queue;
-mod replies;
+pub(crate) mod replies;
 pub(crate) mod resources;
 mod routing;
 pub(crate) use routing::check_identity;
@@ -50,6 +51,8 @@ pub(crate) mod standby;
 pub(crate) use stalls::note_written;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::faulty::{Fault, Faulty};
 type Bus = Arc<dyn Hub>;
 pub(crate) const PREFIX: &str = "doc.builder.build.";
 /// What a record says of the plan of a whole repository (hgl-ai#3548).
@@ -368,7 +371,10 @@ impl Unit for Builder {
                     .until
                     .is_some_and(|until| until <= ctx.hub.clock().now())
                 {
-                    self.jobs.late_piece(&ctx.hub, m).await
+                    match self.jobs.check_identity(ctx.hub.as_ref()) {
+                        Ok(()) => self.jobs.journal().late_piece(&ctx.hub, m).await,
+                        Err(e) => Err(e),
+                    }
                 } else {
                     self.jobs.request(ctx.hub.clone(), m).await
                 };
@@ -380,7 +386,7 @@ impl Unit for Builder {
             } else {
                 reply
             };
-        match self.jobs.answer_piece(&ctx.hub, m, reply).await {
+        match self.jobs.journal().answer_piece(&ctx.hub, m, reply).await {
             Err(HubError::Unreachable { .. }) if m.env.kind == "req.builder.artifact" => Ok(false),
             result => result.map(|()| true),
         }
@@ -692,7 +698,12 @@ impl Worker {
     }
     // Only reuse successful stronger checks across purposes. A failed
     // change check must never stand in for an artifact build on main.
-    async fn successful_work(&self, h: &dyn Hub, proof: &Value) -> Result<Option<Summary>> {
+    async fn successful_work(
+        &self,
+        h: &dyn Hub,
+        proof: &Value,
+        compared: Option<&str>,
+    ) -> Result<Option<Summary>> {
         let leader = get(h, work(proof)).await?.value;
         // A Ready pass saved before #6137 can point to an iterate build.
         if leader["status"] != "pass"
@@ -701,6 +712,11 @@ impl Worker {
             || !leader["replaced"].is_null()
             || leader["removed"] == true
             || !leader["without"].is_null()
+            || compared.is_some_and(|base| {
+                proof["compared"] != base
+                    || leader["compared"] != base
+                    || (leader["purpose"] != "ready" && leader["base_sha"] != base)
+            })
             || !self
                 .lane
                 .cfg
@@ -728,19 +744,21 @@ impl Worker {
         let landed = self.landed_checks(rows.clone());
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
         let checks = tokio::task::spawn_blocking(move || lane.checks_choice(&repo, &landed));
-        let Some(k) = self.lane.ready_key(b, field(r, "base")?, &checks.await??) else {
+        let base = field(r, "base")?;
+        let Some(k) = self.lane.ready_key(b, base, &checks.await??) else {
             return Ok(None);
         };
+        let compared = (b["unit"] == crate::unit::REPOSITORY).then_some(base);
         for proof in rows.rev() {
             if proof["purpose"] == "ready"
                 && proof["ready_key"] == k
                 && proof["status"] == "pass"
                 && (b["recipe_rev"].is_null() || b["recipe_rev"] == proof["recipe_rev"])
-                && let Some(leader) = self.successful_work(h, proof).await?
+                && let Some(leader) = self.successful_work(h, proof, compared).await?
             {
                 let own: Summary = serde_json::from_value(r.clone())?;
                 let mut answer = admit::answer(own, &leader, ReuseKind::Pass, h.clock().now());
-                answer.base_sha = Some(field(r, "base")?.into());
+                answer.base_sha = Some(base.into());
                 return Ok(Some((answer, proof.clone())));
             }
         }
@@ -763,7 +781,7 @@ impl Worker {
             if gate["purpose"] == "gate"
                 && gate["status"] == "pass"
                 && gate["work_key"] == r["work_key"]
-                && let Some(leader) = self.successful_work(h, gate).await?
+                && let Some(leader) = self.successful_work(h, gate, None).await?
             {
                 return Ok(Some(leader));
             }
@@ -1507,7 +1525,7 @@ impl Worker {
         if let Some(reason) = stop.as_deref().or(why) {
             let r = &mut d.value;
             r["status"] = "not-run".into();
-            r["reason"] = crate::redact::single_line(reason, 240).into();
+            r["reason"] = crate::build::not_run_reason(reason).into();
             r["ended_at"] = utc_stamp(h.clock().now()).into();
             if stop.is_some() || matches!(reason, "ended" | "builder restarted") {
                 r["not_run_cause"] = "ended".into();
@@ -1757,7 +1775,7 @@ fn not_run(h: &dyn Hub, r: &mut Value, reason: &str, cause: Option<&str>) {
     if let Some(cause) = cause {
         r["not_run_cause"] = cause.into();
     }
-    r["reason"] = crate::redact::single_line(reason, 240).into();
+    r["reason"] = crate::build::not_run_reason(reason).into();
     r["ended_at"] = utc_stamp(h.clock().now()).into();
 }
 
@@ -2319,7 +2337,7 @@ impl Worker {
             "req.builder.log" | "req.builder.artifact" => {
                 self.owner_here(h.as_ref(), m).await?;
                 if m.env.kind == "req.builder.artifact"
-                    && let Some(reply) = self.piece_asked(&h, m).await?
+                    && let Some(reply) = self.journal().piece_asked(&h, m).await?
                 {
                     return Ok(reply);
                 }

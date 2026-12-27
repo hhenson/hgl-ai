@@ -55,7 +55,7 @@ pub fn read_retained(
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Option<Result<Vec<u8>, String>> {
-    let dir = open_file(&open_dir(root).ok()?, run).ok()?;
+    let dir = below(&open_dir(root).ok()?, run).ok()?;
     read_saved(&dir, id, host, step, bytes)
 }
 
@@ -77,7 +77,7 @@ pub fn saved_redacted(
     let parent = run.parent().context("no log parent")?;
     let root = open_dir(parent).map_err(|e| error(e.to_string()))?;
     let relative = dir.strip_prefix(parent)?;
-    let dir = open_file(&root, relative).map_err(|e| error(e.to_string()))?;
+    let dir = below(&root, relative).map_err(|e| error(e.to_string()))?;
     // A range that no log can have is told, whatever is left of the log.
     let gone = |why| match byte_range(bytes, 0) {
         Err(e) => error(e),
@@ -110,7 +110,7 @@ pub fn saved_redacted(
 pub(crate) struct Gone(String);
 
 /// Whether a file that [`read_status`] needs is not there.
-fn status_gone(dir: &std::fs::File) -> bool {
+fn status_gone(dir: &LogDir) -> bool {
     let absent = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
     match open_file(dir, Path::new(crate::store::STATUS_FILE)) {
         Err(e) => absent(e),
@@ -170,7 +170,7 @@ impl NoStep {
 }
 
 fn read_saved(
-    dir: &std::fs::File,
+    dir: &LogDir,
     id: &str,
     host: &str,
     step: Option<&str>,
@@ -184,7 +184,7 @@ fn read_saved(
 }
 
 fn read_in(
-    dir: &std::fs::File,
+    dir: &LogDir,
     summary: &Summary,
     step: Option<&str>,
     bytes: Option<&str>,
@@ -405,7 +405,7 @@ fn optional_file(file: io::Result<std::fs::File>) -> io::Result<Option<std::fs::
     }
 }
 
-fn read_index(dir: &std::fs::File, requested: Option<&str>) -> io::Result<Option<Summary>> {
+fn read_index(dir: &LogDir, requested: Option<&str>) -> io::Result<Option<Summary>> {
     let Some(file) = optional_file(open_file(dir, Path::new(crate::store::LOG_INDEX)))? else {
         return Ok(None);
     };
@@ -454,7 +454,7 @@ fn read_index(dir: &std::fs::File, requested: Option<&str>) -> io::Result<Option
     Ok(Some(summary))
 }
 
-fn read_status(dir: &std::fs::File, requested: Option<&str>) -> io::Result<Option<Summary>> {
+fn read_status(dir: &LogDir, requested: Option<&str>) -> io::Result<Option<Summary>> {
     let Some(file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))? else {
         return Ok(None);
     };
@@ -473,6 +473,40 @@ fn read_status(dir: &std::fs::File, requested: Option<&str>) -> io::Result<Optio
     Ok(serde_json::from_slice(&data).ok())
 }
 
+#[cfg(unix)]
+type LogDir = std::fs::File;
+#[cfg(windows)]
+type LogDir = hgl_ai_kit::windows::Directory;
+
+#[cfg(windows)]
+fn open_dir(dir: &Path) -> io::Result<LogDir> {
+    LogDir::open(dir, false)
+}
+
+#[cfg(windows)]
+fn below(dir: &LogDir, path: &Path) -> io::Result<LogDir> {
+    hgl_ai_kit::windows::validate(path)?;
+    if !path.is_relative() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    open_dir(&dir.path().join(path))
+}
+
+#[cfg(windows)]
+fn open_file(dir: &LogDir, path: &Path) -> io::Result<std::fs::File> {
+    let invalid = || io::Error::other("invalid log path");
+    let parent = below(dir, path.parent().ok_or_else(invalid)?)?;
+    parent.snapshot(
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(invalid)?,
+    )
+}
+
+#[cfg(unix)]
+use open_file as below;
+
+#[cfg(unix)]
 fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -483,7 +517,8 @@ fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
 
 // Resolve each component under a held directory descriptor; never follow a symlink,
 // even if a build replaces one while a request is being served.
-fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
+#[cfg(unix)]
+fn open_file(dir: &LogDir, path: &Path) -> std::io::Result<std::fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -591,11 +626,14 @@ mod tests {
         );
         assert!(!ask(&task, "artifacts/other/report").is::<NoStep>());
         // The same run, id and host, behind a link in place of the task's directory.
-        let link = base.path().join("link");
-        std::os::unix::fs::symlink(&task, &link).unwrap();
-        let refused = ask(&link, "other");
-        assert!(!refused.is::<NoStep>(), "{refused}");
-        assert!(!refused.to_string().contains("suite"), "{refused}");
+        #[cfg(unix)]
+        {
+            let link = base.path().join("link");
+            std::os::unix::fs::symlink(&task, &link).unwrap();
+            let refused = ask(&link, "other");
+            assert!(!refused.is::<NoStep>(), "{refused}");
+            assert!(!refused.to_string().contains("suite"), "{refused}");
+        }
     }
 
     #[test]
@@ -762,6 +800,7 @@ mod tests {
     }
 
     /// hgl-ai#611: a build the fetch stopped has no step; its error names the fetch log.
+    #[cfg(unix)]
     #[test]
     fn status_must_be_a_bounded_regular_file_without_symlinks() {
         let dir = tempfile::tempdir().unwrap();
