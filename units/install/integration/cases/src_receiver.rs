@@ -209,6 +209,23 @@ done
         run(&forge.request).await.unwrap();
         assert_eq!(forge.files(), installed);
 
+        // Nor where nobody may push. The forge writes such a list in each of these ways.
+        let pushers = |list: &str| {
+            let query = format!(
+                "update protected_branch set whitelist_user_i_ds = {list} where repo_id = 12"
+            );
+            database(&forge.request.database, &query);
+        };
+        for list in ["'[]'", "null", "'null'"] {
+            pushers(list);
+            run(&forge.request).await.unwrap();
+            assert_eq!(forge.files(), installed, "{list}");
+        }
+        pushers("'x'");
+        let why = forge.refused(|_| {}).await;
+        assert!(why.contains("names no users who may push main"), "{why}");
+        pushers("'null'");
+
         // hgl-ai#2674: only what this set-up has put there guards the mark.
         let own = forge.hook("pre-receive");
         let before = own.metadata().unwrap().permissions();
@@ -225,6 +242,7 @@ done
         guards(&forge.request).unwrap();
         let said = crate::MESSAGES.take().unwrap();
         assert_eq!(said, ["0123456789abcdef0123456789abcdef"; 2]);
+        pushers("'[2]'");
         let text = fs::read_to_string(&own).unwrap();
         for other in [
             // It names the directory, and runs nothing of it.

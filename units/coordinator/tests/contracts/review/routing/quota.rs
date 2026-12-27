@@ -513,6 +513,7 @@ async fn a_refused_bind_leaves_the_implementor_listed_for_the_reset() {
         let mut parks = decisions(&p, "park");
         parks.retain(|m| reason(m) == "bind refused: tree in use");
         assert_eq!((parks.len(), waiting(&ctx).await), (1, 1), "{cut:?}");
+        assert_eq!(parks[0].body["rule"], "queue-assign");
 
         read_again(&p, &ctx, "claude-a").await;
         let reset = resets(&p, &ctx).await;

@@ -399,18 +399,20 @@ impl Request {
                     self.main()
                 );
             }
+            // The forge writes an empty list as `null`, or not at all.
             let allowed = one(ask(&format!(
-                "select whitelist_user_i_ds from protected_branch where repo_id = {id} \
+                "select coalesce(whitelist_user_i_ds, 'null') from protected_branch where repo_id = {id} \
                      and branch_name = '{}' and can_push = 1 and enable_whitelist = 1",
                 self.main()
             ))?)
-            .and_then(|r| serde_json::from_str::<Vec<u64>>(r.first()?).ok())
+            .and_then(|r| serde_json::from_str::<Option<Vec<u64>>>(r.first()?).ok())
             .with_context(|| {
                 format!(
                     "the forge names no users who may push {} of {name}",
                     self.main()
                 )
             })?;
+            let allowed = allowed.unwrap_or_default();
             repositories.push(Repository {
                 name: name.clone(),
                 id,

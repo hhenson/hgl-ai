@@ -13,7 +13,7 @@ use crate::{
     doctor, linux, pair, reader,
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Check, EventStep, Hub, Level, Place, key_token};
+use hgl_ai_kit::{Check, EventStep, Hub, Level, Place, hub::is_head, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -1147,10 +1147,15 @@ async fn recorded(
         let step = step?;
         match &step {
             EventStep::Event(m) => {
-                let about = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
-                if about == Some(name) {
+                let about = m.env.about.as_ref();
+                let about = about.filter(|a| a.repo.as_deref() == Some(name));
+                if let Some(about) = about {
+                    // The schema of the body leaves the envelope to its reader.
+                    let head = about.head.as_deref();
                     let good = m.env.sender == "lander"
                         && m.env.v == 1
+                        && about.pr.is_some_and(|pr| pr > 0)
+                        && head.is_some_and(|h| is_head(h) && h.bytes().any(|b| b != b'0'))
                         && reader::accepts("evt.lander.landed.v1", &m.body);
                     // Each landing of a train names the train's `main`. Until its last one
                     // is there, some of them are not stated.

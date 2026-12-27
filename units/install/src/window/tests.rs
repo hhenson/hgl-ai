@@ -648,6 +648,16 @@ fn a_queue_that_breaks_its_contract_is_not_an_empty_one() {
     assert_eq!(key_token("hgl_std").unwrap(), "hgl_5fstd");
 }
 
+/// What a landing is about, as the lander names it.
+fn about(repo: &str) -> About {
+    About {
+        repo: Some(repo.into()),
+        pr: Some(1),
+        head: Some("d".repeat(40)),
+        ..About::default()
+    }
+}
+
 #[tokio::test]
 async fn only_a_whole_read_says_which_landing_is_the_newest() {
     let (memory, _) = MemoryHub::scripted();
@@ -658,10 +668,7 @@ async fn only_a_whole_read_says_which_landing_is_the_newest() {
             "merge": {"merge_commit": sha(main), "resulting_main": sha(main)},
             "units": [], "mark": "followed",
         });
-        Draft::new(LANDED, body).about(About {
-            repo: Some(repo.into()),
-            ..About::default()
-        })
+        Draft::new(LANDED, body).about(about(repo))
     };
     let from = async |after: &Checkpoint| {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
@@ -687,6 +694,29 @@ async fn only_a_whole_read_says_which_landing_is_the_newest() {
     assert_eq!(read().await.stated, None);
     hub.publish(landed("one", 'e')).await.unwrap();
     assert_eq!(read().await.stated, Some(sha('e')));
+    // So does one that names no pull request, or no commit as its head.
+    let whole = about("one");
+    for part in [
+        About {
+            pr: None,
+            ..whole.clone()
+        },
+        About {
+            head: None,
+            ..whole.clone()
+        },
+        About {
+            head: Some(sha('0')),
+            ..whole.clone()
+        },
+    ] {
+        let mut bad = landed("one", 'd');
+        bad.about = Some(part.clone());
+        hub.publish(bad).await.unwrap();
+        assert_eq!(read().await.stated, None, "{part:?}");
+        hub.publish(landed("one", 'e')).await.unwrap();
+        assert_eq!(read().await.stated, Some(sha('e')));
+    }
     // What cannot be read could be a newer one, and so could what is gone.
     let place = memory.inject(LANDED, b"no envelope".to_vec());
     assert_eq!(read().await.stated, None);
@@ -940,10 +970,7 @@ async fn what_was_read_of_another_stream_counts_no_more() {
             "merge": {"merge_commit": sha, "resulting_main": sha},
             "units": [], "mark": "followed",
         });
-        Draft::new(LANDED, body).about(About {
-            repo: Some(repo.into()),
-            ..About::default()
-        })
+        Draft::new(LANDED, body).about(about(repo))
     };
     hub.publish(landed("one")).await.unwrap();
     let none = Checkpoint::default();
@@ -1185,10 +1212,7 @@ async fn a_train_is_stated_only_with_its_last_landing() {
         let body = event["body"].clone();
         let main = body["merge"]["resulting_main"].as_str().map(str::to_owned);
         assert!(main.is_some() && reader::accepts("evt.lander.landed.v1", &body));
-        let draft = Draft::new(LANDED, body).about(About {
-            repo: Some("one".into()),
-            ..About::default()
-        });
+        let draft = Draft::new(LANDED, body).about(about("one"));
         hub.publish(draft).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
         read = statements(&hub, "one", &read, deadline).await.unwrap().read;

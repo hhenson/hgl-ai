@@ -1466,12 +1466,8 @@ impl Lander {
             let hub = self.hub.as_ref();
             // A switch can interrupt either roster write. Drain under
             // lease, without asking the receiver or moving any ref.
-            let drain = if Journal::needs_drain(hub, &lane.repo).await? {
-                let j = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-                self.drain_train(j, &lane.repo).await
-            } else {
-                Ok(false)
-            };
+            // Its error waits, as the merges of the other lander do not.
+            let drain = self.drain_followed(&mut slot, &lane.repo, &s.figures).await;
             if slot.journal.is_some() {
                 self.let_go(&lane.repo, &mut slot).await;
             }

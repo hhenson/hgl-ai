@@ -274,22 +274,92 @@ async fn damaged_roster_does_not_stop_single_landings() -> Result<()> {
 
 #[tokio::test]
 async fn following_after_restart_releases_only_after_the_gate_finishes() -> Result<()> {
+    let losses = [Loss::Mark, Loss::MarkDamaged, Loss::AllButSent];
+    for loss in std::iter::once(None).chain(losses.map(Some)) {
+        let (run, _) = repository(&["src/a"], 1).await?;
+        enable(&run, 16, 4)?;
+        idle(&run).await;
+        let tip = saved_tip(&run).await?;
+        let mut unread = None;
+        if let Some(loss) = loss {
+            let lose = |raw: &mut Value| lose_place(raw, loss);
+            let (_, old) = super::super::super::queue_renew::edit(&run.fleet, lose).await?;
+            // Without the mark alone it still reads.
+            unread = (loss != Loss::Mark).then_some(old);
+        }
+        super::super::super::follow::settings(&run.fleet, "followed=true")?;
+        let run = run.restarted().await?;
+        let hub = run.fleet.hub("lander");
+        idle(&run).await;
+        assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
+        assert_eq!(saved_tip(&run).await?, tip);
+        if let Some(old) = unread {
+            super::super::super::unread::rebuilt(&run.fleet, KEY, &old).await?;
+        }
+        pass_tip(&run, &tip).await?;
+        idle(&run).await;
+        let doc = hub.doc_get(KEY).await?.unwrap().value;
+        for key in ["train_place", "train_gate", "train_sent"] {
+            assert!(doc.get(key).is_none(), "{key}");
+        }
+        assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
+        assert_eq!(run.fleet.asks().await?.as_array().unwrap().len(), 1);
+        assert!(attempts(&run.fleet.rig.primary).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_renewed_queue_keeps_the_place_of_a_gate_left_in_the_saved_send() -> Result<()> {
+    use super::super::super::queue_renew::{done, edit, renewal};
     let (run, _) = repository(&["src/a"], 1).await?;
     enable(&run, 16, 4)?;
     idle(&run).await;
     let tip = saved_tip(&run).await?;
-    super::super::super::follow::settings(&run.fleet, "followed=true")?;
+    let (at, _) = edit(&run.fleet, |raw| lose_place(raw, Loss::AllButSent)).await?;
+    enable(&run, 0, 4)?;
     let run = run.restarted().await?;
+    done(renewal(&run.fleet, at).await?);
     let hub = run.fleet.hub("lander");
+    let doc = hub.doc_get(KEY).await?.unwrap().value;
+    assert_eq!(doc["train_place"], true);
     idle(&run).await;
     assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
     pass_tip(&run, &tip).await?;
-    idle(&run).await;
-    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
-    assert_eq!(run.fleet.asks().await?.as_array().unwrap().len(), 1);
-    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    run.until(|h| {
+        h.writes()
+            .iter()
+            .any(|w| w.name == ROSTER && w.value == json!([]))
+    })
+    .await?;
+    assert!(hub.doc_get(KEY).await?.unwrap().value["train_gate"].is_null());
     run.running.stop().await?;
     Ok(())
+}
+
+/// What the journal lost of its reservation.
+#[derive(Clone, Copy, PartialEq)]
+enum Loss {
+    Mark,
+    MarkDamaged,
+    /// All of the train but the saved send.
+    AllButSent,
+}
+
+fn lose_place(raw: &mut Value, loss: Loss) {
+    let raw = raw.as_object_mut().unwrap();
+    assert_eq!(raw.remove("train_place"), Some(json!(true)));
+    match loss {
+        Loss::Mark => {}
+        Loss::MarkDamaged => _ = raw.insert("train_place".into(), json!("damaged")),
+        Loss::AllButSent => {
+            for key in ["train_gate", "train_jobs", "train_answers"] {
+                raw.remove(key);
+            }
+            assert!(raw["train_sent"]["train_gate"].is_object());
+        }
+    }
 }
 
 #[tokio::test]

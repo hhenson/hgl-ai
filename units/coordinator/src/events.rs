@@ -992,6 +992,15 @@ impl Step {
         self.replay.unwrap_or(self.trigger)
     }
 
+    fn scoped_key(trigger: u64, scope: &str) -> String {
+        format!("{trigger}-{scope}")
+    }
+
+    pub fn offer_id(trigger: u64, task: &Task) -> String {
+        let key = Self::scoped_key(trigger, &crate::review::scope(task));
+        format!("route-{key}")
+    }
+
     fn key(&self) -> String {
         if let Some(asked) = &self.asked {
             return asked.key();
@@ -1000,7 +1009,7 @@ impl Step {
             return resent.key(&self.worker.task);
         }
         match &self.scope {
-            Some(scope) => format!("{}-{scope}", self.trigger),
+            Some(scope) => Self::scoped_key(self.trigger, scope),
             None => self.trigger.to_string(),
         }
     }
@@ -1036,7 +1045,10 @@ impl Step {
             Err(why) => {
                 event["action"] = json!("park");
                 event["reason"] = json!(why.why);
-                if let Some(word) = why.word() {
+                if why.word() == Some(crate::For::Pause) {
+                    event["for"] = json!("hold");
+                    event["paused"] = json!(true);
+                } else if let Some(word) = why.word() {
                     event["for"] = json!(word);
                 }
             }
