@@ -322,7 +322,14 @@ run = 'true'
             fail: Some(":(top,glob)releases"),
             ..change(&["src/a", "src/b"])
         };
-        let w = plan(&exec, &ws(), "x86_64", (&files[0], &files[1]), base(), false);
+        let w = plan(
+            &exec,
+            &ws(),
+            "x86_64",
+            (&files[0], &files[1]),
+            base(),
+            false,
+        );
         assert_eq!(w.compared, None);
         assert_eq!(runs(&w), ["compile", "full", "quick"]);
         let publish = &w.test_plan[2];
