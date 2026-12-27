@@ -1765,7 +1765,14 @@ impl Handling<'_> {
         s: &mut Snapshot,
     ) -> Result<Result<crate::Recommendation, Refusal>> {
         let rules = rules(hub).await?;
-        self.reading.restore(hub, &worker.task, s).await?;
+        self.reading
+            .restore(
+                hub,
+                &worker.task,
+                s,
+                Some((&rules, &self.landing, self.tuning.get())),
+            )
+            .await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
         s.waiting_offers = waiting;
