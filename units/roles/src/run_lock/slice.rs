@@ -13,6 +13,7 @@ use std::{
 
 #[derive(serde::Deserialize)]
 struct Record {
+    slice: String,
     cgroup: String,
     boot_id: String,
 }
@@ -32,7 +33,8 @@ pub(super) fn populated(record: &Path, root: &Path, run: &str) -> Result<Option<
     };
     ensure!(file.metadata()?.is_file(), "the slice record is no file");
     let mut text = String::new();
-    file.take(64 << 10).read_to_string(&mut text)?;
+    let bytes = file.take(64 << 10).read_to_string(&mut text)?;
+    ensure!(bytes < 64 << 10, "the slice record is too long");
     if text.is_empty() {
         return Ok(None); // As the launch left it: cap started no command.
     }
@@ -42,10 +44,11 @@ pub(super) fn populated(record: &Path, root: &Path, run: &str) -> Result<Option<
     }
     // Everything in it can be killed, so it is the slice of one cap and nothing wider.
     let group = Path::new(&record.cgroup);
-    let name = group.file_name().and_then(|name| name.to_str());
-    let level = name.and_then(|name| name.strip_suffix(".slice")?.rsplit('-').next());
+    let level = record.slice.strip_suffix(".slice");
+    let level = level.and_then(|name| name.rsplit('-').next());
     ensure!(
         level.is_some_and(|level| level.starts_with("hgl_ai_cap_"))
+            && group.file_name().is_some_and(|name| *name == *record.slice)
             && !group.components().any(|part| part == Component::ParentDir),
         "the slice record names no slice of a cap"
     );
@@ -78,9 +81,7 @@ pub(super) fn term(group: &Path) {
         let _ = pidfd_send_signal(process, Signal::TERM);
     }
     for below in fs::read_dir(group).into_iter().flatten().flatten() {
-        if below.file_type().is_ok_and(|kind| kind.is_dir()) {
-            term(&below.path());
-        }
+        term(&below.path()); // Nothing is found below a file.
     }
 }
 
@@ -114,14 +115,13 @@ mod tests {
         assert_eq!(held(), Some(false), "no process has the ID");
         fs::write(&record, "").unwrap();
         assert_eq!(held(), Some(false), "no command was started");
-        let write = |cgroup: &str, boot_id: &str| {
-            let text = serde_json::json!({"cgroup":cgroup,"boot_id":boot_id});
-            fs::write(&record, text.to_string()).unwrap();
-        };
-        let (path, boot) = ("/app.slice/app-hgl_ai_cap_1_0_2.slice", boot().unwrap());
-        write(path, "another");
+        let (name, boot) = ("app-hgl_ai_cap_1_0_2.slice", boot().unwrap());
+        let path = format!("/app.slice/{name}");
+        let good = serde_json::json!({"slice":name,"cgroup":path,"boot_id":boot}).to_string();
+        let write = |from: &str, to: &str| fs::write(&record, good.replace(from, to)).unwrap();
+        write(&boot, "another");
         assert_eq!(held(), Some(false), "no group outlives its boot");
-        write(path, &boot);
+        write("", "");
         assert_eq!(held(), None, "no control groups are mounted");
         let events = root.join(&path[1..]).join("cgroup.events");
         fs::create_dir(&root).unwrap();
@@ -130,13 +130,20 @@ mod tests {
         fs::create_dir_all(&events).unwrap();
         assert_eq!(held(), None, "it cannot be read");
         fs::remove_dir(&events).unwrap();
-        for (text, expected) in [("1", Some(true)), ("0", Some(false)), ("", None)] {
+        for (text, expected) in [("1", Some(true)), ("", None), ("0", Some(false))] {
             fs::write(&events, format!("populated {text}\nfrozen 0\n")).unwrap();
             assert_eq!(held(), expected, "{text}");
         }
-        for cgroup in ["/app.slice", &path[1..], "/../hgl_ai_cap_1.slice"] {
-            write(cgroup, &boot);
-            assert_eq!(held(), None, "{cgroup}");
+        for (from, to) in [
+            (name, "app.slice"),
+            (r#""slice":"app"#, r#""slice":"other"#),
+            (r#""slice":"#, r#""no":"#),
+            (r#""/app"#, r#""app"#),
+            ("/app.slice", "/.."),
+            ("}", &format!("}}{}", " ".repeat(64 << 10))),
+        ] {
+            write(from, to);
+            assert_eq!(held(), None, "{from}");
         }
         fs::remove_file(&record).unwrap();
         std::os::unix::fs::symlink("none", &record).unwrap();

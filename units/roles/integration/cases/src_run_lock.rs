@@ -341,6 +341,11 @@ mod tests {
         let killed = std::fs::read_to_string(group.join("cgroup.kill")).unwrap();
         assert!(killed.starts_with('1'));
         assert!(recorded_at(&runs).exists(), "the next try needs it");
+        // A KILL that is refused is part of the reason.
+        std::fs::remove_file(group.join("cgroup.kill")).unwrap();
+        std::fs::create_dir(group.join("cgroup.kill")).unwrap();
+        let held = runs.settle().await.err().unwrap();
+        assert!(format!("{held:#}").contains("no KILL"), "{held:#}");
         std::fs::write(&events, "populated 0\n").unwrap();
         runs.settle().await.unwrap();
         assert!(!recorded_at(&runs).exists());
@@ -514,9 +519,10 @@ mod tests {
         // This version leaves a record before the ID, so the ID alone holds nothing then.
         let idle = runs.settle().await.unwrap();
         let record = idle.slice_record().unwrap();
-        assert!(std::fs::read(&record).unwrap().is_empty());
+        assert!(!record.exists(), "a launch that stops here leaves none");
         idle.give(&mut tokio::process::Command::new("true"))
             .unwrap();
+        assert!(std::fs::read(&record).unwrap().is_empty());
         assert!(!std::fs::read(&runs.path).unwrap().is_empty());
         runs.settle().await.unwrap();
         assert!(!record.exists());

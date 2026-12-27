@@ -143,10 +143,9 @@ impl RunLock {
     fn load(&self) -> Result<Groups> {
         let text = match std::fs::read(self.kept()) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Groups::default()),
-            text => text.context("the process groups of an earlier run")?,
+            text => text.context("the groups of an earlier run")?,
         };
-        let kept: Kept =
-            serde_json::from_slice(&text).context("the process groups of an earlier run")?;
+        let kept: Kept = serde_json::from_slice(&text).context("the groups of an earlier run")?;
         let now = kept.boot == boot()?;
         Ok(if now { kept.groups } else { Groups::default() })
     }
@@ -161,8 +160,7 @@ impl RunLock {
         }
         let (boot, groups) = (boot()?, groups.clone());
         let kept = Kept { boot, groups };
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(file.parent().context("no state directory")?)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(file.parent().context("no directory")?)?;
         tmp.write_all(&serde_json::to_vec(&kept)?)?;
         tmp.persist(file)?;
         Ok(())
@@ -176,10 +174,11 @@ impl RunLock {
     pub async fn settle(&self) -> Result<Idle> {
         let file = crate::turn::open_lock(&self.path)?;
         self.end(&file).await.context("in-use")?;
-        if let Some(run) = named(&file)? {
-            let _ = std::fs::remove_file(record(&self.path, &run));
-        }
-        Idle::new(file, &self.path)
+        let run = named(&file)?;
+        // The ID goes first: without its record it would be taken for an earlier version's.
+        let idle = Idle::new(file, &self.path)?;
+        let _ = run.map(|run| std::fs::remove_file(record(&self.path, &run)));
+        Ok(idle)
     }
 
     /// The control group of the run that the lock names, if a process is in it.
@@ -196,7 +195,7 @@ impl RunLock {
         let limits = Limits::read(&self.env);
         let poll = Duration::from_millis(limits.count(&RUN_POLL_MS));
         let mut until = Instant::now() + limits.get(&RUN_GRACE);
-        let (mut sent, mut kill) = (false, false);
+        let (mut sent, mut kill, mut failed) = (false, false, String::new());
         loop {
             // Cap has the lock until it ends, and can start its command until then. So this
             // look comes first: a group that is empty then stays empty.
@@ -206,7 +205,7 @@ impl RunLock {
                 return Ok(());
             }
             if Instant::now() >= until {
-                let what = group.map_or("the cap", |_| "a process");
+                let what = group.map_or("the cap".into(), |_| format!("a process{failed}"));
                 ensure!(!kill, "{what} of an earlier run survives");
                 kill = true;
                 until = Instant::now() + limits.get(&RUN_KILL_WAIT);
@@ -214,8 +213,8 @@ impl RunLock {
             }
             if let Some(group) = group {
                 if kill {
-                    // Where this fails, the next look finds the group populated.
-                    let _ = std::fs::write(group.join("cgroup.kill"), "1");
+                    let killed = std::fs::write(group.join("cgroup.kill"), "1");
+                    failed = killed.map_or_else(|e| format!(" (no KILL: {e})"), |()| String::new());
                 } else if !sent {
                     // What the run starts to clean up after TERM may finish.
                     sent = true;
@@ -249,20 +248,12 @@ impl RunLock {
     /// Take the lock, ending what is left of an earlier run. `in-use` where a process
     /// survives or cannot be found: nothing may read or commit the tree then.
     pub async fn settle(&self) -> Result<Idle> {
-        self.settle_with(imp::members).await
-    }
-
-    async fn settle_with(
-        &self,
-        members: impl Fn(&std::path::Path, &File, Option<&str>, &mut Groups) -> Result<Found>,
-    ) -> Result<Idle> {
         let file = crate::turn::open_lock(&self.path)?;
         #[cfg(target_os = "macos")]
         let _guard = registration::guard(&self.path)?;
         let mut groups = self.load()?;
         let mut saved = groups.clone();
         let run = named(&file)?;
-        let run = run.as_deref();
         // The processes left that may be signalled, or none once this role has the lock. A
         // lock that is held with no holder found is never taken for free.
         let mut left = || -> Result<Option<Found>> {
@@ -270,7 +261,7 @@ impl RunLock {
             if taken && run.is_none() && groups.0.is_empty() {
                 return Ok(None);
             }
-            let found = members(&self.path, &file, run, &mut groups);
+            let found = imp::members(&self.path, &mut groups);
             // Before any signal, and also where the look failed: a later try goes on from it.
             if groups != saved {
                 self.keep(&groups)?;
@@ -338,20 +329,22 @@ impl Idle {
         Ok(Self(file, path.into(), run))
     }
 
-    /// The file where cap has to write the slice of the run before it starts the command.
-    /// Until then it is empty: no command was started. Cap takes no link on the way.
+    /// The file where cap has to write the slice of the run before it starts the command. Cap
+    /// takes no link on the way.
     #[cfg(target_os = "linux")]
     pub fn slice_record(&self) -> Result<PathBuf> {
         let record = record(&self.1, &self.2);
-        std::fs::write(&record, "")?;
-        Ok(record.canonicalize()?)
+        let (dir, name) = (record.parent(), record.file_name().context("no name")?);
+        Ok(dir.context("no directory")?.canonicalize()?.join(name))
     }
 
     /// Hand the lock to the command's process. Drop `cmd` once it is spawned: until then
     /// this role holds the lock too.
     pub fn give(self, cmd: &mut tokio::process::Command) -> Result<()> {
-        #[cfg_attr(target_os = "linux", allow(unused_variables))]
         let Self(mut file, path, run) = self;
+        // Empty until cap replaces it: no command was started.
+        #[cfg(target_os = "linux")]
+        std::fs::write(record(&path, &run), "")?;
         #[cfg(target_os = "macos")]
         registration::prepare(&path, cmd)?;
         file.write_all(run.as_bytes())?;
@@ -384,7 +377,7 @@ mod imp {
     //! `units/cap/src/procs.rs`.
     use super::{Found, Groups, Member, Now, Proc};
     use anyhow::Result;
-    use std::{collections::BTreeSet, ffi::c_int, ffi::c_void, fs::File, path::Path};
+    use std::{collections::BTreeSet, ffi::c_int, ffi::c_void, path::Path};
 
     /// `PROC_PIDUNIQIDENTIFIERINFO` and its struct, from xnu's `bsd/sys/proc_info.h`.
     const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
@@ -532,12 +525,7 @@ mod imp {
 
     /// The live processes of the run, never this one: the holders of the lock's file, and
     /// what is in their groups.
-    pub fn members(
-        path: &Path,
-        _file: &File,
-        _run: Option<&str>,
-        groups: &mut Groups,
-    ) -> Result<Found> {
+    pub fn members(path: &Path, groups: &mut Groups) -> Result<Found> {
         let first: Vec<_> = holders(path)?
             .into_iter()
             .map(|(pid, group)| (group, of(pid)))
@@ -638,12 +626,10 @@ mod left {
         assert!(look(&mut groups, &[]).is_empty());
         assert_eq!(groups.0.len(), 1);
         let mut ended = groups.clone();
-        let gone = ended.proven(|_| {
-            Ok(Now {
-                gone: true,
-                ..now(&[])
-            })
-        });
+        let mut end = now(&[]);
+        end.gone = true;
+        let mut end = Some(end);
+        let gone = ended.proven(|_| Ok(end.take().unwrap()));
         assert!(gone.unwrap().is_empty() && ended.0.is_empty());
         // A younger leader has the number now, so the run's group is gone.
         assert!(look(&mut groups, &[(10, 20, 1)]).is_empty());

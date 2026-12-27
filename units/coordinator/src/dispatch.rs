@@ -2098,6 +2098,10 @@ impl Handling<'_> {
         // Keep no copy of a refusal's text that is not masked and cut.
         let fact = match fact {
             Fact::Refusal(r) => Fact::Refusal(r.bound(self.tuning.get().lander_text_bytes)),
+            Fact::Withheld(task, said) => {
+                let kept = said.bound(self.tuning.get().round_evidence_bytes);
+                Fact::Withheld(task, Box::new(kept))
+            }
             fact => fact,
         };
         // The lander answers for a PR. Its task was proved first, or the
@@ -2124,6 +2128,14 @@ impl Handling<'_> {
                 Some((
                     crate::pull::Observation::answered(hub, (&r.repo, r.pr), keep).await?,
                     r.issue,
+                ))
+            }
+            Fact::Withheld(None, said) => {
+                let target = said.target().context("missing PR")?;
+                let id = &m.env.id;
+                Some((
+                    crate::pull::Observation::withheld(hub, target, id, said).await?,
+                    None,
                 ))
             }
             _ => None,
@@ -2518,6 +2530,10 @@ impl Handling<'_> {
             Fact::Receipt(_, proof) => {
                 row.proofs
                     .record(&m.env.id, *proof, tuning.round_evidence_bytes);
+                false
+            }
+            Fact::Withheld(_, said) => {
+                row.proofs.withhold(&m.env.id, *said);
                 false
             }
             Fact::Ready(_) => {
