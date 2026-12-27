@@ -1,9 +1,40 @@
 use super::*;
+use std::cell::RefCell;
 use std::os::unix::fs::symlink;
+
+thread_local! {
+    /// A directory that is a mount of its own to this test, on a host with one file system.
+    static MOUNT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// A directory that this test cannot remove.
+    static STUCK: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// `EXDEV` where [`MOUNT`] has one of the two paths and not the other.
+pub(super) fn same_mount(from: &Path, to: &Path) -> io::Result<()> {
+    let crosses = MOUNT.with_borrow(|at| {
+        at.as_ref()
+            .is_some_and(|at| from.starts_with(at) != to.starts_with(at))
+    });
+    if crosses {
+        return Err(rustix::io::Errno::XDEV.into());
+    }
+    Ok(())
+}
+
+pub(super) fn removable(path: &Path) -> io::Result<()> {
+    if STUCK.with_borrow(|at| at.as_deref() == Some(path)) {
+        return Err(io::Error::other("stuck"));
+    }
+    Ok(())
+}
 
 fn workspace(root: &Path) -> Workspace {
     let job = root.join("job");
     fs::create_dir_all(job.join("build/ccache")).unwrap();
+    workspace_at(&job)
+}
+
+fn workspace_at(job: &Path) -> Workspace {
     Workspace {
         src: job.join("src").display().to_string(),
         build: job.join("build").display().to_string(),
@@ -27,15 +58,7 @@ pub(in crate::exec::local::ccache) fn tree_workspace(work: &Path, task: &str) ->
     fs::write(&link, format!("gitdir: {}\n", gitdir.display())).unwrap();
     fs::write(gitdir.join("commondir"), "../..\n").unwrap();
     fs::write(gitdir.join("gitdir"), format!("{}\n", link.display())).unwrap();
-    Workspace {
-        src: job.join("src").display().to_string(),
-        build: job.join("build").display().to_string(),
-        tmp: job.join("tmp").display().to_string(),
-        job: Some(job.display().to_string()),
-        clone: None,
-        base_sha: None,
-        slot: true,
-    }
+    workspace_at(&job)
 }
 
 /// A directory for the lane's root on another file system than the checkouts, where this
@@ -45,11 +68,15 @@ pub(in crate::exec::local::ccache) fn other_disk() -> tempfile::TempDir {
 }
 
 /// hgl-ai#6257: no build saved its cache where the lane's root was another mount than the
-/// checkouts. With one file system here, the place of the store alone shows it.
+/// checkouts. With one file system here, [`MOUNT`] stands for the other.
 #[test]
 fn the_store_is_on_the_disk_of_the_checkouts_and_the_former_one_is_cleared() {
     let (lane, disk) = (other_disk(), tempfile::tempdir().unwrap());
     let work = disk.path().canonicalize().unwrap();
+    let dev = |path: &Path| fs::metadata(path).unwrap().dev();
+    if dev(lane.path()) == dev(&work) {
+        MOUNT.set(Some(lane.path().into()));
+    }
     let local = Local::new(lane.path().into(), Default::default(), Default::default());
     let local = local.cxx_cache_gib(1);
     let tree = "a".repeat(40);
@@ -69,7 +96,10 @@ fn the_store_is_on_the_disk_of_the_checkouts_and_the_former_one_is_cleared() {
     let cache = Path::new(&ws.build).join("ccache");
     fs::write(cache.join("object"), "compiled").unwrap();
     let store = local.store_for(&ws, "demo");
-    // Not the store of before: that rename is `Invalid cross-device link`.
+    // Not the store of before.
+    let error = former().publish(&ws, &tree, true).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::CrossesDevices, "{error}");
+    assert!(cache.join("object").exists());
     assert_eq!(store.publish(&ws, &tree, true).unwrap(), None);
     assert!(!cache.exists());
     let seed = local.store_for(&ws, "demo").select(&history).unwrap();
@@ -85,6 +115,82 @@ fn the_store_is_on_the_disk_of_the_checkouts_and_the_former_one_is_cleared() {
     assert_eq!(left(), 0);
     drop(seed);
     discard(&work.join(".builder/cxx-store")).unwrap();
+}
+
+/// hgl-ai#6271, review 15013: a store cleared as the former one was the store in use.
+#[test]
+fn a_store_that_two_paths_lead_to_is_not_cleared_as_the_former_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().canonicalize().unwrap();
+    let lane = work.join("lane");
+    fs::create_dir(work.join(".builder")).unwrap();
+    symlink(work.join(".builder"), &lane).unwrap();
+    let local = Local::new(lane, Default::default(), Default::default()).cxx_cache_gib(1);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let ws = tree_workspace(&work, "demo#1");
+    let store = local.store_for(&ws, "demo");
+    assert_eq!(store.publish(&ws, &tree, true).unwrap(), None);
+    let store = local.store_for(&ws, "demo");
+    assert!(store.select(&history).unwrap().is_some());
+    discard(&store.root).unwrap();
+}
+
+#[test]
+fn a_link_in_place_of_the_stores_directories_is_not_followed() {
+    for name in [".builder", ".builder/cxx-store"] {
+        let (lane, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let work = disk.path().canonicalize().unwrap();
+        let tree = "a".repeat(40);
+        let former = || CxxStore::new(lane.path(), "demo", 1 << 20);
+        former()
+            .publish(&workspace(lane.path()), &tree, true)
+            .unwrap();
+        let outside = work.join("outside");
+        fs::create_dir_all(outside.join("entry-1")).unwrap();
+        let link = work.join(name);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&outside, &link).unwrap();
+
+        let local = Local::new(lane.path().into(), Default::default(), Default::default());
+        let local = local.cxx_cache_gib(1);
+        let ws = tree_workspace(&work, "demo#1");
+        let store = local.store_for(&ws, "demo");
+        let error = store.publish(&ws, &tree, true).unwrap_err().to_string();
+        assert!(error.contains("without following a link"), "{error}");
+        assert!(Path::new(&ws.build).join("ccache").exists());
+        let names: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["entry-1"], "{name}");
+        // With no store in its place, the former one stays.
+        assert_eq!(former().index().unwrap().records.len(), 1);
+        discard(&former().root).unwrap();
+    }
+}
+
+/// hgl-ai#6271, review 15010: the index is written before an eviction is removed.
+#[test]
+fn a_failed_eviction_is_no_failed_save_and_the_next_sweep_removes_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // One empty cache fits.
+    let open = || CxxStore::new(root, "demo", 4096);
+    let trees = [("a", "1"), ("b", "2")].map(|(t, c)| (t.repeat(40), c.repeat(40)));
+    let publish = |tree: &str| open().publish(&workspace(root), tree, true).unwrap();
+    assert_eq!(publish(&trees[0].0), None);
+    let first = open().entry(&open().index().unwrap().records[0].id);
+    STUCK.set(Some(first.clone()));
+    assert_eq!(publish(&trees[1].0), None);
+    let history = format!("{} {}", trees[1].1, trees[1].0);
+    assert!(open().select(&history).unwrap().is_some());
+    assert!(first.exists());
+    assert!(open().index().unwrap().collection_blocked);
+    STUCK.set(None);
+    assert!(!open().index().unwrap().collection_blocked);
+    assert!(!first.exists());
+    discard(&open().root).unwrap();
 }
 
 #[test]

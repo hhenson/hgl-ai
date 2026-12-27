@@ -70,7 +70,8 @@ pub enum SdkAuthority {
 
 #[derive(Debug, Clone)]
 pub struct CxxOrigin {
-    pub url: String,
+    /// `None` where the builder has no Git URL of the repository, so no store either.
+    pub url: Option<String>,
     pub active: bool,
 }
 
@@ -295,9 +296,6 @@ pub(crate) struct CxxCandidate {
     build: String,
     repo: String,
 }
-
-/// A passing build whose cache this lane could not take, for want of a store.
-const NO_STORE: &str = "checkout tree or C++ cache store unavailable";
 
 impl CxxCandidate {
     /// Publish it. The answer is why a passing build's cache was not saved, for the
@@ -1219,7 +1217,7 @@ fn drive_inner<const WIDTH: usize>(
         .cxx_origin
         .as_ref()
         .filter(|_| any_tools_staged && !cancel.is_cancelled())
-        .and_then(|o| exec.cxx_store(ws, &recipe.repo, &o.url, cancel));
+        .and_then(|o| exec.cxx_store(ws, &recipe.repo, o.url.as_deref()?, cancel));
     let context = StepContext {
         seed: store.as_ref().and_then(|s| s.seed.as_ref()),
         cxx_tools,
@@ -1258,8 +1256,6 @@ fn drive_inner<const WIDTH: usize>(
             Some("no C++ cache steps selected")
         } else if !any_tools_staged {
             Some("ccache unavailable")
-        } else if !all_tools_staged {
-            Some("ccache tool unavailable for a selected step")
         } else if driven.summary.status != BuildStatus::Pass
             || !selected.iter().all(|name| {
                 driven
@@ -1270,15 +1266,23 @@ fn drive_inner<const WIDTH: usize>(
             })
         {
             Some("build did not pass")
-        } else if tree.is_none() || store.is_none() {
-            Some(NO_STORE)
         } else {
             None
         };
-        if let Some(reason) = skip {
-            if reason == NO_STORE {
-                driven.summary.cxx_cache_unsaved = Some(reason.into());
-            }
+        // This build has a cache that was to be saved, so its summary says why it is not.
+        let unsaved = if skip.is_some() {
+            None
+        } else if !all_tools_staged {
+            Some("ccache tool unavailable for a selected step")
+        } else if origin.url.is_none() {
+            Some("the builder has no Git URL of the repository")
+        } else if tree.is_none() || store.is_none() {
+            Some("checkout tree or C++ cache store unavailable")
+        } else {
+            None
+        };
+        driven.summary.cxx_cache_unsaved = unsaved.map(str::to_owned);
+        if let Some(reason) = skip.or(unsaved) {
             tracing::warn!(
                 build = %meta.id,
                 repo = %recipe.repo,

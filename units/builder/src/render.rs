@@ -230,6 +230,10 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
+    // Before the steps: a long list of them is cut at its end.
+    if let Some(why) = &s.cxx_cache_unsaved {
+        let _ = writeln!(o, "  C++ cache not saved: {}", cut(why, width));
+    }
     if !s.steps.is_empty() {
         let (passed, failed, skipped) = step_counts(s);
         let _ = writeln!(
@@ -404,9 +408,6 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             s.warnings_total,
             shown_kinds.join(", ")
         );
-    }
-    if let Some(why) = &s.cxx_cache_unsaved {
-        let _ = writeln!(o, "C++ cache not saved: {}", cut(why, width));
     }
     let location = if s.log_dir.is_empty() {
         String::new()

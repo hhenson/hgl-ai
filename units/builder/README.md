@@ -923,7 +923,8 @@ that tree promotes it to the lane's seed (#5707). Each seed lives sealed read-on
 later steps read-only access to that directory alone (`--readable`, never `--writable`,
 under Landlock on Linux and Seatbelt on macOS). `<work_root>` is tree's. A build's cache
 gets there by a rename, which cannot cross a mount, so the store is not in the builder's
-own root (#6257). Where the cache of such a build cannot be saved, its summary and
+own root (#6257). A link in place of `.builder` or `cxx-store` there is not followed: such a
+builder saves no cache. Where the cache of such a build cannot be saved, its summary and
 `build status` say `C++ cache not saved: <reason>`.
 
 Operator rule (#3101, #3894): on a builder host, or anywhere its steps can

@@ -1479,6 +1479,10 @@ impl Worker {
                 r["not_run_cause"] = "ended".into();
             }
         }
+        if d.value["status"] != "pass" {
+            // Only of a build that passed, and a stop can come after the pass.
+            d.value.as_object_mut().unwrap().remove("cxx_cache_unsaved");
+        }
         if !judged(&d.value)
             && let Some(test) = asked_body(&d.value["asked"]).get("test").cloned()
         {

@@ -354,8 +354,17 @@ pub(crate) mod tests {
         for text in [render(&s), crate::render::status(&row(&s))] {
             let found: Vec<_> = text.lines().filter(|l| l.contains("os error 18")).collect();
             assert_eq!(found.len(), 1, "{text}");
-            assert!(found[0].starts_with(line), "{text}");
+            assert!(found[0].trim_start().starts_with(line), "{text}");
         }
+        // More steps than the text has room for do not cut it.
+        for i in 0..67 {
+            let mut step = StepSummary::new(format!("{i:0>40}"), StepStatus::Skipped);
+            step.reason = Some("its inputs did not change ".repeat(4));
+            s.steps.push(step);
+        }
+        let text = render(&s);
+        assert!(text.contains("... cut; read summary.json"), "{text}");
+        assert!(text.contains(line), "{text}");
     }
 
     /// hgl-ai#1662: a build answered from an identical execution names it, in the text

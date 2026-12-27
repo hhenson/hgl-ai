@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{Cancel, Local, Workspace, artifact_directory};
+use crate::cache::at;
 use crate::exec::local::{remove_dir, tree};
 use crate::lock::FileLock;
 
@@ -29,6 +30,8 @@ fn lock(path: &Path) -> io::Result<FileLock> {
 
 pub struct CxxStore {
     root: PathBuf,
+    /// In tree's work root, where a link in place of its directories is not followed.
+    beside: bool,
     repo: String,
     limit: u64,
     pub(crate) seed: Option<Seed>,
@@ -91,11 +94,13 @@ impl Local {
         let Some(work) = tree::work_root(Path::new(&ws.src)) else {
             return former;
         };
-        let store = CxxStore::new(&work.join(".builder"), repo, self.cxx_cache_bytes);
-        if store.root != former.root
-            && let Err(error) = former.retire()
-        {
-            tracing::warn!(%error, "could not clear the former C++ cache store");
+        let store = CxxStore {
+            beside: true,
+            ..CxxStore::new(&work.join(".builder"), repo, self.cxx_cache_bytes)
+        };
+        let now = store.directory().and_then(|dir| dir.metadata());
+        if let Err(error) = now.and_then(|now| former.retire(&now)) {
+            tracing::warn!(%error, "did not clear the former C++ cache store");
         }
         store
     }
@@ -151,6 +156,7 @@ impl CxxStore {
     pub(crate) fn new(parent: &Path, repo: &str, limit: u64) -> Self {
         Self {
             root: parent.join("cxx-store"),
+            beside: false,
             repo: repo.into(),
             limit,
             seed: None,
@@ -161,11 +167,37 @@ impl CxxStore {
         self.root.join(format!("entry-{id}"))
     }
 
-    fn index(&self) -> io::Result<Index> {
-        fs::create_dir_all(&self.root)?;
-        if !self.root.symlink_metadata()?.is_dir() {
-            return Err(io::Error::other("invalid C++ cache root"));
+    /// The store's directory, made where there is none.
+    fn directory(&self) -> io::Result<File> {
+        if !self.beside {
+            fs::create_dir_all(&self.root)?;
+            if !self.root.symlink_metadata()?.is_dir() {
+                return Err(io::Error::other("invalid C++ cache root"));
+            }
+            return File::open(&self.root);
         }
+        let own = |path: &Path| {
+            if let Err(e) = fs::create_dir(path)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e);
+            }
+            let dir = at::open_pinned(path).map_err(|e| {
+                io::Error::other(format!("no C++ cache store without following a link: {e}"))
+            })?;
+            let dir = File::from(dir);
+            // SAFETY: geteuid has no preconditions.
+            if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
+                return Err(io::Error::other("the C++ cache store is another user's"));
+            }
+            Ok(dir)
+        };
+        own(self.root.parent().unwrap_or(&self.root))?;
+        own(&self.root)
+    }
+
+    fn index(&self) -> io::Result<Index> {
+        self.directory()?;
         let guard = lock(&self.root.join("store.lock"))?;
         let mut records: Vec<Record> = match File::options()
             .read(true)
@@ -260,15 +292,22 @@ impl CxxStore {
             return Err(io::Error::other("C++ cache index too large"));
         }
         tmp.persist(self.root.join("index"))?;
+        // The index is written. What stays of an eviction is for the sweep in `index`.
         for (path, _exclusive) in evicted {
-            discard(&path)?;
+            discard_unindexed(&path);
         }
         Ok(())
     }
 
-    /// Remove every entry that no build reads, here where the store was before.
-    fn retire(mut self) -> io::Result<()> {
-        if !self.root.try_exists()? {
+    /// Remove every entry that no build reads, here where the store was before. `now` is the
+    /// store in use. Two paths can lead to one directory, by a link or a bind mount, so the
+    /// directories are compared and not the paths.
+    fn retire(mut self, now: &fs::Metadata) -> io::Result<()> {
+        let here = match fs::metadata(&self.root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            here => here?,
+        };
+        if (here.dev(), here.ino()) == (now.dev(), now.ino()) {
             return Ok(());
         }
         self.limit = 0;
@@ -371,6 +410,8 @@ impl CxxStore {
             // cleanup alone cannot rule out a retained writable descriptor.
             let snapshot = cfg!(target_os = "macos") && !tracked_profiles;
             let source = if snapshot { "input" } else { "cache" };
+            #[cfg(test)]
+            tests::same_mount(Path::new(&ws.build), &path)?;
             renameat(&build, "ccache", &dir, source)?;
             let cache = openat(
                 &dir,
@@ -450,6 +491,8 @@ fn discard_unindexed(path: &Path) -> bool {
 }
 
 fn discard(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::removable(path)?;
     remove_dir(path).map_err(|e| io::Error::other(format!("{e:?}")))
 }
 
