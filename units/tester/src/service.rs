@@ -605,15 +605,26 @@ impl Intake {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReturnCheck {
+    Restore,
+    PendingWrite,
+    Registration,
+}
+
 #[derive(Clone)]
 pub struct Worker {
     // Fixed on the clone doing a job, including its delayed outcome retries.
     generation: usize,
+    // Only fetches handed back during this drain replace startup markers.
+    // Serialize replacement and retirement across all claim generations.
+    return_generations: Arc<Mutex<HashMap<String, usize>>>,
     rescue: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) lane: Arc<Lane>,
     active: Active,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     queues: KeyLocks,
+    ending: KeyLocks,
     intake: Arc<tokio::sync::Mutex<Intake>>,
     // Serialize closure and watch cleanup. A blocking removal or startup
     // takeover can outlive its caller, so shutdown also waits on this lock.
@@ -662,10 +673,12 @@ impl Worker {
             .unwrap_or(lane.cfg.resources.concurrency.max(1));
         Self {
             generation: 0,
+            return_generations: Default::default(),
             rescue: Default::default(),
             lane: Arc::new(lane),
             active: Default::default(),
             queues: Default::default(),
+            ending: Default::default(),
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
             root_cleanup: Default::default(),
@@ -723,6 +736,7 @@ impl Worker {
             .collect();
         // Reserve promised replacements before recovery can create gate retries.
         let mut missing = Vec::new();
+        let mut returns = Vec::new();
         for r in &rows {
             if let Ok(id) = field(r, "id") {
                 self.register(&mut intake, id, r);
@@ -739,15 +753,29 @@ impl Worker {
         for r in &mut rows {
             if !self.owns(r) {
                 if self.former(r)
-                    && task(r).is_some()
-                    && let Some(id) = r["id"].as_str()
+                    && let Ok(id) = field(r, "id")
+                    && crate::build::check_build_id(id).is_ok()
                 {
-                    self.schedule_cleanup(&h, id);
+                    // A transfer may have outlasted our last return write.
+                    // Shared runs have no task cleanup to remove the marker.
+                    if let Err(e) = self.retire_return(id) {
+                        tracing::warn!(%id, %e, "could not retire former queue return");
+                    }
+                    if task(r).is_some() {
+                        self.schedule_cleanup(&h, id);
+                    }
                 }
                 continue;
             }
             let Ok(id) = field(r, "id") else { continue };
             if r["status"] == "queued" || r["published"] == true {
+                continue;
+            }
+            if r["status"] == "running"
+                && crate::build::check_build_id(id).is_ok()
+                && self.return_marker(id).try_exists()?
+            {
+                returns.push((id.to_owned(), self.for_run(r)));
                 continue;
             }
             if let Err(e) = self.for_run(r).recover(h.as_ref(), id).await {
@@ -768,11 +796,17 @@ impl Worker {
             *self.serving.lock().unwrap() = Some(h.clone());
             let queued = intake.starting.take().unwrap();
             drop(intake);
-            self.resume(h, queued, known);
+            self.resume(h, queued, known, returns);
         })
     }
 
-    fn resume(&self, h: Bus, queued: BTreeMap<String, usize>, known: BTreeSet<String>) {
+    fn resume(
+        &self,
+        h: Bus,
+        queued: BTreeMap<String, usize>,
+        known: BTreeSet<String>,
+        returns: Vec<(String, Self)>,
+    ) {
         for (id, generation) in queued {
             Self {
                 generation,
@@ -787,6 +821,10 @@ impl Worker {
             *self.rescue.lock().unwrap() = Some(tokio::spawn(async move {
                 worker.watch_claims(&bus).await;
             }));
+        }
+        // A blocked queue write must not delay unrelated runs or startup.
+        for (id, worker) in returns {
+            drop(worker.follow_return(h.clone(), id, ReturnCheck::Restore));
         }
         // Discovery can wait on historical documents. The kit must be
         // able to serve requests while this worker fills gaps in the queue.
@@ -863,7 +901,10 @@ impl Worker {
     /// Begin no run from now on (hgl-ai#4091). One that waits leaves its place
     /// and stays `queued` in its record, for the next start to take up.
     pub fn quiesce(&self) {
-        self.quiet.send_replace(true);
+        self.line.send_modify(|line| {
+            line.draining = true;
+            self.quiet.send_replace(true);
+        });
     }
     async fn quieted(&self) {
         let mut quiet = self.quiet.subscribe();
@@ -1134,12 +1175,28 @@ impl Worker {
         }
     }
     fn dispatch(&self, id: String) {
+        if *self.quiet.borrow() {
+            return;
+        }
         self.activate(id, |worker, h, id, cancel| async move {
             let begun = AtomicBool::new(false);
             let job = worker.run_job(h.clone(), &id, &cancel, &begun);
-            if let Some(Err(e)) = worker.unless_quiet(&begun, job).await {
-                tracing::warn!(%id,%e,"test run needs recovery");
-                worker.finish_job(h, &id, Err(e)).await;
+            match worker.unless_quiet(&begun, job).await {
+                None => {
+                    // Registration already saw a queued row. Count it even
+                    // if the first job read stalled, then check for a later
+                    // settlement or transfer without holding up the drain.
+                    worker.count_queued(&id);
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(%id,%e,"test run needs recovery");
+                    return worker.finish_job(h, &id, Err(e)).await;
+                }
+                Some(Ok(())) => {}
+            }
+            // Includes returns from admission, reuse and interrupted fetches.
+            if worker.line.borrow().returned.contains(&id) {
+                drop(worker.follow_return(h, id, ReturnCheck::Registration));
             }
         });
     }
@@ -1183,8 +1240,18 @@ impl Worker {
         self.lane.in_force(h, &b).await?;
         Ok(b)
     }
-    /// `begun` is set before the record says that the run runs.
+    /// Set `begun` before the record says that the run runs.
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
+        // We are registered in active. If end already looked there, wait
+        // for its settlement before reading the queue. Otherwise it sees
+        // us and can cancel us even while we wait for this permit.
+        tokio::select! {
+            biased;
+            // Service failure also cancels jobs, without an end caller
+            // to settle them. Let dispatch publish the ended outcome.
+            () = cancelled(cancel) => bail!("ended"),
+            permit = self.ending.get(id.into()).acquire_owned() => drop(permit?),
+        }
         let mut d = get(h.as_ref(), id).await?;
         if d.value["status"] != "queued"
             || !d.value["night_pending"].is_null()
@@ -1192,6 +1259,8 @@ impl Worker {
         {
             return Ok(());
         }
+        // Retire the previous attempt before this one can become running.
+        self.retire_return(id)?;
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             bail!(reason);
         }
@@ -1225,7 +1294,7 @@ impl Worker {
                 replaced::check(h.as_ref(), &d.value, &b).await?;
                 // Only the answer starts it: until then it waited for the leader.
                 begun.store(true, Ordering::Relaxed);
-                let Some(d) = self.begin(h.as_ref(), id).await? else {
+                let Some(d) = self.begin(h.as_ref(), id, None).await? else {
                     return Ok(());
                 };
                 let own: Summary = serde_json::from_value(d.value)?;
@@ -1235,7 +1304,7 @@ impl Worker {
             }
         }
         let r = &d.value;
-        let turn = self.enter_run(id, crate::lane::landing(r));
+        let mut turn = self.enter_run(id, crate::lane::landing(r));
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
@@ -1244,7 +1313,7 @@ impl Worker {
                 replaced::check(h.as_ref(), r, &b).await?;
                 ensure!(!cancel.is_cancelled(), "ended");
                 begun.store(true, Ordering::Relaxed);
-                let Some(d) = self.begin(h.as_ref(), id).await? else {
+                let Some(d) = self.begin(h.as_ref(), id, Some(&mut turn)).await? else {
                     return Ok(());
                 };
                 let r = &d.value;
@@ -1260,13 +1329,26 @@ impl Worker {
                     lane.take(&record)
                 })
                 .await??;
+                // Stop preparation without cancelling the run itself on handover.
+                let fetch = Cancel::default();
+                let guard = fetch.clone();
+                let hook = cancel.hook(move || guard.cancel());
+                let (send, updates) = tokio::sync::watch::channel(Value::Null);
+                let prepared = tokio::select! {
+                    biased;
+                    _ = self.quieted() => None,
+                    result = line::beside(
+                        self.lane.prepare(h.as_ref(), r, dir.clone(), &fetch, send),
+                        progress::fetching(h.as_ref(), id, self.claim(), updates.clone()),
+                    ) => Some(result),
+                };
+                drop(hook);
+                let Some(prepared) = prepared.filter(|_| !*self.quiet.borrow()) else {
+                    progress::stop_fetch(&fetch, updates).await;
+                    return self.give_back(h.clone(), id, dir, cancel).await;
+                };
                 let result = async {
-                    let (send, updates) = tokio::sync::watch::channel(Value::Null);
-                    let job = line::beside(
-                        self.lane.prepare(h.as_ref(), r, dir, cancel, send),
-                        progress::fetching(h.as_ref(), id, self.claim(), updates),
-                    )
-                    .await?;
+                    let job = prepared?;
                     advance(h.as_ref(), id, self.claim(), |r| {
                         r.as_object_mut().unwrap().remove("fetching");
                         r["recipe_rev"] = json!(job.meta.recipe_rev);
@@ -1287,12 +1369,222 @@ impl Worker {
         .await
     }
 
+    fn return_marker(&self, id: &str) -> std::path::PathBuf {
+        let index = self.lane.cfg.root.join("index");
+        index.join(format!("{id}.return"))
+    }
+
+    fn retire_return(&self, id: &str) -> Result<()> {
+        let generations = self.return_generations.lock().unwrap();
+        if generations.get(id).is_some_and(|g| *g != self.generation) {
+            return Ok(());
+        }
+        if let Err(e) = std::fs::remove_file(self.return_marker(id))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+        self.line.send_if_modified(|line| line.returned.remove(id));
+        Ok(())
+    }
+
+    fn count_queued(&self, id: &str) {
+        self.line
+            .send_if_modified(|line| line.returned.insert(id.to_owned()));
+    }
+
+    fn count_return(&self, id: &str) {
+        // An end or a later claim may have replaced the marker since the read.
+        let generations = self.return_generations.lock().unwrap();
+        if generations.get(id).is_none_or(|g| *g == self.generation)
+            && self.return_marker(id).exists()
+        {
+            self.count_queued(id);
+        }
+    }
+
+    fn still_queued(&self, row: &Value) -> bool {
+        self.current(row) && row["status"] == "queued" && row["night_pending"].is_null()
+    }
+
+    // Shutdown sets stop before releasing the root. Hold the read guard
+    // through removal so a late observer cannot unlink a successor's marker.
+    fn retire_observed(&self, id: &str) -> Result<()> {
+        let stopped = self.stop.borrow();
+        if !*stopped {
+            self.retire_return(id)?;
+        }
+        Ok(())
+    }
+
+    // The ordinary claim watch ends at quiesce. This watch only removes
+    // waiters. Its initial value covers transfers since the preceding read.
+    async fn watch_return(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        let mut changes = h.doc_watch(&key(id)).await?;
+        while let Some(change) = changes.next().await {
+            if !self.still_queued(&change?.value) {
+                return self.retire_observed(id);
+            }
+        }
+        bail!("queue return watch ended")
+    }
+
+    // Only the successor writes. Observers hold no place, never join
+    // the drain and can drop a pending hub request at shutdown.
+    fn follow_return(
+        &self,
+        h: Bus,
+        id: String,
+        check_for: ReturnCheck,
+    ) -> tokio::task::JoinHandle<()> {
+        let worker = self.clone();
+        let restore = matches!(check_for, ReturnCheck::Restore);
+        let mut stop = self.stop.subscribe();
+        tokio::spawn(async move {
+            let check = || async {
+                let saved = if restore {
+                    worker.requeue(h.as_ref(), &id, None).await?
+                } else {
+                    get(h.as_ref(), &id).await?
+                };
+                if !worker.still_queued(&saved.value) {
+                    if matches!(check_for, ReturnCheck::PendingWrite)
+                        && worker.current(&saved.value)
+                        && saved.value["status"] == "running"
+                    {
+                        // The timed-out write may still commit.
+                        return Ok(None);
+                    }
+                    worker.retire_observed(&id)?;
+                    return Ok(Some(()));
+                }
+                if restore {
+                    // Order dispatch with closure, never the slow hub write.
+                    let _intake = worker.intake.lock().await;
+                    if !*worker.quiet.borrow() {
+                        worker.dispatch(id.clone());
+                        return Ok(Some(()));
+                    }
+                }
+                if !matches!(check_for, ReturnCheck::Registration) {
+                    worker.count_return(&id);
+                }
+                worker.watch_return(h.as_ref(), &id).await?;
+                Ok(Some(()))
+            };
+            let follow = async {
+                if !matches!(check().await, Ok(Some(()))) {
+                    let clock = h.clock();
+                    let start = clock.now();
+                    retry_on_clock(clock, start, &id, std::future::pending(), check).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => {}
+                () = follow => {}
+            }
+        })
+    }
+
+    async fn requeue(&self, h: &dyn Hub, id: &str, cancel: Option<&Cancel>) -> Result<Doc> {
+        // One compare-and-set per attempt, even under continuous contention.
+        // A later attempt retires the marker before writing "running".
+        let mut d = get(h, id).await?;
+        if d.value["status"] == "running"
+            && self.current(&d.value)
+            && !cancel.is_some_and(Cancel::is_cancelled)
+            && self.return_marker(id).try_exists()?
+        {
+            d.value["status"] = "queued".into();
+            line::clear(&mut d.value);
+            d.value.as_object_mut().unwrap().remove("taking");
+            d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        }
+        Ok(d)
+    }
+
+    /// Keep the task and place until partial files are gone. A concurrent
+    /// cancellation or terminal write must never be undone by a hand-over.
+    async fn give_back(
+        &self,
+        h: Bus,
+        id: &str,
+        dir: std::path::PathBuf,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let (lane, run) = (self.lane.clone(), id.to_owned());
+        let marker = self.return_marker(id);
+        let generations = self.return_generations.clone();
+        let generation = self.generation;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            lane.clear_scratch(Some(&run));
+            crate::lane::cleanup::task(&dir)?;
+            // Leave proof for the next lock holder that no step ran, even
+            // if the hub never answers or the update loses its reply.
+            let mut generations = generations.lock().unwrap();
+            std::fs::rename(lane.cfg.root.join("index").join(&run), marker)?;
+            generations.insert(run, generation);
+            Ok(())
+        })
+        .await??;
+        let clock = h.clock();
+        let until = clock.now() + chrono::Duration::seconds(5);
+        let attempts = async {
+            for _ in 0..2 {
+                let result = self.requeue(h.as_ref(), id, Some(cancel)).await;
+                let retry = result.as_ref().is_err_and(|e| {
+                    matches!(
+                        e.downcast_ref::<HubError>(),
+                        Some(HubError::Unreachable { .. } | HubError::Conflict { .. })
+                    )
+                });
+                if !retry {
+                    return result;
+                }
+            }
+            self.requeue(h.as_ref(), id, Some(cancel)).await
+        };
+        let result = tokio::select! {
+            biased;
+            () = clock.until(until) => Err(anyhow::anyhow!("queue return timed out")),
+            result = attempts => result,
+        };
+        let saved = match result {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(%id, %e, "leaving queue return for the next tester");
+                let check = ReturnCheck::PendingWrite;
+                drop(self.follow_return(h, id.to_owned(), check));
+                return Ok(());
+            }
+        };
+        if !self.current(&saved.value) {
+            self.retire_return(id)?;
+            return Ok(());
+        }
+        if saved.value["status"] == "running" && cancel.is_cancelled() {
+            bail!("ended");
+        }
+        if saved.value["status"] == "queued" {
+            self.count_return(id);
+        } else if !pending(&saved.value) {
+            self.retire_return(id)?;
+        }
+        Ok(())
+    }
+
     /// A queued run starts: its record says so, and then its event. `None`
     /// when something else took the run on, or ended it.
-    async fn begin(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+    async fn begin(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        turn: Option<&mut line::Turn>,
+    ) -> Result<Option<Doc>> {
         let mut started = false;
-        let d = amend(h, id, |r| {
-            started = self.current(r) && r["status"] == "queued";
+        let mut result = amend(h, id, |r| {
+            started = self.current(r) && r["status"] == "queued" && !*self.quiet.borrow();
             if started {
                 line::clear(r);
                 r["status"] = "running".into();
@@ -1301,10 +1593,38 @@ impl Worker {
             }
             Ok(started)
         })
-        .await?;
+        .await;
+        // A lost reply need not mean the run is still queued. Only count
+        // confirmed returns, never an error going to finish_job.
+        if started && result.as_ref().is_err_and(unreachable) {
+            let readback = match get(h, id).await {
+                Err(e) if unreachable(&e) => get(h, id).await,
+                other => other,
+            };
+            match readback {
+                Ok(d) if d.value["status"] == "queued" && !*self.quiet.borrow() => {}
+                Ok(d) => {
+                    started = d.value["status"] == "running" && self.current(&d.value);
+                    result = Ok(d);
+                }
+                Err(e) => result = Err(e),
+            }
+        }
+        let queued = result
+            .as_ref()
+            .is_ok_and(|d| self.current(&d.value) && d.value["status"] == "queued");
+        if let Some(turn) = turn {
+            turn.queued = queued;
+        } else if queued && *self.quiet.borrow() {
+            // Reusing a leader's result takes no Turn. A stop during
+            // the read leaves this run for the next holder.
+            self.count_queued(id);
+        }
+        let d = result?;
         if !started {
             return Ok(None);
         }
+        // A fetch handed back to the queue already announced this run.
         if d.value["sent_start"] == true {
             return Ok(Some(d));
         }
@@ -1460,7 +1780,13 @@ impl Worker {
     async fn complete(&self, h: &dyn Hub, id: &str) -> Result<()> {
         // Closure and recovery can complete the same run at the same time.
         let r = get(h, id).await?.value;
-        if pending(&r) || r["published"] == true || !self.owns(&r) {
+        if pending(&r) || !self.owns(&r) {
+            return Ok(());
+        }
+        if let Err(e) = self.retire_return(id) {
+            tracing::warn!(%id, %e, "could not retire queue return");
+        }
+        if r["published"] == true {
             return Ok(());
         }
         if r["taking"] == true {
@@ -1570,6 +1896,9 @@ impl Worker {
     }
 
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        // A late dispatch (including a restored fetch) cannot pass the
+        // start check between this lookup and the terminal write.
+        let _ending = self.ending.get(id.into()).acquire_owned().await?;
         self.stop_local(id).await;
         let d = get(h, id).await?;
         ensure!(self.owns(&d.value), "only the owner can end a run");

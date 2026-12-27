@@ -202,18 +202,13 @@ fn status_at(row: &Value, s: &Summary, width: usize, shown: usize) -> String {
         }
         o.push('\n');
     }
-    body(
-        &mut o,
-        s,
-        row["steps"].as_array().map(Vec::as_slice),
-        width,
-        shown,
-    );
+    body(&mut o, s, Some(row), width, shown);
     o
 }
 
 /// All that follows the first line.
-fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown: usize) {
+fn body(o: &mut String, s: &Summary, row: Option<&Value>, width: usize, shown: usize) {
+    let rows = row.and_then(|r| r["steps"].as_array());
     if let Some(rev) = s.recipe_rev {
         let _ = write!(o, "  imported recipe r{rev}");
         if let Some(sha) = &s.checkout_sha {
@@ -259,7 +254,9 @@ fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown
     if let Some(n) = s.queue_position.filter(|_| s.status == BuildStatus::Queued) {
         let _ = writeln!(o, "  position {n} in the queue of {}", s.host);
     }
-    if let Some(r) = &s.reason {
+    if let Some(wait) = row.and_then(|r| r["handover"].as_str()) {
+        let _ = writeln!(o, "  standby {wait}");
+    } else if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
     if let Some(wait) = &s.admission {
@@ -626,6 +623,9 @@ pub fn resources(rows: &[Value]) -> String {
             .as_f64()
             .map_or_else(|| "-".into(), |n| format!("{n:.2}"));
         let mut notes = Vec::new();
+        if let Some(reason) = row["reason"].as_str() {
+            notes.push(reason.to_owned());
+        }
         let refused = &row["refused"];
         if !refused.is_null() {
             notes.push(format!(

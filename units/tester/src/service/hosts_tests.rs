@@ -226,6 +226,29 @@ async fn a_request_bound_before_it_was_passed_on_is_the_same_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn service_failure_ends_a_registered_run_before_its_first_poll() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let ready = two.example("doc.tester.run.v2", "ready-worker.json");
+    let run = plan::repeat(h.as_ref(), "test-a", OLD, &ready);
+    h.doc_create(&key(OLD), run).await.unwrap();
+
+    // On this single-thread runtime start registers the job and returns
+    // without yielding again. Fail before the service opens, with no
+    // graceful stop or override to settle the job.
+    let w = &tester.jobs;
+    w.start(h.clone()).await.unwrap();
+    assert_eq!(w.at_work(), [OLD]);
+    w.shutdown().await;
+
+    let saved = get(h.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(saved["status"], "not-run");
+    assert_eq!(saved["not_run_cause"], "ended");
+    assert_eq!(saved["published"], true);
+    assert!(w.at_work().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_owner_ends_replaces_or_finishes_a_run() {
     let mut two = Two::new();
     let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
@@ -708,6 +731,58 @@ async fn startup_reads_published_runs_once_and_landing_only_visits_its_own_task(
     tester.jobs.handle(cut.as_ref(), &close).await.unwrap();
     assert!(cut.doc_get(&key(OLD)).await.is_err());
     tester.jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_fetch_cannot_dispatch_during_the_closure_write() -> Result<()> {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let w = &tester.jobs;
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let mut run = plan::repeat(h.as_ref(), "test-a", OLD, &old);
+    run["about"] = json!({"repo":"hgl-ai","issue":12});
+    run["status"] = "running".into();
+    run["taking"] = true.into();
+    let task = task(&run).unwrap();
+    let name = key(OLD);
+    h.doc_create(&name, run).await?;
+    let marker = w.return_marker(OLD);
+    std::fs::create_dir_all(marker.parent().unwrap())?;
+    std::fs::write(&marker, b"")?;
+    let restore = two.p.hub.gate(&format!("put:{name}"));
+    w.start(h.clone()).await?;
+    restore.reached().await;
+    assert!(w.intake.try_lock().is_ok());
+    let mut rows = h.doc_watch(&name).await?;
+    assert_eq!(rows.next().await.unwrap()?.value["status"], "running");
+
+    let tombstone = closing::closed(&task);
+    let fence = two.p.hub.gate(&format!("create:{tombstone}"));
+    let mut decision = two.example("evt.coordinator.decision.v2", "assign.json");
+    decision["env"]["about"] = task;
+    decision["body"]["action"] = "closed".into();
+    let close = message(&decision);
+    let closing = w.handle(h.as_ref(), &close);
+    tokio::pin!(closing);
+    tokio::select! {
+        _ = fence.reached() => {}
+        result = &mut closing => panic!("closure missed the fence: {result:?}"),
+    }
+    // Closure has already cancelled the jobs in its snapshot. The return
+    // can commit, but the job must not start before the tombstone exists.
+    restore.open();
+    assert_eq!(rows.next().await.unwrap()?.value["status"], "queued");
+    assert!(w.at_work().is_empty());
+    assert!(marker.exists());
+    fence.open();
+    closing.await?;
+    w.drained().await;
+    let ended = get(h.as_ref(), OLD).await?.value;
+    assert_eq!(ended["status"], "not-run");
+    assert_eq!(ended["gone"], true);
+    assert!(!marker.exists());
+    w.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

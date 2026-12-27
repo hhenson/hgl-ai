@@ -213,9 +213,17 @@ in the tester's log with its size and the limit, and in the step's reason where
 it was a report that the verdict needs.
 
 The first SIGTERM or SIGINT stops the tester gently (hgl-ai#4091). It takes no
-more messages and starts no more tests. A run that has begun finishes and sends
-its result, and then the tester ends with exit 0. A run that waits for
-its place or another run's result stays `queued`, and the next start takes it up,
+more messages and starts no more tests. A stop takes precedence over a
+simultaneous offer. A run still fetching its pack or the build under test
+interrupts the read and waits for any local copy to stop. It removes partial
+files, clears fetch progress and returns to the queue with its original ID.
+The next tester keeps the admission claim and sends no duplicate start event.
+This also applies while the service is still announcing its start. If the hub
+loses the reply to the queue write, the tester reconciles the run record
+before deciding whether work remains.
+A run past preparation finishes and sends its result. The tester then exits
+with code 0. A run waiting for a place or another run's result stays
+`queued`, and the next start takes it up,
 as it does a night's plan. The log names the runs that the exit waits for. No
 limit of the tester ends that wait: each step has its own time limit. A second
 signal ends the running tests as not run (`ended`). So does a failure of the
@@ -236,6 +244,27 @@ host starts no other. A signal ends a standby at once. A tester that is
 ending the commands that were left finishes that first, and keeps the lock until then
 (hgl-ai#4642). A standby that cannot take
 over, as where a launch record proves nothing, ends with the error.
+
+When a fetch stops before its first step, the tester removes partial files
+and marks the run for return in the host index. It allows up to five seconds
+for the queue update. If the hub stays unavailable, the next lock holder
+uses the marker to return the run without publishing a verdict. It starts
+other queued work without waiting for that update. While steps drain, the
+outgoing slot rechecks uncertain writes and counts each confirmed return
+once. A new attempt or a final outcome clears the marker.
+
+During hand-over, `test resources` and `test status RUN` show the outgoing
+process ID and the run IDs it still holds. When an older tester reports only
+counts, the standby reads the live locks and checks which runs have started.
+The standby keeps its marker separate from the counts and refreshes it
+every 10 seconds. After 30 seconds without a refresh, the commands show
+the run's own queue reason again.
+
+The host row records when a queue first has a free place and resets that
+time on a step start. It also reports the threshold for the queue alert.
+Set `queue_stall_seconds` under `[tester]` and restart to change the default
+of 180 seconds. The watcher work in #6292 covers raising and clearing the
+alert and treating zero as disabled.
 
 Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
 for that, in `program` of its `root`, from its start to its end. So a roll that replaces the
