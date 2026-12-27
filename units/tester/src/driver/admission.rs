@@ -2497,13 +2497,19 @@ mod tests {
         }
         let mut host = Host::with_ledger(
             100,
-            || Ok(Capacity { bytes: FREE.load(Ordering::SeqCst) }),
+            || {
+                Ok(Capacity {
+                    bytes: FREE.load(Ordering::SeqCst),
+                })
+            },
             true,
             None,
         );
         let h = Arc::get_mut(&mut host).unwrap();
         h.readings = Some(Mutex::new(Readings::by(pass)));
-        h.clock = Some(Box::new(|_| Duration::from_millis(NOW.load(Ordering::SeqCst))));
+        h.clock = Some(Box::new(|_| {
+            Duration::from_millis(NOW.load(Ordering::SeqCst))
+        }));
         let held = host.build().client(|| {}).take(30, false).unwrap();
         held.registration()
             .record_start(Some("held".into()), Duration::ZERO);
