@@ -10,7 +10,7 @@ use kit::{
     Check, HubError,
     clock::{Clock, parse_stamp},
 };
-use std::process::Stdio;
+use std::{collections::BTreeSet, process::Stdio};
 use tokio::{
     io::AsyncReadExt,
     process::Command,
@@ -242,7 +242,11 @@ impl Pace {
 /// What was last read of each login: for health, and for the check before a
 /// turn.
 #[derive(Clone, Default)]
-pub(super) struct Shown(Arc<Mutex<BTreeMap<String, Seen>>>, Arc<Notify>);
+pub(super) struct Shown(
+    Arc<Mutex<BTreeMap<String, Seen>>>,
+    Arc<Notify>,
+    Arc<Mutex<BTreeSet<String>>>,
+);
 
 struct Seen {
     login: Login,
@@ -400,7 +404,22 @@ impl Shown {
 
     pub fn checks(&self) -> Vec<Check> {
         let seen = self.0.lock().unwrap();
-        seen.iter().map(|(name, seen)| seen.check(name)).collect()
+        let missing = self.2.lock().unwrap();
+        seen.iter()
+            .map(|(name, seen)| seen.check(name))
+            .chain(
+                missing
+                    .iter()
+                    .filter(|name| !seen.contains_key(*name))
+                    .map(|name| {
+                        Check::warn(
+                            format!("login {name}"),
+                            "named in the rules but not registered on this host",
+                            format!("check this host's login registration for {name}"),
+                        )
+                    }),
+            )
+            .collect()
     }
 }
 
@@ -771,9 +790,8 @@ impl Accounts {
         }
     }
 
-    /// Follow the logins of the host file and `<data_dir>/logins/*.toml` as they
-    /// are now. Read at each beat, so a login that install adds, renews or removes
-    /// needs no restart, and no row of the rules.
+    /// Follow the logins registered on the host and flag any missing entries
+    /// named by the rules. A local registration can be read before the rules name it.
     pub fn set(&mut self, bus: &Bus, opts: &Options, tuning: &Tuning, rules: &Value) {
         let own = own_user();
         self.follow(bus, &opts.logins, tuning, rules, |login| {
@@ -784,6 +802,19 @@ impl Accounts {
                 None => Arc::new(Program::of(opts, login, own.as_deref())),
             }
         });
+        let missing: BTreeSet<_> = rules["accounts"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, row)| row["host"] == opts.host && !opts.logins.contains_key(*name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut shown_missing = self.shown.2.lock().unwrap();
+        for name in missing.difference(&shown_missing) {
+            tracing::warn!("login {name}: named in the rules but not registered on this host");
+        }
+        *shown_missing = missing;
+        drop(shown_missing);
         // A login that is new here can have been told of before.
         self.take_told();
     }
@@ -948,8 +979,16 @@ impl Reader {
                     applied
                 }
                 Ok(Read::Shared) => self.shown.change_if(&self.name, generation, |s| {
+                    if s.shared != now.beside {
+                        tracing::warn!(
+                            "login {}: shares a native login with {}",
+                            self.name,
+                            now.beside.join(", ")
+                        );
+                    }
                     s.shared = now.beside.clone();
                     s.found = None;
+                    s.fault = None;
                 }),
                 Err(fault) => self.fault_if(generation, fault),
             };
@@ -1058,7 +1097,16 @@ impl Reader {
                 of("observed_at")
             )
         } else {
-            format!("not signed in, read {}", utc_stamp(clock.now()))
+            let status = if said.result["code"] == "no-login" {
+                tracing::warn!(
+                    "login {}: usage could not find its login directory",
+                    self.name
+                );
+                "login directory missing"
+            } else {
+                "not signed in"
+            };
+            format!("{status}, read {}", utc_stamp(clock.now()))
         };
         body["login"] = json!(self.name);
         body["user"] = json!(login.user);

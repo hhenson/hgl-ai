@@ -712,13 +712,7 @@ impl Bridge {
                     }
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
-                        self.retune();
-                        self.accounts.set(
-                            &self.bus,
-                            &self.opts,
-                            &self.state.tuning,
-                            &self.state.rules,
-                        );
+                        self.refresh_logins();
                         self.beat_seats(&bus).await?;
                         self.beat_bound().await;
                         self.discover(&mut workers).await;

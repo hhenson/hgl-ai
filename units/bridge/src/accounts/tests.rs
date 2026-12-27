@@ -200,6 +200,39 @@ async fn a_login_is_reported_with_its_own_times_before_any_rules() {
     t.shows("main", "ok", "signed in as 0123456789ab").await;
 }
 
+#[test]
+fn health_names_unregistered_logins_of_this_host() {
+    let mut t = T::new();
+    let opts: Options = serde_json::from_value(json!({
+        "host": PLAYED_HOST,
+        "roles": "roles",
+        "data_dir": "data",
+    }))
+    .unwrap();
+    let rules = json!({"accounts": {
+        "missing": {"host": PLAYED_HOST, "runtime": "codex", "user": "hgl"},
+        "remote": {"host": "second", "runtime": "agy", "user": "hgl"},
+    }});
+    t.accounts.set(&t.bus, &opts, &opts.tuning, &rules);
+    let checks = t.accounts.shown.checks();
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].line().contains("login missing:"));
+    assert!(checks[0].line().contains("not registered on this host"));
+
+    t.accounts.set(&t.bus, &opts, &opts.tuning, &Value::Null);
+    assert!(t.accounts.shown.checks().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_login_directory_is_reported_in_health() {
+    let mut t = T::new();
+    t.follow(&logins(&[("main", "hgl")]), &Value::Null);
+    let missing = json!({"error":"private words","code":"no-login"});
+    t.reading(1, missing, 1).await;
+    assert_eq!(t.reported(1).await[0].body["signed_in"], false);
+    t.shows("main", "warn", "login directory missing").await;
+}
+
 /// #3803: a login that is signed in again is not held for the rest of `usage_every_s`.
 #[tokio::test(start_paused = true)]
 async fn a_signed_out_login_is_read_again_after_the_least_time() {
