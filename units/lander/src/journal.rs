@@ -48,7 +48,7 @@ pub(crate) struct TrainGate {
     pub platforms: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<Search>,
-    /// A discarded search cannot reuse the gate whose documents changed.
+    /// A new admission or discarded search starts a distinct set of requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<String>,
 }
@@ -339,7 +339,7 @@ pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 use train::SavedTrain;
-pub(crate) use train::{MemberCheck, TrainWork, train_key};
+pub(crate) use train::{MemberCheck, TrainWork, publication_key, train_key};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";

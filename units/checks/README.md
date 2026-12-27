@@ -122,7 +122,8 @@ to gains a reference that leads to the changed schema.
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`
 command still checks example compatibility. A change to `kit/Cargo.toml` or
-`kit/Cargo.lock` may refresh unit locks: each is a regular file before and after, and
+`kit/Cargo.lock` may refresh the locks of the units and of the tests in `integration/`: each
+is a regular file before and after, and
 nothing else changes. No other change crosses areas, also not one that adds this unit's
 manifest.
 The pin of a submodule is a path of its area, also where `.gitmodules` says to ignore it.

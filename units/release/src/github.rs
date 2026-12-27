@@ -177,6 +177,7 @@ pub struct Run {
     pub path: String,
     pub event: String,
     /// The branch, or the tag that was pushed.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub head_branch: Option<String>,
     pub head_sha: String,
     pub status: String,

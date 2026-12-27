@@ -31,6 +31,7 @@ impl Service {
             .arg(root)
             .arg(tree)
             .env("GIT_DIR", tree.join(".git"))
+            .env("JOB_PROBE", std::env::current_exe().unwrap())
             .env("EVENTS", prefix)
             .env("PID_FILE", tree.join("pids"))
             .env(
@@ -312,4 +313,191 @@ artifacts = ["alias/secret.txt"]
     );
     next.ask(json!({"cmd":"handover"}), "handover");
     next.exit(true);
+}
+
+// Re-enter this test binary as a PowerShell child. A distinct exit code
+// proves that the harness actually ran the probe, even if a filter changes.
+#[test]
+fn step_job_memory_limit() {
+    use windows_sys::Win32::System::JobObjects::{
+        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject,
+    };
+    if std::env::var_os("JOB_PROBE").is_some() {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: NULL selects our immediate job. The buffer has the
+        // information class's size and stays live through the query.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                ptr::from_mut(&mut info).cast(),
+                size_of_val(&info) as u32,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        let required = JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        assert_eq!(info.BasicLimitInformation.LimitFlags & required, required);
+        assert_eq!(info.JobMemoryLimit, 3 << 30);
+        std::process::exit(43);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let source = dir.path().join("source");
+    crate::revision::revisions(&source);
+    let head = crate::revision::commit(
+        &source,
+        r#"
+repo = "tiny"
+[[step]]
+name = "probe"
+memcap_gb = 3
+run.windows = "& $env:JOB_PROBE --exact windows::prepared::step_job_memory_limit"
+"#,
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"))
+        .arg("build-one")
+        .arg(&source)
+        .arg("probe")
+        .env("JOB_PROBE", std::env::current_exe().unwrap())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(43));
+    acquired(std::thread::spawn({
+        let source = source.clone();
+        move || drop(Checkout::open(&source).unwrap())
+    }));
+    for (mode, request) in [
+        ("--prepared", json!({"cmd":"run","id":FIRST,"step":"probe"})),
+        ("--fetch", json!({"cmd":"run","id":SECOND,"head":head})),
+    ] {
+        let mut service = Service::spawn(&root, &source, "limits", mode);
+        assert_eq!(service.read()["status"], "active");
+        let id = request["id"].clone();
+        service.ask(request, "running");
+        let result = service.ask(json!({"cmd":"wait","id":id}), "fail");
+        assert_eq!(result["code"], 43, "{result}");
+        service.ask(json!({"cmd":"handover"}), "handover");
+        service.exit(true);
+    }
+}
+
+#[test]
+fn native_hub_owner_serves_the_published_pack_and_individual_step_log_on_replay() {
+    use hgl_ai_builder::{windows::prepared::hub::Native, windows_hub::Backend};
+    use std::{io::Read, sync::Arc};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    crate::revision::revisions(&source);
+    let unit = source.join("units/sample");
+    fs::create_dir_all(&unit).unwrap();
+    fs::write(unit.join("source"), "v1").unwrap();
+    crate::revision::git(&source, &["add", "units"]);
+    let version =
+        crate::revision::commit(&source, "repo='demo'\n[[step]]\nname='old'\nrun='exit 0'\n");
+    let head = crate::revision::commit(
+        &source,
+        r#"
+repo = "demo"
+unit = "sample"
+[[step]]
+name = "prepare"
+run.windows = "Write-Output 'first output'"
+[[step]]
+name = "pack"
+run.windows = '''
+New-Item -ItemType Directory tests | Out-Null
+Set-Content -Encoding ASCII tests/one.ps1 "Write-Output 'ok'"
+@'
+repo = "demo"
+unit = "sample"
+[[step]]
+name = "example"
+run.windows = "& ./tests/one.ps1"
+'@ | Set-Content -Encoding ASCII tests.toml
+Write-Output 'pack output'
+'''
+artifacts = ["./tests.toml", "./tests/*.ps1"]
+"#,
+    );
+    let root = Arc::new(BuilderRoot::open(&dir.path().join("builder")).unwrap());
+    let backend = Native::new(
+        env!("CARGO_BIN_EXE_hgl-ai-builder").into(),
+        root,
+        source.as_os_str(),
+    )
+    .unwrap();
+    let result = backend.build(FIRST, &head, "demo", "sample").unwrap();
+    assert_eq!(result["status"], "pass", "{result}");
+    assert_eq!(
+        backend.build(FIRST, &head, "demo", "sample").unwrap(),
+        result
+    );
+    assert_eq!(result["version"], version);
+    let row = json!({"id":FIRST,"repo":"demo","unit":"sample","head":head,"version":version,
+        "recipe_rev":result["recipe"]["rev"],"steps":result["steps"]});
+    let read = |path| {
+        let mut text = String::new();
+        backend
+            .read(&row, path)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    assert!(read("artifacts/pack/tests.toml").contains("one.ps1"));
+    assert!(read("artifacts/pack/tests/one.ps1").contains("Write-Output"));
+    let log = read(result["steps"][1]["log"].as_str().unwrap());
+    assert!(
+        log.contains("pack output") && !log.contains("first output"),
+        "{log}"
+    );
+    assert!(backend.read(&row, "artifacts/../result.json").is_err());
+    let mut other = row.clone();
+    other["head"] = version.into();
+    assert!(backend.read(&other, "artifacts/pack/tests.toml").is_err());
+    let wrong = backend.build(SECOND, &head, "other", "sample").unwrap();
+    assert_eq!(wrong["status"], "not-run");
+    assert_eq!(wrong["steps"], json!([]));
+    assert!(wrong["reason"].as_str().unwrap().contains("another unit"));
+    let partial = crate::revision::commit(
+        &source,
+        r#"
+repo = "demo"
+unit = "sample"
+[[step]]
+name = "early"
+run.windows = "Write-Output 'visible password=&quot;REVIEW_ONLY_SAMPLE WIDER_MARKER&quot; after'"
+[[step]]
+name = "unstaged"
+needs = ["sdk:example", "step:early"]
+run.windows = "exit 1"
+"#,
+    );
+    let ended = backend.build(THIRD, &partial, "demo", "sample").unwrap();
+    assert_eq!(ended["status"], "not-run", "{ended}");
+    assert!(
+        ended["reason"]
+            .as_str()
+            .unwrap()
+            .contains("unstaged dependency")
+    );
+    let mut pending = row;
+    pending["id"] = THIRD.into();
+    pending["head"] = partial.into();
+    pending["steps"] = ended["steps"].clone();
+    pending["recipe_rev"] = ended["recipe"]["rev"].clone();
+    let mut early = String::new();
+    backend
+        .read(&pending, "step-0.log")
+        .unwrap()
+        .read_to_string(&mut early)
+        .unwrap();
+    assert!(
+        early.contains("visible") && !early.contains("WIDER_MARKER"),
+        "{early}"
+    );
 }

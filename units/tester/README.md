@@ -440,14 +440,17 @@ The console and `hgl-ai test resources`
 show slots, slots in use, waiting, CPUs per step and load. JSON includes
 overrides. Waiting steps pick up the change. Running steps keep their count through completion. Without
 a pool, the tester resolves counts when it prepares the recipe.
-`test status` shows waiting requests and the jobs held by each run and step
-at the last admission check, including other runs in the pool.
+Gate runs take the next free place before ordinary runs. Their ready steps
+also go first in the pool, even across handover. A custom selection from a
+gate build remains ordinary. `test status` shows the first waiting step,
+the memory requested and available, or the earlier request holding it up.
 
 ## The memory that a step reserves
 
 With `[tester.resources] concurrency` set, a step reserves memory in the host's pool
 before it starts (hgl-ai#4398). That is what the step was measured to use: the highest
-`peak_bytes` of its last runs and a margin, but no more than its limit or the pool. The
+`peak_bytes` of its last runs plus a margin, scaled by `step_count_percent`
+and rounded up to bytes, at most its limit or the pool. The
 runs that count are those of the same repository, unit, step and purpose on this
 platform and processor, passed or failed. A step that was stopped does not count.
 
@@ -475,6 +478,8 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_backfill_seconds` | 120 | 0 to 4294967295 | Backfill window for legacy requests. |
 | `slots` | `concurrency` (at least 1) | 1 to 4294967295 | Runs at a time. |
 | `step_jobs` | 8 | 1 to 1024 | Default CPUs per step. |
+| `step_count_percent` | 100 | 1 to 100 | Percentage of the measured reservation. Estimates for extra jobs stay whole. |
+| `step_small_mib` | 1024 | 0 to 1048576 | A measured peak at or below this many MiB before margin and scaling skips the memory wait. The grant still counts. Zero disables this. |
 | `step_peak_runs` | 10 | 0 to 1000 | How many of the last measured runs count. A very high peak drops out after that many. 0: each step reserves as before its first run. |
 | `step_peak_margin_percent` | 10 | 0 to 1000 | The margin, in percent of the peak. |
 | `step_peak_margin_mib` | 256 | 0 to 1048576 | The least margin. |
@@ -566,6 +571,25 @@ two count for nothing, and all is as before.
 - **Removed** when the run ends, also one that failed, and after a kill at the next start.
   After a cap that ended without its result it stays until then, as a command may still use
   it. Each `root` has a directory of its own in `scratch` and removes nothing else there.
+
+## Windows x64
+
+Use `hgl-ai-tester test serve` with a private tester root and the hub
+settings for its host. Start the replacement from a separate installation.
+Its health shows standby until the current tester drains and releases
+`tester.lock`. Send Ctrl+Break to the old process group to start the drain.
+
+Use trusted packs. Each step runs in its own copy, with prerequisite
+outputs and no checkout. Use `run.windows` for Windows PowerShell and
+`& ./tests/example.exe` for a packed program. The tester rejects reparse
+points in the pack. It assigns the worker to the kit job with the step
+memory limit before launching PowerShell. The job controls resource use
+and process lifetime. Steps run with the tester account's permissions.
+
+If a job loses its supervisor or drain fails, a marker remains under
+`records/jobs`. A replacement refuses takeover before scratch or claim
+cleanup. Verify the old job and all descendants have exited before
+removing its marker and restarting the service.
 
 ## Running
 
