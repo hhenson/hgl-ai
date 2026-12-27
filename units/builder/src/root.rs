@@ -10,6 +10,8 @@ pub mod client {
 pub mod config;
 pub mod powershell;
 pub mod recipe;
+#[cfg(any(windows, feature = "integration"))]
+pub mod revision;
 #[cfg(windows)]
 pub mod windows;
 

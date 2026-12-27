@@ -8892,11 +8892,13 @@ async fn losing_ready_retires_only_admission_waits_even_after_restart() {
     let mut question = park_for("owner");
     question["env"]["about"]["ask"] = json!("q-1234abcd");
     apply(&p, &c, question, 2).await;
-    apply(&p, &c, admission("paused"), 3).await;
+    apply(&p, &c, refused_at("paused", 1), 3).await;
+    assert_status_word(&c, "paused").await;
     apply(&Projector::default(), &c, labelled(&["needs-owner"]), 4).await;
     let task = get(&c, "task.demo.12").await;
     assert_waits(&task, "owner", "dependency");
-    assert_eq!(task["state"]["place"], 2);
+    // Dropping admission reveals the named wait again at this transition.
+    assert_eq!(task["state"]["place"], 4);
     assert!(task.get("queue").is_none());
 }
 
