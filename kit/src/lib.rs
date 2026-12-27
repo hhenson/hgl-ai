@@ -13,6 +13,7 @@ pub mod admission;
 pub mod apple;
 pub mod clock;
 pub mod command;
+pub mod failure_log;
 pub mod hub;
 pub mod lease;
 pub mod log;
