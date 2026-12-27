@@ -750,7 +750,7 @@ impl Pool<'_> {
         if current.is_none() || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
-        let active = s.readable(active);
+        let active = self.reviewable(active, w);
         let counts = self.counts(Some(w), &BTreeSet::new());
         let own = self.kept(&w.task, w, None);
         let none = BTreeSet::new();
@@ -923,7 +923,7 @@ impl Pool<'_> {
         if start || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
-        let active = s.readable(active);
+        let active = self.reviewable(active, w);
         let choice = self.choose(w, class, request, host, &active, filter);
         let Some(full) = admission else {
             return choice;
@@ -1058,6 +1058,40 @@ impl Pool<'_> {
         Err(cause::any(refused).expect("all candidates refused"))
     }
 
+    /// A task with no configured independent reviewer cannot reserve future
+    /// reviews or release its bindings in another task's landing plan.
+    fn reviewable(&self, active: BTreeSet<Task>, worker: &Worker) -> BTreeSet<Task> {
+        let mut active = self.snapshot.readable(active);
+        active.retain(|task| {
+            if *task == worker.task {
+                return true;
+            }
+            let Some(class) = self.snapshot.tasks.get(task).and_then(|work| work.class) else {
+                return true;
+            };
+            let Ok(reviews) = self.reviews(task, class, worker, None) else {
+                return true;
+            };
+            !reviews.stages.iter().any(|stage| {
+                let mut offers = self.rules.offers(stage, class).filter(|offer| {
+                    offer
+                        .accounts
+                        .iter()
+                        .any(|a| self.rules.accounts.contains_key(a))
+                });
+                offers.next().is_some_and(|first| {
+                    std::iter::once(first).chain(offers).all(|offer| {
+                        matches!(
+                            self.barred(stage, class, &reviews.writers, &offer.model),
+                            Ok(Some(_))
+                        )
+                    })
+                })
+            })
+        });
+        active
+    }
+
     // Account for the proposed worker and keep every other binding fixed.
     fn reviews(
         &self,
@@ -1101,9 +1135,8 @@ impl Pool<'_> {
             if replacement.is_some() && w == *worker {
                 continue; // pick already checked this reviewer.
             }
-            let mut bound = false;
+            let mut needs_review = true;
             for b in s.bindings(&w) {
-                bound = true;
                 let model = b.model.as_deref();
                 let model = model.ok_or_else(|| Refusal::wrong("missing review model"))?;
                 if let Some(family) = self.barred(&w, class, &writers, model)? {
@@ -1115,9 +1148,11 @@ impl Pool<'_> {
                         return Err(why);
                     }
                     conflict = Some(why);
+                } else {
+                    needs_review = false;
                 }
             }
-            if !bound {
+            if needs_review {
                 stages.push(w);
             }
         }
@@ -1125,7 +1160,10 @@ impl Pool<'_> {
         // Workflow 12 requires an independent account for every unbound
         // stage even when temporary limits leave the landing count unchanged.
         if new_family {
-            for stage in &stages {
+            for stage in stages
+                .iter()
+                .filter(|stage| s.bindings(stage).next().is_none())
+            {
                 let independent = self.rules.offers(stage, class).any(|offer| {
                     self.barred(stage, class, &writers, &offer.model)
                         .is_ok_and(|family| family.is_none())
