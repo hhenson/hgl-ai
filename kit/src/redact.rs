@@ -350,17 +350,6 @@ impl Line {
         }
     }
 
-    /// A single-quoted fragment of a nested command can start the value or
-    /// follow another fragment, including one in double quotes.
-    fn nested(&self, at: usize) -> Option<Step> {
-        let quote = self.quotes[at].quote;
-        if quote.mark != b'\'' {
-            return None;
-        }
-        let open = self.reopened(at, quote)?;
-        Some(Step::Nested { open, quoted: true })
-    }
-
     /// The end of the text in the shell's `$'` at `open` if the first quote that closes it is
     /// an escaped one in `json`.
     fn json_end(&self, open: usize, json: impl Fn(Quote) -> bool) -> Option<usize> {
@@ -752,7 +741,9 @@ fn fields(s: &str) -> Vec<Range<usize>> {
         let before_quote = before.map(|before| line.quotes[before].quote);
         let mut header = before;
         let first = line.quote_at(from);
-        let nested = first.and_then(|i| line.nested(i));
+        let nested = first
+            .filter(|&i| line.quotes[i].quote.mark == b'\'')
+            .and_then(|i| line.reopened(i, line.quotes[i].quote));
         if let Some(first) = first
             && !digest
             && after_scheme(line.quotes[first].text()).1
@@ -871,13 +862,13 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     unclosed: Unclosed::Line,
                 }
             })];
-            if second && let Some(step) = nested {
-                steps.push(step);
+            if second && let Some(open) = nested {
+                steps.push(Step::Nested { open, quoted: true });
             }
             // Where a quote can be read in two ways, the value has the text of both. A step
             // that an earlier name went through adds what that name's value has. It is gone
             // through again if that name is in other quotes.
-            while let Some(step) = steps.pop() {
+            'steps: while let Some(step) = steps.pop() {
                 if line.is_spent() {
                     end = line.end;
                     break;
@@ -948,9 +939,6 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     }
                     Step::Closed { close, open } => match line.joined(close) {
                         Some(next) => {
-                            if second && let Some(step) = line.nested(next) {
-                                steps.push(step);
-                            }
                             // After the fragment, and as after a word.
                             steps.push(line.next(s, next, Some(open), around));
                             steps.push(Step::Stops {
@@ -962,26 +950,42 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     },
                     Step::Nested { open, quoted } => {
                         let quote = line.quotes[open].quote;
-                        let text = line.quotes[open].text();
-                        let close = line.closed(open, quote, false).map(|(i, _)| i);
-                        let until = close.map_or(line.end, |i| line.quotes[i].at);
-                        if !quoted && let Some(stop) = line.stop(text..until, around) {
-                            // A double quote either closes the log text or opens another
-                            // fragment of this assignment in the nested command.
-                            if let Some(i) = line.quote_at(stop)
-                                && !around(line.quotes[i].quote)
-                            {
-                                steps.push(Step::Opens {
-                                    open: i,
-                                    after: i,
-                                    unclosed: Unclosed::Line,
-                                });
-                            } else {
+                        let mut at = line.quotes[open].text();
+                        let mut close = line.closed(open, quote, false);
+                        // Stay in the nested command across double-quoted fragments.
+                        // A single quote inside one is literal, even when the outer
+                        // shell closes and reopens its quotes to write it.
+                        while !quoted
+                            && let Some(stop) = line.stop(
+                                at..close.map_or(line.end, |(i, _)| line.quotes[i].at),
+                                around,
+                            )
+                        {
+                            let Some(i) = line
+                                .quote_at(stop)
+                                .filter(|&i| !around(line.quotes[i].quote))
+                            else {
                                 steps.push(Step::Ends(stop));
+                                continue 'steps;
+                            };
+                            let Some((last, _)) = line.closed(i, line.quotes[i].quote, false)
+                            else {
+                                steps.push(Step::Ends(line.end));
+                                continue 'steps;
+                            };
+                            if around(line.quotes[last].quote) {
+                                steps.push(Step::Ends(line.quotes[last].at));
+                                continue 'steps;
                             }
-                            continue;
+                            while let Some((i, _)) = close
+                                && i < last
+                                && let Some(next) = line.reopened(i, quote)
+                            {
+                                close = line.closed(next, quote, false);
+                            }
+                            at = line.quotes[last].text();
                         }
-                        let Some(close) = close else {
+                        let Some((close, _)) = close else {
                             steps.push(Step::Ends(line.end));
                             continue;
                         };
@@ -1020,21 +1024,10 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                         }
                         let stop = plain.end;
                         let end = if word_end > at { word_end } else { stop };
-                        match line.quote_at(stop) {
-                            Some(quote) => {
-                                // Unquoted text can join a double-quoted fragment to a
-                                // nested single-quoted one. A word inside single quotes
-                                // instead meets the closing sequence of its own fragment.
-                                if second
-                                    && s[..at].ends_with('"')
-                                    && let Some(step) = line.nested(quote)
-                                {
-                                    steps.push(step);
-                                }
-                                steps.push(Step::Stops { quote, end })
-                            }
-                            None => steps.push(Step::Ends(end)),
-                        }
+                        steps.push(match line.quote_at(stop) {
+                            Some(quote) => Step::Stops { quote, end },
+                            None => Step::Ends(end),
+                        });
                     }
                 }
             }
