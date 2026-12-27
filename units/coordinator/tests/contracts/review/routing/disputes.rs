@@ -334,32 +334,41 @@ async fn a_ready_of_an_earlier_evt_disputes_no_finding_of_todays() {
 /// the first stood, at the same place of another EVT. Both EVTs have gone since.
 #[tokio::test]
 async fn a_note_of_one_finding_tells_no_other_at_its_place() {
-    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
-    upgrade(&p, 20);
-    let _a = p.answer_requests(&unit).await;
-    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
-    give(&ctx, &answer(&p, &asks(&p)[0], "first", NEON, "clean")).await;
-    let last = answer(&p, &asks(&p)[1], "last", CARBON, "findings");
-    give(&ctx, &last).await;
-    assert_eq!(all(&p, "note.sendback").len(), 1);
-    revise(&p, "coordinator", "doc.coordinator.pool", |v| {
-        let first = &mut v["row"]["proofs"]["seen"]["first"];
-        assert_eq!(first["verdict"], "clean");
-        first["verdict"] = json!("findings");
-        first["seq"] = json!(last.place.seq);
-    })
-    .await;
-    unmark(&ctx).await;
-    remake(&p);
-    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
-    let backs = all(&p, "note.sendback");
-    assert_eq!((backs.len(), asks(&p).len()), (2, 2));
-    for part in ["first: `src/a.rs:3`", "last: `src/a.rs:3`"] {
-        assert!(text(&backs[1]).contains(part), "{part}");
+    // A still older version saved no digest of a receipt. Then both say the same.
+    for digest in [true, false] {
+        let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+        upgrade(&p, 20);
+        let _a = p.answer_requests(&unit).await;
+        give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+        give(&ctx, &answer(&p, &asks(&p)[0], "first", NEON, "clean")).await;
+        let last = answer(&p, &asks(&p)[1], "last", CARBON, "findings");
+        give(&ctx, &last).await;
+        assert_eq!(all(&p, "note.sendback").len(), 1);
+        revise(&p, "coordinator", "doc.coordinator.pool", |v| {
+            let seen = &mut v["row"]["proofs"]["seen"];
+            assert_eq!(seen["first"]["verdict"], "clean");
+            seen["first"]["verdict"] = json!("findings");
+            seen["first"]["seq"] = json!(last.place.seq);
+            if !digest {
+                for id in ["first", "last"] {
+                    seen[id].as_object_mut().unwrap().remove("original");
+                    seen[id]["evidence"] = json!("P2 `src/a.rs:3`");
+                }
+            }
+        })
+        .await;
+        unmark(&ctx).await;
+        remake(&p);
+        give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+        let backs = all(&p, "note.sendback");
+        assert_eq!((backs.len(), asks(&p).len()), (2, 2), "{digest}");
+        let heading = format!(", receipt at EVT {}:", last.place.seq);
+        let named = |note| text(note).matches(&heading).count();
+        assert_eq!((named(&backs[0]), named(&backs[1])), (1, 2), "{digest}");
+        // The author has both now, so a reviewer is asked for its answer.
+        give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+        let sent = (all(&p, "note.sendback").len(), asks(&p).len());
+        assert_eq!((sent, waits(&p)), ((2, 3), 0), "{digest}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
-    // The author has both now, so a reviewer is asked for its answer.
-    give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
-    assert_eq!((all(&p, "note.sendback").len(), asks(&p).len()), (2, 3));
-    assert_eq!(waits(&p), 0);
-    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }

@@ -4,172 +4,13 @@
 pub mod job;
 pub mod prepared;
 
+pub use hgl_ai_kit::windows::Claim;
+use hgl_ai_kit::windows::{Directory, Lock};
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
-    path::{Component, Path, PathBuf, Prefix},
+    path::Path,
     process::ExitStatus,
 };
-
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, FILE_SHARE_WRITE,
-};
-
-fn invalid(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("unsafe builder path: {}", path.display()),
-    )
-}
-
-// Win32 recognizes a device even with an extension or a superscript digit.
-fn device(name: &str) -> bool {
-    let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
-    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
-    match stem.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
-        other => matches!(
-            other
-                .strip_prefix("COM")
-                .or_else(|| other.strip_prefix("LPT")),
-            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-        ),
-    }
-}
-
-// No device namespace, drive-relative names, streams or components Win32
-// might trim to a different name (including a parent directory).
-fn validate(path: &Path) -> io::Result<()> {
-    for part in path.components() {
-        match part {
-            Component::Prefix(p)
-                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-                    && path.is_absolute() => {}
-            Component::RootDir if path.is_absolute() => {}
-            Component::CurDir => {}
-            Component::Normal(name) => {
-                let name = name.to_string_lossy();
-                if name.ends_with([' ', '.']) || name.contains([':', '/', '\\']) || device(&name) {
-                    return Err(invalid(path));
-                }
-            }
-            _ => return Err(invalid(path)),
-        }
-    }
-    Ok(())
-}
-
-// Open the final component itself. Inspect the handle, never a second
-// lookup by name. In particular, a junction can look like a directory.
-fn checked(path: &Path, options: &mut OpenOptions, directory: bool) -> io::Result<File> {
-    let file = options
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    let meta = file.metadata()?;
-    let expected = if directory {
-        meta.is_dir()
-    } else {
-        meta.is_file()
-    };
-    if !expected || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(invalid(path));
-    }
-    Ok(file)
-}
-
-struct Directory {
-    path: PathBuf,
-    pins: Vec<File>,
-}
-
-impl Directory {
-    fn open(path: &Path, create: bool) -> io::Result<Self> {
-        validate(path)?;
-        let absolute = std::path::absolute(path)?;
-        validate(&absolute)?;
-        let mut dir = Self {
-            path: PathBuf::new(),
-            pins: Vec::new(),
-        };
-        for part in absolute.components() {
-            dir.path.push(part);
-            if matches!(part, Component::Normal(_)) {
-                dir.pin(create)?;
-            }
-        }
-        Ok(dir)
-    }
-
-    fn pin(&mut self, create: bool) -> io::Result<()> {
-        let open = || {
-            checked(
-                &self.path,
-                // Cargo opens the parent for writing to create output directories.
-                File::options().share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
-                true,
-            )
-        };
-        let file = match open() {
-            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-                match fs::create_dir(&self.path) {
-                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-                    _ => {}
-                }
-                open()?
-            }
-            file => file?,
-        };
-        self.pins.push(file);
-        Ok(())
-    }
-
-    fn lock_file(&self, name: &str, create: bool) -> io::Result<File> {
-        // Preserve any cleanup marker on open. Contenders use the same
-        // file, including over a crash. Only the OS lock denotes ownership.
-        checked(
-            &self.path.join(name),
-            File::options()
-                .create(create)
-                .truncate(false)
-                .write(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
-            false,
-        )
-    }
-
-    fn lock(&self, name: &str, wait: bool) -> io::Result<Option<Lock>> {
-        let file = self.lock_file(name, true)?;
-        if wait {
-            file.lock()?;
-        } else {
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(TryLockError::WouldBlock) => return Ok(None),
-                Err(TryLockError::Error(e)) => return Err(e),
-            }
-        }
-        Ok(Some(Lock(file)))
-    }
-
-    fn claim(&self, name: &str, wait: bool) -> io::Result<Option<Claim<'_>>> {
-        Ok(self.lock(name, wait)?.map(|file| Claim {
-            _file: file,
-            _dir: self,
-        }))
-    }
-}
-
-struct Lock(File);
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        // Implicit unlock on close may lag the handover.
-        let _ = self.0.unlock();
-    }
-}
 
 /// Root leadership and individual build ownership have independent lifetimes
 /// (#4955). A draining builder retains each build until publication and
@@ -179,16 +20,10 @@ pub struct BuilderRoot {
     live: Directory,
 }
 
-#[must_use]
-pub struct Claim<'a> {
-    _file: Lock,
-    _dir: &'a Directory,
-}
-
 impl BuilderRoot {
     pub fn open(root: &Path) -> io::Result<Self> {
         let root = Directory::open(root, true)?;
-        let live = Directory::open(&root.path.join("live"), true)?;
+        let live = Directory::open(&root.path().join("live"), true)?;
         Ok(Self { root, live })
     }
 
@@ -218,7 +53,7 @@ impl BuilderRoot {
 /// Lock in the tree so aliases and different roots agree on the same file.
 pub struct Checkout {
     lock: Lock,
-    _tree: Directory,
+    tree: Directory,
 }
 
 impl Checkout {
@@ -235,17 +70,32 @@ impl Checkout {
         let Some(lock) = tree.lock(".hgl-ai-checkout.lock", wait)? else {
             return Ok(None);
         };
-        if lock.0.metadata()?.len() != 0 {
+        if lock.file().metadata()?.len() != 0 {
             return Err(io::Error::other("previous checkout cleanup unconfirmed"));
         }
-        Ok(Some(Self { lock, _tree: tree }))
+        Ok(Some(Self { lock, tree }))
+    }
+
+    // Pin the recipe through worker cleanup. Keep the pin inside the checkout
+    // borrow so the next holder can replace the recipe as soon as it acquires.
+    fn with_step<T>(
+        &mut self,
+        name: &str,
+        run: impl FnOnce(&mut Self, u64) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut file = self.tree.read("recipe.toml")?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let recipe = crate::Recipe::parse(&text).map_err(crate::RecipeError::told)?;
+        let step = crate::powershell::select(&recipe, name)?;
+        run(self, step.memcap_bytes())
     }
 
     /// Leave a marker if the supervisor itself dies or cannot confirm cleanup.
     pub fn supervise<T>(&mut self, run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-        self.lock.0.set_len(1)?;
+        self.lock.file().set_len(1)?;
         let value = run()?;
-        self.lock.0.set_len(0)?;
+        self.lock.file().set_len(0)?;
         Ok(value)
     }
 }
@@ -253,13 +103,11 @@ impl Checkout {
 /// The supervisor owns the checkout and has assigned this process to the job.
 pub fn run_in_job(tree: &Path, name: &str) -> anyhow::Result<ExitStatus> {
     let tree = Directory::open(tree, false)?;
-    let path = tree.path.join("recipe.toml");
     let mut text = String::new();
-    checked(&path, File::options().share_mode(FILE_SHARE_READ), false)?
-        .read_to_string(&mut text)?;
-    let mut cmd = crate::powershell::plan(&tree.path, &text, name)?;
+    tree.read("recipe.toml")?.read_to_string(&mut text)?;
+    let mut cmd = crate::powershell::plan(tree.path(), &text, name)?;
     let cwd = cmd.get_current_dir().expect("PowerShell plan sets cwd");
-    anyhow::ensure!(cwd.starts_with(&tree.path), "cwd outside checkout");
+    anyhow::ensure!(cwd.starts_with(tree.path()), "cwd outside checkout");
     let _cwd = Directory::open(cwd, false)?;
     Ok(cmd.status()?)
 }
@@ -267,9 +115,59 @@ pub fn run_in_job(tree: &Path, name: &str) -> anyhow::Result<ExitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::windows::validate;
+    use std::fs;
 
     const FIRST: &str = "20261227-010203-abcdef";
     const SECOND: &str = "20261227-010204-123456";
+
+    #[test]
+    fn prepared_step_releases_recipe_before_checkout_and_build_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = BuilderRoot::open(&dir.path().join("builder")).unwrap();
+        let build = root.try_build(FIRST).unwrap().unwrap();
+        let path = dir.path().join("recipe.toml");
+        let replacement = dir.path().join("next.toml");
+        fs::write(&replacement, "new").unwrap();
+        fs::write(
+            &path,
+            r#"
+repo = "tiny"
+[[step]]
+name = "one"
+run = "exit 0"
+[[step]]
+name = "two"
+memcap_gb = 2
+run.windows = "exit 0"
+"#,
+        )
+        .unwrap();
+        let mut checkout = Checkout::open(dir.path()).unwrap();
+        assert!(checkout.with_step("missing", |_, _| Ok(())).is_err());
+        assert_eq!(
+            checkout.with_step("one", |_, limit| Ok(limit)).unwrap(),
+            crate::recipe::DEFAULT_MEMCAP_GB << 30
+        );
+        checkout
+            .with_step("two", |held, limit| {
+                assert_eq!(limit, 2 << 30);
+                held.supervise(|| {
+                    assert!(fs::write(&path, "new").is_err());
+                    assert!(fs::remove_file(&path).is_err());
+                    Ok(())
+                })
+            })
+            .unwrap();
+        // The recipe must already be writable before the checkout unlocks.
+        fs::File::options().write(true).open(&path).unwrap();
+        drop(checkout);
+        let _next = Checkout::try_open(dir.path()).unwrap().unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert!(root.try_build(FIRST).unwrap().is_none());
+        drop(build);
+        assert!(root.try_build(FIRST).unwrap().is_some());
+    }
 
     #[test]
     fn a_pinned_checkout_allows_output_but_failed_cleanup_blocks_reuse() {

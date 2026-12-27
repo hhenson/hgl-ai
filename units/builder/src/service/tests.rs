@@ -1862,6 +1862,7 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
     let mut proof = record(FIRST, "pass");
     proof["unit"] = "repository".into();
     proof["ready_key"] = k.into();
+    proof["compared"] = main.clone().into();
     h.doc_create(&key(FIRST), proof).await.unwrap();
     for (full, answers) in [(false, true), (true, false)] {
         let mut gate = record(SECOND, "running");
@@ -1870,6 +1871,22 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
         let answer = w.ready_gate(h.as_ref(), &gate).await.unwrap();
         assert_eq!(answer.is_some(), answers);
     }
+
+    let mut gate = record(SECOND, "running");
+    gate["base"] = main.clone().into();
+    gate["asked"] = json!({"request":{"body":ask("repository", false.into())}});
+    let original = get(h.as_ref(), FIRST).await.unwrap();
+    let mut alias = original.value.clone();
+    alias["id"] = THIRD.into();
+    alias["reused"] = json!({"from":FIRST,"host":"host-a","how":"pass"});
+    let mut stale = original.value;
+    stale["ready_key"] = Value::Null;
+    stale["compared"] = "c".repeat(40).into();
+    h.doc_update(&key(FIRST), stale, original.revision)
+        .await
+        .unwrap();
+    h.doc_create(&key(THIRD), alias).await.unwrap();
+    assert!(w.ready_gate(h.as_ref(), &gate).await.unwrap().is_none());
 }
 
 /// hgl-ai#2913: a Ready pass stored before base markers bound Ready reuse

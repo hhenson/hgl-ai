@@ -698,6 +698,7 @@ impl Preparer {
         step: &mut &'static str,
     ) -> Result<Recheck> {
         let (hub, repo) = (self.hub.as_ref(), r.repo.as_str());
+        self.hold(r, run).await?;
         let Some(cut) = run.commit.as_deref() else {
             return Ok(Recheck::Wrong("the run has no cut".into()));
         };

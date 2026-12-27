@@ -327,11 +327,9 @@ impl Preparer {
             Some(earlier) => self.hub.doc_update(&key, doc, earlier.revision).await?,
         };
         tracing::info!(%repo, %id, %version, "a release is prepared");
-        let out = view.released().iter().map(|l| l.commit.as_str()).collect();
-        let before = self.now() - figures.keep_receipts;
-        // What is left over holds nothing up, and the next run takes it away.
-        if let Err(e) = reviews::prune(self.hub.as_ref(), repo, &out, before).await {
-            tracing::warn!(%repo, why = %line(&format!("{e:#}")), "old rows are left");
+        // A first release has no base to pin and only ages out old receipts.
+        if view.last.is_none() {
+            self.prune_reviews(repo, &view).await;
         }
         self.wake();
         Ok(Started::Yes)

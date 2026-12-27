@@ -266,6 +266,15 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// Every registered host has a bridge key, including hosts without a bridge process.
+    pub fn host_registration(&self, host: &str) -> Option<String> {
+        let id = format!("bridge.{host}");
+        self.users
+            .iter()
+            .find(|key| key.identity == id)
+            .map(Credential::public_key)
+    }
+
     // v2 render_conf_ws without a console, with a private monitor and server-wide limits.
     pub fn render(&self, layout: &Layout, profile: &Profile, root: &Path) -> Result<String> {
         let accounts = self.accounts(layout)?;

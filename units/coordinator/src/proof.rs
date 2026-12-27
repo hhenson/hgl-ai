@@ -155,11 +155,9 @@ impl Withheld {
     }
 
     pub fn named(&self) -> Named {
-        let what = Sha256::digest(format!("{}\n{}", self.seat, self.text));
-        Named {
-            at: self.at(),
-            what: format!("{what:x}"),
-        }
+        // The same words can be against another head.
+        let whole = json!([self.repo, self.pr, self.head, self.seat, self.text]);
+        Named::new(self.at(), &whole)
     }
 
     pub fn objection(&self) -> Objection {
@@ -328,6 +326,13 @@ pub(crate) struct Named {
 }
 
 impl Named {
+    fn new(at: At, whole: &Value) -> Self {
+        Self {
+            at,
+            what: format!("{:x}", Sha256::digest(whole.to_string())),
+        }
+    }
+
     pub fn is(&self, other: &Self) -> bool {
         !self.what.is_empty() && self.what == other.what && self.at.is(&other.at)
     }
@@ -354,16 +359,16 @@ impl Objection {
 
 impl Seen {
     pub fn named(&self) -> Named {
-        // A very old row has no digest of the whole.
-        let what = if self.original.is_empty() {
-            &self.evidence
-        } else {
-            &self.original
-        };
-        Named {
-            at: self.at(),
-            what: what.clone(),
+        if !self.original.is_empty() {
+            return Named {
+                at: self.at(),
+                what: self.original.clone(),
+            };
         }
+        // A very old row has no digest of the whole, and its evidence can be cut.
+        let said = json!([self.model, self.verdict, self.evidence]);
+        let whole = json!([self.reviewer, self.request, self.pr, self.head, said]);
+        Named::new(self.at(), &whole)
     }
 
     pub fn objection(&self, model_bytes: usize) -> Objection {
@@ -1361,6 +1366,20 @@ mod tests {
             assert_eq!(proofs.said(40, HEAD, "review-final", 53), other.named());
         }
 
+        // A very old row has no digest, and both can say the same.
+        let bare = |role| {
+            let mut found = finding(role, Origin::GONE);
+            found.original.clear();
+            found
+        };
+        let (first, last) = (bare("review"), bare("review-final"));
+        assert!(first.named().is(&first.named()) && !first.named().is(&last.named()));
+        let asked = |request| Seen {
+            request: Some(request),
+            ..first.clone()
+        };
+        assert!(!asked(7).named().is(&asked(9).named()));
+
         // The same reviewer at the same place: which one it was is not known.
         let mut again = finding("review", Origin::GONE);
         again.original = "again".into();
@@ -1370,5 +1389,22 @@ mod tests {
         for one in [&old, &again] {
             assert!(!unknown.is(&one.named()) && one.named().is(&one.named()));
         }
+    }
+
+    #[test]
+    fn an_objection_to_one_head_is_none_to_another() {
+        let against = |head: &str| -> Withheld {
+            let origin = Origin::GONE;
+            let said = json!({"seq":53,"origin":origin,"seat":"arch","repo":"demo","pr":40,
+                "head":head,"text":"Withheld."});
+            serde_json::from_value(said).unwrap()
+        };
+        let next = HEAD.replace('0', "1");
+        let (first, second) = (against(HEAD), against(&next));
+        let mut proofs = Proofs::default();
+        proofs.withhold("first", first.clone());
+        proofs.withhold("second", second.clone());
+        let disputed = proofs.said(40, HEAD, ARCHITECT, 53);
+        assert!(disputed.is(&first.named()) && !disputed.is(&second.named()));
     }
 }

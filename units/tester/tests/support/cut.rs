@@ -92,17 +92,17 @@ impl Cut {
         tx
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn deny_watches(&self, prefix: &str) {
         *self.denied_watches.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn commit_during_watch(&self, name: &str) {
         *self.watch_gap.lock().unwrap() = Some(name.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn hold_watch_setup(&self) -> oneshot::Sender<()> {
         let (tx, rx) = oneshot::channel();
         *self.watch_setup.lock().unwrap() = Some(rx);
@@ -113,7 +113,7 @@ impl Cut {
         *self.full_list.lock().unwrap() = Some(prefix.into());
     }
 
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn delay_create(&self, name: &str) -> oneshot::Receiver<Value> {
         let (tx, rx) = oneshot::channel();
         *self.delayed.lock().unwrap() = Some((name.into(), tx));
@@ -136,7 +136,7 @@ impl Cut {
     }
 
     /// From now on no event of `kind` gets an answer.
-    #[cfg(feature = "integration")]
+    #[cfg(all(unix, feature = "integration"))]
     pub fn stall_publish(&self, kind: &str) {
         *self.stalled.lock().unwrap() = Some(kind.into());
     }
