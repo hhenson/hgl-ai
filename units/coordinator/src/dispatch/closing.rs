@@ -374,7 +374,7 @@ impl Row {
         for mut staged in crate::pull::Observation::proved(hub, &self.task).await? {
             let n = staged.pull.number;
             if !self.review.knows(n) && !self.closing.retires(Some(n)) {
-                staged.refusals.date(hub).await?;
+                staged.date(hub).await?;
                 let pull = self.absorb(staged);
                 self.review.adopt(pull);
                 found = true;
@@ -388,6 +388,9 @@ impl Row {
         self.refusals.absorb(staged.refusals, self.task.issue);
         for (at, l) in staged.landings {
             self.review.hold(at, l);
+        }
+        for (id, said) in staged.withheld {
+            self.proofs.withhold(&id, said);
         }
         staged.pull
     }

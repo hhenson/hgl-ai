@@ -461,8 +461,11 @@ async fn unheard(p: &Player) {
 fn blocked(seq: u64) -> Message {
     let mut m = stands(seq, LATER, "missing");
     let lines = m.body["lines"].as_array_mut().unwrap();
-    let line = lines.iter_mut().find(|l| l["name"] == "pull request");
-    line.unwrap()["status"] = json!("missing");
+    for line in lines {
+        if line["name"] == "pull request" || line["name"] == "sign-off" {
+            line["status"] = json!("missing");
+        }
+    }
     m
 }
 
@@ -649,4 +652,41 @@ async fn an_unmarked_denial_stands_in_its_own_evt_if_the_rest_was_not_judged() {
         assert!(!standing(&ctx).await["routing"]["review"].is_null());
         keeps_contracts(&mut p, &unit);
     }
+}
+
+#[tokio::test]
+async fn an_unmarked_word_against_the_signoff_stands_in_its_own_evt() {
+    let (mut p, unit, ctx, _a) = console_asked().await;
+    give(&ctx, &arch(45, HEAD)).await;
+    upgrade(&p, 60);
+    let ours = |m| names(m, "console-ask");
+    let mut late = ours(entries::signs(0, "holds"));
+    let mut unsigned = ours(entries::signs(0, "missing"));
+    let mut last = ours(blocked(0));
+    for (m, id) in [
+        (&mut late, "late-holds"),
+        (&mut unsigned, "unsigned"),
+        (&mut last, "blocked"),
+    ] {
+        m.env.id = id.into();
+        inject(&p, m);
+    }
+    assert!(late.place < unsigned.place && unsigned.place < last.place);
+    give(&ctx, &unsigned).await;
+    give(&ctx, &last).await;
+    let notes = |p: &Player| all(p, "note.signoff").len();
+    assert_eq!(notes(&p), 2);
+    unmark(&ctx).await;
+    unheard(&p).await;
+    give(&ctx, &late).await;
+    let row = standing(&ctx).await;
+    let (step, after) = (&row["routing"]["land"], unsigned.place.seq);
+    assert_eq!(
+        (&step["status"], &step["signoff_after"]),
+        (&json!([after, null]), &json!(after))
+    );
+    // The old signoff does not count again, and the fresh request stands.
+    assert!(!row["routing"]["signoff"].is_null());
+    assert_eq!((notes(&p), told(&p).len()), (2, 0));
+    keeps_contracts(&mut p, &unit);
 }

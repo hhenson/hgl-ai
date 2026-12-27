@@ -2099,6 +2099,7 @@ impl Handling<'_> {
             Fact::Lander(a) => Some(&mut a.origin),
             Fact::Refusal(r) => Some(&mut r.origin),
             Fact::Receipt(_, seen) => Some(&mut seen.origin),
+            Fact::Withheld(_, said) => Some(&mut said.origin),
             _ => None,
         };
         if let Some(origin) = origin {
@@ -2119,6 +2120,10 @@ impl Handling<'_> {
         // Keep no copy of a refusal's text that is not masked and cut.
         let fact = match fact {
             Fact::Refusal(r) => Fact::Refusal(r.bound(self.tuning.get().lander_text_bytes)),
+            Fact::Withheld(task, said) => {
+                let kept = said.bound(self.tuning.get().round_evidence_bytes);
+                Fact::Withheld(task, Box::new(kept))
+            }
             fact => fact,
         };
         // The lander answers for a PR. Its task was proved first, or the
@@ -2145,6 +2150,14 @@ impl Handling<'_> {
                 Some((
                     crate::pull::Observation::answered(hub, (&r.repo, r.pr), keep).await?,
                     r.issue,
+                ))
+            }
+            Fact::Withheld(None, said) => {
+                let target = said.target().context("missing PR")?;
+                let id = &m.env.id;
+                Some((
+                    crate::pull::Observation::withheld(hub, target, id, said).await?,
+                    None,
                 ))
             }
             _ => None,
@@ -2541,6 +2554,10 @@ impl Handling<'_> {
                     .record(&m.env.id, *proof, tuning.round_evidence_bytes);
                 false
             }
+            Fact::Withheld(_, said) => {
+                row.proofs.withhold(&m.env.id, *said);
+                false
+            }
             Fact::Ready(_) => {
                 let origin = crate::evt::Origin::read(hub, m).await?;
                 match row.review.ready(m, origin) {
@@ -2569,7 +2586,7 @@ impl Handling<'_> {
                 } else if row.review.knows(o.number) {
                     staged.pull
                 } else {
-                    staged.refusals.date(hub).await?;
+                    staged.date(hub).await?;
                     row.absorb(staged)
                 };
                 match row.review.observe(hub, &o, pull).await? {

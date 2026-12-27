@@ -293,10 +293,11 @@ impl Land {
             })
             .await?;
         // A status that nothing proves can still be the newest. What is older
-        // than a proven denial takes that back in no case.
-        let denied = self.denied_through();
-        if self.origins.status == Some(Origin::GONE) && denied.newer(&self.status_at()) {
-            (self.status.0, self.origins.status) = (denied.seq, denied.origin);
+        // than a proven denial, or than a proven word against the signoff,
+        // takes that back in no case.
+        let proven = self.denied_through().or_newer(self.unsigned_through());
+        if self.origins.status == Some(Origin::GONE) && proven.newer(&self.status_at()) {
+            (self.status.0, self.origins.status) = (proven.seq, proven.origin);
         }
         Ok(())
     }
