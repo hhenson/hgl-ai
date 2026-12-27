@@ -542,7 +542,11 @@ async fn a_tester_whose_program_is_replaced_or_gone_starts_its_next_steps() {
                 fs::remove_file(&place).unwrap();
             }
             site.build(id).await;
-            site.running().await;
+            let mut line = String::new();
+            tokio::select! {
+                read = site.reached.0.read_line(&mut line) => assert_ne!(read.unwrap(), 0),
+                end = next(&mut site.results) => panic!("no step ran: {end}"),
+            }
             site.go();
             passed(&mut site.results, id).await;
         }
