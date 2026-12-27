@@ -151,11 +151,12 @@ impl Work {
         };
         for (id, job) in jobs {
             let reply = answers.get(id).map(|(_, told)| told);
-            if matches!(reply, Some(Told::Late { .. } | Told::Refused { .. })) {
-                continue;
-            }
             let key = format!("doc.builder.build.{}", job.build);
             let Some(doc) = builds.get(&key) else {
+                // An owned build outranks a damaged negative reply.
+                if matches!(reply, Some(Told::Late { .. } | Told::Refused { .. })) {
+                    continue;
+                }
                 // A save before the send can outlive the sender. Do not
                 // abandon an accepted request merely because a read failed.
                 if reply.is_some() || h.clock().now() < job.until {

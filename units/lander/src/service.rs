@@ -149,7 +149,7 @@ struct Lane {
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
     stack: Stack,
-    /// Integration-only preview. No live setting selects it.
+    /// Per-look train state. Rebuild from the journal on every look.
     train: Option<train::Train>,
     /// Synthetic gate heads must never be treated as old PR heads.
     train_tip: Option<String>,
@@ -1656,7 +1656,35 @@ impl Lander {
                 (false, Some(why))
             }
         };
-        if lane.train.is_some() {
+        let selected = s.train_repositories.contains(&lane.repo);
+        let live = lane.train.is_none() && (selected || lane.train_tip.is_some());
+        if lane.train.is_none() && lane.train_tip.is_none() {
+            // Recover a stop between the writes of the roster and the gate,
+            // even when this repository has since been switched off.
+            let mut slot = r.slot.lock().await;
+            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+            train::capacity::release(self.hub.as_ref(), journal, &lane.repo).await?;
+        }
+        if live && (s.figures.batch == 0 || !selected) && lane.train_tip.is_some() {
+            let finished = self.drain_train(lane, &r, &s).await?;
+            return Ok((finished, behind));
+        }
+        // A paused repository may still have individual gates to finish
+        // during the transition. Once drained, never fall back to a single
+        // landing on an old pass while the operator has the repository.
+        let individual = !lane.gates.is_empty() || !lane.pending_gates.is_empty();
+        let use_train = live && (s.figures.batch > 0 || !individual);
+        if use_train {
+            ensure!(
+                plan::whole(plan::rows(&file?, &lane.repo)),
+                "shared trains require a repository-only gate"
+            );
+            ensure!(
+                !individual,
+                "drain individual gates with figures.batch = 0 before enabling trains"
+            );
+        }
+        if lane.train.is_some() || (use_train && (!asks.is_empty() || lane.train_tip.is_some())) {
             unseen?;
             ensure!(
                 trouble.is_none() && unrecorded.is_none(),
@@ -1664,8 +1692,13 @@ impl Lander {
             );
             // Set the deletion fence before a train can reuse a staged ref.
             self.bases(lane, &r, 1).await?;
-            Box::pin(self.form_train(lane, &r, &s, asks)).await?;
-            return Ok((more || lane.unread, behind));
+            if live {
+                lane.train = Some(train::Train::live());
+            }
+            let result = Box::pin(self.form_train(lane, &r, &s, asks)).await;
+            let landed = live && lane.train.take().is_some_and(|t| t.passed);
+            result?;
+            return Ok((landed || more || lane.unread, behind));
         }
         ensure!(lane.train_tip.is_none(), "a train still owns the gate");
         self.bases(lane, &r, s.figures.stack_ahead).await?;
@@ -3258,13 +3291,16 @@ impl Lander {
 
     /// `batch = 0` holds fresh gates while allowing work of begun gates to finish.
     fn filter_paused_batches(&self, open: &mut Vec<Asking>) -> bool {
-        if !open.iter().any(|asking| asking.fresh_repository)
-            || self.settings.current().figures.batch != 0
-        {
+        if !open.iter().any(|asking| asking.fresh_repository) {
             return false;
         }
-        open.retain(|asking| !asking.fresh_repository);
-        true
+        let s = self.settings.current();
+        let before = open.len();
+        open.retain(|asking| {
+            !asking.fresh_repository
+                || (s.figures.batch != 0 && !s.train_repositories.contains(&asking.ask.repo))
+        });
+        before != open.len()
     }
 
     /// Send the gate requests of a round together, once the main of each gate that is not

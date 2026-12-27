@@ -684,9 +684,39 @@ chosen gate (not in a `repository`-only repository, which has no separate units)
   finish, retry untaken platforms, and land even after `wide.hours` ends or `wide.at_once`
   falls. `override merge` is unaffected.
 
-### Train preview (#6010)
+### Shared trains (#6010)
 
-Only integration tests select the preview. The dispatch journal records
+Off by default. Only a repository with the sole gate target `repository`
+can opt in. Roll Forge's v2 receiver, Tree on every builder, Rules,
+Coordinator and all Lander recovery readers before enabling the writer.
+Keep the newer readers through rollback. Before setting or reverting
+`train_main`, follow [the Rules procedure](../rules/README.md#switch-the-train-review-base).
+
+1. Set `[lander.figures] batch = 0`. Verify the settings health check.
+   Drain earlier individual gates and their tests, retry work, pending
+   sends, unsettled pushes and publication. Stop any hand train.
+2. Set `train_repositories = ["demo"]` in `[lander]` for the served project
+   and `trains = 4`, then `batch = 16` in `[lander.figures]`. Use the same
+   settings for every holder. One train per selected repository owns a
+   place through publication. The private hub document `doc.lander.trains`
+   reserves places by revision before gate admission. Lease expiry frees
+   none. Each repository repairs its reservation after a stop. Line 5
+   reports a wait for capacity. Individual gates elsewhere are outside
+   this count. Neither `gates_ahead` nor wide hours schedule trains.
+3. For a graceful stop, set `trains = 0` and let admitted trains finish.
+   For handoff, set `batch = 0`. The next look settles prior pushes,
+   waits for issued work and releases the gate without starting another
+   train push. Unlanded asks stay queued. Wait for no saved attempt in
+   progress, no `train_gate` or running work and no place in the roster.
+   Keep the pause through the hand merges and their Forge reports.
+   Remove the project from the list before restoring `batch = 1` for
+   individual gates. These figures apply across repositories.
+
+Multi-unit gates, local quick checks and a train override accepting an
+external pass or waiver remain separate work. Never substitute individual
+`override merge` pushes for one verified train.
+
+The dispatch journal records
 the first parent, visit and overlapping PRs for each member in `train`.
 Each look judges them again, then tries new asks in queue order.
 Each member must lack only the gate on its proposed first parent. Line 9
@@ -700,7 +730,7 @@ Above a predecessor, a stage can select `train_main` (#6020). With
 each stage keeps its own base check. A prefix wait appears on line 9
 while line 2 reports the standalone review.
 
-For a single repository target the gate preview keeps the tip under
+For a single repository target the gate keeps the tip under
 `refs/landing/ahead/`. It checks that the comparison from published main
 covers every member path, then asks once per platform. Members that need
 different triggers (pull request or nightly) use separate gates. A change
@@ -724,14 +754,13 @@ main. A probe never lands. Once the bounds differ by one, the lander
 returns that member and gates the survivors together. A changed base,
 visit, membership or bound invalidates the search.
 
-The gate preview stops with the pass pinned. An integration test can
-also exercise dispatch against a scripted receiver. It refreshes every
+The integration-only preview can stop with the pass pinned.
+Dispatch refreshes every
 member's risk and records one decision under the lease. It judges each
 member again and checks the revisions behind the shared build and tests.
 For two or more members, one v2 mark binds the earliest bound per hub
 subject and each member's Forge answer. A single push advances the mark
 and moves main from the published base to the tip. One member uses v1.
-No live setting selects this path.
 
 Recovery reads both mark versions. A saved train uses the final PR as
 its active queue entry and pins the earlier asks with their reviews.
@@ -1046,7 +1075,9 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
-| `figures.batch` | 1 | set to 0 to hold new gates in repositories whose only unit is `repository`. Asks wait and line 5 names the setting. Gates under way can finish |
+| `train_repositories` | [] | explicit repository names for [shared trains](#shared-trains-6010) |
+| `figures.batch` | 1 | maximum members in a new train. 0 holds new repository-only gates and drains shared trains. Individual gates under way can finish |
+| `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |
