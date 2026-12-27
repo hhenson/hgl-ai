@@ -290,11 +290,11 @@ fn has_shortened_suffix(name: &str, digits: usize) -> bool {
     })
 }
 
-fn shorten_name(
+fn shorten_name<'a>(
     original: &str,
-    readable: &str,
+    readable: &'a str,
     digits: usize,
-    trim_prefix: impl Fn(&str) -> &str,
+    trim_prefix: impl Fn(&'a str) -> &'a str,
     fits: impl Fn(&str) -> bool,
 ) -> String {
     let digest = format!("{:x}", Sha256::digest(original));
