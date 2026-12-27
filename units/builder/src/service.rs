@@ -1353,7 +1353,8 @@ impl Worker {
         }
         let id = id.to_owned();
         let r = &d.value["replacement"];
-        let next = d.value["replaced"]["by"].as_str().filter(|_| r.is_object());
+        let replaced = &d.value["replaced"];
+        let next = replaced["by"].as_str().filter(|_| r.is_object());
         if let Some(next) = next {
             let saved = h.doc_get(&key(next)).await?;
             // Another build can have taken the ID since.
@@ -1373,7 +1374,9 @@ impl Worker {
             let needs_stamp = unstamped(&d.value)?;
             if needs_stamp {
                 let replacement = self.replace_unstamped(h.as_ref(), &id).await?;
-                later.replacements.extend(replacement.map(|r| (id.clone(), r)));
+                if let Some(r) = replacement {
+                    later.replacements.push((id.clone(), r));
+                }
             }
             if needs_stamp || pending(&d.value) || d.value["published"] != true {
                 self.recover(h.as_ref(), &id, None).await?;
