@@ -528,13 +528,17 @@ that a restart needs stay below `root`.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `scratch` | none | An absolute path. The tester does not make the directory. |
+| `scratch` | none | An absolute path. Provide the directory unless the Mac mounts it as below. |
 | `scratch_free_gib` | 2 | What must be free there when a run starts. 0: no limit. |
 | `scratch_memory_gib` | 0 | How much of the host's memory the directory can take. 0: it is on no disk in memory. |
 
 These three are read at the start, so a change needs a restart. Without `scratch` the other
 two count for nothing, and all is as before.
 
+- **On a Mac**, with `scratch_memory_gib` above zero, the tester tries to mount an APFS
+  disk of that size in memory at `/Volumes/<name>` with mode 0700. It does this after
+  taking `tester.lock`, also when a standby takes over. It leaves an existing mount alone.
+  Other unmounted paths or a failed setup give a warning and the usual checks still apply.
 - **Together with `step_pool_gib`.** `scratch_memory_gib` is taken off the pool, after
   `step_pool_gib` and `step_reserve_gib` have set its size. Set it to the size of the disk,
   and `step_pool_gib` to what steps and scratch may take together: with 96 and 32 the steps
