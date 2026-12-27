@@ -1473,6 +1473,48 @@ fn refused_calls_accept_broken_pipe_while_checking_exit_and_output() {
     assert!(forget.stderr.contains("usage"), "{}", forget.stderr);
 }
 
+#[test]
+fn where_keeps_a_binding_refresh_when_the_login_has_no_timestamp() {
+    let h = Host::new();
+    let login = h.signed_in("codex-a");
+    std::fs::write(
+        login.join("auth.json"),
+        br#"{"tokens":{"account_id":"fixture","access_token":"old"}}"#,
+    )
+    .unwrap();
+    let copy = h.where_("codex-a", 1).join("auth.json");
+    let refreshed = br#"{"tokens":{"account_id":"fixture","access_token":"new"},"last_refresh":"2026-11-27T18:00:00Z"}"#;
+    std::fs::write(&copy, refreshed).unwrap();
+    h.where_("codex-a", 1);
+    assert_eq!(std::fs::read(copy).unwrap(), refreshed);
+}
+
+#[test]
+fn usage_retires_signed_out_bindings_and_preserves_them_on_damage() {
+    let h = Host::new();
+    let login = h.signed_in("codex-a");
+    let copy = h.where_("codex-a", 1).join("auth.json");
+    let original = std::fs::read(&copy).unwrap();
+    let auth = login.join("auth.json");
+    let usage = || h.call(&["usage", "--account", "codex-a", "--json"], b"");
+
+    std::fs::write(&auth, b"{").unwrap();
+    let damaged = usage();
+    assert_eq!(damaged.code, 1, "{}", damaged.stdout);
+    assert!(
+        damaged.stdout.contains("invalid login JSON"),
+        "{}",
+        damaged.stdout
+    );
+    assert_eq!(std::fs::read(&copy).unwrap(), original);
+
+    std::fs::write(&auth, b"{}").unwrap();
+    let signed_out = usage();
+    assert_eq!(signed_out.code, 1, "{}", signed_out.stdout);
+    assert_eq!(signed_out.result()["code"], "not-signed-in");
+    assert!(!copy.exists());
+}
+
 /// #5692: each binding holds a private copy of `auth.json` (no symlink to `<login>/auth.json`).
 /// Renewing a Codex login while a turn runs keeps the binding readable and updates existing
 /// bindings cleanly under the per-login lock, without writing into dated rollout directories,

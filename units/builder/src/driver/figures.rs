@@ -339,7 +339,8 @@ pub(crate) fn live(
     for (name, hosts) in section.as_object().into_iter().flatten() {
         if matches!(
             name.as_str(),
-            "step_min_jobs"
+            "test_slots"
+                | "step_min_jobs"
                 | "step_cpu_sample_ms"
                 | "step_cpu_burst_ms"
                 | "step_wait_report_cores"
@@ -385,8 +386,10 @@ pub(crate) fn of_host(section: &Value, host: &str) -> Value {
         Some(((*name).to_owned(), value.clone()))
     });
     let mut result = Value::Object(set.collect());
-    if let Some(value) = section.get("jobs_by_step").and_then(|v| v.get(host)) {
-        result["jobs_by_step"] = value.clone();
+    for name in ["jobs_by_step", "test_slots"] {
+        if let Some(value) = section.get(name).and_then(|v| v.get(host)) {
+            result[name] = value.clone();
+        }
     }
     result
 }

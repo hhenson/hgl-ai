@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use super::nats::{REPLIES, check_doc, check_prefix};
@@ -29,6 +29,24 @@ pub const RELAY_ENV: &str = "HGL_AI_RELAY";
 
 /// [`Hub::identity`] here. The bridge publishes as itself, and does not say its name.
 pub const IDENTITY: &str = "relay";
+
+/// The bridge's MAX_REQUEST, including the newline. Allow the same room for a
+/// reply, including a list of keys or a full document and its wrapper.
+const MAX_LINE: usize = 7 * (1 << 20) + 64 * 1024;
+
+pub(crate) async fn read_line(read: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    BufReader::new(read.take(MAX_LINE as u64 + 1))
+        .read_until(b'\n', &mut line)
+        .await?;
+    if line.len() > MAX_LINE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "relay line too long",
+        ));
+    }
+    Ok(line)
+}
 
 /// The relay of one turn. No `Debug`, since it holds the turn's token.
 pub struct RelayHub {
@@ -88,22 +106,22 @@ impl RelayHub {
             .map_err(|e| self.unreachable(e.to_string()))
     }
 
+    fn operation(&self, operation: &str, value: Value) -> String {
+        let request = json!({ "token": self.token, operation: value });
+        format!("{request}\n")
+    }
+
     /// Give one operation and read its line. An `Err` says why there is none; the relay
     /// may have acted all the same.
-    async fn exchange(
-        &self,
-        stream: TcpStream,
-        operation: &str,
-        value: &Value,
-    ) -> Result<Line, String> {
+    async fn exchange(&self, stream: TcpStream, request: &str) -> Result<Line, String> {
         let (read, mut write) = stream.into_split();
-        let request = json!({ "token": self.token, operation: value });
         // A relay that refuses early may close before it has read all: what it wrote counts.
-        let written = write.write_all(format!("{request}\n").as_bytes()).await;
-        let mut line = Vec::new();
-        let read = BufReader::new(read).read_until(b'\n', &mut line).await;
+        let written = write.write_all(request.as_bytes()).await;
+        let line = read_line(read)
+            .await
+            .map_err(|e| format!("reading the relay's answer: {e}"))?;
         if line.is_empty() {
-            return Err(match written.and(read) {
+            return Err(match written {
                 Err(e) => format!("the relay closed without an answer: {e}"),
                 Ok(_) => "the relay closed without an answer".into(),
             });
@@ -114,7 +132,10 @@ impl RelayHub {
     /// An operation with no effect: without an answer nothing was done.
     async fn ask(&self, operation: &str, value: Value, what: &str) -> Result<Value> {
         let stream = self.connect().await?;
-        match self.exchange(stream, operation, &value).await {
+        match self
+            .exchange(stream, &self.operation(operation, value))
+            .await
+        {
             Ok(Line::Ok(ok)) => Ok(ok),
             Ok(Line::Error(why, _)) => Err(refused(what, &why)),
             Err(why) => Err(self.unreachable(why)),
@@ -230,17 +251,28 @@ impl Hub for RelayHub {
             about.check().map_err(HubError::Invalid)?;
             send["about"] = json!(about);
         }
-        let late = self.clock.until(whole_second_up(until));
+        // The bridge sets a fresh deadline. Finish encoding before the last check
+        // here, since even a ready loopback write may dispatch the request.
+        let until = whole_second_up(until);
+        let expired = || self.unreachable("no connection in the request's time");
+        if self.clock.now() >= until {
+            return Err(expired());
+        }
+        let send = self.operation("send", send);
+        let late = self.clock.until(until);
         tokio::pin!(late);
         let stream = tokio::select! {
             biased;
+            () = &mut late => return Err(expired()),
             stream = self.connect() => stream?,
-            () = &mut late => return Err(self.unreachable("no connection in the request's time")),
         };
+        if self.clock.now() >= until {
+            return Err(expired());
+        }
         let line = tokio::select! {
             biased;
-            line = self.exchange(stream, "send", &send) => line,
             () = &mut late => Err("no answer in the request's time".into()),
+            line = self.exchange(stream, &send) => line,
         };
         let body = match line {
             Ok(Line::Ok(body)) => body,
@@ -588,6 +620,26 @@ mod tests {
             );
             assert_eq!(exit_code_for(&e.into()), EXIT_FAIL);
         }
+    }
+
+    #[tokio::test]
+    async fn a_relay_line_is_bounded_even_without_a_newline() {
+        let bytes = vec![b' '; MAX_LINE + 1];
+        assert_eq!(read_line(&bytes[..MAX_LINE]).await.unwrap().len(), MAX_LINE);
+        let err = read_line(&bytes[..]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn an_expired_request_never_connects() {
+        use futures::FutureExt;
+
+        // No Tokio reactor: even starting a connection would fail this test.
+        let clock = ScriptedClock::at_epoch();
+        let relay = relay_at("127.0.0.1:1", &clock);
+        let draft = Draft::new("req.rules.set", json!({}));
+        let result = relay.request(draft, clock.now()).now_or_never();
+        assert!(matches!(result, Some(Err(HubError::Unreachable { .. }))));
     }
 
     #[tokio::test]

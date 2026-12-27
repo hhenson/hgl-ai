@@ -682,7 +682,9 @@ impl Worker {
     // change check must never stand in for an artifact build on main.
     async fn successful_work(&self, h: &dyn Hub, proof: &Value) -> Result<Option<Summary>> {
         let leader = get(h, work(proof)).await?.value;
+        // A Ready pass saved before #6137 can point to an iterate build.
         if leader["status"] != "pass"
+            || leader["purpose"] == "iterate"
             || leader["host"] != self.lane.cfg.host
             || !leader["replaced"].is_null()
             || leader["removed"] == true

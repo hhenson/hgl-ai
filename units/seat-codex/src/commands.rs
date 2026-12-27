@@ -401,26 +401,34 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-login"))?;
     // The bridge calls this at its own interval, for a signed-out login too.
     expire(cfg, &login);
-    if !auth::present(&login).map_err(|e| refuse(None, format!("reading auth.json: {e}")))? {
-        return Err(refuse(
+    let read_credentials =
+        || auth::credentials(&login).map_err(|e| refuse(None, format!("reading auth.json: {e}")));
+    let signed_out = || {
+        refuse(
             Some("not-signed-in"),
             format!("the login {account} is not signed in"),
-        ));
-    }
-    let before = auth::read(&login.join(auth::FILE)).ok();
+        )
+    };
+    let Some(before) = read_credentials()? else {
+        if let Err(e) = auth::sync_refreshed(&login) {
+            tracing::warn!("clearing signed-out binding credentials: {e}");
+        }
+        return Err(signed_out());
+    };
     let result = match runtime(crate::codex::usage::collect(cfg, &login, account))? {
         Ok(record) => Ok(serde_json::to_value(record)?),
         Err(why) => Err(refuse(None, why)),
     };
-    let refreshed = auth::read(&login.join(auth::FILE))
-        .ok()
-        .is_some_and(|a| auth::has_token(&a) && before.as_deref() != Some(a.as_slice()));
-    if refreshed {
+    let after = read_credentials()?;
+    if after.as_deref() != Some(before.as_slice()) {
         if let Err(e) = auth::sync_refreshed(&login) {
             tracing::warn!("syncing refreshed binding credentials: {e}");
         }
     } else if let Err(e) = auth::retry_pending(&login) {
         tracing::warn!("retrying pending binding credentials: {e}");
+    }
+    if after.is_none() {
+        return Err(signed_out());
     }
     result
 }

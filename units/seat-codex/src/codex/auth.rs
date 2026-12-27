@@ -85,16 +85,39 @@ const DIR: OFlags = OFlags::RDONLY
 
 /// Whether the login's directory holds a saved Codex login.
 pub fn present(dir: &Path) -> std::io::Result<bool> {
-    let bytes = match read(&dir.join(FILE)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
+    Ok(credentials(dir)?.is_some())
+}
+
+pub(crate) fn credentials(login: &Path) -> io::Result<Option<Vec<u8>>> {
+    match read(&login.join(FILE)) {
+        Ok(bytes) => classify_login(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// An absent file or a tokenless JSON object means signed out. Damage is an
+// error: keep existing binding credentials and pending state for recovery.
+fn classify_login(bytes: Option<Vec<u8>>) -> io::Result<Option<Vec<u8>>> {
+    let Some(bytes) = bytes else {
+        return Ok(None);
     };
-    Ok(has_token(&bytes))
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid login JSON"))?;
+    if !value.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid login JSON",
+        ));
+    }
+    Ok(value_has_token(&value).then_some(bytes))
 }
 
 pub(crate) fn has_token(bytes: &[u8]) -> bool {
-    let v: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|value| value_has_token(&value))
+}
+
+fn value_has_token(v: &Value) -> bool {
     token(&v["OPENAI_API_KEY"])
         || token(&v["tokens"]["access_token"])
         || token(&v["tokens"]["refresh_token"])
@@ -273,7 +296,7 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
         return Err(e);
     }
     drop(pending.staged_old_gen);
-    let report = sync_bindings(login_fd, login, bytes, Some(pending.id.as_str()));
+    let report = sync_bindings(login_fd, login, Some(bytes), Some(pending.id.as_str()));
     if report.failures == 0 {
         if let Err(e) = cleanup_staging_dir_at(login_fd) {
             return Err(io::Error::other(format!(
@@ -295,72 +318,41 @@ fn install_with(login: &Path, bytes: &[u8], on_locked: impl FnOnce()) -> io::Res
 /// Any prior explicit-install generation applies only while `<login>/auth.json` still
 /// matches that generation's digest; unfinished updates stay marked in `.auth.pending`.
 pub(crate) fn sync_refreshed(login: &Path) -> io::Result<()> {
-    let held = lock(login)?;
-    let login_fd = held.login.as_fd();
-    let Some(bytes) = read_login_at(login_fd)? else {
-        clear_gen_at(login_fd);
-        if let Err(e) = cleanup_staging_dir_at(login_fd) {
-            mark_pending_for_cleanup_at(login_fd);
-            return Err(e);
-        }
-        clear_pending_at(login_fd);
-        return Ok(());
-    };
-    if !has_token(&bytes) {
-        return Ok(());
-    }
-    let digest = sha256_hex(&bytes);
-    let target_id = active_gen_id_at(login_fd, &digest)?;
-    let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
-    if report.failures == 0 {
-        if let Err(e) = cleanup_staging_dir_at(login_fd) {
-            write_pending_at(login_fd, &digest);
-            return Err(e);
-        }
-        clear_pending_at(login_fd);
-        Ok(())
-    } else {
-        write_pending_at(login_fd, &digest);
-        Err(io::Error::other(report.summary()))
-    }
+    sync_login(login, false)
 }
 
-/// Retry unfinished binding credential propagation recorded in `<login>/.auth.pending`.
-/// Each binding records its own applied generation in `<binding>/.hgl-auth-gen`, so
-/// bindings that already received the explicit renewal preserve later CLI refreshes while
-/// bindings still behind the generation are forcefully updated.
+/// Retry unfinished binding credential propagation. Signed-out logins also
+/// retire binding credentials when no propagation marker has been written.
 pub(crate) fn retry_pending(login: &Path) -> io::Result<()> {
+    sync_login(login, true)
+}
+
+fn sync_login(login: &Path, pending_only: bool) -> io::Result<()> {
     let held = lock(login)?;
     let login_fd = held.login.as_fd();
-    if !pending_at(login_fd)? {
+    let bytes = classify_login(read_login_at(login_fd)?)?;
+    if pending_only && bytes.is_some() && !pending_at(login_fd)? {
         return Ok(());
     }
-    let Some(bytes) = read_login_at(login_fd)? else {
+    let digest = sha256_hex(bytes.as_deref().unwrap_or_default());
+    let target_id = if bytes.is_some() {
+        active_gen_id_at(login_fd, &digest)?
+    } else {
         clear_gen_at(login_fd);
-        if let Err(e) = cleanup_staging_dir_at(login_fd) {
-            mark_pending_for_cleanup_at(login_fd);
-            return Err(e);
-        }
-        clear_pending_at(login_fd);
-        return Ok(());
+        None
     };
-    if !has_token(&bytes) {
-        return Ok(());
-    }
-    let digest = sha256_hex(&bytes);
-    let target_id = active_gen_id_at(login_fd, &digest)?;
-    let report = sync_bindings(login_fd, login, &bytes, target_id.as_deref());
-    if report.failures == 0 {
-        if let Err(e) = cleanup_staging_dir_at(login_fd) {
-            write_pending_at(login_fd, &digest);
-            return Err(e);
-        }
+    let report = sync_bindings(login_fd, login, bytes.as_deref(), target_id.as_deref());
+    let result = if report.failures == 0 {
+        cleanup_staging_dir_at(login_fd)
+    } else {
+        Err(io::Error::other(report.summary()))
+    };
+    if result.is_ok() {
         clear_pending_at(login_fd);
-        Ok(())
     } else {
         write_pending_at(login_fd, &digest);
-        Err(io::Error::other(report.summary()))
     }
+    result
 }
 
 /// Read-only inspection of `<login>/.auth.pending` for `health`.
@@ -380,25 +372,25 @@ pub(crate) fn sync_binding(login: &Path, dir: &Path) -> io::Result<()> {
     let _ = binding_auth_state(dir_fd.as_fd(), login)?;
     let held = lock(login)?;
     let login_fd = held.login.as_fd();
-    let state = binding_auth_state(dir_fd.as_fd(), login)?;
-    let Some(bytes) = read_login_at(login_fd)? else {
+    let Some(bytes) = classify_login(read_login_at(login_fd)?)? else {
         clear_gen_at(login_fd);
-        if state != BindingAuth::Missing {
-            match unlinkat(&dir_fd, FILE, AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        match unlinkat(&dir_fd, BINDING_GEN, AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => {}
-            Err(e) => return Err(e.into()),
-        }
-        return Ok(());
+        return clear_binding_at(dir_fd.as_fd(), login);
     };
     let digest = sha256_hex(&bytes);
     let target_id = active_gen_id_at(login_fd, &digest)?;
     let target = target_id.as_deref();
     update_binding_at(login_fd, dir_fd.as_fd(), login, &bytes, target)
+}
+
+fn clear_binding_at(dir: BorrowedFd<'_>, login: &Path) -> io::Result<()> {
+    binding_auth_state(dir, login)?;
+    for name in [FILE, BINDING_GEN] {
+        match unlinkat(dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Verify that a confined run's binding directory already holds a regular `auth.json`
@@ -935,7 +927,7 @@ fn read_private_copy(dir: BorrowedFd<'_>) -> Option<Vec<u8>> {
 }
 
 /// Whether `binding` holds a valid credential for the same ChatGPT account with a strictly
-/// later `last_refresh` timestamp than `login`.
+/// later `last_refresh` timestamp than `login`, or a timestamp when the login lacks one.
 fn binding_is_newer(binding: &[u8], login: &[u8]) -> bool {
     if !has_token(binding) {
         return false;
@@ -962,7 +954,7 @@ fn binding_is_newer(binding: &[u8], login: &[u8]) -> bool {
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
     };
-    matches!((stamp(&b), stamp(&l)), (Some(bt), Some(lt)) if bt > lt)
+    stamp(&b).is_some_and(|bt| stamp(&l).is_none_or(|lt| bt > lt))
 }
 
 struct StagedFile<'a> {
@@ -1131,7 +1123,7 @@ impl SyncReport {
 fn sync_bindings(
     login_fd: BorrowedFd<'_>,
     login: &Path,
-    bytes: &[u8],
+    bytes: Option<&[u8]>,
     target_id: Option<&str>,
 ) -> SyncReport {
     let mut report = SyncReport::default();
@@ -1178,7 +1170,11 @@ fn sync_bindings(
                 continue;
             }
         };
-        if let Err(e) = update_binding_at(login_fd, dir.as_fd(), login, bytes, target_id) {
+        let result = match bytes {
+            Some(bytes) => update_binding_at(login_fd, dir.as_fd(), login, bytes, target_id),
+            None => clear_binding_at(dir.as_fd(), login),
+        };
+        if let Err(e) = result {
             report.record(format!("updating binding credentials: {e}"));
         }
     }
@@ -1518,7 +1514,45 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(!present(d.path()).unwrap());
         fs::write(&path, "not json").unwrap();
-        assert!(!present(d.path()).unwrap());
+        assert_eq!(
+            present(d.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn binding_sync_paths_share_the_signed_out_and_damaged_login_rule() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let dir = login.join("sessions/worker.impl.demo.12.1");
+        fs::create_dir_all(&dir).unwrap();
+        let auth = login.join(FILE);
+        let copy = dir.join(FILE);
+        let pending = login.join(PENDING);
+        let credential = br#"{"OPENAI_API_KEY":"fixture"}"#;
+        for sync in [sync_refreshed as fn(&Path) -> io::Result<()>, retry_pending] {
+            fs::write(&copy, credential).unwrap();
+            fs::write(&pending, sha256_hex(credential)).unwrap();
+            fs::write(&auth, b"{").unwrap();
+            assert_eq!(sync(login).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&copy).unwrap(), credential);
+            assert!(pending.is_file());
+            fs::write(&auth, b"{}").unwrap();
+            sync(login).unwrap();
+            assert!(!copy.exists());
+            assert!(!pending.exists());
+        }
+
+        fs::write(&copy, credential).unwrap();
+        fs::write(&auth, b"null").unwrap();
+        assert_eq!(
+            sync_binding(login, &dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&copy).unwrap(), credential);
+        fs::write(&auth, b"{}").unwrap();
+        sync_binding(login, &dir).unwrap();
+        assert!(!copy.exists());
     }
 
     #[test]
