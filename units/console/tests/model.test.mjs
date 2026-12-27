@@ -328,6 +328,13 @@ const build = (id, more = {}) => ({
   status: "running", started_at: at, steps: [], ...more,
 });
 
+test("iterate builds and their runs say TEST", () => {
+  for (const name of ["doc.builder.build.b-1", "doc.tester.run.r-1"]) {
+    const [row] = model.runs({ [name]: build("one", { purpose: "iterate" }) }, STATUS);
+    assert.equal(row.why, "TEST");
+  }
+});
+
 test("a build says what runs, how far it is and what the change does not need", () => {
   const fields = [{ name: "steps", value: 2, total: 75 }, { name: "step", value: "lint" }, { name: "usual_s", value: 840 }];
   const all = {

@@ -10,6 +10,7 @@ use tokio::sync::watch;
 #[derive(Clone, PartialEq, Eq)]
 enum For {
     Slot,
+    TestSlot,
     Tree(String),
     Inputs,
     Resume,
@@ -20,7 +21,7 @@ pub(super) type Tree = Option<(String, u64)>;
 
 /// What a build asks for.
 enum Ask {
-    Build(Tree, String, Option<Gate>),
+    Build(Tree, String, Option<Gate>, Option<String>),
     /// The end of a build that replaces an input. Like the next, nothing here gives it.
     Inputs,
     /// The end of a drain.
@@ -35,6 +36,9 @@ pub(super) struct Held {
     /// Below 0 while the builders beside this one run more builds than there are places.
     free: isize,
     limit: isize,
+    // Iterate counts are a subset of the host's places, including a draining predecessor.
+    test_slots: BTreeMap<String, u32>,
+    testing: BTreeMap<String, u32>,
     /// The places that the builds of this builder have.
     used: usize,
     /// By how many it is stopped: no build may start while any does. See [`Places::pause`].
@@ -70,6 +74,30 @@ impl Users {
 }
 
 impl Held {
+    fn capped(&self, ask: &Ask) -> bool {
+        let Ask::Build(_, _, _, Some(repo)) = ask else {
+            return false;
+        };
+        self.testing.get(repo).copied().unwrap_or(0)
+            >= self.test_slots.get(repo).copied().unwrap_or(0)
+    }
+
+    fn start_test(&mut self, repo: &Option<String>) {
+        if let Some(repo) = repo {
+            *self.testing.entry(repo.clone()).or_default() += 1;
+        }
+    }
+
+    fn end_test(&mut self, repo: &Option<String>) {
+        if let Some(repo) = repo {
+            let count = self.testing.get_mut(repo).expect("test counted");
+            *count -= 1;
+            if *count == 0 {
+                self.testing.remove(repo);
+            }
+        }
+    }
+
     /// The builds that wait, in the order in which they start, with what each waits for.
     /// One whose checkout is in use cannot start, so it changes the order of no other.
     fn order(&self) -> Vec<(u64, For)> {
@@ -78,8 +106,8 @@ impl Held {
             gates_first(kept.collect::<Vec<_>>(), |(_, (turn, _))| *turn)
         };
         let can_start = |ask: &Ask| match ask {
-            Ask::Build(tree, _, gate) => {
-                self.trees.get(tree).is_none_or(|users| users.accepts(gate))
+            Ask::Build(tree, _, gate, _) => {
+                !self.capped(ask) && self.trees.get(tree).is_none_or(|users| users.accepts(gate))
             }
             Ask::Inputs | Ask::Resume => false,
             #[cfg(test)]
@@ -91,7 +119,7 @@ impl Held {
             // A free checkout goes to the first request. A shared checkout
             // can serve every compatible reader in slot order.
             let first = match ask {
-                Ask::Build(tree, id, _) => {
+                Ask::Build(tree, id, ..) => {
                     let first = !taken.contains_key(tree);
                     taken.entry(tree).or_insert(id);
                     first || self.trees.contains_key(tree)
@@ -106,9 +134,12 @@ impl Held {
         // The others keep the order asked. A gate goes first only among those that wait
         // for the same checkout.
         let mut waits = Vec::new();
+        let mut capped = Vec::new();
         let mut same: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (n, (turn, ask)) in &self.line {
-            if let Ask::Build(tree, ..) = ask
+            if self.capped(ask) {
+                capped.push((*n, For::TestSlot));
+            } else if let Ask::Build(tree, ..) = ask
                 && !starts.contains(n)
             {
                 waits.push(tree);
@@ -130,6 +161,7 @@ impl Held {
                 .unwrap_or_default();
             order.extend(next.map(|(n, _)| (n, For::Tree(blocker))));
         }
+        order.extend(capped);
         let inputs = line(&|ask| matches!(ask, Ask::Inputs));
         order.extend(inputs.into_iter().map(|(n, _)| (*n, For::Inputs)));
         let drained = line(&|ask| matches!(ask, Ask::Resume));
@@ -150,11 +182,11 @@ pub(super) struct Hold {
 }
 
 enum What {
-    Place,
+    Place(Option<String>),
     Writer(String, Option<Tree>),
     Tree(Tree, String, bool),
     /// The place of a build that another builder of this host runs, and its checkout.
-    Beside(Option<Tree>, String),
+    Beside(Option<Tree>, String, Option<String>),
 }
 
 impl Held {
@@ -192,11 +224,13 @@ impl Drop for Hold {
                 }
             }
             What::Tree(tree, id, _) => held.leave(tree, id),
-            What::Place => {
+            What::Place(repo) => {
+                held.end_test(repo);
                 held.free += 1;
                 held.used -= 1;
             }
-            What::Beside(tree, id) => {
+            What::Beside(tree, id, repo) => {
+                held.end_test(repo);
                 held.free += 1;
                 if let Some(tree) = tree {
                     held.leave(tree, id);
@@ -266,7 +300,8 @@ impl Asker<'_> {
             held.free -= 1;
             held.used += 1;
             got = held.line.remove(&self.asked);
-            if let Some((_, Ask::Build(tree, id, _))) = &got {
+            if let Some((_, Ask::Build(tree, id, _, repo))) = &got {
+                held.start_test(repo);
                 reader = held.trees.contains_key(tree);
                 held.enter(tree, id);
             }
@@ -277,11 +312,11 @@ impl Asker<'_> {
             what,
         };
         got.map(|(_, ask)| {
-            let tree = match ask {
-                Ask::Build(tree, id, _) => Some(hold(What::Tree(tree, id, reader))),
-                _ => None,
+            let (tree, repo) = match ask {
+                Ask::Build(tree, id, _, repo) => (Some(hold(What::Tree(tree, id, reader))), repo),
+                _ => (None, None),
             };
-            (tree, hold(What::Place))
+            (tree, hold(What::Place(repo)))
         })
     }
 
@@ -310,6 +345,8 @@ impl Places {
             free: free.try_into().unwrap_or(isize::MAX),
             limit: free.try_into().unwrap_or(isize::MAX),
             used: 0,
+            test_slots: Default::default(),
+            testing: Default::default(),
             stopped: 0,
             closed: false,
             trees: Default::default(),
@@ -319,12 +356,13 @@ impl Places {
         })))
     }
 
-    pub(super) fn resize(&self, slots: u32) {
+    pub(super) fn resize(&self, slots: u32, tests: BTreeMap<String, u32>) {
         self.0.send_if_modified(|held| {
             let limit = slots as isize;
-            if limit == held.limit {
+            if limit == held.limit && tests == held.test_slots {
                 return false;
             }
+            held.test_slots = tests;
             held.free += limit - held.limit;
             held.limit = limit;
             true
@@ -363,19 +401,20 @@ impl Places {
     /// is known. It has its place already, so this waits for none.
     #[cfg(test)]
     pub(super) fn beside(&self, tree: Option<Tree>) -> Hold {
-        self.beside_build(tree, "")
+        self.beside_build(tree, "", None)
     }
 
-    pub(super) fn beside_build(&self, tree: Option<Tree>, id: &str) -> Hold {
+    pub(super) fn beside_build(&self, tree: Option<Tree>, id: &str, repo: Option<String>) -> Hold {
         self.0.send_modify(|held| {
             held.free -= 1;
+            held.start_test(&repo);
             if let Some(tree) = &tree {
                 held.enter(tree, id);
             }
         });
         Hold {
             places: self.clone(),
-            what: What::Beside(tree, id.into()),
+            what: What::Beside(tree, id.into(), repo),
         }
     }
 
@@ -436,7 +475,7 @@ impl Places {
         tree: Tree,
         cancel: &Cancel,
     ) -> Result<(Option<Hold>, Hold)> {
-        self.ask(asked, turn, Ask::Build(tree, String::new(), None))
+        self.ask(asked, turn, Ask::Build(tree, String::new(), None, None))
             .taken(cancel)
             .await
     }
@@ -445,7 +484,12 @@ impl Places {
         Ok(self.ask(
             asked,
             turn(r),
-            Ask::Build(tree(r), field(r, "id")?.into(), Gate::of(r)),
+            Ask::Build(
+                tree(r),
+                field(r, "id")?.into(),
+                Gate::of(r),
+                test_repo(r).map(str::to_owned),
+            ),
         ))
     }
 
@@ -580,6 +624,16 @@ pub(super) fn tree(r: &Value) -> Tree {
     task_issue(r).map(|n| (r["repo"].as_str().unwrap_or_default().into(), n))
 }
 
+pub(super) fn test_repo(r: &Value) -> Option<&str> {
+    let env = &r["asked"]["request"]["env"];
+    (r["purpose"] == "iterate"
+        && !request::debugger(
+            env["sender"].as_str().unwrap_or_default(),
+            env["role"].as_str(),
+        ))
+    .then(|| r["repo"].as_str().unwrap_or_default())
+}
+
 impl Worker {
     fn wait_reason(&self, what: For, r: &Value, input: &str) -> String {
         let host = self.lane.cfg.host.clone();
@@ -590,6 +644,10 @@ impl Worker {
         };
         // `input` is the build that replaces an input, if it waits for that.
         match (what, self.slots.limit()) {
+            (For::TestSlot, _) => format!(
+                "waits for a TEST slot (builder.test_slots.{host}.{})",
+                r["repo"].as_str().unwrap_or_default()
+            ),
             (For::Resume, _) => format!(
                 "waits until {host} starts builds again: it is drained, and \
                  `hgl-ai build override resume {host} --reason TEXT` ends that"

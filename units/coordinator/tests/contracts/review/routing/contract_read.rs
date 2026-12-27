@@ -361,7 +361,7 @@ async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
     let shown = reasons(&p, "contract-read");
     assert_eq!(shown.len(), 1, "{shown:?}");
     let place = format!(
-        "after the author's round (the whole text is at EVT {})",
+        "after a round of the author (the whole text is at EVT {})",
         at + 9
     );
     assert!(shown[0].contains(&place), "{shown:?}");

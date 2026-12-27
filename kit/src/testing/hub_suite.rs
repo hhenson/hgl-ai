@@ -2172,9 +2172,23 @@ pub fn units_that_fetch() -> (Files, Files) {
         );
     let units = [
         ("teller", writes.clone(), ""),
-        ("sender", writes.clone(), "\"evt.teller.said.v1\""),
+        (
+            "sender",
+            writes.clone()
+                + &row("kind = \"stream-info\", stream = \"KV_doc_teller\"", "r")
+                + &row(
+                    "kind = \"direct-keys\", bucket = \"doc_teller\", keys = \"b.>\"",
+                    "r",
+                ),
+            "\"evt.teller.said.v1\"",
+        ),
         ("asker", writes + &reads, "\"evt.teller.said.v1\""),
-        ("reader", String::new(), "\"evt.teller.said.v1\""),
+        (
+            "reader",
+            row("kind = \"canary\", bucket = \"doc_teller\"", "rw")
+                + &row("kind = \"stream-info\", stream = \"EVT\"", "r"),
+            "\"evt.teller.said.v1\"",
+        ),
     ];
     let hub = |(unit, rows, _): &(&str, String, &str)| {
         let text = format!("unit = \"{unit}\"\nidentity = \"{unit}\"\n{rows}");
@@ -2234,7 +2248,8 @@ pub async fn fetches_by_the_reads_of_its_unit(
     for id in ["sent", "none"] {
         assert_eq!(reader.fetch(id).await.unwrap(), None, "{id}");
     }
-    // An event that it does not consume is refused, and not passed off as none.
+    // Metadata does not grant the event.
+    reader.stream_state("evt.>").await.unwrap();
     let refused = reader.fetch("other").await;
     assert!(matches!(refused, Err(HubError::Denied { .. })));
     // An event that the hub no longer holds is as one that it never had, also to who had it.
@@ -2268,7 +2283,29 @@ pub async fn fetches_by_the_reads_of_its_unit(
     let held = asker.doc_hold("doc.teller.a.").await.unwrap();
     assert!(held.newest().await.unwrap().contains_key(name));
     asker.stream_state("doc.teller.>").await.unwrap();
+    // Stream info lets a direct-keys reader open the bucket, still only for its keys.
+    sender.stream_state("doc.teller.>").await.unwrap();
+    let allowed = "doc.teller.b.x";
+    teller.doc_create(allowed, json!(3)).await.unwrap();
+    assert_eq!(
+        sender.doc_get(allowed).await.unwrap().unwrap().value,
+        json!(3)
+    );
     let refused = sender.doc_get(name).await;
+    assert!(matches!(refused, Err(HubError::Denied { .. })));
+    // A canary gives both gets but no reader. The sequence alone is not a key.
+    reader.stream_state("doc.teller.>").await.unwrap();
+    assert_eq!(
+        reader.doc_get(name).await.unwrap().unwrap().revision,
+        second
+    );
+    let old = reader.doc_get_at(name, first).await.unwrap().unwrap();
+    assert_eq!(old.value, json!(1));
+    assert_eq!(
+        reader.doc_get_at("doc.teller.other", first).await.unwrap(),
+        None
+    );
+    let refused = reader.doc_keys("doc.teller.").await;
     assert!(matches!(refused, Err(HubError::Denied { .. })));
 }
 

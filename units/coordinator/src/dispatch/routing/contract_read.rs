@@ -235,7 +235,7 @@ impl Read {
             }
             if self.again {
                 return refused(format!(
-                    "the designer does not pass this {what} after the author's round {whole}"
+                    "the designer does not pass this {what} after a round of the author {whole}"
                 ));
             }
             // A later done of the same turn can still lift it.

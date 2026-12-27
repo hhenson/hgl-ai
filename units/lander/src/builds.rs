@@ -145,19 +145,6 @@ fn build_plan(job: &Value, d: &Value) -> bool {
     if job.get("steps").is_some() {
         return false;
     }
-    if d["purpose"] == "iterate" {
-        // The request schema validates the trigger. Like builder Identity::of,
-        // compare its actual exclusions in work() via the recorded step rows.
-        // A named test handoff only selects a subsequent tester run.
-        return [job, d].iter().all(|v| {
-            v.get("test").is_none_or(|test| {
-                test.get("release").is_none()
-                    && test["steps"]
-                        .as_array()
-                        .is_some_and(|steps| !steps.is_empty())
-            })
-        });
-    }
     let full = match string(&d["purpose"]) {
         // `false` lets the builder of `repository` leave out steps by path.
         "gate" | "ready" => job

@@ -16,11 +16,12 @@ use crate::Clock as _;
 use crate::clock::utc_stamp;
 use crate::command::{self, Arg, Command};
 use crate::hub::memory::{MemoryHub, NoteReader};
-use crate::hub::{Hub, Place, matches};
+use crate::hub::{Hub, Place, covers, matches};
 use crate::service::{Handled, Running, Status};
 use crate::testing::hub_process::OwnedDir;
 use crate::testing::player::{
-    Answering, Contracts, ENVELOPE, Example, OPERATOR, Player, UnitToml, seat_read, split_version,
+    Answering, Contracts, ENVELOPE, Example, OPERATOR, PLAYED_SEAT, Player, UnitToml, seat_read,
+    split_version,
 };
 use crate::way::{Reply, SKIP, State, UNSKIP};
 
@@ -261,7 +262,7 @@ where
 /// A note that the player has put on the hub for an inbox.
 struct Sent {
     inbox: NoteReader,
-    /// The inbox names the seat, so the unit serves it ([`names`]).
+    /// The inbox names the seat, so the unit serves it ([`inbox_seat`]).
     named: bool,
     from: String,
     place: Place,
@@ -269,15 +270,30 @@ struct Sent {
     example: Option<Value>,
 }
 
-/// Whether `inbox` serves `seat`: a filter of it is the seat's own, or a fixture named the
-/// `served` seat and a filter reads it. A wildcard also reads the notes of seats that the
-/// unit does not serve, and the player makes one up for it: to end such a note, for that
-/// inbox alone, is no refusal. Another inbox, such as an observer's, may end its copy of a
-/// served seat's note: only the inbox that was given it is judged.
-fn names(inbox: &NoteReader, seat: &str, served: Option<&str>) -> bool {
-    let own = format!("note.{seat}");
-    inbox.filters.contains(&own)
-        || (served == Some(seat) && inbox.filters.iter().any(|f| matches(f, &own)))
+/// Give the fixture's seat to its most specific readers. A broader observer gets
+/// its own probe and may end its copy of the seat's notes.
+fn inbox_seat(
+    inbox: &NoteReader,
+    open: &[NoteReader],
+    own: &str,
+    served: Option<&str>,
+) -> Option<(String, bool)> {
+    if let Some(key) = served {
+        let subject = format!("note.{key}");
+        let serves = |filter: &String| {
+            matches(filter, &subject)
+                && !open.iter().flat_map(|i| &i.filters).any(|other| {
+                    other != filter && covers(filter, other) && matches(other, &subject)
+                })
+        };
+        if inbox.filters.iter().any(serves) {
+            return Some((key.to_owned(), true));
+        }
+    }
+    let fallback = if served.is_some() { PLAYED_SEAT } else { own };
+    let seat = seat_read(&inbox.filters, fallback, None)?;
+    let named = inbox.filters.contains(&format!("note.{seat}"));
+    Some((seat, named))
 }
 
 /// The notes of a unit that takes them by their envelopes alone ([`ENVELOPE`]), given to the
@@ -355,44 +371,48 @@ async fn give_to_inboxes(
             }
         }
         let mut next = Vec::new();
-        for inbox in open.iter().filter(|i| !met.contains(*i)) {
-            match seat_read(&inbox.filters, &own, served) {
-                Some(seat) => {
-                    let note = json!({
-                        "env": { "id": "", "kind": "note.x-kit-unread", "v": 1,
-                                 "sender": OPERATOR, "time": utc_stamp(player.clock.now()) },
-                        "body": {},
-                    });
-                    next.push((
-                        inbox,
-                        seat.clone(),
-                        format!("{ENVELOPE} to {seat}"),
-                        note,
-                        false,
+        let mut seats = Vec::new();
+        for inbox in &open {
+            let first = met.insert(inbox.clone());
+            let Some((seat, named)) = inbox_seat(inbox, &open, &own, served) else {
+                if first {
+                    r.findings.push(format!(
+                        "{name} reads notes by {:?}, which no seat's notes match",
+                        inbox.filters
                     ));
                 }
-                None => r.findings.push(format!(
-                    "{name} reads notes by {:?}, which no seat's notes match",
-                    inbox.filters
-                )),
+                continue;
+            };
+            if first {
+                let note = json!({
+                    "env": { "id": "", "kind": "note.x-kit-unread", "v": 1,
+                             "sender": OPERATOR, "time": utc_stamp(player.clock.now()) },
+                    "body": {},
+                });
+                next.push((
+                    inbox,
+                    seat.clone(),
+                    named,
+                    format!("{ENVELOPE} to {seat}"),
+                    note,
+                    false,
+                ));
             }
+            seats.push((inbox, seat, named));
         }
-        met.extend(open.iter().cloned());
         // To one that names its seat, where one is open: what it does with them is judged.
-        let seats = open
-            .iter()
-            .filter_map(|i| Some((i, seat_read(&i.filters, &own, served)?)));
-        let (named, others): (Vec<_>, Vec<_>) = seats.partition(|(i, seat)| names(i, seat, served));
-        let mut takers = if named.is_empty() { others } else { named }.into_iter();
+        let has_named = seats.iter().any(|(_, _, named)| *named);
+        let mut takers = seats
+            .into_iter()
+            .filter(|(_, _, named)| *named == has_named);
         if !out.iter().any(|sent| sent.example.is_some())
-            && let Some((inbox, seat)) = takers.find(|(i, _)| ready.contains(*i))
+            && let Some((inbox, seat, named)) = takers.find(|(i, _, _)| ready.contains(*i))
             && let Some((from, note)) = examples.pop_front()
         {
-            next.push((inbox, seat, from, note, true));
+            next.push((inbox, seat, named, from, note, true));
         }
-        for (inbox, seat, from, note, example) in next {
+        for (inbox, seat, named, from, note, example) in next {
             answered = false;
-            let named = names(inbox, &seat, served);
             player.seat = seat;
             match player.give(&note, true) {
                 Ok((_, place)) => out.push(Sent {

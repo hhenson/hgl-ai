@@ -1039,6 +1039,40 @@ async fn queued_records_say_what_they_wait_for() {
     assert_eq!(row["status"], "running");
 }
 
+#[tokio::test(start_paused = true)]
+async fn checkout_wait_precedes_a_capped_test_in_the_queue() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let mut test = record(FIRST, "queued");
+    test["purpose"] = "iterate".into();
+    test["issue"] = 12.into();
+    let mut gate = record(SECOND, "queued");
+    gate["purpose"] = "gate".into();
+    gate["asked"] = json!({"request":{"env":{"about":{"issue":13}}}});
+    let _busy = worker
+        .slots
+        .beside_build(Some(queue::tree(&gate)), THIRD, None);
+    h.doc_create(&key(FIRST), test).await.unwrap();
+    h.doc_create(&key(SECOND), gate).await.unwrap();
+    let mut test = get(h.as_ref(), FIRST).await.unwrap();
+    let mut gate = get(h.as_ref(), SECOND).await.unwrap();
+    let end = Cancel::default();
+    let mut a = Box::pin(worker.claim(h.as_ref(), &mut test, &end));
+    let mut b = Box::pin(worker.claim(h.as_ref(), &mut gate, &end));
+    assert!(a.as_mut().now_or_never().is_none());
+    assert!(b.as_mut().now_or_never().is_none());
+    assert!(a.as_mut().now_or_never().is_none());
+    assert_eq!(
+        get(h.as_ref(), SECOND).await.unwrap().value["queue_position"],
+        1
+    );
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["queue_position"],
+        2
+    );
+}
+
 /// hgl-ai#3139
 #[tokio::test(start_paused = true)]
 async fn a_gate_gets_the_first_free_place() {
@@ -1046,6 +1080,7 @@ async fn a_gate_gets_the_first_free_place() {
     let (_, h) = hub();
     let root = tempfile::tempdir().unwrap();
     let worker = worker(root.path()).await;
+    worker.slots.resize(1, BTreeMap::from([("demo".into(), 2)]));
     // The first gate is of the task of a build that waits already.
     let asked = [
         (FIRST, "iterate", 1),
@@ -1146,6 +1181,7 @@ async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task
     let root = tempfile::tempdir().unwrap();
     let mut worker = worker(root.path()).await;
     worker.slots = queue::Places::new(3);
+    worker.slots.resize(3, BTreeMap::from([("demo".into(), 1)]));
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
     let mut running = Vec::new();
@@ -1793,7 +1829,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     gate["asked"] = json!({"request":{"body":
         {"repo":"demo","unit":"demo","head":head,"base":main,"purpose":"gate"}}});
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
-    for (stored, answers) in [(old, false), (old_pins, false), (current, true)] {
+    for (stored, answers) in [(old, false), (old_pins, false), (current.clone(), true)] {
         let (_, h) = hub();
         let mut proof = record(FIRST, "pass");
         proof["ready_key"] = stored.into();
@@ -1801,6 +1837,16 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
         let answer = w.ready_gate(h.as_ref(), &gate).await.unwrap();
         assert_eq!(answer.is_some(), answers);
     }
+    // Older Ready passes could reuse an iterate build under the same fingerprint.
+    let (_, h) = hub();
+    let mut test = record(FIRST, "pass");
+    test["purpose"] = "iterate".into();
+    h.doc_create(&key(FIRST), test).await.unwrap();
+    let mut proof = record(THIRD, "pass");
+    proof["ready_key"] = current.into();
+    proof["reused"] = json!({"from":FIRST,"host":"host-a","how":"pass"});
+    h.doc_create(&key(THIRD), proof).await.unwrap();
+    assert!(w.ready_gate(h.as_ref(), &gate).await.unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]
