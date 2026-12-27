@@ -212,20 +212,27 @@ mod tests {
         Ok(())
     }
 
+    /// Journals that do not read and do not say whether they have a reservation. Without its
+    /// lease the second is like an empty one.
+    fn unreadable() -> [Value; 2] {
+        [json!({"train_sent":"damaged"}), json!({"_lease":"damaged"})]
+    }
+
     #[tokio::test]
     async fn a_journal_that_may_hide_a_reservation_holds_the_rebuild() -> Result<()> {
-        let (hub, _) = MemoryHub::scripted();
-        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
-        let h = own.as_ref();
-        let mut a = Journal::acquire(own.clone(), "a", "one", seconds(60)).await?;
-        assert!(admit(h, &mut a, "a", 4).await?);
-        let lost = json!({"train_sent":"damaged"});
-        h.doc_create("doc.lander.dispatch.c", lost).await?;
-        let broken = spoil(h).await?;
-        let why = format!("{:#}", release(h, &mut a, "a").await.unwrap_err());
-        assert!(why.contains("doc.lander.dispatch.c"), "{why}");
-        assert_eq!(h.doc_get(KEY).await?.unwrap().revision, broken);
-        assert!(a.train_place());
+        for lost in unreadable() {
+            let (hub, _) = MemoryHub::scripted();
+            let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+            let h = own.as_ref();
+            let mut a = Journal::acquire(own.clone(), "a", "one", seconds(60)).await?;
+            assert!(admit(h, &mut a, "a", 4).await?);
+            h.doc_create("doc.lander.dispatch.c", lost).await?;
+            let broken = spoil(h).await?;
+            let why = format!("{:#}", release(h, &mut a, "a").await.unwrap_err());
+            assert!(why.contains("doc.lander.dispatch.c"), "{why}");
+            assert_eq!(h.doc_get(KEY).await?.unwrap().revision, broken);
+            assert!(a.train_place());
+        }
         Ok(())
     }
 
@@ -272,17 +279,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_roster_keeps_the_place_of_a_journal_that_does_not_read() -> Result<()> {
-        let (hub, _) = MemoryHub::scripted();
-        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
-        let h = own.as_ref();
-        let take = |name| Journal::acquire(own.clone(), name, "one", seconds(60));
-        let (_over, mut b) = (take("over").await?, take("b").await?);
-        let lost = json!({"train_sent":"damaged"});
-        h.doc_create("doc.lander.dispatch.c", lost).await?;
-        h.doc_create(KEY, json!(["c", "over"])).await?;
-        assert!(!admit(h, &mut b, "b", 1).await?);
-        assert!(admit(h, &mut b, "b", 2).await?);
-        assert_eq!(h.doc_get(KEY).await?.unwrap().value, json!(["b", "c"]));
+        for lost in unreadable() {
+            let (hub, _) = MemoryHub::scripted();
+            let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+            let h = own.as_ref();
+            let take = |name| Journal::acquire(own.clone(), name, "one", seconds(60));
+            let (_over, mut b) = (take("over").await?, take("b").await?);
+            h.doc_create("doc.lander.dispatch.c", lost).await?;
+            h.doc_create(KEY, json!(["c", "over"])).await?;
+            assert!(!admit(h, &mut b, "b", 1).await?);
+            assert!(admit(h, &mut b, "b", 2).await?);
+            assert_eq!(h.doc_get(KEY).await?.unwrap().value, json!(["b", "c"]));
+        }
         Ok(())
     }
 

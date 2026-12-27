@@ -217,6 +217,17 @@ fn reserves(raw: &Value) -> bool {
         || raw["train_sent"]["train_gate"].is_object()
 }
 
+/// [reserves] of a whole dispatch document. One without a mark has to read, its lease too:
+/// without that a damaged one can pass for an empty journal.
+fn reserved(repo: &str, doc: Doc) -> Result<bool> {
+    let (doc, lease) = split(doc);
+    if reserves(&doc.value) {
+        return Ok(true);
+    }
+    lease.and_then(|_| Journal::restore(repo, &doc.value))?;
+    Ok(false)
+}
+
 /// The dispatch document with both copies of the train as [repair_ownership] has them.
 fn with_ownership(repo: &str, raw: &Value) -> Result<Value> {
     let (gate, jobs) = repair_ownership(raw)?;
@@ -294,12 +305,8 @@ impl Journal {
             let Some(doc) = hub.doc_get(&key).await? else {
                 continue;
             };
-            let (doc, _) = split(doc);
-            if reserves(&doc.value) {
+            if reserved(&repo, doc).with_context(|| format!("{key} cannot be read"))? {
                 owners.insert(repo);
-            } else {
-                Self::restore(&repo, &doc.value)
-                    .with_context(|| format!("{key} cannot be read"))?;
             }
         }
         Ok(owners)
@@ -315,8 +322,7 @@ impl Journal {
         let Some(doc) = hub.doc_get(&format!("{DISPATCH}{token}")).await? else {
             return Ok(true);
         };
-        let (doc, _) = split(doc);
-        Ok(reserves(&doc.value) || Self::restore(repo, &doc.value).is_err())
+        Ok(reserved(repo, doc).unwrap_or(true))
     }
 
     pub(crate) fn mended(&self) -> &Mended {
