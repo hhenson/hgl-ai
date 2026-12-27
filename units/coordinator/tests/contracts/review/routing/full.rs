@@ -484,6 +484,16 @@ async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_rese
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0].env.about.as_ref().unwrap().issue, Some(12));
     assert_eq!(crate::room::assigned(&p), [77]);
+    let held = parks(&p)
+        .into_iter()
+        .rfind(|d| d.env.about.as_ref().and_then(|a| a.issue) == Some(66))
+        .unwrap();
+    assert_eq!(held.body["for"], "room");
+    let why = held.body["reason"].as_str().unwrap();
+    assert!(
+        why.contains("demo#66 review") && why.contains("held for demo#12 review"),
+        "{why}"
+    );
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }

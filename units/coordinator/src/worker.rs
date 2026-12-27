@@ -11,7 +11,10 @@ use crate::{
 use hgl_ai_kit::Time;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub struct Worker {
@@ -309,6 +312,12 @@ struct Claim {
     waiting: bool,
     stage: Worker,
     options: Vec<Binding>,
+}
+
+struct StageClaims {
+    stage: Worker,
+    usable: Vec<Binding>,
+    waiting: Vec<Vec<Binding>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -688,7 +697,25 @@ impl Pool<'_> {
                     // operator's step cannot set that aside.
                     if named.is_some() && !standing.is_signed_out() {
                         aside.extend(against.iter().map(|why| format!("{login}: {why}")));
-                    } else if let Some(why) = cause::all_told(against) {
+                    } else if let Some(mut why) = cause::all_told(against) {
+                        let mut held = BTreeSet::new();
+                        if account.workers.is_some_and(|l| counts.account(login) >= l)
+                            && let Some(workers) = counts.account_holders(login)
+                        {
+                            held.extend(workers.iter().cloned());
+                        }
+                        if account
+                            .models
+                            .get(model)
+                            .is_some_and(|l| counts.model(login, model) >= l.workers)
+                            && let Some(workers) = counts.model_holders(login, model)
+                        {
+                            held.extend(workers.iter().cloned());
+                        }
+                        let holders = Self::format_holders(&held, &w.task);
+                        if !holders.is_empty() {
+                            why = why.told(|why| format!("{why} (held for {holders})"));
+                        }
                         let binding = Some(binding);
                         return Err(Passed { binding, why });
                     }
@@ -1007,13 +1034,21 @@ impl Pool<'_> {
             answers.extend(silent);
         }
         let eligible = answers;
+        let waiting_claims: Vec<Claim> = if start {
+            Vec::new()
+        } else {
+            self.fit_claims(active, w, &counts)
+                .into_iter()
+                .filter(|c| c.waiting)
+                .collect()
+        };
         let mut best = None;
         let mut refused = Vec::new();
         for binding in eligible {
             if start {
                 match self.can_start(active, w, class, &binding) {
                     Ok(()) => {
-                        best = Some((active.len(), binding));
+                        best = Some((active.len(), 0, binding));
                         break;
                     }
                     Err(why) => {
@@ -1046,16 +1081,22 @@ impl Pool<'_> {
                 }));
                 continue;
             }
-            // Rules 2–5. Take even a tie with waiting. The first maximum
-            // in pick order wins, including the first complete order.
-            if best.as_ref().is_none_or(|(n, _)| score > *n) {
-                best = Some((score, binding));
-                if score == active.len() {
+            let displaced =
+                self.displaced_waiting(active, w, class, &binding, &counts, &waiting_claims);
+            // Rules 2–5. Take even a tie with waiting. Prefer the highest
+            // landing count, then fewer displaced waiting claims of older
+            // tasks, then preference order.
+            let better = best
+                .as_ref()
+                .is_none_or(|(n, d, _)| (score, Reverse(displaced)) > (*n, Reverse(*d)));
+            if better {
+                best = Some((score, displaced, binding));
+                if score == active.len() && displaced == 0 {
                     break;
                 }
             }
         }
-        if let Some((_, binding)) = best {
+        if let Some((_, _, binding)) = best {
             let reason = match (&binding.account, &binding.model) {
                 (Some(login), Some(model)) => format!(
                     "{} {class:?}: {model} on {login} at {} has room",
@@ -1242,17 +1283,34 @@ impl Pool<'_> {
             .join(", ")
     }
 
-    /// Account claims of older active tasks' unbound review stages. A runnable
-    /// stage claims one slot across its usable accounts; a stage waiting for an
-    /// account claims one slot on each configured independent account it waits
-    /// for, so whichever comes back first is not taken by a newer task.
-    fn other_claims(
-        &self,
-        active: &BTreeSet<Task>,
-        worker: &Worker,
-        counts: &Counts,
-    ) -> Vec<Claim> {
-        let mut claims = Vec::new();
+    /// Whether an active task has an unbound review stage whose entire
+    /// configured mix is barred by its writer families.
+    fn family_blocked(&self, reviews: &Reviews) -> bool {
+        reviews.stages.iter().any(|stage| {
+            let mut offers = self.rules.offers(stage, reviews.class).filter(|offer| {
+                offer
+                    .accounts
+                    .iter()
+                    .any(|a| self.rules.accounts.contains_key(a))
+            });
+            offers.next().is_some_and(|first| {
+                std::iter::once(first).chain(offers).all(|offer| {
+                    matches!(
+                        self.barred(stage, reviews.class, &reviews.writers, &offer.model),
+                        Ok(Some(_))
+                    )
+                })
+            })
+        })
+    }
+
+    /// Account claims of older active tasks' unbound review stages that fit in
+    /// `counts`. First place all runnable stages jointly; any stage with no
+    /// usable candidate or that cannot fit jointly alongside other runnable
+    /// stages claims one slot on each configured independent waiting account
+    /// so whichever comes back first is not taken by a newer task.
+    fn fit_claims(&self, active: &BTreeSet<Task>, worker: &Worker, counts: &Counts) -> Vec<Claim> {
+        let mut stages = Vec::new();
         for task in active {
             if *task == worker.task {
                 continue;
@@ -1263,7 +1321,7 @@ impl Pool<'_> {
             let Ok(reviews) = self.reviews(task, other_class, worker, None) else {
                 continue;
             };
-            if reviews.conflict.is_some() {
+            if reviews.conflict.is_some() || self.family_blocked(&reviews) {
                 continue;
             }
             let own = self.kept(task, worker, None);
@@ -1280,44 +1338,115 @@ impl Pool<'_> {
                 ) else {
                     continue;
                 };
-                if !found.is_empty() {
-                    let options = found.into_iter().map(|c| c.binding).collect();
-                    claims.push(Claim {
-                        waiting: false,
-                        stage,
-                        options,
-                    });
-                } else {
-                    let mut by_account: BTreeMap<String, Vec<Binding>> = BTreeMap::new();
-                    for p in passed {
-                        if p.why.cause == Some(Cause::Off) {
-                            continue;
-                        }
-                        if let Some(b) = p.binding
-                            && let Some(login) = b.account.clone()
-                        {
-                            by_account.entry(login).or_default().push(b);
-                        }
+                let usable: Vec<Binding> = found.into_iter().map(|c| c.binding).collect();
+                let mut by_account: BTreeMap<String, Vec<Binding>> = BTreeMap::new();
+                for p in passed {
+                    if p.why.cause == Some(Cause::Off) {
+                        continue;
                     }
-                    for options in by_account.into_values() {
-                        claims.push(Claim {
-                            waiting: true,
-                            stage: stage.clone(),
-                            options,
-                        });
+                    if let Some(b) = p.binding
+                        && let Some(login) = b.account.clone()
+                    {
+                        by_account.entry(login).or_default().push(b);
                     }
                 }
+                stages.push(StageClaims {
+                    stage,
+                    usable,
+                    waiting: by_account.into_values().collect(),
+                });
             }
         }
-        claims.sort_by(|a, b| {
-            (a.waiting, a.stage.priority(), &a.stage.task, &a.stage.role).cmp(&(
-                b.waiting,
+        stages.sort_by(|a, b| {
+            (a.stage.priority(), &a.stage.task, &a.stage.role).cmp(&(
                 b.stage.priority(),
                 &b.stage.task,
                 &b.stage.role,
             ))
         });
-        claims
+
+        let mut room = crate::cap::Room::default();
+        let mut fitted = Vec::new();
+        let mut waiting = Vec::new();
+        let mut claim_id = 0usize;
+        for entry in stages {
+            if !entry.usable.is_empty()
+                && room
+                    .reserve_claim(self.rules, counts, &entry.stage, claim_id, &entry.usable)
+                    .is_ok()
+            {
+                claim_id += 1;
+                fitted.push(Claim {
+                    waiting: false,
+                    stage: entry.stage,
+                    options: entry.usable,
+                });
+            } else {
+                claim_id += 1;
+                for options in entry.waiting {
+                    waiting.push((entry.stage.clone(), options));
+                }
+            }
+        }
+        for (stage, options) in waiting {
+            if room
+                .reserve_claim(self.rules, counts, &stage, claim_id, &options)
+                .is_ok()
+            {
+                fitted.push(Claim {
+                    waiting: true,
+                    stage,
+                    options,
+                });
+            }
+            claim_id += 1;
+        }
+        fitted
+    }
+
+    /// How many waiting claims of older active tasks (plus remaining unbound
+    /// stages of `worker.task` that would collide with them) `binding` would
+    /// displace.
+    fn displaced_waiting(
+        &self,
+        active: &BTreeSet<Task>,
+        worker: &Worker,
+        class: Complexity,
+        binding: &Binding,
+        counts_before: &Counts,
+        waiting_claims: &[Claim],
+    ) -> usize {
+        if waiting_claims.is_empty() {
+            return 0;
+        }
+        let mut counts_after = counts_before.clone();
+        counts_after.bind_worker(worker, binding);
+        let mut shared = crate::cap::Room::default();
+        let mut displaced = 0usize;
+        for (i, claim) in waiting_claims.iter().enumerate() {
+            if shared
+                .reserve_claim(self.rules, &counts_after, &claim.stage, i, &claim.options)
+                .is_err()
+            {
+                displaced += 1;
+            }
+        }
+        if active.contains(&worker.task)
+            && let Ok(reviews) = self.reviews(&worker.task, class, worker, Some(binding))
+        {
+            let own = self.kept(&worker.task, worker, Some(binding));
+            for stage in &reviews.stages {
+                if let Ok(options) =
+                    self.pick(stage, reviews.class, &counts_after, &own, &reviews.writers)
+                    && shared
+                        .reserve_claim(self.rules, &counts_after, stage, 0, &options)
+                        .is_err()
+                {
+                    displaced += 1;
+                }
+            }
+        }
+        displaced
     }
 
     /// Whether a new task can start with `binding`: its own reviews have room,
@@ -1332,7 +1461,7 @@ impl Pool<'_> {
     ) -> Result<(), Refusal> {
         let counts_before = self.counts(Some(worker), &BTreeSet::new());
         let mut counts_after = counts_before.clone();
-        counts_after.bind(binding);
+        counts_after.bind_worker(worker, binding);
 
         // Check this task's own reviews first, so its own limits, usage or
         // family refusal is never masked by another task.
@@ -1353,21 +1482,10 @@ impl Pool<'_> {
             (None, Vec::new())
         };
 
-        let claims = self.other_claims(active, worker, &counts_before);
-        let mut before_room = crate::cap::Room::default();
-        let mut fit_before = Vec::new();
-        for (i, claim) in claims.iter().enumerate() {
-            if before_room
-                .reserve_claim(self.rules, &counts_before, &claim.stage, i, &claim.options)
-                .is_ok()
-            {
-                fit_before.push((i, claim));
-            }
-        }
-
+        let fit_before = self.fit_claims(active, worker, &counts_before);
         let mut shared = crate::cap::Room::default();
         let mut displaced = BTreeSet::new();
-        for &(i, claim) in &fit_before {
+        for (i, claim) in fit_before.iter().enumerate() {
             if let Err(blockers) =
                 shared.reserve_claim(self.rules, &counts_after, &claim.stage, i, &claim.options)
             {

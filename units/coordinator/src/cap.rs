@@ -419,6 +419,8 @@ pub(crate) struct Counts {
     pub(crate) hosts: BTreeMap<String, usize>,
     accounts: BTreeMap<String, usize>,
     models: BTreeMap<(String, String), usize>,
+    account_holders: BTreeMap<String, BTreeSet<Worker>>,
+    model_holders: BTreeMap<(String, String), BTreeSet<Worker>>,
 }
 
 impl Counts {
@@ -438,6 +440,21 @@ impl Counts {
             (None, _) => (),
         }
     }
+    pub(crate) fn bind_worker(&mut self, w: &Worker, b: &Binding) {
+        self.bind(b);
+        if let Some(login) = &b.account {
+            self.account_holders
+                .entry(login.clone())
+                .or_default()
+                .insert(w.clone());
+            if let Some(model) = &b.model {
+                self.model_holders
+                    .entry((login.clone(), model.clone()))
+                    .or_default()
+                    .insert(w.clone());
+            }
+        }
+    }
     pub(crate) fn account(&self, login: &str) -> usize {
         self.accounts.get(login).copied().unwrap_or_default()
     }
@@ -446,6 +463,12 @@ impl Counts {
             .get(&(login.into(), model.into()))
             .copied()
             .unwrap_or_default()
+    }
+    pub(crate) fn account_holders(&self, login: &str) -> Option<&BTreeSet<Worker>> {
+        self.account_holders.get(login)
+    }
+    pub(crate) fn model_holders(&self, login: &str, model: &str) -> Option<&BTreeSet<Worker>> {
+        self.model_holders.get(&(login.into(), model.into()))
     }
 }
 
@@ -473,7 +496,7 @@ impl Pool<'_> {
             if w.helper() && !s.pending.contains_key(w) && !s.ask_open(w) {
                 *counts.hosts.entry(b.host.clone()).or_default() += 1;
             } else {
-                counts.bind(b);
+                counts.bind_worker(w, b);
             }
         }
         for (w, b) in &s.pending {
@@ -485,7 +508,7 @@ impl Pool<'_> {
                     .and_then(|h| h.current.as_ref())
                     .is_some_and(|current| current.number >= b.number)
             {
-                counts.bind(b);
+                counts.bind_worker(w, b);
             }
         }
         counts

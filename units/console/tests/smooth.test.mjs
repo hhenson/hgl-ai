@@ -627,6 +627,32 @@ test("the page says that no wake is counted yet, or why the counts cannot be sho
   assert.match(await says(), /not what their contract says/);
 });
 
+test("an active task shows its usual step duration and marks late tasks", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 });
+  const textOf = (key) => page.run((k) => rowAt(".tasks", k).textContent, key);
+  const isOverdue = (key) => page.run((k) => rowAt(".tasks", k).classList.contains("overdue"), key);
+  // Without doc.state.usual no task has a usual duration or is marked late.
+  assert.doesNotMatch(await textOf("demo.3"), /usually|late/);
+  assert.equal(await isOverdue("demo.6"), false);
+
+  // In whole(), demo.3 and demo.6 are both `builder` in `CODING`, started 30 min and 60 min ago.
+  page.say(update({
+    "doc.state.usual.demo": {
+      rows: [
+        { state: "CODING", usual_s: 1200, count: 5, recent_s: [1200] },
+        { state: "CODING", unit: "builder", usual_s: 2400, count: 3, recent_s: [2400] },
+      ],
+    },
+  }));
+  await page.run(() => until(() => rowAt(".tasks", "demo.6").classList.contains("overdue")));
+  // demo.3 (30 min) matches the builder row (40 min) and is on time; demo.6 (60 min) is late.
+  assert.equal(await isOverdue("demo.3"), false);
+  assert.match(await textOf("demo.3"), /usually 40 min/);
+  assert.doesNotMatch(await textOf("demo.3"), /late/);
+  assert.equal(await isOverdue("demo.6"), true);
+  assert.match(await textOf("demo.6"), /▲.*late, usually 40 min/);
+});
+
 test("the page of the deputy fits in light, in dark and on a phone", options, async (t) => {
   for (const [name, scheme, width] of [["light", "light", 1280], ["dark", "dark", 1280], ["phone", "light", 390]]) {
     const page = await theDeputy(t, { width, height: 1800, media: [{ name: "prefers-color-scheme", value: scheme }] });
