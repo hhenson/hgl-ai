@@ -746,6 +746,11 @@ entry leaves the queue. Before moving the fence, check any inherited
 acceptance or prior confirmation. A landed drop keeps a private copy of
 the decision beside its digest. Renewal checks it against the fence,
 gate, merge chain and published events if the active record is lost.
+Repeated confirmations on one receiver must agree apart from their
+fence and override ID. Renewal uses the newest fence in its history.
+If a member was published or the active train tip reached main without
+a recorded miss, renewal waits for proof of the landing. The gate stays
+pinned and `skip-merge` cannot publish a second landing.
 
 Each nonfinal rules event carries `train_remaining` (#6065). It lists the
 later members in order with the saved Forge PR event bound. Renewal uses

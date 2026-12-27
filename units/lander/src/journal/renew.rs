@@ -18,6 +18,7 @@ use hgl_ai_kit::{
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+mod confirmation;
 mod forge;
 use forge::Told;
 
@@ -795,66 +796,6 @@ fn drop_rows(raw: &Value) -> Vec<(&str, &Value)> {
     named.filter(|(by, _)| hub::is_id(by)).collect()
 }
 
-/// Find the operator's decision even when the attempt itself was lost.
-/// A readable answer alone can establish that one is owed, but only a
-/// matching record can supply the reviews and the original Forge bound.
-fn confirmed_train<'a>(
-    attempt: &'a Value,
-    known: &BTreeMap<String, Known>,
-    gate: Option<&TrainGate>,
-    drops: &'a [Dropped],
-    asides: &[Value],
-    receiver: &str,
-) -> Result<Option<&'a Value>> {
-    if !attempt["train"]["aside"].is_null() {
-        return Ok(Some(attempt));
-    }
-    let landed = |a: &Value| {
-        a["outcome"] == Said::Landed.word()
-            && (a.get("members").is_some() || a.get("decision").is_some())
-    };
-    let names = |a: &Value| {
-        gate.is_some_and(|g| a["merge"] == g.tip().merge)
-            || (!attempt["nonce"].is_null() && a["attempt"] == attempt["nonce"])
-    };
-    let mut owed = asides.iter().any(|a| landed(a) && names(a));
-    let mut found = None;
-    for drop in drops {
-        let active = known.get(&drop.ask.request).is_some_and(|k| k.own);
-        let Some(answer) = drop
-            .aside
-            .as_ref()
-            .filter(|a| landed(a) && (names(a) || active))
-        else {
-            ensure!(
-                !active || drop.confirmed.is_none(),
-                "missing train set-aside outcome"
-            );
-            continue;
-        };
-        owed = true;
-        if answer["receiver"] != receiver {
-            continue;
-        }
-        let copy = drop
-            .confirmed
-            .as_ref()
-            .context("missing confirmed train set-aside")?;
-        ensure!(
-            copy["train"]["aside"] == drop.by
-                && (attempt["nonce"].is_null() || attempt["nonce"] == copy["nonce"])
-                && found.is_none_or(|other| other == copy),
-            "conflicting train set-aside"
-        );
-        found = Some(copy);
-    }
-    ensure!(
-        !owed || found.is_some(),
-        "missing confirmed train set-aside"
-    );
-    Ok(found)
-}
-
 /// Reviews identify the subject but the mark has no request IDs. A
 /// published suffix is independent proof even after losing an acceptance.
 /// Its identity and bound are checked against the whole mark before use.
@@ -1181,31 +1122,62 @@ impl Sorter<'_> {
         };
 
         let attempt = &raw["attempt"];
+        let shared = kept.train_gate.as_ref().filter(|g| g.members.len() > 1);
+        let pending = shared.is_some_and(|g| {
+            g.members.iter().any(|m| {
+                known
+                    .get(&m.request)
+                    .is_some_and(|k| k.own && !k.by_attempt)
+                    || raw["dropping"]["request"] == m.request
+            })
+        });
+        let none = raw.get("attempt").is_some_and(Value::is_null) && !known.values().any(|k| k.own);
+        let over = !pending && (none || is_over(raw));
+        let confirmed = if over {
+            None
+        } else {
+            self.confirmed_train(attempt, known, &kept, &drops, &asides)
+                .await?
+        };
         let record = self.attempt(attempt).and_then(|record| {
             // Do not salvage a singleton from a damaged train. Resolve
             // the entire fenced mark below before releasing any entry.
             record.check_train_gate(kept.train_gate.as_ref())?;
+            ensure!(!pending || record.outstanding(), "train still active");
+            // Even a structurally valid attempt can have lost its pointer
+            // or changed a review. Retain it only if the decision agrees.
+            ensure!(
+                confirmed.as_ref().is_none_or(|c| c == &record),
+                "different train set-aside"
+            );
             let own = !record.outstanding()
                 || record.over.is_some()
                 || record.asks().all(|a| read.asks.contains(a) && stays(a));
             ensure!(whole && own, "its ask does not stay as it was");
             Ok(record)
         });
-        let none = raw.get("attempt").is_some_and(Value::is_null) && !known.values().any(|k| k.own);
         if let Err(e) = &record
             && !none
         {
             parts.push(format!("attempt: {e:#}"));
         }
         let record = record.ok();
-        let settled = record.is_some() || none || is_over(raw);
+        let settled = record.is_some() || over;
         let landed = match settled {
             true => None,
             false => {
-                self.landed_last(raw, known, &drops, &asides, read, &kept)
+                self.landed_last(raw, known, confirmed.as_ref(), &asides, read, &kept)
                     .await?
             }
         };
+        if let Some(gate) = shared
+            && record.is_none()
+            && landed
+                .as_ref()
+                .is_none_or(|l| l.settled.merge != gate.tip().merge || l.prefix.is_empty())
+        {
+            self.check_unstated(gate, pending, &drops).await?;
+        }
         let mut lines = vec![match Journal::restore(repo, raw) {
             Ok(_) => LEASE.into(),
             Err(e) => format!("{e:#}"),
@@ -1813,7 +1785,12 @@ impl Sorter<'_> {
                 .map(|(start, suffix)| &suffix["members"][i - start - 1]);
             if let Some(record) = &saved {
                 let ask = record.asks().nth(i).context("missing saved member")?;
-                let pinned = pin.map(|p| p.members[i].request.as_str());
+                // Finish compacts the first acceptance and releases the
+                // gate. The verified set-aside also binds every request.
+                let pinned = pin.map(|p| p.members[i].request.as_str()).or_else(|| {
+                    record.train.as_ref()?.aside.as_ref()?;
+                    Some(ask.request.as_str())
+                });
                 entries.push(saved_entry(ask, pinned, row, read)?);
                 continue;
             }
@@ -1954,7 +1931,7 @@ impl Sorter<'_> {
         &self,
         raw: &Value,
         known: &BTreeMap<String, Known>,
-        drops: &[Dropped],
+        confirmed: Option<&Record>,
         asides: &[Value],
         read: &Readable,
         kept: &Kept,
@@ -1964,20 +1941,14 @@ impl Sorter<'_> {
         // A replacement can hold only its new fence or have inherited the
         // old primary's marks. Neither supersedes the operator's decision.
         let attempt = &raw["attempt"];
-        if let Some(attempt) = confirmed_train(attempt, known, gate, drops, asides, r.receiver)? {
-            let record = self.attempt(attempt)?;
-            record.check_train_gate(gate)?;
-            ensure!(
-                record.primary == r.receiver,
-                "set-aside is for another receiver"
-            );
+        if let Some(record) = confirmed {
             record
                 .verify_landed(r.remotes, kept, self.hub.as_ref())
                 .await?;
             let saved = record.train.as_ref().context("missing train set-aside")?;
             return self
                 .landed_train(
-                    attempt,
+                    &json!(record),
                     known,
                     asides,
                     read,

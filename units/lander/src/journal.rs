@@ -438,6 +438,15 @@ impl Dropped {
         {
             return Beside::Other;
         }
+        if let Some(old) = &known.confirmed {
+            match &self.confirmed {
+                Some(own) if own != old => return Beside::Other,
+                None if known.says() >= self.says() => return Beside::Enough,
+                // Neither copy contains everything. Preserve both.
+                None => return Beside::Other,
+                _ => {}
+            }
+        }
         match known.says() > self.says() {
             true => Beside::Enough,
             false => Beside::Less(json!(self)),

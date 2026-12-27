@@ -2531,9 +2531,23 @@ mod train {
 
     #[tokio::test]
     async fn skip_merge_cannot_restate_a_pending_train_at_its_tip() -> Result<()> {
+        pending_merge(false).await?;
+        pending_merge(true).await
+    }
+
+    async fn pending_merge(drop_only: bool) -> Result<()> {
         use super::super::{follow, queue_renew, renew, skip};
         let run = aside_after_first(false).await?;
-        queue_renew::edit(&run.fleet, |raw| raw["attempt"] = Value::Null).await?;
+        queue_renew::edit(&run.fleet, |raw| {
+            raw["attempt"] = Value::Null;
+            if drop_only {
+                raw["train_gate"] = Value::Null;
+                raw["train_sent"] = Value::Null;
+            } else {
+                raw["drops"] = Value::Null;
+            }
+        })
+        .await?;
         let first = &stated(&run.hub, LANDED)[0];
         let head = first.env.about.as_ref().unwrap().head.as_deref().unwrap();
         let tip = first.body["merge"]["resulting_main"].as_str().unwrap();
@@ -2552,6 +2566,11 @@ mod train {
     #[tokio::test]
     async fn lost_drops_cannot_discard_a_published_suffix() -> Result<()> {
         let run = aside_after_first(false).await?;
+        // Even if a replacement lost the tip as well, EVT proves that
+        // this train had already started publishing.
+        let first = &stated(&run.hub, LANDED)[0];
+        let base = first.body["merge"]["previous_main"].as_str().unwrap();
+        super::super::follow::moved(&run.fleet, base).await?;
         deferred_aside(run, |raw| {
             raw["attempt"] = Value::Null;
             raw["drops"] = json!("corrupt");
@@ -2601,9 +2620,43 @@ mod train {
 
     #[tokio::test]
     async fn repeated_confirmations_repair_the_same_train() -> Result<()> {
+        let run = reconfirmed(1).await?;
+        repaired_aside(run, |raw| raw["attempt"] = Value::Null).await
+    }
+
+    async fn reconfirmed(count: usize) -> Result<Run> {
         let (run, mut journal) = on_replacement(false).await?;
         let receiver = run.fleet.rig.restart().await?.identity().await?;
         set_train_aside(&run, &mut journal, "second", &receiver, &receiver, true).await?;
+        cut_aside(run, journal, count).await
+    }
+
+    #[tokio::test]
+    async fn two_confirmations_cannot_disagree_about_the_visit_bound() -> Result<()> {
+        use hgl_ai_lander::journal::Record;
+        use sha2::{Digest, Sha256};
+        let run = reconfirmed(0).await?;
+        deferred_aside(run, |raw| {
+            // Each copy agrees with its own answer. Only comparison
+            // with the earlier confirmation exposes the changed bound.
+            lower_bound(raw);
+            let copy = raw["attempt"].take();
+            let record: Record = serde_json::from_value(copy.clone()).unwrap();
+            let digest = Sha256::digest(serde_json::to_vec(&record).unwrap());
+            raw["drops"][0]["confirmed"] = copy;
+            raw["drops"][0]["aside"]["decision"] = json!(format!("{digest:x}"));
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn failback_uses_the_confirmation_bound_to_the_new_fence() -> Result<()> {
+        let (run, mut journal) = on_replacement(false).await?;
+        let receiver = run.fleet.rig.restart().await?.identity().await?;
+        let other = replace_primary(&run, false).await?;
+        set_train_aside(&run, &mut journal, "second", &receiver, &other, true).await?;
+        std::fs::write(run.fleet.rig.primary.path().join("hooks/id"), &receiver)?;
+        set_train_aside(&run, &mut journal, "third", &other, &receiver, true).await?;
         let run = cut_aside(run, journal, 1).await?;
         repaired_aside(run, |raw| raw["attempt"] = Value::Null).await
     }
@@ -2616,7 +2669,7 @@ mod train {
         let drop = hub.doc_get(KEY).await?.unwrap().value["drops"][0].clone();
         hub.doc_create(key, drop.clone()).await?;
         repaired_aside(run, |raw| {
-            raw["attempt"] = Value::Null;
+            raw["attempt"]["state"] = json!("damaged");
             raw["drops"][0].as_object_mut().unwrap().remove("confirmed");
         })
         .await?;
