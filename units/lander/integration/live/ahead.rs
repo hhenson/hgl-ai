@@ -1968,6 +1968,15 @@ mod train {
 
     #[tokio::test]
     async fn late_push_cannot_rebind_a_mark_only_train_member() -> Result<()> {
+        mark_only_binding(false).await
+    }
+
+    #[tokio::test]
+    async fn supplement_keeps_a_mark_only_train_binding() -> Result<()> {
+        mark_only_binding(true).await
+    }
+
+    async fn mark_only_binding(supplement: bool) -> Result<()> {
         use super::super::queue_renew::{done, edit, renewal};
         let (run, _) = repository(&["native/a", "src/b", "docs/c"], 3).await?;
         let (members, _) = run.lander.preview_train_gate("demo").await?;
@@ -1990,13 +1999,27 @@ mod train {
                 )
                 .await?;
         }
+        if supplement {
+            forge.publish(Draft::new(
+                "evt.forge.pr",
+                json!({"kind":"pull-request-opened","mergeable":true}),
+            ).about(About {
+                repo: Some("demo".into()),
+                pr: Some(35),
+                head: Some(members[1].head.clone()),
+                ..Default::default()
+            })).await?;
+        }
         let mark = primary_train(&run, &members, true).await?;
         let (at, _) = edit(&run.fleet, |raw| {
             raw["attempt"] = json!({"nonce":mark["nonce"],"state":"Dispatched"});
         })
         .await?;
-        let run = run.restarted().await?;
-        done(renewal(&run.fleet, at).await?);
+        let mut run = run.restarted().await?;
+        tokio::select! {
+            reply = renewal(&run.fleet, at) => done(reply?),
+            _ = run.running.wait(|s| s.deferred.iter().any(|id| id == "renew-1")) => panic!("proved task deferred"),
+        }
         let events = stated(&run.hub, LANDED);
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].body["train_remaining"]["members"][0]["issue"], 14);
@@ -2304,6 +2327,57 @@ mod train {
     }
 
     #[tokio::test]
+    async fn first_aside_rejects_a_changed_cutoff_before_fencing() -> Result<()> {
+        let run = cut_train(0).await?;
+        super::super::queue_renew::edit(&run.fleet, lower_bound).await?;
+        let before = run.fleet.on(MARK).await?;
+        let result = decide_train(&run, run.fleet.rig.receiver.clone(), true).await;
+        assert_eq!(run.fleet.on(MARK).await?, before);
+        assert!(result.is_err());
+        assert!(landings(&run.hub).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stripped_aside_cannot_reconfirm_a_changed_cutoff() -> Result<()> {
+        let (run, journal) = on_replacement(false).await?;
+        drop(journal);
+        run.fleet.clock.advance(TTL);
+        super::super::queue_renew::edit(&run.fleet, |raw| {
+            lower_bound(raw);
+            raw["attempt"]["train"].as_object_mut().unwrap().remove("aside");
+        }).await?;
+        let before = run.fleet.on(MARK).await?;
+        let receiver = run.fleet.rig.restart().await?.identity().await?;
+        if let Ok(mut again) = Journal::acquire(run.fleet.hub("lander"), "demo", "again", TTL).await {
+            let result = set_train_aside(&run, &mut again, "second", &receiver, &receiver, true).await;
+            assert!(result.is_err());
+        }
+        assert_eq!(run.fleet.on(MARK).await?, before);
+        assert!(landings(&run.hub).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_recognises_a_member_at_the_common_tip() -> Result<()> {
+        let (run, mut journal) = on_replacement(false).await?;
+        journal.finish(&run.fleet.rig.restart().await?).await?;
+        assert_eq!(landings(&run.hub), [34,35,36]);
+        drop(journal);
+        let run = run.restarted().await?;
+        let first = &stated(&run.hub, LANDED)[0];
+        let head = first.env.about.as_ref().unwrap().head.as_deref().unwrap();
+        let tip = first.body["merge"]["resulting_main"].as_str().unwrap();
+        super::super::follow::told(&run.fleet, "one-push", 34, head, tip).await?;
+        run.until(|hub| super::super::byhand::passed(hub, tip)).await?;
+        assert_eq!(landings(&run.hub), [34,35,36]);
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replacement_aside_binds_the_original_visit_bound() -> Result<()> {
         let (run, journal) = on_replacement(false).await?;
         drop(journal);
@@ -2345,15 +2419,25 @@ mod train {
 
     #[tokio::test]
     async fn replacement_aside_repairs_a_lost_row_with_only_a_fence() -> Result<()> {
-        repair_aside(false).await
+        repair_aside(false, false).await
     }
 
     #[tokio::test]
     async fn replacement_aside_repairs_a_lost_row_with_an_inherited_mark() -> Result<()> {
-        repair_aside(true).await
+        repair_aside(true, false).await
     }
 
-    async fn repair_aside(inherit: bool) -> Result<()> {
+    #[tokio::test]
+    async fn replacement_aside_repairs_a_lost_attempt_with_only_a_fence() -> Result<()> {
+        repair_aside(false, true).await
+    }
+
+    #[tokio::test]
+    async fn replacement_aside_repairs_a_lost_attempt_with_an_inherited_mark() -> Result<()> {
+        repair_aside(true, true).await
+    }
+
+    async fn repair_aside(inherit: bool, lose_attempt: bool) -> Result<()> {
         use super::super::queue_renew::{done, edit, renewal};
         let (run, mut journal) = on_replacement(inherit).await?;
         run.hub.cut(LANDED, 1);
@@ -2368,7 +2452,11 @@ mod train {
         drop(journal);
         run.fleet.clock.advance(TTL);
         let (at, _) = edit(&run.fleet, |raw| {
-            raw["asks"].as_array_mut().unwrap().remove(1);
+            if lose_attempt {
+                raw["attempt"] = Value::Null;
+            } else {
+                raw["asks"].as_array_mut().unwrap().remove(1);
+            }
         })
         .await?;
         let mut run = run.restarted().await?;

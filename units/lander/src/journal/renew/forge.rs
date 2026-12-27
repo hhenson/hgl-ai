@@ -256,6 +256,40 @@ mod tests {
 
     #[tokio::test]
     async fn an_unbound_return_cannot_borrow_a_task_from_the_same_sha() -> Result<()> {
+        let mut events = told(&[
+            (11, "b", Some(14)),
+            (12, "a", Some(13)),
+            (13, "b", None),
+            (10, "b", Some(15)),
+        ]).await?;
+        assert_eq!(Told::visit(&events[..1]).1.visit_task(), Some(14));
+        events.push(events[0].clone());
+        let (current, visit) = Told::visit(&events);
+        assert_eq!(current, Some("b".repeat(40).as_str()));
+        assert_eq!(visit.visit_task(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_push_keeps_only_an_unambiguous_task() -> Result<()> {
+        let events = told(&[
+            (11, "b", Some(14)),
+            (11, "b", None),
+            (11, "b", Some(15)),
+            (11, "b", Some(14)),
+            (12, "b", None),
+            (12, "b", Some(15)),
+        ]).await?;
+        let task = |n| Told::visit(&events[..n]).1.visit_task();
+        assert_eq!(task(2), Some(14));
+        assert_eq!(task(3), None);
+        assert_eq!(task(4), None);
+        assert_eq!(task(5), None);
+        assert_eq!(task(6), Some(15));
+        Ok(())
+    }
+
+    async fn told(rows: &[(u64, &str, Option<u64>)]) -> Result<Vec<Told>> {
         use hgl_ai_kit::{About, Draft, Hub, hub::memory::MemoryHub};
         use serde_json::json;
 
@@ -263,13 +297,7 @@ mod tests {
         let forge = hub.connect("forge");
         let lander = hub.connect("lander");
         let mut events = Vec::new();
-        let head = "b".repeat(40);
-        for (n, sha, issue) in [
-            (11, "b", Some(14)),
-            (12, "a", Some(13)),
-            (13, "b", None),
-            (10, "b", Some(15)),
-        ] {
+        for &(n, sha, issue) in rows {
             let event = Draft::new(
                 "evt.forge.pr",
                 json!({"kind":"pull-request-synchronized","push":n}),
@@ -285,12 +313,7 @@ mod tests {
             let m = lander.read_at(&place).await?.unwrap();
             events.push(Told::of(&m, "demo").unwrap().1);
         }
-        assert_eq!(Told::visit(&events[..1]).1.visit_task(), Some(14));
-        events.push(events[0].clone());
-        let (current, visit) = Told::visit(&events);
-        assert_eq!(current, Some(head.as_str()));
-        assert_eq!(visit.visit_task(), None);
-        Ok(())
+        Ok(events)
     }
 
     #[test]
