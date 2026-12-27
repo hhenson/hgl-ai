@@ -29,7 +29,7 @@ fn valid_worker(stamp: &Envelope) -> bool {
 
 pub(super) fn build(d: &Value, job: &Value) -> Result<()> {
     let env = &d["asked"]["request"]["env"];
-    if !matches!(d["purpose"].as_str(), Some("ready" | "iterate")) {
+    if d["purpose"] != "ready" {
         ensure!(
             absent(d)
                 && absent(job)
