@@ -86,6 +86,7 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
     own.tests = leader.tests.clone();
     own.warnings_total = leader.warnings_total;
     own.warnings = leader.warnings.clone();
+    own.cxx_cache_unsaved.clone_from(&leader.cxx_cache_unsaved);
     own.reused = Some(Reused {
         from: leader.id.clone(),
         host: leader.host.clone(),

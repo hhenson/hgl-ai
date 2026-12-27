@@ -22,6 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
+mod absent;
 mod admin;
 mod alive;
 pub use admin::Admin;
@@ -123,9 +124,18 @@ struct IdTaken;
 #[derive(Debug, thiserror::Error)]
 #[error("the build is queued again")]
 struct QueuedAgain;
-/// Whether `old` on `host` is the build that `r` asks for.
+/// The builders that had the build `r` before a peer took it over, the first one first.
+fn former_hosts(r: &Value) -> impl Iterator<Item = &str> {
+    let moves = r["moved"].as_array().into_iter().flatten();
+    moves.filter_map(|m| m["from"].as_str())
+}
+/// Whether the builder of `host` had the build `r` before.
+fn had(r: &Value, host: &str) -> bool {
+    former_hosts(r).any(|from| from == host)
+}
+/// Whether `old` is the build that `r` asks for, on `host` or moved from there.
 fn same_build(old: &Value, r: &Value, host: &str) -> bool {
-    old["host"] == host
+    (old["host"] == host || had(old, host))
         && request::same_ask(&old["asked"], &r["asked"])
         && old["without"] == r["without"]
         && old["replaces"] == r["replaces"]
@@ -532,7 +542,9 @@ impl Worker {
                 if !same_build(&old.value, &r, &self.lane.cfg.host) {
                     return Err(IdTaken.into());
                 }
-                if old.value["status"] == "queued" {
+                if old.value["host"] != self.lane.cfg.host {
+                    // A peer has it since. It was accepted all the same.
+                } else if old.value["status"] == "queued" {
                     self.start_queued(h, id).await?;
                 } else if old.value["status"] == "not-run" {
                     publish(h.as_ref(), &old.value).await?;
@@ -601,6 +613,7 @@ impl Worker {
             if lost {
                 tracing::warn!(%id, "build left to the successor");
                 worker.leave(h.as_ref(), &id).await;
+                worker.forget_moved(h.as_ref(), &id).await;
             }
         });
     }
@@ -686,6 +699,11 @@ impl Worker {
         self.insist(h, id, || async {
             if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 let now = get(h, id).await?;
+                // A peer's result is its own to tell.
+                ensure!(
+                    now.value["host"] == self.lane.cfg.host,
+                    "another builder has this build now"
+                );
                 // The write took effect, and its answer was lost.
                 if !pending(&now.value) {
                     self.keep(h, &now.value).await;
@@ -904,6 +922,12 @@ impl Worker {
         };
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             return self.conclude(h.as_ref(), d, Some(&reason)).await;
+        }
+        // The cleanup of the task can have looked for its builds here just before this one
+        // moved here. A later cleanup finds it.
+        if !d.value["moved"].is_null() && self.task_over(h.as_ref(), &d.value).await? {
+            d.value["not_run_cause"] = "ended".into();
+            return self.conclude(h.as_ref(), d, Some(absent::TASK_OVER)).await;
         }
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
         let Some((main_guard, slot)) = claimed else {
@@ -1531,6 +1555,10 @@ impl Worker {
                 r["not_run_cause"] = "ended".into();
             }
         }
+        if d.value["status"] != "pass" {
+            // Only of a build that passed, and a stop can come after the pass.
+            d.value.as_object_mut().unwrap().remove("cxx_cache_unsaved");
+        }
         if !judged(&d.value)
             && let Some(test) = asked_body(&d.value["asked"]).get("test").cloned()
         {
@@ -1660,6 +1688,10 @@ async fn admit_while(
         return Ok(Admitted::Lead);
     }
     let id = field(r, "id")?;
+    // A build that a peer took over from here does other work now: the host is one of its
+    // inputs.
+    let here = r["host"].as_str().unwrap_or_default();
+    let moved = |other: &Value| other["host"] != here && had(other, here);
     let mut attached = None;
     let stopped = Arc::new(tokio::sync::Notify::new());
     let wake = stopped.clone();
@@ -1694,6 +1726,7 @@ async fn admit_while(
                 }
             }
             if pending(&d.value)
+                && !moved(&d.value)
                 && (d.value["fingerprint"].is_null() || d.value["fingerprint"] == name)
             {
                 // Give the leader priority before releasing the follower's place.
@@ -1711,7 +1744,7 @@ async fn admit_while(
                 // With other inputs than before, as a release that is queued again, it may
                 // lead this work no more: read the claim again.
                 let inputs = d.value["fingerprint"].clone();
-                while pending(&d.value) && d.value["fingerprint"] == inputs {
+                while pending(&d.value) && d.value["fingerprint"] == inputs && !moved(&d.value) {
                     // A running leader ends by itself. A queued one starts only
                     // under the successor, which waits for this build to let go.
                     // One read decides both: a stop after it still wakes the wait.
@@ -1811,6 +1844,8 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "planned",
         "retry_of",
         "automatic_retry",
+        "moved",
+        "resolved",
         "asked",
         "published",
         "artifact_source",

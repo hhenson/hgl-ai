@@ -478,6 +478,32 @@ async fn a_build_ending_while_waiting_drops_its_admission_report() {
     assert!(ended.get("admission").is_none(), "{ended}");
 }
 
+/// hgl-ai#6271, review 15010: a follower has the answer of its leader when a stop comes.
+#[tokio::test(start_paused = true)]
+async fn only_a_build_that_ends_as_passed_keeps_the_reason_of_an_unsaved_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    for stopped in [false, true] {
+        let (_, h) = hub();
+        let row = record(SECOND, "running");
+        h.doc_create(&key(SECOND), row.clone()).await.unwrap();
+        let running = get(h.as_ref(), SECOND).await.unwrap();
+        let mut leader: Summary = serde_json::from_value(record(FIRST, "pass")).unwrap();
+        leader.cxx_cache_unsaved = Some("no space".into());
+        let own = serde_json::from_value(row).unwrap();
+        let answer = admit::answer(own, &leader, ReuseKind::Attached, h.clock().now());
+        let cancel = Cancel::default();
+        if stopped {
+            cancel.cancel();
+        }
+        let done = worker.complete(h.as_ref(), running, answer, &cancel);
+        done.await.unwrap();
+        let ended = get(h.as_ref(), SECOND).await.unwrap().value;
+        assert_eq!(ended["status"] == "pass", !stopped, "{ended}");
+        assert_eq!(ended.get("cxx_cache_unsaved").is_none(), stopped, "{ended}");
+    }
+}
+
 /// hgl-ai#3028, item 1
 #[tokio::test(start_paused = true)]
 async fn a_tree_removal_leaves_a_waiting_build_its_record() {
@@ -2050,7 +2076,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","build_limit":"0s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": first }));
@@ -2067,7 +2093,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","build_limit":"2400s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","absent_for":"2700s","rules_retry":"30s",
         "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
         "artifact_retry":"5s","fault_known":"604800s","standby_return":"2s"});
     assert_eq!(shown, json!({ "in_force": good }));
