@@ -378,6 +378,9 @@ impl Hub for Link {
         Ok(inbox)
     }
 
+    async fn events_tail(&self) -> Result<Place> {
+        self.wait("events", |_| self.hub.events_tail()).await
+    }
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.wait(id, |_| self.hub.fetch(id)).await
     }
@@ -420,10 +423,6 @@ impl Hub for Link {
     }
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
         self.hub.read_at(place).await
-    }
-    async fn events_tail(&self) -> Result<Place> {
-        self.wait(kit::hub::EVENTS, |_| self.hub.events_tail())
-            .await
     }
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         self.wait(of, |_| self.hub.stream_state(of)).await

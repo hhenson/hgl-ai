@@ -66,8 +66,10 @@ impl MissingStart {
         let note = turn["notes"][0].as_str().context("missing note")?;
         let msg = bus.hub.fetch(note).await?;
         let start = retained(bus, "evt.bridge.turn", &[2, 3], id).await?;
-        let published = retained(bus, "evt.bridge.note", &[1], &notice_id(id)).await?;
-        let mut ended = json!({"seat":seat,"note":note,"state":"ended","end":"turn","turn":id});
+        let admitted = admission["end"]["turn"].as_str().context("no admission")?;
+        let published = retained(bus, "evt.bridge.note", &[1], &notice_id(admitted)).await?;
+        let mut ended =
+            json!({"seat":seat,"note":note,"state":"ended","end":"turn","turn":admitted});
         merge(&mut ended, turn, "task")?;
         if let Some(start) = &start {
             merge(&mut ended, &start.body, "task")?;
@@ -78,18 +80,22 @@ impl MissingStart {
                 msg.env.kind.starts_with("note.") && seq.is_none_or(|s| s == msg.place.seq),
                 "wrong admitted note"
             );
+            if let Some(expected) = notice_about(turn) {
+                ensure!(
+                    msg.env.about.as_ref().and_then(|a| a.ask.as_ref()) == expected.ask.as_ref(),
+                    "wrong admitted ask"
+                );
+            }
             seq = Some(msg.place.seq);
             merge(&mut ended, &notice(seat, msg), "task")?;
             ended["kind"] = json!(msg.env.kind);
             ended["sender"] = json!(msg.env.sender);
         }
-        let taken = if msg.is_none() && turn.get("notice").is_none() {
+        let taken = {
             let name = seat["name"].as_str().context("missing control seat")?;
             retained(bus, "evt.bridge.note", &[1], &taken_id(name, note))
                 .await?
                 .map(|e| e.body)
-        } else {
-            None
         };
         for body in [turn.get("notice"), taken.as_ref()].into_iter().flatten() {
             ensure!(
@@ -104,14 +110,15 @@ impl MissingStart {
             msg,
             start,
             ended,
-            notice_published: published.is_some(),
+            notice_published: published.is_some() || gather::ended_before(turn),
             seq,
         };
         plan.check_note_task()?;
         if let Some(event) = published {
-            plan.accept_notice(&event.body)?;
+            plan.accept_notice(turn, &event)?;
         }
         bus.check("evt.bridge.note.v1", &plan.ended)?;
+        plan.about(turn, plan.start.as_ref())?;
         if let Some(event) = &plan.start {
             plan.check_start(turn, &event.body)?;
         }
@@ -127,7 +134,14 @@ impl MissingStart {
         Ok(())
     }
 
-    fn accept_notice(&mut self, body: &Value) -> Result<()> {
+    fn accept_notice(&mut self, turn: &Value, event: &Message) -> Result<()> {
+        if let Some(expected) = notice_about(turn) {
+            ensure!(
+                event.env.about.as_ref() == Some(&expected),
+                "wrong ended ask"
+            );
+        }
+        let body = &event.body;
         ensure!(
             body["state"] == "ended"
                 && body["end"] == "turn"
@@ -140,6 +154,34 @@ impl MissingStart {
             merge(&mut self.ended, body, key)?;
         }
         self.check_note_task()
+    }
+
+    // Older starts may omit attribution. Where two sources state a
+    // field they must agree, including a start that wins during takeover.
+    fn about(&self, turn: &Value, start: Option<&Message>) -> Result<Option<kit::About>> {
+        let mut facts = json!({});
+        if let Some(saved) = stored_about(turn)? {
+            facts = json!(saved);
+        }
+        for msg in [self.msg.as_ref(), start].into_iter().flatten() {
+            // Check stated facts before any attribution filter can discard them.
+            if let Some(about) = &msg.env.about {
+                let source = json!(about);
+                for field in ["repo", "issue", "pr"] {
+                    merge(&mut facts, &source, field)?;
+                }
+            }
+        }
+        let task = &self.ended["task"];
+        if task.is_object() {
+            for field in ["repo", "issue"] {
+                ensure!(
+                    facts.get(field).is_none_or(|v| *v == task[field]),
+                    "wrong turn {field}"
+                );
+            }
+        }
+        stored_about(&json!({"about":facts}))
     }
 
     fn check_start(&self, turn: &Value, start: &Value) -> Result<()> {
@@ -176,6 +218,15 @@ impl MissingStart {
         Ok(())
     }
 
+    pub fn notice(&self) -> Value {
+        let mut taken = self.ended.clone();
+        let fields = taken.as_object_mut().unwrap();
+        fields.remove("turn");
+        fields.remove("end");
+        taken["state"] = json!("taken");
+        taken
+    }
+
     pub async fn publish(
         &mut self,
         bus: &Bus,
@@ -185,24 +236,23 @@ impl MissingStart {
         let id = turn["id"].as_str().context("missing turn id")?;
         if !self.notice_published {
             let key = notice_id(id);
-            let receipt = bus
-                .hub
-                .publish(Draft::new("evt.bridge.note", self.ended.clone()).id(&key))
-                .await?;
+            let mut draft = Draft::new("evt.bridge.note", self.ended.clone()).id(&key);
+            if let Some(about) = notice_about(turn) {
+                draft = draft.about(about);
+            }
+            let receipt = bus.hub.publish(draft).await?;
             if receipt.duplicate {
                 let winner = retained(bus, "evt.bridge.note", &[1], &key)
                     .await?
                     .context("missing duplicate notice")?;
-                self.accept_notice(&winner.body)?;
+                self.accept_notice(turn, &winner)?;
                 if let Some(start) = &self.start {
                     self.check_start(turn, &start.body)?;
                 }
             }
         }
         if let Some(start) = &self.start {
-            if turn.get("about").is_none()
-                && let Some(about) = turn_about(start, &start.body["task"])
-            {
+            if let Some(about) = self.about(turn, Some(start))? {
                 turn["about"] = json!(about);
             }
             return Ok(start.body.clone());
@@ -224,11 +274,7 @@ impl MissingStart {
             body
         };
         bus.check("evt.bridge.turn.v3", &start)?;
-        let msg = self.msg.as_ref();
-        let about = match stored_about(turn)? {
-            Some(about) => Some(about),
-            None => msg.and_then(|m| turn_about(m, &turn["task"])),
-        };
+        let about = self.about(turn, None)?;
         let mut draft = Draft::new("evt.bridge.turn", start.clone()).v(3).id(id);
         if let Some(about) = &about {
             draft = draft.about(about.clone());
@@ -248,9 +294,7 @@ impl MissingStart {
             merge(&mut self.ended, &winner.body, "task")?;
         }
         self.check_start(turn, &winner.body)?;
-        if turn.get("about").is_none()
-            && let Some(about) = turn_about(&winner, &winner.body["task"])
-        {
+        if let Some(about) = self.about(turn, Some(&winner))? {
             turn["about"] = json!(about);
         }
         Ok(winner.body)

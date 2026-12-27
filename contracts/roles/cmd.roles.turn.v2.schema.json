@@ -309,7 +309,7 @@
               },
               "matched": {
                 "$ref": "../bridge/doc.bridge.seat.v2.schema.json#/properties/asks/items",
-                "description": "From doc.bridge.seat turn.matched[note.env.id]. Copy only id, kind, ref, ref_kind, turn, head, purpose, platform and arch as recorded. Never expose a retry draft or token. Other deliveries need no match. Before admission and on replay verify the authenticated sender, task and id equal to note.env.about.ask regardless of spelling. Match the original stamped recipient: seat_parts requires identical to_parts, seat requires the same to. A pre-topic control ask may wake only that control's topic for the same task. Keep env.to on the note and the actual topic in request.topic.seat, including on replay. Never substitute one address form for the other. For a build compare the verified active ref to the builder's note.build body.id or the tester's note.test body.build. For a direct test compare ref to the tester's note.test body.id. Check the requested head, purpose and expected reply kind (note.test.v1) before retiring the wait. Only the bridge checks the private plan and source records. Roles checks the supplied note and match against the turn request without hub access. Each requested platform and arch must be present and equal in the summary. An omitted arch imposes no CPU restriction. For note.report verify the helper, body.of equal to kind and body.ask equal to the original evt.roles.asked id. Require exactly the original reference field (debug uses ref_kind, tests uses build) with value ref. Helper completion alone answers nothing. A note.report of v 2 is the bridge's own word that no report came (note.report.v2): its sender is a bridge's identity and it names no role. Verify body.of, body.ask and, where the body names the work, that field alone with value ref; it retires the matched id."
+                "description": "From doc.bridge.seat turn.matched[note.env.id]. Copy only id, kind, ref, ref_kind, turn, head, purpose, platform and arch as recorded. Never expose a retry draft or token. Other deliveries need no match. Before admission and on replay verify the authenticated sender, task and id equal to note.env.about.ask regardless of spelling. Match the original stamped recipient: seat_parts requires identical to_parts, seat requires the same to. A pre-topic control ask may wake only that control's topic for the same task. Keep env.to on the note and the actual topic in request.topic.seat, including on replay. Never substitute one address form for the other. For a build compare the verified active ref to the builder's note.build body.id or the tester's note.test body.build. For a direct test compare ref to the tester's note.test body.id. Check the requested head, purpose and expected reply kind (note.test.v1) before retiring the wait. Only the bridge checks the private plan and source records. Roles checks the supplied note and match against the turn request without hub access. Each requested platform and arch must be present and equal in the summary. An omitted arch imposes no CPU restriction. For note.report.v1 verify the helper, body.of equal to kind and body.ask equal to the original evt.roles.asked id. Require exactly the original reference field (debug uses ref_kind, tests uses build) with value ref. Helper completion alone answers nothing. A note.report of v 2 is the bridge's own word that no report came (note.report.v2): its sender is a bridge's identity and it names no role. Verify body.of, body.ask and, where the body names the work, that field alone with value ref; it retires the matched id. A note.report.v3 is a refusal by `coordinator` alone. Require no role, seat or seat_parts, the same task and recipient checks, body.ask equal to the matched id and body.of equal to its kind. Work may be absent. If given, require only the original field and value as for v1. Retire only that matched wait on admission. The refusal proves no work."
               }
             },
             "required": [
@@ -678,7 +678,7 @@
             "revision": {
               "type": "integer",
               "minimum": 0,
-              "description": "The document's revision on the hub."
+              "description": "The document's revision on the hub. At least 1 (reader check)."
             },
             "record": {
               "$ref": "../owner/doc.owner.thread.v1.schema.json"
@@ -688,12 +688,12 @@
             "revision",
             "record"
           ],
-          "description": "Added (hgl-ai#3953), for the deputy: the thread that the note's words are in, doc.owner.thread at that revision, read when the turn starts. Not `thread`, which is the task's."
+          "description": "Added (hgl-ai#3953), for the deputy: the thread that the note's words are in, doc.owner.thread at that revision, read when the turn starts. Not `thread`, which is the task's. Only for the deputy (reader check)."
         },
         "since": {
           "type": "string",
           "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "Added (hgl-ai#3953), for the deputy: when the seat's last turn started, UTC. What was done since then is what the turn is told of. Absent: it had none."
+          "description": "Added (hgl-ai#3953), for the deputy: when the seat's last turn started, UTC. What was done since then is what the turn is told of. Absent: it had none. Only for the deputy (reader check)."
         },
         "ways": {
           "type": "object",
@@ -774,14 +774,14 @@
                 "changed",
                 "gone"
               ],
-              "description": "Added (hgl-ai#5065): what changed since the session was given its lines. Only for a session that goes on, and only where its lines changed; `lines` is whole all the same. A new session has none."
+              "description": "Added (hgl-ai#5065): what changed since the session was given its lines. Only for a session that goes on, and only where its lines changed; `lines` is whole all the same. A new session has none. Require `binding.session`, a role other than deputy and at least one entry in `changed` or `gone` (reader check)."
             }
           },
           "required": [
             "revision",
             "lines"
           ],
-          "description": "Added (hgl-ai#3983): the owner's ways of working that are for the role of this turn, or for all, whole. A running session gets a change with its next turn, and `since` says what changed. After the last line is taken back, `lines` is empty in one request, with `since`. Absent: there is none."
+          "description": "Added (hgl-ai#3983): the owner's ways of working that are for the role of this turn, or for all, whole. A running session gets a change with its next turn, and `since` says what changed. After the last line is taken back, `lines` is empty in one request, with `since`. Empty `lines` requires a nonempty `since.gone` and empty `since.changed` (reader check). Absent: there is none."
         }
       },
       "required": [

@@ -10,7 +10,7 @@
   ],
   "properties": {
     "what": {
-      "description": "`run`: the release run of the repository. `sync`: its sync with GitHub.",
+      "description": "`run`: the release run of the repository. `sync`: its sync with GitHub. A sync omits `run`, `step` and `version`. In both cases `reason`, `command` and `of` must each be one nonblank line when present (reader check).",
       "type": "string",
       "enum": [
         "run",

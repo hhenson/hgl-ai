@@ -30,13 +30,24 @@ impl Site {
     }
 
     async fn with(recipe: &str, set: impl FnOnce(&mut crate::config::Builder)) -> Self {
-        let recipe = format!("repo='hgl-ai'\nunit='demo'\n{recipe}");
+        Self::with_unit("demo", recipe, None, set).await
+    }
+
+    async fn with_unit(
+        unit: &'static str,
+        recipe: &str,
+        ready_base: Option<&'static str>,
+        set: impl FnOnce(&mut crate::config::Builder),
+    ) -> Self {
+        use crate::unit::HOME;
+
+        let recipe = format!("repo='{HOME}'\nunit='{unit}'\n{recipe}");
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap();
         let task = dir.join("task");
-        let unit = task.join("src/units/demo");
-        fs::create_dir_all(&unit).unwrap();
-        fs::write(unit.join("tests.toml"), "").unwrap();
+        let unit_dir = task.join("src").join(crate::unit::dir(unit));
+        fs::create_dir_all(&unit_dir).unwrap();
+        fs::write(unit_dir.join("tests.toml"), "").unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
             "host":"host-a", "root":dir.join("service"), "tree":"unused", "checks":"unused",
             "toolchain":"fixture"
@@ -47,6 +58,8 @@ impl Site {
         cfg.waits = crate::waits::Live::of(file);
         let script = Arc::new(Script {
             recipe,
+            unit: Some(unit),
+            ready_base,
             ..Default::default()
         });
         *script.tree.lock().unwrap() = Tree {
@@ -2350,4 +2363,67 @@ crate::integration_items! {
     #[cfg(feature = "integration")]
     #[path = "../../../integration/commands.rs"]
     mod commands;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lane_passes_the_checks_proof_base_only_to_proof_compile() {
+    use crate::unit::HOME;
+
+    const STAGED: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const BRANCH_POINT: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    const VAR: &str = "HGL_AI_CHECKS_PROOF_BASE";
+    for (purpose, base, expected) in [
+        ("gate", Some(STAGED), STAGED),
+        ("ready", None, BRANCH_POINT),
+        ("artifact", None, ""),
+    ] {
+        let site = Site::with_unit(
+            "checks",
+            "[[step]]\nname='compile'\nrun='sh pack.sh'\n",
+            Some(BRANCH_POINT),
+            |_| {},
+        )
+        .await;
+        if purpose == "artifact" {
+            site.script.tree.lock().unwrap().checkout["key"] = format!("host-a={HOME}").into();
+        }
+        let record = json!({
+            "id": FIRST, "repo": HOME, "unit": "checks", "head": HEAD, "base": base,
+            "purpose": purpose, "issue": 12,
+            "asked": {"request": {
+                "env": {"about": {"issue": 12}},
+                "body": {"repo": HOME, "unit": "checks", "head": HEAD,
+                         "purpose": purpose, "issue": 12}
+            }}
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let observed = seen.clone();
+        site.run(move |_, step, _, _| {
+            assert_eq!(step.name, "compile");
+            let values: Vec<_> = step
+                .env
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(VAR))
+                .map(|(_, value)| value.clone())
+                .collect();
+            observed.lock().unwrap().push(values);
+            Script::pass()
+        });
+
+        let lane = &site.worker.lane;
+        let cancel = Cancel::default();
+        let prepared = lane.prepare(&record, &[], &cancel).unwrap();
+        let result = lane.execute_job(&prepared, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(
+            result.status,
+            BuildStatus::Pass,
+            "{purpose}: {:?}",
+            result.steps
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [vec![expected.to_owned()]],
+            "{purpose}"
+        );
+    }
 }

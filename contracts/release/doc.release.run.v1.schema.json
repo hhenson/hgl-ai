@@ -142,7 +142,7 @@
       }
     },
     "proofs": {
-      "description": "The proof on each platform of the gate, and on each that the list adds.",
+      "description": "The proof on each platform of the gate, and on each that the list adds. The three sources are mutually exclusive (reader check). A `passed` proof requires `build` and `run` together, `status` alone, or `integration.run` alone.",
       "type": "array",
       "items": {
         "type": "object",
@@ -247,7 +247,7 @@
             "type": "string"
           },
           "override": {
-            "description": "set_aside: the envelope id of the override.",
+            "description": "set_aside: the envelope id of the override. Required on every `set_aside` step (reader check).",
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$"
           }
@@ -255,7 +255,7 @@
       }
     },
     "missing": {
-      "description": "What the question named as missing, under an override `publish`.",
+      "description": "What the question named as missing, under an override `publish`. A nonempty list requires `override` and a `yes` to publish even with `approval` set to `none` (reader check).",
       "type": "array",
       "items": {
         "type": "string",
@@ -316,7 +316,7 @@
       }
     },
     "answer": {
-      "description": "The owner's answer to `question`, once the unit took it as one that counts.",
+      "description": "The owner's answer to `question`, once the unit took it as one that counts. An answer requires its `question`. In `publishing` and `published`, any answer must be `yes` (reader check).",
       "type": "object",
       "required": [
         "id",
@@ -385,7 +385,7 @@
       }
     },
     "abandoned": {
-      "description": "Every version of this repository that was abandoned. Each new run takes the list over, so that no such number is used again.",
+      "description": "Every version of this repository that was abandoned. Each new run takes the list over, so that no such number is used again. An `abandoned` run must list at least its abandoned version (reader check).",
       "type": "array",
       "items": {
         "type": "object",

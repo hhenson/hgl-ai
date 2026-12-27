@@ -180,6 +180,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "seat lease acquisition retry backoff",
     ),
     (
+        "crates/bridge/src/seat_lease.rs",
+        "read_lease_timing",
+        "hub retry backoff until the seat lease lifetime is known (#5857)",
+    ),
+    (
         "crates/bus/src/decision.rs",
         "append_decision",
         "CAS retry backoff",

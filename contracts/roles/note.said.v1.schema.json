@@ -27,12 +27,12 @@
     "message": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$",
-      "description": "Added (hgl-ai#3953): the id of the owner's message in that thread, as doc.owner.thread has it."
+      "description": "Added (hgl-ai#3953): the id of the owner's message in that thread, as doc.owner.thread has it. Only with `thread` (reader check)."
     },
     "model": {
       "type": "string",
       "minLength": 1,
-      "description": "Added (hgl-ai#3953), to the deputy: the owner's choice for this message, or else for the thread: the name of a row of `deputy.models` in doc.rules. Absent: the menu's default."
+      "description": "Added (hgl-ai#3953), to the deputy: the owner's choice for this message, or else for the thread: the name of a row of `deputy.models` in doc.rules. Absent: the menu's default. Only with `thread` (reader check), and it matches `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$`, as `deputy.default` does."
     }
   },
   "required": [

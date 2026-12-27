@@ -1056,6 +1056,37 @@ async fn an_ending_note_waits_and_keeps_its_place() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_first_control_inbox_settles_a_drop_by_the_destination_alone() {
+    let mut h = H::new(json!([])).await;
+    let hub = h.p.connect(&h.p.identity("bridge"));
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let place = h.send_task("moved").await;
+    let key = "doc.bridge.note.moved";
+    let revision = hub
+        .doc_create(
+            key,
+            json!({"note":"moved","seat":worker,
+        "seq":place.seq,"end":{"kind":"drop","cleared":{"revision":7},"at":"20261218T000000Z"}}),
+        )
+        .await
+        .unwrap();
+    let drop = json!({"note":"moved","seat":worker,"state":"ended","end":"drop",
+        "reason":"cleared","sender":"coordinator","kind":"note.assign",
+        "task":{"repo":"demo","issue":12}});
+    hub.publish(Draft::new("evt.bridge.note", drop.clone()).id("already-dropped"))
+        .await
+        .unwrap();
+    let running = h.start().await;
+    h.ack(&place).await;
+    let notices = h.events("evt.bridge.note");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].body, drop);
+    assert_eq!(hub.doc_get(key).await.unwrap().unwrap().revision, revision);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
 async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
     let _tree = scope::shared(&contracts(), false);
     for count in [1, 3, 20] {
@@ -1325,12 +1356,26 @@ async fn retire_a_helped_claim(restart_successor: bool) {
 
     claim.open();
     if restart_successor {
-        // The failed recovery CAS is retried on B's next beat.
+        // The drain record now precedes the first seat read. Wait for
+        // B's loop to answer its own mailbox so the retry beat is armed
+        // before advancing scripted time. A can take shared requests too.
+        let slot = "doc.bridge.run.second";
+        let (mut env, body) = Draft::new("req.bridge.run", cancel("absent", "missing"))
+            .id("check-loop")
+            .stamp("operator", &h.p.clock);
+        env.until = Some(h.p.clock.now() + chrono::Duration::minutes(1));
+        h.p.connect(&sender)
+            .doc_create(
+                slot,
+                json!({"attempt":"check-loop","request":{"env":env,"body":body}}),
+            )
+            .await
+            .unwrap();
         h.p.hub
             .until(|hub| {
                 hub.writes()
                     .iter()
-                    .any(|w| w.name == "doc.bridge.drains.second")
+                    .any(|w| w.name == slot && w.value.get("reply").is_some())
             })
             .await;
         h.p.clock.advance(chrono::Duration::seconds(30));
