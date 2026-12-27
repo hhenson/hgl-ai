@@ -597,7 +597,9 @@ once at its start, and again if the compiler is gone: restart it after another c
 after the first installation. Without a compiler the check `steps' compiler` of `health`
 warns. A step that needs `cc`, `c++`, `clang`, `clang++`, `gcc` or `g++` is then not run
 and says why, unless its `PATH` has another one, and the others run. A step needs what its
-`needs` has as `tool:NAME`, and what its own `env` has as `CC` or `CXX`. `HOME`, `TMPDIR` and the four `XDG_*_HOME` variables are
+`needs` has as `tool:NAME`, and what its own `env` has as `CC` or `CXX`. One that names a
+compiler by a relative path, or has a relative directory before `/usr/bin` on its `PATH`,
+is run: its pack or an earlier step can still put the compiler there. `HOME`, `TMPDIR` and the four `XDG_*_HOME` variables are
 refused there, and so is what can hold a sign-in: `CARGO_HOME`, and each name whose value
 would be masked in a log, as `CARGO_REGISTRY_TOKEN` or one that ends in `_PASSWORD`,
 `_SECRET` or `_API_KEY`. If `RUSTUP_HOME`

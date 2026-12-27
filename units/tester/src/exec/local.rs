@@ -204,11 +204,10 @@ pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> 
     }
 }
 
-/// Whether a search of `PATH` takes the file `p`.
+/// Whether a search of `PATH` takes the file `p`: this account can run it.
 fn runs(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    p.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    use rustix::fs::{Access, access};
+    p.is_file() && access(p, Access::EXEC_OK).is_ok()
 }
 
 /// Whether `tool` is a program to run: one in a directory of `path`. A packed step
@@ -265,10 +264,8 @@ impl Executor for Local {
         let mut path = std::env::var_os("PATH").unwrap_or_default();
         match self.apple.tools() {
             Some(Ok(tools)) => path = tools.path(&path).unwrap_or(path),
-            // `tool_blocked` says why, and that stops no other step.
-            Some(Err(_)) if super::apple::is_missing(tool, &path, Path::new(SYSTEM), runs) => {
-                return Ok(true);
-            }
+            // `tool_blocked` looks where the step does, and stops no other step.
+            Some(Err(_)) if super::apple::is_compiler(tool) => return Ok(true),
             _ => {}
         }
         Ok(has_program(
@@ -890,7 +887,7 @@ fn a_step_has_the_real_compiler_and_its_sdk() {
 /// stops only its own step.
 #[test]
 fn a_step_without_a_compiler_is_blocked_unless_its_own_path_has_one() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = tempfile::tempdir().unwrap();
     let found = Err("no C compiler".to_owned());
     let local = Local {
@@ -915,6 +912,10 @@ fn a_step_without_a_compiler_is_blocked_unless_its_own_path_has_one() {
     assert!(why.starts_with("no C compiler. Repair: "), "{why}");
     assert!(!why.contains('\n'), "{why}");
     assert!(blocked("git").is_none());
+    // One that others can run, and this account only if it is root.
+    mode(0o655).unwrap();
+    let root = cc.metadata().unwrap().uid() == 0;
+    assert_eq!(blocked("cc").is_none(), root);
     mode(0o755).unwrap();
     assert!(blocked("cc").is_none());
     // Never the missing need that stops the other steps.

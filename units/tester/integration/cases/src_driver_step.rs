@@ -1049,7 +1049,13 @@ fn a_step_runs_the_compiler_of_the_developer_directory() {
 set -eu
 case "$1" in
 host)
-  case ":$PATH:" in *":$BIN:/usr/bin:"*) ;; *) exit 3 ;; esac
+  # Right before /usr/bin, or last where the host's PATH has none.
+  case ":$PATH:" in
+  *":$BIN:/usr/bin:"*) ;;
+  *:/usr/bin:*) exit 3 ;;
+  *":$BIN:") ;;
+  *) exit 3 ;;
+  esac
   # Without what the operator of this host has before it.
   PATH="$BIN:${PATH#*"$BIN:"}"
   test "$(cc)" = 27 ;;

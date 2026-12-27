@@ -72,7 +72,7 @@ fn selected() -> std::io::Result<Vec<u8>> {
         let read = pipe.take(1 << 16).read_to_end(&mut out);
         let _ = tell.send(read.map(|_| out));
     });
-    let out = told.recv_timeout(LIMIT);
+    let out = told.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     loop {
         // It can close its output and stay.
         if out.is_err() || Instant::now() >= deadline {
@@ -145,27 +145,32 @@ impl Host {
 
 const COMPILERS: [&str; 6] = ["cc", "c++", "clang", "clang++", "gcc", "g++"];
 
+/// Whether `tool`, a name or a path, is a compiler that Apple's tools have.
+pub(crate) fn is_compiler(tool: &str) -> bool {
+    let name = Path::new(tool).file_name();
+    COMPILERS.iter().any(|c| name == Some(c.as_ref()))
+}
+
 /// Whether `tool`, a name or a path, is a compiler that a host without Apple's does not
 /// have: `path` has none, or has first the one in `system`, `/usr/bin` on a Mac, which only
-/// looks for Apple's. A search skips what `runs` refuses, as the system's does.
+/// looks for Apple's. A search skips what `runs` refuses, as the system's does. What is
+/// relative is the step's own: its pack or a step before it can still put a compiler there,
+/// so nobody can say yet that it is missing.
 pub(crate) fn is_missing(
     tool: &str,
     path: &OsStr,
     system: &Path,
     runs: impl Fn(&Path) -> bool,
 ) -> bool {
-    let program = Path::new(tool);
-    let compiler = COMPILERS
-        .iter()
-        .any(|name| program.file_name() == Some(name.as_ref()));
-    if !compiler {
+    if !is_compiler(tool) {
         return false;
     }
-    if program.is_absolute() {
-        return program.parent() == Some(system);
+    // No search finds a name with a slash.
+    if tool.contains('/') {
+        return Path::new(tool).parent() == Some(system);
     }
     std::env::split_paths(path)
-        .find(|dir| runs(&dir.join(program)))
+        .find(|dir| dir.is_relative() || runs(&dir.join(tool)))
         .is_none_or(|dir| dir == system)
 }
 
@@ -309,16 +314,20 @@ mod tests {
 
     #[test]
     fn a_compiler_is_missing_where_only_the_systems_own_is_found() {
-        let path = OsStr::new("/recipe:/own:/usr/bin");
-        let missing = |tool: &str, there: &[&str]| {
+        let search = |path: &str, tool: &str, there: &[&str]| {
             let runs = |p: &Path| there.iter().any(|name| p == Path::new(name));
-            is_missing(tool, path, Path::new("/usr/bin"), runs)
+            is_missing(tool, path.as_ref(), Path::new("/usr/bin"), runs)
         };
+        let missing = |tool: &str, there: &[&str]| search("/recipe:/own:/usr/bin", tool, there);
         assert!(missing("clang", &["/usr/bin/clang"]));
         assert!(missing("clang", &[]));
         assert!(!missing("clang", &["/own/clang", "/usr/bin/clang"]));
         assert!(missing("/usr/bin/clang", &["/own/clang", "/usr/bin/clang"]));
         assert!(!missing("/own/clang", &[]));
+        // The step's own directories, which are not there yet.
+        assert!(!missing("./bin/clang", &["/usr/bin/clang"]));
+        assert!(!search("./bin:/usr/bin", "clang", &["/usr/bin/clang"]));
+        assert!(search("/usr/bin:./bin", "clang", &["/usr/bin/clang"]));
         // Another tool is no matter of Apple's compiler.
         assert!(!missing("git", &["/usr/bin/git"]));
         assert!(!missing("g++-15", &[]));
