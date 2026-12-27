@@ -60,6 +60,12 @@ fn key(id: &str) -> String {
 fn judged(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("pass" | "fail"))
 }
+fn unstamped(r: &Value) -> Result<bool> {
+    Ok(r["status"] == "pass"
+        && crate::lane::stamped(field(r, "repo")?, field(r, "purpose")?)
+        && !r["stamp"].is_string()
+        && r["replaced"].is_null())
+}
 fn turn(r: &Value) -> Turn {
     Turn::of(r["purpose"].as_str().unwrap_or_default())
 }
@@ -1338,17 +1344,20 @@ impl Worker {
     /// Settle the build `d` of this host, which a former start left.
     async fn reconcile_run(&self, h: &Bus, d: Doc, later: &mut Later) -> Result<()> {
         let id = field(&d.value, "id")?;
-        if h.host().is_some() && d.value["status"] == "pass" && d.value["purpose"] == "artifact" {
+        if h.host().is_some()
+            && d.value["status"] == "pass"
+            && d.value["purpose"] == "artifact"
+            && d.value["package_present"] != self.has_package(work(&d.value))
+        {
             self.refresh_presence(h.as_ref(), id).await?;
         }
         let id = id.to_owned();
-        if let Some(next) = d.value["replaced"]["by"].as_str() {
-            let r = &d.value["replacement"];
+        let r = &d.value["replacement"];
+        let next = d.value["replaced"]["by"].as_str().filter(|_| r.is_object());
+        if let Some(next) = next {
             let saved = h.doc_get(&key(next)).await?;
-            // Another build can have taken the ID since. A record need not have the
-            // replacement itself, and then there is nothing to submit or to compare.
-            if r.is_object() && saved.is_none_or(|s| !same_build(&s.value, r, &self.lane.cfg.host))
-            {
+            // Another build can have taken the ID since.
+            if saved.is_none_or(|s| !same_build(&s.value, r, &self.lane.cfg.host)) {
                 later.replacements.push((id.clone(), r.clone()));
             }
         }
@@ -1361,10 +1370,16 @@ impl Worker {
             }
         } else {
             // Before its result can be published, as deploy acts on that.
-            if let Some(r) = self.replace_unstamped(h.as_ref(), &id).await? {
-                later.replacements.push((id.clone(), r));
+            let needs_stamp = unstamped(&d.value)?;
+            if needs_stamp {
+                let replacement = self.replace_unstamped(h.as_ref(), &id).await?;
+                later.replacements.extend(replacement.map(|r| (id.clone(), r)));
             }
-            self.recover(h.as_ref(), &id, None).await?;
+            if needs_stamp || pending(&d.value) || d.value["published"] != true {
+                self.recover(h.as_ref(), &id, None).await?;
+            } else {
+                self.keep(h.as_ref(), &d.value).await;
+            }
         }
         Ok(())
     }
@@ -1375,11 +1390,7 @@ impl Worker {
         loop {
             let mut d = get(h, id).await?;
             let old = &d.value;
-            if old["status"] != "pass"
-                || !crate::lane::stamped(field(old, "repo")?, field(old, "purpose")?)
-                || old["stamp"].is_string()
-                || !old["replaced"].is_null()
-            {
+            if !unstamped(old)? {
                 return Ok(None);
             }
             let by = free_id(h, id).await?;
