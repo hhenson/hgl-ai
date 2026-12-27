@@ -708,11 +708,11 @@ impl Filter {
         let mut rows = Vec::new();
         // The ID starts with the time of the request and is the suffix of both keys.
         for (id, (build, claim)) in names.into_iter().rev() {
-            let mut row = None;
-            if let Some(name) = build {
-                row = h.doc_get(name).await?.map(|doc| doc.value);
-            }
-            if row.is_none() && let Some(name) = claim {
+            let mut row = match build {
+                Some(name) => h.doc_get(name).await?.map(|doc| doc.value),
+                None => None,
+            };
+            if let (None, Some(name)) = (&row, claim) {
                 row = h.doc_get(name).await?.map(|doc| untaken(id, &doc.value));
             }
             if let Some(row) = row.filter(|r| self.matches(r)) {
