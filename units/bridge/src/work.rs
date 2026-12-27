@@ -135,7 +135,7 @@ pub(super) fn config(
         };
         if role == "pin" {
             ensure!(
-                ["account", "model", "session"]
+                ["account", "model", "effort", "session"]
                     .iter()
                     .all(|key| bound.get(*key).is_none()),
                 "a pin worker's binding is of its host alone"
@@ -153,6 +153,9 @@ pub(super) fn config(
             binding["family"] =
                 family(rules, &binding["model"]).context("the binding's model has no family")?;
             binding["runtime"] = account["runtime"].clone();
+            if let Some(effort) = bound.get("effort") {
+                binding["effort"] = effort.clone();
+            }
         }
         seat::role(role).into()
     };
@@ -860,6 +863,9 @@ async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
     let mut start = json!({"id":turn["id"],"phase":"started","started_at":turn["started_at"],
         "seat":seat,"role":role,"task":seat::task(&seat),"binding":turn["binding"],
         "host":binding["host"],"family":null,"can_write":false,"notes":[]});
+    if let Some(effort) = binding.get("effort") {
+        start["effort"] = effort.clone();
+    }
     for note in list(turn, "notes") {
         let mut row = json!({"id":note});
         if let Some(msg) = bus.hub.fetch(note.as_str().context("bad note")?).await? {
@@ -1871,6 +1877,7 @@ mod tests {
         let cfg = config("worker.impl.demo.12", &value, &rules(), None).unwrap();
         assert_eq!(cfg.binding["family"], "gpt");
         assert_eq!(cfg.binding["runtime"], "codex");
+        assert!(cfg.binding.get("effort").is_none());
         let mut unknown = rules();
         unknown["models"] = json!({});
         assert!(config("worker.impl.demo.12", &value, &unknown, None).is_err());

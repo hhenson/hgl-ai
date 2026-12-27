@@ -206,6 +206,7 @@ pub(super) fn asked(binding: &Value, request: &Value) -> bool {
     ["number", "host", "account", "model"]
         .iter()
         .all(|key| binding[*key] == request[*key])
+        && binding.get("effort") == request.get("effort")
         && request
             .get("life")
             .is_none_or(|life| binding["life"] == *life)
@@ -313,7 +314,7 @@ pub(super) fn bind(
         }
         binding["left_work"] = json!(owes);
     }
-    for key in ["account", "model", "carried", "wrote", "life"] {
+    for key in ["account", "model", "effort", "carried", "wrote", "life"] {
         if let Some(value) = request.get(key) {
             binding[key] = value.clone();
         }
@@ -357,7 +358,7 @@ pub(super) fn append(value: &mut Value, mut binding: Value) -> Result<()> {
 pub(super) fn fits(rules: &Value, request: &Value, host: &str) -> std::result::Result<(), String> {
     let role = &request["worker"]["role"];
     if role == "pin" {
-        if ["account", "model", "session"]
+        if ["account", "model", "effort", "session"]
             .iter()
             .any(|key| request.get(*key).is_some())
         {
@@ -380,9 +381,16 @@ pub(super) fn fits(rules: &Value, request: &Value, host: &str) -> std::result::R
         .filter(|row| row["role"] == *role)
         .flat_map(|row| list(row, "models"))
         .any(|offer| {
-            offer["model"] == model && list(offer, "accounts").iter().any(|a| a == account)
+            offer["model"] == model
+                && offer.get("effort") == request.get("effort")
+                && list(offer, "accounts").iter().any(|a| a == account)
         });
     if !offered {
+        if let Some(effort) = request["effort"].as_str() {
+            return Err(format!(
+                "the mix gives {role} no {model} at effort {effort} on {account}"
+            ));
+        }
         return Err(format!("the mix gives {role} no {model} on {account}"));
     }
     Ok(())
@@ -420,6 +428,29 @@ mod tests {
             Bind::Refused(why) => why,
             _ => panic!("not refused"),
         }
+    }
+
+    #[test]
+    fn an_offer_matches_its_own_effort_including_omission() {
+        let rules: Value = serde_json::from_str(include_str!(
+            "../../../contracts/rules/doc.rules.v2.examples/ok/mix-effort.json"
+        ))
+        .unwrap();
+        let mut request = json!({"worker":{"role":"review-final"},
+            "account":"codex-b","model":"gpt-6.2-sol","effort":"high"});
+        assert!(fits(&rules, &request, "host-b").is_ok());
+        request["effort"] = json!("xhigh");
+        assert!(fits(&rules, &request, "host-b").is_ok());
+        request["effort"] = json!("medium");
+        assert!(fits(&rules, &request, "host-b").is_err());
+        request.as_object_mut().unwrap().remove("effort");
+        assert!(fits(&rules, &request, "host-b").is_err());
+
+        request["account"] = json!("claude-a");
+        request["model"] = json!("claude-opus-5-5");
+        assert!(fits(&rules, &request, "host-a").is_ok());
+        request["effort"] = json!("high");
+        assert!(fits(&rules, &request, "host-a").is_err());
     }
 
     /// Bound to `one`, proven, with a push owed there.

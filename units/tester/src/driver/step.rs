@@ -1,5 +1,5 @@
 //! Preparation, execution and parsing of an individual recipe step.
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -888,7 +888,12 @@ impl StepContext<'_> {
             for (p, size) in collected.files {
                 let rel = p
                     .strip_prefix(log_dir)
-                    .map(|r| r.display().to_string())
+                    .map(|r| {
+                        r.components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
                     .unwrap_or_else(|_| p.display().to_string());
                 if uses_xml && rel.ends_with(".xml") {
                     match read_report(&p, size) {
@@ -977,13 +982,13 @@ impl StepContext<'_> {
 }
 
 crate::integration_items! {
-    #[cfg(all(test, feature = "integration"))]
+    #[cfg(all(unix, test, feature = "integration"))]
     #[path = "../../integration/repeats.rs"]
     mod repeats;
 }
 
 crate::integration_items! {
-    #[cfg(all(test, feature = "integration"))]
+    #[cfg(all(unix, test, feature = "integration"))]
     #[path = "../../integration/inherited.rs"]
     mod inherited;
 }
@@ -1063,7 +1068,7 @@ fn unreadable_or_short_report_is_incomplete() {
     assert!(read_report(&path, 42).is_err());
 }
 
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_suite(
     root: PathBuf,
     recipe: &Recipe,
@@ -1074,7 +1079,7 @@ fn packed_suite(
     packed_completion(root, recipe, script, times, budget).summary
 }
 
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_completion(
     root: PathBuf,
     recipe: &Recipe,
@@ -1085,7 +1090,7 @@ fn packed_completion(
     packed_selected(root, recipe, script, times, budget, None)
 }
 
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_fixture(
     root: &Path,
     script: &str,
@@ -1124,7 +1129,7 @@ fn packed_fixture(
 }
 
 /// [`packed_completion`] of a run that selects steps, as `only` names them.
-#[cfg(all(test, feature = "integration"))]
+#[cfg(all(unix, test, feature = "integration"))]
 fn packed_selected(
     root: PathBuf,
     recipe: &Recipe,

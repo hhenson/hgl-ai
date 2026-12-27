@@ -21,7 +21,7 @@ use std::{
 use tokio::sync::watch;
 
 const HEALTH: &str = "req.builder.health";
-const NO_WORK: &str = "no build until the other builder ends";
+const NO_WORK: &str = "no build until the other builder takes no more work";
 const STARTING: &str = "reads the working copies";
 const STARTING_WORK: &str = "no build until startup finishes";
 
@@ -65,7 +65,7 @@ impl Late {
         }
     }
 
-    /// The other builder has ended and this one holds `builder.lock`.
+    /// The other builder takes no more work and this one holds `builder.lock`.
     pub(crate) fn starting(&self) {
         self.starting.store(true, Ordering::Release);
     }
@@ -268,6 +268,9 @@ impl Hub for Standby {
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
         self.hub.doc_watch_all(prefix).await
     }
+    async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+        self.hub.doc_hold(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }
@@ -422,6 +425,9 @@ mod tests {
         }
         async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
             self.hub.doc_watch_all(prefix).await
+        }
+        async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+            self.hub.doc_hold(prefix).await
         }
         async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
             self.hub.doc_keys(prefix).await

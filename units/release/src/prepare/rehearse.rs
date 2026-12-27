@@ -181,7 +181,16 @@ impl Preparer {
                 Some(run) if matches!(run.over, Some(Err(_))) => run.id,
                 _ => 0,
             });
-            let Some(run) = newest.filter(|run| run.id > after) else {
+            let newest = newest.filter(|run| run.id > after);
+            let known = flow.run.unwrap_or_default();
+            let Some(run) = newest.filter(|run| run.id >= known) else {
+                // A stale page changes neither the failure nor its pending filing.
+                if flow.state == Stage::Failed {
+                    let key = key_of(&workflow);
+                    let cause = w.waits.causes.iter().find(|c| c.key == key);
+                    let cause = cause.context("a failed workflow has no cause")?;
+                    missing.push(failed(&workflow, &branch, cause.what.clone()));
+                }
                 continue;
             };
             (flow.run, flow.url) = (Some(run.id), Some(line(&run.url)));
@@ -189,7 +198,8 @@ impl Preparer {
                 None => Stage::Open,
                 Some(Ok(())) => Stage::Passed,
                 Some(Err(why)) => {
-                    missing.push(failed(&workflow, &branch, &why));
+                    let what = format!("the rehearsal on GitHub failed: {}", line(&why));
+                    missing.push(failed(&workflow, &branch, what));
                     Stage::Failed
                 }
             };
@@ -384,11 +394,11 @@ impl Preparer {
     }
 }
 
-fn failed(workflow: &str, branch: &str, why: &str) -> Missing {
+fn failed(workflow: &str, branch: &str, what: String) -> Missing {
     Missing {
         key: key_of(workflow),
         step: REHEARSAL,
-        what: format!("the rehearsal on GitHub failed: {}", line(why)),
+        what,
         issue: None,
         title: "the rehearsal on GitHub failed".into(),
         body: format!(

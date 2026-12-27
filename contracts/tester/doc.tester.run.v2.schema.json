@@ -4,6 +4,17 @@
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "fetching": {
+      "description": "While running, progress through one build's artifacts. File numbers start at one. Bytes and size concern the current file, once its length is known.",
+      "type": "object",
+      "properties": {
+        "file": {"type": "integer", "minimum": 1},
+        "files": {"type": "integer", "minimum": 1},
+        "bytes": {"type": "integer", "minimum": 0},
+        "size": {"type": "integer", "minimum": 0}
+      },
+      "required": ["file", "files"]
+    },
     "automatic_retry": {
       "description": "The coordinator requested this retry. Without this stamp a retry may be manual and the lander leaves it alone.",
       "type": "boolean"

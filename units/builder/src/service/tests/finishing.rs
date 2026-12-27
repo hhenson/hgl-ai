@@ -133,6 +133,96 @@ async fn an_end_waits_until_another_process_has_let_the_build_go() {
     }
 }
 
+/// Only what follows the others sees that build go, and the start comes before it.
+#[tokio::test(start_paused = true)]
+async fn a_landing_whose_task_another_process_still_builds_does_not_hold_up_the_start() {
+    let mut site = Looks::new().await;
+    let old = Live::new(&site.worker.lane.cfg.root);
+    assert!(old.take(FIRST).unwrap());
+    let mut r = record(FIRST, "running");
+    r["issue"] = 12.into();
+    site.h.doc_create(&key(FIRST), r).await.unwrap();
+    let landed = json!({"repo":"demo","issue":12,"builds":[],"ended":true});
+    site.h.doc_create(Looks::LANDING, landed).await.unwrap();
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    assert!(site.worker.held_beside(FIRST));
+
+    let wish = handover::end_doc(FIRST);
+    let mut wishes = site.h.doc_watch(&wish).await.unwrap();
+    site.next_look().await;
+    while wishes.next().await.unwrap().unwrap().value.is_null() {}
+    let landing = site.h.doc_get(Looks::LANDING).await.unwrap().unwrap().value;
+    assert!(landing["done"].is_null(), "{landing}");
+    // The other process does as it is asked.
+    state(&site.h, FIRST, "pass").await;
+    old.release(FIRST);
+    site.done().await;
+    assert!(site.h.doc_get(&wish).await.unwrap().is_none());
+    ownership.abort();
+}
+
+/// Neither the hub nor the other process holds up a second stop.
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_ends_a_landing_that_waits_for_another_process() {
+    for away in [false, true] {
+        let mut site = Looks::new().await;
+        let old = Live::new(&site.worker.lane.cfg.root);
+        assert!(old.take(FIRST).unwrap());
+        let mut r = record(FIRST, "running");
+        r["issue"] = 12.into();
+        site.h.doc_create(&key(FIRST), r).await.unwrap();
+        let landed = json!({"repo":"demo","issue":12,"builds":[],"ended":true});
+        site.h.doc_create(Looks::LANDING, landed).await.unwrap();
+        let asks = Arc::new(tokio::sync::Notify::new());
+        let (asked, wish) = (asks.clone(), handover::end_doc(FIRST));
+        let h = faulty::Faulty::picked(&site.h, move |_, name, _| {
+            if name != wish {
+                return faulty::Fault::No;
+            }
+            asked.notify_one();
+            if away {
+                faulty::Fault::Away
+            } else {
+                faulty::Fault::No
+            }
+        });
+        let mut ownership = site.worker.start(h.clone()).await.unwrap();
+        site.next_look().await;
+        asks.notified().await;
+        let mut handing = Box::pin(site.worker.hand_over(h.as_ref(), &mut ownership));
+        assert!(handing.as_mut().now_or_never().is_none());
+        site.worker.end_running();
+        assert!(!handing.await);
+        site.worker.drained().await;
+        let row = get(site.h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["status"], "running", "{row}");
+        ownership.abort();
+    }
+}
+
+/// Both builders were killed after the wish: before the build's end was written, or after.
+#[tokio::test]
+async fn a_start_forgets_the_wish_to_end_a_build_that_has_ended() {
+    let (_memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let old = Live::new(root.path());
+    assert!(old.take(THIRD).unwrap());
+    for id in [FIRST, SECOND, THIRD] {
+        save(&h, id, "running").await;
+        worker.ask_end(h.as_ref(), id).await.unwrap();
+    }
+    state(&h, SECOND, "pass").await;
+    let _beside = begin(&worker, &h).await;
+    let row = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row["not_run_cause"], "ended", "{row}");
+    // Another process still runs the third one, and is to see it.
+    for (id, stays) in [(FIRST, false), (SECOND, false), (THIRD, true)] {
+        let asked = worker.end_asked(h.as_ref(), id).await.unwrap();
+        assert_eq!(asked, stays, "{id}");
+    }
+}
+
 /// The look at the start comes while the system still ends that process: the build's file is
 /// free already, and the process's own is not.
 #[tokio::test]

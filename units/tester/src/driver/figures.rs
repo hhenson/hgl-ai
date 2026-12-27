@@ -14,12 +14,14 @@ const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 pub(super) const MOST_PEAK_RUNS: u32 = 1000;
 
 /// Each figure that the rules document can set, with its lowest and highest value there.
-pub(crate) const FIGURES: [(&str, u32, u32); 9] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 11] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
     ("slots", 1, u32::MAX),
     ("step_jobs", 1, 1024),
+    ("step_count_percent", 1, 100),
+    ("step_small_mib", 0, 1 << 20),
     ("step_peak_runs", 0, MOST_PEAK_RUNS),
     // The contract allows more, and leaves this limit to the tester.
     ("step_peak_margin_percent", 0, 1000),
@@ -50,6 +52,8 @@ pub(crate) struct Rules {
     pub jobs: usize,
     pub slots: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
+    pub count_percent: u32,
+    pub small: u64,
     /// How many of a step's last measured runs count.
     pub peak_runs: u32,
     /// Added to the highest peak of those runs, in percent of it.
@@ -73,6 +77,8 @@ impl Rules {
             jobs: 8,
             slots: 1,
             jobs_by_step: Default::default(),
+            count_percent: 100,
+            small: 1024 << 20,
             peak_runs: 10,
             margin: 10,
             least_margin: 256 << 20,
@@ -107,6 +113,8 @@ impl Rules {
             jobs_by_step: cfg.jobs_by_step.clone().into(),
             slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
             jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
+            count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
+            small: cfg.step_small_mib.map_or(was.small, |n| u64::from(n) << 20),
             peak_runs: cfg.step_peak_runs.unwrap_or(was.peak_runs),
             margin: cfg.step_peak_margin_percent.unwrap_or(was.margin),
             least_margin: (cfg.step_peak_margin_mib)
@@ -127,7 +135,8 @@ impl Rules {
     /// A measured `peak` with its margin.
     pub fn above(&self, peak: u64) -> u64 {
         let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
-        peak.saturating_add(share.max(self.least_margin))
+        let padded = peak.saturating_add(share.max(self.least_margin));
+        (u128::from(padded) * u128::from(self.count_percent)).div_ceil(100) as u64
     }
 
     /// What `step` reserves before its first measured run.
@@ -154,6 +163,8 @@ impl Rules {
             "step_backfill_seconds": backfill,
             "slots": self.slots,
             "step_jobs": self.jobs,
+            "step_count_percent": self.count_percent,
+            "step_small_mib": self.small >> 20,
             "step_peak_runs": self.peak_runs,
             "step_peak_margin_percent": self.margin,
             "step_peak_margin_mib": self.least_margin >> 20,
@@ -406,7 +417,7 @@ mod tests {
             rules.to_string(),
             format!(
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
-                 slots=1 step_jobs=8 step_peak_runs=10 step_peak_margin_percent=10 \
+                 slots=1 step_jobs=8 step_count_percent=100 step_small_mib=1024 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
                  step_poll_ms=1000"
             )

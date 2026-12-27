@@ -128,6 +128,66 @@ pub(super) async fn another(
     other
 }
 
+/// Replay the contention in #5974 with two places and thirteen units.
+/// Under the former task lock none of the twelve followers could finish
+/// before the first was released. The second place can now run all twelve.
+#[tokio::test]
+async fn twelve_other_units_finish_while_the_first_of_one_task_is_held() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = Gate::new();
+    let own = BTreeMap::from([
+        (
+            "20261219-090500-ab12cd:artifacts/pack/tests/check".into(),
+            gate.program.clone(),
+        ),
+        (
+            "artifacts/pack/tests.toml".into(),
+            b"repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\nparser='cargo'\n".to_vec(),
+        ),
+    ]);
+    let (built, server) = pack_with(&p, own).await;
+    let h = p.connect("tester");
+    let mut lane = lane(dir.path());
+    lane.cfg.resources.slots = Some(2);
+    lane.launcher.marks.push(gate.pipes());
+    let w = Worker::new(lane);
+    w.start(h.clone()).await.unwrap();
+    let mut service = serve(h.clone(), &e, &w).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    gate.reached(w.drained()).await;
+
+    let mut others = Vec::new();
+    for n in 1..=12 {
+        let id = format!("20261219-0905{n:02}-ab12cd");
+        let other = another(&p, &built, &id, |b| {
+            b["unit"] = format!("unit-{n}").into();
+        })
+        .await;
+        deliver_build(&mut p, &mut service, &other).await;
+        let name = run_of(h.as_ref(), &other["body"]["id"]).await;
+        others.push(h.doc_watch(&name).await.unwrap());
+    }
+    for mut record in others {
+        let done = until(&mut record, |r| {
+            let why = r["reason"].as_str().unwrap_or_default();
+            assert!(!why.contains("same task"), "{why}");
+            r["published"] == true
+        })
+        .await;
+        assert_eq!(done["status"], "pass", "{done}");
+        assert_eq!(done["about"]["issue"], 12);
+    }
+    assert_eq!(events(&p, "evt.tester.verdict").len(), 12);
+    gate.open();
+    w.drained().await;
+    assert_eq!(events(&p, "evt.tester.verdict").len(), 13);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
 #[tokio::test]
 async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
     let e = Examples::new();
@@ -154,11 +214,11 @@ async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
     assert_eq!(reply.state, State::Accepted, "{reply:?}");
     let id = request["body"]["id"].as_str().unwrap();
     let mut record = h.doc_watch(&format!("doc.tester.run.{id}")).await.unwrap();
-    let task = format!("waits for test run {GATE_RUN} of the same task");
-    let queued = until(&mut record, |r| waits(r, Some(1), &task)).await;
+    let place = "waits for a free place: test-a has 1 test run at a time";
+    let queued = until(&mut record, |r| waits(r, Some(1), place)).await;
     assert_eq!(queued["steps"], json!([]));
 
-    // A run of no task waits for the place alone, and so comes before it.
+    // An artifact joins behind the named tests, even though it has no task.
     let artifact = another(&p, &built, "20261219-090503-ab12cd", |b| {
         b["purpose"] = "artifact".into();
         b["base_sha"] = b["head"].clone();
@@ -166,11 +226,9 @@ async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
     });
     let artifact = artifact.await;
     deliver_build(&mut p, &mut service, &artifact).await;
-    let place = "waits for a free place: test-a has 1 test run at a time";
     let second = run_of(h.as_ref(), &artifact["body"]["id"]).await;
     let mut second = h.doc_watch(&second).await.unwrap();
-    until(&mut second, |r| waits(r, Some(1), place)).await;
-    until(&mut record, |r| waits(r, Some(2), &task)).await;
+    until(&mut second, |r| waits(r, Some(2), place)).await;
     // Neither has started, and no event says so.
     assert_eq!(events(&p, "evt.tester.run").len(), 1);
 
@@ -179,11 +237,7 @@ async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
     // The first of its kind had nothing to go by. The next has the first.
     assert!(first["usual_ms"].is_null());
     let usual = &first["wall_ms"];
-    let next = until(&mut second, |r| runs_unit(r) && r["usual_ms"] == *usual).await;
-    until(&mut record, |r| waits(r, Some(1), place)).await;
-    gate.open();
-    until(&mut second, |r| r["status"] == "pass").await;
-
+    until(&mut second, |r| waits(r, Some(1), place)).await;
     let running = until(&mut record, runs_unit).await;
     assert!(running["queue_position"].is_null() && running["reason"].is_null());
     assert_eq!(running["total_steps"], 2);
@@ -191,18 +245,22 @@ async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
     assert_eq!(night["name"], "night");
     assert_eq!(night["status"], "skipped");
     assert_eq!(night["trigger_skip"], "trigger-mismatch");
-    let mut contracts = Contracts::open(&e.roots()).unwrap();
-    for r in [&queued, &running, &next] {
-        let errors = contracts.check("doc.tester.run.v2", r);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
     gate.open();
     let ended = until(&mut record, |r| r["status"] == "pass").await;
     assert_eq!(ended["steps"][0]["status"], "pass");
     assert_eq!(ended["steps"][1], *night);
     assert!(ended["queue_position"].is_null() && ended["reason"].is_null());
-    // Neither of the two others ran just these tests.
+    // The first run did not run just these tests.
     assert!(ended["usual_ms"].is_null());
+
+    let next = until(&mut second, |r| runs_unit(r) && r["usual_ms"] == *usual).await;
+    gate.open();
+    until(&mut second, |r| r["status"] == "pass").await;
+    let mut contracts = Contracts::open(&e.roots()).unwrap();
+    for r in [&queued, &running, &next] {
+        let errors = contracts.check("doc.tester.run.v2", r);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 
     w.drained().await;
     service.stop().await.unwrap();

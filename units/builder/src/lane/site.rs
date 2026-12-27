@@ -348,6 +348,9 @@ impl Lane {
             if request["tree"]["kit/change"] == "after" {
                 return Ok((Some(0), json!({"areas":["kit"],"findings":[]})));
             }
+            if script.unit() == crate::unit::REPOSITORY {
+                return Ok((Some(0), json!({"areas":["other"],"findings":[]})));
+            }
             let area = crate::unit::dir(script.unit());
             return Ok((Some(0), json!({"areas":[area],"findings":[]})));
         }

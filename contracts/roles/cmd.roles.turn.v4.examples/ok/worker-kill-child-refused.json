@@ -1,0 +1,111 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json",
+    "--prepared-v1"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261226T051100Z-host-a-impl-demo-12-1-1",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "binding": {
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "notes": [
+      {
+        "seq": 115924,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-5886-impl-1",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261226T051055Z",
+            "sender": "coordinator",
+            "to_parts": {
+              "kind": "worker",
+              "role": "impl",
+              "repo": "demo",
+              "issue": 12
+            },
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            }
+          },
+          "body": {
+            "text": "Implement the task.\n",
+            "class": "standard"
+          }
+        }
+      }
+    ]
+  },
+  "control": {
+    "out": [
+      {
+        "child_result": {
+          "request": "kill-child-worker-1",
+          "turn": "20261226T051100Z-host-a-impl-demo-12-1-1",
+          "pid": 5215,
+          "start": 123456890,
+          "outcome": "refused",
+          "reason": "no verified live child below the agent matched PID 5215 start 123456890"
+        }
+      },
+      {
+        "child_result": {
+          "request": "kill-child-worker-2",
+          "turn": "20261226T051100Z-host-a-impl-demo-12-1-1",
+          "pid": 5216,
+          "start": 123456891,
+          "outcome": "already_signalled",
+          "reason": "already signalled PID 5216 start 123456891 in this turn"
+        }
+      }
+    ],
+    "in": [
+      {
+        "kill_child": {
+          "request": "kill-child-worker-1",
+          "turn": "20261226T051100Z-host-a-impl-demo-12-1-1",
+          "pid": 5215,
+          "start": 123456890,
+          "reason": "stale pid after child exited",
+          "by": "operator"
+        }
+      },
+      {
+        "kill_child": {
+          "request": "kill-child-worker-2",
+          "turn": "20261226T051100Z-host-a-impl-demo-12-1-1",
+          "pid": 5216,
+          "start": 123456891,
+          "reason": "duplicate signal attempt under new request id",
+          "by": "operator"
+        }
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": []
+  }
+}
