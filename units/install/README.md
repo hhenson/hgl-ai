@@ -420,8 +420,9 @@ key (#2777). Nothing here starts it.
    sha256 = "..."
    ```
 
-4. Before that, each of the two logins can run `sh SCRIPT check`. It names every job that it
-   sees and each file that only the other login can read, and changes nothing.
+4. Before that, each of the two logins and root can run `sh SCRIPT check`. It names every job
+   that it sees and what only another login or root can read, and changes nothing. As root it
+   refuses all that the real run refuses, but for a lock that is held.
 5. **Once, by the operator:** review the script and run it as root, without arguments. It is
    the only protected step. It takes the staged programs and the two helpers by their SHA-256 and
    makes, with the texts that it shows, what units/deploy lists in "The helper of a Mac":
@@ -454,14 +455,27 @@ which may still have work: run it again once that has ended. If the agent's sett
 again before the guard was there, print the script again.
 
 Afterwards deploy alone replaces these programs, and stage refuses to. The agent's settings may
-change by a stage with `replace = true`, but not its `lock` or the places of its units. The bootstrap's `verify`
+change by a stage with `replace = true`, but not its `lock`, which units it has or their places. For
+another service go back first, and then print the script for all of them. The bootstrap's `verify`
 no longer fits these jobs.
 
 **The way back** is `sh SCRIPT back`, as root, and again if it was cut off. It ends the agent, takes
 the sudo rules away, and for each service unloads the pair, waits for the end of its work, and
 starts the bootstrap's job. That runs the program that is staged, which is the one from before
-the first roll. `UNITS` stays as `UNITS.back-N`, and a stage replaces programs again. It
-refuses while a roll is under way.
+the first roll. `UNITS` stays as `UNITS.back-N`, and a stage replaces programs again. No stage
+runs meanwhile.
+
+- Take the script that was run, or one printed from the same FILE. It refuses before any change if
+  `UNITS` has a unit that it does not name, or the rules, the guard or a definition are of
+  another plan.
+- It refuses while a roll or an `abandon` is under way. If one began as the agent ended, the agent
+  runs again to end it.
+- If launchd refuses a request, it stops there with `UNITS` in place. Run it again.
+
+The agent's report on the hub outlives this, and the agent halts at a roll from any other release
+than its report has. So the script lets a unit in again only as the release that it had last, which
+the newest `UNITS.back-N` says: stage that one, print the script for it, and let deploy roll on from
+there.
 
 A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
 The proof of an automatic roll is #2636. The script has

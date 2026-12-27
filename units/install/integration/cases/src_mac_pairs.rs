@@ -29,6 +29,7 @@ stat)
     *) echo "0 $(real '%a %h' '%Lp %l' "$3")" ;;
     esac ;;
 ls)
+    if [ "$1" = -A ]; then exec /bin/ls "$@"; fi
     echo listed
     if [ "$2" = "$(cat "$state/acl")" ]; then echo ' 0: user:other allow write'; fi ;;
 sudo)
@@ -39,11 +40,17 @@ sudo)
 shasum)
     if [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum; fi
     exec /usr/bin/shasum -a 256 ;;
-lockf) [ "$3" != 8 ] || [ ! -e "$state/locked" ] ;;
+lockf)
+    [ ! -e "$state/locked.$3" ] || exit 75
+    if [ -x /usr/bin/flock ]; then exec /usr/bin/flock -n "$3"; fi
+    exec /usr/bin/lockf -t 0 "$3" ;;
+sysctl) echo this-boot ;;
 visudo | chown | sync) ;;
 launchctl)
     for label; do :; done
     label=${label##*/}
+    # What happens at that moment, by a test.
+    if [ -e "$state/on.$1.$label" ]; then . "$state/on.$1.$label"; fi
     case "$1" in
     print)
         [ -e "$state/loaded.$label" ] || exit 113
@@ -55,7 +62,14 @@ launchctl)
             { sed '$d' "$state/loaded.$label"; printf '\tpid = 8\n}\n'; } > "$state/new"
             mv "$state/new" "$state/loaded.$label"
         fi ;;
-    bootout) rm "$state/loaded.$label" ;;
+    bootout)
+        how=$(cat "$state/bootout.$label" 2>/dev/null || echo done)
+        case "$how" in
+        refused) exit 5 ;;
+        ending) echo "$label" > "$state/ending"; exit 36 ;;
+        esac
+        rm "$state/loaded.$label"
+        [ "$how" = done ] || exit 5 ;;
     bootstrap)
         label=$(sed -n 's|.*<key>Label</key><string>\(.*\)</string>.*|\1|p' "$3")
         [ ! -e "$state/refuse.$label" ] || exit 5
@@ -69,6 +83,9 @@ launchctl)
     # A script that waits for nothing ends here.
     echo nap >> "$state/naps"
     [ "$(wc -l < "$state/naps")" -lt 50 ]
+    if [ -e "$state/ending" ]; then
+        rm "$state/loaded.$(cat "$state/ending")" "$state/ending"
+    fi
     if [ -e "$state/told" ]; then
         job=$state/loaded.$(cat "$state/told")
         rm "$state/told"
@@ -78,7 +95,7 @@ launchctl)
     fi ;;
 esac
 "#;
-    const HELPER: &str = "#!/bin/sh\ncase \"$*\" in\nstatus) echo 'installed x' ;;\n\
+    const HELPER: &str = "#!/bin/sh\ncase \"$*\" in\nstatus) cat \"${0%/*}/private/said\" 2>/dev/null || echo 'installed x' ;;\n\
                           verify) echo 'ready to roll' ;;\n*) exit 1 ;;\nesac\n";
     /// A shell writes what is run, so that no other test's child holds it open.
     const SETUP: &str = r#"cd "$1"
@@ -87,7 +104,7 @@ mkdir bin state seat seat/services seat/services/bin seat/queue-bridge seat/queu
     build build/services build/services/bin build/queue-builder build/queue-tester Library Library/LaunchDaemons sudoers.d
 printf %s "$2" > bin/double
 chmod 755 bin/double
-for name in id stat ls sudo shasum visudo chown lockf sync launchctl sleep; do
+for name in id stat ls sysctl sudo shasum visudo chown lockf sync launchctl sleep; do
     ln -s double "bin/$name"
 done
 printf %s "$3" > helper
@@ -123,6 +140,7 @@ fi
 
     struct Mac {
         root: PathBuf,
+        workers: bool,
         script: PathBuf,
         _dir: OwnedDir,
     }
@@ -141,12 +159,25 @@ fi
                 .status()
                 .unwrap();
             assert!(made.success());
+            let mac = Self {
+                script: root.join("script"),
+                root,
+                workers,
+                _dir: dir,
+            };
+            mac.print(|_, _| ());
+            mac
+        }
+        /// Print the script anew, with a change of its input.
+        fn print(&self, change: impl FnOnce(&mut Plan, &mut Facts)) {
+            let at = self.root.to_str().unwrap();
             let mut plan = plan("/srv/reviewed/helper", &digest(HELPER.as_bytes()));
             plan.verify_seconds = 1;
             let mut facts = facts(at, "bridge 1", "deploy 1");
-            if workers {
+            if self.workers {
                 with_workers(&mut plan, &mut facts);
             }
+            change(&mut plan, &mut facts);
             let printed = plan.render(&facts).unwrap();
             let mut script = printed;
             for (from, to) in [
@@ -166,13 +197,7 @@ fi
                 assert_eq!(script.matches(from).count(), 1, "{from}");
                 script = script.replace(from, &to);
             }
-            let path = root.join("script");
-            fs::write(&path, script).unwrap();
-            Self {
-                script: path,
-                root,
-                _dir: dir,
-            }
+            fs::write(&self.script, script).unwrap();
         }
         fn run(&self) -> Result<String> {
             self.call(&[])
@@ -397,6 +422,288 @@ fi
         assert!(!mac.there("state/loaded.org.hgl-ai.v3.tester"));
     }
 
+    impl Mac {
+        /// After root's step, with no call counted.
+        fn moved() -> Self {
+            let mac = Self::of(true);
+            mac.run().unwrap();
+            mac.calls();
+            mac
+        }
+        fn put(&self, path: &str, text: &str) {
+            fs::write(self.root.join(path), text).unwrap();
+        }
+        fn remove(&self, path: &str) {
+            fs::remove_file(self.root.join(path)).unwrap();
+        }
+        fn refused(&self, args: &[&str], why: &str) {
+            let e = self.call(args).unwrap_err().to_string();
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        /// `back` says why not, and has changed nothing.
+        fn stays(&self, why: &str) {
+            self.refused(&["back"], why);
+            assert_eq!(self.calls(), Vec::<String>::new(), "{why}");
+            assert!(self.there(GUARD) && self.there(RULES), "{why}");
+            assert!(!self.there("build/queue-builder/ready"), "{why}");
+        }
+        fn goes_back(&self) {
+            let said = self.call(&["back"]).unwrap();
+            assert!(said.contains("DONE: deploy rolls nothing here"), "{said}");
+            assert!(!self.there("units") && !self.there(GUARD) && !self.there(RULES));
+            self.calls();
+        }
+    }
+    const GUARD: &str = "Library/LaunchDaemons/org.hgl-ai.v3.deploy-agent.plist";
+    const RULES: &str = "sudoers.d/hgl-v3-mac-units";
+    const JOB: &str = "state/loaded.org.hgl-ai.v3";
+    const TWO: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b.20261219-161000-2b3c4d";
+
+    #[test]
+    fn the_way_back_waits_for_a_roll_that_is_under_way() {
+        let mac = Mac::moved();
+        let slot = "units/builder/private/slot";
+        for step in ["start b\n", "switch b\n"] {
+            mac.put(slot, step);
+            mac.stays("a roll of builder is under way");
+        }
+        mac.put(slot, "a\n");
+        for (file, text, why) in [
+            ("units/deploy/private/said", "install x\n", "a roll of deploy is"),
+            ("units/tester/private/said", "install x\n", "a roll of tester is"),
+            ("units/bridge/private/ending", "this-boot b\n", "an abandon is"),
+            ("seat/work/agent.lock.rolling", "x\n", "agent.lock.rolling is there"),
+        ] {
+            fs::create_dir_all(mac.root.join("seat/work")).unwrap();
+            mac.put(file, text);
+            mac.stays(why);
+            mac.remove(file);
+        }
+        // An earlier try ended the agent, which alone can end the roll.
+        mac.put(slot, "start b\n");
+        let agent = format!("{JOB}.deploy-agent");
+        let runs = mac.read(&agent);
+        mac.remove(&agent);
+        mac.stays("Only the agent can end that roll. Start it: launchctl enable");
+        mac.put(&agent, &runs);
+
+        // One begins between the look and the end of the agent. The agent gets it back.
+        mac.put(slot, "a\n");
+        for (file, during, after) in [
+            (slot, "start b", "a"),
+            ("units/deploy/private/said", "install x", "installed x"),
+        ] {
+            let hook = "state/on.bootout.org.hgl-ai.v3.deploy-agent";
+            let path = mac.root.join(file);
+            mac.put(hook, &format!("echo '{during}' > '{}'", path.display()));
+            mac.refused(&["back"], "a roll began meanwhile");
+            mac.remove(hook);
+            assert_eq!(
+                mac.calls(),
+                [
+                    "disable deploy-agent",
+                    "bootout deploy-agent",
+                    "enable deploy-agent",
+                    "bootstrap deploy-agent"
+                ]
+            );
+            assert!(mac.there(GUARD) && mac.there(RULES) && mac.there(&agent));
+            mac.put(file, &format!("{after}\n"));
+        }
+        // A note from before a restart of the host is no abandon under way.
+        mac.put("units/bridge/private/ending", "last-boot b\n");
+        mac.goes_back();
+    }
+
+    #[test]
+    fn the_way_back_is_of_the_plan_that_was_installed() {
+        let mac = Mac::moved();
+        mac.print(|p, _| (p.bridge, p.tester) = (None, None));
+        mac.stays("which this script does not know");
+        mac.print(|p, _| p.agent_exit_seconds = 7);
+        mac.stays("another ");
+        mac.print(|p, _| p.tester_exit_seconds = 7);
+        mac.stays("another ");
+        mac.print(|_, _| ());
+        let rules = mac.read(RULES);
+        let bits = |bits| {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::Permissions::from_mode(bits);
+            fs::set_permissions(mac.root.join(RULES), mode).unwrap();
+        };
+        bits(0o640);
+        mac.put(RULES, "other\n");
+        bits(0o440);
+        mac.stays("another ");
+        bits(0o640);
+        mac.put(RULES, &rules);
+        bits(0o440);
+        let boot = "Library/LaunchDaemons/org.hgl-ai.v3.builder-a.pair.plist";
+        let kept = mac.read(boot);
+        mac.put(boot, &mac.read("units/builder/b.plist"));
+        mac.stays("another ");
+        mac.put(boot, &kept);
+
+        // What a run that was cut off had not made yet is no obstacle.
+        for path in [GUARD, RULES, "Library/LaunchDaemons/org.hgl-ai.v3.tester-a.pair.plist"] {
+            mac.remove(path);
+        }
+        for job in ["deploy-agent", "tester-a"] {
+            mac.remove(&format!("{JOB}.{job}"));
+        }
+        fs::remove_dir_all(mac.root.join("units/tester")).unwrap();
+        fs::create_dir(mac.root.join("units/.new-tester")).unwrap();
+        mac.goes_back();
+        assert!(mac.there(&format!("{JOB}.tester")));
+    }
+
+    #[test]
+    fn no_stage_runs_from_the_look_of_the_way_back_to_its_end() {
+        let mac = Mac::moved();
+        for (lock, why) in [
+            ("state/locked.8", "a stage of this login is"),
+            ("state/locked.7", "a stage of _build is"),
+        ] {
+            mac.put(lock, "");
+            mac.stays(why);
+            mac.remove(lock);
+        }
+        // At its last request to launchd each home is still held.
+        let tries = "for home in seat build; do (exec 5<\"${state%/state}/$home\"\n\
+                     \"${state%/state}/bin/lockf\" -t 0 5) && echo $home >> \"$state/free\" || :; done\n";
+        mac.put("state/on.bootstrap.org.hgl-ai.v3.deploy.plist", tries);
+        mac.goes_back();
+        assert!(!mac.there("state/free"), "{}", mac.read("state/free"));
+        // Nothing holds them afterwards.
+        let hook = format!("state={}/state\n{tries}", mac.root.display());
+        let free = Command::new("/bin/sh").args(["-c", &hook]).status();
+        assert!(free.unwrap().success());
+        assert_eq!(mac.read("state/free"), "seat\nbuild\n");
+    }
+
+    #[test]
+    fn the_way_back_ends_only_with_what_launchd_has_done() {
+        let mac = Mac::moved();
+        // The request to unload a slot: refused, on its way, or done with a lost reply.
+        mac.put("state/bootout.org.hgl-ai.v3.bridge-a", "refused\n");
+        mac.refused(&["back"], "did not take the request to unload org.hgl-ai.v3.bridge-a");
+        assert!(!mac.there("state/naps") || mac.read("state/naps").lines().count() < 20);
+        let boot = "Library/LaunchDaemons/org.hgl-ai.v3.bridge-a.pair.plist";
+        assert!(mac.there("units") && mac.there(boot));
+        assert!(mac.there(&format!("{JOB}.bridge-a")) && !mac.there(&format!("{JOB}.bridge")));
+        mac.put("state/bootout.org.hgl-ai.v3.bridge-a", "ending\n");
+        mac.put("state/bootout.org.hgl-ai.v3.builder-a", "lost\n");
+        // The bootstrap's job of deploy does not come back.
+        mac.put("state/refuse.org.hgl-ai.v3.deploy", "");
+        mac.refused(&["back"], "did not load org.hgl-ai.v3.deploy");
+        assert!(mac.there("units") && !mac.there("units.back-1"));
+        for unit in SERVICES {
+            assert!(mac.there(&format!("{JOB}.{unit}")) && !mac.there(&format!("{JOB}.{unit}-a")));
+        }
+        mac.remove("state/refuse.org.hgl-ai.v3.deploy");
+        mac.goes_back();
+        assert!(mac.there(&format!("{JOB}.deploy")));
+    }
+
+    #[test]
+    fn a_look_refuses_what_the_run_would_refuse_and_makes_nothing() {
+        let mode = |mac: &Mac, path: &str, bits| {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::Permissions::from_mode(bits);
+            fs::set_permissions(mac.root.join(path), mode).unwrap();
+        };
+        let mac = Mac::of(true);
+        let boot = "Library/LaunchDaemons/org.hgl-ai.v3.tester-a.pair.plist";
+        for (path, bits) in [(GUARD, 0o644), (RULES, 0o440), (boot, 0o644)] {
+            mac.put(path, "other\n");
+            mode(&mac, path, bits);
+            for args in [&["check"][..], &[]] {
+                mac.refused(args, "another ");
+                assert!(!mac.there("units") && mac.calls().is_empty(), "{path}");
+            }
+            fs::remove_file(mac.root.join(path)).unwrap();
+        }
+
+        let mac = Mac::moved();
+        let slot = "units/builder/private/slot";
+        let reboot = "units/deploy/hgl-ai-reboot";
+        for (path, text, why) in [
+            (slot, "start b\n", "a roll of builder is under way"),
+            (slot, "b\n", "another "),
+            ("units/tester/profile", "other\n", "another "),
+            ("units/bridge/hgl-ai-deploy", "other\n", "another helper"),
+            (reboot, "other\n", "another helper"),
+        ] {
+            let kept = mac.read(path);
+            mac.put(path, text);
+            for args in [&["check"][..], &[]] {
+                mac.refused(args, why);
+                assert!(mac.calls().is_empty(), "{path}");
+            }
+            mac.put(path, &kept);
+        }
+        let ending = "units/bridge/private/ending";
+        mac.put(ending, "this-boot b\n");
+        mac.refused(&["check"], "an abandon is not finished");
+        // One from before a restart is the helper's to remove, and not the look's.
+        mac.put(ending, "last-boot b\n");
+        mac.call(&["check"]).unwrap();
+        assert!(mac.there(ending));
+        // Without root it says what it cannot see.
+        for me in ["471", "472"] {
+            mac.put("state/me", me);
+            let said = mac.call(&["check"]).unwrap();
+            for part in ["the journal and the slot of builder", RULES] {
+                let line = |l: &&str| l.starts_with("not checked") && l.ends_with(part);
+                assert!(said.lines().any(|l| line(&l)), "{part}: {said}");
+            }
+            mac.put("units/tester/profile.kept", &mac.read("units/tester/profile"));
+            mac.put("units/tester/profile", "other\n");
+            mac.refused(&["check"], "another ");
+            mac.put("units/tester/profile", &mac.read("units/tester/profile.kept"));
+        }
+        assert!(mac.calls().is_empty());
+    }
+
+    #[test]
+    fn a_unit_that_was_rolled_comes_back_as_the_release_of_the_agents_report() {
+        let mac = Mac::moved();
+        // A whole roll of the builder, to slot b.
+        let journal = "units/builder/private/live/journal";
+        mac.put(journal, &format!("{}install {TWO} over {ONE}\n", mac.read(journal)));
+        mac.put("units/builder/private/slot", "b\n");
+        mac.put("units/builder/bin/builder", "builder 2");
+        let boot = "Library/LaunchDaemons/org.hgl-ai.v3.builder-a.pair.plist";
+        mac.put(boot, &mac.read("units/builder/b.plist"));
+        let runs = mac.read(&format!("{JOB}.builder-a"));
+        mac.put(&format!("{JOB}.builder-b"), &runs.replace("pid = 7", "pid = 9"));
+        mac.remove(&format!("{JOB}.builder-a"));
+        mac.goes_back();
+        assert!(!mac.there(&format!("{JOB}.builder-b")));
+
+        // The first release again would stop the agent at its next roll.
+        for args in [&["check"][..], &[]] {
+            mac.refused(args, &format!("builder was at {TWO} before the way back"));
+            assert!(mac.calls().is_empty() && !mac.there("units"));
+        }
+        mac.put("state/me", "472");
+        let said = mac.call(&["check"]).unwrap();
+        assert!(said.contains("only root can") && said.contains("units.back-1/builder"));
+        mac.put("state/me", "0");
+        mac.put("build/services/bin/builder", "builder 2");
+        mac.print(|p, f| {
+            p.builder = Some(TWO.into());
+            f.programs.insert("builder".into(), digest(b"builder 2"));
+        });
+        mac.run().unwrap();
+        assert_eq!(mac.read(journal), format!("bootstrap {TWO} over none\n"));
+        assert_eq!(mac.read("units/builder/private/slot"), "a\n");
+        mac.calls();
+        // The newest of two archives counts.
+        mac.goes_back();
+        mac.run().unwrap();
+    }
+
     /// A change of the Mac, and what the script says of it.
     type Case<'a> = (&'a dyn Fn(), &'a str);
 
@@ -454,7 +761,7 @@ fi
                 "is not the reviewed file",
             ),
             (
-                &|| fs::write(at("state/locked"), "").unwrap(),
+                &|| fs::write(at("state/locked.8"), "").unwrap(),
                 "a stage of this login",
             ),
             (&|| mode(stage, 0o755), "is not the private directory"),
@@ -470,7 +777,7 @@ fi
                 "has an ACL",
             ),
             (
-                &|| fs::write(at(ending), "boot b\n").unwrap(),
+                &|| fs::write(at(ending), "this-boot b\n").unwrap(),
                 "an abandon is not finished",
             ),
             // The right definition of the other slot, beside a right boot file.
@@ -566,7 +873,7 @@ fi
                 slot_b,
                 "elsewhere",
                 "second",
-                "state/locked",
+                "state/locked.8",
                 ending,
             ] {
                 if mac.there(path) {

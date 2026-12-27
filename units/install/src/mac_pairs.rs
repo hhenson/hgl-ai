@@ -134,7 +134,7 @@ fn text(path: &Path) -> Result<&str> {
 }
 
 /// The staged agent rolls deploy itself and services of this Mac, each from the place that the
-/// script makes. Its lock, and those services.
+/// script makes. Its lock, and those services in the order of their names.
 fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<(String, Vec<String>)> {
     let agent = settings.get(DEPLOY).and_then(|d| d.get("agent"));
     let agent = agent.context("the staged deploy has no agent settings")?;
@@ -172,8 +172,9 @@ fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<(String
         lock.strip_prefix(home).is_some_and(|l| l.starts_with('/')),
         "agent.lock of the staged agent belongs under this home"
     );
-    let services = named.keys().filter(|name| *name != DEPLOY).cloned();
-    Ok((lock.into(), services.collect()))
+    let mut services: Vec<_> = named.keys().filter(|n| *n != DEPLOY).cloned().collect();
+    services.sort();
+    Ok((lock.into(), services))
 }
 
 /// Where the script puts the helper of a planned restart.
@@ -193,10 +194,11 @@ fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
     Ok(())
 }
 
-/// The lock in the settings of the agent in the seat home of `host`.
-pub fn lock(host: &Host, settings: &toml::Table) -> Result<String> {
+/// What root's step rests on in the settings of the agent in the seat home of `host`: its lock,
+/// and the services that it rolls.
+pub fn places(host: &Host, settings: &toml::Table) -> Result<(String, Vec<String>)> {
     let units = mac::units(&host.home)?;
-    Ok(agent_lock(settings, text(&host.home)?, text(&units)?)?.0)
+    agent_lock(settings, text(&host.home)?, text(&units)?)
 }
 
 /// This login, by the names that go into the script.
@@ -280,14 +282,15 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
         programs.insert(name.to_owned(), staged(host, name)?);
     }
     let build = plan.build.as_ref();
-    programs.extend(build.map(|b| b.programs.clone()).unwrap_or_default());
+    if let Some(build) = build {
+        programs.extend(plan.of_build(build)?);
+    }
     let file = host.base.join("services").join(format!("{DEPLOY}.toml"));
     let file = host.managed.read(&file)?.context("missing service file")?;
     let table = toml::from_str(&file).map_err(|_| anyhow::anyhow!("invalid service file"))?;
     calls_reboot(&table, units)?;
     let seat = login(host, settings.user)?;
-    let (lock, mut services) = agent_lock(&table, &seat.home, units)?;
-    services.sort();
+    let (lock, services) = agent_lock(&table, &seat.home, units)?;
     let mut named: Vec<_> = plan.services().into_iter().map(|(name, _)| name).collect();
     named.sort();
     ensure!(
@@ -392,6 +395,22 @@ impl Plan {
         let mut units = self.services();
         units.push((DEPLOY, &self.deploy));
         units
+    }
+
+    /// The digests that `part` has for the workers of this plan. It says nothing of a program
+    /// of the seat home, which is measured there.
+    fn of_build(&self, part: &Part) -> Result<BTreeMap<String, String>> {
+        for name in part.programs.keys() {
+            ensure!(
+                WORKERS.contains(&name.as_str()),
+                "build.programs has {name}, which is not of the build home"
+            );
+        }
+        let asked = self.services();
+        let asked = asked.iter().map(|(name, _)| *name);
+        Ok(asked
+            .filter_map(|name| Some((name.to_owned(), part.programs.get(name)?.clone())))
+            .collect())
     }
 
     fn exit_seconds(&self, service: &str) -> u32 {
@@ -550,9 +569,10 @@ impl Plan {
                 )?;
             }
         }
+        // The agent notes a roll of itself there.
+        let marker = format!("{}.rolling", facts.lock);
         let agent = {
             let helper = format!("{units}/{DEPLOY}/hgl-ai-deploy");
-            let marker = format!("{}.rolling", facts.lock);
             let file = format!("{}/services/{DEPLOY}.toml", seat.home);
             let path = service_path(Path::new(&seat.home));
             let env = [("HGL_AI_HOST_FILE", &*file), ("PATH", &*path)];
@@ -578,6 +598,7 @@ impl Plan {
             .replace("@BUILD_UID@", &build.uid.to_string())
             .replace("@BUILD_HOME@", &build.home)
             .replace("@UNITS@", units)
+            .replace("@MARKER@", &marker)
             .replace("@HELPER@", helper)
             .replace("@HELPER_SHA@", &self.helper.sha256)
             .replace("@REBOOT@", reboot)
@@ -593,7 +614,7 @@ impl Plan {
 mod tests {
     use super::*;
 
-    const ONE: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
+    pub(super) const ONE: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
 
     pub(super) fn plan(helper: &str, sha256: &str) -> Plan {
         let reboot = digest(b"reboot 1");
@@ -763,6 +784,25 @@ mod tests {
             }
             assert!(!plist.contains("SessionCreate"));
         }
+        // The part of the build home gives the digests of the plan's workers, and no other.
+        let part = |names: &[&str]| Part {
+            user: "_build".into(),
+            uid: 472,
+            home: "/srv/v3/build".into(),
+            programs: names.iter().map(|n| (n.to_string(), "1".into())).collect(),
+        };
+        let given = |plan: &Plan, names: &[&str]| {
+            let programs = plan.of_build(&part(names)).map_err(|e| e.to_string())?;
+            Ok::<_, String>(programs.into_keys().collect::<Vec<_>>())
+        };
+        assert_eq!(given(&plan, &WORKERS).unwrap(), ["builder", "tester"]);
+        plan.tester = None;
+        assert_eq!(given(&plan, &WORKERS).unwrap(), ["builder"]);
+        for name in [DEPLOY, BRIDGE] {
+            let e = given(&plan, &["builder", name]).unwrap_err();
+            assert!(e.contains(&format!("build.programs has {name}")), "{e}");
+        }
+
         // No right for the login that runs builds.
         let rules = text("rules");
         let rows = rules.lines().filter(|l| !l.starts_with("# "));
