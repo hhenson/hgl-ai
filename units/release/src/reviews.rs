@@ -1,6 +1,6 @@
-//! Which landings are reviewed (hgl-ai#4352): one row for each pull request of a released
-//! repository, `doc.release.landing.<repo>.<pr>`, from the lander's events, the reviewers'
-//! receipts, and the issue that this unit files for a landing without a review. A landing with
+//! Which landings are reviewed (hgl-ai#4352): one row for each landing of a released
+//! repository, keyed by pull request and, for repeated numbers, merge commit. It keeps the
+//! lander's events, receipts and the issue filed for a missing review. A landing with
 //! no pull request has a row by its commit, for that issue alone. The hub keeps events for 14
 //! days, and a release can be older, so the rows are written as the events come. No other unit
 //! reads them. The request to the coordinator for the review is [`request`]'s (hgl-ai#4639).
@@ -220,12 +220,30 @@ fn key(repo: &str, row: impl std::fmt::Display) -> Result<String> {
     Ok(format!("{}{row}", prefix(repo)?))
 }
 
-/// The key of the row of a landing.
-fn key_of(repo: &str, pr: Option<u64>, commit: &str) -> Result<String> {
-    match pr {
-        Some(pr) => key(repo, pr),
-        None => key(repo, commit),
+/// Keep the original PR row, including receipts from before the landing. Historical
+/// subjects can repeat its number. Give each additional merge a row of its own, even
+/// after the first row is pruned.
+async fn key_of(hub: &dyn Hub, repo: &str, pr: Option<u64>, commit: &str) -> Result<String> {
+    let Some(pr) = pr else {
+        return key(repo, commit);
+    };
+    let primary = key(repo, pr)?;
+    let separate = format!("{primary}.{commit}");
+    if hub.doc_get(&separate).await?.is_some() {
+        return Ok(separate);
     }
+    if let Some((row, _)) = read(hub, &primary).await? {
+        let owned = row
+            .asked
+            .as_ref()
+            .map(|a| &a.commit)
+            .or_else(|| row.filing.as_ref().map(|f| &f.commit))
+            .or_else(|| row.landed.as_ref().map(|l| &l.commit));
+        if owned.is_some_and(|other| other != commit) {
+            return Ok(separate);
+        }
+    }
+    Ok(primary)
 }
 
 async fn read(hub: &dyn Hub, key: &str) -> Result<Option<(Row, Revision)>> {
@@ -279,13 +297,14 @@ pub async fn landed(hub: &dyn Hub, msg: &Message) -> Result<()> {
         },
         ours: matches!(mark, "rules" | "override"),
     };
-    change(hub, key(repo, pr)?, |row| row.landed = Some(landed)).await
+    let key = key_of(hub, repo, Some(pr), commit).await?;
+    change(hub, key, |row| row.landed = Some(landed)).await
 }
 
 /// Keep what is to be filed for a landing, before it is asked. What an earlier try kept stays:
 /// that one is to be asked.
 pub async fn filing(hub: &dyn Hub, repo: &str, pr: Option<u64>, new: Filing) -> Result<Filing> {
-    let key = key_of(repo, pr, &new.commit)?;
+    let key = key_of(hub, repo, pr, &new.commit).await?;
     let kept = read(hub, &key).await?.and_then(|(row, _)| row.filing);
     if let Some(kept) = kept.filter(|kept| kept.commit == new.commit) {
         return Ok(kept);
@@ -303,7 +322,7 @@ pub async fn asked(
     issue: u64,
 ) -> Result<()> {
     let (commit, head) = (commit.to_owned(), head.cloned());
-    let key = key_of(repo, pr, &commit)?;
+    let key = key_of(hub, repo, pr, &commit).await?;
     let of = asked_key(repo, issue)?;
     if hub.doc_get(&of).await?.is_none() {
         hub.doc_create(&of, json!({ "row": key })).await?;
@@ -415,7 +434,13 @@ pub async fn receipt(hub: &dyn Hub, msg: &Message, most: usize) -> Result<()> {
         words: None,
         declined: false,
     };
-    change(hub, key(repo, pr)?, |row| {
+    let primary = key(repo, pr)?;
+    let index = hub.doc_get(&asked_key(repo, issue)?).await?;
+    let indexed = index.as_ref().and_then(|doc| doc.value["row"].as_str());
+    let prefix = format!("{primary}.");
+    let separate = indexed.filter(|k| k.strip_prefix(&prefix).is_some_and(is_head));
+    let target = separate.map_or(primary, str::to_owned);
+    change(hub, target, |row| {
         let at = row.verdicts.partition_point(|old| old.seq < new.seq);
         if row.verdicts.get(at).is_some_and(|old| old.seq == new.seq) {
             return;
@@ -487,7 +512,8 @@ pub async fn review(
     landing: &Landing,
     revoked: &Revoked,
 ) -> Result<Reviewed> {
-    let row = read(hub, &key_of(repo, pr, &landing.commit)?).await?;
+    let key = key_of(hub, repo, pr, &landing.commit).await?;
+    let row = read(hub, &key).await?;
     let row = row.map(|(row, _)| row).unwrap_or_default();
     let landed = row.landed.as_ref();
     Ok(Reviewed {
@@ -511,7 +537,8 @@ pub async fn mended(
 ) -> Result<bool> {
     for change in changes {
         let Some(pr) = change.pr else { continue };
-        let row = read(hub, &key(repo, pr)?).await?;
+        let key = key_of(hub, repo, Some(pr), &change.commit).await?;
+        let row = read(hub, &key).await?;
         let landed = row.and_then(|(row, _)| row.landed);
         if landed
             .is_some_and(|l| l.commit == change.commit && l.issue == Some(issue) && l.seq > found)
@@ -532,7 +559,8 @@ pub async fn stand(
 ) -> Result<bool> {
     for change in changes {
         let Some(pr) = change.pr else { continue };
-        let Some((row, _)) = read(hub, &key(repo, pr)?).await? else {
+        let key = key_of(hub, repo, Some(pr), &change.commit).await?;
+        let Some((row, _)) = read(hub, &key).await? else {
             continue;
         };
         let Some(asked) = row.asked.as_ref().filter(|a| a.commit == change.commit) else {
@@ -571,7 +599,8 @@ pub async fn closed(
     let Some(pr) = pr else {
         return Ok(Closed::Unknown);
     };
-    let row = read(hub, &key(repo, pr)?).await?;
+    let key = key_of(hub, repo, Some(pr), commit).await?;
+    let row = read(hub, &key).await?;
     let landed = row.and_then(|(row, _)| row.landed);
     Ok(match landed.filter(|l| l.commit == commit) {
         None => Closed::Unheard,

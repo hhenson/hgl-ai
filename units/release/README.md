@@ -175,7 +175,9 @@ Once the needs are there, all three are looked at together, at each event and ev
   word, as of a landing from before the unit kept its rows, the merge's second parent; the
   lander has `landed_wait` from the cut on to say it before an issue is filed. A landing with no
   pull request, or with neither, can have no receipt: its issue and `status` say that only
-  `override publish` passes it.
+  `override publish` passes it. If the lander later supplies the head, the unit corrects
+  the instructions on that issue and asks for the review. Historical merges that share
+  a pull request number keep separate issues and requests for each merge commit.
 - **The unit asks for that review** by `req.coordinator.review.v1`, once the issue is there: the
   issue, the pull request, the head, `main` before the landing, and the places of the receipts
   with findings at that head. The id is saved before it is sent, so a restart sends the same

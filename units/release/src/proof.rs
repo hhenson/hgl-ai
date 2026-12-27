@@ -175,7 +175,7 @@ async fn of_build(
     };
     let run_id = id_of(&run);
     proof.run = Some(run_id.to_owned());
-    if run["head"] != build["head"] || platform_of(&run) != platform_of(build) {
+    if !same_work(&run, build) || !release_event(&run) {
         proof.state = ProofState::Failed;
         let why = format!("the run {run_id} did not test the build {id}");
         return Ok(Judged::Is(why));
@@ -189,6 +189,21 @@ async fn of_build(
     };
     proof.state = state;
     Ok(judged)
+}
+
+fn same_work(a: &Value, b: &Value) -> bool {
+    a["repo"] == b["repo"]
+        && a["unit"] == b["unit"]
+        && a["head"] == b["head"]
+        && platform_of(a) == platform_of(b)
+}
+
+fn release_event(run: &Value) -> bool {
+    let event = &run["asked"]["event"];
+    run["kind"] == "release"
+        && event["build"] == run["build"]
+        && event["purpose"] == run["purpose"]
+        && event["unit"] == run["unit"]
 }
 
 fn replaced(d: &Value) -> Option<&str> {
@@ -370,6 +385,10 @@ fn whole(kind: &str, d: &Value) -> Result<(), String> {
     if !rows.iter().any(|row| row["status"] == "pass") {
         return Err("no step ran".into());
     }
+    let total = d["total_steps"].as_u64();
+    if kind == RUN && total.is_some_and(|n| n != rows.len() as u64) {
+        return Err("the step count does not match total_steps".into());
+    }
     for row in rows {
         let name = row["name"].as_str().unwrap_or_default();
         let by_trigger = matches!(
@@ -410,7 +429,13 @@ async fn maker(hub: &dyn Hub, kind: &str, d: &Value) -> Result<Option<(ProofStat
     if replaced(&made).is_some() {
         return gone(format!("the work of {from} was replaced"));
     }
-    let good = made["status"] == "pass" && whole(kind, &made).is_ok();
+    // Reuse names the original work. Its build id can differ from this one's.
+    let good = from != id_of(d)
+        && made["reused"].is_null()
+        && same_work(&made, d)
+        && (kind != RUN || release_event(&made))
+        && made["status"] == "pass"
+        && whole(kind, &made).is_ok();
     let why = format!("the work of {from}, which it states, is no release pass");
     Ok((!good).then_some((ProofState::Failed, Judged::Is(why))))
 }

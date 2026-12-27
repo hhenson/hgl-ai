@@ -15,7 +15,7 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Row, change, key, read};
+use super::{Row, change, key_of, read};
 use crate::{
     ask::{self, Refused},
     issue::{self, Comment},
@@ -318,7 +318,7 @@ fn answer(reply: Reply) -> Answer {
 
 /// Write on the issue what its reviews found, and ask for the review where one is wanted.
 pub async fn follow(hub: &dyn Hub, of: &Follow<'_>) -> Result<Followed> {
-    let key = key(of.repo, of.pr)?;
+    let key = key_of(hub, of.repo, Some(of.pr), &of.landing.commit).await?;
     let row = async || {
         let row = read(hub, &key).await?;
         anyhow::Ok(row.context("the landing has no row")?.0)
@@ -332,6 +332,37 @@ pub async fn follow(hub: &dyn Hub, of: &Follow<'_>) -> Result<Followed> {
     let Some(head) = held.head(&of.landing.commit, of.landing.second.as_ref()) else {
         return Ok(done);
     };
+    let asked = held.asked.as_ref().filter(|a| a.issue == of.issue);
+    if asked.is_some_and(|a| a.head.is_none()) {
+        let correction = format!("review-head:{}:{}", of.repo, of.issue);
+        let words = format!(
+            "Correction to the original instructions. The landed head of #{} is {head}. \
+             Keep this issue open or reopen it so a reviewer can review that head. \
+             A clean receipt on this issue now counts. An override is no longer required.",
+            of.pr
+        );
+        let write = issue::comment(hub, of.repo, of.issue, &correction, &words, of.wait);
+        match write.await {
+            Ok(Comment::Posted) => {
+                change(hub, key.clone(), |row| {
+                    if let Some(asked) = &mut row.asked {
+                        asked.head = Some(head.clone());
+                    }
+                })
+                .await?;
+                held = row().await?;
+            }
+            Ok(Comment::Declined) => {
+                done.stands = "The forge declined the correction. Keep the issue open".into();
+            }
+            Err(e) if e.is::<HubError>() => return Err(e),
+            Err(e) => {
+                let why = line(&format!("{e:#}"));
+                done.stands = format!("The review instructions could not be corrected. {why}");
+                done.next = Some(hub.clock().now() + of.every);
+            }
+        }
+    }
     if *of.revoked == Revoked::Unknown {
         done.stands = "It is not known which bridges are revoked, so no receipt counts and no \
                        review is asked for"
@@ -423,6 +454,11 @@ pub async fn follow(hub: &dyn Hub, of: &Follow<'_>) -> Result<Followed> {
     let came = Came::of(&held, &head, of.issue, of.revoked);
     let counted = held.counted(&head, of.revoked);
     let written = written(&counted, of.issue, unwritten.as_deref());
-    done.stands = held.stands(&came, &head, of.issue) + &written;
+    let status = held.stands(&came, &head, of.issue) + &written;
+    if done.stands.is_empty() {
+        done.stands = status;
+    } else {
+        done.stands = format!("{status}. {}", done.stands);
+    }
     Ok(done)
 }

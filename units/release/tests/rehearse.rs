@@ -454,6 +454,26 @@ async fn a_cut_that_github_does_not_show_after_the_sync_stops_at_the_limit() {
 
 // --- The workflow ------------------------------------------------------------------------
 
+#[tokio::test]
+async fn an_older_success_cannot_answer_for_a_running_rehearsal() {
+    let case = Case::started(Some("success")).await;
+    case.github(|r| {
+        let mut newer = r.runs[0].clone();
+        newer.3 = None;
+        r.runs.push(newer);
+    });
+    let page = "https://pages.example/runs/2";
+    assert_eq!(step(&case.look().await, "rehearsal")["url"], page);
+    let mut newer = case.github(|r| r.runs.pop().unwrap());
+    let run = case.look().await;
+    assert!(!is_done(&run));
+    assert_eq!(step(&run, "rehearsal")["url"], page);
+    newer.3 = Some("failure");
+    case.github(|r| r.runs.push(newer));
+    assert!(!is_done(&case.look().await));
+    assert_eq!(case.bench.issues.all().len(), 1);
+}
+
 /// Only the branch rehearses before the question: hgl_std has no workflow, and the plugin's
 /// needs the tag.
 #[tokio::test]

@@ -184,6 +184,9 @@ impl Preparer {
             let Some(run) = newest.filter(|run| run.id > after) else {
                 continue;
             };
+            if flow.run.is_some_and(|known| run.id < known) {
+                continue;
+            }
             (flow.run, flow.url) = (Some(run.id), Some(line(&run.url)));
             flow.state = match run.over {
                 None => Stage::Open,

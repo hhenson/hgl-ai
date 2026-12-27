@@ -109,6 +109,43 @@ async fn a_tag_release_is_cut_at_main_and_noted_by_its_headlines() {
     assert!(bench.issues.all().is_empty());
 }
 
+#[tokio::test]
+async fn a_sync_tag_must_still_be_on_the_starting_commit_before_the_first_pin() {
+    let bench = Bench::new();
+    let old = hgraph(&bench, 1);
+    let at = days_ago(&bench, 1);
+    bench.world.publish_sync("hgraph", "0.9.42", &old, at);
+    bench.world.land("hgraph", "Next (#4)", &[]);
+    let unit = bench.preparer();
+    let started = unit.start("hgraph", "ask-1", None).await.unwrap();
+    assert_eq!(started, Started::Yes);
+    bench.world.move_tag("hgraph", "0.9.42", &"d".repeat(40));
+    bench.preparer().advance_all().await;
+    let run = bench.run("hgraph").await;
+    assert_eq!(run["stop"]["command"], "hgl-ai release withdraw hgraph");
+    let pin = bench.unit().doc_get("doc.release.base.hgraph").await;
+    assert!(pin.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_saved_invalid_version_cannot_admit_an_older_cut() {
+    let bench = Bench::new();
+    compiler(&bench);
+    let repo = "hgl-compiler";
+    let _forge = bench.adaptor(None).await;
+    let run = bench.prepare(repo, "ask-1").await;
+    let last = run["since"]["commit"].as_str().unwrap();
+    let at = days_ago(&bench, 3);
+    bench.world.publish(repo, "2026.12.03", last, at);
+    let alias = |r: &mut Value| r["since"]["tag"] = json!("2026.12.03");
+    bench.change(repo, alias).await;
+    land_compiler(&bench, "2026.12.2");
+    bench.preparer().advance_all().await;
+    let run = bench.run(repo).await;
+    assert!(run["commit"].is_null());
+    assert_eq!(run["stop"]["command"], "hgl-ai release withdraw hgl-compiler");
+}
+
 /// v2 tagged a commit that only GitHub has. Its tree is a landing's.
 #[tokio::test]
 async fn a_tag_on_a_sync_commit_stands_for_the_landing_with_its_tree() {
@@ -1208,5 +1245,8 @@ fn v2_the_next_number_is_after_every_one_that_was_used() {
         );
     }
     assert!(semver.after(Some("1.9.0"), "1.10.0") && !semver.after(Some("1.9.0"), "1.9.0"));
+    assert!(!calendar.after(Some("2026.12.03"), "2026.12.2"));
+    assert!(!semver.after(Some("2.0.0-rc.1"), "1.0.0"));
+    assert!(semver.after(None, "1.0.0"));
     assert!(calendar.after(None, "2026.1.1") && !calendar.after(None, "2026.01.1"));
 }

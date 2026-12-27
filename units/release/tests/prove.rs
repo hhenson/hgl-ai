@@ -344,7 +344,7 @@ async fn a_pass_that_is_not_of_everything_is_no_proof() {
             "not made from the commit alone",
         ),
     ];
-    let of_the_tests: [(With, &str); 3] = [
+    let of_the_tests: [(With, &str); 7] = [
         (|t| t["full"] = json!(false), "did not run every test"),
         (
             |t| {
@@ -355,6 +355,26 @@ async fn a_pass_that_is_not_of_everything_is_no_proof() {
             "the step contract was not run",
         ),
         (|t| t["head"] = json!(head(9)), "did not test the build"),
+        (|t| t["repo"] = json!("hgl-ai"), "did not test the build"),
+        (
+            |t| t["asked"]["event"]["build"] = json!("20270101-000000-00000a"),
+            "did not test the build",
+        ),
+        (
+            |t| {
+                t["total_steps"] = json!(3);
+                t["steps"].as_array_mut().unwrap().truncate(1);
+                t.as_object_mut().unwrap().remove("full");
+            },
+            "step count",
+        ),
+        (
+            |t| {
+                t["total_steps"] = json!(3);
+                t["steps"].as_array_mut().unwrap().truncate(1);
+            },
+            "step count",
+        ),
     ];
     let cases = of_the_build.map(|c| (true, c)).into_iter();
     for (is_build, (with, why)) in cases.chain(of_the_tests.map(|c| (false, c))) {
@@ -371,6 +391,40 @@ async fn a_pass_that_is_not_of_everything_is_no_proof() {
         assert_eq!(row(&run, "linux-x86_64")["state"], "failed", "{why}");
         let body = case.bench.issues.all()[0]["body"].to_string();
         assert!(body.contains(why), "{why}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn reuse_needs_an_independent_original_of_the_same_work() {
+    for source in ["other platform", "self", "equivalent"] {
+        let case = Case::new().await;
+        let run = case.prepare().await;
+        let linux = build(&run, "linux-x86_64");
+        let mac = build(&run, "macos-arm64");
+        case.fleet.built(&mac, |_| {}).await;
+        let other = case.fleet.tested(&case.bench, &mac, |_| {}).await;
+        case.fleet.built(&linux, |_| {}).await;
+        let complete = |t: &mut Value| t["total_steps"] = json!(3);
+        let own = case.fleet.tested(&case.bench, &linux, complete).await;
+        let from = match source {
+            "other platform" => other,
+            "self" => own.clone(),
+            _ => {
+                let id = case.fleet.again(&case.bench, &linux).await;
+                case.fleet.built(&id, |_| {}).await;
+                case.fleet.tested(&case.bench, &id, |_| {}).await
+            }
+        };
+        let reuse = json!({ "from": from, "how": "pass", "host": "test-a" });
+        let update = |t: &mut Value| t["reused"] = reuse;
+        case.fleet.change_run(&own, update).await;
+        let run = case.look().await;
+        let expected = match source {
+            "equivalent" => "passed",
+            _ => "failed",
+        };
+        assert_eq!(row(&run, "linux-x86_64")["state"], expected, "{source}");
+        assert_eq!(row(&run, "macos-arm64")["state"], "passed");
     }
 }
 
@@ -1348,6 +1402,75 @@ async fn a_landing_from_before_the_rows_is_passed_by_a_receipt() {
     // It is closed already, so there is nothing to say on it.
     let comments = case.bench.issues.comments();
     assert!(comments.iter().all(|c| c["number"] != 800), "{comments:?}");
+}
+
+#[tokio::test]
+async fn historical_merges_with_the_same_number_keep_separate_reviews() {
+    let case = Case::new().await;
+    for (subject, number) in [("Import (#4)", 4), ("Follow-up (#4)", 5)] {
+        case.bench.world.land("hgraph", subject, &[]);
+        case.bench.world.merged("hgraph", &head(number));
+    }
+    case.prepare().await;
+    case.unheard().await;
+    let requests = case.bench.reviews.taken();
+    assert_eq!(requests.len(), 2);
+    case.look().await;
+    assert_eq!(case.bench.reviews.taken(), requests);
+    for swapped in [true, false] {
+        for (i, (_, about, _)) in requests.iter().enumerate() {
+            let target = if swapped { 1 - i } else { i };
+            let issue = requests[target].1["issue"].as_u64().unwrap();
+            let mut answer = receipt(4, issue, "clean");
+            answer["env"]["about"]["head"] = about["head"].clone();
+            answer["body"]["head"] = about["head"].clone();
+            case.receipt(answer).await;
+        }
+        let expected = if swapped { "open" } else { "done" };
+        assert_eq!(states(&case.look().await)[1], expected);
+    }
+    assert_eq!(states(&case.all_pass().await), DONE);
+    assert_eq!(case.filed().len(), 2);
+}
+
+#[tokio::test]
+async fn a_late_head_corrects_the_instructions_on_the_existing_issue_once() {
+    for lost in [false, true] {
+        late_head(lost).await;
+    }
+}
+
+async fn late_head(lost: bool) {
+    let case = Case::new().await;
+    let commit = case.bench.world.land("hgraph", "By hand (#4)", &[]);
+    case.prepare().await;
+    case.bench.board.lock().unwrap().no_number = lost;
+    case.unheard().await;
+    case.bench.board.lock().unwrap().no_number = false;
+    case.bench.clock.advance(Duration::minutes(1));
+    let body = case.bench.issues.all()[0]["body"].to_string();
+    assert!(body.contains("close this issue"));
+    let mut whole = landed(4, &commit, None);
+    whole["body"].as_object_mut().unwrap().remove("review");
+    whole["body"]["mark"] = json!("owner");
+    let msg = case.event(whole, "evt.lander.landed.v1");
+    for _ in 0..2 {
+        case.bench.preparer().landed(&msg).await.unwrap();
+        case.look().await;
+    }
+    assert!(case.status().await.contains(&head(4)));
+    let requests = case.bench.reviews.taken();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1["issue"], 800);
+    assert_eq!(requests[0].1["head"], head(4));
+    let comments = case.bench.issues.comments();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0]["number"], 800);
+    let words = comments[0]["body"].as_str().unwrap();
+    assert!(words.contains(&head(4)) && words.contains("open or reopen"));
+    case.receipt(receipt(4, 800, "clean")).await;
+    assert_eq!(states(&case.look().await)[1], "done");
+    assert_eq!(case.filed().len(), 1);
 }
 
 /// With no pull request, or no head that is known, no receipt can name what landed. The issue
