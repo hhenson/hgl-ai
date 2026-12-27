@@ -798,9 +798,11 @@ and tree reuses the stamped work. Other repositories have no stamp, so a gate
 answers for their artifacts.
 
 Only the builder sets the variable. It drops it from a recipe's `env`, and
-refuses, before a step runs, a unit whose recipe names it in a step's `run`, or
-which has a tracked `*.sh` that names it. A gate and a Ready build of `hgl-ai`
-refuse this too, so that no such change lands.
+refuses a build before a step runs if a step's `run` names it. The check also
+follows literal paths to tracked shell scripts run by the recipe, including
+files they source. It resolves relative paths from the step directory and
+follows literal shell directory changes. A gate and a Ready build of `hgl-ai` apply the same check
+to the landed and candidate recipes.
 
 A script can still change the variable without its name, as `env -i` does. So
 the `pack` step also fails if the program `hgl-ai-<unit>` of a service, from
