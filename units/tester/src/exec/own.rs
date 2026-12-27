@@ -107,6 +107,13 @@ fn proved(program: &Path) -> io::Result<()> {
 
 /// The regular file at `path`. None if there is none, or something else.
 fn open(path: &Path) -> io::Result<Option<File>> {
+    // A socket cannot be opened at all.
+    match path.symlink_metadata() {
+        Ok(there) if there.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -161,16 +168,27 @@ fn drop_stale(dir: &Path) -> io::Result<()> {
             && lock(&file)?
             && is_at(&file, &path)?
         {
-            std::fs::remove_file(&path)?;
+            remove(&path)?;
         }
     }
     Ok(())
+}
+
+/// Remove a stale copy. A tester that starts now takes its own one back if it finds it locked,
+/// so it can be gone.
+fn remove(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, path::PathBuf};
+
+    crate::integration_items!("src_exec_own.rs");
 
     /// A place with a program that holds `text`.
     fn site(text: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -227,8 +245,28 @@ mod tests {
         }
         fs::create_dir(dir.join("tester-Direct.kept")).unwrap();
         symlink(&far, dir.join("tester-Linked.kept")).unwrap();
+        let named = |name: &str| std::ffi::CString::new(dir.join(name).to_str().unwrap()).unwrap();
+        // SAFETY: a valid path that ends in NUL.
+        assert_eq!(
+            unsafe { libc::mkfifo(named("tester-Pipe01.kept").as_ptr(), 0o600) },
+            0
+        );
+        // On a Mac only root makes a socket this way.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            // SAFETY: the same.
+            unsafe {
+                libc::mknod(
+                    named("tester-Socket.kept").as_ptr(),
+                    libc::S_IFSOCK | 0o600,
+                    0,
+                )
+            },
+            0
+        );
+        let there = fs::read_dir(&dir).unwrap().count();
         drop(Own::copy(&dir, &program).unwrap());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), there);
 
         // Nor does it follow a link in place of its directory.
         let link = place.path().join("link");
@@ -255,15 +293,23 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_that_does_not_run_as_a_step_is_refused() {
-        for text in ["no program", "#!/bin/sh\nexit 0\n", "#!/nowhere/sh\n"] {
-            let (_place, dir, program) = site(text);
-            let e = Own::keep(&dir, File::open(&program).unwrap()).unwrap_err();
-            assert!(e.to_string().contains("program does not run, "), "{e}");
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "it takes it back");
-        }
-        let (_place, dir, program) =
-            site("#!/bin/sh\n[ \"$*\" = --tester-exec-packed ] && printf R\n");
-        Own::keep(&dir, File::open(&program).unwrap()).unwrap();
+    fn testers_that_start_together_all_get_a_copy() {
+        let (_place, dir, program) = site("tester");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..50 {
+                        let own = Own::copy(&dir, &File::open(&program).unwrap()).unwrap();
+                        assert_eq!(fs::read(own.path()).unwrap(), b"tester");
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        // One that is gone is no error, and any other failure is.
+        remove(&dir.join("tester-Gone01.kept")).unwrap();
+        remove(&dir).unwrap_err();
     }
 }
