@@ -1372,12 +1372,8 @@ async fn repeated_bind_refusals_are_no_progress() {
             handled += 1;
             assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
         }
-        // State folds each refusal into the task document.
-        let refused = refused_offers(&p).len();
-        revise(&p, "state", "doc.state.task.ready", |task| {
-            task["folded"] = json!(1000 + refused);
-        })
-        .await;
+        // State folds each refusal, which writes the task document again.
+        revise(&p, "state", "doc.state.task.ready", |_| ()).await;
         p.clock.advance(chrono::Duration::seconds(60));
     }
     assert!(refused_offers(&p).len() > 1);
