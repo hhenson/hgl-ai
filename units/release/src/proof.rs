@@ -162,7 +162,7 @@ async fn of_build(
     build: &Value,
     proof: &mut Proof,
 ) -> Result<Judged> {
-    if let Some((state, judged)) = ended(hub, BUILD, id, build).await? {
+    if let Some((state, judged)) = ended(hub, build, None).await? {
         proof.state = state;
         return Ok(judged);
     }
@@ -175,12 +175,12 @@ async fn of_build(
     };
     let run_id = id_of(&run);
     proof.run = Some(run_id.to_owned());
-    if !same_work(&run, build) || !release_event(&run) {
+    if !tested(&run, build) {
         proof.state = ProofState::Failed;
         let why = format!("the run {run_id} did not test the build {id}");
         return Ok(Judged::Is(why));
     }
-    let (state, judged) = match ended(hub, RUN, run_id, &run).await? {
+    let (state, judged) = match ended(hub, build, Some(&run)).await? {
         Some(end) => end,
         None => (
             ProofState::Passed,
@@ -191,16 +191,21 @@ async fn of_build(
     Ok(judged)
 }
 
-fn same_work(a: &Value, b: &Value) -> bool {
-    a["repo"] == b["repo"]
-        && a["unit"] == b["unit"]
-        && a["head"] == b["head"]
-        && platform_of(a) == platform_of(b)
+fn same_target(a: &Value, b: &Value) -> bool {
+    a["repo"] == b["repo"] && a["unit"] == b["unit"] && platform_of(a) == platform_of(b)
 }
 
-fn release_event(run: &Value) -> bool {
+fn tested(run: &Value, build: &Value) -> bool {
     let event = &run["asked"]["event"];
     run["kind"] == "release"
+        && same_target(run, build)
+        && run["head"] == build["head"]
+        && run["tree"] == build["tree"]
+        && run["base_sha"] == build["base_sha"]
+        && run["test_plan"] == build["test_plan"]
+        && run["purpose"] == build["purpose"]
+        && run["build"] == build["id"]
+        && (run["version"].is_null() || run["version"] == build["version"])
         && event["build"] == run["build"]
         && event["purpose"] == run["purpose"]
         && event["unit"] == run["unit"]
@@ -327,10 +332,11 @@ fn checked(kind: &str, id: &str, value: Value) -> Result<Value> {
 /// and so did the work that it states.
 async fn ended(
     hub: &dyn Hub,
-    kind: &str,
-    id: &str,
-    d: &Value,
+    build: &Value,
+    run: Option<&Value>,
 ) -> Result<Option<(ProofState, Judged)>> {
+    let (kind, d) = run.map_or((BUILD, build), |run| (RUN, run));
+    let id = id_of(d);
     let what = match kind {
         BUILD => "build",
         _ => "test run",
@@ -338,7 +344,7 @@ async fn ended(
     let reason = d["reason"].as_str().unwrap_or("no reason is given");
     let (state, why) = match d["status"].as_str().unwrap_or_default() {
         "pass" => match whole(kind, d) {
-            Ok(()) => return maker(hub, kind, d).await,
+            Ok(()) => return maker(hub, kind, d, build).await,
             Err(why) => {
                 let why = format!("the {what} {id} is no release pass: {why}");
                 (ProofState::Failed, why)
@@ -386,7 +392,7 @@ fn whole(kind: &str, d: &Value) -> Result<(), String> {
         return Err("no step ran".into());
     }
     let total = d["total_steps"].as_u64();
-    if kind == RUN && total.is_some_and(|n| n != rows.len() as u64) {
+    if total.is_some_and(|n| n != rows.len() as u64) {
         return Err("the step count does not match total_steps".into());
     }
     for row in rows {
@@ -417,8 +423,73 @@ fn whole(kind: &str, d: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn compatible_versions(a: &Value, b: &Value) -> bool {
+    a["version"].is_null() || b["version"].is_null() || a["version"] == b["version"]
+}
+
+/// The builder admits the same inputs and plan across different requested heads.
+fn same_build(a: &Value, b: &Value) -> bool {
+    same_target(a, b)
+        && compatible_versions(a, b)
+        && a["tree"].is_string()
+        && a["tree"] == b["tree"]
+        && a["fingerprint"].is_string()
+        && a["fingerprint"] == b["fingerprint"]
+}
+
+fn original(kind: &str, made: &Value) -> bool {
+    made["reused"].is_null()
+        && replaced(made).is_none()
+        && made["status"] == "pass"
+        && whole(kind, made).is_ok()
+}
+
+/// Test admission also depends on the build that supplied the artifacts. A saved
+/// verdict can outlive either that build or the original whose work it states.
+async fn same_tests(hub: &dyn Hub, run: &Value, made: &Value, build: &Value) -> Result<bool> {
+    let unknown = |r: &Value| {
+        r["version"].is_null() && matches!(r["purpose"].as_str(), Some("artifact" | "release"))
+    };
+    if unknown(run)
+        || unknown(made)
+        || !compatible_versions(run, made)
+        || !run["fingerprint"].is_string()
+        || run["fingerprint"] != made["fingerprint"]
+    {
+        return Ok(false);
+    }
+    let Some(id) = made["build"].as_str() else {
+        return Ok(false);
+    };
+    let Some(source) = record(hub, BUILD, id).await? else {
+        return Ok(false);
+    };
+    if !tested(made, &source)
+        || !same_build(build, &source)
+        || source["test_plan"] != build["test_plan"]
+        || replaced(&source).is_some()
+        || source["status"] != "pass"
+        || whole(BUILD, &source).is_err()
+    {
+        return Ok(false);
+    }
+    let Some(from) = source["reused"]["from"].as_str() else {
+        return Ok(true);
+    };
+    let Some(leader) = record(hub, BUILD, from).await? else {
+        return Ok(false);
+    };
+    let valid = original(BUILD, &leader) && same_build(&source, &leader);
+    Ok(valid && compatible_versions(build, &leader))
+}
+
 /// Where a result states the work of another: why that work proves nothing.
-async fn maker(hub: &dyn Hub, kind: &str, d: &Value) -> Result<Option<(ProofState, Judged)>> {
+async fn maker(
+    hub: &dyn Hub,
+    kind: &str,
+    d: &Value,
+    build: &Value,
+) -> Result<Option<(ProofState, Judged)>> {
     let Some(from) = d["reused"]["from"].as_str() else {
         return Ok(None);
     };
@@ -429,13 +500,11 @@ async fn maker(hub: &dyn Hub, kind: &str, d: &Value) -> Result<Option<(ProofStat
     if replaced(&made).is_some() {
         return gone(format!("the work of {from} was replaced"));
     }
-    // Reuse names the original work. Its build id can differ from this one's.
-    let good = from != id_of(d)
-        && made["reused"].is_null()
-        && same_work(&made, d)
-        && (kind != RUN || release_event(&made))
-        && made["status"] == "pass"
-        && whole(kind, &made).is_ok();
+    let good = original(kind, &made)
+        && match kind {
+            BUILD => same_build(d, &made),
+            _ => same_tests(hub, d, &made, build).await?,
+        };
     let why = format!("the work of {from}, which it states, is no release pass");
     Ok((!good).then_some((ProofState::Failed, Judged::Is(why))))
 }

@@ -100,6 +100,9 @@ impl Fleet {
     pub async fn built(&self, id: &str, with: impl FnOnce(&mut Value)) {
         let mut build = self.build(id).await;
         build["status"] = json!("pass");
+        build["tree"] = json!(head(90));
+        build["version"] = build["head"].clone();
+        build["fingerprint"] = json!(format!("doc.builder.admit.{}", "a".repeat(64)));
         build["steps"] = json!([{ "name": "compile", "status": "pass" }]);
         with(&mut build);
         assert!(schema::accepts("doc.builder.build.v2", &build), "{build}");
@@ -143,8 +146,14 @@ impl Fleet {
         run["id"] = json!(run_id);
         run["build"] = json!(id);
         run["asked"]["event"]["build"] = json!(id);
+        run["fingerprint"] = json!(format!("doc.tester.admit.{}", "b".repeat(64)));
+        run["tree"] = build["tree"].clone();
+        run["base_sha"] = build["base_sha"].clone();
         for key in ["repo", "head", "platform", "arch", "purpose", "unit"] {
             run[key] = build[key].clone();
+        }
+        if let Some(version) = build.get("version") {
+            run["version"] = version.clone();
         }
         run["asked"]["event"]["purpose"] = build["purpose"].clone();
         run["asked"]["event"]["unit"] = build["unit"].clone();

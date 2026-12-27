@@ -322,7 +322,8 @@ async fn a_cut_is_built_and_tested_on_each_platform_and_then_goes_on() {
 #[tokio::test]
 async fn a_pass_that_is_not_of_everything_is_no_proof() {
     type With = fn(&mut Value);
-    let of_the_build: [(With, &str); 5] = [
+    let of_the_build: [(With, &str); 6] = [
+        (|b| b["total_steps"] = json!(3), "step count"),
         (
             |b| b["steps"][0]["changed_paths"] = json!(4),
             "changed paths chose the step compile",
@@ -394,9 +395,61 @@ async fn a_pass_that_is_not_of_everything_is_no_proof() {
     }
 }
 
+fn reused(from: &str, host: &str) -> Value {
+    json!({ "from": from, "how": "pass", "host": host })
+}
+
+#[tokio::test]
+async fn a_gate_can_supply_a_merge_with_the_same_tree_and_inputs() {
+    for change in ["head", "tree", "fingerprint", "truncated"] {
+        let case = Case::new().await;
+        let id = build(&case.prepare().await, "linux-x86_64");
+        let gate = case.fleet.again(&case.bench, &id).await;
+        let leader = |b: &mut Value| {
+            b["purpose"] = json!("gate");
+            b.as_object_mut().unwrap().remove("version");
+            match change {
+                "head" => b["head"] = json!(head(4)),
+                "tree" => b["tree"] = json!(head(91)),
+                "fingerprint" => b["fingerprint"] = json!("another plan"),
+                _ => b["total_steps"] = json!(3),
+            }
+            let path = "builder/doc.builder.build.v2.examples/ok/gate-test-plan.json";
+            let mut request = example(path)["asked"]["request"].take();
+            for key in ["repo", "head"] {
+                request["env"]["about"][key] = b[key].clone();
+                request["body"][key] = b[key].clone();
+            }
+            request["body"]["id"] = json!(gate);
+            b["asked"]["request"] = request;
+        };
+        case.fleet.built(&gate, leader).await;
+        let stated = |b: &mut Value| b["reused"] = reused(&gate, "build-a");
+        case.fleet.built(&id, stated).await;
+        case.fleet.tested(&case.bench, &id, |_| {}).await;
+        let run = case.look().await;
+        let expected = match change {
+            "head" => "passed",
+            _ => "failed",
+        };
+        assert_eq!(row(&run, "linux-x86_64")["state"], expected, "{change}");
+        assert_eq!(build(&run, "linux-x86_64"), id);
+    }
+}
+
 #[tokio::test]
 async fn reuse_needs_an_independent_original_of_the_same_work() {
-    for source in ["other platform", "self", "equivalent"] {
+    for source in [
+        "other platform",
+        "self",
+        "missing build",
+        "replaced build",
+        "replaced maker",
+        "different tree",
+        "different version",
+        "different tests",
+        "equivalent",
+    ] {
         let case = Case::new().await;
         let run = case.prepare().await;
         let linux = build(&run, "linux-x86_64");
@@ -411,12 +464,37 @@ async fn reuse_needs_an_independent_original_of_the_same_work() {
             "self" => own.clone(),
             _ => {
                 let id = case.fleet.again(&case.bench, &linux).await;
-                case.fleet.built(&id, |_| {}).await;
-                case.fleet.tested(&case.bench, &id, |_| {}).await
+                let by = json!({ "by": "20270101-000000-00000a", "override": "fresh" });
+                let original = |b: &mut Value| {
+                    b["asked"]["request"]["body"]["id"] = json!(id);
+                    match source {
+                        "different tree" => b["tree"] = json!(head(91)),
+                        "different version" => b["version"] = json!(head(92)),
+                        _ => {}
+                    }
+                };
+                case.fleet.built(&id, original).await;
+                let tests = |t: &mut Value| match source {
+                    "missing build" => {
+                        t["build"] = json!("20270101-000000-00000b");
+                        t["asked"]["event"]["build"] = t["build"].clone();
+                    }
+                    "different tests" => t["fingerprint"] = json!("another plan"),
+                    _ => {}
+                };
+                let from = case.fleet.tested(&case.bench, &id, tests).await;
+                if source == "replaced build" {
+                    case.fleet.built(&id, |b| b["replaced"] = by).await;
+                } else if source == "replaced maker" {
+                    let maker = case.fleet.again(&case.bench, &id).await;
+                    case.fleet.built(&maker, |b| b["replaced"] = by).await;
+                    let stated = |b: &mut Value| b["reused"] = reused(&maker, "build-a");
+                    case.fleet.built(&id, stated).await;
+                }
+                from
             }
         };
-        let reuse = json!({ "from": from, "how": "pass", "host": "test-a" });
-        let update = |t: &mut Value| t["reused"] = reuse;
+        let update = |t: &mut Value| t["reused"] = reused(&from, "test-a");
         case.fleet.change_run(&own, update).await;
         let run = case.look().await;
         let expected = match source {
@@ -424,6 +502,8 @@ async fn reuse_needs_an_independent_original_of_the_same_work() {
             _ => "failed",
         };
         assert_eq!(row(&run, "linux-x86_64")["state"], expected, "{source}");
+        assert_eq!(build(&run, "linux-x86_64"), linux);
+        assert_eq!(row(&run, "linux-x86_64")["run"], own);
         assert_eq!(row(&run, "macos-arm64")["state"], "passed");
     }
 }
@@ -434,6 +514,7 @@ async fn a_step_that_a_release_does_not_run_is_not_missing() {
     let case = Case::new().await;
     let id = build(&case.prepare().await, "linux-x86_64");
     let more = |b: &mut Value| {
+        b["total_steps"] = json!(3);
         let steps = b["steps"].as_array_mut().unwrap();
         steps.push(json!({ "name": "a", "status": "skipped", "trigger_skip": "main-only" }));
         let reason = "left out by the landed recipe";
@@ -1407,6 +1488,11 @@ async fn a_landing_from_before_the_rows_is_passed_by_a_receipt() {
 #[tokio::test]
 async fn historical_merges_with_the_same_number_keep_separate_reviews() {
     let case = Case::new().await;
+    let mut earlier = receipt(4, 12, "findings");
+    earlier["env"]["about"]["head"] = json!(head(5));
+    earlier["body"]["head"] = json!(head(5));
+    case.receipt(earlier).await;
+    let place = case.seq.get();
     for (subject, number) in [("Import (#4)", 4), ("Follow-up (#4)", 5)] {
         case.bench.world.land("hgraph", subject, &[]);
         case.bench.world.merged("hgraph", &head(number));
@@ -1415,6 +1501,13 @@ async fn historical_merges_with_the_same_number_keep_separate_reviews() {
     case.unheard().await;
     let requests = case.bench.reviews.taken();
     assert_eq!(requests.len(), 2);
+    for (_, about, body) in &requests {
+        if about["head"] == head(5) {
+            assert_eq!(body["findings"], json!([place]));
+        } else {
+            assert!(body["findings"].is_null());
+        }
+    }
     case.look().await;
     assert_eq!(case.bench.reviews.taken(), requests);
     for swapped in [true, false] {
@@ -1431,6 +1524,54 @@ async fn historical_merges_with_the_same_number_keep_separate_reviews() {
     }
     assert_eq!(states(&case.all_pass().await), DONE);
     assert_eq!(case.filed().len(), 2);
+}
+
+#[tokio::test]
+async fn a_concurrent_landing_or_filing_cannot_take_another_merges_row() {
+    use hgl_ai_release::{reviews, waits};
+
+    for event in [true, false] {
+        let case = Case::new().await;
+        let first = case.bench.world.land("hgraph", "Import (#4)", &[]);
+        case.bench.world.merged("hgraph", &head(5));
+        case.prepare().await;
+        let second = case.bench.world.land("hgraph", "Follow-up (#4)", &[]);
+        let hub = case.bench.unit();
+        let gate = case.bench.bus.gate("get:doc.release.landing.hgraph.4");
+        let paused = async {
+            if event {
+                let msg = case.event(landed(4, &second, None), "evt.lander.landed.v1");
+                reviews::landed(&hub, &msg).await.unwrap();
+            } else {
+                let new = reviews::Filing {
+                    commit: second.clone(),
+                    first: utc_stamp(case.bench.now()),
+                    issue: waits::Asked {
+                        head: Some(head(4)),
+                        key: "second".into(),
+                        title: "Follow-up".into(),
+                        body: "Review the follow-up".into(),
+                    },
+                };
+                let filed = reviews::filing(&hub, "hgraph", Some(4), new).await;
+                assert_eq!(filed.unwrap().commit, second);
+            }
+        };
+        let other = async {
+            gate.reached().await;
+            case.unheard().await;
+            gate.open();
+        };
+        tokio::join!(paused, other);
+        let primary = landing(&case).await;
+        assert_eq!(primary["asked"]["commit"], first);
+        assert_eq!(primary["asked"]["issue"], 800);
+        let key = format!("doc.release.landing.hgraph.4.{second}");
+        let separate = hub.doc_get(&key).await.unwrap().unwrap().value;
+        let field = if event { "landed" } else { "filing" };
+        assert_eq!(separate[field]["commit"], second);
+        assert!(primary[field].is_null());
+    }
 }
 
 #[tokio::test]
