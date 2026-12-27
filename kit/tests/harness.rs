@@ -858,8 +858,10 @@ fn seat_plays_every_complete_example_and_finds_only_bad_inputs_on_success() {
         answers: Default::default(),
         lax: false,
     };
-    for id in ids {
-        let (ok, _) = contracts.examples(id).unwrap();
+    let mut examples = 0;
+    for &id in &ids {
+        let (ok, bad) = contracts.examples(id).unwrap();
+        examples += ok.len() + bad.len();
         let success = ok.iter().find(|e| e.value["exit"] == 0).unwrap();
         seat.answers
             .insert(seat.words(id).remove(0), success.value["result"].clone());
@@ -873,9 +875,16 @@ fn seat_plays_every_complete_example_and_finds_only_bad_inputs_on_success() {
             .iter()
             .filter(|f| f.ends_with(".json"))
             .count(),
-        42
+        examples - report.not_run.len()
     );
-    assert_eq!(report.not_run.len(), 4);
+    // The stand-in always succeeds: whatever has a success to show is played.
+    for id in &ids {
+        let (ok, _) = contracts.examples(id).unwrap();
+        for example in ok.iter().filter(|e| e.value["exit"] == 0) {
+            let played = report.played.iter().any(|f| Path::new(f) == example.file);
+            assert!(played, "{}: {report:?}", example.file.display());
+        }
+    }
     for file in [
         "ok/forgotten.json",
         "bad/unknown-code.json",
