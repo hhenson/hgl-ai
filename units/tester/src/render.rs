@@ -266,8 +266,11 @@ fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown
             size(wait.request_bytes),
             size(wait.pool_bytes)
         );
+        if let Some(bytes) = wait.pool_free_bytes {
+            let _ = write!(o, ", {} left in pool", size(bytes));
+        }
         if let Some(bytes) = wait.available_bytes {
-            let _ = write!(o, ", {} free", size(bytes));
+            let _ = write!(o, ", {} available on host", size(bytes));
         }
         if let Some(bytes) = wait.ahead_bytes {
             let _ = write!(o, ", earlier request {}", size(bytes));
@@ -744,16 +747,17 @@ mod status_text {
                 {"name": "unit", "status": "pass", "wall_ms": 8000},
                 {"name": "contract", "status": "running", "jobs": 8}], "waiting_jobs": {"suite": 12}, "held_jobs": {"peer/compile": 8},
                 "admission":{"step":"suite","reason":"mem-available","request_bytes":8589934592u64,
-                    "pool_bytes":17179869184u64,"available_bytes":1073741824}}),
+                    "pool_bytes":17179869184u64,"pool_free_bytes":2147483648u64,"available_bytes":1073741824}}),
             None,
         );
         assert!(t.starts_with(&format!("{HEAD}RUNNING in 61s\n")), "{t}");
         assert!(!t.contains("peer/compile"), "{t}");
         assert!(
             t.contains(&format!(
-                "step suite waits for available host memory (needs {}, pool {}, {} free)",
+                "step suite waits for available host memory (needs {}, pool {}, {} left in pool, {} available on host)",
                 size(8 << 30),
                 size(16 << 30),
+                size(2 << 30),
                 size(1 << 30)
             )),
             "{t}"

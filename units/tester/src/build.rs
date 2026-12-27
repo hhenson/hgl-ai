@@ -452,6 +452,8 @@ pub struct Admission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead_bytes: Option<u64>,
 }
 
