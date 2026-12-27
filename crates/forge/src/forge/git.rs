@@ -383,7 +383,11 @@ impl GitWorkspace {
         hgl_ai_proto::check_head(head)?;
         let range = format!("{base}..{head}");
         let raw = self
-            .run_checked(&["log", "-z", "--format=%H%n%B", &range], None, None)
+            .run_checked(
+                &["log", "--topo-order", "-z", "--format=%H%n%B", &range],
+                None,
+                None,
+            )
             .await?;
         let mut out = Vec::new();
         for record in raw.split('\0') {
@@ -464,6 +468,9 @@ impl GitWorkspace {
                 "credential.helper=",
                 "-c",
                 "commit.gpgSign=false",
+                // With it `--topo-order` walks a range right whatever the dates (#6227).
+                "-c",
+                "fetch.writeCommitGraph=true",
             ])
             .env_remove("GIT_DIR")
             .env_remove("GIT_COMMON_DIR")

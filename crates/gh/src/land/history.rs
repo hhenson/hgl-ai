@@ -40,9 +40,9 @@ pub(crate) async fn fetch_commits_as(
     Ok(dir)
 }
 
-/// Fetch `shas` into the scratch repository at `path`. It has no refs, so Git offers the
-/// remote nothing of it by itself: `have` names commits it holds, and only what they lack
-/// is sent.
+/// Fetch `shas` into the scratch repository at `path`. `have` names commits it holds, and
+/// only what they lack is sent. Each commit gets a ref, since Git writes the commit graph
+/// for refs only: with it `--topo-order` walks a range right whatever the dates (#6227).
 pub(crate) async fn fetch_into(
     path: &Path,
     url: &str,
@@ -57,16 +57,21 @@ pub(crate) async fn fetch_into(
         .iter()
         .map(|sha| format!("--negotiation-tip={sha}"))
         .collect();
+    let refspecs: Vec<_> = shas
+        .iter()
+        .map(|sha| format!("{sha}:refs/hgl/{sha}"))
+        .collect();
     let mut args = vec![
         "fetch",
         "--quiet",
+        "--write-commit-graph",
         "--no-tags",
         "--no-write-fetch-head",
         "--no-auto-gc",
     ];
     args.extend(tips.iter().map(String::as_str));
     args.extend(["--", url]);
-    args.extend_from_slice(shas);
+    args.extend(refspecs.iter().map(String::as_str));
     if !run_as(path, None, &args, None, auth)
         .await?
         .status
@@ -168,7 +173,8 @@ pub(crate) async fn unlanded(
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     }
     let not_main = format!("^{main}");
-    let out = run(path, &["rev-list", head, &not_main, "--"], None).await?;
+    let args = ["rev-list", "--topo-order", head, &not_main, "--"];
+    let out = run(path, &args, None).await?;
     if !out.status.success() {
         return Err(Error::Invalid("git rev-list failed".into()));
     }
@@ -478,6 +484,7 @@ pub(crate) async fn skips_paths_read(
 #[cfg(all(test, feature = "integration-tests"))]
 mod tests {
     use super::*;
+    use crate::forge::git::{GitEndpoint, GitWorkspace};
     use crate::testutil::forgejo::git::git;
 
     #[tokio::test]
@@ -507,5 +514,62 @@ mod tests {
             let skips = skips_paths(url, &base, head, &patterns).await.unwrap();
             assert_eq!(skips, read == Some(true), "{pattern}");
         }
+    }
+
+    /// Main took two merges dated 1970, then newer ones. The change stands on main as it
+    /// was before them (#6227).
+    #[tokio::test]
+    async fn a_merge_dated_1970_hides_nothing_that_main_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let forge = dir.path();
+        git(forge, &["init", "-q", "--bare"]);
+        std::fs::write(forge.join("empty"), "").unwrap();
+        let tree = git(forge, &["hash-object", "-t", "tree", "-w", "empty"]);
+        let commit = |parents: &[&str], message: &str, at: i64| {
+            let parents: String = parents.iter().map(|p| format!("parent {p}\n")).collect();
+            let who = format!("t <t@example.invalid> {at} +0000");
+            let text =
+                format!("tree {tree}\n{parents}author {who}\ncommitter {who}\n\n{message}\n");
+            std::fs::write(forge.join("commit"), text).unwrap();
+            git(forge, &["hash-object", "-t", "commit", "-w", "commit"])
+        };
+        let mut old = commit(&[], "first", 1_000);
+        for at in 1..20 {
+            old = commit(&[&old], "before", 1_000 + at);
+        }
+        // What lands later began here, before the change did.
+        let base = old.clone();
+        for at in 20..24 {
+            old = commit(&[&old], "before", 1_000 + at);
+        }
+        let head = commit(&[&old], "the change", 3_000);
+        let mut main = old;
+        for (message, at) in [
+            ("train", 0),
+            ("train", 0),
+            ("later", 4_000),
+            ("later", 4_001),
+        ] {
+            let side = commit(&[&base], "landed", 2_000);
+            main = commit(&[&main, &side], message, at);
+        }
+        git(forge, &["update-ref", "refs/heads/main", &main]);
+        git(forge, &["update-ref", "refs/heads/change", &head]);
+        let url = forge.to_str().unwrap();
+
+        // The stack check's list.
+        let scratch = fetch_commits(url, &[&main, &head], None).await.unwrap();
+        let own = unlanded(scratch.path(), &main, &head).await.unwrap();
+        assert_eq!(own, [head.clone()].into());
+
+        // The closing lines' list.
+        let ws = GitWorkspace::new().await.unwrap();
+        let at = GitEndpoint::unauthenticated(url);
+        for name in ["main", "change"] {
+            let (from, to) = (format!("refs/heads/{name}"), format!("refs/hgl/{name}"));
+            ws.fetch_ref_history(&at, &from, &to).await.unwrap();
+        }
+        let own = ws.commit_messages(&main, &head).await.unwrap();
+        assert_eq!(own, [(head, "the change".to_owned())]);
     }
 }
