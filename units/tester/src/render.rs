@@ -249,11 +249,34 @@ fn body(o: &mut String, s: &Summary, row: Option<&Value>, width: usize, shown: u
     } else if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
-    for (name, jobs) in &s.held_jobs {
-        let _ = writeln!(o, "  {} holds {jobs} jobs", cut(name, 100));
-    }
-    for (name, jobs) in &s.waiting_jobs {
-        let _ = writeln!(o, "  waiting: step {} asks for {jobs} jobs", cut(name, 60));
+    if let Some(wait) = &s.admission {
+        let reason = match wait.reason.as_str() {
+            "backfill" => "an earlier step",
+            "memory-pool" => "memory in the pool",
+            "mem-available" => "available host memory",
+            _ => "step admission",
+        };
+        let _ = write!(
+            o,
+            "  waiting: step {} waits for {reason} (needs {}, pool {}",
+            cut(&wait.step, 60),
+            size(wait.request_bytes),
+            size(wait.pool_bytes)
+        );
+        if let Some(bytes) = wait.pool_free_bytes {
+            let _ = write!(o, ", {} left in pool", size(bytes));
+        }
+        if let Some(bytes) = wait.available_bytes {
+            let _ = write!(o, ", {} available on host", size(bytes));
+        }
+        if let Some(bytes) = wait.ahead_bytes {
+            let _ = write!(o, ", earlier request {}", size(bytes));
+        }
+        o.push_str(")\n");
+    } else {
+        for name in s.waiting_jobs.keys() {
+            let _ = writeln!(o, "  waiting: step {} waits for admission", cut(name, 60));
+        }
     }
     if !s.steps.is_empty() {
         let (passed, failed, skipped) = step_counts(s);
@@ -722,12 +745,23 @@ mod status_text {
         let t = text(
             json!({"status": "running", "wall_ms": 61_000, "steps": [
                 {"name": "unit", "status": "pass", "wall_ms": 8000},
-                {"name": "contract", "status": "running", "jobs": 8}], "waiting_jobs": {"suite": 12}, "held_jobs": {"peer/compile": 8}}),
+                {"name": "contract", "status": "running", "jobs": 8}], "waiting_jobs": {"suite": 12}, "held_jobs": {"peer/compile": 8},
+                "admission":{"step":"suite","reason":"mem-available","request_bytes":8589934592u64,
+                    "pool_bytes":17179869184u64,"pool_free_bytes":2147483648u64,"available_bytes":1073741824}}),
             None,
         );
         assert!(t.starts_with(&format!("{HEAD}RUNNING in 61s\n")), "{t}");
-        assert!(t.contains("peer/compile holds 8 jobs"), "{t}");
-        assert!(t.contains("waiting: step suite asks for 12 jobs"), "{t}");
+        assert!(!t.contains("peer/compile"), "{t}");
+        assert!(
+            t.contains(&format!(
+                "step suite waits for available host memory (needs {}, pool {}, {} left in pool, {} available on host)",
+                size(8 << 30),
+                size(16 << 30),
+                size(2 << 30),
+                size(1 << 30)
+            )),
+            "{t}"
+        );
         assert!(t.contains("jobs 8"), "{t}");
         let steps = "  steps: 1 passed, 0 failed, 0 skipped, 1 running\n";
         assert!(t.contains(steps), "{t}");

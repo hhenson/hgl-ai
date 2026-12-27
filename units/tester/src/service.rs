@@ -273,10 +273,7 @@ impl Tester {
             "evt.builder.built"
                 if m.body["status"] == "pass"
                     && !m.body["test"].is_null()
-                    && matches!(
-                        m.body["purpose"].as_str(),
-                        Some("ready" | "iterate" | "custom")
-                    ) =>
+                    && m.body["purpose"].as_str().is_some_and(plan::needs_asker) =>
             {
                 ensure!(
                     m.env.about.as_ref().and_then(|a| a.ask.as_ref()).is_some(),
@@ -385,16 +382,6 @@ async fn cancelled(cancel: &Cancel) {
     stop.notified().await
 }
 
-async fn acquire<'a>(
-    slots: &'a tokio::sync::Semaphore,
-    cancel: &Cancel,
-) -> Result<tokio::sync::SemaphorePermit<'a>> {
-    tokio::select! {
-        biased;
-        _=cancelled(cancel)=>bail!("ended"),
-        permit=slots.acquire()=>Ok(permit?)
-    }
-}
 pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for name in h.doc_keys(PREFIX).await? {
@@ -527,8 +514,7 @@ async fn override_before(h: &dyn Hub, request: &str, run: &Value) -> Result<Valu
     }
 }
 
-// Only active callers retain a lock. Run IDs and tasks use separate
-// maps so queuing work never waits for execution on the same task.
+// Only active callers retain a queue lock.
 #[derive(Clone, Default)]
 struct KeyLocks(Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>);
 
@@ -551,7 +537,6 @@ pub struct Worker {
     pub(crate) lane: Arc<Lane>,
     active: Active,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
-    tasks: KeyLocks,
     queues: KeyLocks,
     // A replacement owns its id from the leader write through creation,
     // including any interval where the write's outcome is unknown.
@@ -585,13 +570,13 @@ fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
     }
 }
 /// Send what is still to be said of a run that has ended.
-async fn announce(h: &dyn Hub, mut r: Value) -> Result<()> {
+async fn announce(worker: &Worker, h: &dyn Hub, mut r: Value) -> Result<()> {
     if r["starting"] == true && r["sent_start"] != true {
         publish::started(h, &r).await?;
         publish::mark(h, field(&r, "id")?, "sent_start").await?;
         r["sent_start"] = true.into();
     }
-    publish::settle(h, &r).await
+    publish::settle(worker, h, &r).await
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
@@ -603,7 +588,6 @@ impl Worker {
         Self {
             lane: Arc::new(lane),
             active: Default::default(),
-            tasks: Default::default(),
             queues: Default::default(),
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
@@ -849,15 +833,15 @@ impl Worker {
         self.lane
             .with_roots(|roots| crate::redact::shared(text, roots, max))
     }
-    fn check_submission(r: &Value) -> Result<&str> {
+    fn check_submission(r: &Value) -> Result<(&str, Option<crate::asker::Asker>)> {
         let id = field(r, "id")?;
         crate::build::check_build_id(id)?;
-        crate::asker::of(r)?;
+        let asker = crate::asker::of(r)?;
         ensure!(
             serde_json::to_vec(r)?.len() <= RUN_LIMIT - (64 << 10),
             "test request leaves no space for results"
         );
-        Ok(id)
+        Ok((id, asker))
     }
 
     async fn submit_replacement(&self, h: Bus, id: &str, run: Value) {
@@ -888,7 +872,17 @@ impl Worker {
     }
 
     async fn queue(&self, h: &dyn Hub, r: Value, delivery: bool) -> Result<Reply> {
-        let id = Self::check_submission(&r)?;
+        let (id, _) = Self::check_submission(&r)?;
+        self.queue_checked(h, &r, id, delivery).await
+    }
+
+    async fn queue_checked(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        id: &str,
+        delivery: bool,
+    ) -> Result<Reply> {
         let mut reply = Reply {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
@@ -899,16 +893,16 @@ impl Worker {
             biased;
             permit = self.queues.get(id.into()).acquire_owned() => permit?,
             row = async { visible_run(h, &key(id)).await }, if delivery => {
-                Self::check_replay(&row?.value, &r)?;
+                Self::check_replay(&row?.value, r)?;
                 return Ok(reply.repeated());
             }
         };
         ensure!(
-            !self.intake.lock().await.contains(id) || plan::is_replacement(&r),
+            !self.intake.lock().await.contains(id) || plan::is_replacement(r),
             "replacement id reserved"
         );
         let queued = match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) => self.owns(&r),
+            Ok(_) => self.owns(r),
             // A lost create reply needs the same proof as redelivery.
             Err(e)
                 if matches!(e, HubError::Conflict { .. })
@@ -923,7 +917,7 @@ impl Worker {
                     return Err(e.into());
                 };
                 let old = doc.value;
-                Self::check_replay(&old, &r)?;
+                Self::check_replay(&old, r)?;
                 reply.repeated = true;
                 old["status"] == "queued" && self.owns(&old)
             }
@@ -1027,7 +1021,7 @@ impl Worker {
             let name = crate::admit::identity(r, &b)?;
             d = advance(h.as_ref(), id, |r| r["fingerprint"] = name.clone().into()).await?;
             if let Some((leader, how)) =
-                admission::admit(h.as_ref(), &d.value, &name, cancel).await?
+                admission::admit(self, h.as_ref(), &d.value, &name, cancel).await?
             {
                 replaced::check(h.as_ref(), &d.value, &b).await?;
                 // Only the answer starts it: until then it waited for the leader.
@@ -1043,65 +1037,65 @@ impl Worker {
         }
         let r = &d.value;
         let of = task(r).map(|t| t.to_string());
-        let lock = of.clone().map(|t| self.tasks.get(t));
-        let mut turn = self.enter(id, of);
-        let _task = match &lock {
-            Some(l) => Some(self.wait_for(h.as_ref(), id, l, cancel).await?),
-            None => None,
-        };
-        if lock.is_some() {
-            turn.step(line::At::Place);
-        }
-        self.wait_for_place(h.as_ref(), &turn, cancel).await?;
-        // The newer build can be known before its event has ended this run.
-        replaced::check(h.as_ref(), r, &b).await?;
-        ensure!(!cancel.is_cancelled(), "ended");
-        begun.store(true, Ordering::Relaxed);
-        let Some(d) = self.begin(h.as_ref(), id, Some(&mut turn)).await? else {
-            return Ok(());
-        };
-        let r = &d.value;
-        let lane = self.lane.clone();
-        let record = r.clone();
-        // Before any filesystem work: after a crash the record alone tells
-        // that this run can have output.
-        advance(h.as_ref(), id, |r| r["taking"] = true.into()).await?;
-        self.check_open(h.as_ref(), r, cancel).await?;
-        let guard = cancel.clone();
-        let dir = tokio::task::spawn_blocking(move || {
-            ensure!(!guard.is_cancelled(), "ended");
-            lane.take(&record)
-        })
-        .await??;
-        // No step owns this directory yet. Drop the whole read, including any
-        // pending request or hub retry, before removing its partial files.
-        let prepared = tokio::select! {
-            biased;
-            _ = self.quieted() => None,
-            result = self.lane.prepare(h.as_ref(), r, dir.clone(), cancel) => Some(result),
-        };
-        let Some(prepared) = prepared.filter(|_| !*self.quiet.borrow()) else {
-            return self.give_back(h.as_ref(), id, dir, cancel).await;
-        };
-        let result = async {
-            let job = prepared?;
-            advance(h.as_ref(), id, |r| {
-                r["recipe_rev"] = json!(job.meta.recipe_rev);
-                r["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
-            })
-            .await?;
-            self.check_open(h.as_ref(), r, cancel).await?;
-            self.execute(h.clone(), r, job, cancel.clone()).await
-        }
-        .await;
-        self.finish_job(h, id, result).await;
-        let (lane, id) = (self.lane.clone(), id.to_owned());
-        tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&id))).await?;
-        Ok(())
+        let mut turn = self.enter_run(id, of, crate::lane::landing(r));
+        let follow = admission::follow_gate(self, h.as_ref(), id, r);
+        line::beside(
+            async {
+                self.wait_for_place(h.as_ref(), &turn, cancel).await?;
+                // The newer build can be known before its event has ended this run.
+                replaced::check(h.as_ref(), r, &b).await?;
+                ensure!(!cancel.is_cancelled(), "ended");
+                begun.store(true, Ordering::Relaxed);
+                let Some(d) = self.begin(h.as_ref(), id, Some(&mut turn)).await? else {
+                    return Ok(());
+                };
+                let r = &d.value;
+                let lane = self.lane.clone();
+                let record = r.clone();
+                // Before any filesystem work: after a crash the record alone tells
+                // that this run can have output.
+                advance(h.as_ref(), id, |r| r["taking"] = true.into()).await?;
+                self.check_open(h.as_ref(), r, cancel).await?;
+                let guard = cancel.clone();
+                let dir = tokio::task::spawn_blocking(move || {
+                    ensure!(!guard.is_cancelled(), "ended");
+                    lane.take(&record)
+                })
+                .await??;
+                // No step owns this directory yet. Drop the whole read, including any
+                // pending request or hub retry, before removing its partial files.
+                let prepared = tokio::select! {
+                    biased;
+                    _ = self.quieted() => None,
+                    result = self.lane.prepare(h.as_ref(), r, dir.clone(), cancel) => Some(result),
+                };
+                let Some(prepared) = prepared.filter(|_| !*self.quiet.borrow()) else {
+                    return self.give_back(h.as_ref(), id, dir, cancel).await;
+                };
+                let result = async {
+                    let job = prepared?;
+                    advance(h.as_ref(), id, |r| {
+                        r["recipe_rev"] = json!(job.meta.recipe_rev);
+                        r["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
+                    })
+                    .await?;
+                    self.check_open(h.as_ref(), r, cancel).await?;
+                    self.execute(h.clone(), r, job, cancel.clone()).await
+                }
+                .await;
+                self.finish_job(h.clone(), id, result).await;
+                let (lane, id) = (self.lane.clone(), id.to_owned());
+                tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&id))).await?;
+                Ok(())
+            },
+            follow,
+        )
+        .await
     }
 
     fn return_marker(&self, id: &str) -> std::path::PathBuf {
-        self.lane.cfg.root.join("index").join(format!("{id}.return"))
+        let index = self.lane.cfg.root.join("index");
+        index.join(format!("{id}.return"))
     }
 
     async fn restore_return(&self, h: &dyn Hub, id: &str) -> Result<()> {
@@ -1395,7 +1389,7 @@ impl Worker {
             }
         }
         let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
-        announce(h, r).await?;
+        announce(self, h, r).await?;
         if prune {
             let logs = self.lane.cfg.root.join("logs");
             if std::fs::write(logs.join(id).join("published"), b"").is_ok() {
@@ -1564,7 +1558,7 @@ impl Worker {
     /// A run for a role names it from its start to its end. So the builder's
     /// record must show that role's request first: without one there is no
     /// run, and nobody is told of any.
-    async fn check_asked(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+    async fn check_asked(&self, h: &dyn Hub, r: &Value, asker: &crate::asker::Asker) -> Result<()> {
         let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
         // One read for each delivery. The kit gives the event again after an
         // unreachable hub, and takes requests until then.
@@ -1573,7 +1567,7 @@ impl Worker {
         if let Some(why) = self.lane.judge_build(&name, &doc.value) {
             return Err(Refusal(why).into());
         }
-        crate::asker::check_build(r, &doc.value).map_err(refusal)
+        crate::asker::check_build_with_asker(r, &doc.value, Some(asker)).map_err(refusal)
     }
     async fn handle(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
@@ -1586,9 +1580,9 @@ impl Worker {
                 let id = next_id(m, field(b, "id")?);
                 let r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
                 // No later try would make room for a result.
-                Self::check_submission(&r).map_err(refusal)?;
-                if crate::asker::of(&r).map_err(refusal)?.is_some() {
-                    self.check_asked(h, &r).await?;
+                let (run_id, asker) = Self::check_submission(&r).map_err(refusal)?;
+                if let Some(asker) = &asker {
+                    self.check_asked(h, &r, asker).await?;
                 }
                 // `unskip` gives the event once, so a lost answer is no refusal.
                 retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
@@ -1598,7 +1592,7 @@ impl Worker {
                 {
                     Self::check_replay(&saved.value, &r)?;
                 } else {
-                    self.submit(h, r.clone()).await?;
+                    self.queue_checked(h, &r, run_id, true).await?;
                 }
                 retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
             }
@@ -1686,8 +1680,106 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::examples::Examples;
+    use crate::examples::{Examples, example, message};
     use hgl_ai_kit::testing::player::{Player, UnitToml};
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_derives_the_asker_once_before_binding_or_queueing() {
+        use crate::asker::DERIVATIONS;
+
+        let examples = Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
+        let w = Worker::new(Lane::new(cfg).unwrap());
+        let build = example(&p, "doc.builder.build.v2", "ready-worker.json");
+        p.connect("builder")
+            .doc_create(
+                &format!("{}{}", lane::BUILDS, field(&build, "id").unwrap()),
+                build.clone(),
+            )
+            .await
+            .unwrap();
+        let built = message(&example(&p, "evt.builder.built.v2", "ready-worker.json"));
+        DERIVATIONS.with(|count| count.set(0));
+        w.handle(h.as_ref(), &built).await.unwrap();
+        assert_eq!(DERIVATIONS.with(|count| count.get()), 1);
+
+        let direct = example(&p, "doc.tester.run.v2", "direct-topic.json");
+        let mut ask = message(&direct["asked"]["request"]);
+        ask.env.until = Some(h.clock().now() + chrono::Duration::seconds(60));
+        let binding = format!("doc.tester.request.{}", ask.env.id);
+        let cut = crate::cut::Cut::new(h.clone());
+        let _held = cut.hold_create_reply(&binding);
+        let mut writes = h.doc_watch(&binding).await.unwrap();
+        DERIVATIONS.with(|count| count.set(0));
+        tokio::select! {
+            reply = w.request(cut.as_ref(), &ask) => panic!("request finished early: {reply:?}"),
+            doc = writes.next() => assert_eq!(doc.unwrap().unwrap().value["id"], ask.body["id"]),
+        }
+        assert_eq!(DERIVATIONS.with(|count| count.get()), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_preserves_the_answer_to_an_already_submitted_retry() {
+        for seconds_after_deadline in [-1, 1] {
+            let examples = Examples::new();
+            let p = Player::new(&examples.roots()).unwrap();
+            let h = p.connect("tester");
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
+            let w = Worker::new(Lane::new(cfg).unwrap());
+            let mut old = example(&p, "doc.tester.run.v2", "ready-worker.json");
+            old["status"] = "not-run".into();
+            h.doc_create(&key(field(&old, "id").unwrap()), old.clone())
+                .await
+                .unwrap();
+            let mut ask = message(&example(&p, "req.tester.again.v1", "coordinator.json"));
+            ask.body["id"] = old["id"].clone();
+            let deadline = h.clock().now() + chrono::Duration::seconds(60);
+            ask.env.until = Some(deadline);
+            let retry = next_id(&ask, "again");
+            let name = key(&retry);
+            let cut = crate::cut::Cut::new(h.clone());
+            let _held = cut.hold_create_reply(&name);
+            let mut writes = h.doc_watch(&name).await.unwrap();
+            tokio::select! {
+                reply = w.request(cut.as_ref(), &ask) => panic!("request finished early: {reply:?}"),
+                doc = writes.next() => assert_eq!(doc.unwrap().unwrap().value["id"], retry),
+            }
+
+            let build = field(&old, "build").unwrap();
+            let reason = format!("ended: replaced by {}", "a".repeat(40));
+            p.connect("lander")
+                .doc_create(
+                    &format!("doc.lander.cancel.{build}"),
+                    json!({"id":build,"reason":reason}),
+                )
+                .await
+                .unwrap();
+            let saved = h.doc_get(&name).await.unwrap().unwrap();
+            let mut stopped = saved.value;
+            stopped["status"] = "not-run".into();
+            stopped["reason"] = reason.clone().into();
+            let revision = h.doc_update(&name, stopped, saved.revision).await.unwrap();
+
+            p.clock
+                .set(deadline + chrono::Duration::seconds(seconds_after_deadline));
+            let reply = w.request(h.as_ref(), &ask).await.unwrap();
+            assert_eq!(reply.value, Some(json!({"id":retry})));
+            assert!(reply.repeated);
+            assert_eq!(h.doc_get(&name).await.unwrap().unwrap().revision, revision);
+
+            ask.env.id = "fresh-coordinator-retry".into();
+            ask.env.until = Some(h.clock().now() + chrono::Duration::seconds(60));
+            assert_eq!(
+                w.request(h.as_ref(), &ask).await.unwrap_err().to_string(),
+                reason
+            );
+            assert_eq!(records(h.as_ref()).await.unwrap().len(), 2);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn competing_renewals_bind_one_retry_and_reject_a_different_ask() {
@@ -1697,20 +1789,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cfg = serde_json::from_value(json!({"host":"test-a","root":root.path()})).unwrap();
         let w = Worker::new(Lane::new(cfg).unwrap());
-        let request = p
-            .contracts
-            .examples("req.tester.again.v1")
-            .unwrap()
-            .0
-            .into_iter()
-            .find(|e| e.file.ends_with("coordinator.json"))
-            .unwrap()
-            .value;
-        let first = Message::decode(
-            &serde_json::to_vec(&request).unwrap(),
-            hgl_ai_kit::Place::new("examples", 1),
-        )
-        .unwrap();
+        let first = message(&example(&p, "req.tester.again.v1", "coordinator.json"));
         let id = field(&first.body, "id").unwrap();
         let old = json!({"id":id,"host":"test-a","status":"not-run"});
         hub.doc_create(&key(id), old.clone()).await.unwrap();
