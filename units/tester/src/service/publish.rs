@@ -92,7 +92,7 @@ pub(super) async fn mark(h: &dyn Hub, id: &str, flag: &str) -> Result<()> {
     .await
     .map(drop)
 }
-pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
+pub(super) async fn settle(h: &dyn Hub, r: &Value, lane: Option<&crate::lane::Lane>) -> Result<()> {
     if r["published"] == true {
         return Ok(());
     }
@@ -186,6 +186,11 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
                 let note = body.as_object_mut().unwrap();
                 note.remove("replaces");
                 note.remove("retry_of");
+            }
+            if let Some(lane) = lane {
+                hgl_ai_kit::failure_log::attach(&mut body, |step| {
+                    lane.log(id, &json!({"step": step})).ok()
+                });
             }
             let note = Draft::new("note.test", body)
                 .id(format!("test-{id}"))

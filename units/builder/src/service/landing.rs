@@ -404,7 +404,7 @@ impl Worker {
                     self.start_claimed(h, id, name).await?;
                 } else if unplaced(&d.value) && d.value["published"] != true {
                     // Whoever finds it finishes it: its reporter may be gone.
-                    publish(h.as_ref(), &d.value).await?;
+                    publish(h.as_ref(), &d.value, Some(&self.lane)).await?;
                     self.artifact_ended(h.as_ref(), id).await?;
                 }
                 return Ok(());
@@ -421,7 +421,7 @@ impl Worker {
                         return Err(e.into());
                     }
                     Ok(_) if unplaced(submission) => {
-                        publish(h.as_ref(), submission).await?;
+                        publish(h.as_ref(), submission, Some(&self.lane)).await?;
                         self.artifact_ended(h.as_ref(), id).await?;
                     }
                     Ok(_) => self.start_claimed(h, id, name).await?,

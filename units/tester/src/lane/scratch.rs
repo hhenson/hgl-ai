@@ -159,6 +159,19 @@ impl Scratch {
         }))
     }
 
+    pub(super) fn run_paths(&self, id: &str) -> Vec<PathBuf> {
+        let mut roots = self.seen.lock().unwrap().clone();
+        if let Ok(root) = self.dir.canonicalize()
+            && !roots.contains(&root)
+        {
+            roots.push(root);
+        }
+        roots
+            .into_iter()
+            .map(|root| root.join(&self.own).join(id))
+            .collect()
+    }
+
     /// Remove what the run `id` has there, or with `None` what every run left. Only for
     /// runs whose commands have ended.
     pub fn clear(&self, id: Option<&str>) {

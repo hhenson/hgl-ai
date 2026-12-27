@@ -137,6 +137,7 @@ pub fn build(c: Context<'_>) -> String {
 /// What a worker can ask of the builder, the tester and the helpers. It comes with the
 /// role, so nothing is read from a home and v2's skill is not needed.
 fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
+    s.push_str("Read the failed-step excerpts in the result note first.\n");
     let hub = if relay {
         concat!(
             "Read the log of a build or a test run\n",
@@ -1184,7 +1185,21 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
             e
         );
         let body = &item.note["body"];
-        if let Some(text) = body["text"].as_str() {
+        if matches!(e["kind"].as_str(), Some("note.build" | "note.test"))
+            && let Some(logs) = body["failure_logs"].as_array()
+        {
+            let mut fields = body.clone();
+            fields.as_object_mut().unwrap().remove("failure_logs");
+            let _ = writeln!(s, "{fields}");
+            for log in logs {
+                if let (Some(step), Some(text)) = (log["step"].as_str(), log["text"].as_str()) {
+                    let _ = writeln!(s, "Failed step {}. {OTHERS}", escape(step));
+                    for line in text.lines() {
+                        let _ = writeln!(s, "{}", escape(line));
+                    }
+                }
+            }
+        } else if let Some(text) = body["text"].as_str() {
             let _ = writeln!(
                 s,
                 "{}",
@@ -1270,6 +1285,16 @@ mod tests {
         let s = render(&v);
         assert!(s.contains("Flag added.") && !s.contains("Drain flag"));
         assert!(!s.contains("Earlier note"));
+    }
+
+    #[test]
+    fn a_failed_formatting_note_puts_the_diff_in_the_worker_request() {
+        let mut v = example("matched-build-failure");
+        v["notes"][0]["note"]["body"]["failure_logs"] = json!([
+            {"step":"fmt","text":"Diff in units/example/src/lib.rs:10:\n-old\n+new"}
+        ]);
+        let prompt = told(&v, &Limits::default());
+        assert!(prompt.contains("Diff in units/example/src/lib.rs:10:\n-old\n+new"));
     }
 
     /// A task with a comment for each body, one an hour from 10:00.

@@ -1,2 +1,3 @@
 - No debugger can be started yet: `hgl-ai note send --kind debug` is refused at once. Find the cause from the log in the note and from the code.
-- If you cannot, send `hgl-ai note send --kind blocked --body-file -`. The body says what failed, what you expected and what you ruled out.
+- If the log alone is missing, give its ID with `hgl-ai note send --kind blocked --build BUILD --body-file -` or `hgl-ai note send --kind blocked --run RUN --body-file -`. Put what is missing on standard input. The command requests the log and returns it in this turn.
+- If you still cannot find the cause, send `hgl-ai note send --kind blocked --body-file -`. The body says what failed, what you expected and what you ruled out.

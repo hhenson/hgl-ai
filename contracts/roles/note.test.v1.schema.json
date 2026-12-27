@@ -4,6 +4,19 @@
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
+    "failure_logs": {
+      "type": "array",
+      "description": "Redacted excerpts from the producing unit's saved failed steps, in step order. The producer bounds their total text bytes.",
+      "items": {
+        "type": "object",
+        "required": ["step", "text"],
+        "properties": {
+          "step": {"type": "string"},
+          "text": {"type": "string", "minLength": 1}
+        },
+        "additionalProperties": false
+      }
+    },
     "build": {
       "description": "v2 `VerdictValue.id`. For automatic tests match `build` to the requested build ref and asked.event.build. For direct tests match `build` to asked.request.body.build and the run id to the run ref. Either path can select a custom build. The bridge also checks the artifacts named by that build's `for` before admission. Only the automatic custom build has a frozen asked.event.for.",
       "type": "string",

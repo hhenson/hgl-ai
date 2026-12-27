@@ -584,13 +584,13 @@ fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
     }
 }
 /// Send what is still to be said of a run that has ended.
-async fn announce(h: &dyn Hub, mut r: Value) -> Result<()> {
+async fn announce(h: &dyn Hub, mut r: Value, lane: Option<&Lane>) -> Result<()> {
     if r["starting"] == true && r["sent_start"] != true {
         publish::started(h, &r).await?;
         publish::mark(h, field(&r, "id")?, "sent_start").await?;
         r["sent_start"] = true.into();
     }
-    publish::settle(h, &r).await
+    publish::settle(h, &r, lane).await
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
@@ -1247,7 +1247,7 @@ impl Worker {
             }
         }
         let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
-        announce(h, r).await?;
+        announce(h, r, Some(&self.lane)).await?;
         if prune {
             let logs = self.lane.cfg.root.join("logs");
             if std::fs::write(logs.join(id).join("published"), b"").is_ok() {
@@ -1631,7 +1631,14 @@ mod tests {
             let mut summary: Summary = serde_json::from_value(ready.clone()).unwrap();
             if restart {
                 summary.status = BuildStatus::Fail;
-                summary.steps[0].status = StepStatus::Fail;
+                let step = &mut summary.steps[0];
+                step.status = StepStatus::Fail;
+                step.log = Some(format!("{}.log", step.name));
+                std::fs::write(
+                    logs.join(step.log.as_ref().unwrap()),
+                    "assertion failed: 41 is not 42\ntoken=fixture\n",
+                )
+                .unwrap();
             }
             summary.steps[0].artifacts = (1..=1000)
                 .flat_map(|n| {
@@ -1670,6 +1677,13 @@ mod tests {
                 let m = event.decode().unwrap();
                 if m.env.kind != "evt.tester.run" {
                     assert_eq!(m.body["status"], expected);
+                    if restart && m.env.kind == "note.test" {
+                        let text = m.body["failure_logs"][0]["text"].as_str().unwrap();
+                        assert!(text.contains("assertion failed: 41 is not 42"));
+                        assert!(!text.contains("fixture"));
+                    } else {
+                        assert!(m.body.get("failure_logs").is_none());
+                    }
                     sent.push(m.env.kind);
                 }
             }

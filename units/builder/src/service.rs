@@ -508,7 +508,7 @@ impl Worker {
         };
         match h.doc_create(&key(id), r.clone()).await {
             Ok(_) if r["status"] == "queued" => self.start_queued(h, id).await?,
-            Ok(_) => publish(h.as_ref(), &r).await?,
+            Ok(_) => publish(h.as_ref(), &r, Some(&self.lane)).await?,
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?;
                 if !same_build(&old.value, &r, &self.lane.cfg.host) {
@@ -517,7 +517,7 @@ impl Worker {
                 if old.value["status"] == "queued" {
                     self.start_queued(h, id).await?;
                 } else if old.value["status"] == "not-run" {
-                    publish(h.as_ref(), &old.value).await?;
+                    publish(h.as_ref(), &old.value, Some(&self.lane)).await?;
                 }
                 reply.repeated = true;
             }
@@ -671,7 +671,7 @@ impl Worker {
                 // The write took effect, and its answer was lost.
                 if !pending(&now.value) {
                     self.keep(h, &now.value).await;
-                    return publish(h, &now.value).await;
+                    return publish(h, &now.value, Some(&self.lane)).await;
                 }
             }
             self.finish(h, d.clone(), why).await
@@ -1464,7 +1464,7 @@ impl Worker {
             }
         } else {
             self.keep(h, &d.value).await;
-            publish(h, &d.value).await
+            publish(h, &d.value, Some(&self.lane)).await
         }
     }
     async fn finish(&self, h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
@@ -1489,7 +1489,7 @@ impl Worker {
         h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         // The row has ended now, whether or not its result can be published.
         self.keep(h, &d.value).await;
-        publish(h, &d.value).await
+        publish(h, &d.value, Some(&self.lane)).await
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let d = get(h, id).await?;
@@ -1735,7 +1735,7 @@ fn change(r: &Value) -> About {
     }
     about
 }
-async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
+async fn publish(h: &dyn Hub, r: &Value, lane: Option<&Lane>) -> Result<()> {
     if r["published"] == true {
         return Ok(());
     }
@@ -1797,9 +1797,19 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
     }
     h.publish(draft).await?;
     if judged(r)
-        && r["test"].is_null()
+        && (r["test"].is_null() || r["status"] == "fail")
         && let Some(seat) = seat
     {
+        if let Some(lane) = lane
+            && r["status"] == "fail"
+            && r["host"] == lane.cfg.host
+            && let Ok((dir, checkout)) = lane.log_location(id)
+        {
+            hgl_ai_kit::failure_log::attach(&mut body, |step| {
+                crate::log::saved_redacted_at(&dir, id, &lane.cfg.host, Some(step), None, &checkout)
+                    .ok()
+            });
+        }
         let note = Draft::new("note.build", body)
             .id(format!("build-{id}"))
             .about(about);
@@ -2001,12 +2011,17 @@ impl Worker {
             !step.is_some_and(|s| s.starts_with("artifacts/")),
             "request an artifact separately"
         );
-        let dir = match self.lane.log_dir(id) {
+        let (dir, checkout) = match self.lane.log_location(id) {
             Ok(dir) => dir,
             Err(_) if get(h, id).await?.value["gone"] == true => return gone(),
             Err(e) => return Err(e),
         };
-        let data = match crate::log::saved_redacted(&dir, id, &self.lane.cfg.host, step, bytes) {
+        let data = if bytes.is_some() {
+            crate::log::saved_redacted(&dir, id, &self.lane.cfg.host, step, bytes)
+        } else {
+            crate::log::saved_redacted_at(&dir, id, &self.lane.cfg.host, step, None, &checkout)
+        };
+        let data = match data {
             Ok(data) => data,
             Err(_) if !dir.exists() && task_issue(&leader.value).is_some() => return gone(),
             Err(e) => bail!("{e}"),

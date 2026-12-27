@@ -80,7 +80,10 @@ async fn after_a_restart_each_result_goes_to_the_exact_seat_that_asked() {
     ] {
         let away = Faulty::at(&h, call, point, Fault::Away, 1);
         let saved = h.doc_get(first).await.unwrap().unwrap().value;
-        assert!(publish(away.as_ref(), &saved).await.is_err(), "{point}");
+        assert!(
+            publish(away.as_ref(), &saved, None).await.is_err(),
+            "{point}"
+        );
         assert_eq!(memory.stored().len(), stored, "{point}");
     }
     for _ in 0..2 {
@@ -136,7 +139,7 @@ async fn a_worker_s_pass_or_unrun_build_gives_the_event_and_no_note() {
         let docs = accepted(&h, root.path(), &mut contracts).await;
         end(&h, &docs[0], fields).await;
         let saved = h.doc_get(&docs[0].name).await.unwrap().unwrap().value;
-        publish(h.as_ref(), &saved).await.unwrap();
+        publish(h.as_ref(), &saved, None).await.unwrap();
         let [event] = &memory.stored()[..] else {
             panic!("{:?}", memory.sent_calls());
         };
@@ -210,4 +213,50 @@ fn only_the_bridge_s_stamp_names_the_seat() {
     assert_eq!(check(&control), Ok(()));
     control["body"]["notify"] = "another".into();
     assert_eq!(check(&control), Err("foreign notification seat".into()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_ready_build_sends_the_formatting_diff_to_its_worker() {
+    let roots = Examples::new();
+    let mut contracts = Contracts::open(&roots.roots()).unwrap();
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let docs = accepted(&h, root.path(), &mut contracts).await;
+    let id = docs[0].value["id"].as_str().unwrap();
+    let worker = worker(root.path()).await;
+    let dir = root.path().join("logs").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let checkout = ["/", "home", "/fixture/checkout"].concat();
+    let mut step = crate::build::StepSummary::new("fmt", crate::build::StepStatus::Fail);
+    step.log = Some("fmt.log".into());
+    end(
+        &h,
+        &docs[0],
+        json!({"status":"fail","purpose":"ready","test":{"release":true},"steps":[step]}),
+    )
+    .await;
+    let saved = h.doc_get(&docs[0].name).await.unwrap().unwrap().value;
+    let local = serde_json::from_value(saved.clone()).unwrap();
+    crate::store::write_final(&dir, &local).unwrap();
+    std::fs::write(
+        dir.join("fmt.log"),
+        format!("Diff in {checkout}/units/example/src/lib.rs:10:\n-old\n+new\ntoken=fixture\n"),
+    )
+    .unwrap();
+    worker.lane.remember_log_at(id, &dir, &checkout).unwrap();
+
+    publish(h.as_ref(), &saved, Some(&worker.lane))
+        .await
+        .unwrap();
+
+    let sent = memory.stored();
+    let event = sent[0].decode().unwrap();
+    let note = sent[1].decode().unwrap();
+    assert!(event.body.get("failure_logs").is_none());
+    assert_eq!(note.env.kind, "note.build");
+    assert_eq!(note.body["failure_logs"][0]["step"], "fmt");
+    let text = note.body["failure_logs"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Diff in units/example/src/lib.rs:10:\n-old\n+new"));
+    assert!(!text.contains("fixture"));
+    assert!(contracts.check("note.build.v1", &note.to_json()).is_empty());
 }

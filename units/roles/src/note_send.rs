@@ -10,6 +10,7 @@ use crate::{
     utc_now_stamp,
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hgl_ai_kit::command::{self, Done, MAX_REQUEST_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +36,28 @@ pub struct Draft {
 impl Draft {
     pub fn text(&self) -> &str {
         &self.body
+    }
+
+    /// A worker that is blocked only on log access asks for the log itself.
+    pub(crate) fn log_request(&self) -> Result<Option<(&'static str, &str)>> {
+        if self.kind != "blocked" || (self.build.is_none() && self.run.is_none()) {
+            return Ok(None);
+        }
+        check_draft(self)?;
+        ensure!(
+            self.build.is_some() != self.run.is_some()
+                && self.to.is_none()
+                && self.times.is_none()
+                && self.ask.is_none(),
+            "name one build or run for a missing log"
+        );
+        let (kind, id) = match (&self.build, &self.run) {
+            (Some(id), _) => ("req.builder.log", id),
+            (_, Some(id)) => ("req.tester.log", id),
+            _ => unreachable!(),
+        };
+        ensure!(build_id(id), "invalid build or run ID");
+        Ok(Some((kind, id)))
     }
 
     /// Check a test writer's note, and give the ask that it names.
@@ -99,7 +122,22 @@ pub async fn send_in_turn(
 ) -> Result<Done> {
     let turn = TurnSend::detect(env, "note send")?;
     let draft = parse(args, input)?;
-    let sent = turn.submit("draft", &draft).await?;
+    let log = draft.log_request()?.is_some();
+    let operation = if log { "note_log" } else { "draft" };
+    let sent = turn.submit(operation, &draft).await?;
+    if log {
+        let (_, reply) = hgl_ai_kit::Reply::of(&sent).context("invalid log reply")?;
+        ensure!(
+            reply.state != hgl_ai_kit::State::Refused,
+            "{}",
+            reply.reason.unwrap_or_default()
+        );
+        let value = reply.value.unwrap_or_default();
+        let data = value["data"].as_str().context("the log is unavailable")?;
+        let bytes = STANDARD.decode(data)?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        return Ok(Done::new(value, text));
+    }
     // A debugger's report waits for no push.
     let text = if sent["note"]["env"]["kind"] == "note.report" && sent["deferred"] == true {
         "Report deferred to the round end: it goes to the seat that asked, after the push."
@@ -587,6 +625,28 @@ mod tests {
         );
         assert!(parse(&args, &mut body.as_slice()).is_err());
         assert!(parse(&args, &mut &[0xff][..]).is_err());
+    }
+
+    #[test]
+    fn only_a_blocked_report_naming_work_requests_its_log() {
+        for (flags, kind) in [
+            (
+                "--kind blocked --build 20261218-170500-9c2e41",
+                Some("req.builder.log"),
+            ),
+            (
+                "--kind blocked --run 20261218-170500-9c2e41",
+                Some("req.tester.log"),
+            ),
+            ("--kind blocked", None),
+        ] {
+            let args = format!("{flags} --body missing")
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            let draft = parse(&args, &mut std::io::empty()).unwrap();
+            assert_eq!(draft.log_request().unwrap().map(|(kind, _)| kind), kind);
+        }
     }
 
     #[test]

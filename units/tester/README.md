@@ -675,3 +675,8 @@ Set `HGL_AI_TEST_CAP` to an absolute path to the v3 cap command or its `hgl-ai`
 binary to exercise the real cap boundary, including takeover. Only `integration/hub.rs` uses live JetStream: it starts the
 program, stops it with a signal, rolls it with a test running, kills it, and runs
 two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).
+
+Failed test notes carry redacted step excerpts. Set
+`HGL_AI_FAILURE_LOG_BYTES` in the tester's service environment to change the
+total excerpt budget (24 KiB by default, or 0 to omit excerpts). The message
+size limit can reduce the available budget.

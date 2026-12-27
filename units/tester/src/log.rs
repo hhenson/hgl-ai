@@ -5,7 +5,7 @@ use anyhow::Context;
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
@@ -32,7 +32,7 @@ pub fn read(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, false).map_err(|e| e.why)
+    read_in(&dir, summary, step, bytes, false, &[]).map_err(|e| e.why)
 }
 
 /// Read a local excerpt for a shared transcript. The original files stay intact.
@@ -43,7 +43,7 @@ pub fn read_redacted(
     bytes: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let dir = open_dir(dir).map_err(|e| e.to_string())?;
-    read_in(&dir, summary, step, bytes, true).map_err(|e| e.why)
+    read_in(&dir, summary, step, bytes, true, &[]).map_err(|e| e.why)
 }
 
 /// Read a run under a trusted local root, without following symlinks in the run path.
@@ -67,6 +67,22 @@ pub fn saved_redacted(
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> anyhow::Result<Vec<u8>> {
+    saved_redacted_at(dir, id, host, step, bytes, &[])
+}
+
+pub(crate) fn saved_redacted_at(
+    dir: &Path,
+    id: &str,
+    host: &str,
+    step: Option<&str>,
+    bytes: Option<&str>,
+    scratch: &[PathBuf],
+) -> anyhow::Result<Vec<u8>> {
+    let mut workspaces = Vec::new();
+    if bytes.is_none() {
+        workspaces.push(dir.join("work/artifacts/pack"));
+        workspaces.extend(scratch.iter().map(|dir| dir.join("work/artifacts/pack")));
+    }
     let error = anyhow::Error::msg::<String>;
     let parent = dir.parent().context("no log parent")?;
     let root = open_dir(parent).map_err(|e| error(e.to_string()))?;
@@ -86,7 +102,7 @@ pub fn saved_redacted(
     if summary.id != id || summary.host != host {
         return Err(error("log unavailable".into()));
     }
-    read_in(&dir, &summary, step, bytes, true).map_err(|e| {
+    read_in(&dir, &summary, step, bytes, true, &workspaces).map_err(|e| {
         if let Some(missing) = step.and_then(|step| NoStep::of(&summary, step)) {
             return missing.into();
         }
@@ -173,7 +189,7 @@ fn read_saved(
         .ok()
         .flatten()
         .filter(|s| s.id == id && s.host == host)?;
-    Some(read_in(dir, &s, step, bytes, false).map_err(|e| e.why))
+    Some(read_in(dir, &s, step, bytes, false, &[]).map_err(|e| e.why))
 }
 
 fn read_in(
@@ -182,6 +198,7 @@ fn read_in(
     step: Option<&str>,
     bytes: Option<&str>,
     redact: bool,
+    workspaces: &[PathBuf],
 ) -> Result<Vec<u8>, Unread> {
     let step = match step {
         Some(s) => s,
@@ -266,7 +283,7 @@ fn read_in(
     let len = metadata.len();
     let range = byte_range(bytes, len)?;
     if redact {
-        return Ok(redacted_reader(f.take(len), range).map_err(|e| e.to_string())?);
+        return Ok(redacted_reader(f.take(len), range, workspaces).map_err(|e| e.to_string())?);
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -280,13 +297,25 @@ fn read_in(
 // Snapshot length bounds a live read. A private-key block can start far
 // before the requested bytes. Track it while streaming complete lines.
 // A line too large to inspect safely is masked, even across buffers.
-fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
-    let mut one = redacted_ranges(input, std::slice::from_ref(&range))?;
+fn redacted_reader(
+    input: impl Read,
+    range: Range<u64>,
+    workspaces: &[PathBuf],
+) -> io::Result<Vec<u8>> {
+    let mut one = redacted_ranges_at(input, std::slice::from_ref(&range), workspaces)?;
     Ok(one.swap_remove(0))
 }
 
 /// Several ranges of one input, in one pass. Each gives at most [`MAX`] bytes.
 pub(crate) fn redacted_ranges(input: impl Read, ranges: &[Range<u64>]) -> io::Result<Vec<Vec<u8>>> {
+    redacted_ranges_at(input, ranges, &[])
+}
+
+fn redacted_ranges_at(
+    input: impl Read,
+    ranges: &[Range<u64>],
+    workspaces: &[PathBuf],
+) -> io::Result<Vec<Vec<u8>>> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
     let mut outputs = vec![Vec::new(); ranges.len()];
@@ -345,6 +374,14 @@ pub(crate) fn redacted_ranges(input: impl Read, ranges: &[Range<u64>]) -> io::Re
                 if !private && line[stop - 1] == b'\n' {
                     output.push(b'\n');
                 }
+            } else if start == 0
+                && stop == n
+                && let Some(relative) = workspaces
+                    .iter()
+                    .filter_map(|root| root.to_str())
+                    .find_map(|root| hgl_ai_kit::failure_log::repository_line(text, root))
+            {
+                output.extend(redacted_excerpt(&relative, 0..relative.len()));
             } else {
                 output.extend(redacted_excerpt(text, start..stop));
             }

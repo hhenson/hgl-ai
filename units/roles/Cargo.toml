@@ -23,6 +23,7 @@ path = "src/main.rs"
 hgl-ai-kit = { path = "../../kit" }
 futures = "0.3"
 anyhow = "1"
+base64 = "0.22"
 libc = "0.2"
 regex = "1"
 rustix = { version = "1", features = ["fs", "process"] }
