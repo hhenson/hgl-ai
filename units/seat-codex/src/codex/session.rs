@@ -147,13 +147,26 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     saved
 }
 
-pub fn read_tag(dir: &Path) -> Option<Tag> {
-    let bytes = super::auth::read(&dir.join(TAG)).ok()?;
-    let tag: Tag = serde_json::from_slice(&bytes).ok()?;
-    (id_ok(&tag.id) && !tag.name.contains(['\r', '\n'])).then_some(tag)
+#[derive(Serialize, Deserialize)]
+struct StoredTag {
+    #[serde(flatten)]
+    tag: Tag,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    import_token: Option<String>,
 }
 
-fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
+fn read_stored_tag(dir: &Path) -> Option<StoredTag> {
+    let bytes = super::auth::read(&dir.join(TAG)).ok()?;
+    let stored: StoredTag = serde_json::from_slice(&bytes).ok()?;
+    let tag = &stored.tag;
+    (id_ok(&tag.id) && !tag.name.contains(['\r', '\n'])).then_some(stored)
+}
+
+pub fn read_tag(dir: &Path) -> Option<Tag> {
+    read_stored_tag(dir).map(|stored| stored.tag)
+}
+
+fn encode_tag(tag: &impl Serialize) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(tag)?;
     if bytes.len() as u64 > MAX_TAG {
         return Err(io::Error::new(
@@ -165,7 +178,16 @@ fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
 }
 
 pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
-    save(&dir.join(TAG), &encode_tag(tag)?)
+    let import_token = read_stored_tag(dir)
+        .filter(|stored| stored.tag.id == tag.id)
+        .and_then(|stored| stored.import_token);
+    save(
+        &dir.join(TAG),
+        &encode_tag(&StoredTag {
+            tag: tag.clone(),
+            import_token,
+        })?,
+    )
 }
 
 /// Open a directory for traversal without following links; Linux `O_PATH` needs only search
@@ -578,7 +600,7 @@ pub fn import(
     let staged_tag = mark.with_file_name(import_tag_key(&b.key()));
     recover_import(&mark, &pending, &staged_tag, &dir)
         .map_err(|e| Refusal::io("recovering the forgotten mark", e))?;
-    let changed = begin_mark_update(&mark, &pending, &staged_tag, &dir, &encoded, &tag)
+    let changed = begin_mark_update(&mark, &pending, &staged_tag, &dir, &tag)
         .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let installed = install_import(
         login,
@@ -608,7 +630,6 @@ fn begin_mark_update(
     pending: &Path,
     staged_tag: &Path,
     dir: &Path,
-    encoded: &[u8],
     tag: &Tag,
 ) -> io::Result<bool> {
     let Some(text) = read_mark(mark)? else {
@@ -627,11 +648,21 @@ fn begin_mark_update(
     if changed {
         let mut replacement = tempfile::NamedTempFile::new_in(mark.parent().unwrap())?;
         replacement.write_all(kept.as_bytes())?;
+        let prior_id = read_tag(dir)
+            .filter(|prior| {
+                text.lines()
+                    .any(|line| line == prior.name || line == prior.id)
+            })
+            .map(|prior| prior.id);
+        let token = uuid::Uuid::new_v4().to_string();
+        let encoded = encode_tag(&StoredTag {
+            tag: tag.clone(),
+            import_token: Some(token.clone()),
+        })?;
+        let guard = serde_json::to_vec(&(&tag.name, &tag.id, prior_id, token))?;
         private_dir(dir)?;
-        save(staged_tag, encoded)?;
+        save(staged_tag, &encoded)?;
         let setup = || {
-            let meta = staged_tag.symlink_metadata()?;
-            let guard = serde_json::to_vec(&(&tag.name, &tag.id, meta.dev(), meta.ino()))?;
             save(&dir.join(IMPORT_TAG), &guard)?;
             fs::hard_link(mark, pending)?;
             replacement.persist(mark)?;
@@ -670,18 +701,16 @@ fn check_staged_tag(dir: &Path, session: &str, tag: Option<&Tag>) -> Result<(), 
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Refusal::io("reading the pending import", e)),
     };
-    let (name, id, dev, ino): (String, String, u64, u64) =
+    let (name, id, prior_id, token): (String, String, Option<String>, String) =
         serde_json::from_slice(&bytes).map_err(|e| Refusal::io("reading the pending import", e))?;
     let matches = match tag {
-        Some(tag) => tag.id == id,
-        None => name == session || id == session,
+        Some(tag) => tag.id == id || prior_id.as_deref() == Some(tag.id.as_str()),
+        None => name == session || id == session || prior_id.as_deref() == Some(session),
     };
-    if matches
-        && !dir
-            .join(TAG)
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.dev() == dev && meta.ino() == ino)
-    {
+    let published = read_stored_tag(dir).is_some_and(|stored| {
+        stored.tag.id == id && stored.import_token.as_deref() == Some(token.as_str())
+    });
+    if matches && !published {
         return Err(Refusal::new("forgotten", "the session was forgotten"));
     }
     Ok(())
@@ -1868,8 +1897,13 @@ mod tests {
             ..tag.clone()
         };
         let staged = mark.with_file_name(import_tag_key(&b.key()));
-        let encoded = encode_tag(&incoming).unwrap();
-        assert!(begin_mark_update(&mark, &pending, &staged, &dir, &encoded, &incoming).unwrap());
+        assert!(begin_mark_update(&mark, &pending, &staged, &dir, &incoming).unwrap());
+        assert_eq!(
+            check_staged_tag(&dir, &tag.id, Some(&tag))
+                .unwrap_err()
+                .code,
+            Some("forgotten")
+        );
         assert_eq!(
             fs::read_to_string(&mark).unwrap(),
             format!("{}\nother\n", tag.id)
@@ -1925,6 +1959,31 @@ mod tests {
             resume(login, &b, &dir, &imported.id, "m").unwrap(),
             imported.id
         );
+    }
+
+    #[test]
+    fn a_published_import_remains_available_after_its_tag_is_rewritten() {
+        let root = tempfile::tempdir().unwrap();
+        let account = root.path().canonicalize().unwrap().join("logins/login");
+        let login = account.as_path();
+        let b = binding();
+        let mut tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
+        let dir = binding_dir(login, &b);
+        let mark = forgotten_mark(login, &b);
+        let pending = mark.with_file_name(pending_key(&b.key()));
+        let staged = mark.with_file_name(import_tag_key(&b.key()));
+        private_dir(mark.parent().unwrap()).unwrap();
+        fs::write(&mark, format!("{}\n{}\n", tag.name, tag.id)).unwrap();
+        assert!(begin_mark_update(&mark, &pending, &staged, &dir, &tag).unwrap());
+        fs::rename(staged, dir.join(TAG)).unwrap();
+
+        tag.runtime_version = Some("2".into());
+        write_tag(&dir, &tag).unwrap();
+        assert!(dir.join(IMPORT_TAG).exists());
+        assert!(pending.exists());
+        assert_eq!(resume(login, &b, &dir, &tag.id, "m").unwrap(), tag.id);
+        let out = root.path().join("export");
+        assert_eq!(export(login, &b, &tag.id, &out).unwrap().tag, tag);
     }
 
     /// Search-only (`0100`) `sessions` or `sessions/.forgotten` never turns a `forgotten`
