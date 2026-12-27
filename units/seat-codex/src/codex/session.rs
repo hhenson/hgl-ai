@@ -280,6 +280,19 @@ pub(super) fn open_regular(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// The text of a forgotten mark, never through a link or from anything but a regular file.
+/// `None`: there is no mark.
+fn read_mark(mark: &Path) -> io::Result<Option<String>> {
+    let mut file = match open_regular(mark) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
 /// Read the complete session header or fail closed, even when the tail is readable.
 pub(super) fn header(file: &mut fs::File, limit: u64) -> io::Result<Value> {
     use std::io::{BufRead as _, BufReader};
@@ -499,6 +512,9 @@ pub fn import(
     checked_dir(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
     check_dir(&login.join("sessions/.forgotten"))
         .map_err(|e| Refusal::io("the forgotten mark", e))?;
+    // A mark that cannot be cleared below refuses the import before it changes anything.
+    let mark = forgotten_mark(login, b);
+    read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))?;
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
 
     let mut day = dir.clone();
@@ -526,8 +542,7 @@ pub fn import(
     .map_err(|e| Refusal::io("writing the session", e))?;
     save(&dir.join(TAG), &encoded).map_err(|e| Refusal::io("writing the session's tag", e))?;
     // A new copy is not a forgotten one.
-    let mark = forgotten_mark(login, b);
-    if let Ok(text) = std::fs::read_to_string(&mark) {
+    if let Some(text) = read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))? {
         let kept: String = text
             .lines()
             .filter(|l| *l != tag.name && *l != tag.id)
@@ -1508,6 +1523,53 @@ mod tests {
         assert_eq!(err.code, None);
         let why = err.error;
         assert!(why.starts_with("the binding's directory:"), "{why}");
+    }
+
+    /// hgl-ai#6066: `import` reads the forgotten mark only from a regular file, and refuses
+    /// anything else before it changes the binding. A FIFO does not hold it up.
+    #[test]
+    fn import_refuses_a_substituted_forgotten_mark_and_keeps_the_other_records() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let mark = forgotten_mark(login, &b);
+        private_dir(mark.parent().unwrap()).unwrap();
+        let load = || import(login, &b, BUNDLE, Level::Full, "m", "1", "m");
+        let refused = |what: &str| {
+            let err = load().unwrap_err();
+            assert_eq!(err.code, None, "{what}");
+            let why = err.error;
+            assert!(why.starts_with("the forgotten mark:"), "{what}: {why}");
+            assert!(!binding_dir(login, &b).exists(), "{what}");
+        };
+
+        let other = login.join("other");
+        symlink(&other, &mark).unwrap();
+        refused("a link to nothing");
+        let name = b.session_name("m");
+        fs::write(&other, format!("{name}\n")).unwrap();
+        refused("a link to a file");
+        assert!(mark.is_symlink());
+        assert_eq!(fs::read_to_string(&other).unwrap(), format!("{name}\n"));
+        fs::remove_file(&mark).unwrap();
+
+        let fifo = CString::new(mark.to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        refused("a FIFO");
+        fs::remove_file(&mark).unwrap();
+
+        fs::create_dir(&mark).unwrap();
+        refused("a directory");
+        fs::remove_dir(&mark).unwrap();
+
+        // No mark: the import makes none.
+        let tag = load().unwrap();
+        assert!(!mark.exists());
+        // A regular one loses the lines of the imported session alone.
+        fs::write(&mark, format!("first\n{}\n{}\nlast\n", tag.name, tag.id)).unwrap();
+        assert_eq!(load().unwrap(), tag);
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "first\nlast\n");
     }
 
     /// Search-only (`0100`) `sessions` or `sessions/.forgotten` never turns a `forgotten`

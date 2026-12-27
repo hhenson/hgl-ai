@@ -288,6 +288,7 @@ fn a_checks_only_change_is_gated_against_another_units_files() {
             .env_clear()
             .env("PATH", path)
             .env("HOME", gate.bin.path())
+            .env("TMPDIR", gate.bin.path())
             .env("ROOT", &gate.root)
             .env("LOG", gate.bin.path().join("log"))
             .env("HGL_AI_BUILD_DIR", gate.bin.path())
