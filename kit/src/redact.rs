@@ -123,8 +123,8 @@ enum Step {
     Ends(usize),
     /// Text outside quotes.
     Word(usize),
-    /// A quote right after such text.
-    Stops(usize),
+    /// A quote right after such text, and where the word ends if the quote is outside it.
+    Stops { quote: usize, end: usize },
     /// The quote `open`, with its text looked at from the quote `after` on.
     Opens {
         open: usize,
@@ -230,14 +230,33 @@ impl Line {
         self.work.get() > self.most
     }
 
-    /// The first of [`Line::stops`] in a range.
-    fn stop(&self, range: Range<usize>) -> Option<usize> {
+    /// Skip escaped double quotes in a nested command. With n trailing one bits in
+    /// the slash count, the quote can open a fragment inside n JSON strings
+    /// (one slash inside plain quotes, three inside once-escaped quotes, etc.).
+    fn stop(&self, range: Range<usize>, around: impl Fn(Quote) -> bool) -> Option<usize> {
         self.read(1);
         let next = self.stops.partition_point(|stop| *stop < range.start);
-        self.stops
-            .get(next)
-            .copied()
-            .filter(|stop| *stop < range.end)
+        for &stop in &self.stops[next..] {
+            if stop >= range.end {
+                break;
+            }
+            let Some(i) = self.quote_at(stop) else {
+                return Some(stop);
+            };
+            self.read(1);
+            let quote = self.quotes[i].quote;
+            let depth = quote.slashes.trailing_ones();
+            if depth == 0
+                || around(quote)
+                || around(Quote {
+                    slashes: (1 << (depth - 1)) - 1,
+                    mark: b'"',
+                })
+            {
+                return Some(stop);
+            }
+        }
+        None
     }
 
     /// The quote whose backslashes start at `at`.
@@ -257,21 +276,21 @@ impl Line {
         (next.run == self.quotes[quote].run).then_some(quote + 1)
     }
 
-    /// A fragment may follow several escaped quotes, of either mark. A drop
-    /// from three backslashes to one still leaves an escaped quote.
+    /// The next drop in escape depth. Each drop can open a fragment, even
+    /// when its first character is another quote with fewer backslashes.
     fn after_escapes(&self, at: usize) -> Option<usize> {
-        let mut open = at;
+        let level = self.quotes[at].quote.slashes;
         let mut quote = at;
-        while self.quotes[open].quote.slashes > 0
+        while level > 0
             && let Some(next) = self.joined(quote)
         {
             self.read(1);
-            if self.quotes[next].quote.slashes < self.quotes[open].quote.slashes {
-                open = next;
+            if self.quotes[next].quote.slashes < level {
+                return Some(next);
             }
             quote = next;
         }
-        (open != at).then_some(open)
+        None
     }
 
     /// The quote after `after` that closes the text in the quote `open`, and whether only a
@@ -400,22 +419,30 @@ impl Line {
         if escapes || !value_ends(s, token.text()) {
             return opens(at, Unclosed::Apostrophe);
         }
-        match self.after_escapes(at) {
-            Some(open) if !value_ends(s, self.quotes[open].text()) => {
-                opens(open, Unclosed::Apostrophe)
-            }
-            _ => Step::Ends(token.at),
-        }
+        Step::Ends(token.at)
     }
 
     /// The quotes at `at`, right after a word, that open a fragment of the word whatever its
     /// text starts with, as in `hunter" two"`: one that is not `around` the field and is
     /// closed by another than those, or one of another kind right after an escaped quote.
-    fn suffixes(&self, s: &str, at: usize, around: impl Fn(Quote) -> bool) -> [Option<Step>; 2] {
+    fn suffixes(
+        &self,
+        s: &str,
+        at: usize,
+        digest: bool,
+        around: impl Fn(Quote) -> bool,
+    ) -> impl Iterator<Item = Step> {
         let kind = |quote: usize| self.quotes[quote].quote;
-        let opens = |open: usize| {
+        let opens = move |open: usize| {
+            if open != at && !value_ends(s, self.quotes[open].text()) {
+                return Some(Step::Opens {
+                    open,
+                    after: open,
+                    unclosed: Unclosed::Apostrophe,
+                });
+            }
             let quote = kind(open);
-            if around(quote) {
+            if digest || around(quote) {
                 return None;
             }
             let (mut close, shell) = self.closed(open, quote, self.is_literal(s, open))?;
@@ -429,7 +456,9 @@ impl Line {
                 unclosed: Unclosed::Outside,
             })
         };
-        [opens(at), self.after_escapes(at).and_then(opens)]
+        std::iter::successors(Some(at), |&i| self.after_escapes(i))
+            .take_while(|_| !self.is_spent())
+            .filter_map(opens)
     }
 
     /// Whether a `Digest` parameter's value follows `text`: `=`, then only horizontal white space.
@@ -560,7 +589,7 @@ impl Line {
                     }
                     steps.push((step, true));
                 }
-                Step::Ends(_) | Step::Word(_) | Step::Stops(_) | Step::Nested { .. } => {}
+                Step::Ends(_) | Step::Word(_) | Step::Stops { .. } | Step::Nested { .. } => {}
             }
         }
         ends.extend(passed.into_iter().map(|step| (step, (end, context))));
@@ -924,7 +953,10 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                             }
                             // After the fragment, and as after a word.
                             steps.push(line.next(s, next, Some(open), around));
-                            steps.push(Step::Stops(next));
+                            steps.push(Step::Stops {
+                                quote: next,
+                                end: line.quotes[next].at,
+                            });
                         }
                         None => steps.push(on(line.quotes[close].text())),
                     },
@@ -933,7 +965,7 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                         let text = line.quotes[open].text();
                         let close = line.closed(open, quote, false).map(|(i, _)| i);
                         let until = close.map_or(line.end, |i| line.quotes[i].at);
-                        if !quoted && let Some(stop) = line.stop(text..until) {
+                        if !quoted && let Some(stop) = line.stop(text..until, around) {
                             // A double quote either closes the log text or opens another
                             // fragment of this assignment in the nested command.
                             if let Some(i) = line.quote_at(stop)
@@ -968,14 +1000,13 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                             Step::Nested { open, quoted }
                         });
                     }
-                    Step::Stops(quote) => {
-                        let next = line.next(s, quote, None, around);
-                        steps.push(next);
-                        if let (Step::Ends(_), false) = (next, digest) {
-                            let more = line.suffixes(s, quote, around);
-                            steps.extend(more.into_iter().flatten());
+                    Step::Stops { quote, end } => match line.next(s, quote, None, around) {
+                        Step::Ends(_) => {
+                            steps.push(Step::Ends(end));
+                            steps.extend(line.suffixes(s, quote, digest, around));
                         }
-                    }
+                        next => steps.push(next),
+                    },
                     Step::Word(at) => {
                         if !plain.contains(&at) {
                             let stop = |c: char| c.is_whitespace() || ",;\"'".contains(c);
@@ -988,21 +1019,21 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                             word_end = at + s[at..stop].trim_end_matches([')', ']', '}']).len();
                         }
                         let stop = plain.end;
-                        let ended = Step::Ends(if word_end > at { word_end } else { stop });
+                        let end = if word_end > at { word_end } else { stop };
                         match line.quote_at(stop) {
-                            Some(quote)
-                                if line.next(s, quote, None, around) != Step::Ends(stop) =>
-                            {
-                                steps.push(Step::Stops(quote));
-                            }
                             Some(quote) => {
-                                steps.push(ended);
-                                if !digest {
-                                    let more = line.suffixes(s, quote, around);
-                                    steps.extend(more.into_iter().flatten());
+                                // Unquoted text can join a double-quoted fragment to a
+                                // nested single-quoted one. A word inside single quotes
+                                // instead meets the closing sequence of its own fragment.
+                                if second
+                                    && s[..at].ends_with('"')
+                                    && let Some(step) = line.nested(quote)
+                                {
+                                    steps.push(step);
                                 }
+                                steps.push(Step::Stops { quote, end })
                             }
-                            None => steps.push(ended),
+                            None => steps.push(Step::Ends(end)),
                         }
                     }
                 }
