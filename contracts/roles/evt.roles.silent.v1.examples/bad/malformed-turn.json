@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "silent-bad-turn-1",
+    "kind": "evt.roles.silent",
+    "v": 1,
+    "time": "20261226T052600Z",
+    "sender": "bridge.host-a",
+    "seat": "controller",
+    "role": "controller"
+  },
+  "body": {
+    "turn": "bad-turn",
+    "host": "host-a",
+    "seat": {
+      "kind": "control",
+      "name": "controller"
+    },
+    "alert": 1,
+    "silent_minutes": 15,
+    "processes": [
+      {
+        "name": "git",
+        "pid": 4215,
+        "ppid": 4200,
+        "start": 987654321,
+        "killable": true
+      }
+    ]
+  }
+}

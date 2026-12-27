@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "kill-child-worker-1",
+    "kind": "req.bridge.override",
+    "v": 4,
+    "time": "20261226T054100Z",
+    "sender": "operator",
+    "host": "host-a",
+    "until": "20261226T054600Z",
+    "reply": "_INBOX.operator.kill-child-worker-1"
+  },
+  "body": {
+    "way": "kill-child",
+    "item": {
+      "host": "host-a",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261226T051100Z-host-a-impl-demo-12-1-1",
+      "pid": 5215,
+      "start": 123456890
+    },
+    "reason": "ssh process stalled waiting on unreachable peer",
+    "thread": "q-1a2b3c4d"
+  }
+}

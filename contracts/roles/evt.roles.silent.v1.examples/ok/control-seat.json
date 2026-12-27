@@ -1,0 +1,50 @@
+{
+  "env": {
+    "id": "silent-20261226T051100Z-host-a-controller-1-1-1",
+    "kind": "evt.roles.silent",
+    "v": 1,
+    "time": "20261226T052600Z",
+    "sender": "bridge.host-a",
+    "seat": "controller",
+    "role": "controller"
+  },
+  "body": {
+    "turn": "20261226T051100Z-host-a-controller-1-1",
+    "host": "host-a",
+    "seat": {
+      "kind": "control",
+      "name": "controller"
+    },
+    "alert": 1,
+    "silent_minutes": 15,
+    "last_event_at": "20261226T051100Z",
+    "processes": [
+      {
+        "name": "hgl-ai-cap",
+        "pid": 4100,
+        "ppid": 4000,
+        "killable": false
+      },
+      {
+        "name": "seat-claude",
+        "pid": 4150,
+        "ppid": 4100,
+        "killable": false
+      },
+      {
+        "name": "claude",
+        "pid": 4200,
+        "ppid": 4150,
+        "start": 987650000,
+        "killable": false
+      },
+      {
+        "name": "git",
+        "pid": 4215,
+        "ppid": 4200,
+        "start": 987654321,
+        "killable": true
+      }
+    ]
+  }
+}

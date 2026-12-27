@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "silent-20261226T051100Z-host-a-controller-1-1-1",
+    "kind": "evt.roles.silent",
+    "v": 1,
+    "time": "20261226T052600Z",
+    "sender": "bridge.host-a",
+    "seat": "controller",
+    "role": "controller"
+  },
+  "body": {
+    "turn": "20261226T051100Z-host-a-controller-1-1",
+    "host": "host-a",
+    "seat": {
+      "kind": "control",
+      "name": "controller"
+    },
+    "alert": 1,
+    "silent_minutes": 15,
+    "processes": []
+  }
+}

@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.roles.silent: a turn of any v3 role has had no agent event for `silent_minutes` (default 15, from doc.rules.v2 `stall_limits.silent_turn_minutes`) and continues (hgl-ai#5886, v2 #5709). Level: the task's. Formed by roles on `cmd.roles.turn` `control.out` and published by the host's bridge under `evt.roles.silent`, stamped with `seat` or `seat_parts`, `role` and (for workers) `account` and `model`. Observational only: never stops or signals the turn or any child process. One alert per uninterrupted quiet period; a live reload of `silent_turn_minutes` shifts the deadline relative to the last agent event without manufacturing another event, and a subsequent agent event rearms the observer. The envelope id (`silent-<turn>-<alert>` or `silent-<id>`) is reused on retry and advances with `alert` for a new quiet period. `processes` reports only executable basenames and process identifiers from the live turn tree, never argv; only verified live descendants strictly below the agent carry `killable: true` and the `start` token needed for `override.bridge` `kill-child`.",
+  "type": "object",
+  "required": [
+    "turn",
+    "host",
+    "seat",
+    "alert",
+    "silent_minutes",
+    "processes"
+  ],
+  "properties": {
+    "turn": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+      "description": "The active turn id (v2 turns::check_id)."
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host running the turn (v2 check_host), matching the publishing bridge's identity."
+    },
+    "seat": {
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "description": "The seat running the turn, by its parts (control, worker or topic)."
+    },
+    "alert": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "1-based quiet-period alert counter for this turn; distinguishes new quiet periods after intervening agent activity."
+    },
+    "silent_minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295,
+      "description": "The configured silence threshold in minutes (doc.rules.v2 `stall_limits.silent_turn_minutes`, default 15) that elapsed without an agent event."
+    },
+    "last_event_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "UTC stamp (YYYYMMDDTHHMMSSZ) of the last observed agent event, or turn start if none occurred yet. For a person to read; orders nothing."
+    },
+    "processes": {
+      "type": "array",
+      "description": "Live processes observed in the turn's process tree. Never includes command arguments (`argv`). Empty only when the live process tree could not be inspected (`unavailable` explains why).",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "pid",
+          "ppid",
+          "killable"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f/\\\\]+$",
+            "description": "Executable basename only (single line, no path separators or argv); `unknown` when unreadable."
+          },
+          "pid": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 2147483647,
+            "description": "Live OS PID (> 1, <= i32::MAX)."
+          },
+          "ppid": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647,
+            "description": "Live parent OS PID."
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615,
+            "description": "OS process start token (`Process::start_token()`), binding the PID to this process instance. Required whenever `killable` is true."
+          },
+          "killable": {
+            "type": "boolean",
+            "description": "True only for a verified live non-zombie descendant strictly below the agent process; false for cap, the seat adaptor and the agent itself."
+          }
+        },
+        "oneOf": [
+          {
+            "description": "A verified killable descendant below the agent must carry its `start` token.",
+            "properties": {
+              "killable": {
+                "const": true
+              }
+            },
+            "required": [
+              "start"
+            ]
+          },
+          {
+            "description": "A non-killable process (cap, seat adaptor, agent, or unverified process): `start` is optional.",
+            "properties": {
+              "killable": {
+                "const": false
+              }
+            }
+          }
+        ]
+      }
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True if the live process list was capped to stay bounded."
+    },
+    "unavailable": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Present when the live process tree could not be inspected (for example, the turn launcher changed or exited during inspection)."
+    }
+  },
+  "oneOf": [
+    {
+      "description": "Process inspection succeeded: at least one process is listed and `unavailable` is absent.",
+      "properties": {
+        "processes": {
+          "oneOf": [
+            {
+              "const": []
+            },
+            {
+              "type": "array"
+            }
+          ]
+        },
+        "unavailable": {
+          "enum": []
+        }
+      }
+    },
+    {
+      "description": "Process inspection was unavailable: `processes` is empty and `unavailable` explains why.",
+      "properties": {
+        "processes": {
+          "const": []
+        }
+      },
+      "required": [
+        "unavailable"
+      ]
+    }
+  ]
+}

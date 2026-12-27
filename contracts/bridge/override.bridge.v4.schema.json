@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.bridge v4 (hgl-ai#5886): the ways of `req.bridge.override`, retaining all eight ways and bounds of `override.bridge.v3` and adding `kill-child` to end one verified live descendant process of an active turn with a recorded reason while the turn continues (v2 #5709). Only the operator's hub identity may send `req.bridge.override` (contracts/common/hub.toml). The reply is `reply.v1` and the record is `evt.bridge.override` (`override-record.v1`). `override.bridge.v1`, `v2` and `v3` stay while a unit.toml or schema names them.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "enum": [
+        "deliver",
+        "ready",
+        "drop",
+        "move",
+        "tree-remove",
+        "tree-set-branch",
+        "turns",
+        "seat-renew",
+        "kill-child"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/0"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/1"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/2"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/3"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/4"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/5"
+    },
+    {
+      "$ref": "./override.bridge.v2.schema.json#/oneOf/6"
+    },
+    {
+      "$ref": "./override.bridge.v3.schema.json#/oneOf/7"
+    },
+    {
+      "description": "kill-child (bypass a control, hgl-ai#5886, v2 #5709): `hgl-ai bridge override kill-child SEAT --host HOST --turn TURN --pid PID --start START --reason TEXT [--thread ID] [--id ID]`. Authorized operator request (`req.bridge.override`, sender `operator` only) to end one verified live descendant process strictly below the active turn's agent process while the turn continues. The bridge claims and records the request and reason (`doc.bridge.override-claim.<id>`) before forwarding `kill_child` to the running `roles turn` on `control.in` (cmd.roles.turn.v4); a failed record leaves the child unsignalled and the request retryable. Refused before signalling if `host` is not the answering bridge's host, no matching active turn with `turn` is running for `seat`, the target `(pid, start)` was already signalled earlier in this turn under another request id, or two-pass live ancestry inspection through open process handles (`pidfd` on Linux, audit token on macOS) cannot prove `(pid, start)` is a live non-zombie descendant strictly below the agent (excluding cap, the seat adaptor and the agent itself, and rejecting recycled PIDs or another turn). When verified, sends `SIGKILL` to that single process handle only, never a process group. Replaying the same request id returns the recorded outcome without signalling again. Outcome is reported in `reply.v1` (`state: \"done\"` with `value` `{turn, pid, start, outcome: \"signalled\", signal: \"SIGKILL\", name?}`, or `state: \"refused\"` with `reason`) and recorded in `evt.bridge.override` (`override-record.v1`, with `after` on `done` or `refusal` on `refused`). Reader check: `reason` must contain no credentials (redacted equal to original) and `env.host`, when set, must equal `item.host`.",
+      "properties": {
+        "way": {
+          "const": "kill-child"
+        },
+        "value": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\\x00-\\x1f\\x7f-\\x9f][^\\x00-\\x1f\\x7f-\\x9f]*$",
+          "description": "Single-line non-blank operator reason without control characters (at most 512 characters, matching v2 SOFT_LIMIT_REASON_MAX)."
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "host",
+            "seat",
+            "turn",
+            "pid",
+            "start"
+          ],
+          "properties": {
+            "host": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+              "description": "The host whose bridge runs the active turn (v2 check_host)."
+            },
+            "seat": {
+              "$ref": "./seat-parts.v1.schema.json",
+              "description": "The seat running the active turn, by its parts (control, worker or topic)."
+            },
+            "turn": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+              "description": "The exact active turn id (v2 turns::check_id), binding the target to one turn."
+            },
+            "pid": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 2147483647,
+              "description": "Target descendant OS PID (must be > 1 and <= i32::MAX)."
+            },
+            "start": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615,
+              "description": "Target OS process start token (`Process::start_token()`: Linux starttime ticks or macOS unique id), preventing action on a recycled PID."
+            },
+            "id": {
+              "enum": [],
+              "description": "Absent: target is bound by host, seat, turn, pid and start."
+            },
+            "repo": {
+              "enum": [],
+              "description": "Absent."
+            },
+            "pr": {
+              "enum": [],
+              "description": "Absent."
+            },
+            "head": {
+              "enum": [],
+              "description": "Absent."
+            },
+            "at": {
+              "enum": [],
+              "description": "Absent."
+            }
+          }
+        }
+      }
+    }
+  ]
+}
