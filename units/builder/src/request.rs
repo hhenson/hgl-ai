@@ -76,7 +76,22 @@ pub fn check(m: &Message) -> Result<()> {
             "only role builds notify a seat"
         );
     }
+    if b["purpose"] == "iterate" && !debugger(&env.sender, env.role.as_deref()) {
+        named_steps(b)?;
+    }
     match b["purpose"].as_str() {
+        Some("iterate") if env.sender == "operator" => {
+            ensure!(
+                env.from_seat().is_none()
+                    && b["notify"].is_null()
+                    && b["tree"].is_null()
+                    && b["test"].is_null()
+                    && b["worktree_trigger"] == "manual"
+                    && about
+                        .is_none_or(|a| same_repo && same_head && a.issue == b["issue"].as_u64()),
+                "operator iterate requires manual --steps on one pushed change without a seat or test handoff"
+            );
+        }
         Some("gate") => ensure!(
             env.sender == "lander"
                 && same_repo
@@ -147,6 +162,27 @@ pub fn check(m: &Message) -> Result<()> {
     ensure!(
         hub::is_repo(b["repo"].as_str().unwrap_or_default()),
         "invalid repository"
+    );
+    Ok(())
+}
+
+/// Only the bridge stamp identifies the debugger's existing roles run-build.
+pub(crate) fn debugger(sender: &str, role: Option<&str>) -> bool {
+    sender.starts_with("bridge.") && role == Some("debugger")
+}
+
+pub(crate) fn named_steps(b: &Value) -> Result<()> {
+    let named = |v: &Value| {
+        v.as_array().is_some_and(|steps| {
+            !steps.is_empty()
+                && steps
+                    .iter()
+                    .all(|s| s.as_str().is_some_and(|s| !s.is_empty()))
+        })
+    };
+    ensure!(
+        named(&b["steps"]) || named(&b["test"]["steps"]),
+        "Name at least one test, e.g. --steps parser,unit"
     );
     Ok(())
 }

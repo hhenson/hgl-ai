@@ -1,5 +1,5 @@
-//! BUILD-26. Equality is of the inputs and the selected build plan. The
-//! request, seat and purpose are attributes of an answer, never of its work.
+//! BUILD-26. Equality is of the inputs and the selected build plan.
+//! TEST work stays separate even when only the tester's selection differs.
 use crate::build::{ReuseKind, Reused, Summary};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -49,7 +49,8 @@ impl Identity {
             .collect();
         let text = json!({
             "skipped":skipped,
-            "v":3,"repo":body["repo"],"unit":body["unit"],"inputs":inputs,
+            "v":4,"iterate":body["purpose"] == "iterate",
+            "repo":body["repo"],"unit":body["unit"],"inputs":inputs,
             "recipe":recipe,"steps":body["steps"],"without":without,"packed":packed,
             "keep_going":body["keep_going"].as_bool().unwrap_or(false),
             "for":body["for"],"host":lane.label,"platform":lane.platform,"arch":lane.arch,
