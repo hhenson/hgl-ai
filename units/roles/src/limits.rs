@@ -79,6 +79,13 @@ pub const RELAY_ANSWER: Wait = Wait {
     least: 61,
     most: 600,
 };
+/// The longest a toolchain probe or a single Rust source formatting attempt may take.
+pub const FORMAT_ANSWER: Wait = Wait {
+    name: "format_answer",
+    default: 10,
+    least: 1,
+    most: 60,
+};
 /// For another git process in the checkout to end, before the commit of a round end is
 /// given up (hgl-ai#4242). 0 tries once.
 pub const CHECKOUT_GIT: Wait = Wait {
@@ -101,7 +108,7 @@ pub const RECORD_ANSWER: Wait = Wait {
     least: 5,
     most: 600,
 };
-const ALL: [&Wait; 10] = [
+const ALL: [&Wait; 11] = [
     &RUN_GRACE,
     &RUN_KILL_WAIT,
     &FORGE_ANSWER,
@@ -109,6 +116,7 @@ const ALL: [&Wait; 10] = [
     &CHILD_KILL_WAIT,
     &BRIDGE_ANSWER,
     &RELAY_ANSWER,
+    &FORMAT_ANSWER,
     &CHECKOUT_GIT,
     &CHECKOUT_GIT_RETRY,
     &RECORD_ANSWER,
@@ -601,7 +609,12 @@ mod tests {
         assert_eq!(grace(&Limits::read(&env)), 15);
         std::fs::write(&file, "[bridge]\n").unwrap();
         assert_eq!(grace(&Limits::read(&env)), 15);
-        std::fs::write(&file, "[roles]\nrun_grace = \"2m\"\n").unwrap();
+        std::fs::write(
+            &file,
+            "[roles]\nrun_grace = \"2m\"\nformat_answer = \"7s\"\n",
+        )
+        .unwrap();
+        assert_eq!(Limits::read(&env).get(&FORMAT_ANSWER).as_secs(), 7);
         let shown = "[roles] run_grace is 120s";
         assert_eq!(Limits::read(&env).shown(&RUN_GRACE), shown);
         for bad in [

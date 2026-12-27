@@ -219,6 +219,7 @@ pub struct Run {
     cap_spawned: bool,
     adaptor_output: bool,
     pub launched: bool,
+    pub prompt_delivered: bool,
     pub result: Value,
     pub capture: Option<crate::record::Capture>,
     pub usage: Value,
@@ -722,6 +723,7 @@ pub async fn launch(
     if let (true, Some(before)) = (unread, marked.get()) {
         handler.trees.mark_merge(dir, before)?;
     }
+    run.prompt_delivered = written.is_ok() && run.launched && !unread;
     let code = ended?;
     // A model can give a result and then exit unsuccessfully.
     if run.result["result_ok"] == true {
