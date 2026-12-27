@@ -96,10 +96,19 @@ pub fn project_name(cwd: &Path) -> String {
 /// The binding's directory, made ready for a run: private, and with a copy of
 /// the login's saved credentials.
 pub fn prepare(login: &Path, b: &Binding) -> std::io::Result<PathBuf> {
+    prepare_by(login, b, || renewal::give(login))
+}
+
+/// [`prepare`], with `give` for the copy: who holds the login's lock cannot take it again.
+fn prepare_by(
+    login: &Path,
+    b: &Binding,
+    give: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
     let dir = binding_dir(login, b);
     private_dir(&dir)?;
     if std::fs::symlink_metadata(dir.join(auth::FILE)).is_err() {
-        renewal::give(login)?;
+        give()?;
     }
     Ok(dir)
 }
@@ -402,11 +411,14 @@ pub fn import(
         }
     };
     let encoded_tag = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
+    // Held to the end, as the `forget` command does: no other command writes the mark between
+    // its clearing and its putting back.
+    let held = renewal::Held::lock(login).map_err(|e| Refusal::io("the login's lock", e))?;
     // A new copy is not a forgotten one. This comes first: a mark that cannot be cleared
     // refuses the import with no session changed.
     let mark = forgotten_mark(login, b);
     let old = clear_mark(&mark, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
-    let done = install(login, b, &tag, &text, &encoded_tag);
+    let done = install(login, &held, b, &tag, &text, &encoded_tag);
     if let Some(old) = old {
         if done.is_ok() {
             let _ = std::fs::remove_file(&old);
@@ -440,15 +452,18 @@ fn clear_mark(mark: &Path, tag: &Tag) -> std::io::Result<Option<PathBuf>> {
     Ok(Some(old))
 }
 
-/// Write an imported session and its tag into the binding's directory.
+/// Write an imported session and its tag into the binding's directory, under the login's
+/// lock.
 fn install(
     login: &Path,
+    held: &renewal::Held,
     b: &Binding,
     tag: &Tag,
     text: &str,
     encoded_tag: &[u8],
 ) -> Result<(), Refusal> {
-    let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
+    let dir = prepare_by(login, b, || held.give().map(drop))
+        .map_err(|e| Refusal::io("the binding's directory", e))?;
     // One copy of a session in a binding: an older one, in any project, is replaced.
     for old in copies(&dir, &tag.id) {
         std::fs::remove_file(&old).map_err(|e| Refusal::io("the older copy", e))?;
@@ -578,7 +593,8 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> std::io::Resu
 
 /// Remove the binding's copy: its directory, and nothing of another binding. The names
 /// it held are noted, so that a forgotten session is not continued, and its transcripts
-/// are kept until [`expire`] deletes them. `false`: there was nothing to forget.
+/// are kept until [`expire`] deletes them. `false`: there was nothing to forget. The caller
+/// holds the login's lock ([`renewal::settle`]), as an [`import`] does.
 pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<bool> {
     let dir = binding_dir(login, b);
     if std::fs::symlink_metadata(&dir).is_err() {

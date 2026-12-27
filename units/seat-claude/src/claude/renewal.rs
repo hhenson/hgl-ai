@@ -379,7 +379,7 @@ impl<'a> Held<'a> {
     /// Give the login's file to every binding, apart from those that still offer one of
     /// their own. `true`: a CLI wrote a new one in between. A binding that cannot be
     /// written is left for the next time.
-    fn give(&self) -> io::Result<bool> {
+    pub(super) fn give(&self) -> io::Result<bool> {
         let Some(own) = self.own().filter(SignIn::present) else {
             return Ok(false);
         };
