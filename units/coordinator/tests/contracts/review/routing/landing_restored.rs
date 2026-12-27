@@ -3,13 +3,13 @@
 use super::*;
 use hgl_ai_kit::Clock;
 
-fn remake(p: &Player) {
+pub(crate) fn remake(p: &Player) {
     p.clock.advance(chrono::Duration::seconds(1));
     p.hub.remake_stream("EVT");
 }
 
 /// What a set-aside keeps of this message: its place and when the hub took it.
-fn kept(p: &Player, mut m: Message) -> Message {
+pub(crate) fn kept(p: &Player, mut m: Message) -> Message {
     m.place = m.place.with_accepted_at(p.clock.now());
     m
 }
@@ -39,11 +39,28 @@ enum Old {
 const OLD: [Old; 4] = [Old::Restored, Old::Undated, Old::Saved, Old::Unmarked];
 
 /// Leave the coordinator's rows as an earlier version saved them.
-async fn unmark(ctx: &Ctx) {
+pub(crate) async fn unmark(ctx: &Ctx) {
+    const ADDED: [&str; 15] = [
+        "states_in",
+        "files_in",
+        "followed_from_in",
+        "told_findings",
+        "stated_in",
+        "main_in",
+        "origin",
+        "origins",
+        "asked_in",
+        "repeated_in",
+        "finding_places",
+        "ready_origin",
+        "visit_origin",
+        "trigger_origin",
+        "objected",
+    ];
     fn strip(v: &mut Value) {
         match v {
             Value::Object(o) => {
-                for key in ["origin", "origins"] {
+                for key in ADDED {
                     o.remove(key);
                 }
                 o.values_mut().for_each(strip);
@@ -52,7 +69,11 @@ async fn unmark(ctx: &Ctx) {
             _ => (),
         }
     }
-    for key in ["doc.coordinator.pool", "doc.coordinator.pull.demo.40"] {
+    for key in [
+        "doc.coordinator.pool",
+        "doc.coordinator.pull.demo.40",
+        "doc.coordinator.pull.demo.41",
+    ] {
         if let Some(mut doc) = ctx.hub.doc_get(key).await.unwrap() {
             strip(&mut doc.value);
             let saved = ctx.hub.doc_update(key, doc.value, doc.revision).await;
@@ -811,4 +832,272 @@ async fn only_the_same_review_under_an_old_id_dates_the_unmarked_one() {
             keeps_contracts(&mut p, &unit);
         }
     }
+}
+
+/// Another head, and a push that returns to HEAD at 53 of today's EVT.
+async fn returns(ctx: &Ctx) {
+    let mut push = pr(53, "synchronized-with-files", HEAD, Some(12));
+    push.body["whole"] = json!(true);
+    push.body["push"] = json!(53);
+    for m in [
+        pr(50, "read", NEXT, Some(12)),
+        push,
+        pr(54, "read", HEAD, Some(12)),
+        pr(55, "unlabelled", HEAD, None),
+        ready(56, HEAD, Some(40)),
+    ] {
+        give(ctx, &m).await;
+    }
+}
+
+#[tokio::test]
+async fn nothing_of_an_earlier_evt_counts_in_a_visit_of_todays() {
+    // A review, or a failed gate, above the place where the visit starts.
+    for (reviewed, failed) in [(41, true), (81, false), (81, true)] {
+        for marked in [true, false] {
+            let case = format!("{reviewed} {failed} {marked}");
+            let (mut p, unit, ctx, _a) = queued_at(|_| (), reviewed).await;
+            // The forge said more of the head, above that place and at it.
+            for seq in [53, 88] {
+                let mut m = pr(seq, "read", HEAD, Some(12));
+                m.env.id = format!("old-{seq}");
+                give(&ctx, &m).await;
+            }
+            let refused = |seq| re(&p, refusal(seq, "checks_failed", "BLOCKED", false));
+            let restored = kept(&p, refused(91));
+            if failed {
+                give(&ctx, &refused(90)).await;
+            }
+            let backs = usize::from(failed);
+            assert_eq!(all(&p, "note.sendback").len(), backs, "{case}");
+            if !marked {
+                unmark(&ctx).await;
+            }
+            remake(&p);
+            queue(&p, None).await;
+            returns(&ctx).await;
+            // The head is reviewed anew, and its old fault goes back to nobody.
+            assert_eq!(all(&p, "note.sendback").len(), backs, "{case}");
+            assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{case}");
+            give(&ctx, &receipt(&asks(&p)[1], 58, NEON, "clean")).await;
+            assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{case}");
+            // Nor does an old answer that comes only now end the new ask.
+            give(&ctx, &restored).await;
+            assert_eq!(land(&ctx).await["state"], "Queued", "{case}");
+            assert_eq!(all(&p, "note.sendback").len(), backs, "{case}");
+            assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{case}");
+            // The new ask's own answer does.
+            give(&ctx, &re(&p, refused(60))).await;
+            assert_eq!(all(&p, "note.sendback").len(), backs + 1, "{case}");
+            keeps_contracts(&mut p, &unit);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_review_of_todays_evt_renews_an_ask_that_an_older_answer_ended() {
+    for marked in [true, false] {
+        let (mut p, unit, ctx, _a) = queued(carries).await;
+        give(&ctx, &status(79, LATER)).await;
+        let mut no = re(&p, refusal(80, "review", "BLOCKED", false));
+        no.body["main"] = json!(LATER);
+        give(&ctx, &no).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{marked}");
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        queue(&p, None).await;
+        let mut again = receipt(&asks(&p)[1], 54, NEON, "clean");
+        again.body["main"] = json!(LATER);
+        again.body["receipt_checkout"]["main"] = json!(LATER);
+        give(&ctx, &again).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{marked}");
+        assert!(told(&p).is_empty(), "{marked}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+fn closed(seq: u64) -> Message {
+    let mut m = pr(seq, "opened", HEAD, None);
+    m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+    m
+}
+
+#[tokio::test]
+async fn an_undated_ask_of_an_earlier_visit_faults_no_later_one() {
+    // The row has the step of the ask, or has it no more. The answer can come at
+    // the very place that the ask had. Another pull request, all of today's EVT, can
+    // be followed at the upgrade: its age tells nothing of the ask.
+    for (stands, place, second) in [
+        (true, 90, false),
+        (false, 90, false),
+        (true, 81, false),
+        (false, 81, false),
+        (false, 90, true),
+    ] {
+        let (mut p, unit, ctx, _a) = queued_at(|_| (), 81).await;
+        let mut late = re(&p, refusal(0, "checks_failed", "BLOCKED", false));
+        late.env.id = "late".into();
+        if second {
+            give(&ctx, &closed(85)).await;
+        }
+        remake(&p);
+        queue(&p, None).await;
+        if second {
+            let opened = pr(0, "opened-with-files", HEAD, Some(12));
+            give(&ctx, &on_41(&p, opened, "opened-41")).await;
+            let read = pr(0, "read", HEAD, Some(12));
+            give(&ctx, &on_41(&p, read, "read-41")).await;
+        }
+        unmark(&ctx).await;
+        if !stands {
+            revise(&p, "coordinator", "doc.coordinator.pool", |v| {
+                v["row"]["routing"]["land"] = Value::Null;
+            })
+            .await;
+        }
+        // Today's EVT is past the place of the ask already.
+        upgrade(&p, place - 2);
+        inject(&p, &mut late);
+        assert_eq!(late.place.seq, place);
+        upgrade(&p, 100);
+        if second {
+            let mut shut = closed(45);
+            shut.env.about.as_mut().unwrap().pr = Some(41);
+            give(&ctx, &shut).await;
+            give(&ctx, &pr(46, "opened", HEAD, Some(12))).await;
+        }
+        returns(&ctx).await;
+        let case = format!("{stands} {place} {second}");
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{case}");
+        give(&ctx, &late).await;
+        assert!(all(&p, "note.sendback").is_empty(), "{case}");
+        give(&ctx, &receipt(&asks(&p)[1], 92, NEON, "clean")).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{case}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_ready_that_names_no_pull_request_counts_after_a_higher_old_close() {
+    for marked in [true, false] {
+        let (p, _, ctx, _a) = queued(|_| ()).await;
+        give(&ctx, &closed(80)).await;
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        for mut m in [
+            pr(50, "opened-with-files", HEAD, Some(12)),
+            pr(51, "read", HEAD, Some(12)),
+            pr(52, "unlabelled", HEAD, None),
+        ] {
+            m.env.about.as_mut().unwrap().pr = Some(41);
+            give(&ctx, &m).await;
+        }
+        assert!(one(&ctx).await.choice.unwrap_err().contains("Ready"));
+        give(&ctx, &ready(53, HEAD, None)).await;
+        let c = one(&ctx).await.choice.unwrap();
+        assert_eq!((c.pr, c.ready_at), (41, 53), "{marked}");
+    }
+}
+
+#[tokio::test]
+async fn an_event_under_an_old_comparisons_id_and_place_gives_it_no_paths() {
+    for (remade, marked) in [(false, true), (true, true), (true, false)] {
+        let mut wrote = writer(3);
+        wrote.body["family"] = json!("gpt");
+        let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), Some(wrote)).await;
+        let _a = p.answer_requests(&unit).await;
+        upgrade(&p, 20);
+        let put = |mut m: Message, id: &str| {
+            m.env.id = id.into();
+            inject(&p, &mut m);
+            m
+        };
+        let opened = || pr(0, "opened-with-files", HEAD, Some(12));
+        let pushed = |kind, push: u64| {
+            let mut m = pr(0, kind, HEAD, Some(12));
+            m.body["push"] = json!(push);
+            m
+        };
+        let first = put(opened(), "first");
+        let late = kept(&p, put(pushed("synchronized", 72), "late"));
+        let mut second = pushed("synchronized-with-files", 71);
+        second.body["whole"] = json!(true);
+        for m in [
+            first.clone(),
+            put(second, "second"),
+            put(pr(0, "read", HEAD, Some(12)), "read"),
+            put(ready(0, HEAD, Some(40)), "ready"),
+        ] {
+            give(&ctx, &m).await;
+        }
+        assert!(one(&ctx).await.choice.is_ok(), "{remade}");
+        if !marked {
+            unmark(&ctx).await;
+        }
+        if remade {
+            remake(&p);
+            upgrade(&p, first.place.seq - 2);
+            let mut other = opened();
+            other.body["files"] = json!(["design/card"]);
+            assert_eq!(put(other, "first").place.seq, first.place.seq);
+        }
+        // The later push makes the second comparison stale, so the first is due.
+        give(&ctx, &late).await;
+        let choice = one(&ctx).await.choice;
+        if remade {
+            assert!(choice.unwrap_err().contains("comparison"), "{marked}");
+        } else {
+            assert_eq!(choice.unwrap().assessment.bar, None);
+        }
+    }
+}
+
+/// EVT gives this event of the task's second PR its next place.
+fn on_41(p: &Player, mut m: Message, id: &str) -> Message {
+    m.env.id = id.into();
+    m.env.about.as_mut().unwrap().pr = Some(41);
+    if m.body["pr"].is_u64() {
+        m.body["pr"] = json!(41);
+    }
+    inject(p, &mut m);
+    m
+}
+
+#[tokio::test]
+async fn an_unmarked_ask_from_before_the_prs_task_is_proved_can_still_fail() {
+    let mut wrote = writer(3);
+    wrote.body["family"] = json!("gpt");
+    let (mut p, unit, ctx) = setup_unopened(14, true, Some(MAIN), Some(wrote)).await;
+    let _a = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    let mut back = pr(0, "synchronized", HEAD, None);
+    back.body["push"] = json!(71);
+    let said = || names(stands(0, MAIN, "holds"), "console-ask");
+    // The row keeps the first place of the ask, and the newest status alone.
+    for (m, id) in [
+        (pr(0, "read", HEAD, None), "first-41"),
+        (pr(0, "read", NEXT, None), "moved-41"),
+        (back, "back-41"),
+        (said(), "said-1"),
+        (said(), "said-2"),
+    ] {
+        give(&ctx, &on_41(&p, m, id)).await;
+    }
+    unmark(&ctx).await;
+    let failed = refusal(0, "checks_failed", "BLOCKED", false);
+    for (m, id) in [
+        (names(failed, "console-ask"), "failed-41"),
+        (pr(0, "opened-with-files", HEAD, Some(12)), "opened-41"),
+        (pr(0, "read", HEAD, Some(12)), "read-41"),
+        (pr(0, "unlabelled", HEAD, None), "labels-41"),
+        (ready(0, HEAD, Some(41)), "ready-41"),
+    ] {
+        give(&ctx, &on_41(&p, m, id)).await;
+    }
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    keeps_contracts(&mut p, &unit);
 }
