@@ -1704,7 +1704,7 @@ async fn a_unit_whose_scripts_name_the_stamp_is_refused_before_it_runs() {
     let one = format!("{head}run='{named}'\n");
     let other = format!("{head}run={{default='true',windows='{named}'}}\n");
     let file = format!("{head}run='sh tools/pack.sh'\n");
-    let sourced = format!("{head}cwd='tools'\nrun='./pack.sh'\n");
+    let sourced = format!("{head}run='cd tools && ./pack.sh'\n");
     for (recipe, by) in [
         (&one, "the script of step compile"),
         (&other, "the script of step compile"),
@@ -1722,7 +1722,7 @@ async fn a_unit_whose_scripts_name_the_stamp_is_refused_before_it_runs() {
             if recipe == &sourced {
                 fs::create_dir_all(tools.join("include")).unwrap();
                 executable(&tools.join("pack.sh"), "#!/bin/sh\n. './include/setup'\n");
-                fs::write(tools.join("include/setup"), ". ./include/settings\n").unwrap();
+                fs::write(tools.join("include/setup"), "cd include; . ./settings\n").unwrap();
                 fs::write(tools.join("include/settings"), named).unwrap();
             }
             if recipe == &file || recipe == &sourced {
@@ -1760,7 +1760,9 @@ async fn a_repository_ready_allows_the_standalone_macos_stamp() {
     let recipe = "repo='hgl-ai'\nunit='repository'\n";
     fs::write(
         origin.join("recipe.toml"),
-        format!("{recipe}[[step]]\nname='lint'\nrun='sh tools/check.sh'\n"),
+        format!(
+            "{recipe}[[step]]\nname='lint'\nrun='''\ncat ./notes.txt >/dev/null # see golive/account.sh\nsh tools/check.sh\n'''\n"
+        ),
     )
     .unwrap();
     fs::write(
@@ -1771,6 +1773,7 @@ async fn a_repository_ready_allows_the_standalone_macos_stamp() {
     fs::create_dir(origin.join("tools")).unwrap();
     fs::write(origin.join("tools/check.sh"), "true\n").unwrap();
     fs::create_dir(origin.join("golive")).unwrap();
+    fs::write(origin.join("notes.txt"), "HGL_AI_BUILD_COMMIT=0\n").unwrap();
     let account = include_str!("../../../../golive/account.sh");
     assert!(account.contains("HGL_AI_BUILD_COMMIT="));
     fs::write(origin.join("golive/account.sh"), account).unwrap();

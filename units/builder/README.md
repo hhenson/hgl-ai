@@ -799,8 +799,9 @@ answers for their artifacts.
 
 Only the builder sets the variable. It drops it from a recipe's `env`, and
 refuses a build before a step runs if a step's `run` names it. The check also
-follows literal paths to tracked shell scripts named by the recipe, including
-files they source. A gate and a Ready build of `hgl-ai` apply the same check
+follows literal paths to tracked shell scripts run by the recipe, including
+files they source. It resolves relative paths from the step directory and
+follows literal shell directory changes. A gate and a Ready build of `hgl-ai` apply the same check
 to the landed and candidate recipes.
 
 A script can still change the variable without its name, as `env -i` does. So

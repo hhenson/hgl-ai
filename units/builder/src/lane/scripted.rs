@@ -201,7 +201,7 @@ impl Executor for Script {
                 "status" | "submodule",
                 ..,
             ]
-            | ["--literal-pathspecs", "ls-tree", "-r", ..]
+            | ["--literal-pathspecs", "ls-tree", "-r" | "-z", ..]
             | ["ls-tree", "HEAD", "--", "kit"] => "",
             _ => return Err(HostError::Failed(format!("unexpected git {args:?}"))),
         };
