@@ -2,6 +2,71 @@
 use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, start_gated, until, waits};
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn standby_stop_before_or_during_grant_skips_takeover() {
+    use crate::lock::FileLock;
+    for before in [true, false] {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let h = p.connect("tester");
+        let stop = tokio::sync::Notify::new();
+        if before {
+            stop.notify_one();
+        }
+        let path = dir.path().join("tester.lock");
+        let grant = async {
+            assert!(!before, "polled a grant with stop already ready");
+            let guard = FileLock::lock(&path)?;
+            stop.notify_one();
+            Ok(guard)
+        };
+        let mut lock = None;
+        let mut stops = crate::cli::service_stop(stop.notified());
+        let active = crate::cli::take_over(&w, &h, &mut stops, &mut lock, grant)
+            .await
+            .unwrap();
+        assert!(!active && w.at_work().is_empty());
+        assert!(
+            h.doc_get("doc.tester.resources.test-a")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        w.shutdown().await;
+        drop(lock);
+        assert!(FileLock::try_lock(&path).unwrap().is_some());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn standby_stop_in_last_recovery_read_leaves_work_queued() {
+    use crate::lock::FileLock;
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let w = worker(dir.path());
+    let h = cut::Cut::new(p.connect("tester"));
+    let key = format!("doc.tester.run.{GATE_RUN}");
+    let row = json!({"id":GATE_RUN,"host":"test-a","status":"queued"});
+    h.doc_create(&key, row.clone()).await.unwrap();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    *h.stop_on_read.lock().unwrap() = Some((key.clone(), stop.clone()));
+    let mut stops = crate::cli::service_stop(stop.notified());
+    let mut lock = None;
+    let grant = async { FileLock::lock(&dir.path().join("tester.lock")) };
+    let hub: Arc<dyn Hub> = h.clone();
+    let active = crate::cli::take_over(&w, &hub, &mut stops, &mut lock, grant)
+        .await
+        .unwrap();
+    assert!(h.stop_on_read.lock().unwrap().is_none());
+    assert!(w.at_work().is_empty(), "dispatched {:?}", w.at_work());
+    assert!(!active);
+    w.shutdown().await;
+    assert_eq!(h.doc_get(&key).await.unwrap().unwrap().value, row);
+}
+
 /// One run runs, one waits for its place and one for its result. After the
 /// stop the first finishes, and the next start has the two others.
 #[tokio::test]

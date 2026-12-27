@@ -248,22 +248,21 @@ pub async fn serve_lane(
             .start(Tester::new(contracts, worker.clone()))
             .await?;
         if let Some(open) = open {
-            let take = async {
-                lock = Some(FileLock::wait(path).await?);
-                tracing::info!("the other tester has ended: taking work");
-                begin(&worker, &h).await
-            };
             let begun = tokio::select! {
                 biased;
                 _ = running.wait(|_| false) => return Ok(running.join().await?),
-                Some(()) = stops.next() => return Ok(running.stop().await?),
-                begun = take => begun,
+                begun = take_over(&worker, &h, &mut stops, &mut lock, FileLock::wait(path)) => begun,
             };
-            if begun.is_err() {
-                let _ = running.stop().await;
-                return begun;
+            match begun {
+                Ok(true) => {
+                    open.send_replace(true);
+                }
+                Ok(false) => return Ok(running.stop().await?),
+                Err(error) => {
+                    let _ = running.stop().await;
+                    return Err(error);
+                }
             }
-            open.send_replace(true);
         }
         tokio::select! {
             // Closing the runner's status channel wakes this wait.
@@ -281,13 +280,50 @@ pub async fn serve_lane(
     served?;
     display(json!({"stopped":true}))
 }
+
+/// A stop can arrive inside the poll that returns the lock or finishes
+/// recovery. Recheck after each, before writing figures or opening dispatch.
+pub(crate) async fn take_over(
+    worker: &Worker,
+    h: &Arc<dyn Hub>,
+    stops: &mut (impl Stream<Item = ()> + Unpin),
+    lock: &mut Option<FileLock>,
+    grant: impl Future<Output = std::io::Result<FileLock>>,
+) -> Result<bool> {
+    use futures::FutureExt;
+    let stop = next_stop(stops);
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        guard = grant => *lock = Some(guard?),
+    }
+    let activate = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        ready = prepare(worker, h) => ready?,
+    };
+    if stop.now_or_never().is_some() {
+        return Ok(false);
+    }
+    activate();
+    tracing::info!("the other tester has ended: taking work");
+    Ok(true)
+}
+
+pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+    let activate = prepare(worker, h).await?;
+    activate();
+    Ok(())
+}
+
 /// Take work, with `tester.lock` held. The step figures come first, however long the hub
 /// takes to give them, so that no queued run starts under those of the host file alone.
-pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+async fn prepare<'a>(worker: &'a Worker, h: &Arc<dyn Hub>) -> Result<impl FnOnce() + 'a> {
     // Before the host's row is written, which may be another host's.
     worker.check_identity(h.as_ref())?;
     worker.follow_figures(h.clone()).await;
-    worker.start(h.clone()).await
+    worker.prepare(h.clone()).await
 }
 /// Take no more messages and begin no more runs, and wait for those that run.
 async fn finish(
@@ -297,7 +333,7 @@ async fn finish(
 ) -> Result<()> {
     worker.quiesce();
     tracing::info!("stopping: no new test starts, a second signal ends those that run");
-    let again = force_stop(stops);
+    let again = next_stop(stops);
     tokio::pin!(again);
     let Some(stopped) = running.stop_unless(&mut again).await else {
         return Ok(());
@@ -319,7 +355,7 @@ async fn finish(
     Ok(stopped?)
 }
 
-async fn force_stop(stops: &mut (impl Stream<Item = ()> + Unpin)) {
+async fn next_stop(stops: &mut (impl Stream<Item = ()> + Unpin)) {
     if stops.next().await.is_none() {
         std::future::pending().await
     }
@@ -335,11 +371,11 @@ async fn only_a_second_console_signal_can_force_a_stop() {
     stop.notify_one();
     assert_eq!(service.next().await, Some(()));
     stop.notify_one();
-    assert!(force_stop(&mut service).now_or_never().is_none());
+    assert!(next_stop(&mut service).now_or_never().is_none());
 
     let mut console = stream::iter([(), ()]);
     assert_eq!(console.next().await, Some(()));
-    assert!(force_stop(&mut console).now_or_never().is_some());
+    assert!(next_stop(&mut console).now_or_never().is_some());
 }
 
 fn override_id(value: &str) -> Result<&str> {
