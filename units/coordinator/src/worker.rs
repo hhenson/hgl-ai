@@ -833,16 +833,19 @@ impl Pool<'_> {
         eligible: impl FnMut(&Binding) -> Result<(), String>,
     ) -> Result<Binding, Refusal> {
         let mut ignored = BTreeMap::new();
-        self.pick_reviewer_waiting(w, class, &mut ignored, eligible)
+        let mut allowance_wait = false;
+        self.pick_reviewer_waiting(w, class, &mut ignored, &mut allowance_wait, eligible)
     }
 
-    /// Like `pick_reviewer`, and on refusal records the stage's own offers that
-    /// were held back for an allowance (keyed by worker role).
+    /// Like `pick_reviewer`, and on refusal records all policy-eligible offers
+    /// of the stage (keyed by worker role) and whether any of them was held
+    /// back for an allowance.
     pub(crate) fn pick_reviewer_waiting(
         &self,
         w: &Worker,
         class: Complexity,
         waiting: &mut BTreeMap<String, BTreeSet<Offered>>,
+        allowance_wait: &mut bool,
         mut eligible: impl FnMut(&Binding) -> Result<(), String>,
     ) -> Result<Binding, Refusal> {
         let current = self
@@ -862,7 +865,7 @@ impl Pool<'_> {
             }
             _ => b,
         };
-        let mut allowance_wait = false;
+        let mut local_allowance = false;
         let mut stage_eligible = BTreeSet::new();
         let result = self
             .recommend_filtered(w, class, request, None, |options, passed| {
@@ -886,23 +889,22 @@ impl Pool<'_> {
                 }
                 // What ends on an account that the stage does not take is no help.
                 for p in passed.iter_mut() {
-                    if let Some(b) = p.binding.clone()
-                        && let Err(why) = eligible(&kept(b))
-                    {
-                        p.why = Refusal::plain(format!("{}, {why}", p.why));
-                    }
-                    let word = p.why.word();
-                    if matches!(word, Some(crate::For::Room | crate::For::Allowance))
-                        && let Some(b) = &p.binding
-                        && let (Some(account), Some(model)) = (&b.account, &b.model)
-                    {
-                        if word == Some(crate::For::Allowance) {
-                            allowance_wait = true;
+                    let Some(b) = p.binding.clone() else {
+                        continue;
+                    };
+                    let b = kept(b);
+                    match eligible(&b) {
+                        Ok(()) => {
+                            if p.why.word() == Some(crate::For::Allowance) {
+                                local_allowance = true;
+                            }
+                            if let (Some(account), Some(model)) = (b.account, b.model) {
+                                stage_eligible.insert(Offered { account, model });
+                            }
                         }
-                        stage_eligible.insert(Offered {
-                            account: account.clone(),
-                            model: model.clone(),
-                        });
+                        Err(why) => {
+                            p.why = Refusal::plain(format!("{}, {why}", p.why));
+                        }
                     }
                 }
                 let time = self.now.format("%H:%M").to_string();
@@ -951,7 +953,8 @@ impl Pool<'_> {
                 fits
             })
             .map(|r| r.binding);
-        if result.is_err() && allowance_wait && !stage_eligible.is_empty() {
+        if result.is_err() && !stage_eligible.is_empty() {
+            *allowance_wait |= local_allowance;
             let offers = waiting.entry(w.role.clone()).or_default();
             offers.extend(stage_eligible);
         }

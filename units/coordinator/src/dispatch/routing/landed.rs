@@ -787,6 +787,7 @@ impl Handling<'_> {
         let judgement = judge_held(Ok(&doc), &facts, &[], &tuning, &held);
         let row = &j.row;
         let mut stage_waits = BTreeMap::new();
+        let mut allowance_wait = false;
         let pick = alternatives_for(
             &doc,
             &facts,
@@ -802,6 +803,7 @@ impl Handling<'_> {
                     &w,
                     landed.class.complexity,
                     &mut stage_waits,
+                    &mut allowance_wait,
                     |b| {
                         let model = b.model.as_deref().ok_or("no reviewer model")?;
                         let family = pool.rules.family(model)?;
@@ -829,7 +831,14 @@ impl Handling<'_> {
         );
         let (spent, waiting) = match &pick {
             Ok(_) => (BTreeSet::new(), BTreeMap::new()),
-            Err(_) => (rules.spent(&usage, &signed_out, now), stage_waits),
+            Err(_) => (
+                rules.spent(&usage, &signed_out, now),
+                if allowance_wait {
+                    stage_waits
+                } else {
+                    BTreeMap::new()
+                },
+            ),
         };
         let pick = pick.map(|ask| {
             let bind = ask.reviewer.as_ref().is_some_and(|(w, b)| {

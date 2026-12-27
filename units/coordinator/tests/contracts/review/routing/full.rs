@@ -439,6 +439,24 @@ async fn asking_two_codex(
     (p, unit, ctx, m)
 }
 
+async fn exhaust(p: &Player, ctx: &Ctx, login: &str, scope: &str, hours: i64) {
+    let now = ctx.hub.clock().now();
+    let (key, _) = reading(ctx, login).await;
+    revise(p, "usage", &key, |r| {
+        r["exhaustion"] = json!([{"scope":scope,"window":"week",
+            "observed_at":hgl_ai_kit::clock::utc_stamp(now),
+            "resets_at":hgl_ai_kit::clock::utc_stamp(now + chrono::Duration::hours(hours))}]);
+    })
+    .await;
+}
+
+async fn wait_entry(ctx: &Ctx, issue: u64) -> Value {
+    let doc = ctx.hub.doc_get("doc.coordinator.allowances").await.unwrap();
+    let doc = doc.unwrap();
+    let list = doc.value["waits"].as_array().unwrap();
+    list.iter().find(|w| w["issue"] == issue).unwrap().clone()
+}
+
 /// #6139: a review waiting for a spent account lets a disjoint task start, and
 /// takes first claim on its account when virtual time passes the reset.
 #[tokio::test]
@@ -453,15 +471,8 @@ async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_rese
         ]);
     })
     .await;
-    let now = ctx.hub.clock().now();
     let hour = chrono::Duration::hours(1);
-    let (key, _) = reading(&ctx, "codex-b").await;
-    revise(&p, "usage", &key, |r| {
-        r["exhaustion"] = json!([{"scope":"all","window":"week",
-            "observed_at":hgl_ai_kit::clock::utc_stamp(now),
-            "resets_at":hgl_ai_kit::clock::utc_stamp(now + hour)}]);
-    })
-    .await;
+    exhaust(&p, &ctx, "codex-b", "all", 1).await;
     let answering = p.answer_requests(&unit).await;
 
     // demo#12 waits for codex-b (at its limit) for its review.
@@ -536,27 +547,16 @@ async fn dispatch_preserves_only_refused_review_offers_through_reset() {
         ]);
     })
     .await;
-    let now = ctx.hub.clock().now();
     let hour = chrono::Duration::hours(1);
-    for (login, scope, hours) in [("codex-b", NEON, 1), ("codex-c", CARBON, 2)] {
-        let (key, _) = reading(&ctx, login).await;
-        revise(&p, "usage", &key, |r| {
-            r["exhaustion"] = json!([{"scope":scope,"window":"week",
-                "observed_at":hgl_ai_kit::clock::utc_stamp(now),
-                "resets_at":hgl_ai_kit::clock::utc_stamp(now + hour * hours)}]);
-        })
-        .await;
-    }
+    exhaust(&p, &ctx, "codex-b", NEON, 1).await;
+    exhaust(&p, &ctx, "codex-c", CARBON, 2).await;
     let answering = p.answer_requests(&unit).await;
 
     // demo#12 parks waiting for (codex-b, NEON). Dispatch writes both spent
     // offers for wakes, but records only demo#12's policy-eligible review
     // offer in `waiting` (neither the rejected CARBON fallback nor codex-c).
     waits(&p, &ctx, &m, "allowance").await;
-    let doc = ctx.hub.doc_get("doc.coordinator.allowances").await.unwrap();
-    let doc = doc.unwrap();
-    let waits_list = doc.value["waits"].as_array().unwrap();
-    let wait = waits_list.iter().find(|w| w["issue"] == 12).unwrap();
+    let wait = wait_entry(&ctx, 12).await;
     assert_eq!(
         wait["waiting"],
         json!({"review": [{"account": "codex-b", "model": NEON}]}),
@@ -598,6 +598,65 @@ async fn dispatch_preserves_only_refused_review_offers_through_reset() {
         .rfind(|b| b.body["worker"]["issue"] == 12 && b.body["worker"]["role"] == "review")
         .unwrap();
     assert_eq!(rev_12.body["account"], "codex-b");
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// #6139: a policy-eligible alternative that was signed out when a task parked
+/// for allowance stays in the recorded eligible set, so signing it in before
+/// retry frees the spent account for another task's unspent model.
+#[tokio::test]
+async fn a_signed_out_alternative_stays_eligible_when_it_signs_in_before_retry() {
+    let (mut p, unit, ctx, m) = asking_two_codex(1, |r| {
+        // demo#12 accepts NEON on codex-b (spent) and SOL on codex-c (signed
+        // out). demo#77 needs codex-b's sole slot on unspent model-a with a
+        // disjoint review on claude-b.
+        r["mix"] = json!([
+            {"role":"review","class":"complex","models":[
+                {"model":NEON,"accounts":["codex-b"]},
+                {"model":SOL,"accounts":["codex-c"]}
+            ]},
+            {"role":"impl","class":"complex","models":[{"model":"model-a","accounts":["claude-a"]}]},
+            {"role":"impl","class":"standard","models":[{"model":"model-a","accounts":["codex-b"]}]},
+            {"role":"review","class":"standard","models":[{"model":NEON,"accounts":["claude-b"]}]}
+        ]);
+    })
+    .await;
+    exhaust(&p, &ctx, "codex-b", NEON, 1).await;
+    let answering = p.answer_requests(&unit).await;
+
+    let out = placed(&p, "out-c", read_login(0, "host-b", "codex-c", false));
+    give(&ctx, &out).await;
+    waits(&p, &ctx, &m, "allowance").await;
+    let wait = wait_entry(&ctx, 12).await;
+    assert_eq!(
+        wait["waiting"],
+        json!({"review": [
+            {"account": "codex-b", "model": NEON},
+            {"account": "codex-c", "model": SOL}
+        ]}),
+        "{wait}"
+    );
+
+    // codex-c signs back in before demo#12 retries, while (codex-b, NEON)
+    // remains spent. demo#12 now fits on codex-c, so demo#77 starts on codex-b.
+    revise(&p, "coordinator", "doc.coordinator.allowances", |d| {
+        for entry in d["logins"].as_array_mut().unwrap() {
+            if entry["login"] == "codex-c" {
+                entry["signed_in"] = json!(true);
+            }
+        }
+    })
+    .await;
+    let mut second = queued(&p, 30, 77).await;
+    second.body["names"] = json!(["complexity:standard", "ready", "risk:ordinary", "tooling"]);
+    give(&ctx, &second).await;
+    assert_eq!(crate::room::assigned(&p), [77]);
+    let impl_bind = all(&p, "req.bridge.bind")
+        .into_iter()
+        .rfind(|b| b.body["worker"]["issue"] == 77)
+        .unwrap();
+    assert_eq!(impl_bind.body["account"], "codex-b");
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }

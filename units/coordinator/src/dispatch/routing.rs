@@ -604,6 +604,7 @@ fn plan_item(
     }
     let mut waits = false;
     let mut stage_waits = BTreeMap::new();
+    let mut allowance_wait = false;
     alternatives_for(
         doc,
         &checked.change,
@@ -628,14 +629,20 @@ fn plan_item(
             let w = row.task.worker(&row_stage.role(index));
             let seat = w.seat();
             let key = seat.key()?;
-            let b = pool.pick_reviewer_waiting(&w, c.class.complexity, &mut stage_waits, |b| {
-                let model = b.model.as_deref().ok_or("no reviewer model")?;
-                let family = pool.rules.family(model)?;
-                b.account.as_ref().ok_or("no reviewer account")?;
-                let prospective =
-                    row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
-                refuses(&prospective).map_or(Ok(()), Err)
-            })?;
+            let b = pool.pick_reviewer_waiting(
+                &w,
+                c.class.complexity,
+                &mut stage_waits,
+                &mut allowance_wait,
+                |b| {
+                    let model = b.model.as_deref().ok_or("no reviewer model")?;
+                    let family = pool.rules.family(model)?;
+                    b.account.as_ref().ok_or("no reviewer account")?;
+                    let prospective =
+                        row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
+                    refuses(&prospective).map_or(Ok(()), Err)
+                },
+            )?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
             let family = b.model.as_deref().map(|m| pool.rules.family(m));
             if let Some(Ok(family)) = family
@@ -661,7 +668,7 @@ fn plan_item(
             return Ok(read.reason(c, pool.rules, &tuning));
         }
         let mut pass = Intent::refused(c, pool.rules, why, tuning.escalation_bytes);
-        if matches!(pass.waits, Some(For::Room | For::Allowance)) {
+        if allowance_wait && matches!(pass.waits, Some(For::Room | For::Allowance)) {
             for (role, offers) in stage_waits {
                 waiting.entry(role).or_default().extend(offers);
             }
