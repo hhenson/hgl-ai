@@ -172,9 +172,14 @@ async fn amend(
 }
 
 /// A step of the job itself. It stops when the run already has an outcome.
-async fn advance(h: &dyn Hub, id: &str, change: impl Fn(&mut Value)) -> Result<Doc> {
+async fn advance(
+    h: &dyn Hub,
+    id: &str,
+    claim: (&str, usize),
+    change: impl Fn(&mut Value),
+) -> Result<Doc> {
     amend(h, id, |r| {
-        ensure!(pending(r), "ended");
+        ensure!(pending(r) && rescue::claim(r) == claim, "ended");
         change(r);
         Ok(true)
     })
@@ -430,6 +435,7 @@ crate::integration_items! {
 }
 mod replaced;
 mod request;
+mod rescue;
 pub(crate) mod resources;
 mod standby;
 
@@ -547,6 +553,9 @@ impl KeyLocks {
 
 #[derive(Clone)]
 pub struct Worker {
+    // Fixed on the clone doing a job, including its delayed outcome retries.
+    generation: usize,
+    rescue: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) lane: Arc<Lane>,
     active: Active,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
@@ -600,6 +609,8 @@ impl Worker {
             .slots
             .unwrap_or(lane.cfg.resources.concurrency.max(1));
         Self {
+            generation: 0,
+            rescue: Default::default(),
             lane: Arc::new(lane),
             active: Default::default(),
             tasks: Default::default(),
@@ -644,10 +655,10 @@ impl Worker {
             let Ok(id) = field(r, "id") else { continue };
             if self.owns(r)
                 && r["status"] != "queued"
-                && let Err(e) = self.recover(h.as_ref(), id).await
+                && let Err(e) = self.for_run(r).recover(h.as_ref(), id).await
             {
                 tracing::warn!(%id,%e,"run needs recovery");
-                self.retry(h.clone(), id.into(), Recovery::Run);
+                self.for_run(r).retry(h.clone(), id.into(), Recovery::Run);
             }
             // The verdict that it replaces can be a peer's.
             if self.owns(&r["replacement"]) {
@@ -662,8 +673,15 @@ impl Worker {
         self.lane.learn(&runs);
         for r in runs {
             if self.owns(&r) && r["status"] == "queued" {
-                self.dispatch(field(&r, "id")?.into())
+                self.for_run(&r).dispatch(field(&r, "id")?.into())
             }
+        }
+        if h.host().is_some() {
+            let worker = self.clone();
+            let bus = h.clone();
+            *self.rescue.lock().unwrap() = Some(tokio::spawn(async move {
+                worker.watch_claims(bus.as_ref()).await;
+            }));
         }
         // Discovery can wait on historical documents. The kit must be
         // able to serve requests while this worker fills gaps in the queue.
@@ -681,6 +699,9 @@ impl Worker {
     }
     async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
         let r = get(h, id).await?.value;
+        if !self.current(&r) || r["status"] == "queued" {
+            return Ok(());
+        }
         if pending(&r) {
             let lane = self.lane.clone();
             let result = tokio::task::spawn_blocking(move || lane.saved_result(&r))
@@ -793,6 +814,11 @@ impl Worker {
         for (cancel, _) in self.active.lock().unwrap().values() {
             cancel.cancel()
         }
+        let rescue = self.rescue.lock().unwrap().take();
+        if let Some(task) = rescue {
+            task.abort();
+            let _ = task.await;
+        }
         self.finish_discovery().await;
         let mut retries = std::mem::take(&mut *self.binding_retries.lock().unwrap());
         while let Some(result) = retries.join_next().await {
@@ -894,7 +920,7 @@ impl Worker {
             "replacement id reserved"
         );
         let queued = match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) => self.owns(&r),
+            Ok(_) => self.owns(&r).then(|| self.for_run(&r)),
             // A lost create reply needs the same proof as redelivery.
             Err(e)
                 if matches!(e, HubError::Conflict { .. })
@@ -911,14 +937,14 @@ impl Worker {
                 let old = doc.value;
                 Self::check_replay(&old, &r)?;
                 reply.repeated = true;
-                old["status"] == "queued" && self.owns(&old)
+                (old["status"] == "queued" && self.owns(&old)).then(|| self.for_run(&old))
             }
             Err(e) => return Err(e.into()),
         };
         // Keep dispatch ordered with the task closure fence.
         let mut reserved = self.intake.lock().await;
-        if queued {
-            self.dispatch(id.into());
+        if let Some(worker) = queued {
+            worker.dispatch(id.into());
         }
         reserved.remove(id);
         Ok(reply)
@@ -976,7 +1002,7 @@ impl Worker {
     /// `begun` is set before the record says that the run runs.
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
-        if d.value["status"] != "queued" || !self.owns(&d.value) {
+        if d.value["status"] != "queued" || !self.current(&d.value) {
             return Ok(());
         }
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
@@ -1002,7 +1028,10 @@ impl Worker {
         );
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b)?;
-            d = advance(h.as_ref(), id, |r| r["fingerprint"] = name.clone().into()).await?;
+            d = advance(h.as_ref(), id, self.claim(), |r| {
+                r["fingerprint"] = name.clone().into();
+            })
+            .await?;
             if let Some((leader, how)) =
                 admission::admit(h.as_ref(), &d.value, &name, cancel).await?
             {
@@ -1042,7 +1071,7 @@ impl Worker {
         let record = r.clone();
         // Before any filesystem work: after a crash the record alone tells
         // that this run can have output.
-        advance(h.as_ref(), id, |r| r["taking"] = true.into()).await?;
+        advance(h.as_ref(), id, self.claim(), |r| r["taking"] = true.into()).await?;
         self.check_open(h.as_ref(), r, cancel).await?;
         let guard = cancel.clone();
         let dir = tokio::task::spawn_blocking(move || {
@@ -1052,7 +1081,7 @@ impl Worker {
         .await??;
         let result = async {
             let job = self.lane.prepare(h.as_ref(), r, dir, cancel).await?;
-            advance(h.as_ref(), id, |r| {
+            advance(h.as_ref(), id, self.claim(), |r| {
                 r["recipe_rev"] = json!(job.meta.recipe_rev);
                 r["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
             })
@@ -1072,7 +1101,7 @@ impl Worker {
     async fn begin(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
         let mut started = false;
         let d = amend(h, id, |r| {
-            started = r["status"] == "queued";
+            started = self.current(r) && r["status"] == "queued";
             if started {
                 line::clear(r);
                 r["status"] = "running".into();
@@ -1085,8 +1114,11 @@ impl Worker {
         if !started {
             return Ok(None);
         }
+        if d.value["sent_start"] == true {
+            return Ok(Some(d));
+        }
         publish::started(h, &d.value).await?;
-        let d = advance(h, id, |r| r["sent_start"] = true.into()).await?;
+        let d = advance(h, id, self.claim(), |r| r["sent_start"] = true.into()).await?;
         Ok(Some(d))
     }
 
@@ -1121,7 +1153,7 @@ impl Worker {
         let d = get(h, id).await?;
         let mut r = d.value;
         // Only its owner knows how a run ended.
-        if !pending(&r) || !self.owns(&r) {
+        if !pending(&r) || !self.current(&r) {
             return Ok(true);
         }
         // What it tested can be replaced since it was read, also while the tester was down.
@@ -1237,7 +1269,7 @@ impl Worker {
     async fn complete(&self, h: &dyn Hub, id: &str) -> Result<()> {
         // Closure and recovery can complete the same run at the same time.
         let r = get(h, id).await?.value;
-        if r["published"] == true || !self.owns(&r) {
+        if pending(&r) || r["published"] == true || !self.owns(&r) {
             return Ok(());
         }
         if r["taking"] == true {
@@ -1265,7 +1297,9 @@ impl Worker {
         let d = get(h, id).await?;
         ensure!(self.owns(&d.value), "only the owner can end a run");
         if pending(&d.value) {
-            self.finish(h, id, &Err(anyhow::anyhow!("ended"))).await?;
+            self.for_run(&d.value)
+                .finish(h, id, &Err(anyhow::anyhow!("ended")))
+                .await?;
             return get(h, id).await;
         }
         Ok(d)

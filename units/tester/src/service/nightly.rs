@@ -3,10 +3,10 @@
 //! Its builds are frozen in the delivery. Their recipes come from builders
 //! that can be slow or away, so the worker reads those after it.
 //! Where each host has its own tester, each platform has its own plan. It is
-//! claimed by a compatible tester, which keeps it through replay.
+//! claimed by a compatible tester. A transfer preserves the tick and frozen work.
 use super::*;
 
-const PLANS: &str = "doc.tester.nightly.";
+pub(super) const PLANS: &str = "doc.tester.nightly.";
 // Where a plan stands. One of an older tester has no state, and its runs are
 // final.
 const SELECTING: &str = "selecting";
@@ -14,6 +14,11 @@ const CHOOSING: &str = "choosing";
 const QUEUING: &str = "queuing";
 const QUEUED: &str = "queued";
 const REFUSED: &str = "refused";
+
+pub(super) fn open(plan: &Value) -> bool {
+    let state = plan["state"].as_str();
+    matches!(state, Some(SELECTING | CHOOSING | QUEUING))
+}
 
 impl Worker {
     pub(super) async fn plan_night(&self, h: &dyn Hub, m: &Message) -> Result<()> {
@@ -72,7 +77,9 @@ impl Worker {
     async fn freeze_night(&self, h: &dyn Hub, name: &str) -> Result<()> {
         let _guard = self.queues.get(name.to_owned()).acquire_owned().await?;
         let doc = h.doc_get(name).await?.context("missing nightly claim")?;
-        ensure!(self.owns(&doc.value), "nightly owner changed");
+        if !self.owns(&doc.value) {
+            return Ok(());
+        }
         if doc.value["state"] == REFUSED {
             return Err(Refusal(field(&doc.value, "reason")?.into()).into());
         }
@@ -87,15 +94,24 @@ impl Worker {
             body: tick["body"].clone(),
             place: serde_json::from_value(doc.value["place"].clone())?,
         };
-        match select(h, &self.lane, &m, tick).await.and_then(checked) {
+        let selected = select(h, &self.lane, &m, tick).await;
+        match selected.and_then(|mut plan| {
+            if let Some(history) = doc.value.get("claims") {
+                plan["claims"] = history.clone();
+            }
+            checked(plan)
+        }) {
             Ok(plan) => {
                 h.doc_update(name, plan, doc.revision).await?;
                 Ok(())
             }
             // An oversized selection must not become an endless recovery job.
             Err(e) if e.is::<Refusal>() => {
-                let refused = json!({"tick":tick,"host":self.lane.cfg.host,
+                let mut refused = json!({"tick":tick,"host":self.lane.cfg.host,
                     "state":REFUSED,"reason":e.to_string()});
+                if let Some(history) = doc.value.get("claims") {
+                    refused["claims"] = history.clone();
+                }
                 h.doc_update(name, refused, doc.revision).await?;
                 Err(e)
             }
@@ -105,7 +121,7 @@ impl Worker {
 
     /// Finish a saved plan beside the service. Like a run it is active until
     /// then. A stop ends its waits, and the next start takes it up.
-    fn queue_night(&self, name: String) {
+    pub(super) fn queue_night(&self, name: String) {
         self.activate(name, |worker, h, name, cancel| async move {
             let work = async {
                 let finish = || worker.finish_night(h.as_ref(), &name, &cancel);
@@ -132,7 +148,7 @@ impl Worker {
     async fn finish_night(&self, h: &dyn Hub, name: &str, cancel: &Cancel) -> Result<()> {
         loop {
             let mut doc = h.doc_get(name).await?.context("missing nightly plan")?;
-            if doc.value["state"] == REFUSED {
+            if !self.owns(&doc.value) || doc.value["state"] == REFUSED {
                 return Ok(());
             }
             if doc.value["state"] == SELECTING {
@@ -159,7 +175,14 @@ impl Worker {
                     QUEUING
                 }
                 _ => {
-                    for run in runs {
+                    for mut run in runs {
+                        // Already-created children have their own claim. Only a missing
+                        // child starts on the new plan owner.
+                        let current = h.doc_get(name).await?;
+                        if current.is_none_or(|d| d.revision != doc.revision) {
+                            return Ok(());
+                        }
+                        run["host"] = self.lane.cfg.host.clone().into();
                         let id = field(&run, "id")?.to_owned();
                         match self.queue(h, run, false).await {
                             Ok(_) => {}
@@ -189,11 +212,7 @@ impl Worker {
             let Some(doc) = h.doc_get(&name).await? else {
                 continue;
             };
-            let open = matches!(
-                doc.value["state"].as_str(),
-                Some(SELECTING | CHOOSING | QUEUING)
-            );
-            if open && self.owns(&doc.value) {
+            if open(&doc.value) && self.owns(&doc.value) {
                 self.queue_night(name);
             }
         }

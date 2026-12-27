@@ -79,7 +79,12 @@ fn progress_projects_steps_without_visiting_failures() {
 
 /// Keep the record's rows at the driver's last ones. While the hub is slow a
 /// later state takes the place of an earlier one, and the program goes on.
-async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver<Option<Rows>>) {
+async fn keep_rows(
+    h: &dyn Hub,
+    id: &str,
+    claim: (&str, usize),
+    mut rows: tokio::sync::watch::Receiver<Option<Rows>>,
+) {
     let mut stated = None;
     while rows.changed().await.is_ok() {
         if *rows.borrow() == stated {
@@ -89,6 +94,7 @@ async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver
             let now = rows.borrow().clone();
             if let Some(now) = &now {
                 amend(h, id, |r| {
+                    ensure!(rescue::claim(r) == claim, "claim changed");
                     ensure!(r["status"] == "running", "ended");
                     for (field, jobs) in [
                         ("waiting_jobs", &now.waiting_jobs),
@@ -156,7 +162,7 @@ async fn state_usual(h: &dyn Hub, r: &Value, recipe: Option<u64>) {
     let id = r["id"].as_str().unwrap_or_default();
     let state = || async {
         if let Some(ms) = usual_ms(r, recipe, &records(h).await?) {
-            advance(h, id, |r| r["usual_ms"] = ms.into()).await?;
+            advance(h, id, rescue::claim(r), |r| r["usual_ms"] = ms.into()).await?;
         }
         Ok(())
     };
@@ -252,7 +258,7 @@ impl Worker {
         });
         // The result has every row, so its write need not wait for these.
         let stating = async {
-            let rows = keep_rows(record.as_ref(), id, stated);
+            let rows = keep_rows(record.as_ref(), id, rescue::claim(r), stated);
             tokio::join!(rows, state_usual(record.as_ref(), r, recipe));
         };
         let result = line::beside(running, stating).await;

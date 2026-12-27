@@ -1030,3 +1030,163 @@ async fn startup_resumes_a_nightly_claim_interrupted_before_selection() {
     assert_eq!(saved.value["runs"], json!([]));
     restart.jobs.shutdown().await;
 }
+
+fn interrupted(two: &Two, h: &Bus) -> Value {
+    let old = two.example("doc.tester.run.v1", "ready-from-built.json");
+    let mut r = plan::repeat(h.as_ref(), "test-b", OLD, &old);
+    r["retry_of"] = old["id"].clone();
+    r["retry_request"] = "retry-1".into();
+    r["automatic_retry"] = true.into();
+    r["status"] = "running".into();
+    r["starting"] = true.into();
+    r["sent_start"] = true.into();
+    r["taking"] = true.into();
+    r["steps"] = json!([{"name":"unit","status":"running"}]);
+    r
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_beat_resets_grace_and_only_a_configured_compatible_peer_can_take_over() {
+    let mut two = Two::new();
+    let peers = [("test-b", linux())];
+    let (a, tester) = two.tester("test-a", linux(), &peers);
+    let (c, other) = two.tester("test-c", mac(), &peers);
+    let (d, unknown) = two.tester("test-d", linux(), &[]);
+    let name = key(OLD);
+    let mut r = interrupted(&two, &a);
+    r["status"] = "queued".into();
+    let rev = a.doc_create(&name, r).await.unwrap();
+    peer_sign(a.as_ref()).await;
+    let sign = "doc.tester.alive.test-b";
+    let beat = a.doc_get(sign).await.unwrap().unwrap();
+    let advance = |s| two.p.clock.advance(chrono::Duration::seconds(s));
+    advance(479);
+    tester.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+    assert_eq!(get(a.as_ref(), OLD).await.unwrap().revision, rev);
+    // Reuse the old local timestamp. The hub dates this beat anew.
+    a.doc_update(sign, beat.value, beat.revision).await.unwrap();
+    advance(479);
+    tester.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+    advance(1);
+    other.jobs.rescue_one(c.as_ref(), &name).await.unwrap();
+    unknown.jobs.rescue_one(d.as_ref(), &name).await.unwrap();
+    assert_eq!(get(a.as_ref(), OLD).await.unwrap().revision, rev);
+    tester.jobs.rescue_one(a.as_ref(), &name).await.unwrap();
+    assert_eq!(get(a.as_ref(), OLD).await.unwrap().value["host"], "test-a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_rescuer_wins_and_a_late_result_cannot_follow_the_run_back_home() {
+    let mut two = Two::new();
+    let peers = [("test-b", linux())];
+    let (a, first) = two.tester("test-a", linux(), &peers);
+    let (c, second) = two.tester("test-c", linux(), &peers);
+    let (b, former) = two.tester("test-b", linux(), &[("test-c", linux())]);
+    let name = key(OLD);
+    let r = interrupted(&two, &b);
+    let mut pass: Summary = serde_json::from_value(r.clone()).unwrap();
+    pass.status = BuildStatus::Pass;
+    let old_dir = former.jobs.lane.take(&r).unwrap();
+    crate::store::write_final(&old_dir, &pass).unwrap();
+    let rev = b.doc_create(&name, r.clone()).await.unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let write = two.p.hub.gate(&format!("put:{name}"));
+    let (lost, ()) = tokio::join!(first.jobs.rescue_one(a.as_ref(), &name), async {
+        write.reached().await;
+        second.jobs.rescue_one(c.as_ref(), &name).await.unwrap();
+        write.open();
+    });
+    lost.unwrap();
+    let won = get(b.as_ref(), OLD).await.unwrap();
+    assert_eq!(won.value["host"], "test-c");
+    assert_eq!(won.value["claims"][0]["revision"], json!(rev));
+    assert_eq!(won.value["claims"][0]["state"], "running");
+    assert_eq!(won.value["status"], "queued");
+    assert_eq!(won.value["steps"], json!([]));
+    assert!(won.value["taking"].is_null());
+    for k in [
+        "id",
+        "asked",
+        "retry_of",
+        "retry_request",
+        "automatic_retry",
+        "sent_start",
+    ] {
+        assert_eq!(won.value[k], r[k]);
+    }
+    let late = Ok(pass);
+    former.jobs.finish(b.as_ref(), OLD, &late).await.unwrap();
+    assert_eq!(get(b.as_ref(), OLD).await.unwrap().revision, won.revision);
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    former.jobs.rescue_one(b.as_ref(), &name).await.unwrap();
+    let back = get(b.as_ref(), OLD).await.unwrap();
+    assert_eq!(rescue::claim(&back.value), ("test-b", 2));
+    former.jobs.finish(b.as_ref(), OLD, &late).await.unwrap();
+    assert_eq!(get(b.as_ref(), OLD).await.unwrap().revision, back.revision);
+    assert!(two.p.hub.stored().is_empty());
+    let mut running = back.value;
+    running["status"] = "running".into();
+    running["taking"] = true.into();
+    assert!(former.jobs.lane.saved_result(&running).unwrap().is_none());
+    assert_ne!(former.jobs.lane.take(&running).unwrap(), old_dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_after_transfer_observes_the_lander_stop_before_running() {
+    let mut two = Two::new();
+    let peers = [("test-b", linux())];
+    let (h, first) = two.tester("test-a", linux(), &peers);
+    let name = key(OLD);
+    let r = interrupted(&two, &h);
+    let build = field(&r, "build").unwrap().to_owned();
+    h.doc_create(&name, r).await.unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    first.jobs.rescue_one(h.as_ref(), &name).await.unwrap();
+    let reason = "ended: the gate failed on linux-x86_64";
+    two.p
+        .connect("lander")
+        .doc_create(
+            &format!("doc.lander.cancel.{build}"),
+            json!({"id":build,"reason":reason}),
+        )
+        .await
+        .unwrap();
+    let (_, restart) = two.tester("test-a", linux(), &peers);
+    restart.jobs.start(h.clone()).await.unwrap();
+    restart.jobs.drained().await;
+    let done = get(h.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(done["host"], "test-a");
+    assert_eq!(done["status"], "not-run");
+    assert_eq!(done["reason"], reason);
+    assert!(done["taking"].is_null());
+    restart.jobs.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_without_another_tick_resumes_the_saved_nightly_selection() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    let name = format!("doc.tester.nightly.tick.{}", linux());
+    let plan = json!({"host":"test-b","tick":{},"state":"choosing","runs":[]});
+    let seen = two.p.hub.gate("get:doc.tester.alive.test-b");
+    tester.jobs.start(h.clone()).await.unwrap();
+    tester.jobs.finish_discovery().await;
+    h.doc_create(&name, plan).await.unwrap();
+    seen.reached().await;
+    let queued = two.p.hub.gate(&format!("wrote:{name}"));
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    seen.open();
+    queued.reached().await;
+    let taken = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(taken.value["host"], "test-a");
+    assert_eq!(taken.value["state"], "choosing");
+    let finished = two.p.hub.gate(&format!("wrote:{name}"));
+    queued.open();
+    finished.reached().await;
+    finished.open();
+    tester.jobs.drained().await;
+    let saved = h.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(saved.value["state"], "queued");
+    assert_eq!(saved.value["claims"][0]["host"], "test-b");
+    tester.jobs.shutdown().await;
+}

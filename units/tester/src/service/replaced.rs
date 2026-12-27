@@ -61,10 +61,10 @@ pub(super) async fn check(h: &dyn Hub, r: &Value, build: &Value) -> Result<()> {
 
 /// End the run `id` if it is still queued. This write and the one that starts the run
 /// exclude each other. Made twice, it changes nothing more.
-async fn end_queued(h: &dyn Hub, id: &str, why: &str) -> Result<Doc> {
+async fn end_queued(owner: &Worker, h: &dyn Hub, id: &str, why: &str) -> Result<Doc> {
     let stop = cancel::reason(h, &get(h, id).await?.value).await?;
     amend(h, id, |r| {
-        let waits = r["status"] == "queued";
+        let waits = owner.current(r) && r["status"] == "queued";
         if waits {
             line::clear(r);
             not_run(
@@ -140,15 +140,15 @@ impl Worker {
                 && let Some(build) = self.sound_build(h, &old).await?
                 && let Some(why) = why(h, &old, &build).await?
             {
-                self.drop_queued(h, &id, &why).await?;
+                self.for_run(&old).drop_queued(h, &id, &why).await?;
             }
         }
         Ok(())
     }
 
     async fn drop_queued(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
-        let d = retry_unreachable(h, id, || end_queued(h, id, why)).await?;
-        if d.value["status"] != "not-run" {
+        let d = retry_unreachable(h, id, || end_queued(self, h, id, why)).await?;
+        if !self.current(&d.value) || d.value["status"] != "not-run" {
             return Ok(());
         }
         tracing::info!(%id, %why, "a run that waited is dropped");

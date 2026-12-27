@@ -746,6 +746,16 @@ impl Lane {
             "invalid output directory"
         );
         let dir = root.canonicalize()?.join(id);
+        // A run can return to this host. Keep each attempt separate, even
+        // when a crash left a complete result under the same run id.
+        let generation = r["claims"].as_array().map_or(0, Vec::len);
+        let dir = if generation == 0 {
+            dir
+        } else {
+            fs::create_dir_all(&dir)?;
+            ensure!(dir.symlink_metadata()?.is_dir(), "invalid run directory");
+            dir.join(format!("claim-{generation}"))
+        };
         fs::create_dir(&dir)?;
         drop(making);
         let index = self.cfg.root.join("index");
@@ -769,8 +779,18 @@ impl Lane {
             Err(e) => bail!("unreadable run index: {}", place(&e)),
             Ok(dir) => dir,
         };
+        let attempt = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("claim-"))
+            .is_some_and(|n| n.parse::<usize>().is_ok());
+        let run = if attempt {
+            dir.parent()
+        } else {
+            Some(dir.as_path())
+        };
         ensure!(
-            dir.file_name() == Some(id.as_ref()),
+            run.and_then(Path::file_name) == Some(id.as_ref()),
             "invalid run directory"
         );
         Ok(Some(dir))
@@ -783,6 +803,11 @@ impl Lane {
         let Some(dir) = self.indexed(id)? else {
             return Ok(None);
         };
+        if let Some(history) = r["claims"].as_array()
+            && !dir.ends_with(format!("claim-{}", history.len()))
+        {
+            return Ok(None);
+        }
         let bytes = match fs::read(dir.join(crate::store::SUMMARY_FILE)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             other => other?,
