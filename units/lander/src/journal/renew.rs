@@ -2158,6 +2158,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_drop_cannot_replace_a_confirmed_decision_with_less_or_another() {
+        let ask = LandAsk::named("demo", "ask", &json!({"pr":34,"head":"a".repeat(40)})).unwrap();
+        let mut row = Dropped {
+            by: "aside".into(),
+            ask,
+            aside: Some(json!({"attempt":"train","outcome":"landed"})),
+            confirmed: Some(json!({"mark":"first"})),
+        };
+        let archived = json!(row);
+        row.confirmed = None;
+        assert!(matches!(row.beside(&archived, "demo"), Beside::Enough));
+        row.confirmed = Some(json!({"mark":"second"}));
+        assert!(matches!(row.beside(&archived, "demo"), Beside::Other));
+    }
+
+    #[test]
     fn the_newest_fence_of_each_head_stays() {
         let row = |head: &str, after, over, ended| Fence {
             pr: 34,
