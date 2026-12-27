@@ -106,12 +106,7 @@ fn receipt(msg: &Message) -> Result<Option<Comment>, Handled> {
     }))
 }
 
-fn contract_read(msg: &Message) -> Option<Comment> {
-    let (schema, outcome) = match (msg.env.kind.as_str(), msg.env.v) {
-        (BLOCKED, 1) => ("evt.roles.blocked.v1", "blocked"),
-        (DONE, 2) => ("evt.roles.done.v2", "passed"),
-        _ => return None,
-    };
+fn contract_read(msg: &Message, outcome: &str) -> Option<Comment> {
     if msg.env.role.as_deref() != Some("designer")
         || !msg.env.sender.strip_prefix("bridge.").is_some_and(is_host)
     {
@@ -125,10 +120,7 @@ fn contract_read(msg: &Message) -> Option<Comment> {
     let head = about.head.as_deref().filter(|head| is_head(head))?;
     let pr = about.pr.filter(|pr| *pr > 0)?;
     let repo = about.repo.clone()?;
-    if !crate::schema::accepts(schema, &msg.body)
-        || (msg.env.kind == DONE
-            && (msg.body.get("for").is_some() || msg.body.get("ask").is_some()))
-    {
+    if msg.env.kind == DONE && (msg.body.get("for").is_some() || msg.body.get("ask").is_some()) {
         return None;
     }
     let said = block(msg.body["text"].as_str()?);
@@ -145,11 +137,18 @@ fn contract_read(msg: &Message) -> Option<Comment> {
 }
 
 fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
-    if msg.env.kind == SUBJECT {
-        receipt(msg)
-    } else {
-        Ok(contract_read(msg))
+    // The subscription receives every role's result. Check the event contract
+    // before deciding whether valid text belongs on a pull request.
+    let (schema, outcome) = match (msg.env.kind.as_str(), msg.env.v) {
+        (SUBJECT, _) => return receipt(msg),
+        (BLOCKED, 1) => ("evt.roles.blocked.v1", "blocked"),
+        (DONE, 2) => ("evt.roles.done.v2", "passed"),
+        _ => return Err(Handled::Refused("unsupported role result".into())),
+    };
+    if !crate::schema::accepts(schema, &msg.body) {
+        return Err(Handled::Refused("invalid role result".into()));
     }
+    Ok(contract_read(msg, outcome))
 }
 
 /// The comment's text, of a body that the schema accepts.
