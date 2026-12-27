@@ -98,7 +98,7 @@ fn helper() {
             // SAFETY: changes only who may inspect this process.
             assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
             let list = |name: &str| {
-                let mut cmd = sh(r#"ls -l /proc/$$/fd >"$1"; exit 42"#);
+                let mut cmd = sh(r#"ls -l /proc/$$/fd >"$1" && exit 42"#);
                 cmd.arg("sh").arg(dir.join(name));
                 cmd
             };
@@ -829,6 +829,8 @@ fn a_cap_that_cannot_be_inspected_starts_a_recorded_command() {
         let list = std::fs::read_to_string(dir.join(name)).unwrap();
         list.lines().filter(|l| l.contains("pipe:")).count()
     };
+    // Standard error is one, so an empty list does not pass.
+    assert_ne!(pipes("plain"), 0, "{text}");
     assert_eq!(pipes("recorded"), pipes("plain"), "{text}");
 }
 
