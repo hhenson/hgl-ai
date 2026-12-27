@@ -53,15 +53,34 @@ impl Clash {
     }
 
     /// Find the EVT of its places if an earlier version saved it without them.
-    pub(super) async fn date(&mut self, hub: &dyn Hub, history: &History) -> Result<()> {
+    /// `base` is the `main` that the note gives.
+    pub(super) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        history: &History,
+        base: Option<&str>,
+    ) -> Result<()> {
         if self.stated_in.is_none() {
-            self.stated_in = match history.mergeable_at(self.stated) {
-                Some(at) => at.origin,
-                None => Origin::past_end(hub, self.stated).await?,
-            };
+            let known = history.mergeable_at(self.stated);
+            let known = known.and_then(|at| at.origin);
+            self.stated_in = Some(known.unwrap_or(Origin::GONE));
         }
         if self.main_in.is_none() {
-            self.main_in = Origin::past_end(hub, self.main_at).await?;
+            const KINDS: [&str; 3] = [
+                "evt.lander.status",
+                "evt.lander.refused",
+                "evt.lander.landed",
+            ];
+            let names = |m: &Message| {
+                let main = if m.env.kind == "evt.lander.landed" {
+                    &m.body["merge"]["resulting_main"]
+                } else {
+                    &m.body["main"]
+                };
+                base.is_some() && main.as_str() == base
+            };
+            let found = Origin::of_place(hub, &KINDS, self.main_at, names).await?;
+            self.main_in = Some(found);
         }
         Ok(())
     }

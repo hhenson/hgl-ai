@@ -508,8 +508,14 @@ impl Order {
         {
             self.intent.objection_origin = proofs.said_origin(pr, head, at);
         }
+        if self.intent.action == "sendback" && self.intent.told_findings.is_none() {
+            // Its own text tells. The row has no finding yet that came since.
+            let note = self.intent.text.as_deref().unwrap_or_default();
+            self.intent.told_findings = Some(proofs.named_in(note, pr, head));
+        }
         if let Some(clash) = &mut self.intent.clash {
-            clash.date(hub, history).await?;
+            let base = self.intent.conflict.as_deref();
+            clash.date(hub, history, base).await?;
         }
         Ok(())
     }
@@ -530,7 +536,8 @@ impl Order {
                 let mut old = old.planned();
                 // An earlier version saved less of what the note is for.
                 old.objection_origin = old.objection_origin.or(want.objection_origin);
-                old.told_findings = old.told_findings.or_else(|| want.told_findings.clone());
+                // The text says which findings those are.
+                old.told_findings.clone_from(&want.told_findings);
                 if let (Some(clash), Some(new)) = (&mut old.clash, &want.clash) {
                     clash.dated_as(new);
                 }

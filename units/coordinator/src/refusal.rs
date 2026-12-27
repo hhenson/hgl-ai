@@ -259,8 +259,14 @@ impl Refusals {
     }
 
     /// Find the EVT of each place that an earlier version saved without it. `own`
-    /// is the request of the land step, with the Ready that it rests on.
-    pub async fn date(&mut self, hub: &dyn Hub, own: Option<(String, At)>) -> Result<()> {
+    /// is the request of the land step, with the Ready that it rests on. `born` is
+    /// the EVT of the PR's oldest event.
+    pub async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        own: Option<(String, At)>,
+        born: Option<Origin>,
+    ) -> Result<()> {
         for a in self.heard.values_mut().filter(|a| a.origin.is_none()) {
             let same = |m: &Message| {
                 let there = crate::lander::read(m).ok().flatten();
@@ -288,26 +294,23 @@ impl Refusals {
         }
         // An answer tells of what EVT its request's place is. Our own ask was
         // saved at the place of what made it, which tells nothing: it is taken to
-        // be of its Ready's EVT. One that nothing dates proves no current ask.
+        // be of its Ready's EVT. If all of the PR is of today's EVT, so is each ask.
+        // Any other proves no current ask: an answer in today's EVT that names it
+        // at that very place can be to an ask of an earlier one.
         let undated = |request: &&String| !self.asked_in.contains_key(*request);
         let undated: Vec<_> = self.asked.keys().filter(undated).cloned().collect();
+        if undated.is_empty() {
+            return Ok(());
+        }
+        let today = Origin::today(hub).await?;
+        let born = born.filter(|born| born.same_evt(&today));
         for request in undated {
             let seq = self.asked[&request];
             let own = own.as_ref().filter(|(id, _)| tries(id).0 == request);
             let known = self.said_at(&request, seq).or(own.map(|(_, at)| *at));
-            let origin = match known.and_then(|at| at.origin) {
-                Some(origin) => origin,
-                None => {
-                    let names = |m: &Message| {
-                        let refused = Refusal::read(m).ok().map(|r| r.request);
-                        let said = || crate::lander::read(m).ok().flatten()?.request;
-                        let named = refused.or_else(said);
-                        named.is_some_and(|id| tries(&id).0 == request)
-                    };
-                    Origin::of_place(hub, &ANSWERS, seq, names).await?
-                }
-            };
-            self.asked_in.insert(request, origin);
+            let origin = known.and_then(|at| at.origin).or(born);
+            self.asked_in
+                .insert(request, origin.unwrap_or(Origin::GONE));
         }
         Ok(())
     }

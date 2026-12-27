@@ -916,10 +916,12 @@ async fn a_review_of_todays_evt_renews_an_ask_that_an_older_answer_ended() {
 
 #[tokio::test]
 async fn an_undated_ask_of_an_earlier_visit_faults_no_later_one() {
-    // The row has the step of the ask, or has it no more.
-    for stands in [true, false] {
+    // The row has the step of the ask, or has it no more. The answer can come at
+    // the very place that the ask had.
+    for (stands, place) in [(true, 90), (false, 90), (true, 81), (false, 81)] {
         let (mut p, unit, ctx, _a) = queued_at(|_| (), 81).await;
-        let late = re(&p, refusal(90, "checks_failed", "BLOCKED", false));
+        let mut late = re(&p, refusal(0, "checks_failed", "BLOCKED", false));
+        late.env.id = "late".into();
         unmark(&ctx).await;
         if !stands {
             revise(&p, "coordinator", "doc.coordinator.pool", |v| {
@@ -930,13 +932,17 @@ async fn an_undated_ask_of_an_earlier_visit_faults_no_later_one() {
         remake(&p);
         queue(&p, None).await;
         // Today's EVT is past the place of the ask already.
+        upgrade(&p, place - 2);
+        inject(&p, &mut late);
+        assert_eq!(late.place.seq, place);
         upgrade(&p, 100);
         returns(&ctx).await;
-        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{stands}");
+        let case = format!("{stands} {place}");
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{case}");
         give(&ctx, &late).await;
-        assert!(all(&p, "note.sendback").is_empty(), "{stands}");
+        assert!(all(&p, "note.sendback").is_empty(), "{case}");
         give(&ctx, &receipt(&asks(&p)[1], 92, NEON, "clean")).await;
-        assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{stands}");
+        assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{case}");
         keeps_contracts(&mut p, &unit);
     }
 }
@@ -964,5 +970,55 @@ async fn a_ready_that_names_no_pull_request_counts_after_a_higher_old_close() {
         give(&ctx, &ready(53, HEAD, None)).await;
         let c = one(&ctx).await.choice.unwrap();
         assert_eq!((c.pr, c.ready_at), (41, 53), "{marked}");
+    }
+}
+
+#[tokio::test]
+async fn an_event_under_an_old_comparisons_id_and_place_gives_it_no_paths() {
+    for remade in [false, true] {
+        let mut wrote = writer(3);
+        wrote.body["family"] = json!("gpt");
+        let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), Some(wrote)).await;
+        let _a = p.answer_requests(&unit).await;
+        upgrade(&p, 20);
+        let put = |mut m: Message, id: &str| {
+            m.env.id = id.into();
+            inject(&p, &mut m);
+            m
+        };
+        let opened = || pr(0, "opened-with-files", HEAD, Some(12));
+        let pushed = |kind, push: u64| {
+            let mut m = pr(0, kind, HEAD, Some(12));
+            m.body["push"] = json!(push);
+            m
+        };
+        let first = put(opened(), "first");
+        let late = kept(&p, put(pushed("synchronized", 72), "late"));
+        let mut second = pushed("synchronized-with-files", 71);
+        second.body["whole"] = json!(true);
+        for m in [
+            first.clone(),
+            put(second, "second"),
+            put(pr(0, "read", HEAD, Some(12)), "read"),
+            put(ready(0, HEAD, Some(40)), "ready"),
+        ] {
+            give(&ctx, &m).await;
+        }
+        assert!(one(&ctx).await.choice.is_ok(), "{remade}");
+        if remade {
+            remake(&p);
+            upgrade(&p, first.place.seq - 2);
+            let mut other = opened();
+            other.body["files"] = json!(["design/card"]);
+            assert_eq!(put(other, "first").place.seq, first.place.seq);
+        }
+        // The later push makes the second comparison stale, so the first is due.
+        give(&ctx, &late).await;
+        let choice = one(&ctx).await.choice;
+        if remade {
+            assert!(choice.unwrap_err().contains("comparison"));
+        } else {
+            assert_eq!(choice.unwrap().assessment.bar, None);
+        }
     }
 }

@@ -238,7 +238,8 @@ impl Observation {
             let repo = repo.into();
             return Ok(Some(Task { repo, issue }));
         }
-        staged.refusals.date(hub, None).await?;
+        let born = staged.pull.born();
+        staged.refusals.date(hub, None, born).await?;
         if keep(&mut staged) {
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
@@ -326,7 +327,7 @@ pub(crate) struct Staged {
 impl Staged {
     /// Find the EVT of each place that an earlier version saved without it.
     pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
-        self.refusals.date(hub, None).await?;
+        self.refusals.date(hub, None, self.pull.born()).await?;
         for (id, said) in &mut self.withheld {
             // It named the pull request alone.
             said.date(hub, id, None).await?;
@@ -740,6 +741,11 @@ impl Pull {
             .map_or(first, |(at, _)| at)
     }
 
+    /// The EVT of the oldest event that is known of this PR.
+    pub fn born(&self) -> Option<Origin> {
+        self.stamps().first().and_then(|(at, _)| at.origin)
+    }
+
     /// The lowest EVT place that names this PR, of whatever EVT that is.
     pub fn first(&self) -> u64 {
         let earlier = self.earlier.iter().map(|(seq, _)| *seq);
@@ -776,8 +782,13 @@ impl Pull {
         if !self.files.contains_key(&at.seq)
             && let Some(id) = &stamp.source
             && let Some(m) = hub.fetch(id).await?
-            // A replay under the same ID cannot replace the expired original.
-            && m.place.stream == "EVT" && m.place.seq == at.seq
+            // A replay under the same ID cannot replace the expired original, nor
+            // can an event of a later EVT that got its ID and its place.
+            && m.place.stream == "EVT"
+            && at.is(&At {
+                seq: m.place.seq,
+                origin: Some(Origin::read(hub, &m).await?),
+            })
         {
             let original = Observation::read(&m)?;
             ensure!(

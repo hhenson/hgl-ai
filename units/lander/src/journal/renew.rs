@@ -930,6 +930,11 @@ impl Sorter<'_> {
             let event = Draft::new("evt.lander.landed", body.clone());
             state_once(hub, event.id(id).about(landed.ask.about())).await?;
         }
+        if !plan.prefix.is_empty() {
+            let tip = &plan.landed.as_ref().context("missing train tip")?.merge;
+            let rows = members().map(|m| (m.ask.pr, m.ask.head.as_str(), m.merge.as_str()));
+            train::published(hub, self.repo, tip, rows).await?;
+        }
         for fence in &plan.ended {
             self.end_fence(fence).await?;
         }

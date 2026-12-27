@@ -596,6 +596,21 @@ impl Proofs {
         found.or_else(|| held.next().map(|o| o.origin)).flatten()
     }
 
+    /// The places of the findings at this head that a send-back's note names.
+    pub fn named_in(&self, note: &str, pr: u64, head: &str) -> Vec<At> {
+        // A quoted line begins with its mark, so none can pass for a heading.
+        let named = |seq: u64| {
+            let end = format!(", receipt at EVT {seq}:");
+            let mut lines = note.lines();
+            lines.any(|l| l.starts_with("Findings from ") && l.ends_with(&end))
+        };
+        let all = self.seen.values();
+        all.filter(|s| s.pr == pr && s.head == head && s.verdict == "findings")
+            .filter(|s| named(s.seq))
+            .map(Seen::at)
+            .collect()
+    }
+
     /// Keep `evidence_bytes` of the evidence for a later round.
     pub fn record(&mut self, id: &str, mut seen: Seen, evidence_bytes: usize) {
         seen.evidence = bound(seen.evidence, evidence_bytes);

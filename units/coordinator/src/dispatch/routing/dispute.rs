@@ -152,15 +152,13 @@ impl Row {
         }
         let sent = self.routing.sendback.as_ref();
         // A finding of another EVT than the send-back's goes to the author first,
-        // unless the note has it. An earlier version did not save what it has.
+        // unless the note has it. So does one whose EVT is not known.
         let made = sent.and_then(|order| order.trigger_origin);
         let told = sent.and_then(|order| order.intent.told_findings.as_ref());
         let untold_yet = |at: &At| {
             let evts = at.origin.zip(made);
-            evts.is_some_and(|(origin, made)| match told {
-                Some(told) => !origin.same_evt(&made) && !told.iter().any(|t| t.is(at)),
-                None => origin.remade_since(&made),
-            })
+            !evts.is_some_and(|(origin, made)| origin.same_evt(&made))
+                && !told.is_some_and(|told| told.iter().any(|t| t.is(at)))
         };
         let mut found: BTreeMap<&str, Vec<At>> = BTreeMap::new();
         let mut news = false;
