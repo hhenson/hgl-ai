@@ -142,6 +142,21 @@ async fn a_review_with_a_full_account_goes_to_one_that_the_rules_add() {
     keeps_contracts(&mut p, &unit);
 }
 
+#[tokio::test]
+async fn a_review_park_leads_with_allowance_when_the_same_account_is_full() {
+    let (p, unit, ctx, m) = asking(true, |_| ()).await;
+    exhaust(&p, &ctx, "codex-b", "all", 1).await;
+    let answering = p.answer_requests(&unit).await;
+    waits(&p, &ctx, &m, "allowance").await;
+    let park = parks(&p).pop().unwrap();
+    let why = park.body["reason"].as_str().unwrap();
+    assert!(
+        why.contains("codex-b: account spent and account limit"),
+        "{why}"
+    );
+    assert!(answering.findings().is_empty());
+}
+
 /// The spent account is the only one, or stands beside a full one.
 #[tokio::test]
 async fn a_reading_that_shows_room_asks_for_the_review_that_waits() {
@@ -239,6 +254,57 @@ async fn a_first_review_that_takes_the_last_ones_only_place_is_for_the_owner() {
         assert_eq!((binds(&p).len(), waiting(&ctx).await), (0, 0));
     }
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_older_task_with_no_policy_eligible_review_reserves_nothing() {
+    for (first_review, reason) in [(true, "stage:first"), (false, "no rule matches")] {
+        let (p, unit, ctx, _) = setup_route(19, true, false).await;
+        add_account(&p, &ctx, "codex-b", "codex-c").await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+        r["dispatch_hold"]["holds"] = json!([]);
+        r["accounts"]["codex-c"]["workers"] = json!(1);
+        if first_review {
+            r["review"]["rule"][0]["path"][0]["stage"][1]["family_not_in"] =
+                json!(["authors", "stage:first"]);
+        } else {
+            for rule in r["review"]["rule"].as_array_mut().unwrap() {
+                rule["when"]["repo"] = json!(["another-repo"]);
+            }
+        }
+        r["mix"] = json!([
+            {"role":"review","class":"complex","models":[{"model":NEON,"accounts":["codex-b"]}]},
+            {"role":"review-final","class":"complex","models":[{"model":CARBON,"accounts":["codex-c"]}]},
+            {"role":"impl","class":"standard","models":[{"model":"model-a","accounts":["codex-c"]}]},
+            {"role":"review","class":"standard","models":[{"model":NEON,"accounts":["claude-b"]}]}
+        ]);
+    })
+    .await;
+        upgrade(&p, 20);
+        let answering = p.answer_requests(&unit).await;
+        let ready = placed(&p, "ready-1", ready(0, HEAD, Some(40)));
+        give(&ctx, &ready).await;
+        if first_review {
+            let first = asks(&p).pop().unwrap();
+            seated(&p, &first).await;
+            let clean = placed(&p, "clean-1", receipt(&first, 0, NEON, "clean"));
+            give(&ctx, &clean).await;
+        }
+        assert_eq!(asks(&p).len(), usize::from(first_review));
+        assert!(decisions(&p, "escalate").iter().any(|m| {
+            m.body["reason"]
+                .as_str()
+                .is_some_and(|why| why.contains(reason))
+        }));
+        assert_eq!(waiting(&ctx).await, 0);
+
+        let mut second = queued(&p, 30, 77).await;
+        second.body["names"] = json!(["complexity:standard", "ready", "risk:ordinary", "tooling"]);
+        give(&ctx, &second).await;
+        assert_eq!(crate::room::assigned(&p), [77]);
+        assert!(answering.findings().is_empty());
+    }
 }
 
 /// A failed pin update needs an implementor on claude-a, which is full or

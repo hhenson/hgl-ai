@@ -274,6 +274,10 @@ impl Worker {
             return Ok(());
         };
         if d.value["host"] != self.lane.cfg.host {
+            // A peer took it over, but not the checkout that it had here.
+            if had(&d.value, &self.lane.cfg.host) {
+                self.free_left(h.as_ref()).await?;
+            }
             return Ok(());
         }
         let (queued, place) = (d.value["status"] == "queued", owner::place(&d.value));

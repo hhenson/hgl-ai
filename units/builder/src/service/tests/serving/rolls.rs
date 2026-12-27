@@ -213,6 +213,38 @@ async fn the_wish_to_end_a_build_stays_until_its_end_is_written() {
     assert!(!next.end_asked(h, FIRST).await.unwrap());
 }
 
+/// The old builder lets such a build go, and could not free the checkout that it had.
+#[tokio::test(start_paused = true)]
+async fn the_checkout_of_a_build_that_moved_to_a_peer_is_freed_once_it_is_let_go() {
+    let site = Site::new(LINT).await;
+    site.list_build();
+    let (h, next) = (site.h.as_ref(), &site.worker);
+    let old = crate::live::Live::new(&next.lane.cfg.root);
+    assert!(old.take(FIRST).unwrap());
+    let mut row = site.ask(FIRST);
+    row["host"] = "host-b".into();
+    row["status"] = "running".into();
+    row["moved"] = json!([{"from":"host-a","at":"20261218T170000Z"}]);
+    h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+    let beside = next.look_beside(h).await.unwrap();
+    let freed = async {
+        let mut finished = next.finished.subscribe();
+        old.release(FIRST);
+        while next.held_beside(FIRST) || next.slots.available_permits() == 0 {
+            finished.changed().await.unwrap();
+        }
+    };
+    tokio::select! {
+        ended = next.follow_beside(&site.h, beside) => panic!("{ended:?}"),
+        () = freed => {}
+    }
+    let events = site.script.tree.lock().unwrap().events.clone();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["user"]["build"], FIRST);
+    assert!(!next.kept.has(FIRST));
+    assert_eq!(site.saved(FIRST).await, row);
+}
+
 /// Its thread cannot be stopped, and the next builder could have the checkout again.
 #[tokio::test(start_paused = true)]
 async fn the_lock_stays_while_a_landing_removes_a_checkout_also_after_a_second_stop() {

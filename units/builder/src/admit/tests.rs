@@ -132,6 +132,7 @@ pub(crate) fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime
         tests: Tests::default(),
         warnings_total: 0,
         warnings: BTreeMap::new(),
+        cxx_cache_unsaved: None,
         admission: None,
     }
 }

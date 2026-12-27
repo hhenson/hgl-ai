@@ -4,6 +4,7 @@ use crate::{build::Platform, exec::local::Local};
 use hgl_ai_kit::{Answer, Running, clock::ScriptedClock};
 use std::{fs, path::Path};
 
+mod absent;
 mod admission;
 mod away;
 mod election;

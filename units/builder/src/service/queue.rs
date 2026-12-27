@@ -436,6 +436,11 @@ impl Places {
         });
     }
 
+    /// How many TEST builds of `repo` may run at a time, by the figures in force.
+    pub(super) fn test_slots(&self, repo: &str) -> u32 {
+        self.0.borrow().test_slots.get(repo).copied().unwrap_or(0)
+    }
+
     pub(super) fn counts(&self) -> (u32, usize, usize) {
         let held = self.0.borrow();
         (

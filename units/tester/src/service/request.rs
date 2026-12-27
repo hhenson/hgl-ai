@@ -170,8 +170,9 @@ impl Worker {
         };
         self.check_here(h, m, &run)?;
         // A refused collision must not leave work for startup to resurrect.
+        let id = field(&run, "id")?;
         ensure!(
-            !self.intake.lock().await.contains(field(&run, "id")?),
+            !self.intake.lock().await.reserved.contains(id),
             "replacement id reserved"
         );
         Ok(run)
@@ -185,12 +186,7 @@ impl Worker {
     // Startup does not wait for the kit to give an unfinished request again.
     // Each binding gets one attempt here. A missing reply must not hold
     // up dispatch or prevent the kit service from starting.
-    pub(super) async fn restore_requests(&self, h: &Bus, rows: Vec<Value>) {
-        let known = Arc::new(
-            rows.into_iter()
-                .filter_map(|r| r["id"].as_str().map(str::to_owned))
-                .collect(),
-        );
+    pub(super) async fn restore_requests(&self, h: &Bus, known: Arc<BTreeSet<String>>) {
         let discover = async |prefix: &str| {
             if let Err(e) = self.restore_prefix(h, prefix, &known).await {
                 tracing::warn!(%prefix, %e, "request list needs recovery");
@@ -295,7 +291,7 @@ impl Worker {
             return Ok(());
         }
         let id = field(&run, "id")?;
-        if known.contains(id) || self.intake.lock().await.contains(id) {
+        if known.contains(id) || self.intake.lock().await.reserved.contains(id) {
             return Ok(());
         }
         ensure!(doc.value["id"] == id, "binding names another run");

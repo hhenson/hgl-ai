@@ -1,5 +1,30 @@
 use super::*;
 
+/// Publish the latest file and byte counts at most once a second. Preparation
+/// never waits for this. Its next revision clears the last report.
+pub(super) async fn fetching(
+    h: &dyn Hub,
+    id: &str,
+    mut updates: tokio::sync::watch::Receiver<Value>,
+) {
+    let clock = h.clock();
+    while updates.changed().await.is_ok() {
+        let now = updates.borrow_and_update().clone();
+        if let Err(e) = amend(h, id, |r| {
+            ensure!(r["status"] == "running", "ended");
+            r["fetching"] = now.clone();
+            Ok(true)
+        })
+        .await
+        {
+            tracing::warn!(%id,%e,"fetch progress not stated");
+        }
+        clock
+            .until(clock.now() + chrono::Duration::seconds(1))
+            .await;
+    }
+}
+
 /// One statement of progress until it is sent. The rest of its event is the
 /// run's own and is added then, so a hub that is slow holds back no copies.
 pub(super) struct Change {

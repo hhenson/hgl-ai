@@ -115,7 +115,7 @@ impl Worker {
     }
 
     /// After [`Worker::hand_over`]: wait until the last build here has ended, and end those
-    /// that the next builder names.
+    /// that the next builder names. Meanwhile no peer may take the host for one that is away.
     pub(crate) async fn finish_held(&self, h: &dyn Hub) {
         let ids: Vec<_> = self.active.lock().unwrap().keys().cloned().collect();
         let ends = futures::future::join_all(ids.iter().map(|id| self.follow_end(h, id)));
@@ -129,6 +129,7 @@ impl Worker {
             () = self.drained() => {}
             () = async { ends.await; std::future::pending().await } => {}
             () = kept => {}
+            () = self.beats_after_handover(h) => {}
         }
     }
 

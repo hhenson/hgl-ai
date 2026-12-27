@@ -188,6 +188,37 @@ pub(super) fn held(gate: Option<&Gate>, facts: &Checked<'_>) -> Held {
     }
 }
 
+pub(super) fn claim_gate(
+    row: &Row,
+    candidate: &Candidate,
+    rules: &Rules,
+    landing: &crate::LandingSettings,
+    reason_bytes: usize,
+) -> Option<Gate> {
+    if !candidate.area.needs_read() {
+        return None;
+    }
+    let to = match reader(row, candidate, rules) {
+        Ok(to) => to,
+        Err(why) => return Some(Gate::Refused(why)),
+    };
+    let gate = row
+        .routing
+        .read
+        .as_ref()
+        .filter(|read| read.order.sent && row.visits(&read.order))
+        .filter(|read| read.order.intent.recipient.as_ref() == Some(&to))
+        .map_or(Gate::Waits, |read| {
+            read.judge(
+                landing,
+                subject(candidate),
+                row.proofs.last_request(),
+                reason_bytes,
+            )
+        });
+    Some(gate)
+}
+
 /// The designer's topic of the task, if the designer can read this change.
 fn reader(row: &Row, c: &Candidate, rules: &Rules) -> Result<Seat, String> {
     let designer = control(rules, "designer").ok_or_else(|| {
@@ -233,6 +264,10 @@ impl Read {
             returned: false,
             again: false,
         }
+    }
+
+    pub(super) fn order_mut(&mut self) -> &mut Order {
+        &mut self.order
     }
 
     /// Whether a new request for this pull request comes after a round of its
@@ -510,7 +545,9 @@ impl Handling<'_> {
                 },
                 None => {
                     let supersedes = old.filter(|o| o.sent).map(|o| o.id.clone());
-                    request(&j.row.task, c, to, (trigger, *rev, at), supersedes)
+                    let ready = j.row.review.ready_place(&j.row.task, rules, c);
+                    let from = self.place_of(hub, trigger).await?;
+                    request(&j.row.task, (c, ready), to, (from, *rev, at), supersedes)
                 }
             };
             let earlier = j.row.routing.read.as_ref();
@@ -547,11 +584,12 @@ impl Handling<'_> {
 
 fn request(
     task: &Task,
-    c: &Candidate,
+    (c, ready): (&Candidate, At),
     to: Seat,
-    (trigger, pool, rules): (u64, Revision, Revision),
+    (from, pool, rules): (At, Revision, Revision),
     supersedes: Option<String>,
 ) -> Order {
+    let trigger = from.seq;
     let id = format!("read-{trigger}-{}-{}", pool.0, crate::review::scope(task));
     let (why, title) = if c.area.contracts {
         (
@@ -569,7 +607,9 @@ fn request(
     let mut order = Order {
         id,
         trigger,
-        visit: c.ready_at,
+        trigger_origin: from.origin,
+        visit: ready.seq,
+        visit_origin: ready.origin,
         intent,
         revision: rules,
         supersedes,

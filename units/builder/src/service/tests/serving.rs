@@ -908,6 +908,46 @@ async fn a_pass_outlives_a_hub_that_is_away_as_it_ends() {
     assert_eq!(row["status"], "pass", "{row}");
     assert!(*missed.lock().unwrap() >= 3);
     site.worker.drained().await;
+    // Nothing said then whose build it was, so that progress is not told.
+    let told = site
+        .memory
+        .stored()
+        .into_iter()
+        .map(|m| m.decode().unwrap());
+    let mut steps = told
+        .filter(|m| m.env.kind == "evt.builder.progress")
+        .map(|m| m.body["fields"][0].clone());
+    assert!(steps.all(|steps| steps["value"] != steps["total"]));
+}
+
+/// hgl-ai#6162: main has moved on since the former builder of the build chose it. And the
+/// build was here before, so its files are in the way.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_moved_uses_what_its_former_attempt_had_chosen() {
+    for recipe in [None, Some(1)] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let main = "9".repeat(40);
+        let mut row = site.ask(FIRST);
+        row["moved"] = json!([{"from":"host-a","at":"20261218T170000Z"},
+            {"from":"host-b","at":"20261218T180000Z"}]);
+        row["resolved"] = json!({"main":main,"recipe_rev":recipe});
+        let logs = site.root.path().join("task/logs").join(FIRST);
+        let stale = logs.join("artifacts/lint@first/report");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, "old").unwrap();
+        site.worker.submit(site.h.clone(), row).await.unwrap();
+        let row = site.ended(FIRST).await;
+        site.worker.drained().await;
+        if recipe.is_some() {
+            assert_eq!(row["status"], "not-run", "{row}");
+            let why = row["reason"].as_str().unwrap();
+            assert!(why.starts_with("the recipe is not the one"), "{why}");
+            continue;
+        }
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["checked_base"], main);
+        assert!(logs.is_dir() && !stale.exists());
+    }
 }
 
 #[tokio::test(start_paused = true)]
