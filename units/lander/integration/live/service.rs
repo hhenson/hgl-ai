@@ -668,6 +668,9 @@ async fn answer_gate(
     for k in ["id", "repo", "head", "unit", "platform", "arch"] {
         built[k] = m.body[k].clone();
     }
+    if let Some(host) = builder.host() {
+        built["host"] = json!(host);
+    }
     if work == Work::LinuxAsX86 {
         built["arch"] = json!("x86_64");
     }
@@ -710,7 +713,12 @@ async fn answer_gate(
     build["asked"] = json!({"request":m.to_json()});
     let key = format!("doc.builder.build.{id}");
     match builder.doc_get(&key).await? {
-        Some(queued) => builder.doc_update(&key, build, queued.revision).await?,
+        Some(queued) => {
+            if let Some(moved) = queued.value.get("moved") {
+                build["moved"] = moved.clone();
+            }
+            builder.doc_update(&key, build, queued.revision).await?
+        }
         None => builder.doc_create(&key, build).await?,
     };
     let event = Draft::new("evt.builder.built", built.clone()).v(2);
@@ -733,6 +741,10 @@ async fn answer_gate(
     );
     run["id"] = json!(run_id);
     run["build"] = json!(id);
+    run["builder"] = built["host"].clone();
+    if let Some(host) = tester.host() {
+        run["host"] = json!(host);
+    }
     run["asked"]["event"]["build"] = json!(id);
     run["asked"]["event"]["unit"] = built["unit"].clone();
     run["asked"]["event"]["id"] = json!(format!("built-{id}"));
@@ -2323,6 +2335,94 @@ async fn dropped_at(fleet: &Fleet, head: &str, request: &str, id: &str) -> Resul
     let reply = fleet.ask("operator", drop).await?;
     assert_eq!(reply.state, Said::Done, "{reply:?}");
     assert_eq!(fleet.asks().await?, json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_gate_completion_leaves_a_dropped_ask_retired() -> Result<()> {
+    use futures::FutureExt;
+
+    let clock = ScriptedClock::at_epoch();
+    let idle = Arc::new(tokio::sync::Notify::new());
+    // Watch the repository loop's lease refresh wait at the end of a clean round.
+    let hub = memory(Watched(clock.clone(), seconds(41), idle.clone()));
+    hub.unit("builder", "builder", true);
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let fleet = Fleet::new(connect, clock, Work::Slow("demo")).await?;
+    fleet.figures("lease_seconds=123\nlease_refreshes=3")?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| {
+        hub.writes()
+            .iter()
+            .any(|w| w.name.starts_with("doc.builder.build.") && w.value["status"] == "queued")
+    })
+    .await;
+    let request = fleet.gates.lock().unwrap()[0].clone();
+    let id = request.body["id"].as_str().unwrap();
+    let key = format!("doc.builder.build.{id}");
+    let original = fleet.hub("builder");
+    let replacement = fleet.hub("builder.build-b");
+    let queued = original.doc_get(&key).await?.unwrap();
+    let mut row = queued.value;
+    row["host"] = json!("build-a");
+    let revision = original
+        .doc_update(&key, row.clone(), queued.revision)
+        .await?;
+    row["host"] = json!("build-b");
+    row["moved"] = json!([{"from":"build-a","at":utc_stamp(fleet.clock.now())}]);
+    replacement.doc_update(&key, row, revision).await?;
+    dropped(&fleet, "land-34", "drop-1").await?;
+
+    let requests = || {
+        hub.sent_calls()
+            .iter()
+            .filter(|(subject, _)| subject.starts_with("req.builder.run"))
+            .count()
+    };
+    let count = requests();
+    assert_eq!(count, 1);
+    let tester = fleet.hub("tester");
+    answer_gate(
+        &*replacement,
+        &*tester,
+        Work::Pass,
+        &request,
+        id,
+        &fleet.rig.staged.tree,
+    )
+    .await?;
+    let completed = stated(&hub, "evt.builder.built").pop().unwrap();
+    assert_eq!(completed.env.sender, "builder.build-b");
+    assert_eq!(completed.body["id"], id);
+    assert_eq!(completed.body["host"], "build-b");
+    let finished = replacement.doc_get(&key).await?.unwrap().value;
+    assert_eq!(finished["moved"][0]["from"], "build-a");
+    assert_eq!(finished["asked"]["request"], request.to_json());
+    let through = stated(&hub, "evt.tester.verdict").last().unwrap().place.seq;
+    hub.until(|hub| {
+        hub.writes().iter().any(|w| {
+            w.name == EVIDENCE
+                && w.value["through"]
+                    .as_u64()
+                    .is_some_and(|seq| seq >= through)
+        })
+    })
+    .await;
+    // Discard any wait reported before the completion was read.
+    let _ = idle.notified().now_or_never();
+    tokio::select! {
+        biased;
+        ended = lander.work() => panic!("{ended:?}"),
+        () = idle.notified() => {}
+    }
+    assert_eq!(fleet.asks().await?, json!([]));
+    assert_eq!(requests(), count);
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
     Ok(())
 }
 

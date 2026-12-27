@@ -926,21 +926,26 @@ mod tests {
         let id = "20261218-181500-000018";
         let row = json!({
             "id":id,"host":"test-a","status":"running","taking":true,
-            "claims":[{"host":"test-b"}]
+            "claims":[{"host":"test-a"},{"host":"test-b"}]
         });
         let owner = w.for_run(&row);
         let dir = w.lane.take(&row).unwrap();
         let h = site.h.as_ref();
         h.doc_create(&key(id), row).await.unwrap();
+        // A startup retry from the first local claim sees the run back
+        // on this host, but cannot finish its read until after the rename.
+        let read = site.memory.gate(&format!("get:{}", key(id)));
+        let stale = w.follow_return(site.h.clone(), id.into(), ReturnCheck::Restore);
+        read.reached().await;
         let cut = crate::cut::Cut::new(site.h.clone());
         *cut.offline.lock().unwrap() = Some(key(id));
         w.quiesce();
         let cancel = Cancel::default();
         owner.give_back(cut, id, dir, &cancel).await.unwrap();
-        // A retry from an earlier generation on the same host cannot
-        // use the new owner's marker to change the run.
-        let stale = w.requeue(h, id, None).await.unwrap();
-        assert_eq!(stale.value["status"], "running");
+        assert!(owner.return_marker(id).exists());
+        read.open();
+        stale.await.unwrap();
+        assert!(owner.return_marker(id).exists());
         assert_eq!(get(h, id).await.unwrap().value["status"], "running");
         w.shutdown().await;
         let mut changes = h.doc_watch(&key(id)).await.unwrap();

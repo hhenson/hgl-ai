@@ -616,6 +616,9 @@ enum ReturnCheck {
 pub struct Worker {
     // Fixed on the clone doing a job, including its delayed outcome retries.
     generation: usize,
+    // Only fetches handed back during this drain replace startup markers.
+    // Serialize replacement and retirement across all claim generations.
+    return_generations: Arc<Mutex<HashMap<String, usize>>>,
     rescue: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) lane: Arc<Lane>,
     active: Active,
@@ -670,6 +673,7 @@ impl Worker {
             .unwrap_or(lane.cfg.resources.concurrency.max(1));
         Self {
             generation: 0,
+            return_generations: Default::default(),
             rescue: Default::default(),
             lane: Arc::new(lane),
             active: Default::default(),
@@ -820,7 +824,7 @@ impl Worker {
         }
         // A blocked queue write must not delay unrelated runs or startup.
         for (id, worker) in returns {
-            worker.follow_return(h.clone(), id, ReturnCheck::Restore);
+            drop(worker.follow_return(h.clone(), id, ReturnCheck::Restore));
         }
         // Discovery can wait on historical documents. The kit must be
         // able to serve requests while this worker fills gaps in the queue.
@@ -1192,7 +1196,7 @@ impl Worker {
             }
             // Includes returns from admission, reuse and interrupted fetches.
             if worker.line.borrow().returned.contains(&id) {
-                worker.follow_return(h, id, ReturnCheck::Registration);
+                drop(worker.follow_return(h, id, ReturnCheck::Registration));
             }
         });
     }
@@ -1371,6 +1375,10 @@ impl Worker {
     }
 
     fn retire_return(&self, id: &str) -> Result<()> {
+        let generations = self.return_generations.lock().unwrap();
+        if generations.get(id).is_some_and(|g| *g != self.generation) {
+            return Ok(());
+        }
         if let Err(e) = std::fs::remove_file(self.return_marker(id))
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -1386,10 +1394,13 @@ impl Worker {
     }
 
     fn count_return(&self, id: &str) {
-        self.line.send_if_modified(|line| {
-            // An end may have retired the marker since the queue read.
-            self.return_marker(id).exists() && line.returned.insert(id.to_owned())
-        });
+        // An end or a later claim may have replaced the marker since the read.
+        let generations = self.return_generations.lock().unwrap();
+        if generations.get(id).is_none_or(|g| *g == self.generation)
+            && self.return_marker(id).exists()
+        {
+            self.count_queued(id);
+        }
     }
 
     fn still_queued(&self, row: &Value) -> bool {
@@ -1420,7 +1431,12 @@ impl Worker {
 
     // Only the successor writes. Observers hold no place, never join
     // the drain and can drop a pending hub request at shutdown.
-    fn follow_return(&self, h: Bus, id: String, check_for: ReturnCheck) {
+    fn follow_return(
+        &self,
+        h: Bus,
+        id: String,
+        check_for: ReturnCheck,
+    ) -> tokio::task::JoinHandle<()> {
         let worker = self.clone();
         let restore = matches!(check_for, ReturnCheck::Restore);
         let mut stop = self.stop.subscribe();
@@ -1468,7 +1484,7 @@ impl Worker {
                 _ = stop.wait_for(|s| *s) => {}
                 () = follow => {}
             }
-        });
+        })
     }
 
     async fn requeue(&self, h: &dyn Hub, id: &str, cancel: Option<&Cancel>) -> Result<Doc> {
@@ -1499,12 +1515,16 @@ impl Worker {
     ) -> Result<()> {
         let (lane, run) = (self.lane.clone(), id.to_owned());
         let marker = self.return_marker(id);
+        let generations = self.return_generations.clone();
+        let generation = self.generation;
         tokio::task::spawn_blocking(move || -> Result<()> {
             lane.clear_scratch(Some(&run));
             crate::lane::cleanup::task(&dir)?;
             // Leave proof for the next lock holder that no step ran, even
             // if the hub never answers or the update loses its reply.
-            std::fs::rename(lane.cfg.root.join("index").join(run), marker)?;
+            let mut generations = generations.lock().unwrap();
+            std::fs::rename(lane.cfg.root.join("index").join(&run), marker)?;
+            generations.insert(run, generation);
             Ok(())
         })
         .await??;
@@ -1534,7 +1554,8 @@ impl Worker {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(%id, %e, "leaving queue return for the next tester");
-                self.follow_return(h.clone(), id.to_owned(), ReturnCheck::PendingWrite);
+                let check = ReturnCheck::PendingWrite;
+                drop(self.follow_return(h, id.to_owned(), check));
                 return Ok(());
             }
         };
