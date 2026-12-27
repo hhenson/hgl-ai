@@ -790,6 +790,41 @@ fn a_run_that_outlived_its_role_ends_before_its_work_is_committed() {
     }
 }
 
+/// The adaptor is in the record of the run before it has its prompt, so before a model can
+/// write. Without a hard limit of its own the run also has a mark.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_adaptor_is_recorded_before_it_has_its_prompt() {
+    use std::os::unix::process::CommandExt as _;
+    for limited in [false, true] {
+        let f = Fixture::new();
+        f.adaptor(
+            r#"grep -l "\"pid\":$$," state/hgl-ai/roles/*.run.known >recorded || :
+exec run/program "$@""#,
+        );
+        let j = assign();
+        let mut role = f.command(&j);
+        if limited {
+            let limit = libc::rlimit {
+                rlim_cur: 1_000,
+                rlim_max: 1_000,
+            };
+            // SAFETY: setrlimit only reads the struct.
+            unsafe {
+                role.pre_exec(move || match libc::setrlimit(libc::RLIMIT_RTTIME, &limit) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                })
+            };
+        }
+        let output = role.output().unwrap();
+        let r = f.checked(&j, &["--request", "request", "--json"], output);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        let recorded = fs::read_to_string(f.root.join("recorded")).unwrap();
+        assert_eq!(recorded.lines().count(), 1, "{recorded}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 const CLOSED: &str = "HGL_AI_TEST_CLOSED";
 

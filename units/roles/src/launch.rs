@@ -6,7 +6,7 @@ use crate::{
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{LAYERS_ENV, REPO_ENV, TURN_ENV},
     job::Job,
-    limits::{Limits, TURN_GIB},
+    limits::{Limits, RUN_POLL_MS, TURN_GIB},
     note_send::TurnHandler,
     redact::{redact, single_line},
     soft_limit,
@@ -20,6 +20,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
@@ -651,12 +652,24 @@ pub async fn launch(
             libc::kill(-pid, libc::SIGTERM);
         }
     };
+    let adaptor = format!("seat-{}", j.binding.runtime);
+    let poll = Duration::from_millis(Limits::read(env).count(&RUN_POLL_MS));
+    let over = std::cell::Cell::new(false);
+    let (given, adaptor, over) = (&given, adaptor.as_str(), &over);
     let marked = std::cell::Cell::new(None);
     let marks = &marked;
     let turn = async {
         let write = async move {
-            stdin.write_all(prompt.as_bytes()).await?;
-            stdin.flush().await?;
+            // A recovery has to know the adaptor before it can have anything to do.
+            let recorded = given.recorded(pid, adaptor, poll, over).await;
+            let recorded = recorded.inspect_err(|e| {
+                tracing::error!("the run is stopped before its prompt: {e:#}");
+                stop();
+            })?;
+            if recorded {
+                stdin.write_all(prompt.as_bytes()).await?;
+                stdin.flush().await?;
+            }
             // The adaptor has all of the prompt, and starts no model before its end, which is
             // when `stdin` closes. Only now can a model be shown the merge.
             if j.writes() {
@@ -664,16 +677,10 @@ pub async fn launch(
                 marks.set(Some(mark.inspect_err(|_| stop())?));
             }
             drop(stdin);
+            ensure!(recorded, "the run ended before it had its prompt");
             anyhow::Ok(())
         };
-        let mut looked = false;
-        let seat = lines(stdout, |line| {
-            // The adaptor runs, in the session and slice that cap gave it.
-            if !std::mem::replace(&mut looked, true) {
-                given.look();
-            }
-            run.seat_line(line)
-        });
+        let seat = lines(stdout, |line| run.seat_line(line));
         let cap = lines(stderr, |line| {
             let Some(bytes) = line else { return Ok(()) };
             let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
@@ -691,7 +698,12 @@ pub async fn launch(
             }
             Ok(())
         });
-        tokio::join!(child.wait(), write, seat, cap)
+        let ended = async {
+            let status = child.wait().await;
+            over.set(true);
+            status
+        };
+        tokio::join!(ended, write, seat, cap)
     };
     let ((status, written, seat, cap), end) = tokio::select! {
         done=control.beside(turn,limits,out,stop)=>done,

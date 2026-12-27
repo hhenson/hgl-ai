@@ -320,27 +320,80 @@ impl Idle {
 }
 
 impl Given {
-    /// Record which processes the run has now, for a recovery after the role and cap are
-    /// gone. The caller does this once the adaptor runs. A failure is only logged: then
-    /// the recovery has less to go by, as before this.
+    /// Wait until the adaptor runs below `cap`, and record the processes of the run. Only
+    /// then may the adaptor get its prompt: a recovery knows it from there on, also where
+    /// the role and cap are gone, and before it nothing has a task to write for. False
+    /// where cap `ended` first.
     #[cfg(target_os = "linux")]
-    pub fn look(&self) {
-        let look = || -> Result<()> {
-            let file = crate::turn::open_lock(&self.path)?;
-            let mut run = String::new();
-            (&file).take(64).read_to_string(&mut run)?;
-            let run = snapshot::read(&self.path, &run)?;
-            imp::members(&self.path, &file, Some(&run), &mut Groups::default())?;
-            Ok(())
-        };
-        if let Err(e) = look() {
-            tracing::warn!("the processes of the run are not recorded: {e:#}");
+    pub async fn recorded(
+        &self,
+        cap: i32,
+        adaptor: &str,
+        poll: Duration,
+        ended: &std::cell::Cell<bool>,
+    ) -> Result<bool> {
+        /// Looks that may fail in a row, and those for an adaptor whose program has another
+        /// name than its command.
+        const TRIES: u32 = 20;
+        let (mut failed, mut unnamed) = (0, 0);
+        let mut wait = poll;
+        while !ended.get() {
+            match self.look(cap, adaptor, unnamed >= TRIES) {
+                Ok(ties::Begun::Adaptor(_)) => return Ok(true),
+                Ok(begun) => {
+                    failed = 0;
+                    unnamed += u32::from(matches!(begun, ties::Begun::Session(_)));
+                }
+                Err(e) if failed >= TRIES => {
+                    return Err(e.context("the processes of the run are not recorded"));
+                }
+                Err(_) => failed += 1,
+            }
+            // Cap can wait for memory for minutes before it starts the adaptor.
+            sleep(wait).await;
+            wait = (wait * 2).min(poll.max(Duration::from_secs(1)));
         }
+        Ok(false)
+    }
+
+    /// [`ties::Begun::Adaptor`] once it is recorded, or with `any` the session of cap's
+    /// command in its place.
+    #[cfg(target_os = "linux")]
+    fn look(&self, cap: i32, adaptor: &str, any: bool) -> Result<ties::Begun> {
+        use ties::Begun;
+        let begun = ties::begun(cap, adaptor, &|path: &std::path::Path| std::fs::read(path))?;
+        let proc = match begun {
+            Begun::Adaptor(proc) => proc,
+            Begun::Session(proc) if any => proc,
+            begun => return Ok(begun),
+        };
+        if self.record()?.contains_key(&proc) {
+            return Ok(Begun::Adaptor(proc));
+        }
+        Ok(Begun::No)
+    }
+
+    /// Record which processes the run has now.
+    #[cfg(target_os = "linux")]
+    fn record(&self) -> Result<Found> {
+        let file = crate::turn::open_lock(&self.path)?;
+        let mut run = String::new();
+        (&file).take(64).read_to_string(&mut run)?;
+        let run = snapshot::read(&self.path, &run)?;
+        imp::members(&self.path, &file, Some(&run), &mut Groups::default())
     }
 
     /// Cap records its groups itself (`registration.rs`).
     #[cfg(not(target_os = "linux"))]
-    pub fn look(&self) {}
+    pub async fn recorded(
+        &self,
+        _cap: i32,
+        _adaptor: &str,
+        _poll: Duration,
+        _ended: &std::cell::Cell<bool>,
+    ) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 fn taken(file: &File) -> Result<bool> {
@@ -380,7 +433,7 @@ mod imp {
 
         /// A pidfd becomes readable on exit, including before the parent reaps
         /// the zombie. Signal zero alone can still succeed in that interval.
-        fn exited(&self) -> bool {
+        pub(super) fn exited(&self) -> bool {
             self.exit_notification(0)
         }
 
@@ -547,10 +600,12 @@ mod imp {
         if let Some(known) = known {
             let members: Vec<Proc> = found.keys().copied().collect();
             let tied = known.extend(path, members.into_iter(), rest, &read)?;
-            found.extend(
-                tied.into_iter()
-                    .filter(|(_, bound)| !bound.gone() && !bound.exited()),
-            );
+            let live = |(_, bound): &(Proc, Bound)| !bound.gone() && !bound.exited();
+            found.extend(tied.procs.into_iter().filter(live));
+            // Those that are known end first. Then this one holds the checkout.
+            if tied.unsure && found.is_empty() {
+                anyhow::bail!("in-use");
+            }
         }
         Ok(found)
     }

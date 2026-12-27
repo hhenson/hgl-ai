@@ -63,11 +63,14 @@ mod tests {
     use tokio::process::{Child, ChildStdin, ChildStdout};
 
     struct Writer {
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         given: Given,
         holder: Child,
         input: ChildStdin,
         output: BufReader<ChildStdout>,
         pid: i32,
+        #[cfg(target_os = "linux")]
+        bound: imp::Bound,
     }
 
     impl Writer {
@@ -103,6 +106,8 @@ mod tests {
                 input,
                 output,
                 pid,
+                #[cfg(target_os = "linux")]
+                bound: imp::bind(pid).unwrap().unwrap(),
             };
             // Only cat, after closing the lock and completing exec, can answer.
             writer.echo().await;
@@ -123,6 +128,9 @@ mod tests {
         }
 
         async fn eof(&mut self) {
+            // Only a guard: without it a writer that survives would hang the read.
+            #[cfg(target_os = "linux")]
+            assert!(self.bound.exit_notification(30_000), "the writer survives");
             assert_eq!(self.output.read(&mut [0]).await.unwrap(), 0);
         }
     }
@@ -359,6 +367,46 @@ mod tests {
         other.kill().await.unwrap();
     }
 
+    /// The realtime limit of this process, lowered to `max` first.
+    #[cfg(target_os = "linux")]
+    fn realtime(max: Option<u64>) -> libc::rlimit {
+        let mut limit = libc::rlimit {
+            rlim_cur: max.unwrap_or(0),
+            rlim_max: max.unwrap_or(0),
+        };
+        // SAFETY: both calls only read or write the struct.
+        unsafe {
+            if max.is_some() {
+                assert_eq!(libc::setrlimit(libc::RLIMIT_RTTIME, &limit), 0);
+            }
+            assert_eq!(libc::getrlimit(libc::RLIMIT_RTTIME, &mut limit), 0);
+        }
+        limit
+    }
+
+    /// An account with a hard limit gets no mark. The writer is as in the case below.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_recorded_writer_is_ended_where_there_is_no_room_for_a_mark() {
+        if !alone("a_recorded_writer_is_ended_where_there_is_no_room_for_a_mark") {
+            return;
+        }
+        // This process is alone, so no other case has the limit.
+        realtime(Some(1000));
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let mut writer = Writer::start_as(&runs, r#"setsid env -i "$(command -v cat)""#).await;
+        let limits = std::fs::read(format!("/proc/{}/limits", writer.pid)).unwrap();
+        let run = std::fs::read_to_string(&runs.path).unwrap();
+        assert!(!mark::has(&limits, mark::of(&run).unwrap()));
+        let found = writer.given.record().unwrap();
+        assert!(found.keys().any(|p| p.pid == writer.pid));
+        drop(found);
+        writer.orphan().await;
+        drop(settle_refused(&runs, writer.pid).await.0.unwrap());
+        writer.eof().await;
+    }
+
     /// What cap launches leads a session of its own, also where it has no slice. Here the
     /// supervisor is gone before the first look. The writer has no lock, no parent of the
     /// run, another group and session, and an empty environment, and ignores TERM.
@@ -368,6 +416,11 @@ mod tests {
         if !alone("a_writer_that_only_its_mark_ties_to_the_run_is_ended") {
             return;
         }
+        assert_eq!(
+            realtime(None).rlim_max,
+            libc::RLIM_INFINITY,
+            "this case needs an account without a hard RLIMIT_RTTIME"
+        );
         let dir = tempfile::tempdir().unwrap();
         let runs = lock(&dir);
         for refused in [true, false] {
@@ -401,7 +454,7 @@ mod tests {
         let runs = lock(&dir);
         let known = runs.path.with_extension("known");
         for during in [true, false] {
-            let cat = r#"setsid prlimit --rttime=5000000:5000000 env -i "$(command -v cat)""#;
+            let cat = r#"setsid prlimit --rttime=1000:1000 env -i "$(command -v cat)""#;
             let mut writer = Writer::start_as(&runs, cat).await;
             let limits = std::fs::read(format!("/proc/{}/limits", writer.pid)).unwrap();
             assert!(!mark::has(
@@ -410,7 +463,7 @@ mod tests {
             ));
             assert!(!known.exists());
             if during {
-                writer.given.look();
+                writer.given.record().unwrap();
                 assert!(known.exists());
                 writer.orphan().await;
             }
