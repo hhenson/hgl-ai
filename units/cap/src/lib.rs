@@ -673,7 +673,7 @@ pub fn scope_reporter(command: &[OsString]) -> i32 {
     report_scope(command, None)
 }
 
-fn report_scope(command: &[OsString], begun: Option<&Path>) -> i32 {
+fn report_scope(command: &[OsString], begun: Option<libc::c_int>) -> i32 {
     use std::io::Write;
     let Some((program, args)) = command.split_first() else {
         return 125;
@@ -694,13 +694,8 @@ fn report_scope(command: &[OsString], begun: Option<&Path>) -> i32 {
     if file.write_all(b"started\n").is_err() {
         return 125;
     }
-    // Closed again before the command starts, which so cannot change what was said.
     if let Some(pipe) = begun
-        && std::fs::OpenOptions::new()
-            .write(true)
-            .open(pipe)
-            .and_then(|mut pipe| pipe.write_all(b"started"))
-            .is_err()
+        && say_started(pipe).is_err()
     {
         return 125;
     }
@@ -743,14 +738,33 @@ fn report_scope(command: &[OsString], begun: Option<&Path>) -> i32 {
     code
 }
 
-/// [`scope_reporter`] of a [`CapCommand::tied`] run: the first argument is cap's pipe, on
-/// which it says that it starts the command that follows.
+/// [`scope_reporter`] of a [`CapCommand::tied`] run: the first argument is the number of the
+/// inherited pipe on which it says that it starts the command that follows.
 #[doc(hidden)]
 pub fn recorded_scope_reporter(args: &[OsString]) -> i32 {
     match args.split_first() {
-        Some((pipe, command)) => report_scope(command, Some(Path::new(pipe))),
+        Some((pipe, command)) => match pipe.to_str().and_then(|n| n.parse().ok()) {
+            Some(pipe) => report_scope(command, Some(pipe)),
+            None => 125,
+        },
         None => 125,
     }
+}
+
+/// Say on the inherited `pipe` that the command starts, and keep the pipe from it, so that
+/// it cannot change what was said. The number is not taken over: this opens the pipe anew,
+/// by this process's own `/proc`, which needs no access to cap's.
+fn say_started(pipe: libc::c_int) -> io::Result<()> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/self/fd/{pipe}"))?
+        .write_all(b"started")?;
+    // SAFETY: changes only whether the descriptor stays open across an exec.
+    if unsafe { libc::fcntl(pipe, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A command prepared to run under a cap.
@@ -909,7 +923,7 @@ impl CapCommand {
         let mut report = None;
         // Only a recorded run has it, on Linux.
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut begun = None;
+        let mut begun: Option<(io::PipeReader, io::PipeWriter)> = None;
         let mut own_slice = None;
         let (program, args) = (self.program, self.args);
         // The command enters its scope unconfined. This step then confines itself and
@@ -969,13 +983,9 @@ impl CapCommand {
                 #[cfg(target_os = "linux")]
                 if self.tied {
                     use std::os::fd::AsRawFd as _;
-                    // No descriptor is inherited: the reporter opens this end by its name in
-                    // cap's `/proc`, for writing. It is there as long as cap is.
-                    let (pipe, _) = io::pipe()?;
-                    let me = std::process::id();
-                    c.arg(INNER_RECORDED)
-                        .arg(format!("/proc/{me}/fd/{}", pipe.as_raw_fd()));
-                    begun = Some(pipe);
+                    let (said, pipe) = io::pipe()?;
+                    c.arg(INNER_RECORDED).arg(pipe.as_raw_fd().to_string());
+                    begun = Some((said, pipe));
                 }
                 if begun.is_none() {
                     c.arg(INNER);
@@ -1041,9 +1051,12 @@ impl CapCommand {
             cmd.process_group(0);
         }
         #[cfg(target_os = "linux")]
-        if self.tied {
+        if let Some((_, pipe)) = &begun {
+            use std::os::fd::AsRawFd as _;
+            let pipe = pipe.as_raw_fd();
             let cap = std::process::id();
-            // SAFETY: prctl and getppid are async-signal-safe.
+            // SAFETY: prctl, getppid and fcntl are async-signal-safe. `begun` keeps the
+            // descriptor open until the child is spawned.
             unsafe {
                 cmd.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
@@ -1052,6 +1065,9 @@ impl CapCommand {
                     // It may have died before the call.
                     if std::os::unix::process::parent_id() != cap {
                         return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    if libc::fcntl(pipe, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
                     }
                     Ok(())
                 });
@@ -1090,7 +1106,7 @@ impl CapCommand {
             spec: self.spec,
             method: self.method,
             report,
-            begun,
+            begun: begun.map(|(said, _)| said),
             started: Instant::now(),
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,
