@@ -1,6 +1,7 @@
 //! A lander status that an `unskip` gives again after EVT was deleted and made
 //! again (#6079). Its old place says nothing against the places of today's EVT.
 use super::*;
+use hgl_ai_kit::Clock;
 
 fn remake(p: &Player) {
     p.clock.advance(chrono::Duration::seconds(1));
