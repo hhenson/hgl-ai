@@ -554,7 +554,7 @@ pub(crate) struct Room(BTreeMap<Node, BTreeMap<Node, usize>>);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
-    Stage(Worker),
+    Stage(Worker, usize),
     Model(String, String),
     Account(String),
     Free,
@@ -576,13 +576,29 @@ impl Room {
         w: &Worker,
         options: &[Binding],
     ) -> bool {
+        self.reserve_claim(rules, counts, w, 0, options).is_ok()
+    }
+
+    /// Reserve one slot for `w` (distinguished by `claim` when one stage holds
+    /// separate claims per waiting account). On failure, returns the stages
+    /// occupying the bottleneck accounts or models.
+    pub(crate) fn reserve_claim(
+        &mut self,
+        rules: &crate::Rules,
+        counts: &Counts,
+        w: &Worker,
+        claim: usize,
+        options: &[Binding],
+    ) -> Result<(), BTreeSet<Worker>> {
         use Node::*;
-        let start = Stage(w.clone());
+        let start = Stage(w.clone(), claim);
         for b in options {
             let (Some(login), Some(model)) = (&b.account, &b.model) else {
                 continue;
             };
-            let row = &rules.accounts[login];
+            let Some(row) = rules.accounts.get(login) else {
+                continue;
+            };
             let model_room = row
                 .models
                 .get(model)
@@ -613,7 +629,7 @@ impl Room {
                         .or_default() += 1;
                     child = prev;
                 }
-                return true;
+                return Ok(());
             }
             for (to, &room) in self.0.get(&from).into_iter().flatten() {
                 if room > 0 && !parent.contains_key(to) {
@@ -622,6 +638,13 @@ impl Room {
                 }
             }
         }
-        false
+        let blockers = parent
+            .into_keys()
+            .filter_map(|node| match node {
+                Stage(other, _) if other != *w => Some(other),
+                _ => None,
+            })
+            .collect();
+        Err(blockers)
     }
 }

@@ -1585,4 +1585,174 @@ fn a_row_of_the_mix_without_a_stage_holds_no_change_up_once_the_writer_may_revie
     }
 }
 
+#[test]
+fn a_task_waiting_for_an_account_only_holds_work_needing_that_account() {
+    for mode in ["spent", "stop", "hold"] {
+        let mut f = fixtures();
+        f.rules.tasks_in_hand = Some(3);
+        for name in ["d", "e"] {
+            f.rules.accounts.insert(
+                name.into(),
+                serde_json::from_value(json!({
+                    "host":name,"user":"user","runtime":"codex","workers":2
+                }))
+                .unwrap(),
+            );
+            f.usage.push(record(name, name, 50., NOW, NOW));
+        }
+        f.rules.mix[0].models.truncate(1);
+        f.rules.mix[1].models[0].accounts = vec!["c".into()];
+        f.limit("b", 1);
+        f.rules.mix.extend([
+            Row {
+                role: "impl".into(),
+                class: Complexity::Complex,
+                models: vec![serde_json::from_value(offer("balanced", &["d"])).unwrap()],
+            },
+            Row {
+                role: "review".into(),
+                class: Complexity::Complex,
+                models: vec![serde_json::from_value(offer("frontier", &["e"])).unwrap()],
+            },
+            Row {
+                role: "review-final".into(),
+                class: Complexity::Complex,
+                models: vec![serde_json::from_value(offer("final", &["e"])).unwrap()],
+            },
+        ]);
+        f.bound(1, "impl", "a", "balanced");
+        match mode {
+            "spent" => f.usage[1].limit_reached = Some("primary".into()),
+            "stop" => {
+                f.rules.usage_dispatch = serde_json::from_value(json!({"guards":{"b":{
+                    "runtime":"codex","profile":"b","model":"final","account":"0123456789ab",
+                    "max_age_s":1800,
+                    "limits":[{"scope":"all","window":"week","stop_at_pct":85}]
+                }}})).unwrap();
+                f.usage[1].buckets[0].used_pct = 90.;
+            }
+            "hold" => f
+                .rules
+                .dispatch_hold
+                .holds
+                .push(json!({"covers":{"kind":"account","account":"b"}})),
+            _ => unreachable!(),
+        }
+
+        // Disjoint accounts (d, e) start even while task 1 waits for b.
+        let disjoint = f
+            .pool()
+            .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+            .unwrap();
+        assert_eq!(disjoint.binding.host, "d", "{mode}");
+
+        // A task that needs b itself parks with its own reason, not task 1's.
+        let overlapping = f
+            .pool()
+            .recommend(&task(3).worker("impl"), CLASS, Request::Bind, None)
+            .unwrap_err();
+        let want = if mode == "hold" {
+            For::Hold
+        } else {
+            For::Allowance
+        };
+        assert_eq!(overlapping.word(), Some(want), "{mode}: {overlapping:?}");
+        assert!(
+            overlapping.why.contains("demo#3 review-final"),
+            "{mode}: {overlapping:?}"
+        );
+        assert!(
+            !overlapping.why.contains("demo#1"),
+            "{mode}: {overlapping:?}"
+        );
+    }
+}
+
+#[test]
+fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
+    let mut f = fixtures();
+    f.rules.tasks_in_hand = Some(3);
+    for (name, workers) in [("d", 1), ("e", 2)] {
+        f.rules.accounts.insert(
+            name.into(),
+            serde_json::from_value(json!({
+                "host":name,"user":"user","runtime":"codex","workers":workers
+            }))
+            .unwrap(),
+        );
+        f.usage.push(record(name, name, 50., NOW, NOW));
+    }
+    f.limit("b", 1);
+    f.rules.mix[0].models.truncate(1);
+    f.rules.mix[1].models[0].accounts = vec!["c".into()];
+    f.rules.mix[2].models[0].accounts = vec!["b".into(), "d".into()];
+
+    // Task 9 (higher issue number than task 2) is active and waits for b or d,
+    // both exhausted for model `final` while usable for `balanced`/`frontier`.
+    f.bound(9, "impl", "a", "balanced");
+    f.bound(9, "review", "c", "frontier");
+    let exhausted = || {
+        serde_json::from_value(json!([{"scope":"final","resets_at":"20261215T000000Z"}])).unwrap()
+    };
+    f.usage[1].exhaustion = exhausted();
+    f.usage[3].exhaustion = exhausted();
+
+    // A new task needing b for impl (non-exhausted model) is held for task 9.
+    let base_len = f.rules.mix.len();
+    f.rules.mix.extend([
+        Row {
+            role: "impl".into(),
+            class: Complexity::Complex,
+            models: vec![serde_json::from_value(offer("balanced", &["b"])).unwrap()],
+        },
+        Row {
+            role: "review".into(),
+            class: Complexity::Complex,
+            models: vec![serde_json::from_value(offer("frontier", &["e"])).unwrap()],
+        },
+    ]);
+    let held_impl = f
+        .pool()
+        .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+        .unwrap_err();
+    assert_eq!(held_impl.word(), Some(For::Room), "{held_impl:?}");
+    assert_eq!(
+        held_impl.why, "impl Complex: b is held for demo#9 review-final",
+        "{held_impl:?}"
+    );
+
+    // If task 2 also has an uncontended impl account e, it skips b and starts.
+    f.rules.mix[base_len].models[0].accounts.push("e".into());
+    f.rules.mix[base_len + 1].models[0].accounts = vec!["c".into()];
+    let picked = f
+        .pool()
+        .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+        .unwrap();
+    assert_eq!(picked.binding.host, "e");
+
+    // A new task needing d for its review (non-exhausted model) is held for
+    // task 9 on d as well.
+    f.rules.mix[base_len].models[0].accounts = vec!["e".into()];
+    f.rules.mix[base_len + 1].models[0].accounts = vec!["d".into()];
+    let held_review = f
+        .pool()
+        .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+        .unwrap_err();
+    assert_eq!(held_review.word(), Some(For::Room), "{held_review:?}");
+    assert!(
+        held_review.why.contains("demo#2 review")
+            && held_review.why.contains("held for demo#9 review-final"),
+        "{held_review:?}"
+    );
+
+    // With room for both on d (workers = 2), task 2 starts while leaving
+    // task 9 its slot on d.
+    f.limit("d", 2);
+    let ok = f
+        .pool()
+        .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+        .unwrap();
+    assert_eq!(ok.binding.host, "e");
+}
+
 include!("../../../ci/v3-unit.rs");
