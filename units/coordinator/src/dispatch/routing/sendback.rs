@@ -9,13 +9,13 @@ use super::*;
 use crate::{
     allowance::Offered,
     dispatch::step::note_open,
-    proof::Objection,
-    redact::quoted,
+    proof::{ARCHITECT, Objection},
+    redact::{QUOTE_CUT, quoted},
     refusal::{Conflicted, Fault, Refusal},
 };
 use hgl_ai_kit::{Place, hub};
 
-/// The rule of a send-back for review findings.
+/// The rule of a send-back for review findings or an architect's objection.
 pub(super) const FINDINGS: &str = "receipt-findings";
 
 /// A conflict that the forge alone stated.
@@ -169,6 +169,17 @@ pub(super) fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
     out + &tail
 }
 
+/// A quote through the first character that a reader sees, if it has any of
+/// its text. The notice that it was cut is none of it.
+fn opening(quote: &str) -> Option<&str> {
+    let said = quote.strip_suffix(QUOTE_CUT).unwrap_or(quote);
+    let unseen = |c: char| matches!(c, '>' | '\u{fffd}') || c.is_whitespace();
+    let (at, c) = said.char_indices().find(|&(_, c)| !unseen(c))?;
+    Some(&said[..at + c.len_utf8()])
+}
+
+/// The note, and whether it states some of the architect's objection, if there
+/// is one.
 async fn text(
     hub: &dyn Hub,
     task: &Task,
@@ -177,12 +188,14 @@ async fn text(
     objections: &[Objection],
     faults: &[(Refusal, Fault)],
     tuning: &Tuning,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
-    let title = format!(
+    let max = tuning.sendback_note_bytes;
+    let mut note = format!(
         "[coord] Sendback {}#{} at {}: {what}.\n",
         task.repo, c.pr, c.head
     );
+    let mut told = false;
     let mut items = Vec::new();
     for o in objections {
         // The saved receipt keeps one bounded line. Give the author the whole
@@ -194,19 +207,44 @@ async fn text(
                 .and_then(|m| m.body[k].as_str())
                 .filter(|s| !s.trim().is_empty())
         };
-        let evidence = shown(field("evidence").unwrap_or(&o.summary));
-        let mut parts = vec![format!("\n{evidence}")];
+        let signs = o.role == ARCHITECT;
+        let said = field(if signs { "text" } else { "evidence" });
+        let said = said.unwrap_or(&o.summary);
+        // Blanks before an objection would use up its bound, and a Ready can
+        // dispute only what is shown of it. A finding keeps its layout.
+        let evidence = shown(if signs { said.trim_start() } else { said });
+        let opening = opening(&evidence);
+        let mut parts = vec![if signs && opening.is_none() {
+            "\nIt has no text to show, so a Ready at this head does not dispute it.\n".to_owned()
+        } else {
+            format!("\n{evidence}")
+        }];
         if let Some(limits) = field("limitations") {
             parts.push(format!("\nLimitations:\n\n{}", shown(limits)));
         }
-        items.push(Item {
+        let item = Item {
             seq: o.seq,
-            head: format!(
-                "\nFindings from {} ({}), receipt at EVT {}:\n",
-                o.reviewer, o.model, o.seq
-            ),
+            head: if signs {
+                format!(
+                    "\nObjection of {} (architect) at EVT {}:\n",
+                    o.reviewer, o.seq
+                )
+            } else {
+                format!(
+                    "\nFindings from {} ({}), receipt at EVT {}:\n",
+                    o.reviewer, o.model, o.seq
+                )
+            },
             parts,
-        });
+        };
+        if signs {
+            // It comes first, in up to half of the note: a Ready disputes only
+            // what the author was told, however long the findings are.
+            note = fit(note, std::slice::from_ref(&item), max / 2);
+            told = opening.is_some_and(|text| note.contains(&format!("{}\n{text}", item.head)));
+        } else {
+            items.push(item);
+        }
     }
     // The newest answer describes the head best.
     for (r, fault) in faults.iter().rev() {
@@ -226,7 +264,7 @@ async fn text(
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
     }
-    Ok(fit(title, &items, tuning.sendback_note_bytes))
+    Ok((fit(note, &items, max), told))
 }
 
 /// Whether this visit's faults start an implementor for a pin update. `entry`
@@ -254,8 +292,12 @@ pub(super) async fn correct(
 ) -> Result<Option<Intent>> {
     let faults = row.faults(entry);
     let mut why = Vec::new();
-    if !objections.is_empty() {
+    // One rule for both: a Ready at the head disputes either.
+    if objections.iter().any(|o| o.role != ARCHITECT) {
         why.push((FINDINGS, "review findings"));
+    }
+    if objections.iter().any(|o| o.role == ARCHITECT) {
+        why.push((FINDINGS, "an architect's objection"));
     }
     for (fault, rule, what) in [
         (Fault::Conflict, "merge-conflict", "merge conflict"),
@@ -269,7 +311,7 @@ pub(super) async fn correct(
         return Ok(None);
     };
     let mut what = why.iter().map(|(_, w)| *w).collect::<Vec<_>>().join(", ");
-    // The reviewer has answered the author's dispute at this head.
+    // The reviewer or the architect has answered the author's dispute here.
     if objections
         .iter()
         .any(|o| row.routing.disputed(c.pr, &c.head, &o.role))
@@ -304,7 +346,11 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        intent.text = Some(text(by.0, &row.task, c, &what, objections, &faults, tuning).await?);
+        let (note, told) = text(by.0, &row.task, c, &what, objections, &faults, tuning).await?;
+        intent.text = Some(note);
+        let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
+        intent.objection = signs.next().map(|o| o.seq);
+        intent.untold = intent.objection.is_some() && !told;
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
             intent.conflict = r.main.clone();
@@ -705,5 +751,20 @@ impl Handling<'_> {
             hub.publish(decision).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quote_opens_with_its_text_and_not_with_the_notice_of_its_cut() {
+        let late = format!("{}why", " ".repeat(64));
+        for none in ["", " \n\t\n", "\u{200b}", late.as_str()] {
+            assert_eq!(opening(&quoted(none, 64)), None, "{none:?}");
+        }
+        assert_eq!(opening(&quoted("\n why", 64)), Some("> \n>  w"));
+        assert_eq!(opening(&quoted(&"é".repeat(64), 64)), Some("> é"));
     }
 }

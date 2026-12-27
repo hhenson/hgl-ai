@@ -601,8 +601,11 @@ pub async fn turn(
     control.stop = crate::child::Stop::new(env);
     match execute(env, j, out, &mut control).await {
         Ok(v) => v,
+        Err(e) if e.to_string() == "in-use" => {
+            json!({"messages":[],"outcome":"busy","why":single_line(&format!("{e:#}"),512)})
+        }
         Err(e) => {
-            json!({"messages":[],"outcome":if e.to_string()=="in-use"{"busy"}else{"prep-failed"},"why":single_line(&e.to_string(),512)})
+            json!({"messages":[],"outcome":"prep-failed","why":single_line(&e.to_string(),512)})
         }
     }
 }
@@ -1097,7 +1100,10 @@ async fn run_held(
                 Err(e) => unpaid(&start, &format!("no commit: {e}")),
             }
         }
-        Err(_) => unpaid(&start, "no commit: a process of this turn is still running"),
+        Err(e) => unpaid(
+            &start,
+            &format!("no commit: this turn's run may go on: {e:#}"),
+        ),
     };
     draft.round_end(&end, committed);
     let unmade = ck.unmade.take();
