@@ -291,8 +291,8 @@ mod tests {
                 std::fs::read(path)
             }
         };
-        runs.settle_with(|_, file, run, _| {
-            imp::scan(file, run, hgl_ai_kit::adaptor::proc::started, environ)
+        runs.settle_with(|path, file, run, _| {
+            imp::scan(path, file, run, hgl_ai_kit::adaptor::proc::started, environ)
         })
         .await
         .unwrap();
@@ -300,6 +300,69 @@ mod tests {
         writer.eof().await;
         assert!(old.try_wait().unwrap().is_none());
         old.kill().await.unwrap();
+    }
+
+    /// [`RunLock::settle`] where the kernel refuses the environment of `pid`.
+    #[cfg(target_os = "linux")]
+    async fn settle_refused(runs: &RunLock, pid: i32) -> Result<Idle> {
+        let target = PathBuf::from(format!("/proc/{pid}/environ"));
+        let denied = std::cell::Cell::new(false);
+        let environ = |path: &std::path::Path| {
+            if path == target {
+                denied.set(true);
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            std::fs::read(path)
+        };
+        let started = hgl_ai_kit::adaptor::proc::started;
+        let idle = runs
+            .settle_with(|path, file, run, _| imp::scan(path, file, run, started, environ))
+            .await;
+        assert!(denied.get());
+        idle
+    }
+
+    /// hgl-ai#6097: it started after the run, so its age does not clear it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_younger_unreadable_process_does_not_hold_the_checkout() {
+        if !alone("a_younger_unreadable_process_does_not_hold_the_checkout") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let mut writer = Writer::start(&runs).await;
+        writer.orphan().await;
+        let mut other = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = other.id().unwrap() as i32;
+        drop(settle_refused(&runs, pid).await.unwrap());
+        writer.eof().await;
+        assert!(!runs.path.with_extension("launch").exists());
+        // The marker of a role that recorded nothing else.
+        std::fs::write(&runs.path, b"previous-run").unwrap();
+        drop(settle_refused(&runs, pid).await.unwrap());
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().await.unwrap();
+    }
+
+    /// The writer has no lock and no parent of the run, and ignores TERM. The group that
+    /// was launched ties it to the run.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_writer_that_is_tied_to_the_run_is_ended() {
+        if !alone("an_unreadable_writer_that_is_tied_to_the_run_is_ended") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let mut writer = Writer::start(&runs).await;
+        writer.orphan().await;
+        drop(settle_refused(&runs, writer.pid).await.unwrap());
+        writer.eof().await;
     }
 
     #[cfg(target_os = "linux")]
@@ -340,7 +403,7 @@ mod tests {
                 }
             };
             let result = runs
-                .settle_with(|_, file, run, _| imp::scan(file, run, started, environ))
+                .settle_with(|path, file, run, _| imp::scan(path, file, run, started, environ))
                 .await;
             assert!(failed.get());
             assert_eq!(std::fs::read(&since).unwrap(), before);
@@ -383,8 +446,8 @@ mod tests {
                 hgl_ai_kit::adaptor::proc::started(p)
             }
         };
-        runs.settle_with(|_, file, run, _| {
-            imp::scan(file, run, started, |path| std::fs::read(path))
+        runs.settle_with(|path, file, run, _| {
+            imp::scan(path, file, run, started, |path| std::fs::read(path))
         })
         .await
         .unwrap();

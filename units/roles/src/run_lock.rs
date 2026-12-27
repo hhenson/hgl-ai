@@ -24,6 +24,8 @@ use tokio::time::{Instant, sleep};
 mod registration;
 #[cfg(target_os = "linux")]
 mod snapshot;
+#[cfg(target_os = "linux")]
+mod ties;
 
 /// Names the run in its environment, for a child that closed the lock (Linux).
 const RUN_ENV: &str = "HGL_AI_RUN";
@@ -282,6 +284,8 @@ impl Idle {
             let mut since = crate::turn::open_lock(&path.with_extension("since"))?;
             since.set_len(0)?;
             since.write_all(snapshot::encode(&run)?.as_bytes())?;
+            // SAFETY: the hook only reads its own stat line and writes it to the record.
+            unsafe { cmd.pre_exec(ties::launch(&path, &run)?) };
         }
         #[cfg(target_os = "macos")]
         registration::prepare(&path, cmd)?;
@@ -312,8 +316,7 @@ fn taken(file: &File) -> Result<bool> {
 #[cfg(target_os = "linux")]
 mod imp {
     //! `/proc` and pidfds.
-    use super::snapshot;
-    use super::{Found, Groups, Proc, RUN_ENV};
+    use super::{Found, Groups, Proc, RUN_ENV, snapshot, ties};
     use anyhow::Result;
     use hgl_ai_kit::adaptor::proc::started;
     use std::{
@@ -339,7 +342,7 @@ mod imp {
 
         /// A pidfd becomes readable on exit, including before the parent reaps
         /// the zombie. Signal zero alone can still succeed in that interval.
-        fn exited(&self) -> bool {
+        pub(super) fn exited(&self) -> bool {
             self.exit_notification(0)
         }
 
@@ -393,18 +396,19 @@ mod imp {
         })))
     }
 
-    /// The live processes of the run, never this one: those that hold the lock's file, and
-    /// those that carry the run's name.
+    /// The live processes of the run, never this one: those that hold the lock's file, those
+    /// that carry the run's name, and those that may not be read and are tied to it.
     pub fn members(
-        _path: &Path,
+        path: &Path,
         file: &File,
         run: Option<&str>,
         _groups: &mut Groups,
     ) -> Result<Found> {
-        scan(file, run, started, |path| std::fs::read(path))
+        scan(path, file, run, started, |path| std::fs::read(path))
     }
 
     pub(super) fn scan(
+        path: &Path,
         file: &File,
         run: Option<&str>,
         started: impl Fn(i32) -> Option<u64>,
@@ -413,20 +417,19 @@ mod imp {
         use std::os::unix::fs::MetadataExt as _;
         let id = |m: std::fs::Metadata| (m.dev(), m.ino());
         let lock = id(file.metadata()?);
-        let (name, since) = match run {
+        let (run_id, since) = match run {
             Some(marker) => {
                 let (id, since) = snapshot::decode(marker)?;
-                (
-                    (!id.is_empty()).then(|| format!("{RUN_ENV}={id}").into_bytes()),
-                    since,
-                )
+                ((!id.is_empty()).then_some(id), since)
             }
             None => (None, None),
         };
+        let name = run_id.map(|id| format!("{RUN_ENV}={id}").into_bytes());
         let me = std::process::id() as i32;
         // SAFETY: geteuid only returns the effective user ID.
         let uid = unsafe { libc::geteuid() };
         let mut found = Found::new();
+        let mut dark = Vec::new();
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
             let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
@@ -439,8 +442,10 @@ mod imp {
             let Some(bound) = bind(pid)? else {
                 continue;
             };
+            // The run belongs to this account.
+            let foreign = || entry.metadata().is_ok_and(|m| m.uid() != uid);
             let Some(token) = started(pid) else {
-                if bound.exited() {
+                if bound.exited() || foreign() {
                     continue;
                 }
                 anyhow::bail!("in-use");
@@ -454,19 +459,18 @@ mod imp {
                 let Some(name) = &name else { continue };
                 let env = match environ(&entry.path().join("environ")) {
                     Ok(env) => env,
-                    // The run belongs to this account. A permission refusal for
-                    // another account is routine, unlike a failed read of our own.
                     Err(e) => {
-                        if e.kind() == std::io::ErrorKind::PermissionDenied
-                            && entry.metadata().is_ok_and(|m| m.uid() != uid)
-                        {
+                        let denied = e.kind() == std::io::ErrorKind::PermissionDenied;
+                        let older = since
+                            .as_ref()
+                            .is_some_and(|s| snapshot::older(s, pid, token));
+                        if (denied && foreign()) || older || bound.exited() {
                             continue;
                         }
-                        if since
-                            .as_ref()
-                            .is_some_and(|s| snapshot::older(s, pid, token))
-                            || bound.exited()
-                        {
+                        // A refusal is about that process, and routine. Any other
+                        // failure is one of this look, which then proves nothing.
+                        if denied {
+                            dark.push((proc, bound));
                             continue;
                         }
                         return Err(anyhow::Error::new(e).context("in-use"));
@@ -481,6 +485,10 @@ mod imp {
             if !bound.gone() {
                 found.insert(proc, bound);
             }
+        }
+        if let Some(id) = run_id.filter(|_| !dark.is_empty()) {
+            let tied = ties::tied(path, id, dark, &found)?;
+            found.extend(tied);
         }
         Ok(found)
     }

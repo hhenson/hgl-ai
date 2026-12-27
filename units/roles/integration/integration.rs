@@ -790,6 +790,58 @@ fn a_run_that_outlived_its_role_ends_before_its_work_is_committed() {
     }
 }
 
+#[cfg(target_os = "linux")]
+const CLOSED: &str = "HGL_AI_TEST_CLOSED";
+
+/// Not a test: where [`CLOSED`] is set, a process that no other of its user may read, as
+/// `ssh-agent` is. It ends with its stdin.
+#[cfg(target_os = "linux")]
+#[test]
+fn closed_helper() {
+    if std::env::var_os(CLOSED).is_none() {
+        return;
+    }
+    // SAFETY: prctl changes only this process.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
+    std::io::stderr().write_all(b"closed\n").unwrap();
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+}
+
+/// hgl-ai#6097: it is younger than the run that is left, so its age does not clear it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_turn_starts_while_an_unrelated_process_cannot_be_read() {
+    let f = Fixture::new();
+    let mut j = assign();
+    f.orphan(&j);
+    let mut other = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "closed_helper"])
+        .env(CLOSED, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    let mut stderr = BufReader::new(other.stderr.take().unwrap());
+    stderr.read_line(&mut said).unwrap();
+    assert_eq!(said, "closed\n");
+    match fs::read(format!("/proc/{}/environ", other.id())) {
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
+        Ok(_) => eprintln!("with CAP_SYS_PTRACE every process can be read"),
+    }
+    j["owed"] = json!({"turn":"evt-killed"});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["owed_end"]["pushed"], true, "{r}");
+    assert_eq!(f.run.runs().len(), 1);
+    // It was not taken for a process of the run.
+    assert!(other.try_wait().unwrap().is_none());
+    drop(other.stdin.take());
+    assert!(other.wait().unwrap().success());
+}
+
 #[test]
 fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
     let f = Fixture::new();

@@ -32,12 +32,17 @@ Recovery takes both registration locks before
 reading the file. A group with no proven member blocks checkout until
 it empties. Linux keeps the plain run ID in the lock for bridge and
 records in `.run.since` the ID, boot, newest start tick seen
-before launch and the processes already present in that tick. A failed
-start time or environment lookup for a possible live writer blocks
-checkout and leaves the run ID for retry. An unreadable environment
-of a process known to predate the run does not block checkout. Recovery
-clears the run ID before deleting the snapshot so an interruption cannot
-leave a marked run without its launch information.
+before launch and the processes already present in that tick. A
+start time or environment lookup that fails for want of a descriptor or the
+like blocks checkout and leaves the run ID for retry. Where the kernel
+refuses the environment of a process, that alone is no evidence
+(hgl-ai#6097). The process counts, and is ended with the run, only where it is
+no older than the run and one of these ties it to the run: the slice that cap
+made for it, a parent of the run, a group or session of the run, or its number
+and start time in `.run.launch`. That file has the launched process and each
+unreadable one found so far. An unreadable process that left all of these is
+not seen. Recovery clears the run ID before deleting both files so an
+interruption cannot leave a marked run without its launch information.
 If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout and the session directory from
