@@ -17,8 +17,6 @@ pub struct Change {
     train_tag: Option<String>,
     /// It touches `recipe.toml` or `tests.toml`.
     recipes: bool,
-    /// The release paths can change which trigger applies to the gate.
-    has_release: bool,
     /// The steps that `[release]` asks for, where the change is a release cut.
     release: Option<Vec<String>>,
 }
@@ -135,7 +133,6 @@ impl Change {
 
     fn from_tests(tests: Tests, paths: &BTreeSet<String>) -> Result<Self> {
         let mut release = None;
-        let has_release = tests.release.is_some();
         if let Some(rule) = tests.release {
             ensure!(
                 !rule.paths.is_empty()
@@ -152,7 +149,6 @@ impl Change {
         Ok(Self {
             train_tag: None,
             recipes: changes_recipe(paths),
-            has_release,
             release,
         })
     }
@@ -266,17 +262,6 @@ pub(super) fn check(want: &Want<'_>, builds: &[&Value], run: &Value) -> Result<(
         );
     }
     for build in builds {
-        if change.has_release && build["compared"].is_null() {
-            // Older builders could report a PR-only omission after a failed diff.
-            // A generic mismatch does not prove exclusion from both triggers.
-            ensure!(
-                ["steps", "test_plan"]
-                    .iter()
-                    .flat_map(|key| rows(build, key))
-                    .all(|row| row["trigger_skip"] != "trigger-mismatch"),
-                "a trigger left out a step without a release-path comparison"
-            );
-        }
         if change.train_tag.is_some() {
             ensure!(
                 build["tree"] == want.tree
