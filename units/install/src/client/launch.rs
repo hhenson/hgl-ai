@@ -66,6 +66,28 @@ fn setting<'a>(table: &'a toml::Table, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing deploy setting {key}"))
 }
 
+// The generated Mac plan and stage must pin the same deploy settings.
+pub(super) fn deploy_settings(
+    table: &mut toml::Table,
+    base: &Path,
+    s: &Stage,
+    credential: &Path,
+) -> Result<()> {
+    for (key, value) in [
+        ("host", s.host.clone()),
+        ("contracts", base.join("contracts").display().to_string()),
+        ("hub", s.endpoint.clone()),
+        ("credential", credential.display().to_string()),
+        ("manifests", base.join(MANIFESTS).display().to_string()),
+    ] {
+        ensure!(
+            table.insert(key.into(), value.into()).is_none(),
+            "reserved service setting {key}"
+        );
+    }
+    Ok(())
+}
+
 // A pinned profile cannot be completed later. Without these deploy either
 // does not load or rejects every order.
 fn check_deploy(settings: &toml::Table) -> Result<()> {
@@ -105,7 +127,8 @@ fn check_deploy(settings: &toml::Table) -> Result<()> {
 
 // Deploy's required `[deploy.agent]` fields. Its platform is what the host
 // reports and what deploy checks a manifest against.
-fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
+pub(super) fn agent_units(settings: &toml::Table, target: &str) -> Result<Vec<String>> {
+    check_deploy(settings)?;
     let agent = settings
         .get("agent")
         .and_then(|v| v.as_table())
@@ -118,9 +141,8 @@ fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
         Ok(())
     };
     ensure!(
-        setting(agent, "platform")? == platform(),
-        "agent platform is not {}",
-        platform()
+        setting(agent, "platform")? == target,
+        "agent platform is not {target}"
     );
     absolute(agent, "lock")?;
     absolute(agent, "reboot")?;
@@ -142,6 +164,39 @@ fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
     Ok(units.keys().cloned().collect())
 }
 
+// Input-only archive checks are also available before the role can read its files.
+pub(super) fn manifest_inputs(versions: &BTreeMap<String, BTreeMap<String, Policy>>) -> Result<()> {
+    for (version, files) in versions {
+        ensure!(
+            is_head(version) && !files.is_empty(),
+            "invalid manifest version"
+        );
+        ensure!(
+            files.contains_key("release/unit.toml") == files.contains_key(RELEASE_LIST),
+            "stage the release manifest and list together"
+        );
+        for (name, policy) in files {
+            ensure!(
+                name == RELEASE_LIST
+                    || name.strip_suffix("/unit.toml").is_some_and(
+                        |unit| is_host(unit) && !unit.starts_with(|c: char| c.is_ascii_digit())
+                    ),
+                "manifest does not match its unit"
+            );
+            ensure!(policy.path.is_absolute(), "absolute path required");
+            ensure!(
+                policy.sha256.len() == 64
+                    && policy
+                        .sha256
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')),
+                "manifest digest mismatch"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn reviewed(host: &Host, policy: &Policy, what: &str) -> Result<String> {
     let bytes = image(&policy.path, Some(host.limits().program_mib))?;
     ensure!(
@@ -160,8 +215,58 @@ fn arg(path: &Path) -> Result<String> {
     Ok(shell_quote(path.to_str().context("bad launch path")?))
 }
 
+pub(super) fn local_builder(settings: &toml::Table) -> Result<()> {
+    ensure!(
+        settings
+            .get("toolchain")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| !v.trim().is_empty())
+            && !settings.contains_key("remote"),
+        "local toolchain required"
+    );
+    Ok(())
+}
+
+// Stage and the root plan must derive identical worker service files.
+pub(super) fn worker_settings(
+    s: &Stage,
+    name: &str,
+    home: &Path,
+    base: &Path,
+    credential: &Path,
+    contracts: Option<&str>,
+    settings: &toml::Table,
+) -> Result<(toml::Table, toml::Table)> {
+    let tree = s.tree.as_ref().context("missing tree settings")?;
+    let mut cfg = toml::Table::new();
+    cfg.insert("tree".into(), tree.at(home, base, &s.host)?);
+    cfg.insert("hub".into(), hub_table(&s.endpoint, credential).into());
+    let mut table = settings.clone();
+    let mut set = |key: &str, value: String| -> Result<()> {
+        ensure!(
+            table.insert(key.into(), value.into()).is_none(),
+            "reserved service setting {key}"
+        );
+        Ok(())
+    };
+    let bin = home.join(".local/bin/v3/bin");
+    let contracts = match contracts {
+        Some(sha) => mac::contracts_at(base, sha),
+        None => base.join("contracts"),
+    };
+    set("host", s.host.clone())?;
+    set("root", base.join(work_root(name)).display().to_string())?;
+    set("contracts", contracts.display().to_string())?;
+    set("tree", bin.join("tree").display().to_string())?;
+    if name == "builder" {
+        set("checks", bin.join("checks").display().to_string())?;
+        local_builder(settings)?;
+    }
+    Ok((cfg, table))
+}
+
 impl Tree {
-    pub(super) fn settings(&self, host: &Host, label: &str) -> Result<toml::Value> {
+    pub(super) fn check_template(&self) -> Result<()> {
         // The bridge file is visible inside the role. Credentials belong
         // in the transport, never in a clone URL in this table.
         ensure!(
@@ -173,16 +278,21 @@ impl Tree {
                     .is_some_and(|(_, a)| a.split('/').next().is_some_and(|v| v.contains('@'))),
             "invalid public repository template"
         );
+        Ok(())
+    }
+
+    pub(super) fn settings(&self, host: &Host, label: &str) -> Result<toml::Value> {
+        self.at(&host.home, &host.base, label)
+    }
+
+    fn at(&self, home: &Path, base: &Path, label: &str) -> Result<toml::Value> {
+        self.check_template()?;
         let mut t = toml::Table::new();
         t.insert("host".into(), label.into());
         let work = if self.shared_places {
             PathBuf::from(crate::places::ROOT)
         } else {
-            host.home.join(if host.home == host.base {
-                "work"
-            } else {
-                "work/hgl-v3"
-            })
+            home.join(if home == base { "work" } else { "work/hgl-v3" })
         };
         t.insert("work_root".into(), work.display().to_string().into());
         t.insert("clone_url".into(), self.clone_url.clone().into());
@@ -435,15 +545,8 @@ esac
         host: &Host,
         versions: &BTreeMap<String, BTreeMap<String, Policy>>,
     ) -> Result<()> {
+        manifest_inputs(versions)?;
         for (version, files) in versions {
-            ensure!(
-                is_head(version) && !files.is_empty(),
-                "invalid manifest version"
-            );
-            ensure!(
-                files.contains_key("release/unit.toml") == files.contains_key(RELEASE_LIST),
-                "stage the release manifest and list together"
-            );
             for (name, policy) in files {
                 let text = reviewed(host, policy, "manifest")?;
                 if name == RELEASE_LIST {
@@ -540,8 +643,7 @@ esac
     }
 
     fn check_agent(&self, host: &Host, settings: &Settings, table: &toml::Table) -> Result<()> {
-        check_deploy(table)?;
-        for unit in agent_units(table)? {
+        for unit in agent_units(table, platform())? {
             ensure!(
                 self.archived(host, settings, &unit)?,
                 "no archived {} manifest for {unit}",
@@ -622,46 +724,22 @@ esac
         let args = crate::pair::arguments(if agent { crate::hub::AGENT } else { app });
         match name {
             "builder" | "tester" => {
-                let tree = s.tree.as_ref().context("missing tree settings")?;
-                cfg.insert("tree".into(), tree.settings(host, &s.host)?);
-                cfg.insert("hub".into(), hub.into());
-                let builder = name == "builder";
                 let work = host.base.join(work_root(name));
                 host.managed.dir(&work)?;
                 files::directory(&work, false)?;
-                set("host", s.host.clone().into())?;
-                set("root", work.display().to_string().into())?;
-                let contracts = match settings.contracts.get(name) {
-                    Some(sha) => mac::contracts_at(&host.base, sha),
-                    None => host.base.join("contracts"),
-                };
-                set("contracts", contracts.display().to_string().into())?;
-                set("tree", bin.join("tree").display().to_string().into())?;
+                (cfg, table) = worker_settings(
+                    s,
+                    name,
+                    &host.home,
+                    &host.base,
+                    &credential,
+                    settings.contracts.get(name).map(String::as_str),
+                    &p.settings,
+                )?;
                 env = format!("export HGL_AI_CAP={}\n", arg(&bin.join("cap"))?);
-                if builder {
-                    set("checks", bin.join("checks").display().to_string().into())?;
-                    ensure!(
-                        p.settings
-                            .get("toolchain")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|v| !v.trim().is_empty())
-                            && !p.settings.contains_key("remote"),
-                        "local toolchain required"
-                    );
-                }
             }
             "deploy" => {
-                set("host", s.host.clone().into())?;
-                set(
-                    "contracts",
-                    host.base.join("contracts").display().to_string().into(),
-                )?;
-                set("hub", s.endpoint.clone().into())?;
-                set("credential", credential.display().to_string().into())?;
-                set(
-                    "manifests",
-                    host.base.join(MANIFESTS).display().to_string().into(),
-                )?;
+                deploy_settings(&mut table, &host.base, s, &credential)?;
                 if agent {
                     ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
                     self.check_agent(host, settings, &p.settings)?;

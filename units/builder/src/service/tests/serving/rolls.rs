@@ -268,17 +268,34 @@ async fn a_build_that_needs_a_place_again_is_left_to_the_next_builder() {
     assert_eq!(row["status"], "pass", "{row}");
 }
 
-/// A place is free from the stop on, and the lock is not free yet.
+/// A place is free from the stop on, and the lock is not free yet. The answer to the write
+/// that queues the build again is lost, and its limit passes before the next try.
 #[tokio::test(start_paused = true)]
 async fn a_build_takes_no_place_again_once_its_builder_stops() {
-    let site = Site::new(LINT).await;
+    let mut site = Site::new(LINT).await;
+    let lose = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lost = lose.clone();
+    site.h = Faulty::picked(&site.h, move |call, name, row| {
+        let again = call == "put" && name == key(SECOND) && row["status"] == "queued";
+        if again && lost.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            Fault::Lost
+        } else {
+            Fault::No
+        }
+    });
     let h = site.h.as_ref();
     let (_, busy) = follower_behind_a_failed_leader(&site).await;
+    lose.store(true, std::sync::atomic::Ordering::SeqCst);
     let landing = site.worker.cleanup.lock().await;
     let mut task = no_owner_task();
     let mut handing = Box::pin(site.worker.hand_over(h, &mut task));
     assert!(handing.as_mut().now_or_never().is_none());
     drop(busy);
+    let retry = crate::waits::Waits::default().result_retry;
+    let retry = chrono::Duration::from_std(retry).unwrap();
+    while site.armed.recv().await.unwrap() != retry {}
+    assert!(!lose.load(std::sync::atomic::Ordering::SeqCst));
+    site.clock.advance(chrono::Duration::hours(1));
     site.worker.drained().await;
     let row = site.saved(SECOND).await;
     assert_eq!(row["status"], "queued", "{row}");

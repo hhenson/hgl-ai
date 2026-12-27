@@ -1088,13 +1088,16 @@ impl Worker {
                     let both = self
                         .wait_for_build(h.as_ref(), &mut row, asked, cancel, self.none_starts())
                         .await?;
+                    // A stop can have come as the place was given, or comes in the next lines.
+                    let both = both.filter(|_| !self.starts_none());
                     if both.is_some() {
                         deadline::resume(h.as_ref(), suspended.take());
                     }
                     self.settle_done(h.as_ref(), id, &mut row).await?;
                     waits_no_more(&mut d.value);
-                    // A stop can have come as the place was given.
                     let Some(both) = both.filter(|_| !self.starts_none()) else {
+                        // Its limit must not end a build that is the next builder's.
+                        deadline::queued();
                         // No place is given here any more. The next start takes it from the
                         // queue. What closed the places can be a hub that is away. The
                         // checkout went with the place, so a fault of tree must not end it.
