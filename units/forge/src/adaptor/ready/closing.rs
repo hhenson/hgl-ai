@@ -41,10 +41,11 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
         {
             keep_open = true;
         }
-        if let Some(target) = line.strip_prefix("Closes ").map(str::trim_end) {
-            if target.split_whitespace().count() == 1 && target.contains('#') {
-                closes.push(line.to_owned());
-            }
+        if let Some(target) = line.strip_prefix("Closes ").map(str::trim_end)
+            && target.split_whitespace().count() == 1
+            && target.contains('#')
+        {
+            closes.push(line.to_owned());
         }
     }
     (keep_open || !closes.is_empty()).then_some(closes)

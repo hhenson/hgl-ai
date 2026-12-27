@@ -121,14 +121,12 @@ fn task_of(pull: &Value) -> Option<u64> {
     if body
         .lines()
         .any(|line| line.starts_with("<!-- forge-task-") && line.ends_with(" -->"))
-    {
-        if let Some(issue) = pull["title"]
+        && let Some(issue) = pull["title"]
             .as_str()
             .and_then(|title| title.strip_prefix("Task #"))
             .and_then(|number| number.parse::<u64>().ok())
-        {
-            return Some(issue);
-        }
+    {
+        return Some(issue);
     }
     let (task, _) = body.split_once("\n\n<!-- forge-task-")?;
     let number = task

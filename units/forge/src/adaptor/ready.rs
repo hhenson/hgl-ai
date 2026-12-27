@@ -1502,31 +1502,31 @@ async fn publish(
             "main, the branch and the pull request are not at one state yet",
         ));
     }
-    if let Some(block) = closing.as_deref() {
-        if let Some((edit, body)) = intent.edit_closing(&pull, block)? {
-            intent.closing_edit = Some(edit);
-            revision = hub
-                .doc_update(&key, json!(intent), revision)
-                .await
-                .map_err(|_| hub_away())?;
-            let current = ready.current(&intent, number).await?;
-            if current["body"] != pull["body"]
-                || current["base"]["sha"] != base
-                || current["head"]["sha"] != head
-            {
-                return Err(retry(
-                    "the pull request changed before updating its description",
-                ));
-            }
-            ready
-                .write_closing(number, &body, held.as_deref_mut())
-                .await?;
-            pull = ready.current(&intent, number).await?;
-            if pull["body"] != body || pull["base"]["sha"] != base || pull["head"]["sha"] != head {
-                return Err(retry(
-                    "the forge has not confirmed the pull request description at the Ready's head",
-                ));
-            }
+    if let Some(block) = closing.as_deref()
+        && let Some((edit, body)) = intent.edit_closing(&pull, block)?
+    {
+        intent.closing_edit = Some(edit);
+        revision = hub
+            .doc_update(&key, json!(intent), revision)
+            .await
+            .map_err(|_| hub_away())?;
+        let current = ready.current(&intent, number).await?;
+        if current["body"] != pull["body"]
+            || current["base"]["sha"] != base
+            || current["head"]["sha"] != head
+        {
+            return Err(retry(
+                "the pull request changed before updating its description",
+            ));
+        }
+        ready
+            .write_closing(number, &body, held.as_deref_mut())
+            .await?;
+        pull = ready.current(&intent, number).await?;
+        if pull["body"] != body || pull["base"]["sha"] != base || pull["head"]["sha"] != head {
+            return Err(retry(
+                "the forge has not confirmed the pull request description at the Ready's head",
+            ));
         }
     }
     let observation = record::Observation::Snapshot {
