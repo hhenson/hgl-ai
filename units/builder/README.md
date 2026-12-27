@@ -40,11 +40,22 @@ builder joins a private kill-on-close Job Object before starting PowerShell.
 If setup fails, the step never starts. The builder returns PowerShell's exit
 code. Windows ends remaining job processes when the builder exits or is killed.
 
-Use only a trusted, prepared tree with its tools on PATH and prerequisites
-in place. This runs as the caller with the caller's environment, without
+Use a trusted, writable prepared tree on a local drive with its tools on
+PATH and prerequisites in place. The builder reserves
+`TREE/.hgl-ai-checkout.lock` before reading the recipe. A second invocation
+on that tree fails while the first holds the lock. The tree, recipe, step
+directory and locks must be free of reparse points, including their parents.
+
+On Windows the builder root has separate locks for intake (`builder.lock`)
+and each build (`live/BUILD_ID`). Giving up intake leaves a draining builder's
+build and checkout locks intact. Lock files stay in place. Windows releases
+the locks when the handles close, including on forced process exit.
+
+`build-one` runs as the caller with the caller's environment, without
 checkout, isolation, time or memory limits, packing or fleet service.
 Run `cargo test --locked --features integration --test integration_installed`
-to exercise an offline build, a compiler error and both cleanup paths.
+to exercise an offline build, a compiler error, both cleanup paths, lock
+contention and junction rejection.
 
 ## Running
 

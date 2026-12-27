@@ -15,7 +15,7 @@ mod job;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    use std::{env, fs, path::Path};
+    use std::{env, path::Path};
     anyhow::ensure!(
         cfg!(all(target_arch = "x86_64", target_env = "msvc")),
         "build-one requires Windows x64 MSVC"
@@ -26,13 +26,9 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!(usage);
     };
     anyhow::ensure!(command == "build-one", usage);
-    let tree = Path::new(tree);
-    let recipe = fs::read_to_string(tree.join("recipe.toml"))?;
-    let mut cmd = hgl_ai_builder::powershell::plan(
-        tree,
-        &recipe,
-        name.to_str().ok_or_else(|| anyhow::anyhow!(usage))?,
-    )?;
+    let name = name.to_str().ok_or_else(|| anyhow::anyhow!(usage))?;
+    let mut checkout = hgl_ai_builder::windows::Checkout::try_open(Path::new(tree))?
+        .ok_or_else(|| anyhow::anyhow!("checkout already in use"))?;
     job::contain_build_one()?;
-    std::process::exit(cmd.status()?.code().unwrap_or(1))
+    std::process::exit(checkout.run(name)?.code().unwrap_or(1))
 }
