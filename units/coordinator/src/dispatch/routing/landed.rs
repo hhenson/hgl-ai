@@ -1063,7 +1063,11 @@ impl Handling<'_> {
                             Ok(())
                         }
                         Some(false) => {
-                            if let Some(old) = &mut j.row.routing.review {
+                            // A published decision includes the rules revision.
+                            if let Some(old) = &mut j.row.routing.review
+                                && old.revision != plan.revision
+                                && hub.fetch(&old.id).await?.is_none()
+                            {
                                 old.revision = plan.revision;
                             }
                             *rev = j.save(hub, Some(*rev)).await?;
