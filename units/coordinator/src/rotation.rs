@@ -244,6 +244,10 @@ impl Rules {
             return false;
         };
         cutoffs.spent(&account.host, login, collected)
+            || record
+                .login
+                .as_deref()
+                .is_some_and(|writer| cutoffs.spent(&record.host, writer, collected))
             || self.usage_dispatch.guards.values().any(|g| {
                 g.runtime == record.runtime
                     && g.account == record.account

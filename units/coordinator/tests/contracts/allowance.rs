@@ -463,12 +463,17 @@ async fn a_quota_end_spends_only_the_login_on_the_host_of_the_turn() {
 #[tokio::test]
 async fn a_quota_end_blocks_both_logins_until_a_later_shared_reading() {
     for target in ["claude-b", "other"] {
-        shared_quota_end(target).await;
+        shared_quota_end(target, false).await;
     }
 }
 
-// claude-b ran out on host-a. Only the other login on host-b writes usage.
-async fn shared_quota_end(target: &str) {
+#[tokio::test]
+async fn a_guarded_peer_waits_for_a_reading_after_the_unguarded_writer_ran_out() {
+    shared_quota_end("other", true).await;
+}
+
+// claude-b ran out on host-a. It writes the reading in the unguarded case.
+async fn shared_quota_end(target: &str, unguarded_writer: bool) {
     let (p, unit, ctx, m) = quota_end("host-a").await;
     let answering = p.answer_requests(&unit).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
@@ -482,7 +487,10 @@ async fn shared_quota_end(target: &str) {
                 "limits":[{"scope":"all","window":"week","stop_at_pct":90}]
             })
         };
-        r["usage_dispatch"] = json!({"guards":{"b":guard("claude-b"),"peer":guard("other")}});
+        r["usage_dispatch"] = json!({"guards":{"peer":guard("other")}});
+        if !unguarded_writer {
+            r["usage_dispatch"]["guards"]["b"] = guard("claude-b");
+        }
     })
     .await;
     let key = "doc.usage.account.claude.000000000001";
@@ -491,8 +499,10 @@ async fn shared_quota_end(target: &str) {
     for at in [ended - second, ended, ended + second] {
         p.clock.set(at.max(ended));
         revise(&p, "usage", key, |r| {
-            r["host"] = json!("host-b");
-            r["login"] = json!("other");
+            if !unguarded_writer {
+                r["host"] = json!("host-b");
+                r["login"] = json!("other");
+            }
             r["observed_at"] = json!(utc_stamp(at));
             r["collected_at"] = json!(utc_stamp(at));
         })
