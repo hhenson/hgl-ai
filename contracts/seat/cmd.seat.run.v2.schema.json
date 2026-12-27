@@ -197,118 +197,7 @@
       "description": "The lines before the result, one JSON object each, in order."
     },
     "result": {
-      "type": "object",
-      "properties": {
-        "line": {
-          "const": "result"
-        },
-        "session_id": {
-          "type": "string",
-          "minLength": 1,
-          "description": "The session, thread or conversation id."
-        },
-        "result_ok": {
-          "type": [
-            "boolean",
-            "null"
-          ],
-          "description": "true success, false an error result, null none seen."
-        },
-        "quota": {
-          "type": "boolean",
-          "description": "Refused for quota: the allowance is spent."
-        },
-        "rate_limit": {
-          "type": "boolean",
-          "description": "A vendor rate limit; a retry may pass."
-        },
-        "network": {
-          "type": "boolean",
-          "description": "A network error; a retry may pass."
-        },
-        "activity": {
-          "type": "boolean",
-          "description": "Output beyond the vendor's refusal protocol."
-        },
-        "error": {
-          "type": "string",
-          "maxLength": 500
-        },
-        "input_tokens": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "output_tokens": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "refused": {
-          "type": "boolean",
-          "description": "Added (card): the vendor refused the run, told apart from a spent allowance (quota) and a crash (ended)."
-        },
-        "resets": {
-          "type": "string",
-          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "Added (card): when the spent allowance or the rate limit resets, where the vendor says."
-        },
-        "ended": {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "enum": [
-                "exited",
-                "spawn-failed",
-                "cannot-start"
-              ],
-              "description": "v2 Ended, by variant: exited by itself; not started (a retry may start it); cannot start (a retry fails the same way)."
-            },
-            "status": {
-              "type": "integer",
-              "description": "exited: the status, 128 + N for signal N."
-            },
-            "why": {
-              "type": "string",
-              "minLength": 1,
-              "description": "spawn-failed, cannot-start: the reason."
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "description": "v2 Ended (crates/seats/src/proc.rs), as {kind, status | why}. Left out: TimedOut, MemoryCap, Stopped, ControllerEnded and ShutdownKilled, which the adaptor cannot see: cap, the bridge and roles end the run from outside, and roles writes that ending (evt.bridge.turn ending).",
-          "oneOf": [
-            {
-              "properties": {
-                "kind": {
-                  "const": "exited"
-                }
-              },
-              "required": [
-                "status"
-              ]
-            },
-            {
-              "properties": {
-                "kind": {
-                  "enum": [
-                    "spawn-failed",
-                    "cannot-start"
-                  ]
-                }
-              },
-              "required": [
-                "why"
-              ]
-            }
-          ]
-        }
-      },
-      "required": [
-        "line",
-        "ended",
-        "result_ok"
-      ],
-      "description": "The last line on stdout, written once: Parsed as the run ended, with v2 Ended. Reader check (beyond the schema): stdout holds exactly one `result` line and nothing after it; a stream with none, two, or a line after it is a failed run, whatever the exit."
+      "$ref": "./cmd.seat.run.v1.schema.json#/properties/result"
     },
     "exit": {
       "type": "integer",
@@ -316,21 +205,7 @@
       "maximum": 255
     },
     "binding": {
-      "type": "object",
-      "properties": {
-        "seat": {
-          "$ref": "../bridge/seat-parts.v1.schema.json"
-        },
-        "number": {
-          "type": "integer",
-          "minimum": 1
-        }
-      },
-      "required": [
-        "seat",
-        "number"
-      ],
-      "description": "Added (#2445): the contents of `--binding FILE`: the binding by the seat it serves (a worker, a control seat's topic, or a control seat without a topic) and its number, as cmd.seat.where and cmd.seat.forget take it."
+      "$ref": "./cmd.seat.run.v1.schema.json#/properties/binding"
     }
   },
   "required": [
@@ -340,89 +215,13 @@
     "lines",
     "result"
   ],
-  "description": "cmd.seat.run, v2 (hgl-ai#5886): retains all of cmd.seat.run.v1 and adds `agent` (the spawned vendor CLI PID and optional start token, anchoring live descendant verification strictly below the agent) and `event` (live agent activity on the vendor CLI stream so roles can detect a lack of agent events in any v3 role) to the closed `lines[].line` enum. cmd.seat.run.v1 stays while a unit.toml names it. Level: the model's (the session that it continues or begins, and returns).",
+  "description": "cmd.seat.run: `<adaptor> run --account NAME --serves NAME --binding FILE --cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT`, in the environment `env`: one vendor run (v2 TurnInput, crates/seats/src/adapter.rs). Lines out: started, usage, limit, agent, event, and last, once, the result with its session. A spent allowance (quota), a refusal (`refused`) and a crash (ended exited non-zero) are told apart. Exit 0 exactly where v2's success holds (result_ok true and ended exited 0), else 1; the schema ties the exit to the result. Every run writes its result, also one that cannot start. Added (#2445): `--account`, the login it runs under, whose directory the adaptor places by the account's name (no contract holds a path); `--serves`, the written name of the worker or topic that the session serves, or the name of a control seat without a topic (`triage`), for its name only, `<model>-[impl-hgl-ai#2734]`, no account in it, and read by no reader as a seat; `--binding FILE`, the binding whose own directory keeps this copy of the session, by the seat's parts and the number, as `where` and `forget` name it (`binding`), so the three agree on one directory; `--serves` is the session's name only. The account and the model come with each run, so one adaptor on a host serves every seat of its vendor. Where the runtime can fork a session that already holds the base layers, a new topic may start from such a fork. Level: the model's (the session that it continues or begins, and returns). v2 (hgl-ai#5886) adds `agent` (the spawned vendor CLI PID and optional start token, anchoring live descendant verification strictly below the agent) and `event` (live agent activity on the vendor CLI stream so roles can detect silence in any v3 role) to the closed `lines[].line` enum. cmd.seat.run.v1 stays while a unit.toml or schema names it.",
   "oneOf": [
     {
-      "properties": {
-        "exit": {
-          "enum": [
-            0
-          ]
-        },
-        "result": {
-          "properties": {
-            "result_ok": {
-              "const": true
-            },
-            "ended": {
-              "properties": {
-                "kind": {
-                  "const": "exited"
-                },
-                "status": {
-                  "const": 0
-                }
-              }
-            }
-          }
-        }
-      },
-      "description": "Success: result_ok true and exited 0."
+      "$ref": "./cmd.seat.run.v1.schema.json#/oneOf/0"
     },
     {
-      "properties": {
-        "exit": {
-          "enum": [
-            1
-          ]
-        },
-        "result": {
-          "oneOf": [
-            {
-              "properties": {
-                "result_ok": {
-                  "enum": [
-                    false,
-                    null
-                  ]
-                }
-              }
-            },
-            {
-              "properties": {
-                "result_ok": {
-                  "const": true
-                },
-                "ended": {
-                  "oneOf": [
-                    {
-                      "properties": {
-                        "kind": {
-                          "const": "exited"
-                        },
-                        "status": {
-                          "minimum": 1
-                        }
-                      }
-                    },
-                    {
-                      "properties": {
-                        "kind": {
-                          "enum": [
-                            "spawn-failed",
-                            "cannot-start"
-                          ]
-                        }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          ]
-        }
-      },
-      "description": "Anything else: result_ok false or null, or a run that did not exit 0."
+      "$ref": "./cmd.seat.run.v1.schema.json#/oneOf/1"
     }
   ]
 }
