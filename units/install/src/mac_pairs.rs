@@ -643,11 +643,12 @@ mod tests {
 
     /// The builder and the tester beside them, in the home of the build role.
     pub(super) fn with_workers(plan: &mut Plan, facts: &mut Facts) {
+        let home = Path::new(&facts.seat.home).with_file_name("build");
         (plan.builder, plan.tester) = (Some(ONE.into()), Some(ONE.into()));
         facts.build = Some(Login {
             user: "_build".into(),
             uid: 472,
-            home: facts.seat.home.replace("seat", "build"),
+            home: home.to_str().unwrap().into(),
         });
         for name in WORKERS {
             let sha = digest(format!("{name} 1").as_bytes());
