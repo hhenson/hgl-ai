@@ -1,3 +1,5 @@
+use hgl_ai_kit::{Message, Place, testing::player::Player};
+use serde_json::Value;
 use std::path::PathBuf;
 pub struct Examples(tempfile::TempDir);
 
@@ -40,4 +42,25 @@ impl Examples {
     pub fn manifest(&self) -> PathBuf {
         self.0.path().join("unit.toml")
     }
+}
+
+#[allow(dead_code)]
+pub fn example(p: &Player, contract: &str, file: &str) -> Value {
+    p.contracts
+        .examples(contract)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.file.ends_with(file))
+        .unwrap()
+        .value
+}
+
+#[allow(dead_code)]
+pub fn message(value: &Value) -> Message {
+    Message::decode(
+        &serde_json::to_vec(value).unwrap(),
+        Place::new("examples", 1),
+    )
+    .unwrap()
 }
