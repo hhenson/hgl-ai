@@ -2439,6 +2439,132 @@ mod tests {
         )
     }
 
+    async fn worker_handoff(prefix: &str, kind: &str, unit: &str, mut result: Value) {
+        let rig = Rig::new();
+        if prefix == RUNS {
+            rig.put(BUILDS, &build(FIRST, "iterate")).await;
+        }
+        let name = "worker.impl.demo.12";
+        let key = seat::document(name);
+        let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let id = result["id"].clone();
+        let ask = json!({"id":"ask-a","kind":kind,"ref":id});
+        let card = json!({"seat":worker,"repo":"demo","issue":12,"asks":[ask],
+            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+        rig.bus.hub.doc_create(&key, card.clone()).await.unwrap();
+
+        result.as_object_mut().unwrap().remove("notify");
+        result["notify_parts"] = worker.clone();
+        let request = &mut result["asked"]["request"]["env"];
+        request.as_object_mut().unwrap().remove("seat");
+        request["seat_parts"] = worker.clone();
+        request["role"] = json!("implementor");
+        let note = |record: &Value, note_id: &str| {
+            sent(&of(record), |m| {
+                m["env"]["id"] = json!(note_id);
+                m["env"]["sender"] = json!(format!("{unit}.{}", record["host"].as_str().unwrap()));
+                m["env"].as_object_mut().unwrap().remove("to");
+                m["env"]["to_parts"] = worker.clone();
+            })
+        };
+        let late = note(&result, "late-result");
+        let running = changed(&result, |r| {
+            r["status"] = json!("running");
+            r["steps"] = json!([]);
+        });
+        rig.put(prefix, &running).await;
+        // The service transfers the same record, preserving its original request and work ID.
+        let moved = changed(&running, |r| r["host"] = json!("new-host"));
+        rig.put(prefix, &moved).await;
+        result["host"] = moved["host"].clone();
+        rig.put(prefix, &result).await;
+        let current = note(&result, "current-result");
+
+        let rules = rig
+            .memory
+            .connect("rules")
+            .doc_create(RULES, json!({}))
+            .await
+            .unwrap();
+        // Restart with an empty seat record and empty bridge indexes on the same hub.
+        let bus = Bus {
+            bound: Default::default(),
+            publications: Default::default(),
+            senders: layout(true),
+            ..rig.bus.clone()
+        };
+        let doc = Arc::new(tokio::sync::Mutex::new(Record::unknown(name)));
+        let begin = async |msg: &Message| {
+            let turn = "20261218T000000Z-one-impl-demo-12-1-2";
+            let mut job = Job {
+                id: turn.into(),
+                turn: json!({"id":turn,"binding":1,"started_at":"20261218T000000Z",
+                    "notes":[msg.env.id],"end_id":"end-result"}),
+                request: json!({"notes":[{"note":msg.to_json()}]}),
+                delivered: false,
+                ready: false,
+                read: None,
+                tree: None,
+            };
+            let begun = work::begin(
+                &bus,
+                &doc,
+                &mut job,
+                Some(msg),
+                rules.0,
+                None,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+            (begun, job)
+        };
+        assert!(matches!(begin(&late).await.0, work::Begun::Not));
+        assert_eq!(bus.hub.doc_get(&key).await.unwrap().unwrap().value, card);
+        assert!(
+            bus.hub
+                .doc_get(&dispatch::note_key(&late.env.id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (begun, job) = begin(&current).await;
+        assert!(matches!(begun, work::Begun::Started));
+        let admitted = bus.hub.doc_get(&key).await.unwrap().unwrap();
+        assert!(outstanding(&admitted.value).as_array().unwrap().is_empty());
+        assert_eq!(admitted.value["turn"]["answers"], json!(["ask-a"]));
+        let matched = &job.request["notes"][0]["matched"];
+        assert_eq!(matched["id"], "ask-a");
+        assert_eq!(matched["ref"], id);
+        assert_eq!(&admitted.value["turn"]["matched"]["current-result"], matched);
+
+        // Simulate the seat after the turn ends, keeping the note's durable end.
+        let mut idle = admitted.value;
+        idle.as_object_mut().unwrap().remove("turn");
+        let rev = bus
+            .hub
+            .doc_update(&key, idle.clone(), admitted.revision)
+            .await
+            .unwrap();
+        assert!(matches!(begin(&current).await.0, work::Begun::Over));
+        let newer = changed(&ask, |a| a["id"] = json!("ask-b"));
+        idle["asks"] = json!([newer]);
+        bus.hub.doc_update(&key, idle.clone(), rev).await.unwrap();
+        assert!(matches!(begin(&current).await.0, work::Begun::Unproven));
+        assert_eq!(bus.hub.doc_get(&key).await.unwrap().unwrap().value, idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_original_build_wait_accepts_the_current_host_after_handoff() {
+        worker_handoff(BUILDS, "build", "builder", build(FIRST, "iterate")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_original_test_wait_accepts_the_current_host_after_handoff() {
+        worker_handoff(RUNS, "test", "tester", direct(LATER, LATER)).await;
+    }
+
     /// The tester's retry keeps the request, with the id of the first run in it. A wait
     /// that names the retry ends by it, but only where the first run gave no result.
     #[tokio::test(start_paused = true)]
