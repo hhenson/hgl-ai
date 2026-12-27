@@ -155,6 +155,29 @@ impl Plan {
         );
         Role::Build.inputs(build)?;
         Role::Seat.inputs(deploy)?;
+        for (name, program) in &build.program {
+            let (unit, host) = name.split_once('.').unwrap_or((name, ""));
+            let worker = crate::requests::WORKERS.contains(&unit);
+            Role::Build.takes(unit, worker, worker && host == build.host)?;
+            ensure!(worker || name == unit, "unexpected build tool role");
+            if worker {
+                for reserved in ["host", "root", "contracts", "tree"] {
+                    ensure!(
+                        !program.settings.contains_key(reserved),
+                        "reserved worker setting {reserved}"
+                    );
+                }
+            }
+        }
+        for p in build.program.values().chain(deploy.program.values()) {
+            ensure!(p.path.is_absolute(), "absolute program path required");
+            sha(&p.sha256)?;
+        }
+        build
+            .tree
+            .as_ref()
+            .context("missing tree")?
+            .check_template()?;
         let contracts = build
             .contracts
             .as_ref()
@@ -165,10 +188,9 @@ impl Plan {
         );
         sha(&contracts.sha256)?;
         ensure!(
-            build.tree.is_some()
-                && ["cap", "tree", "checks"]
-                    .iter()
-                    .all(|&n| build.program.contains_key(n)),
+            ["cap", "tree", "checks"]
+                .iter()
+                .all(|&n| build.program.contains_key(n)),
             "missing build inputs"
         );
         let mut services = vec!["builder", "tester"];
@@ -201,6 +223,9 @@ impl Plan {
                 .get(&role)
                 .with_context(|| format!("missing {name} of this host"))
         };
+        let builder = &program("builder")?.settings;
+        launch::local_builder(builder)?;
+        ensure!(!builder.contains_key("checks"), "reserved builder checks");
         let agent = program("deploy")?;
         for name in launch::agent_units(&agent.settings, "macos-arm64")? {
             ensure!(

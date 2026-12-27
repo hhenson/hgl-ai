@@ -175,8 +175,20 @@ fn arg(path: &Path) -> Result<String> {
     Ok(shell_quote(path.to_str().context("bad launch path")?))
 }
 
+pub(super) fn local_builder(settings: &toml::Table) -> Result<()> {
+    ensure!(
+        settings
+            .get("toolchain")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| !v.trim().is_empty())
+            && !settings.contains_key("remote"),
+        "local toolchain required"
+    );
+    Ok(())
+}
+
 impl Tree {
-    pub(super) fn settings(&self, host: &Host, label: &str) -> Result<toml::Value> {
+    pub(super) fn check_template(&self) -> Result<()> {
         // The bridge file is visible inside the role. Credentials belong
         // in the transport, never in a clone URL in this table.
         ensure!(
@@ -188,6 +200,11 @@ impl Tree {
                     .is_some_and(|(_, a)| a.split('/').next().is_some_and(|v| v.contains('@'))),
             "invalid public repository template"
         );
+        Ok(())
+    }
+
+    pub(super) fn settings(&self, host: &Host, label: &str) -> Result<toml::Value> {
+        self.check_template()?;
         let mut t = toml::Table::new();
         t.insert("host".into(), label.into());
         let work = if self.shared_places {
@@ -646,14 +663,7 @@ esac
                 env = format!("export HGL_AI_CAP={}\n", arg(&bin.join("cap"))?);
                 if builder {
                     set("checks", bin.join("checks").display().to_string().into())?;
-                    ensure!(
-                        p.settings
-                            .get("toolchain")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|v| !v.trim().is_empty())
-                            && !p.settings.contains_key("remote"),
-                        "local toolchain required"
-                    );
+                    local_builder(&p.settings)?;
                 }
             }
             "deploy" => {

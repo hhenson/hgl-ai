@@ -366,13 +366,13 @@ esac
     );
     let header = "host='demo'\nmachine='fixture'\nendpoint='nats://hub.invalid:1234'\n";
     let mut build = format!(
-        "{header}user='_v3build'\n[tree]\nclone_url='https://forge.invalid'\n[contracts]\npath='/fixture/contracts'\nsha256='{}'\n",
+        "{header}user='_v3build'\n[tree]\nclone_url='https://forge.invalid/{{repo}}'\n[contracts]\npath='/fixture/contracts'\nsha256='{}'\n",
         sha("contracts")
     );
     let mut deploy = format!("{header}user='_v3deploy'\n");
     let program = |name: &str| {
         format!(
-            "[program.\"{name}\"]\nmanifest='m'\npath='p'\nsha256='{}'\n",
+            "[program.\"{name}\"]\nmanifest='/fixture/m'\npath='/fixture/p'\nsha256='{}'\n",
             sha("program")
         )
     };
@@ -381,6 +381,9 @@ esac
     }
     for name in ["builder", "tester"] {
         build.push_str(&program(&format!("{name}.demo")));
+        if name == "builder" {
+            build.push_str("settings.toolchain='native'\n");
+        }
         build.push_str("settings.resources={concurrency=1,step_pool_gib=24,step_jobs=4");
         if name == "builder" {
             build.push_str(",step_max_parallel=1");
@@ -458,11 +461,15 @@ esac
             .unwrap()
             .contains("bridge/service-user) printf %s '_v3deploy 461")
     );
-    write(
-        &root.join("build.toml"),
-        &build.replace("step_jobs=4", "step_jobs=8"),
-    );
-    assert!(!render(&plan, &deploy).status.success());
+    for bad in [
+        build.replace("step_jobs=4", "step_jobs=8"),
+        build.replace("settings.toolchain='native'", ""),
+        build.replace("{repo}", "fixed"),
+        format!("{build}{}", program("bridge.demo")),
+    ] {
+        write(&root.join("build.toml"), &bad);
+        assert!(!render(&plan, &deploy).status.success());
+    }
     write(&root.join("build.toml"), &build);
     let out = render(&plan, &deploy);
     ok(&out);
