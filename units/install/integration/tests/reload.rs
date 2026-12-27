@@ -585,74 +585,60 @@ async fn a_removal_of_an_agent_that_is_cut_off_ends_at_the_next_run() -> Result<
 }
 
 #[tokio::test]
-async fn a_seat_login_cannot_start_builder_or_tester_services_directly() -> Result<()> {
-    let dir = OwnedDir::new("seat-direct-serve")?;
-    let target = dir.path().join("target");
-    // Build the real entry points in a separate target directory from the running tests.
-    for unit in ["builder", "tester"] {
-        let out = std::process::Command::new("cargo")
-            .env("CARGO_PROFILE_DEV_DEBUG", "false")
-            .args(["build", "--locked", "--manifest-path"])
-            .arg(format!("../{unit}/Cargo.toml"))
-            .arg("--bin")
-            .arg(format!("hgl-ai-{unit}"))
-            .arg("--target-dir")
-            .arg(&target)
-            .output()?;
-        assert!(
-            out.status.success(),
-            "{unit}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let live = Live::start(hub::contracts()?).await?;
-    // Use the Mac seat's bridge credential, even though workers normally use the relay.
-    let identity = "bridge.one";
-    let key = live.paths.root.join("credentials/bridge.one.cred");
-    assert_eq!(live.connect(identity).await?.identity(), identity);
-    let config = dir.path().join("host.toml");
-    let build = dir.path().join("build");
-    let test = dir.path().join("test");
-    let text = format!(
-        "[hub]\nurl = {:?}\ncredential = {:?}\n\
-         [builder]\nhost = 'one'\nroot = {:?}\ntree = '/bin/true'\n\
-         checks = '/bin/true'\ntoolchain = 'stable'\n\
-         [tester]\nhost = 'one'\nroot = {:?}\n",
-        live.manager.url(),
-        key.to_str().context("credential path")?,
-        build.to_str().context("build root")?,
-        test.to_str().context("test root")?,
-    );
-    write(&config, &text)?;
+#[ignore = "needs the units' programs: sh real.sh"]
+async fn a_worker_cannot_start_the_real_builder_or_tester_directly() -> Result<()> {
+    use hgl_ai_kit::{adaptor::proc::NOTE_TOKEN_ENV, hub::relay::RELAY_ENV};
 
-    // A standby tester goes straight to opening the service's request consumer.
-    // Holding its lock avoids waiting for rules that the seat cannot read.
-    fs::create_dir(&test)?;
-    let lock = fs::File::create(test.join("tester.lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+    let programs = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
+    let live = Live::start(hub::contracts()?).await?;
+    // A turn gets a relay endpoint and token. Its host file carries no hub login.
+    let dir = OwnedDir::new("worker-direct-serve")?;
+    let relay = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let config = dir.path().join("host.toml");
+    write(&config, "")?;
+
+    // If the worker supplies a host file and key of its own, the real hub
+    // rejects the key. Never give the child the bridge or service credential.
+    let worker = Credential::generate("worker")?;
+    let url = live.manager.url();
+    hub::refused(&url, &worker).await?;
+    let key = dir.path().join("worker.cred");
+    write(&key, &worker.render())?;
+    let supplied = dir.path().join("supplied.toml");
+    write(
+        &supplied,
+        &format!(
+            "[hub]\nurl = {url:?}\ncredential = {:?}\n",
+            key.to_str().context("worker key path")?,
+        ),
+    )?;
 
     for (unit, group) in [("builder", "build"), ("tester", "test")] {
-        let program = target.join("debug").join(format!("hgl-ai-{unit}"));
-        let mut command = tokio::process::Command::new(program);
-        command
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("PATH", "/usr/bin:/bin")
-            .arg("--host-file")
-            .arg(&config)
-            .args([group, "serve"])
-            .kill_on_drop(true);
-        // test-sleeps: exception: guard a hang while waiting for the service process to exit.
-        let out = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
-            .await
-            .with_context(|| format!("{unit} did not exit"))??;
-        let stderr = String::from_utf8(out.stderr)?;
-        assert_eq!(out.status.code(), Some(1), "{unit}: {stderr}");
-        assert!(
-            stderr.contains("the hub refused")
-                && stderr.contains(&format!("this hub user ({identity}) has no right")),
-            "{unit}: {stderr}"
-        );
+        for (file, code, reason) in [
+            (&config, 1, "[hub] of"),
+            (&supplied, 10, "authorization violation"),
+        ] {
+            let mut command = tokio::process::Command::new(programs.join(unit));
+            command
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("HGL_AI_HOST_FILE", file)
+                .env(RELAY_ENV, relay.local_addr()?.to_string())
+                .env(NOTE_TOKEN_ENV, "fixture-turn-token")
+                .args([group, "serve"])
+                .kill_on_drop(true);
+            // test-sleeps: exception: guard a hang while waiting for the service process to exit.
+            let out = tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
+                .await
+                .with_context(|| format!("{unit} did not exit"))??;
+            let stderr = String::from_utf8(out.stderr)?;
+            assert_eq!(out.status.code(), Some(code), "{unit}: {stderr}");
+            assert!(
+                stderr.to_ascii_lowercase().contains(reason),
+                "{unit}: {stderr}"
+            );
+        }
     }
     Ok(())
 }
