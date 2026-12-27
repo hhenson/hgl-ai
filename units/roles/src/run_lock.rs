@@ -148,7 +148,7 @@ impl RunLock {
         let kept: Kept =
             serde_json::from_slice(&text).context("the process groups of an earlier run")?;
         let now = kept.boot == boot()?;
-        Ok(Some(kept.groups).filter(|_| now).unwrap_or_default())
+        Ok(if now { kept.groups } else { Groups::default() })
     }
 
     fn keep(&self, groups: &Groups) -> Result<()> {
