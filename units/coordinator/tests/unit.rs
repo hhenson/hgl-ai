@@ -1847,7 +1847,7 @@ fn an_unrelated_exhausted_model_does_not_divert_another_tasks_review() {
 }
 
 #[test]
-fn a_jointly_displaced_stage_cannot_claim_its_closed_alternative() {
+fn a_task_whose_reviews_cannot_fit_together_reserves_no_slots() {
     for (flexible_final, scope) in [(false, "frontier"), (true, "final")] {
         let mut f = five_accounts(1);
         if flexible_final {
@@ -1858,8 +1858,8 @@ fn a_jointly_displaced_stage_cannot_claim_its_closed_alternative() {
         }
         f.bound(1, "impl", "a", "balanced");
         spend(&mut f, 3, scope);
-        add_complex_pair(&mut f, "d", "e");
-        assert_eq!(pick_complex(&f, 2, "impl"), "d");
+        add_complex_pair(&mut f, "b", "e");
+        assert_eq!(pick_complex(&f, 2, "impl"), "b");
     }
 }
 

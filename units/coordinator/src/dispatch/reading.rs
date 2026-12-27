@@ -240,6 +240,7 @@ struct Once {
     questions: OnceCell<Arc<Questions>>,
     texts: Mutex<BTreeMap<Task, Arc<Text>>>,
     usage: OnceCell<Vec<crate::UsageRecord>>,
+    review_policy: OnceCell<Result<crate::review_policy::PolicyDoc, String>>,
 }
 
 /// The text of an issue and the edit that it stands at, from one read.
@@ -440,6 +441,7 @@ impl Reading {
         hub: &dyn Hub,
         current: &Task,
         s: &mut Snapshot,
+        review: Option<(&Rules, &crate::LandingSettings, crate::Tuning)>,
     ) -> Result<()> {
         // A bridge can clear a worker long after its task landed. Restore the
         // task's end marker and its own writers before counting its bindings.
@@ -467,6 +469,48 @@ impl Reading {
             work.control = row.control(s);
             ends.insert(task.clone(), row);
             s.tasks.insert(task, work);
+        }
+        if let Some((rules, landing, tuning)) =
+            review.filter(|(rules, _, _)| rules.review.is_some())
+        {
+            let once = self.once();
+            let mut mains = BTreeMap::new();
+            for task in s.in_hand().into_iter().filter(|task| task != current) {
+                let row = &ends[&task];
+                let Some(candidate) = row
+                    .review
+                    .current(&task, rules, landing)
+                    .and_then(|step| step.choice.ok())
+                    .filter(|candidate| candidate.assessment.review_receipt)
+                else {
+                    continue;
+                };
+                let doc = once
+                    .review_policy
+                    .get_or_init(|| crate::review_policy::PolicyDoc::read(hub))
+                    .await;
+                let Ok(doc) = doc else {
+                    continue;
+                };
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    mains.entry(task.repo.clone())
+                {
+                    entry.insert(hub.doc_get(&routing::main_key(&task.repo)?).await?);
+                }
+                let main = mains[&task.repo]
+                    .as_ref()
+                    .and_then(|d| d.value["main"].as_str());
+                let offers = routing::review_claim_offers(
+                    row,
+                    candidate,
+                    s,
+                    (rules, landing, tuning),
+                    doc,
+                    main,
+                );
+                s.review_offers.retain(|worker, _| worker.task != task);
+                s.review_offers.extend(offers);
+            }
         }
         let task_links: BTreeMap<_, _> = s
             .task_prs

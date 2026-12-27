@@ -99,6 +99,9 @@ pub struct Snapshot {
     /// Refused stage offers each task is on record as waiting for an allowance
     /// on, keyed by worker role and kept until its review binds (allowance.rs).
     pub waiting_offers: BTreeMap<Task, BTreeMap<String, BTreeSet<crate::allowance::Offered>>>,
+    /// Offers accepted by the receipt policy for the current missing stage.
+    /// An empty set means the stage accepts none of the configured offers.
+    pub(crate) review_offers: BTreeMap<Worker, BTreeSet<crate::allowance::Offered>>,
     /// The tasks with a worker that an open question to the owner holds,
     /// whoever asked it (question.rs).
     pub(crate) asked: BTreeSet<Task>,
@@ -592,7 +595,7 @@ impl Pool<'_> {
 // A stage needs one model slot and one slot of its account. Keep residual
 // capacity in both directions so a later, less flexible stage can displace
 // a tentative choice without taking a place twice.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Room(BTreeMap<Node, BTreeMap<Node, usize>>);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]

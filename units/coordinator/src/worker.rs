@@ -350,7 +350,11 @@ impl Rules {
                 .any(|s| scopes.contains(&s))
     }
 
-    fn offers<'a>(&'a self, w: &'a Worker, class: Complexity) -> impl Iterator<Item = &'a Offer> {
+    pub(crate) fn offers<'a>(
+        &'a self,
+        w: &'a Worker,
+        class: Complexity,
+    ) -> impl Iterator<Item = &'a Offer> {
         self.offered(w, Some(class))
     }
 
@@ -1342,7 +1346,8 @@ impl Pool<'_> {
     /// Place the remaining stages of tasks in hand on accounts open now.
     /// A task with a stage that cannot run holds only its existing bindings.
     fn fit_claims(&self, active: &BTreeSet<Task>, worker: &Worker, counts: &Counts) -> Vec<Claim> {
-        let mut stages = Vec::new();
+        let mut room = crate::cap::Room::default();
+        let mut claims = Vec::new();
         'task: for task in active {
             if *task == worker.task
                 || self
@@ -1363,7 +1368,8 @@ impl Pool<'_> {
                 continue;
             }
             let own = self.kept(task, worker, None);
-            let mut task_stages = Vec::new();
+            let mut task_room = room.clone();
+            let mut task_claims = Vec::new();
             for stage in reviews.stages {
                 let Ok(mut usable) =
                     self.pick(&stage, reviews.class, counts, &own, &reviews.writers)
@@ -1371,34 +1377,25 @@ impl Pool<'_> {
                     continue 'task;
                 };
                 let recorded = self.snapshot.waiting_for(&stage);
+                let policy = self.snapshot.review_offers.get(&stage);
                 usable.retain(|b| {
                     !self.snapshot.silent.contains(&b.host)
                         && recorded.is_none_or(|allowed| Self::offered_in(b, allowed))
+                        && policy.is_none_or(|allowed| Self::offered_in(b, allowed))
                 });
-                if usable.is_empty() {
+                if !task_room.reserve(self.rules, counts, &stage, &usable) {
                     continue 'task;
                 }
-                task_stages.push(Claim {
+                task_claims.push(Claim {
                     waiting: recorded.is_some(),
                     stage,
                     options: usable,
                 });
             }
-            stages.extend(task_stages);
+            room = task_room;
+            claims.extend(task_claims);
         }
-        stages.sort_by(|a, b| {
-            (a.stage.priority(), &a.stage.task, &a.stage.role).cmp(&(
-                b.stage.priority(),
-                &b.stage.task,
-                &b.stage.role,
-            ))
-        });
-
-        let mut room = crate::cap::Room::default();
-        stages
-            .into_iter()
-            .filter(|claim| room.reserve(self.rules, counts, &claim.stage, &claim.options))
-            .collect()
+        claims
     }
 
     /// Claims to protect against displacement by a subsequent pick: every

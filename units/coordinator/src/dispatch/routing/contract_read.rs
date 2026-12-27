@@ -185,6 +185,31 @@ pub(super) fn held(gate: Option<&Gate>, facts: &Checked<'_>) -> Held {
     }
 }
 
+pub(super) fn claim_gate(
+    row: &Row,
+    candidate: &Candidate,
+    rules: &Rules,
+    landing: &crate::LandingSettings,
+) -> Option<Gate> {
+    if !candidate.area.needs_read() {
+        return None;
+    }
+    let to = match reader(row, candidate, rules) {
+        Ok(to) => to,
+        Err(why) => return Some(Gate::Refused(why)),
+    };
+    let gate = row
+        .routing
+        .read
+        .as_ref()
+        .filter(|read| read.order.sent && row.visits(&read.order))
+        .filter(|read| read.order.intent.recipient.as_ref() == Some(&to))
+        .map_or(Gate::Waits, |read| {
+            read.judge(landing, subject(candidate), row.proofs.last_request())
+        });
+    Some(gate)
+}
+
 /// The designer's topic of the task, if the designer can read this change.
 fn reader(row: &Row, c: &Candidate, rules: &Rules) -> Result<Seat, String> {
     let designer = control(rules, "designer").ok_or_else(|| {
