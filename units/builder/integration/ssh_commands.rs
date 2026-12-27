@@ -983,6 +983,12 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
 /// hgl-ai#3028, item 2: the new owner has the same remote root, and so the same tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() {
+    // Write directly to stderr so the release log gets the last checkpoint
+    // even if libtest never gets to report the result.
+    let checkpoint = |event: &str| {
+        writeln!(std::io::stderr(), "remote checkout handoff: {event}").unwrap();
+    };
+    checkpoint("setting up the remote fixture");
     let remote = Remote::new();
     let head = remote.repo();
     let lane = remote.lane().await;
@@ -1000,10 +1006,13 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
     let name = format!("doc.builder.build.{ID}");
     hub.doc_create(&name, record).await.unwrap();
     let worker = Worker::new(lane);
+    checkpoint("starting the worker");
     let ownership = worker.start(hub.clone()).await.unwrap();
     // It opens once tree has the request for the checkout.
+    checkpoint("waiting for tree to open the checkout response FIFO");
     let open = move || fs::File::options().write(true).open(reply).unwrap();
     let asked = tokio::task::spawn_blocking(open).await.unwrap();
+    checkpoint("checkout response FIFO opened");
     assert!(!exec.superseded());
 
     let owner = "doc.builder.owner.host-a";
@@ -1011,17 +1020,23 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
     hub.doc_update(owner, json!({"epoch":i64::MAX}), old.revision)
         .await
         .unwrap();
+    checkpoint("waiting for the ownership task to report takeover");
     let error = ownership.await.unwrap().unwrap_err();
     assert_eq!(error.to_string(), "successor took over");
     // It ends the request, and refuses each later command of the former owner.
+    checkpoint("taking over the remote root");
     drop(remote.ssh(i128::from(i64::MAX)));
     drop(asked);
     worker.quiesce();
+    checkpoint("checkout response FIFO closed, waiting for the worker to drain");
     worker.drained().await;
+    checkpoint("worker drained, checking the checkout and late notice");
     assert!(exec.superseded() && !remote.freed());
     let told = hub.doc_get("doc.builder.late.host-a").await.unwrap();
     assert!(told.is_some());
+    checkpoint("waiting for remote shutdown");
     worker.shutdown_remote().await;
+    checkpoint("remote shutdown finished");
 }
 
 /// Before the second try, and only then, the file is removed.
