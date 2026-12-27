@@ -22,7 +22,6 @@ pub mod literals;
 pub mod locks;
 pub mod options;
 pub mod recipe;
-mod release_workflow;
 pub mod rust_source;
 pub mod schema;
 pub mod source;

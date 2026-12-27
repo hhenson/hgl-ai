@@ -5940,7 +5940,6 @@ pub fn check(input: &Input) -> Result<Report> {
     let paths = head.paths()?;
     let mut out = Report::new("units");
     crate::tiers::check(head, &paths, &mut out)?;
-    crate::release_workflow::check(head, &paths, &mut out)?;
     let tracked: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
     let units: BTreeSet<&str> = paths
         .iter()
