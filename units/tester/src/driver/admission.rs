@@ -655,7 +655,8 @@ impl Host {
         if let Some(readings) = &self.readings {
             let mut readings = readings.lock().unwrap();
             let reading = readings.get(|| self.now(monotonic), || self.capacity())?;
-            free = reading.free;
+            // What is free now, in case other work took memory or the reserve grew since.
+            free = reading.free.min(self.capacity()?);
             for r in &running {
                 let (before, after) = reading.of(r.slice.as_deref());
                 free.deduct(&mut pool, r.bytes, before, after);
@@ -2517,6 +2518,10 @@ mod tests {
         NOW.store(2_000, Ordering::SeqCst);
         assert!(!asks(23) && asks(22));
         assert_eq!(PASSES.load(Ordering::SeqCst), 4);
+        // Other work takes memory within the second.
+        FREE.store(35, Ordering::SeqCst);
+        assert!(!asks(6) && asks(5));
+        FREE.store(200, Ordering::SeqCst);
         // It grows past its reservation: the pool is charged with what it has.
         RSS.store(90, Ordering::SeqCst);
         NOW.store(3_000, Ordering::SeqCst);
