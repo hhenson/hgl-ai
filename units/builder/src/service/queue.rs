@@ -689,13 +689,18 @@ impl Worker {
     /// would hold the landing line for good, and nobody would be told.
     async fn never_freed(&self, h: &dyn Hub, asker: &Asker<'_>) -> anyhow::Error {
         let mut line = self.slots.changes();
-        // A build is kept before it leaves `active`.
-        let mut finished = self.finished.subscribe();
+        // A builder beside this one can hold it too.
+        let (mut kept, mut beside) = (self.kept.added(), self.beside.ended());
         let (start, budget) = watch::channel(None);
         let mut limit = pin!(self.limit(h, budget));
         let mut holder = String::new();
         loop {
-            let left = asker.left_by(&line.borrow_and_update(), |id| self.kept.since(id));
+            let left = {
+                let beside = beside.borrow_and_update();
+                asker.left_by(&line.borrow_and_update(), |id| {
+                    self.kept.since(id).or_else(|| beside.get(id).copied())
+                })
+            };
             start.send_replace(left.map(|(at, id)| {
                 holder = id;
                 deadline::Budget::from(at)
@@ -703,7 +708,8 @@ impl Worker {
             tokio::select! {
                 biased;
                 _ = line.changed() => {}
-                _ = finished.changed() => {}
+                _ = kept.changed() => {}
+                _ = beside.changed() => {}
                 after = &mut limit => {
                     return anyhow::anyhow!(
                         "builder host fault: the checkout of {holder} is not free {}s after that \
@@ -756,12 +762,31 @@ impl Worker {
         let mut line = self.slots.0.subscribe();
         loop {
             let (position, what) = asker.position(&line.borrow_and_update());
-            let stated = self
-                .state(h, row, |r| {
+            let stated = {
+                let mut write = pin!(self.state(h, row, |r| {
                     r["queue_position"] = position.into();
                     r["reason"] = self.wait_reason(what, r, input).into();
-                })
-                .await;
+                }));
+                // The hub may never answer the write, which must not hold up the end.
+                tokio::select! {
+                    biased;
+                    stated = &mut write => stated,
+                    got = &mut end => {
+                        // A build that goes on writes the record next: a write that still
+                        // comes after its look at the revision would end it. So give this
+                        // one a while. If it was dropped, `row` is read again.
+                        if got.is_ok() {
+                            let waits = &self.lane.cfg.waits;
+                            tokio::select! {
+                                biased;
+                                _ = &mut write => {}
+                                () = waits.pause(clock.as_ref(), |w| w.owner_retry) => {}
+                            }
+                        }
+                        return got;
+                    }
+                }
+            };
             tokio::select! {
                 biased;
                 got = &mut end => return got,

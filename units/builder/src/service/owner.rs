@@ -77,9 +77,13 @@ pub(super) fn place(r: &Value) -> Place {
 }
 
 /// The ended builds whose checkout an unproven command may still write. Each one's record
-/// keeps `taking_tree`, so a restart finds it again. With when each one ended.
+/// keeps `taking_tree`, so a restart finds it again. With when each one ended. The sender
+/// tells of each one that is added, as nothing else may change at that time.
 #[derive(Default)]
-pub(super) struct Kept(Mutex<BTreeMap<String, (Place, Option<Time>)>>);
+pub(super) struct Kept(
+    Mutex<BTreeMap<String, (Place, Option<Time>)>>,
+    tokio::sync::watch::Sender<()>,
+);
 
 impl Kept {
     /// Keep the build of the ended row `r` if its checkout is not free yet.
@@ -94,11 +98,17 @@ impl Kept {
         if let Some(id) = r["id"].as_str() {
             let ended = r["ended_at"].as_str().and_then(crate::parse_stamp);
             self.0.lock().unwrap().insert(id.into(), (place(r), ended));
+            self.1.send_replace(());
         }
     }
 
     pub(super) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
+    }
+
+    /// Changes after a build was added.
+    pub(super) fn added(&self) -> tokio::sync::watch::Receiver<()> {
+        self.1.subscribe()
     }
 
     /// When the build `id` ended, if its checkout is still not free.

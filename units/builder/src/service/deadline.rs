@@ -189,8 +189,19 @@ impl Worker {
             if let Err(error) = self.run_job(h.clone(), id, cancel, asked).await {
                 tracing::warn!(%id,%error,"builder could not finish");
                 if !self.lost(h.as_ref(), id).await {
-                    self.insist(h.as_ref(), id, || {
-                        self.recover(h.as_ref(), id, Some(&error))
+                    let error = &error;
+                    self.insist(h.as_ref(), id, || async {
+                        loop {
+                            // A queue report that was cut short can still arrive.
+                            match self.recover(h.as_ref(), id, Some(error)).await {
+                                Err(e)
+                                    if matches!(
+                                        e.downcast_ref(),
+                                        Some(HubError::Conflict { .. })
+                                    ) => {}
+                                result => return result,
+                            }
+                        }
                     })
                     .await?;
                 }

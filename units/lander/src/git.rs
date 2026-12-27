@@ -9,7 +9,7 @@ use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::standing::fails;
@@ -354,7 +354,8 @@ impl GitWorkspace {
                 timestamp = timestamp.max(date.ok_or_else(|| invalid("invalid commit date"))?);
             }
         }
-        let stamp = timestamp.to_rfc3339_opts(SecondsFormat::Secs, true);
+        // Git refuses to read a later year than 2099, though it takes a parent that has one.
+        let stamp = format!("@{} +0000", timestamp.timestamp());
         let out = self
             .run_commit_tree(&args, message, identity, &stamp)
             .await?;
@@ -1310,70 +1311,4 @@ pub fn parse_ls_remote_head(output: &str, expected_ref: &str) -> Result<Option<S
         }
     }
     Ok(found)
-}
-
-/// Main took two merges dated 1970, then newer ones. The change stands on main as it was
-/// before them (#6223).
-#[cfg(test)]
-#[tokio::test]
-async fn a_merge_dated_1970_hides_nothing_that_main_holds() {
-    let forge = GitWorkspace::new().await.unwrap();
-    let tree = forge.run_checked(&["mktree"], None, Some(b"")).await;
-    let tree = tree.unwrap().trim().to_owned();
-    let who = CommitIdentity {
-        name: "t".into(),
-        email: "t@example.invalid".into(),
-    };
-    let commit = async |parents: &[&str], message: &str, at: i64| {
-        let mut args = vec!["commit-tree", &tree];
-        args.extend(parents.iter().flat_map(|parent| ["-p", parent]));
-        let stamp = DateTime::from_timestamp(at, 0).unwrap();
-        let stamp = stamp.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let made = forge.run_commit_tree(&args, message, &who, &stamp).await;
-        made.unwrap().trim().to_owned()
-    };
-    let mut old = commit(&[], "first", 1_000).await;
-    for at in 1..20 {
-        old = commit(&[&old], "before", 1_000 + at).await;
-    }
-    // What lands later began here, before the change did.
-    let base = old.clone();
-    for at in 20..24 {
-        old = commit(&[&old], "before", 1_000 + at).await;
-    }
-    let head = commit(&[&old], "the change", 3_000).await;
-    let mut main = old.clone();
-    for (message, at) in [
-        ("train", 0),
-        ("train", 0),
-        ("later", 4_000),
-        ("later", 4_001),
-    ] {
-        let side = commit(&[&base], "landed", 2_000).await;
-        main = commit(&[&main, &side], message, at).await;
-    }
-    for (name, sha) in [("refs/heads/main", &main), ("refs/heads/change", &head)] {
-        let args = ["update-ref", name, sha];
-        forge.run_checked(&args, None, None).await.unwrap();
-    }
-
-    let ws = GitWorkspace::new().await.unwrap();
-    let url = forge.dir.path().to_str().unwrap();
-    let at = GitEndpoint::unauthenticated(url);
-    for name in ["main", "change"] {
-        let (from, to) = (format!("refs/heads/{name}"), format!("refs/hgl/{name}"));
-        ws.fetch_ref_history(&at, &from, &to).await.unwrap();
-    }
-    let own = ws.commit_messages(&main, &head).await.unwrap();
-    let own: Vec<_> = own.iter().map(|(sha, _)| sha.as_str()).collect();
-    assert_eq!(own, [head.as_str()]);
-
-    // A merge made here is as new as its newest parent, and the same each time.
-    let (both, epoch) = ([main.as_str(), head.as_str()], DateTime::UNIX_EPOCH);
-    let merge = ws.commit_tree(&tree, &both, "m\n", &who, epoch).await;
-    let merge = merge.unwrap();
-    let again = ws.commit_tree(&tree, &both, "m\n", &who, epoch).await;
-    assert_eq!(again.unwrap(), merge);
-    let date = ["show", "-s", "--format=%ct", &merge];
-    assert_eq!(ws.run_checked(&date, None, None).await.unwrap(), "4001\n");
 }

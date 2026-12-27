@@ -286,7 +286,7 @@ enum ScratchPlan<'a> {
 /// disk in memory (`scratch` set and `scratch_memory_gib > 0`). Any absolute path the
 /// tester accepts is accepted here too; unsupported layouts warn at launch rather than
 /// failing staging or stopping the tester (hgl-ai#5563).
-fn scratch_plan(settings: &toml::Table) -> Result<ScratchPlan<'_>> {
+pub(super) fn scratch_settings(settings: &toml::Table) -> Result<(Option<&str>, u32)> {
     let scratch = match settings.get("scratch") {
         None => None,
         Some(value) => {
@@ -307,6 +307,11 @@ fn scratch_plan(settings: &toml::Table) -> Result<ScratchPlan<'_>> {
             .and_then(|n| u32::try_from(n).ok())
             .context("tester.scratch_memory_gib must be a non-negative integer")?,
     };
+    Ok((scratch, gib))
+}
+
+fn scratch_plan(settings: &toml::Table) -> Result<ScratchPlan<'_>> {
+    let (scratch, gib) = scratch_settings(settings)?;
     let Some(path) = scratch else {
         return Ok(ScratchPlan::None);
     };
