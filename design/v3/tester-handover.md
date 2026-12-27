@@ -30,43 +30,59 @@ cleanup. The successor skips held runs on dispatch, recovery and pruning.
 It serves logs by run ID from the shared index. Results keep the original
 ask and seat address.
 
-Validate `cancel` against `doc.lander.cancel.BUILD` as today. For that
-request, `override end` or task closure on a held run, the successor writes
-a private `doc.tester.end.RUN`. The holder watches from the current value,
-cancels and saves the outcome. Wait outside the intake lock for the result
-or lock release. The first committed outcome stands. Check pending ends on
-recovery and before dispatch. Clear them only after a terminal record.
-Task cleanup waits for release.
+Serialize intake, closure and reopening under one lock per task shared
+by both processes. Hold that lock from rechecking task and run through
+each launch permit or result commit, including retries. For a current
+close decision, mark the affected runs closed by revision before saving
+the task closure. Earlier results stand. A closed run can neither launch
+nor commit a pass, even after reopening.
+
+For `cancel` (validated against `doc.lander.cancel.BUILD`), `override end`
+or closure, write a private `doc.tester.end.RUN` for each held run. Its
+holder watches from the current value, cancels and saves the outcome.
+Release task and intake locks before waiting for the result or run lock.
+Check pending ends on recovery and before dispatch. Clear them only after
+a terminal record. Task cleanup waits for release.
 
 ## What waits
 
 - Before admitting work, count each old execution against the live slot
   limit and reserve its task. With one place the next run waits. With two,
   another task can start. A follower waits for its leader without a place.
-- Count both testers' grants under the shared ledger lock. Use #6308
-  for step order. For ordinary work the predecessor decides until it
-  has no waiter. Then the successor can grant what fits while old steps
-  run. Gate priority stays with the pool. Report which step holds up
-  a grant and how much memory is free.
+- Count both testers' grants under the ledger lock. In #6308 the
+  predecessor decides ordinary grants until it has no waiter. Then the
+  successor grants what fits. Gate priority stays with the pool. Show
+  the waiting step, requested and free memory and the queue reason.
+  A peer's marker says only that it has waiters.
 - Share the scratch mount and deduct its memory once from the host pool.
   Each run keeps its own directory and socket addresses. Mount setup and
-  sweeping all scratch wait for exclusive use. Changes to scratch settings
-  and rolls across incompatible lock or ledger formats wait for idle.
+  sweeping all scratch wait for exclusive use.
+- Wait for idle before changing scratch settings, enabling or disabling
+  the pool, or crossing incompatible lock or ledger formats. Downgrading
+  to a version unaware of overlap requires idle even if formats match.
+  A helper rollback while the original holds `tester.lock` just stops
+  the standby.
 
-## If either dies
+## Recovery
 
-Watch each held run for release. On release or startup, recover dead
-launch records before freeing places or scratch. Leave live commands
-alone. Protect new records from the sweep. Pause grants while a
-dead tester's caps are unaccounted for, including on macOS. If exit is
-unproven, retain claims and report cap recovery.
+Use the ledger lock as a host lock even without a pool. Under it both
+testers check launch records at every grant and launch permit, before
+discounting any dead ledger. Mark a missing cap result under that lock
+before releasing the charge. A mark or an orphaned record blocks both
+launchers, even during publication retries or before a crash notice.
+Recovery taking the record lock proves no exit. Report cap recovery,
+retain the claims and block launches until exit is proven.
 
-Reread the run. Restore a saved result and finish pending sends under
-the same IDs, or end interrupted execution as `not-run`. Wake waiters.
-If the successor dies, its replacement does this, also on rollback.
+Watch each held run for release. On release or startup, recover orphaned
+commands before freeing places or scratch. Protect new records from the
+sweep and leave live commands alone. Reread the run. Restore a saved
+result and finish pending sends under the same IDs, or end interrupted
+execution as `not-run`. Wake waiters. A replacement after a crash or
+rollback does the same.
 
-**Integration tests to add on Linux and macOS.** Hold one step across a
-roll. Observe the other task start with two places and report a wait
-with one. Read the old log and exercise `cancel` and `end`. Kill each
-tester in turn during overlap. The surviving run finishes once and the
-dead one's place returns after recovery.
+**Integration tests to add on Linux and macOS.** Hold a step across a roll.
+Observe another task start with two places and wait with one. Read the old
+log. Exercise `cancel`, `end` and closure racing a launch or pass. Lose a
+cap result with both testers alive. Kill each tester in turn. Neither can
+launch past an unproven exit. After recovery the surviving run finishes
+once and the dead one's place returns.
