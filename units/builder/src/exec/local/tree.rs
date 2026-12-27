@@ -82,6 +82,12 @@ fn linked_tree(src: &Path, repo: Option<&str>) -> Result<Option<LinkedTree>> {
     }))
 }
 
+/// Tree's work root, for a checkout that tree made as a worktree of its shared clone.
+pub(super) fn work_root(src: &Path) -> Option<PathBuf> {
+    let tree = linked_tree(&src.canonicalize().ok()?, None).ok()??;
+    Some(tree.common.parent()?.parent()?.to_owned())
+}
+
 /// What a command that reads the checkout `src` needs: it, and the shared clone with its
 /// Git directory and objects. A checkout with any other Git pointer gets only itself.
 pub(super) fn checkout_reads(src: &Path) -> io::Result<Vec<PathBuf>> {

@@ -11,6 +11,8 @@ const NOT_ELIGIBLE: &str = "builder no longer eligible: ask for a new build";
 
 enum Target<'a> {
     Request(Option<&'a str>),
+    // A build that moves, as a request, with what its former attempt chose from main.
+    Moved(Option<&'a str>, &'a Value),
     // An election is provisional until the owner commits the submission.
     Claim(&'a str),
     // The kit passed the request to this builder. It stays unless another has more packages.
@@ -203,6 +205,72 @@ impl Worker {
         )
     }
 
+    /// The builder beside the worker that asked for `b`, where the ask names no platform.
+    fn own_builder<'a>(&self, b: &Value, sender: Option<&'a str>) -> Option<&'a str> {
+        let own = sender?.strip_prefix("bridge.")?;
+        let cfg = &self.lane.cfg;
+        (b["platform"].is_null()
+            && b["arch"].is_null()
+            && (own == cfg.host || cfg.peers.contains_key(own)))
+        .then_some(own)
+    }
+
+    /// The builder to take over the build `r`, whose own is away: the best one, or `here` if
+    /// that is fit for it. `None`: none is, or what was asked ties the build to its host.
+    /// The new one has the platform and CPU of the old one, also where the ask left them open.
+    pub(super) async fn takeover(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        here: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut b = asked_body(&r["asked"]).clone();
+        let sender = r["asked"]["request"]["env"]["sender"].as_str();
+        if self.own_builder(&b, sender).is_none() {
+            for k in ["platform", "arch"] {
+                b[k] = r[k].clone();
+            }
+        }
+        if let Some(here) = here {
+            // Without a TEST slot here it would never start. The rules can ask for one and
+            // not be in force.
+            if here == self.lane.cfg.host
+                && let Some(repo) = queue::test_repo(r)
+                && self.slots.test_slots(repo) == 0
+            {
+                return Ok(None);
+            }
+            self.refresh_inputs(h, &b).await?;
+            // A new request without the list of packages leaves the choice to the checkout.
+            // This build has a builder already, which can have them all.
+            if b["unit"] == "release" && !self.has_inputs(h, &b, r).await? {
+                return Ok(None);
+            }
+        }
+        let resolved = absent::resolved(r);
+        let (target, without) = (Target::Moved(here, &resolved), r["without"].as_str());
+        let plan = self.select_plan(h, &b, sender, target, without, task_issue(r));
+        Ok(match plan.await? {
+            Placement::Run(host) => Some(host),
+            _ => None,
+        })
+    }
+
+    /// Whether every package that the release `r` with the ask `b` needs is known and here.
+    async fn has_inputs(&self, h: &dyn Hub, b: &Value, r: &Value) -> Result<bool> {
+        let resolved = absent::resolved(r);
+        let packages = self.placement_data_at(h, b, &resolved).await?.packages;
+        let platform = format!("{}-{}", self.lane.exec.platform().as_str(), self.lane.arch);
+        let Some(required) = packages[platform].as_object() else {
+            return Ok(false);
+        };
+        let rows = records(h).await?;
+        Ok(required.iter().all(|(unit, version)| {
+            let version = version.as_str();
+            version.is_some_and(|version| self.package(&rows, r, unit, version).is_some())
+        }))
+    }
+
     pub(super) async fn recheck_claim(
         &self,
         h: &dyn Hub,
@@ -248,13 +316,8 @@ impl Worker {
             );
             require(field(&source.value, "host")?)?;
         }
-        if pin.is_none()
-            && b["platform"].is_null()
-            && b["arch"].is_null()
-            && let Some(own) = sender.and_then(|s| s.strip_prefix("bridge."))
-            && (own == self.lane.cfg.host || self.lane.cfg.peers.contains_key(own))
-        {
-            pin = Some(own.into());
+        if pin.is_none() {
+            pin = self.own_builder(b, sender).map(String::from);
         }
         let (mut rows, why, refusing) = self.inventory(h, &target).await?;
         rows.retain(|r| {
@@ -267,7 +330,7 @@ impl Worker {
                     .is_none_or(|a| Some(a) == r.arch.as_deref())
         });
         let addressed = |row: &BuilderRecord| match target {
-            Target::Request(Some(host)) => row.label == host,
+            Target::Request(Some(host)) | Target::Moved(Some(host), _) => row.label == host,
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
@@ -277,11 +340,15 @@ impl Worker {
         if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
             return Ok(Placement::Unsupported);
         }
+        let resolved = match target {
+            Target::Moved(_, resolved) => resolved,
+            _ => &Value::Null,
+        };
         let inventory::PlacementData {
             mut recipe,
             packages,
             pending_omissions,
-        } = self.placement_data(h, b).await?;
+        } = self.placement_data_at(h, b, resolved).await?;
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let checks = b["repo"] == "hgl-ai";

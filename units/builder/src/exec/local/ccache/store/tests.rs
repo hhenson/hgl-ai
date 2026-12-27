@@ -1,9 +1,40 @@
 use super::*;
+use std::cell::RefCell;
 use std::os::unix::fs::symlink;
+
+thread_local! {
+    /// A directory that is a mount of its own to this test, on a host with one file system.
+    static MOUNT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// A directory that this test cannot remove.
+    static STUCK: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// `EXDEV` where [`MOUNT`] has one of the two paths and not the other.
+pub(super) fn same_mount(from: &Path, to: &Path) -> io::Result<()> {
+    let crosses = MOUNT.with_borrow(|at| {
+        at.as_ref()
+            .is_some_and(|at| from.starts_with(at) != to.starts_with(at))
+    });
+    if crosses {
+        return Err(rustix::io::Errno::XDEV.into());
+    }
+    Ok(())
+}
+
+pub(super) fn removable(path: &Path) -> io::Result<()> {
+    if STUCK.with_borrow(|at| at.as_deref() == Some(path)) {
+        return Err(io::Error::other("stuck"));
+    }
+    Ok(())
+}
 
 fn workspace(root: &Path) -> Workspace {
     let job = root.join("job");
     fs::create_dir_all(job.join("build/ccache")).unwrap();
+    workspace_at(&job)
+}
+
+fn workspace_at(job: &Path) -> Workspace {
     Workspace {
         src: job.join("src").display().to_string(),
         build: job.join("build").display().to_string(),
@@ -13,6 +44,153 @@ fn workspace(root: &Path) -> Workspace {
         base_sha: None,
         slot: true,
     }
+}
+
+/// A checkout as tree makes it below its work root `work`, with a build's cache in it.
+pub(in crate::exec::local::ccache) fn tree_workspace(work: &Path, task: &str) -> Workspace {
+    let job = work.join(".tasks").join(task).join(task);
+    let gitdir = work.join("clones/demo/worktrees").join(task);
+    for dir in ["src", "build/ccache", "tmp"] {
+        fs::create_dir_all(job.join(dir)).unwrap();
+    }
+    fs::create_dir_all(&gitdir).unwrap();
+    let link = job.join("src/.git");
+    fs::write(&link, format!("gitdir: {}\n", gitdir.display())).unwrap();
+    fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+    fs::write(gitdir.join("gitdir"), format!("{}\n", link.display())).unwrap();
+    workspace_at(&job)
+}
+
+/// A directory for the lane's root on another file system than the checkouts, where this
+/// host has one.
+pub(in crate::exec::local::ccache) fn other_disk() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm").unwrap_or_else(|_| tempfile::tempdir().unwrap())
+}
+
+/// hgl-ai#6257: no build saved its cache where the lane's root was another mount than the
+/// checkouts. With one file system here, [`MOUNT`] stands for the other.
+#[test]
+fn the_store_is_on_the_disk_of_the_checkouts_and_the_former_one_is_cleared() {
+    let (lane, disk) = (other_disk(), tempfile::tempdir().unwrap());
+    let work = disk.path().canonicalize().unwrap();
+    let dev = |path: &Path| fs::metadata(path).unwrap().dev();
+    if dev(lane.path()) == dev(&work) {
+        MOUNT.set(Some(lane.path().into()));
+    }
+    let local = Local::new(lane.path().into(), Default::default(), Default::default());
+    let local = local.cxx_cache_gib(1);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+
+    // Two caches from before the move, one with a reader.
+    let former = || CxxStore::new(lane.path(), "demo", 1 << 20);
+    let old = "c".repeat(40);
+    for tree in [&old, &tree] {
+        former()
+            .publish(&workspace(lane.path()), tree, true)
+            .unwrap();
+    }
+    let reader = former().select(&history).unwrap().unwrap();
+
+    let ws = tree_workspace(&work, "demo#1");
+    let cache = Path::new(&ws.build).join("ccache");
+    fs::write(cache.join("object"), "compiled").unwrap();
+    let store = local.store_for(&ws, "demo");
+    // Not the store of before.
+    let error = former().publish(&ws, &tree, true).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::CrossesDevices, "{error}");
+    assert!(cache.join("object").exists());
+    assert_eq!(store.publish(&ws, &tree, true).unwrap(), None);
+    assert!(!cache.exists());
+    let seed = local.store_for(&ws, "demo").select(&history).unwrap();
+    let seed = seed.unwrap();
+    assert!(seed.path.starts_with(work.join(".builder/cxx-store")));
+    assert_eq!(fs::read(seed.path.join("object")).unwrap(), b"compiled");
+
+    let left = || former().index().unwrap().records.len();
+    assert!(reader.path.is_dir());
+    assert_eq!(left(), 1);
+    drop(reader);
+    drop(local.store_for(&ws, "demo"));
+    assert_eq!(left(), 0);
+    drop(seed);
+    discard(&work.join(".builder/cxx-store")).unwrap();
+}
+
+/// hgl-ai#6271, review 15013: a store cleared as the former one was the store in use.
+#[test]
+fn a_store_that_two_paths_lead_to_is_not_cleared_as_the_former_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().canonicalize().unwrap();
+    let lane = work.join("lane");
+    fs::create_dir(work.join(".builder")).unwrap();
+    symlink(work.join(".builder"), &lane).unwrap();
+    let local = Local::new(lane, Default::default(), Default::default()).cxx_cache_gib(1);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let ws = tree_workspace(&work, "demo#1");
+    let store = local.store_for(&ws, "demo");
+    assert_eq!(store.publish(&ws, &tree, true).unwrap(), None);
+    let store = local.store_for(&ws, "demo");
+    assert!(store.select(&history).unwrap().is_some());
+    discard(&store.root).unwrap();
+}
+
+#[test]
+fn a_link_in_place_of_the_stores_directories_is_not_followed() {
+    for name in [".builder", ".builder/cxx-store"] {
+        let (lane, disk) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let work = disk.path().canonicalize().unwrap();
+        let tree = "a".repeat(40);
+        let former = || CxxStore::new(lane.path(), "demo", 1 << 20);
+        former()
+            .publish(&workspace(lane.path()), &tree, true)
+            .unwrap();
+        let outside = work.join("outside");
+        fs::create_dir_all(outside.join("entry-1")).unwrap();
+        let link = work.join(name);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&outside, &link).unwrap();
+
+        let local = Local::new(lane.path().into(), Default::default(), Default::default());
+        let local = local.cxx_cache_gib(1);
+        let ws = tree_workspace(&work, "demo#1");
+        let store = local.store_for(&ws, "demo");
+        let error = store.publish(&ws, &tree, true).unwrap_err().to_string();
+        assert!(error.contains("without following a link"), "{error}");
+        assert!(Path::new(&ws.build).join("ccache").exists());
+        let names: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["entry-1"], "{name}");
+        // With no store in its place, the former one stays.
+        assert_eq!(former().index().unwrap().records.len(), 1);
+        discard(&former().root).unwrap();
+    }
+}
+
+/// hgl-ai#6271, review 15010: the index is written before an eviction is removed.
+#[test]
+fn a_failed_eviction_is_no_failed_save_and_the_next_sweep_removes_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // One empty cache fits.
+    let open = || CxxStore::new(root, "demo", 4096);
+    let trees = [("a", "1"), ("b", "2")].map(|(t, c)| (t.repeat(40), c.repeat(40)));
+    let publish = |tree: &str| open().publish(&workspace(root), tree, true).unwrap();
+    assert_eq!(publish(&trees[0].0), None);
+    let first = open().entry(&open().index().unwrap().records[0].id);
+    STUCK.set(Some(first.clone()));
+    assert_eq!(publish(&trees[1].0), None);
+    let history = format!("{} {}", trees[1].1, trees[1].0);
+    assert!(open().select(&history).unwrap().is_some());
+    assert!(first.exists());
+    assert!(open().index().unwrap().collection_blocked);
+    STUCK.set(None);
+    assert!(!open().index().unwrap().collection_blocked);
+    assert!(!first.exists());
+    discard(&open().root).unwrap();
 }
 
 #[test]
@@ -162,20 +340,23 @@ fn incompatible_index_defers_collection_until_the_last_reader_leaves() {
     let publish = |value: &str| {
         let ws = workspace(root);
         fs::write(Path::new(&ws.build).join("ccache/object"), value).unwrap();
-        open().publish(&ws, &tree, false).unwrap();
+        open().publish(&ws, &tree, false).unwrap()
     };
-    publish("old");
+    assert_eq!(publish("old"), None);
     let old = open().select(&history).unwrap().unwrap();
     let index = open().root.join("index");
     fs::write(&index, br#"{"version":2}"#).unwrap();
     assert!(open().select(&history).unwrap().is_none());
     fs::write(&index, "[").unwrap();
-    publish("new");
+    assert_eq!(
+        publish("new"),
+        Some("collection blocked by unindexed entry")
+    );
     assert!(open().select(&history).unwrap().is_none());
     assert!(root.join("job/build/ccache/object").exists());
     assert_eq!(fs::read_to_string(old.path.join("object")).unwrap(), "old");
     drop(old);
-    publish("new");
+    assert_eq!(publish("new"), None);
     let new = open().select(&history).unwrap().unwrap();
     assert_eq!(fs::read_to_string(new.path.join("object")).unwrap(), "new");
     drop(new);

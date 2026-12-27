@@ -81,6 +81,7 @@ pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
         s.tests = Tests::default();
         s.warnings_total = 0;
         s.warnings.clear();
+        s.cxx_cache_unsaved = None;
     }
     for step in &mut s.steps {
         if step.status == crate::build::StepStatus::Running {

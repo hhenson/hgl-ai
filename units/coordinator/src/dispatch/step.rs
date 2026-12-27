@@ -738,7 +738,9 @@ impl Handling<'_> {
                 }
             }
             s.tasks.insert(task.clone(), j.row.work.clone());
-            self.reading.restore(hub, task, &mut s).await?;
+            self.reading
+                .restore(hub, task, &mut s, Some((&rules, &self.landing, tuning)))
+                .await?;
             let usage = self.reading.usage(hub).await?;
             let (signed_out, waiting) = allowance::state(hub).await?;
             s.waiting_offers = waiting;

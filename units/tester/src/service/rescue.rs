@@ -205,22 +205,23 @@ impl Worker {
                 }
             }
             match h.doc_update(name, next.clone(), d.revision).await {
-                Ok(_) => self.resume_claim(&id, &next, night),
+                Ok(_) => self.resume_claim(&id, &next, night).await,
                 Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
         } else if Self::resumable(&d.value) {
             // Also covers a successful update whose reply was lost.
-            self.resume_claim(&id, &d.value, night);
+            self.resume_claim(&id, &d.value, night).await;
         }
         Ok(())
     }
 
-    fn resume_claim(&self, id: &str, row: &Value, night: bool) {
+    async fn resume_claim(&self, id: &str, row: &Value, night: bool) {
         if night {
             self.queue_night(id.into());
         } else if row["status"] == "queued" {
-            self.for_run(row).dispatch(id.into());
+            let mut intake = self.intake.lock().await;
+            self.register(&mut intake, id, row);
         }
     }
 }

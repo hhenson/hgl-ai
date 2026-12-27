@@ -192,6 +192,16 @@ fn status_at(row: &Value, s: &Summary, width: usize, shown: usize) -> String {
     if let Some(by) = text(&row["replaced"]["by"]) {
         let _ = writeln!(o, "  replaced by test run {by}");
     }
+    let fetch = &row["fetching"];
+    if s.status == BuildStatus::Running
+        && let (Some(file), Some(files)) = (fetch["file"].as_u64(), fetch["files"].as_u64())
+    {
+        let _ = write!(o, "  fetching artifact {file} of {files}");
+        if let (Some(done), Some(size)) = (fetch["bytes"].as_u64(), fetch["size"].as_u64()) {
+            let _ = write!(o, ", {done} of {size} bytes");
+        }
+        o.push('\n');
+    }
     body(
         &mut o,
         s,
@@ -738,6 +748,15 @@ mod status_text {
         let place = "  position 2 in the queue of test-a\n";
         let way = "way out: COMMAND\n";
         assert_eq!(t, format!("{HEAD}QUEUED\n{ABOUT}{place}{way}"));
+    }
+
+    #[test]
+    fn fetching_shows_both_counts_only_during_the_run() {
+        let mut row = json!({"status":"running","steps":[],"fetching":{
+            "file":2,"files":3,"bytes":65536,"size":90000}});
+        assert!(text(row.clone(), None).contains("fetching artifact 2 of 3, 65536 of 90000 bytes"));
+        row["status"] = "not-run".into();
+        assert!(!text(row, None).contains("fetching"));
     }
 
     #[test]

@@ -310,6 +310,7 @@ fn example_rules() -> Value {
         "kimi-code/k3.1-pro":{"family":"kimi"}});
     rules["mix"] = json!([{"role":"impl","class":"standard","models":[
         {"model":"claude-opus-5-5","accounts":["claude-a","claude-b"]},
+        {"model":"claude-opus-5-5","accounts":["claude-a"],"effort":"xhigh"},
         {"model":"kimi-code/k3.1-pro","accounts":["kimi-a"]}]}]);
     rules
 }

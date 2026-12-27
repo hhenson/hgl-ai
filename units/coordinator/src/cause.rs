@@ -203,7 +203,16 @@ pub(crate) fn all(refusals: impl IntoIterator<Item = Refusal>) -> Option<Refusal
 pub(crate) fn all_told(refusals: Vec<Refusal>) -> Option<Refusal> {
     let texts: Vec<_> = refusals.iter().map(|r| r.why.clone()).collect();
     let last = all(refusals)?;
-    Some(last.told(|_| texts.join(" and ")))
+    Some(last.told(|why| {
+        let mut texts = texts;
+        if let Some(index) = texts.iter().position(|text| *text == why) {
+            texts.remove(index);
+        }
+        std::iter::once(why)
+            .chain(texts)
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }))
 }
 
 #[cfg(test)]
