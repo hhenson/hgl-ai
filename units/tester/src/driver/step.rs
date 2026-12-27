@@ -204,19 +204,51 @@ impl Completion {
     }
 }
 
+/// The compilers that `step` itself names in `CC` and `CXX`, as its `env` has them. The
+/// recipe's variables for all steps do not say that this one compiles.
+fn named_compilers<'a>(
+    step: &'a Step,
+    env: &'a [(String, String)],
+) -> impl Iterator<Item = (&'static str, &'a str)> {
+    ["CC", "CXX"].into_iter().filter_map(move |name| {
+        step.env.get(name)?;
+        let (_, tool) = env.iter().rev().find(|(key, _)| key == name)?;
+        Some((name, tool.as_str()))
+    })
+}
+
+/// hgl-ai#6124: this step has no `tool:` need for its compiler.
+#[test]
+fn the_compilers_of_the_slow_mac_step_are_known() {
+    let recipe = super::compiler_recipe();
+    let mut steps = recipe.steps.iter();
+    let step = steps.find(|s| s.name == "macos-sdk-plain").unwrap();
+    let env: Vec<_> = step.env.clone().into_iter().collect();
+    let named: Vec<_> = named_compilers(step, &env).collect();
+    assert_eq!(named, [("CC", "clang"), ("CXX", "clang++")]);
+}
+
 impl StepContext<'_> {
     pub fn log(&self, step: &Step) -> PathBuf {
         self.opts.log_dir.join(format!("{}.log", step.name))
     }
 
-    /// The first `tool:` need the executor cannot use here, as the step's reason.
-    pub fn blocked(&self, step: &Step, cancel: &Cancel) -> Option<String> {
-        step.needs().iter().find_map(|need| match need {
-            Need::Tool(t) => self
-                .exec
-                .tool_blocked(t, &self.log(step), cancel)
-                .map(|why| format!("needs {need}: {why}")),
+    /// The first `tool:` need, or compiler that the step names, which the executor cannot
+    /// use here, as the step's reason.
+    pub fn blocked(&self, step: &Step, spec: &StepSpec, cancel: &Cancel) -> Option<String> {
+        let ask = |tool: &str, need: String| {
+            self.exec
+                .tool_blocked(tool, &spec.env, &self.log(step), cancel)
+                .map(|why| format!("needs {need}: {why}"))
+        };
+        let needs = step.needs();
+        let blocked = needs.iter().find_map(|need| match need {
+            Need::Tool(t) => ask(t, need.to_string()),
             _ => None,
+        });
+        blocked.or_else(|| {
+            named_compilers(step, &spec.env)
+                .find_map(|(name, tool)| ask(tool, format!("{name}={tool}")))
         })
     }
 

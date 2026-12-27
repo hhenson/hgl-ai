@@ -1049,14 +1049,16 @@ fn a_step_runs_the_compiler_of_the_developer_directory() {
 set -eu
 case "$1" in
 host)
-  case ":$PATH:" in *":$BIN:"*) ;; *) exit 3 ;; esac
-  test "$("$BIN/cc")" = 27 ;;
+  case ":$PATH:" in *":$BIN:/usr/bin:"*) ;; *) exit 3 ;; esac
+  # Without what the operator of this host has before it.
+  PATH="$BIN:${PATH#*"$BIN:"}"
+  test "$(cc)" = 27 ;;
 own) test "$SDKROOT" = recipe ;;
 esac
 "#;
     let (ws, mut exec) = packed_fixture(&root, script, &mark);
     let found = crate::exec::apple::at(&tools).unwrap();
-    exec.apple = std::sync::Arc::new(crate::exec::apple::Host::with(found));
+    exec.apple = std::sync::Arc::new(crate::exec::apple::Host::with(Ok(found)));
     let recipe = "repo='fixture'\n[[step]]\nname='host'\nrun='tests/check host'\n\
                   [[step]]\nname='own'\nrun='tests/check own'\nenv={SDKROOT='recipe'}\n";
     let opts = Options {
@@ -1076,9 +1078,10 @@ esac
         &Cancel::default(),
         &mut |_| {},
     );
-    for step in &done.summary.steps {
-        assert_eq!(step.status, StepStatus::Pass, "{step:?}");
-    }
+    let steps = done.summary.steps.iter();
+    let ended: Vec<_> = steps.map(|s| (s.name.as_str(), s.status)).collect();
+    let want = [("host", StepStatus::Pass), ("own", StepStatus::Pass)];
+    assert_eq!(ended, want, "{:?}", done.summary);
     // The real cap marks nothing: there the read itself is the proof.
     let double = std::env::var_os("HGL_AI_TEST_CAP").is_none();
     assert_eq!(tools.join("granted").exists(), double);

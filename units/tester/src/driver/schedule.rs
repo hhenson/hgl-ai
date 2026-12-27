@@ -246,7 +246,7 @@ impl<'a> Schedule<'a> {
                     st.status = StepStatus::Skipped;
                     st.reason = Some(format!("needs step {}, which did not pass", dep.name));
                 }
-                (Ok(spec), None) => match ctx.blocked(step, child) {
+                (Ok(spec), None) => match ctx.blocked(step, &spec, child) {
                     // A stop ends the probe: the step was stopped, not found unusable.
                     _ if external.is_cancelled() => {
                         st.status = StepStatus::Stopped;

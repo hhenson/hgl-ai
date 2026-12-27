@@ -204,20 +204,25 @@ pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> 
     }
 }
 
+/// Whether a search of `PATH` takes the file `p`.
+fn runs(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// Whether `tool` is a program to run: one in a directory of `path`. A packed step
 /// unpacks its tests with `tar` at its own place and never looks for it, so for that
 /// tool it is `tar` that must be there (hgl-ai#3630).
 fn has_program(tool: &str, path: &std::ffi::OsStr, tar: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let runs = |p: &Path| {
-        p.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
     match tool {
         "tar" => runs(tar),
         _ => std::env::split_paths(path).any(|dir| runs(&dir.join(tool))),
     }
 }
+
+/// Where a Mac has the programs that only look for Apple's own.
+const SYSTEM: &str = "/usr/bin";
 
 /// The variables of a step. The step's own, a recipe's among them, win.
 fn step_env(
@@ -258,8 +263,13 @@ impl Executor for Local {
     }
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
         let mut path = std::env::var_os("PATH").unwrap_or_default();
-        if let Some(Ok(tools)) = self.apple.tools() {
-            path = tools.path(&path).unwrap_or(path);
+        match self.apple.tools() {
+            Some(Ok(tools)) => path = tools.path(&path).unwrap_or(path),
+            // `tool_blocked` says why, and that stops no other step.
+            Some(Err(_)) if super::apple::is_missing(tool, &path, Path::new(SYSTEM), runs) => {
+                return Ok(true);
+            }
+            _ => {}
         }
         Ok(has_program(
             tool,
@@ -268,10 +278,20 @@ impl Executor for Local {
         ))
     }
     /// `/usr/bin/cc` is there without a compiler, and then only says so.
-    fn tool_blocked(&self, tool: &str, _: &Path, _: &Cancel) -> Option<String> {
+    fn tool_blocked(
+        &self,
+        tool: &str,
+        env: &[(String, String)],
+        _: &Path,
+        _: &Cancel,
+    ) -> Option<String> {
         let why = self.apple.tools()?.err()?;
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        super::apple::is_apples(tool, &path, Path::new("/usr/bin"))
+        let own = env.iter().rev().find(|(key, _)| key == "PATH");
+        let path: std::ffi::OsString = match own {
+            Some((_, path)) => path.into(),
+            None => std::env::var_os("PATH").unwrap_or_default(),
+        };
+        super::apple::is_missing(tool, &path, Path::new(SYSTEM), runs)
             .then(|| format!("{why}. Repair: {}", super::apple::REPAIR))
     }
     fn no_room(&self, log: &[u8]) -> Option<String> {
@@ -864,4 +884,39 @@ fn a_step_has_the_real_compiler_and_its_sdk() {
     // As on Linux, and on a Mac without a compiler.
     let env = step_env(&[], host(), None).unwrap();
     assert_eq!(env, BTreeMap::from([("PATH".to_owned(), host().unwrap())]));
+}
+
+/// hgl-ai#6124: the compiler is looked for where the step looks, and one that is missing
+/// stops only its own step.
+#[test]
+fn a_step_without_a_compiler_is_blocked_unless_its_own_path_has_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let found = Err("no C compiler".to_owned());
+    let local = Local {
+        launcher: Launcher::unrecorded(),
+        input_root: dir.path().into(),
+        inputs: Default::default(),
+        place: None,
+        sdk: Default::default(),
+        rustup_home: None,
+        apple: std::sync::Arc::new(super::apple::Host::with(found)),
+        states: Default::default(),
+    };
+    let blocked = |tool: &str| {
+        let env = [("PATH".to_owned(), dir.path().display().to_string())];
+        local.tool_blocked(tool, &env, dir.path(), &Cancel::default())
+    };
+    let cc = dir.path().join("cc");
+    std::fs::write(&cc, "").unwrap();
+    let mode = |mode| std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(mode));
+    mode(0o644).unwrap();
+    let why = blocked("cc").unwrap();
+    assert!(why.starts_with("no C compiler. Repair: "), "{why}");
+    assert!(!why.contains('\n'), "{why}");
+    assert!(blocked("git").is_none());
+    mode(0o755).unwrap();
+    assert!(blocked("cc").is_none());
+    // Never the missing need that stops the other steps.
+    assert!(matches!(local.has_tool("cc"), Ok(true)));
 }

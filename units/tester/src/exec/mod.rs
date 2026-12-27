@@ -310,7 +310,14 @@ pub trait Executor: Send + Sync {
     /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
     /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.
     /// A probe writes to `log`, is bounded in time and ends when `cancel` fires.
-    fn tool_blocked(&self, _tool: &str, _log: &Path, _cancel: &Cancel) -> Option<String> {
+    /// `env` is the step's own, whose `PATH` it searches.
+    fn tool_blocked(
+        &self,
+        _tool: &str,
+        _env: &[(String, String)],
+        _log: &Path,
+        _cancel: &Cancel,
+    ) -> Option<String> {
         None
     }
     fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {

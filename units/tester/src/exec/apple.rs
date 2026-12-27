@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SELECT: &str = "/usr/bin/xcode-select";
 const LIMIT: Duration = Duration::from_secs(30);
@@ -23,7 +23,8 @@ const LAYOUTS: [(&[&str], &str); 2] = [
 
 /// What the operator does where there is no compiler.
 pub const REPAIR: &str = "install Xcode or the Command Line Tools (`xcode-select --install`), \
-                          and select one with `sudo xcode-select -s DIRECTORY`";
+                          select one with `sudo xcode-select -s DIRECTORY`, and \
+                          restart the tester";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tools {
@@ -49,15 +50,20 @@ fn find() -> Result<Tools, String> {
     })
 }
 
-/// What `xcode-select -p` prints, nothing where it fails.
+/// What `xcode-select -p` prints, nothing where it fails. [`LIMIT`] holds for its output and
+/// for its end.
 fn selected() -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let deadline = Instant::now() + LIMIT;
     let mut cmd = Command::new(SELECT);
     cmd.arg("-p").current_dir("/").env_clear();
     if let Some(dir) = std::env::var_os("DEVELOPER_DIR") {
         cmd.env("DEVELOPER_DIR", dir);
     }
-    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
     let mut child = cmd.stdout(Stdio::piped()).spawn()?;
     let pipe = child.stdout.take().expect("piped");
     let (tell, told) = std::sync::mpsc::channel();
@@ -67,12 +73,21 @@ fn selected() -> std::io::Result<Vec<u8>> {
         let _ = tell.send(read.map(|_| out));
     });
     let out = told.recv_timeout(LIMIT);
-    if out.is_err() {
-        let _ = child.kill();
+    loop {
+        // It can close its output and stay.
+        if out.is_err() || Instant::now() >= deadline {
+            // SAFETY: the child leads its own group and is not reaped, so the ID is its own.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            child.wait()?;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        if let Some(status) = child.try_wait()? {
+            let failed = |_| std::io::Error::from(std::io::ErrorKind::TimedOut);
+            let out = out.map_err(failed)??;
+            return Ok(if status.success() { out } else { Vec::new() });
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let status = child.wait()?;
-    let out = out.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    Ok(if status.success() { out } else { Vec::new() })
 }
 
 /// What this tester knows of the host's tools.
@@ -92,17 +107,18 @@ impl Default for Host {
 }
 
 impl Host {
-    /// A host that has `tools`, whatever system it is.
-    #[cfg(all(test, feature = "integration"))]
-    pub(crate) fn with(tools: Tools) -> Self {
+    /// A host whose start had this result, whatever system it is.
+    #[cfg(test)]
+    pub(crate) fn with(found: Result<Tools, String>) -> Self {
         Self {
             wanted: true,
-            found: Mutex::new(Some(Ok(tools))),
+            found: Mutex::new(Some(found)),
         }
     }
 
     /// The tools for a step, `None` where the system is no Mac. A later look only sees that
-    /// they are still there, so another choice of `xcode-select` counts from the next start.
+    /// they are still there, so another choice of `xcode-select` counts from the next start,
+    /// and so do tools where there were none.
     pub fn tools(&self) -> Option<Result<Tools, String>> {
         self.wanted.then(|| self.look(find))
     }
@@ -111,6 +127,7 @@ impl Host {
         let mut found = self.found.lock().unwrap_or_else(|e| e.into_inner());
         match &*found {
             Some(Ok(tools)) if tools.is_there() => Ok(tools.clone()),
+            Some(Err(why)) => Err(why.clone()),
             _ => found.insert(find()).clone(),
         }
     }
@@ -126,13 +143,30 @@ impl Host {
     }
 }
 
-/// Whether `tool` is a compiler that a search of `path` finds in `system`, `/usr/bin` on a
-/// Mac: there it only looks for Apple's own. One of the operator's own comes before it.
-pub(crate) fn is_apples(tool: &str, path: &OsStr, system: &Path) -> bool {
-    matches!(tool, "cc" | "c++" | "clang" | "clang++" | "gcc" | "g++")
-        && std::env::split_paths(path)
-            .find(|dir| dir.join(tool).is_file())
-            .is_some_and(|dir| dir == system)
+const COMPILERS: [&str; 6] = ["cc", "c++", "clang", "clang++", "gcc", "g++"];
+
+/// Whether `tool`, a name or a path, is a compiler that a host without Apple's does not
+/// have: `path` has none, or has first the one in `system`, `/usr/bin` on a Mac, which only
+/// looks for Apple's. A search skips what `runs` refuses, as the system's does.
+pub(crate) fn is_missing(
+    tool: &str,
+    path: &OsStr,
+    system: &Path,
+    runs: impl Fn(&Path) -> bool,
+) -> bool {
+    let program = Path::new(tool);
+    let compiler = COMPILERS
+        .iter()
+        .any(|name| program.file_name() == Some(name.as_ref()));
+    if !compiler {
+        return false;
+    }
+    if program.is_absolute() {
+        return program.parent() == Some(system);
+    }
+    std::env::split_paths(path)
+        .find(|dir| runs(&dir.join(program)))
+        .is_none_or(|dir| dir == system)
 }
 
 /// The tools below `dir`, or what is wrong with it.
@@ -267,25 +301,26 @@ mod tests {
         let gone = || Err("no C compiler".to_owned());
         assert_eq!(host.look(gone).unwrap_err(), "no C compiler");
         assert!(host.check().unwrap().line().contains("no C compiler"));
+        // A failure holds until the next start.
         program(&root.join("usr/bin/clang"), 0o755);
-        assert_eq!(host.look(|| Ok(tools.clone())), Ok(tools.clone()));
+        let again = host.look(|| panic!("asked again"));
+        assert_eq!(again.unwrap_err(), "no C compiler");
     }
 
     #[test]
-    fn only_a_compiler_that_the_system_has_first_is_apples() {
-        let temp = tempfile::tempdir().unwrap();
-        let (own, system) = (temp.path().join("own"), temp.path().join("system"));
-        for dir in [&own, &system] {
-            fs::create_dir(dir).unwrap();
-        }
-        for name in ["cc", "clang", "git"] {
-            program(&system.join(name), 0o755);
-        }
-        program(&own.join("clang"), 0o755);
-        let path = std::env::join_paths([&own, &system]).unwrap();
-        assert!(is_apples("cc", &path, &system));
-        for tool in ["clang", "git", "c++"] {
-            assert!(!is_apples(tool, &path, &system), "{tool}");
-        }
+    fn a_compiler_is_missing_where_only_the_systems_own_is_found() {
+        let path = OsStr::new("/recipe:/own:/usr/bin");
+        let missing = |tool: &str, there: &[&str]| {
+            let runs = |p: &Path| there.iter().any(|name| p == Path::new(name));
+            is_missing(tool, path, Path::new("/usr/bin"), runs)
+        };
+        assert!(missing("clang", &["/usr/bin/clang"]));
+        assert!(missing("clang", &[]));
+        assert!(!missing("clang", &["/own/clang", "/usr/bin/clang"]));
+        assert!(missing("/usr/bin/clang", &["/own/clang", "/usr/bin/clang"]));
+        assert!(!missing("/own/clang", &[]));
+        // Another tool is no matter of Apple's compiler.
+        assert!(!missing("git", &["/usr/bin/git"]));
+        assert!(!missing("g++-15", &[]));
     }
 }
