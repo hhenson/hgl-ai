@@ -102,7 +102,7 @@
                       },
                       "turn": {
                         "$ref": "../bridge/evt.bridge.turn.v3.schema.json#/properties/id",
-                        "description": "The active turn id from `kill_child.turn`."
+                        "description": "The turn id as `kill_child.turn` gave it, also where roles refuses it as another turn's."
                       },
                       "pid": {
                         "$ref": "./evt.roles.silent.v1.schema.json#/properties/processes/items/properties/pid",
