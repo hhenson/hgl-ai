@@ -1733,7 +1733,8 @@ impl Handling<'_> {
         let rules = rules(hub).await?;
         self.reading.restore(hub, &worker.task, s).await?;
         let usage = self.reading.usage(hub).await?;
-        let signed_out = allowance::signed_out(hub).await?;
+        let (signed_out, waiting) = allowance::state(hub).await?;
+        s.waiting_offers = waiting;
         let now = hub.clock().now();
         let pool = Pool {
             rules: &rules,
@@ -1845,7 +1846,11 @@ impl Handling<'_> {
         let worker = row.task.worker("impl");
         let choice = self.recommend(hub, &worker, class, s).await?;
         let spent = std::mem::take(&mut s.spent);
-        row.short = (!spent.is_empty()).then_some(Short { at: trigger, spent });
+        row.short = (!spent.is_empty()).then_some(Short {
+            at: trigger,
+            spent,
+            waiting: BTreeMap::new(),
+        });
         Ok(Some(Step {
             trigger,
             completed: None,

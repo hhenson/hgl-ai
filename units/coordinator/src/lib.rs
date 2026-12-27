@@ -38,7 +38,7 @@ mod worker;
 mod writers;
 
 pub use accounts::watch_accounts;
-pub use allowance::Login;
+pub use allowance::{Login, Offered};
 pub use cap::*;
 pub use cause::{Cause, For, Refusal};
 pub use class::*;
