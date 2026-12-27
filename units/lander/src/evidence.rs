@@ -8,6 +8,7 @@ use crate::git::full_head;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
 use crate::review_judge::{Judgement, Limits, Outcome, Refusal};
 use crate::review_policy::PolicyDoc;
+use crate::standing::fails;
 use hgl_ai_kit::{
     Message,
     hub::{self, Seat},
@@ -169,6 +170,39 @@ pub struct Checked<'a> {
     /// Those that cannot be the final review (`contract_read::early`).
     pub(crate) early: BTreeSet<u64>,
     excluded: Excluded,
+    /// Whether an eligible sign-off is later than every objection.
+    signed: bool,
+    objection: Option<Objection>,
+}
+
+/// An architect's newest word against the change at this head. It withdraws every
+/// earlier sign-off of the head, whichever seat of the role gave either.
+#[derive(Clone)]
+struct Objection {
+    seq: u64,
+    seat: String,
+}
+
+impl Objection {
+    /// It stands whoever sent it, as a designer's does (`contract_read.rs`): also from a
+    /// revoked bridge, and from an architect whose own sign-off would not count.
+    fn read(m: &Message, t: Target<'_>) -> Option<Self> {
+        let about = m.env.about.as_ref()?;
+        let ours = bridge(m, "evt.roles.blocked", &[1])
+            && crate::schema::accepts("evt.roles.blocked.v1", &m.body)
+            && m.env.role.as_deref() == Some("architect")
+            // The role's word on a commit, and not the architect's on the change.
+            && m.body.get("commit_refused").is_none()
+            && about.repo.as_deref() == Some(t.repo)
+            && about.head.as_deref() == Some(t.head)
+            && about.pr.is_none_or(|n| n == t.pr)
+            && about.issue.is_none_or(|n| n == t.issue);
+        let seat = m.env.from_seat().and_then(|s| s.key().ok());
+        ours.then(|| Self {
+            seq: m.place.seq,
+            seat: seat.unwrap_or_else(|| m.env.sender.clone()),
+        })
+    }
 }
 
 // Keep one bounded diagnostic per kind outside the facts used for judging.
@@ -199,6 +233,7 @@ pub(crate) fn earlier(after: u64) -> String {
 pub(crate) struct Reviews<'a> {
     pub eligible: Vec<Review<'a>>,
     excluded: Excluded,
+    objection: Option<Objection>,
 }
 
 /// Serializes as evt.lander.status.v1 body.review. The judgement's text is
@@ -342,6 +377,12 @@ pub(crate) fn reviews<'a>(
     let mut revoked_answers = BTreeSet::new();
     let mut without_checkout = HashSet::new();
     for &m in originals {
+        if m.place.seq > after
+            && let Some(objection) = Objection::read(m, t)
+        {
+            reviews.objection = Some(objection);
+            continue;
+        }
         let signoff = bridge(m, "evt.roles.signoff", &[2]);
         if !(signoff || bridge(m, "evt.roles.receipt", &[2])) {
             continue;
@@ -431,8 +472,16 @@ pub(crate) struct Open {
 
 impl<'a> Checked<'a> {
     pub(crate) fn require_signoff(&self) -> anyhow::Result<()> {
-        if self.change.signers.known().is_ok_and(|s| !s.is_empty()) {
+        if self.signed {
             return Ok(());
+        }
+        if let Some(Objection { seq, seat }) = &self.objection {
+            let mut why = format!("architect objection at EVT {seq} ({seat}), no later signoff");
+            if let Some(r) = self.excluded.signoff.as_ref().filter(|r| r.seq > *seq) {
+                why += &format!(" that counts: not EVT {} ({})", r.seq, r.why);
+            }
+            // The ask waits: a new sign-off answers it at the same head.
+            return Err(fails(3, why));
         }
         anyhow::bail!(
             self.missing_signoff_reason()
@@ -629,7 +678,11 @@ impl<'a> Checked<'a> {
             .filter(|r| !r.signoff && r.event.body["verdict"] == "findings")
             .map(|r| r.event.place.seq)
             .max();
+        // One that an objection withdrew is no sign-off, yet its family stays among the
+        // signers: an objection must not let that family fill a stage closed to it.
         let mut signers = BTreeSet::new();
+        let mut signed = false;
+        let objected = reviews.objection.as_ref().map_or(0, |o| o.seq);
         let mut receipts = Vec::new();
         for review in reviews.eligible {
             let m = review.event;
@@ -641,6 +694,7 @@ impl<'a> Checked<'a> {
             if review.signoff {
                 if result.is_ok() && proven {
                     signers.insert(text("family"));
+                    signed |= m.place.seq > objected;
                 }
                 continue;
             }
@@ -696,6 +750,8 @@ impl<'a> Checked<'a> {
             receipts,
             early: BTreeSet::new(),
             excluded: reviews.excluded,
+            signed,
+            objection: reviews.objection,
         }
     }
 }
