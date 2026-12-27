@@ -31,11 +31,12 @@ It serves logs by run ID from the shared index. Results keep the original
 ask and seat address.
 
 Serialize intake, closure and reopening under one lock per task shared
-by both processes. Hold that lock from rechecking task and run through
-each launch permit or result commit, including retries. For a current
-close decision, mark the affected runs closed by revision before saving
-the task closure. Earlier results stand. A closed run can neither launch
-nor commit a pass, even after reopening.
+by all testers on the host. On each attempt, take the lock and recheck
+the task and run. Hold it through the launch permit or result commit
+and release it before waiting to retry. For a current close decision,
+mark the affected runs closed by revision before saving the task closure.
+Earlier results stand. A closed run can neither launch nor commit a pass,
+even after reopening.
 
 For `cancel` (validated against `doc.lander.cancel.BUILD`), `override end`
 or closure, write a private `doc.tester.end.RUN` for each held run. Its
@@ -70,8 +71,17 @@ testers check launch records at every grant and launch permit, before
 discounting any dead ledger. Mark a missing cap result under that lock
 before releasing the charge. A mark or an orphaned record blocks both
 launchers, even during publication retries or before a crash notice.
-Recovery taking the record lock proves no exit. Report cap recovery,
-retain the claims and block launches until exit is proven.
+
+The mark or orphaned record itself wakes the holder of `tester.lock`
+to recover the cap, even while the run's owner holds `Live`. Wait for
+cap to exit outside the ledger lock so other steps can return their
+charges. Taking the record lock alone proves no exit.
+
+On proof of exit, remove the record and its mark under the ledger lock.
+Once all such records are clear, wake both launchers to resume. The
+run's owner finishes publication and releases `Live`. If only
+`hgl-ai restart HOST` can prove exit, retain the claims, block launches
+and report the required restart in both testers' `health`.
 
 Watch each held run for release. On release or startup, recover orphaned
 commands before freeing places or scratch. Protect new records from the
@@ -80,9 +90,17 @@ result and finish pending sends under the same IDs, or end interrupted
 execution as `not-run`. Wake waiters. A replacement after a crash or
 rollback does the same.
 
-**Integration tests to add on Linux and macOS.** Hold a step across a roll.
-Observe another task start with two places and wait with one. Read the old
-log. Exercise `cancel`, `end` and closure racing a launch or pass. Lose a
-cap result with both testers alive. Kill each tester in turn. Neither can
-launch past an unproven exit. After recovery the surviving run finishes
-once and the dead one's place returns.
+**Integration tests to add on Linux and macOS**
+
+- Hold a step across a roll. Observe another task start with two places
+  and wait with one. Read the old log. Exercise `cancel`, `end` and
+  closure racing a launch or pass.
+- With two places, hold one run in each of two testers and roll again.
+  The third tester waits until either run releases its place.
+- With both testers alive, reject a cap result on a status mismatch.
+  Verify recovery from the saved result before `Live` is released,
+  without a restart. With no proof, check both health reports and
+  that new launches stay blocked.
+- Kill each tester in turn. Neither can launch past an unproven exit.
+  After recovery the surviving run finishes once and the dead one's
+  place returns.
