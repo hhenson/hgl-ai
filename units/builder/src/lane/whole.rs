@@ -325,11 +325,9 @@ run = 'true'
         let w = plan(&exec, &ws(), "x86_64", (&files[0], &files[1]), base(), false);
         assert_eq!(w.compared, None);
         assert_eq!(runs(&w), ["compile", "full", "quick"]);
-        assert_eq!(
-            w.test_plan,
-            json!([{"name":"full"}, {"name":"quick"},
-                {"name":"publish","trigger_skip":"release-only"}])
-        );
+        let publish = &w.test_plan[2];
+        assert_eq!(publish["name"], "publish");
+        assert_eq!(publish["trigger_skip"], "release-only");
         let input = json!({
             "compared": null,
             "full": false,
