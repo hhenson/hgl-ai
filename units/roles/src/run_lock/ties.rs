@@ -46,7 +46,8 @@ impl Stat {
     }
 }
 
-/// One look at the processes. A failed read is an error, and never an absent process.
+/// One look at the processes. A failed read is an error, and never an absent process. Only
+/// a refused one is as absent: `hidepid` refuses what is of another account.
 struct Look<'a> {
     read: Read<'a>,
     seen: BTreeMap<i32, Option<Stat>>,
@@ -62,7 +63,10 @@ impl<'a> Look<'a> {
         match (self.read)(Path::new(&format!("/proc/{pid}/{name}"))) {
             Ok(text) => Ok(Some(text)),
             Err(e)
-                if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) =>
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) || e.raw_os_error() == Some(libc::ESRCH) =>
             {
                 Ok(None)
             }
@@ -170,7 +174,9 @@ impl Known {
             look.seen.remove(&at.proc.pid);
             match look.stat(at.proc.pid)? {
                 Some(again) if again.proc != at.proc => return Ok(false),
-                Some(again) if again.parent == ended => bail!("in-use"),
+                // `/proc` hides that parent, as `hidepid` does with those of other accounts.
+                // It is not a known one, and nothing tells what it descends from.
+                Some(again) if again.parent == ended => return Ok(false),
                 Some(again) => at = again,
                 None => return Ok(false),
             }
@@ -321,8 +327,24 @@ fn a_failed_look_at_a_parent_is_no_absence_and_no_depth_is_too_much() {
 }
 
 #[test]
+fn a_parent_that_proc_hides_ties_nothing_and_fails_nothing() {
+    let rows = [(41, 40, 41, 41, "a.service"), (42, 41, 42, 42, "a.service")];
+    let absent = table(&rows);
+    let refused =
+        |path: &Path| absent(path).map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied));
+    let reads: [Read; 2] = [&absent, &refused];
+    for read in reads {
+        let tied = |of: &Known| of.ties(&mut Look::new(read), started(42)).unwrap();
+        assert!(!tied(&known(&[30])));
+        // Its number alone is known.
+        assert!(tied(&known(&[40])));
+    }
+}
+
+#[test]
 fn a_slice_is_of_the_run_by_its_whole_name() {
     let rows = [
+        (1, 0, 1, 1, "init.scope"),
         (30, 1, 30, 10, "bridge.service"),
         (40, 1, 40, 40, "app-hgl_ai_cap_30_1_763.slice/run-1.scope"),
         (
