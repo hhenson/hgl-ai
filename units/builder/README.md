@@ -38,13 +38,56 @@ On Windows x64 MSVC, `hgl-ai-builder build-one TREE STEP` reads
 the step's `cwd`. Recipe variables apply first, then step variables. The
 builder joins a private kill-on-close Job Object before starting PowerShell.
 If setup fails, the step never starts. The builder returns PowerShell's exit
-code. Windows ends remaining job processes when the builder exits or is killed.
+code. A supervisor outside the job holds the checkout. After builder exit
+or forced termination it ends remaining job processes and waits for the
+job to empty before releasing the checkout. If the supervisor itself dies
+during a step, kill-on-close ends the job and a nonempty checkout lock
+file blocks reuse until cleanup is verified.
 
-Use only a trusted, prepared tree with its tools on PATH and prerequisites
-in place. This runs as the caller with the caller's environment, without
+Use a trusted, writable prepared tree on a local drive with its tools on
+PATH and prerequisites in place. The builder reserves
+`TREE/.hgl-ai-checkout.lock` before reading the recipe. A second invocation
+on that tree fails while the supervisor holds the lock. The tree, recipe, step
+directory and locks must be free of reparse points, including their parents.
+
+On Windows the builder root has separate locks for intake (`builder.lock`)
+and each build (`live/BUILD_ID`). Giving up intake leaves a draining builder's
+build and checkout locks intact. Lock files stay in place. Windows releases
+the locks when the handles close, including on forced process exit.
+
+`build-one` runs as the caller with the caller's environment, without
 checkout, isolation, time or memory limits, packing or fleet service.
 Run `cargo test --locked --features integration --test integration_installed`
-to exercise an offline build, a compiler error and both cleanup paths.
+to exercise an offline build, a compiler error, both cleanup paths, lock
+contention and junction rejection.
+
+### Local Windows service on a prepared tree
+
+`hgl-ai-builder builder serve --prepared ROOT TREE` takes one trusted
+checkout per instance. Use a private, writable local root. Keep instances
+sharing it in the same Windows session. This mode uses local input and
+output only. It neither fetches a commit nor joins the fleet.
+
+The first reply is `{"status":"active"}`, preceded by
+`{"status":"standby"}` if another instance holds intake. Send one JSON
+object per line on stdin and read one reply per line on stdout. Step
+stdout is discarded. Diagnostics go to stderr.
+
+| Request | Effect |
+|---|---|
+| `{"cmd":"run","id":"20261227-110000-123456","step":"compile"}` | Claims the build ID and checkout before reporting `running`. Reused IDs and busy checkouts are refused. |
+| `{"cmd":"status"}` | Reports intake state and the number of this instance's owners. |
+| `{"cmd":"status","id":"20261227-110000-123456"}` | Reports the build across restarts and handovers. |
+| `{"cmd":"cancel","id":"20261227-110000-123456"}` | Signals the owner, even on an older instance, and returns the settled result. |
+| `{"cmd":"wait","id":"20261227-110000-123456"}` | Blocks this input stream until the result is available. |
+| `{"cmd":"drain"}`, `{"cmd":"resume"}` | Refuse or resume new work. Running builds continue. |
+| `{"cmd":"handover"}` | Releases intake, replies `handover` and exits once its owners finish. EOF does the same without a reply. |
+
+Each owner holds its file in `ROOT/live` through job cleanup, checkout
+release and the local result write. A successor can use another tree
+while that owner finishes. Killing the service stops its unfinished jobs.
+An admitted ID left without a final result or a live owner reads as
+`stopped`. Completed steps report `pass` or `fail` and their exit code.
 
 ## Running
 
