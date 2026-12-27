@@ -59,8 +59,7 @@ fn setting<'a>(table: &'a toml::Table, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing deploy setting {key}"))
 }
 
-// A pinned profile cannot be completed later. Without these deploy either
-// does not load or rejects every order.
+// The generated Mac plan and stage must pin the same deploy settings.
 pub(super) fn deploy_settings(
     table: &mut toml::Table,
     base: &Path,
@@ -82,6 +81,8 @@ pub(super) fn deploy_settings(
     Ok(())
 }
 
+// A pinned profile cannot be completed later. Without these deploy either
+// does not load or rejects every order.
 fn check_deploy(settings: &toml::Table) -> Result<()> {
     setting(settings, "repo")?;
     // Deploy's own HostKeys: unknown fields refuse to load.

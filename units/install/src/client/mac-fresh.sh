@@ -33,23 +33,31 @@ explain() {
     echo "Verify installer, helpers, private stages, archives, plists, grant syntax and fixed shares."
     echo "@PLAN@"
     if [ -n "$lane" ]; then
+        echo "Operator prerequisite on hub: hgl-ai builder retire $lane, settle its work and supply retired.json."
         echo "Check retired.json for $lane and the PID of $v2 ($olduser UID $olduid). Require a fresh idle heartbeat after retirement."
+    fi
+    echo "Create or verify $parent and pin this plan."
+    if [ -n "$lane" ]; then
         echo "Record original enabled job, disable system/$v2, bootout and verify absent. Leave v2 files in place."
     fi
-    echo "Create or verify $parent and private hidden roles @BUILD@ (@BUILD_UID@) and @DEPLOY@ (@DEPLOY_UID@)."
-    echo "Place the reviewed installer and helpers. Extract build.tar and deploy.tar as their respective users."
-    echo "Stage build.toml and deploy.toml. Verify private toolchain, commands, SDK and prompt-free forge read."
+    echo "Place the reviewed installer and helpers under $parent."
+    echo "Create or verify hidden @BUILD@ (@BUILD_UID@), extract build.tar as that user and stage build.toml."
+    echo "Create or verify hidden @DEPLOY@ (@DEPLOY_UID@), extract deploy.tar as that user and stage deploy.toml."
+    echo "Verify private toolchain, commands, SDK and prompt-free forge read."
+    case " $services " in *' bridge '*) echo "Check all three Codex programs as @DEPLOY@." ;; esac
+    echo "Lock both stages and check for pending rolls."
     for unit in $services deploy; do
         echo "Prepare $units/$unit and verify its helper, program, private stage and journal."
         if [ "$unit" != deploy ]; then
             echo "Prepare $own.$unit-a and $own.$unit-b with handover and one boot definition."
         fi
     done
-    echo "Grant only the reviewed helper verbs to @DEPLOY@. Lock both stages and check for pending rolls."
+    echo "Install reboot helper, release stage locks and grant only the reviewed helper verbs to @DEPLOY@."
     for unit in $services; do echo "Start or verify the selected $unit slot, keep its peer unloaded, verify ready to roll."; done
     echo "Start and verify $own.deploy-agent. Leave hub routing unchanged."
-    echo "After drain, undo locally with /bin/sh ./mac.sh --back as root. Stop guard, revoke grant, unload pairs, retain work."
-    if [ -n "$lane" ]; then echo "Restore the original v2 job from its pinned plist. Resume $lane separately on the hub."; fi
+    echo "After drain, undo locally as root with /usr/bin/env -i /bin/sh ./mac.sh --back"
+    echo "Stop guard, revoke grant, unload pairs, retain work."
+    if [ -n "$lane" ]; then echo "Restore v2 from its pinned plist. After verification on hub: hgl-ai builder resume $lane"; fi
 }
 explain
 if [ "$mode" = --dry-run ]; then
@@ -201,7 +209,7 @@ old_job() {
             $NF=="{" {depth++; next}
             $1=="}" {depth--; next}
             depth!=1 || $2!="=" {next}
-            seen[$1]++ {next}
+            $1 ~ /^(path|program|username|pid)$/ && seen[$1]++ {exit 1}
             $1=="path" && $3==p {path=1}
             $1=="program" && $3==x {exe=1}
             $1=="username" && $3==u {user=1}
@@ -222,13 +230,18 @@ if [ -n "$lane" ]; then
         [ "$(id -un "$olduid")" = "$olduser" ] || exit 1
     oldexe=$(plutil -extract ProgramArguments.0 raw -o - "$oldplist")
     case "$oldexe" in /*) ;; *) exit 1 ;; esac
-    absent "$v2-next" && ! exists "$daemons/$v2-next.plist" || exit 1
+    absent "$v2-next" && ! exists "$daemons/$v2-next.plist" &&
+        [ "$(override "$v2-next")" = default ] || exit 1
     old_job
     state=$(override "$v2")
     if exists "$journal"; then
         file "$journal" 600
         [ "$(cat "$journal")" = "$oldsha" ] || exit 1
-        case "$state" in enabled|disabled) ;; *) exit 1 ;; esac
+        case "$state" in
+            enabled) [ "$prepared" = no ] || [ "$mode" = --back ] || exit 1 ;;
+            disabled) ;;
+            *) exit 1 ;;
+        esac
     else
         [ "$state" = enabled ] && [ -n "$oldpid" ] || exit 1
     fi

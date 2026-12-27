@@ -346,32 +346,62 @@ The profile is TOML. Supply all fields locally.
 | `bridge` | false for a worker-only host |
 | `headroom_gib`, `v2_gib`, `v3_jobs` | As in the share check above |
 | `v2_label` | Existing builder label without the standby suffix |
+| `[retire]` | Required only without a bridge. Supply the hub label `lane`, login `user`, numeric `uid` and reviewed `plist_sha256` of the single enabled v2 builder |
 | `v2_config` | Only with a positive v2 share on a seat host. Absolute path to the active builder's private config |
 | `min_free_kib`, `min_files`, `min_processes` | Positive floors for space including rollback, open files and processes. No global changes |
 | `exit_seconds` | Positive launchd allowance at least as long as the longest job |
 | `[release]` | Each agent unit by name with its staged COMMIT.BUILD |
 | `[sha256]` | Lowercase hex for install, helper, reboot, "build.tar" and "deploy.tar" |
 
-Before any switch get clearance for that host, exclude the new roles from
-placement, and keep deploy orders off it. With zero v2 share retire the
-old builder from placement and settle its work **before** unloading and
-disabling it. The script checks only local jobs. It never changes routing
-or v2. Keep an intermittent host out of landing traffic pending #6162–#6166.
+For a daytime worker use `bridge=false`, `headroom_gib=80`, `v2_gib=0`
+and `v3_jobs=8`. Set both workers' `settings.resources` to
+`concurrency=1`, `step_pool_gib=24` and `step_jobs=4`, with no named
+overrides. Set `step_max_parallel=1` on the builder only. These are
+startup defaults. No bridge, AI login or seat credentials belong here.
+
+Review `/usr/bin/env -i /bin/sh ./mac.sh --dry-run` as an ordinary user.
+It prints the plan without inspecting the target. For an inventory use
+`mac-host.sh --check`. Before a switch get clearance, exclude the new
+roles from placement and keep deploy orders off the host. Keep an
+intermittent host out of landing traffic pending #6162–#6166.
+
+For a worker-only host the hub operator first runs
+`hgl-ai builder retire "$lane" && at=$(date -u +%Y%m%dT%H%M%SZ)`.
+Confirm accepted and queued work has settled. From a subsequent heartbeat
+prepare the private report on the hub using the same shell.
+
+```sh
+umask 077
+hgl-ai builder list --json > builders.jsonl &&
+jq -se --arg lane "$lane" --arg at "$at" '
+  map(select(.label == $lane)) |
+  if length == 1 then {retired_at:$at,builder:.[0]} else error("expected one builder") end
+' builders.jsonl > retired.json
+```
+
+Include only `retired.json` in the kit from this step. Root requires
+a reachable retired builder, idle with the local PID, updated after
+retirement and less than 120 seconds ago. Refresh the report if stale.
+The script disables and unloads that job before creating v3 logins.
+It keeps the plist and work. A seat host keeps its v2 builder running.
 
 For an authorized run use one noninteractive root invocation in a protected
 root-owned 0700 kit directory. Use single-link root copies, 0700 for
 `mac.sh` and `install`, 0600 for the rest. Verify the reviewed script
 digest independently before execution. Run `/usr/bin/env -i /bin/sh ./mac.sh
---apply`. It performs the same checks as `--check` before creating the
-parent. The ordinary login inventory remains `mac-host.sh --check`.
+--apply`. It performs the same preflight as the generated script's
+`--check` before creating the parent.
 
 On `STOPPED at`, preflight refusals leave the target alone. A failure
 during provisioning, private stage, role checks or startup can leave
 partial state. Correct the cause and repeat the identical kit. Do not
 edit a journal. `DONE:` still needs hub health, live resources, SDK and
-access checks before routing. After an external drain, `--back` unloads
-the initial jobs and removes the initial grant and boot files. It retains
-accounts, work and journals. Once deploy has rolled, use its rollback
+access checks before routing. After an external drain, undo locally as
+root with `/usr/bin/env -i /bin/sh ./mac.sh --back`. This unloads the
+initial jobs, removes the grant and boot files and restores the saved
+v2 job. It retains accounts, work and journals. Verify the old builder
+before the operator runs `hgl-ai builder resume "$lane"` on the hub.
+Routing stays with the operator. Once deploy has rolled, use its rollback
 and handover procedures. The bootstrap refuses a changed slot or binary.
 
 ## The build home of a Mac

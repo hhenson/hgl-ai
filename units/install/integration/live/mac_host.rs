@@ -336,7 +336,13 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     ] {
         symlink("mock", root.join("bin").join(tool)).unwrap();
     }
-    let helper = "#!/bin/sh\ncase $1 in status) echo 'installed fixture' ;; verify) echo 'ready to roll' ;; *) exit 1 ;; esac\n";
+    let helper = r#"#!/bin/sh
+case $1 in
+    status) awk '{print "installed " $2; print "previous " $4}' "${0%/*}/private/live/journal" ;;
+    verify) echo 'ready to roll' ;;
+    *) exit 1 ;;
+esac
+"#;
     let installer = r#"#!/bin/sh
 case "$*" in
 "install mac-budget build.toml 80 0 8") ;;
@@ -513,11 +519,11 @@ esac
     }
     let base = root.to_str().unwrap();
     let script = script
+        .replace("/Library", &format!("{base}/Library"))
         .replace(
             "while [ -n \"$above\" ]",
             &format!("while [ \"$above\" != {base} ]"),
         )
-        .replace("/Library", &format!("{base}/Library"))
         .replace("PATH=/usr/bin", &format!("PATH={base}/bin:/usr/bin"))
         .replace("/private/etc/sudoers.d", &format!("{base}/sudoers.d"))
         .replace(
@@ -599,6 +605,12 @@ esac
     run("--back", "STOPPED at withdraw");
     assert!(grant.exists() && root.join("state/org.hgl-ai.v3.deploy-agent").exists());
     write(&loaded, &saved);
+    let journal = parent.join("units/tester/private/live/journal");
+    let initial = fs::read_to_string(&journal).unwrap();
+    write(&journal, "install other over initial\n");
+    run("--back", "STOPPED at withdraw");
+    assert!(grant.exists() && root.join("state/org.hgl-ai.v3.deploy-agent").exists());
+    write(&journal, &initial);
     run("--back", "DONE: initial boot jobs");
     assert!(!grant.exists());
     assert_eq!(

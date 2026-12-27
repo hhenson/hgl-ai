@@ -716,7 +716,7 @@ mod tests {
         facts.build = Some(Login {
             user: "_build".into(),
             uid: 472,
-            home: facts.seat.home.replace("seat", "build"),
+            home: format!("{}/build", facts.seat.home.strip_suffix("/seat").unwrap()),
         });
         for name in WORKERS {
             let sha = digest(format!("{name} 1").as_bytes());

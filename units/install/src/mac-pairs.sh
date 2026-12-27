@@ -10,7 +10,7 @@ umask 077
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 cd /
 mode=${1:-go}
-fresh=@FRESH@
+readonly fresh_install=@FRESH@
 services='@SERVICES@'
 user=@USER@
 uid=@UID@
@@ -435,8 +435,16 @@ known() {
 # none if a step here was cut off.
 rests() {
     whole "$1"
+    if [ "$fresh_install" = yes ]; then
+        staged "$1"
+        [ "$said" = "installed $release
+previous none" ] || fail "$1 has moved on from the initial release"
+        sum=$(shasum -a 256 < "$units/$1/bin/$1")
+        [ "${sum%% *}" = "$sha" ] || fail "$1 has another binary"
+    fi
     if [ "$1" != deploy ]; then
         slots "$1"
+        [ "$fresh_install" = no ] || [ "$slot" = a ] || fail "$1 has changed slots"
         kept "$1/$slot.plist" "$boot" 644 || :
     fi
 }
@@ -543,7 +551,7 @@ back() {
         echo 'DONE: nothing is there to take back'
         return 0
     fi
-    if [ "$fresh" = no ]; then
+    if [ "$fresh_install" = no ]; then
         for unit in $services deploy; do protected_file "$daemons/$own.$unit.plist" 600; done
     fi
     see deploy-agent
@@ -569,13 +577,13 @@ back() {
             unload "$unit-b"
             drop "$daemons/$own.$unit-a.pair.plist" 644
         fi
-        [ "$fresh" = no ] || continue
+        [ "$fresh_install" = no ] || continue
         who "$unit"
         as_role /bin/sh -c 'umask 077; : > "$1"' sh "$role_home/queue-$unit/ready"
         begin "$unit" "$daemons/$own.$unit.plist"
         echo "$unit runs what is staged, from the job of the bootstrap"
     done
-    if [ "$fresh" = yes ]; then
+    if [ "$fresh_install" = yes ]; then
         echo 'Initial pairs and grant withdrawn. Work and journals retained.'
         return 0
     fi
@@ -595,7 +603,7 @@ back() {
 
 # On a fresh host the roles do not exist at preflight. Validate the
 # rendered grant and every definition before the first host change.
-if [ "$fresh" = yes ] && [ "$mode" = definitions ]; then
+if [ "$fresh_install" = yes ] && [ "$mode" = definitions ]; then
     text rules | visudo -cf - >/dev/null
     for unit in $services; do
         for slot in a b; do text "$unit/$slot.plist" | plutil -lint - >/dev/null; done
@@ -611,11 +619,11 @@ case "$#:$mode" in
 esac
 if [ "$mode" = check ]; then
     before
-    echo 'DONE: nothing speaks against it. Nothing was changed'
+    if [ "$fresh_install" = no ]; then echo 'DONE: nothing speaks against it. Nothing was changed'; fi
     exit 0
 fi
 # The lock of the bootstrap.
-if [ "$fresh" = no ]; then
+if [ "$fresh_install" = no ]; then
     exec 9<"$daemons"
     lockf -t 0 9 || fail 'another installation is under way'
 fi
@@ -651,11 +659,11 @@ itself
 see deploy-agent
 
 # Nothing rolls meanwhile.
-if [ "$fresh" = no ]; then retire deploy; fi
+if [ "$fresh_install" = no ]; then retire deploy; fi
 for unit in $services; do
     slots "$unit"
     alone "$unit"
-    if [ "$fresh" = no ]; then retire "$unit"; fi
+    if [ "$fresh_install" = no ]; then retire "$unit"; fi
     alone "$unit"
     keep "$unit/$slot.plist" "$boot" 644
     begin "$unit-$slot" "$boot"
@@ -664,4 +672,4 @@ done
 keep guard "$guard" 644
 begin deploy-agent "$guard"
 proved deploy
-if [ "$fresh" = no ]; then echo "DONE: deploy rolls $services and itself. The jobs of the bootstrap stay disabled"; fi
+if [ "$fresh_install" = no ]; then echo "DONE: deploy rolls $services and itself. The jobs of the bootstrap stay disabled"; fi
