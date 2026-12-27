@@ -59,28 +59,40 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
         // recovery without using the stamps reserved for an explicit again request.
         retry["withheld_gate"] = id.into();
         Worker::check_submission(&retry)?;
+        let _queue = worker.queues.get(next.clone()).acquire_owned().await?;
         let mut intake = worker.intake.lock().await;
+        let mut mine = true;
         let saved = if intake.reserved.contains(&next) {
             // A peer can have taken the ID before a local replacement committed.
             h.doc_get(&key(&next))
                 .await?
                 .context("gate retry id is reserved")?
         } else {
-            match h.doc_create(&key(&next), retry.clone()).await {
-                Ok(_) => {
-                    worker.register(&mut intake, &next, &retry);
-                    return Ok(());
-                }
-                Err(HubError::Conflict { .. }) => get(h, &next).await?,
+            let creating = worker.begin_create(&mut intake, &next, &retry);
+            drop(intake);
+            let existing = match h.doc_create(&key(&next), retry.clone()).await {
+                Ok(_) => None,
+                Err(HubError::Conflict { .. }) => Some(get(h, &next).await?),
                 Err(e) => return Err(e.into()),
-            }
+            };
+            intake = worker.intake.lock().await;
+            mine = creating.is_none_or(|name| intake.finish_create(&name, &next));
+            let Some(saved) = existing else {
+                if mine {
+                    worker.register(&mut intake, &next, &retry);
+                }
+                return Ok(());
+            };
+            saved
         };
         let saved = saved.value;
         if saved["withheld_gate"] != id {
             continue;
         }
         Worker::check_replay(&saved, &retry)?;
-        worker.register(&mut intake, &next, &saved);
+        if mine {
+            worker.register(&mut intake, &next, &saved);
+        }
         return Ok(());
     }
     bail!("gate retry id space exhausted")

@@ -261,18 +261,13 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn recovery_queues_the_gate_when_its_reused_run_was_replaced() -> Result<()> {
-        let e = Examples::new();
-        let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+    async fn withheld_gate(p: &Player, w: &Worker) -> Result<(Value, String)> {
         let h = p.connect("tester");
-        let dir = tempfile::tempdir()?;
-        let w = worker(dir.path());
         let build = "20261219-090500-aaaaaa";
         let ready = "20261219-090500-bbbbbb";
         let leader = "20261219-101502-bbbbbb";
-        let mut gate = run(&p, OLD, build, "20261219T090000Z").await;
-        let mut source = run(&p, leader, ready, "20261219T090000Z").await;
+        let mut gate = run(p, OLD, build, "20261219T090000Z").await;
+        let mut source = run(p, leader, ready, "20261219T090000Z").await;
         let builder = p.connect("builder");
         let name = format!("{}{build}", lane::BUILDS);
         let mut gate_build = builder.doc_get(&name).await?.unwrap();
@@ -301,7 +296,54 @@ mod tests {
         .await?;
 
         let hash = crate::lane::digest(format!("{OLD}:withheld-gate").as_bytes());
-        let occupied = format!("20261219-101502-{:06x}", hash & 0xffffff);
+        Ok((gate, format!("20261219-101502-{:06x}", hash & 0xffffff)))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closure_ends_a_gate_retry_whose_create_reply_was_lost_at_startup() -> Result<()> {
+        use crate::examples::{example, message};
+
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir()?;
+        let (gate, retry) = withheld_gate(&p, &worker(dir.path())).await?;
+        let t = task(&gate).unwrap();
+        let cut = crate::cut::Cut::new(h.clone());
+        drop(cut.hold_create_reply(&key(&retry)));
+        let w = worker(dir.path());
+        w.start(cut.clone()).await?;
+        w.finish_discovery().await;
+        assert_eq!(get(h.as_ref(), &retry).await?.value["status"], "queued");
+
+        let mut close = example(&p, "evt.coordinator.decision.v2", "assign.json");
+        close["env"]["about"] = t.clone();
+        close["body"]["action"] = "closed".into();
+        w.handle(cut.as_ref(), &message(&close)).await?;
+        closing::open_again(h.as_ref(), &t, 2).await?;
+        let ended = get(h.as_ref(), &retry).await?.value;
+        assert_eq!(ended["status"], "not-run");
+        assert_eq!(ended["closed"], true);
+        assert_eq!(ended["gone"], true);
+
+        // The original gate's publication marks the end of the recovery attempt.
+        let mut rows = h.doc_watch(&key(OLD)).await?;
+        assert_ne!(rows.next().await.unwrap()?.value["published"], true);
+        p.clock.advance(chrono::Duration::seconds(1));
+        assert_eq!(rows.next().await.unwrap()?.value["published"], true);
+        assert_eq!(get(h.as_ref(), &retry).await?.value, ended);
+        assert!(w.at_work().is_empty());
+        w.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_queues_the_gate_when_its_reused_run_was_replaced() -> Result<()> {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir()?;
+        let (gate, occupied) = withheld_gate(&p, &worker(dir.path())).await?;
         let successor = worker(dir.path());
         let mut intake = Intake::starting();
         intake.reserved.insert(occupied.clone());
@@ -325,7 +367,7 @@ mod tests {
         let retry = retries[0];
         assert_ne!(retry["id"], occupied);
         assert_eq!(get(h.as_ref(), &occupied).await?.value, other);
-        assert_eq!(retry["build"], build);
+        assert_eq!(retry["build"], gate["build"]);
         assert_eq!(retry["asked"], gate["asked"]);
         assert_eq!(retry["status"], "queued");
         // Creation and replay during startup leave one dispatch and one
