@@ -65,9 +65,22 @@ if [ -n "$probe" ]; then
   if [ -n "$pr" ]; then
     echo "$pr" >>"$here/questions"
     # As the receiver says it: only a refusal of a push has a line of its own.
+    if [ -e "$here/missing-base" ] || [ -e "$here/missing-base-once-$pr" ]; then
+      rm -f "$here/missing-base-once-$pr"
+      echo "Error: the forge has no repository 1" >&2
+      exit 1
+    fi
+    if [ -e "$here/missing-fork-$pr" ]; then
+      echo "Error: the forge has no repository 7" >&2
+      exit 1
+    fi
     if [ -e "$here/moves" ]; then
       rm "$here/moves"
       echo "Error: the source branch still moves: ask again" >&2
+      exit 1
+    fi
+    if [ -e "$here/retargeted-$pr" ]; then
+      echo "Error: pull request $pr is not open onto main" >&2
       exit 1
     fi
     head=$(source_of "$pr")
