@@ -593,6 +593,13 @@ async fn an_objection_of_an_older_row_is_judged_by_its_event() {
             true,
         ),
         ("slash", false, "1. an edit", r"\\ncould not read", false),
+        (
+            "hidden",
+            false,
+            "1. an edit",
+            r"could\u{200b}not read",
+            false,
+        ),
     ] {
         let (p, unit, ctx, m) = contract(14).await;
         let answering = p.answer_requests(&unit).await;

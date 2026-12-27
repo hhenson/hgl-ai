@@ -98,10 +98,17 @@ impl Word {
 
     fn line_unread(&self) -> bool {
         let text = ESCAPE.replace_all(&self.text, |found: &Captures<'_>| match &found[1] {
-            "n" | "r" => "\n".to_owned(),
+            "n" => "\n".to_owned(),
+            "r" => "\r".to_owned(),
             "t" => "\t".to_owned(),
-            c @ ("\\" | "'" | "\"") => c.to_owned(),
-            _ => " ".to_owned(),
+            "0" => "\0".to_owned(),
+            other => {
+                let code = other.strip_prefix("u{").and_then(|c| c.strip_suffix('}'));
+                let code = code.and_then(|c| u32::from_str_radix(c, 16).ok());
+                let shown = code.and_then(char::from_u32);
+                // A backslash or a quote stands for itself.
+                shown.map_or_else(|| other.to_owned(), String::from)
+            }
         });
         UNREAD.is_match(&text)
     }
@@ -580,6 +587,7 @@ mod tests {
             "\n\t**Cannot read** the diff",
             "[claude] (designer) Could not read it.",
             "[claude]\r\ncould not read it",
+            "\u{feff}\0could not read it",
         ] {
             assert!(UNREAD.is_match(unread), "{unread:?}");
             assert!(old(unread).line_unread(), "{unread:?}");
@@ -593,6 +601,11 @@ mod tests {
             // The text itself has a backslash there, and no line end.
             r"\ncould not read",
             r"\tcould not read",
+            // No space stands between the words.
+            "could\u{200b}not read",
+            "could\0not read",
+            "could\rnot read",
+            "could not\u{1b}read",
         ] {
             assert!(!UNREAD.is_match(edits), "{edits:?}");
             assert!(!old(edits).line_unread(), "{edits:?}");
