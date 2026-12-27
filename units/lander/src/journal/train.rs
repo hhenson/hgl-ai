@@ -508,8 +508,7 @@ impl Journal {
         self.state_refusal().await
     }
 
-    /// The activation path stays closed. Integration tests exercise this
-    /// with the same lease, receiver questions and recovery as singles.
+    /// Use the same lease, receiver questions and recovery as singles.
     pub(crate) async fn dispatch_train(
         &mut self,
         remote: &Remotes,
@@ -517,6 +516,7 @@ impl Journal {
         work: TrainWork,
         checks: &[MemberCheck<'_>],
         tail: impl AsyncFn() -> Result<u64>,
+        allowed: impl Fn() -> Result<()>,
     ) -> Result<()> {
         self.sent = Sent::No;
         let members = &work.gate.members;
@@ -649,6 +649,7 @@ impl Journal {
         };
         record.validate(&self.repo)?;
         kept.attempt = Some(record.clone());
+        allowed()?;
         self.save(kept).await?;
         self.refresh().await?;
         // Recheck every member after saving. All observations predate this
@@ -693,6 +694,7 @@ impl Journal {
             )?;
             ensure!(!(gate.news)(), "news of the train during the last checks");
         }
+        allowed()?;
         self.push(remote, &record, &next).await
     }
 }

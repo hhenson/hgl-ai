@@ -73,6 +73,13 @@ impl Lander {
         } = probe;
         let first = candidates.first().context("empty train")?.ask;
         let repo = &first.repo;
+        let enabled = || {
+            if train.live {
+                self.check_train_enabled(repo)
+            } else {
+                Ok(())
+            }
+        };
         let (lease, jobs, replies) = {
             let mut slot = r.slot.lock().await;
             let journal = self.journal(&mut slot, repo, &s.figures).await?;
@@ -105,6 +112,7 @@ impl Lander {
             .as_deref()
             .map(|why| (why, seconds(s.figures.ask_seconds)));
         let h = self.hub.as_ref();
+        enabled()?;
         let settled = self
             .cancellations
             .train_ended(h, repo, gate, &jobs, &replies, stop)
@@ -176,6 +184,7 @@ impl Lander {
                 "invalid train refusal"
             );
             self.train_tail(candidates, through).await?;
+            enabled()?;
             journal.narrow_train(gate, Err((ask, body))).await?;
             return Ok(true);
         }
@@ -226,6 +235,7 @@ impl Lander {
         if !previous_current || !search.current(h).await? {
             let mut full = gate.clone();
             full.restart();
+            enabled()?;
             journal
                 .save_train(journal.train().to_vec(), Some(full))
                 .await?;
@@ -248,6 +258,7 @@ impl Lander {
         } else {
             Ok(search)
         };
+        enabled()?;
         journal.narrow_train(gate, decision).await?;
         Ok(true)
     }

@@ -735,6 +735,7 @@ mod train {
     //! Real judge and Git. Played builder, tester and receiver.
     use super::*;
 
+    mod live;
     mod replay;
 
     async fn caught_up(run: &Run) -> Result<()> {
