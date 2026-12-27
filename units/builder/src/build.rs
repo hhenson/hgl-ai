@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(crate) fn not_run_reason(reason: &str) -> String {
+    crate::redact::single_line(reason, 240)
+}
+
 /// Summary and warm-job format version.
 pub const BUILD_VERSION: u32 = 1;
 /// Longest host-local worktree source path a job may carry.

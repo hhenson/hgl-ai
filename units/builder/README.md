@@ -36,7 +36,11 @@ own connection.
 On Windows x64 MSVC, `hgl-ai-builder build-one TREE STEP` reads
 `TREE/recipe.toml` and runs the named Windows step in PowerShell, under
 the step's `cwd`. Recipe variables apply first, then step variables. The
-builder joins a private kill-on-close Job Object before starting PowerShell.
+builder joins the kit's private kill-on-close Job Object before starting
+PowerShell. All three local modes limit each step's total committed memory
+to `memcap_gb` (default 32 GiB). The Git fetch job uses the default.
+Windows refuses allocations beyond the limit. The step's exit code still
+determines its result.
 If setup fails, the step never starts. The builder returns PowerShell's exit
 code. A supervisor outside the job holds the checkout. After builder exit
 or forced termination it ends remaining job processes and waits for the
@@ -56,10 +60,10 @@ build and checkout locks intact. Lock files stay in place. Windows releases
 the locks when the handles close, including on forced process exit.
 
 `build-one` runs as the caller with the caller's environment, without
-checkout, isolation, time or memory limits, packing or fleet service.
+checkout, isolation, time limits, packing or fleet service.
 Run `cargo test --locked --features integration --test integration_installed`
 to exercise an offline build, a compiler error, both cleanup paths, lock
-contention and junction rejection.
+contention, the limit seen by a PowerShell child and junction rejection.
 
 ### Local Windows service on a prepared tree
 
@@ -117,6 +121,26 @@ head and whether it was verified. A single rename exposes
 the owner holds both locks. The combined log is redacted. Logs over
 16 MiB are withheld to avoid redacting partial input. Workspaces remain
 under `ROOT/jobs` after completion.
+
+### Windows artifact builds over the hub
+
+`hgl-ai-builder builder serve` takes `host`, private `root`, `repo`, `unit`
+and trusted `source` from `[builder]` and connects with `[hub]`. It accepts
+operator `req.builder.run.v2` artifact requests for that Windows x64 unit.
+The source and fetch restrictions above apply. The root recipe must
+name both the configured repository and unit. Hub builds fetch history
+to identify the last first-parent change to the unit, ignoring kit-only
+lock refreshes. The special `release` pack is unsupported here.
+
+A step named `pack` must
+publish `tests.toml`. That step preserves subdirectories such as `tests/`
+and `bin/`. The tester takes the pack from the successful build event.
+
+The service answers health, step log and artifact requests. It resumes
+pending build records after restart and reuses completed publications.
+Start the replacement alongside the old service. Standby answers health
+and published reads. Ctrl+Break to the old service group drains its current
+build and leaves queued IDs for the replacement.
 
 ## Running
 

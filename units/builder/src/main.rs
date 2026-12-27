@@ -19,39 +19,82 @@ fn main() -> anyhow::Result<()> {
         "builder requires Windows x64 MSVC"
     );
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, action] = args.as_slice()
+        && command == "builder"
+        && action == "serve"
+    {
+        return hgl_ai_builder::windows::prepared::hub::serve();
+    }
     if let [command, action, flag, root, tree] = args.as_slice()
         && command == "builder"
         && action == "serve"
     {
         return prepared::serve(Path::new(root), flag, tree);
     }
+    if let [command, tree, source, head, unit, version] = args.as_slice()
+        && command == "__fetch-revision"
+    {
+        use std::io::Write;
+        hgl_ai_kit::windows::job::await_assignment()?;
+        let value = hgl_ai_builder::revision::checkout_unit(
+            Path::new(tree),
+            source,
+            head,
+            unit.to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid unit"))?,
+        )?;
+        std::fs::File::create_new(version)?.write_all(value.as_bytes())?;
+        return Ok(());
+    }
+    if let [command, root, source, id, head, repo, unit] = args.as_slice()
+        && command == "__fetch-owner"
+    {
+        let name = |s: &std::ffi::OsString| {
+            s.to_str()
+                .map(String::from)
+                .ok_or_else(|| anyhow::anyhow!("invalid name"))
+        };
+        return prepared::own(
+            Path::new(root),
+            source,
+            id,
+            head,
+            true,
+            Some((&name(repo)?, &name(unit)?)),
+        );
+    }
     if let [command, tree, source, head] = args.as_slice()
         && command == "__fetch-revision"
     {
-        prepared::await_assignment()?;
+        hgl_ai_kit::windows::job::await_assignment()?;
         return hgl_ai_builder::revision::checkout(Path::new(tree), source, head);
     }
     if let [command, root, tree, id, step] = args.as_slice()
         && (command == "__prepared-owner" || command == "__fetch-owner")
     {
-        return prepared::own(Path::new(root), tree, id, step, command == "__fetch-owner");
+        return prepared::own(
+            Path::new(root),
+            tree,
+            id,
+            step,
+            command == "__fetch-owner",
+            None,
+        );
     }
-    if let [command, tree] = args.as_slice()
-        && command == "__checkout-guard"
-    {
-        return job::supervise(Path::new(tree));
-    }
-    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
+    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
     let [command, tree, name] = args.as_slice() else {
         anyhow::bail!(usage);
     };
     let name = name.to_str().ok_or_else(|| anyhow::anyhow!(usage))?;
     let tree = Path::new(tree);
+    if command == "__checkout-guard" {
+        return job::supervise(tree, name);
+    }
     if command == "__prepared-step" {
-        prepared::await_assignment()?;
+        hgl_ai_kit::windows::job::await_assignment()?;
     } else {
         anyhow::ensure!(command == "build-one", usage);
-        job::contain_build_one(tree)?;
+        job::contain_build_one(tree, name)?;
     }
     std::process::exit(
         hgl_ai_builder::windows::run_in_job(tree, name)?

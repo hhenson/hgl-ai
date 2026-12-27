@@ -117,15 +117,6 @@ pub(crate) async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Resu
     Ok(())
 }
 
-/// Keep the restored waits of a standby as the host file has them. It shows none: the document is
-/// the other builder's until this one takes over. Never returns.
-pub(crate) async fn follow_waits(clock: &dyn hgl_ai_kit::Clock, waits: &Live) {
-    loop {
-        waits.pause(clock, |w| w.reread).await;
-        waits.reread();
-    }
-}
-
 /// Show the waits in force, unless a later start has shown its own.
 async fn post_waits(h: &dyn Hub, host: &str, owner: i64, shown: &Shown) -> Result<()> {
     let v = serde_json::to_value(Posted {
