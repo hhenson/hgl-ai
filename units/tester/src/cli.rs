@@ -284,9 +284,7 @@ pub async fn serve_lane(
     // Keep tester.lock until any work dispatched before the error has ended,
     // including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
-    if standby
-        && let Err(e) = resources::standby(h.as_ref(), &worker.lane, false).await
-    {
+    if standby && let Err(e) = resources::standby(h.as_ref(), &worker.lane, false).await {
         tracing::warn!(%e, "could not clear standby");
     }
     drop(lock);
