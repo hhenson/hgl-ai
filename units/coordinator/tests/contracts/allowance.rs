@@ -612,11 +612,10 @@ async fn a_task_waiting_for_an_account_does_not_block_disjoint_starts() {
             .stored()
             .into_iter()
             .map(|s| s.decode().unwrap())
-            .filter(|m| {
+            .rfind(|m| {
                 m.body["action"] == "park"
                     && m.env.about.as_ref().and_then(|a| a.issue) == Some(issue)
             })
-            .next_back()
             .unwrap()
     };
     let park = park_for(&p, 66);

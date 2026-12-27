@@ -466,8 +466,7 @@ async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_rese
     assert_eq!(crate::room::assigned(&p), [77]);
     let park = parks(&p)
         .into_iter()
-        .filter(|d| d.env.about.as_ref().and_then(|a| a.issue) == Some(66))
-        .next_back()
+        .rfind(|d| d.env.about.as_ref().and_then(|a| a.issue) == Some(66))
         .unwrap();
     assert_eq!(park.body["for"], "allowance");
     let why = park.body["reason"].as_str().unwrap();
