@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use hgl_ai_kit::adaptor::binding::Binding;
+use hgl_ai_kit::adaptor::forgotten;
 use hgl_ai_kit::adaptor::login::{binding_dir, forgotten_mark, private_dir};
 use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
@@ -167,17 +168,6 @@ pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
     save(&dir.join(TAG), &encode_tag(tag)?)
 }
 
-/// Open a directory for traversal without following links; Linux `O_PATH` needs only search
-/// permission.
-#[cfg(target_os = "linux")]
-const TRAVERSE: OFlags = OFlags::PATH
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
-
-#[cfg(not(target_os = "linux"))]
-const TRAVERSE: OFlags = DIR;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Forgotten {
     Yes,
@@ -187,49 +177,17 @@ enum Forgotten {
     Denied,
 }
 
-enum Step {
-    Dir(OwnedFd),
-    Stop(Forgotten),
-}
-
-fn open_traverse(at: impl AsFd, name: impl Arg) -> io::Result<Step> {
-    match openat(at, name, TRAVERSE, Mode::empty()) {
-        Ok(fd) => Ok(Step::Dir(fd)),
-        Err(Errno::NOENT) => Ok(Step::Stop(Forgotten::No)),
-        #[cfg(target_os = "macos")]
-        Err(Errno::PERM) => Ok(Step::Stop(Forgotten::Denied)),
-        Err(e) => Err(e.into()),
-    }
-}
-
 fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<Forgotten> {
-    let login = match open_traverse(CWD, login)? {
-        Step::Dir(fd) => fd,
-        Step::Stop(outcome) => return Ok(outcome),
-    };
-    let sessions = match open_traverse(&login, "sessions")? {
-        Step::Dir(fd) => fd,
-        Step::Stop(outcome) => return Ok(outcome),
-    };
-    let dir = match open_traverse(&sessions, ".forgotten")? {
-        Step::Dir(fd) => fd,
-        Step::Stop(outcome) => return Ok(outcome),
-    };
-    let key = b.key();
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = match openat(&dir, key.as_str(), flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(Forgotten::No),
+    let file = forgotten::open_dir(login, false)
+        .and_then(|dir| forgotten::open_mark(&dir, &b.key(), false));
+    let file = match file {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Forgotten::No),
         #[cfg(target_os = "macos")]
-        Err(Errno::PERM) => return Ok(Forgotten::Denied),
-        Err(e) => return Err(e.into()),
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => return Ok(Forgotten::Denied),
+        Err(e) => return Err(e),
     };
-    let mut file = fs::File::from(fd);
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("invalid forgotten mark"));
-    }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    let text = io::read_to_string(file)?;
     Ok(if text.lines().any(|l| l == session) {
         Forgotten::Yes
     } else {
