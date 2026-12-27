@@ -1545,27 +1545,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::examples::Examples;
+    use crate::examples::{Examples, example, message};
     use hgl_ai_kit::testing::player::{Player, UnitToml};
-
-    fn example(p: &Player, contract: &str, file: &str) -> Value {
-        p.contracts
-            .examples(contract)
-            .unwrap()
-            .0
-            .into_iter()
-            .find(|e| e.file.ends_with(file))
-            .unwrap()
-            .value
-    }
-
-    fn message(value: &Value) -> Message {
-        Message::decode(
-            &serde_json::to_vec(value).unwrap(),
-            hgl_ai_kit::Place::new("examples", 1),
-        )
-        .unwrap()
-    }
 
     #[tokio::test(start_paused = true)]
     async fn admission_derives_the_asker_once_before_binding_or_queueing() {
@@ -1673,20 +1654,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cfg = serde_json::from_value(json!({"host":"test-a","root":root.path()})).unwrap();
         let w = Worker::new(Lane::new(cfg).unwrap());
-        let request = p
-            .contracts
-            .examples("req.tester.again.v1")
-            .unwrap()
-            .0
-            .into_iter()
-            .find(|e| e.file.ends_with("coordinator.json"))
-            .unwrap()
-            .value;
-        let first = Message::decode(
-            &serde_json::to_vec(&request).unwrap(),
-            hgl_ai_kit::Place::new("examples", 1),
-        )
-        .unwrap();
+        let first = message(&example(&p, "req.tester.again.v1", "coordinator.json"));
         let id = field(&first.body, "id").unwrap();
         let old = json!({"id":id,"host":"test-a","status":"not-run"});
         hub.doc_create(&key(id), old.clone()).await.unwrap();

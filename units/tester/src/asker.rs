@@ -431,15 +431,13 @@ mod tests {
             ("slot.json", "nightly", "release", false),
         ] {
             let value = if purpose == "nightly" {
-                example(&ticks, file)
+                let mut tick = example(&ticks, file);
+                tick["body"]["schedule"] = "nightly".into();
+                tick
             } else {
                 example(&built, file)
             };
-            let m = hgl_ai_kit::Message::decode(
-                &serde_json::to_vec(&value).unwrap(),
-                hgl_ai_kit::Place::new("examples", 1),
-            )
-            .unwrap();
+            let m = crate::examples::message(&value);
             let build = if purpose == "nightly" {
                 &gate["body"]
             } else {

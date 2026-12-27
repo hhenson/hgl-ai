@@ -494,27 +494,14 @@ async fn saved_submission(h: &dyn Hub, m: &Message) -> Result<Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::examples::Examples;
+    use crate::examples::{Examples, example, message};
     use hgl_ai_kit::testing::player::Player;
 
     #[test]
     fn a_retry_binding_holds_the_submission_for_its_own_ask() {
         let examples = Examples::new();
         let p = Player::new(&examples.roots()).unwrap();
-        let value = p
-            .contracts
-            .examples("req.tester.again.v1")
-            .unwrap()
-            .0
-            .into_iter()
-            .find(|e| e.file.ends_with("coordinator.json"))
-            .unwrap()
-            .value;
-        let mut m = Message::decode(
-            &serde_json::to_vec(&value).unwrap(),
-            hgl_ai_kit::Place::new("examples", 1),
-        )
-        .unwrap();
+        let mut m = message(&example(&p, "req.tester.again.v1", "coordinator.json"));
         let run_id = next_id(&m, "again");
         let binding = json!({
             "id":run_id,
