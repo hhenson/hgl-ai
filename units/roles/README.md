@@ -93,6 +93,12 @@ last pushed head in the handoff. If the commit itself is blocked, the role
 checkpoints the earlier writer's eligible changes before launching a repair.
 If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
+At turn end, roles runs the checkout's pinned `rustfmt` on changed Rust
+source before committing. It skips `fixture` and `fixtures` directories and
+paths marked `linguist-generated` or `hgl-ai-fixture` in Git attributes.
+The next worker prompt names the files it rewrote on one line. If rustfmt
+fails on a file, roles logs the error and takes the file as the worker left
+it. The build still runs its formatting check.
 A Git command that reaches the forge ends after `forge_answer` without an
 answer. A turn-level `end` also applies outside the model's run: it stops
 the forge command, `tree make`, `tree free` or the adaptor's `where` that

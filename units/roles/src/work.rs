@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod aside;
+mod format;
 
 use crate::pin::Want;
 use crate::{Result, TaskFile, TreeError, Trees};
@@ -112,6 +113,9 @@ pub struct WorkRecord {
     /// When `held` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_at: Option<String>,
+    /// One line for the next worker naming the files formatted at turn end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formatted: Option<String>,
     /// The last Ready build that was asked for: its head, and the author's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<(String, String)>,
@@ -158,6 +162,7 @@ pub struct Unsent {
 
 impl WorkRecord {
     pub fn activate(&mut self, next: Successor) {
+        self.formatted = None;
         self.stamp = Some(next.stamp);
         self.active = Some((next.turn, next.start));
     }
@@ -1000,6 +1005,7 @@ impl Trees {
             &rec.behind,
             ignored,
             own.and_then(|m| m.sizes.as_ref()),
+            (text.is_none() && !repair && !stamp.pins()).then_some(&mut rec.formatted),
         );
         let journal = match prepared {
             Ok(Ok(Some(j))) => Some(Journal { settles, ..j }),
@@ -1631,6 +1637,7 @@ impl Trees {
         behind: &Behind,
         ignored: &[String],
         sizes: Option<&std::collections::BTreeSet<usize>>,
+        formatted: Option<&mut Option<String>>,
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
@@ -1684,16 +1691,35 @@ impl Trees {
         if !changed && (merge.is_empty() || repair) {
             return Ok(Ok(None));
         }
-        if let Err(r) = self.check_staged(
-            src,
-            before,
-            merge,
-            sizes,
-            rules,
-            &env,
-            &mut Default::default(),
-        )? {
+        let check = || {
+            self.check_staged(
+                src,
+                before,
+                merge,
+                sizes,
+                rules,
+                &env,
+                &mut Default::default(),
+            )
+        };
+        if let Err(r) = check()? {
             return Ok(Err(r));
+        }
+        if let Some(formatted) = formatted
+            && let Some(line) = self.format_staged(src, git_dir, before, merge, &env)?
+        {
+            *formatted = Some(line);
+            if let Err(r) = check()? {
+                return Ok(Err(r));
+            }
+            if merge.is_empty()
+                && self
+                    .git
+                    .output_env(src, ["diff", "--cached", "--quiet", before, "--"], &env)?
+                    .ok
+            {
+                return Ok(Ok(None));
+            }
         }
         let tree = self.git.run_env(src, args(&["write-tree"]), &env)?;
         let mut a = args(&["commit-tree", tree.trim(), "-p", before]);
@@ -3920,7 +3946,9 @@ fn clear_private_indexes(git_dir: &Path) {
         let name = e.file_name();
         let name = name.to_string_lossy();
         if name.starts_with(PRIVATE_PREFIX)
-            && (name.ends_with(".index") || name.ends_with(".index.lock"))
+            && (name.ends_with(".index")
+                || name.ends_with(".index.lock")
+                || name.ends_with(".rustfmt"))
             && e.file_type().is_ok_and(|t| t.is_file())
         {
             let _ = std::fs::remove_file(e.path());

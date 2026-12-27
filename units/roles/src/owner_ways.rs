@@ -210,6 +210,7 @@ mod tests {
             job: &j,
             file: &json!({}),
             held: None,
+            formatted: None,
             merge: None,
             ready: &Ask::Plain,
             given: None,

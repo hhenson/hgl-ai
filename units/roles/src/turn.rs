@@ -1064,6 +1064,7 @@ async fn run_held(
                 job: j,
                 file: &ck.meta,
                 held: held.as_deref(),
+                formatted: kept.formatted.as_deref(),
                 merge: merge.as_ref(),
                 ready: &ready,
                 given: kept.given.get(&j.session_name()),

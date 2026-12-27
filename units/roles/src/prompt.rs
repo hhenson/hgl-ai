@@ -19,6 +19,7 @@ pub struct Context<'a> {
     pub job: &'a Job,
     pub file: &'a Value,
     pub held: Option<&'a str>,
+    pub formatted: Option<&'a str>,
     pub merge: Option<&'a Merge>,
     pub ready: &'a Ask,
     /// What the saved session was given of the comments, where that is known.
@@ -115,6 +116,9 @@ pub fn build(c: Context<'_>) -> String {
     let _ = writeln!(s, "{HYGIENE}");
     if let Some(reason) = c.held {
         let _ = writeln!(s, "The previous round end was held. {reason}");
+    }
+    if let Some(line) = c.formatted {
+        let _ = writeln!(s, "{line}");
     }
     if let Some(merge) = c.merge {
         merging(&mut s, merge);
@@ -1242,6 +1246,7 @@ mod tests {
                 job: &job,
                 file: &json!({"branch":"topic"}),
                 held: Some("push refused"),
+                formatted: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1290,6 +1295,7 @@ mod tests {
             job: &Job::parse(v).unwrap(),
             file: &json!({}),
             held: None,
+            formatted: None,
             merge: None,
             ready: &Ask::Plain,
             given,
@@ -1401,6 +1407,7 @@ mod tests {
                 job: &Job::parse(&example("assign")).unwrap(),
                 file: &json!({}),
                 held: None,
+                formatted: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,
@@ -1437,6 +1444,7 @@ mod tests {
                 job: &Job::parse(v).unwrap(),
                 file: &json!({}),
                 held: None,
+                formatted: None,
                 merge: None,
                 ready: &Ask::Plain,
                 given: None,

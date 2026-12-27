@@ -2063,3 +2063,68 @@ fn a_failed_free_does_not_retire_the_ready_wait() {
     assert!(find(&retry, "evt.roles.ready").is_some());
     assert_eq!(retry["handoff"]["role"]["asked"], json!([OTHER_ASK]));
 }
+
+#[test]
+fn turn_end_formats_only_changed_source_and_keeps_a_file_rustfmt_refuses() {
+    let f = Fixture::new();
+    fs::write(
+        f.src.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.100.99\"\n",
+    )
+    .unwrap();
+    fs::write(
+        f.src.join(".gitattributes"),
+        "generated.rs linguist-generated\n",
+    )
+    .unwrap();
+    fs::create_dir(f.src.join("fixtures")).unwrap();
+    let untouched = ["unchanged.rs", "generated.rs", "fixtures/example.rs"];
+    let unformatted = "fn example(){}\n";
+    for path in untouched {
+        fs::write(f.src.join(path), unformatted).unwrap();
+    }
+    f.git.run(&f.src, ["add", "unchanged.rs"]).unwrap();
+    f.git
+        .run(&f.src, ["commit", "-m", "Add a Rust file"])
+        .unwrap();
+    let start = f.head();
+    f.git
+        .run(&f.src, ["push", "origin", "HEAD:refs/heads/q12-fix"])
+        .unwrap();
+    fs::write(f.root.join("task-main"), start).unwrap();
+    fs::write(f.src.join("changed.rs"), unformatted).unwrap();
+    fs::write(f.src.join("broken.rs"), "fn broken(\n").unwrap();
+    script(
+        &f.root.join("bin/rustup"),
+        r#"
+[ "$*" = "run 1.100.99 rustfmt --edition 2024 --emit stdout" ]
+case "$(cat)" in
+    'fn broken(') echo 'unclosed delimiter' >&2; exit 1 ;;
+    'fn example(){}') printf 'fn example() {}\n' ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+
+    let result = f.turn(&assign());
+    f.pushed(&result);
+    let committed = |path: &str| {
+        f.git
+            .run(&f.forge, ["show", &format!("q12-fix:{path}")])
+            .unwrap()
+    };
+    assert_eq!(committed("changed.rs").trim(), "fn example() {}");
+    for path in untouched {
+        assert_eq!(committed(path).trim(), unformatted.trim());
+    }
+    assert_eq!(committed("broken.rs").trim(), "fn broken(");
+
+    let mut next = assign();
+    next["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    f.turn(&next);
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(
+        prompt.contains("The previous round end ran rustfmt on changed.rs."),
+        "{prompt}"
+    );
+}
