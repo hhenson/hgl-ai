@@ -103,7 +103,8 @@ impl Directory {
         let open = || {
             checked(
                 &self.path,
-                File::options().share_mode(FILE_SHARE_READ),
+                // Cargo opens the parent for writing to create output directories.
+                File::options().share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
                 true,
             )
         };
@@ -121,8 +122,8 @@ impl Directory {
         Ok(())
     }
 
-    fn try_lock(&self, name: &str) -> io::Result<Option<File>> {
-        // Never truncate or unlink a lock file. Contenders open the same
+    fn lock(&self, name: &str, wait: bool) -> io::Result<Option<Lock>> {
+        // Preserve any cleanup marker on open. Contenders use the same
         // file, including over a crash. Only the OS lock denotes ownership.
         let file = checked(
             &self.path.join(name),
@@ -133,18 +134,32 @@ impl Directory {
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
             false,
         )?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(e),
+        if wait {
+            file.lock()?;
+        } else {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
         }
+        Ok(Some(Lock(file)))
     }
 
-    fn claim(&self, name: &str) -> io::Result<Option<Claim<'_>>> {
-        Ok(self.try_lock(name)?.map(|file| Claim {
+    fn claim(&self, name: &str, wait: bool) -> io::Result<Option<Claim<'_>>> {
+        Ok(self.lock(name, wait)?.map(|file| Claim {
             _file: file,
             _dir: self,
         }))
+    }
+}
+
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Implicit unlock on close may lag the handover.
+        let _ = self.0.unlock();
     }
 }
 
@@ -158,7 +173,7 @@ pub struct BuilderRoot {
 
 #[must_use]
 pub struct Claim<'a> {
-    _file: File,
+    _file: Lock,
     _dir: &'a Directory,
 }
 
@@ -170,42 +185,75 @@ impl BuilderRoot {
     }
 
     pub fn try_lead(&self) -> io::Result<Option<Claim<'_>>> {
-        self.root.claim("builder.lock")
+        self.root.claim("builder.lock", false)
     }
 
     pub fn try_build(&self, id: &str) -> io::Result<Option<Claim<'_>>> {
         crate::build::check_build_id(id).map_err(io::Error::other)?;
-        self.live.claim(id)
+        self.live.claim(id, false)
+    }
+
+    pub fn lead(&self) -> io::Result<Claim<'_>> {
+        Ok(self
+            .root
+            .claim("builder.lock", true)?
+            .expect("blocking lock"))
+    }
+
+    pub fn build(&self, id: &str) -> io::Result<Claim<'_>> {
+        crate::build::check_build_id(id).map_err(io::Error::other)?;
+        Ok(self.live.claim(id, true)?.expect("blocking lock"))
     }
 }
 
 /// A prepared tree can also be used outside a service root by build-one.
 /// Lock in the tree so aliases and different roots agree on the same file.
 pub struct Checkout {
-    _lock: File,
-    tree: Directory,
+    lock: Lock,
+    _tree: Directory,
 }
 
 impl Checkout {
     pub fn try_open(tree: &Path) -> io::Result<Option<Self>> {
-        let tree = Directory::open(tree, false)?;
-        Ok(tree
-            .try_lock(".hgl-ai-checkout.lock")?
-            .map(|file| Self { _lock: file, tree }))
+        Self::acquire(tree, false)
     }
 
-    /// Run in the caller's job. Pin the step directory through command exit.
-    pub fn run(&mut self, name: &str) -> anyhow::Result<ExitStatus> {
-        let path = self.tree.path.join("recipe.toml");
-        let mut text = String::new();
-        checked(&path, File::options().share_mode(FILE_SHARE_READ), false)?
-            .read_to_string(&mut text)?;
-        let mut cmd = crate::powershell::plan(&self.tree.path, &text, name)?;
-        let cwd = cmd.get_current_dir().expect("PowerShell plan sets cwd");
-        anyhow::ensure!(cwd.starts_with(&self.tree.path), "cwd outside checkout");
-        let _cwd = Directory::open(cwd, false)?;
-        Ok(cmd.status()?)
+    pub fn open(tree: &Path) -> io::Result<Self> {
+        Ok(Self::acquire(tree, true)?.expect("blocking lock"))
     }
+
+    fn acquire(tree: &Path, wait: bool) -> io::Result<Option<Self>> {
+        let tree = Directory::open(tree, false)?;
+        let Some(lock) = tree.lock(".hgl-ai-checkout.lock", wait)? else {
+            return Ok(None);
+        };
+        if lock.0.metadata()?.len() != 0 {
+            return Err(io::Error::other("previous checkout cleanup unconfirmed"));
+        }
+        Ok(Some(Self { lock, _tree: tree }))
+    }
+
+    /// Leave a marker if the supervisor itself dies or cannot confirm cleanup.
+    pub fn supervise(&mut self, run: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.lock.0.set_len(1)?;
+        run()?;
+        self.lock.0.set_len(0)?;
+        Ok(())
+    }
+}
+
+/// The supervisor owns the checkout and has assigned this process to the job.
+pub fn run_in_job(tree: &Path, name: &str) -> anyhow::Result<ExitStatus> {
+    let tree = Directory::open(tree, false)?;
+    let path = tree.path.join("recipe.toml");
+    let mut text = String::new();
+    checked(&path, File::options().share_mode(FILE_SHARE_READ), false)?
+        .read_to_string(&mut text)?;
+    let mut cmd = crate::powershell::plan(&tree.path, &text, name)?;
+    let cwd = cmd.get_current_dir().expect("PowerShell plan sets cwd");
+    anyhow::ensure!(cwd.starts_with(&tree.path), "cwd outside checkout");
+    let _cwd = Directory::open(cwd, false)?;
+    Ok(cmd.status()?)
 }
 
 #[cfg(test)]
@@ -214,6 +262,22 @@ mod tests {
 
     const FIRST: &str = "20261227-010203-abcdef";
     const SECOND: &str = "20261227-010204-123456";
+
+    #[test]
+    fn a_pinned_checkout_allows_output_but_failed_cleanup_blocks_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut checkout = Checkout::try_open(dir.path()).unwrap().unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("artifact"), b"output").unwrap();
+        checkout.supervise(|| Ok(())).unwrap();
+        drop(checkout);
+
+        let mut next = Checkout::try_open(dir.path()).unwrap().unwrap();
+        assert!(next.supervise(|| anyhow::bail!("cleanup failed")).is_err());
+        drop(next);
+        assert!(Checkout::try_open(dir.path()).is_err());
+    }
 
     #[test]
     fn handover_leaves_build_and_checkout_with_the_draining_builder() {

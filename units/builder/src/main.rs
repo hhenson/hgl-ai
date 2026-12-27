@@ -21,14 +21,22 @@ fn main() -> anyhow::Result<()> {
         "build-one requires Windows x64 MSVC"
     );
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, tree] = args.as_slice()
+        && command == "__checkout-guard"
+    {
+        return job::supervise(Path::new(tree));
+    }
     let usage = "usage: hgl-ai-builder build-one TREE STEP";
     let [command, tree, name] = args.as_slice() else {
         anyhow::bail!(usage);
     };
     anyhow::ensure!(command == "build-one", usage);
     let name = name.to_str().ok_or_else(|| anyhow::anyhow!(usage))?;
-    let mut checkout = hgl_ai_builder::windows::Checkout::try_open(Path::new(tree))?
-        .ok_or_else(|| anyhow::anyhow!("checkout already in use"))?;
-    job::contain_build_one()?;
-    std::process::exit(checkout.run(name)?.code().unwrap_or(1))
+    let tree = Path::new(tree);
+    job::contain_build_one(tree)?;
+    std::process::exit(
+        hgl_ai_builder::windows::run_in_job(tree, name)?
+            .code()
+            .unwrap_or(1),
+    )
 }

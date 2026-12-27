@@ -159,17 +159,26 @@ $null = $rescue.WaitOne()
         unsafe { OwnedHandle::from_raw_handle(handle) }
     }
 
+    fn exit_code(process: &OwnedHandle) -> u32 {
+        let mut code = 0;
+        // SAFETY: the process handle and output buffer live through the call.
+        assert_ne!(
+            unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) },
+            0
+        );
+        code
+    }
+
     fn live_process(pid: &str) -> OwnedHandle {
         let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
-        // SAFETY: OpenProcess returns a new handle or NULL. The handle and
-        // output buffer stay valid throughout GetExitCodeProcess.
-        unsafe {
-            let process = owned(OpenProcess(access, 0, pid.parse().unwrap()));
-            let mut code = 0;
-            assert_ne!(GetExitCodeProcess(process.as_raw_handle(), &mut code), 0);
-            assert_eq!(code, STILL_ACTIVE as u32, "fixture {pid} exited early");
-            process
-        }
+        // SAFETY: OpenProcess returns a new handle or NULL.
+        let process = unsafe { owned(OpenProcess(access, 0, pid.parse().unwrap())) };
+        assert_eq!(
+            exit_code(&process),
+            STILL_ACTIVE as u32,
+            "fixture {pid} exited early"
+        );
+        process
     }
 
     fn wait_for_first(handles: &[&dyn AsRawHandle], what: &str) {
@@ -178,6 +187,11 @@ $null = $rescue.WaitOne()
         // test-sleeps: exception: hang guard for fixture readiness and process exit
         let result = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, 120_000) };
         assert_eq!(result, WAIT_OBJECT_0, "waiting for {what}");
+    }
+
+    fn acquired(waiter: std::thread::JoinHandle<()>) {
+        wait_for_first(&[&waiter], "contender to acquire the lock");
+        waiter.join().unwrap();
     }
 
     fn check_cleanup(kill_builder: bool) {
@@ -192,7 +206,7 @@ $null = $rescue.WaitOne()
             .arg("build-one")
             .arg(tree.path())
             .arg("hold")
-            .env("EVENTS", prefix)
+            .env("EVENTS", &prefix)
             .env("PID_FILE", &pids)
             .env(
                 "DESCENDANT",
@@ -210,7 +224,21 @@ $null = $rescue.WaitOne()
         let (step, child) = pids.split_once(' ').unwrap();
         let step = live_process(step);
         let child = live_process(child);
-        assert!(Checkout::try_open(tree.path()).unwrap().is_none());
+        let waiting = Event::new(&prefix, "waiting");
+        let path = tree.path().to_owned();
+        let contender = std::thread::spawn(move || {
+            assert!(Checkout::try_open(&path).unwrap().is_none());
+            Event::new(&prefix, "waiting").signal();
+            let _checkout = Checkout::open(&path).unwrap();
+            // Check at acquisition, before the test waits on either process.
+            assert_ne!(
+                exit_code(&child),
+                STILL_ACTIVE as u32,
+                "descendant still running"
+            );
+            assert_ne!(exit_code(&step), STILL_ACTIVE as u32, "step still running");
+        });
+        wait_for_first(&[&waiting.0, &contender], "checkout contention");
         if kill_builder {
             builder.kill().unwrap();
         } else {
@@ -223,9 +251,7 @@ $null = $rescue.WaitOne()
         } else {
             assert_eq!(status.code(), Some(37));
         }
-        wait_for_first(&[&step], "PowerShell exit");
-        wait_for_first(&[&child], "descendant exit");
-        assert!(Checkout::try_open(tree.path()).unwrap().is_some());
+        acquired(contender);
     }
 
     #[test]
@@ -272,8 +298,10 @@ $null = $rescue.WaitOne()
         owner.kill().unwrap();
         wait_for_first(&[&owner], "owner exit");
         assert!(!owner.wait().unwrap().success());
-        let _lead = root.try_lead().unwrap().unwrap();
-        let _build = root.try_build(ID).unwrap().unwrap();
+        acquired(std::thread::spawn(move || {
+            let _lead = root.lead().unwrap();
+            let _build = root.build(ID).unwrap();
+        }));
     }
 
     #[test]
@@ -321,6 +349,8 @@ run.windows = "Set-Content escaped yes"
             "{out:?}"
         );
         assert!(!outside.join("sub/escaped").exists());
-        assert!(Checkout::try_open(&tree).unwrap().is_some());
+        acquired(std::thread::spawn(move || {
+            let _checkout = Checkout::open(&tree).unwrap();
+        }));
     }
 }

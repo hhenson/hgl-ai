@@ -38,12 +38,16 @@ On Windows x64 MSVC, `hgl-ai-builder build-one TREE STEP` reads
 the step's `cwd`. Recipe variables apply first, then step variables. The
 builder joins a private kill-on-close Job Object before starting PowerShell.
 If setup fails, the step never starts. The builder returns PowerShell's exit
-code. Windows ends remaining job processes when the builder exits or is killed.
+code. A supervisor outside the job holds the checkout. After builder exit
+or forced termination it ends remaining job processes and waits for the
+job to empty before releasing the checkout. If the supervisor itself dies
+during a step, kill-on-close ends the job and a nonempty checkout lock
+file blocks reuse until cleanup is verified.
 
 Use a trusted, writable prepared tree on a local drive with its tools on
 PATH and prerequisites in place. The builder reserves
 `TREE/.hgl-ai-checkout.lock` before reading the recipe. A second invocation
-on that tree fails while the first holds the lock. The tree, recipe, step
+on that tree fails while the supervisor holds the lock. The tree, recipe, step
 directory and locks must be free of reparse points, including their parents.
 
 On Windows the builder root has separate locks for intake (`builder.lock`)
