@@ -557,10 +557,18 @@ mod tests {
         git(forge, &["update-ref", "refs/heads/change", &head]);
         let url = forge.to_str().unwrap();
 
-        // The stack check's list.
-        let scratch = fetch_commits(url, &[&main, &head], None).await.unwrap();
-        let own = unlanded(scratch.path(), &main, &head).await.unwrap();
-        assert_eq!(own, [head.clone()].into());
+        // The stack check's list, also where the configuration turns the graph off.
+        for graph in ["true", "false"] {
+            let scratch = tempfile::tempdir().unwrap();
+            let path = scratch.path();
+            git(path, &["init", "-q", "--bare"]);
+            git(path, &["config", "core.commitGraph", graph]);
+            let auth = GitRead::Github(None);
+            let fetched = fetch_into(path, url, &[&main, &head], &[], auth).await;
+            fetched.unwrap();
+            let own = unlanded(path, &main, &head).await.unwrap();
+            assert_eq!(own, [head.clone()].into(), "core.commitGraph={graph}");
+        }
 
         // The closing lines' list.
         let ws = GitWorkspace::new().await.unwrap();

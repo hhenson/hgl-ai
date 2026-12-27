@@ -804,6 +804,9 @@ fn isolated_command(
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(path)
         .arg("--git-dir=.")
+        // A fetch inherits the host's configuration. With `false` there Git writes no
+        // commit graph, and says so only in a warning (#6227).
+        .args(["-c", "core.commitGraph=true"])
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
