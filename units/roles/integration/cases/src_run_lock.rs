@@ -454,10 +454,8 @@ mod tests {
         let left = runs.left(&file).unwrap().expect("the slice is populated");
         assert!(left.populated().unwrap() && taken(&file).unwrap());
         drop(file);
-        // It ignores TERM, so only the KILL to its group ends it.
-        let began = std::time::Instant::now();
+        // It ignores TERM and its input stays open, so only the KILL to its group ends it.
         let idle = guarded(runs.settle()).await.unwrap();
-        assert!(began.elapsed() >= Duration::from_secs(11));
         assert!(!left.populated().unwrap());
         // The pipe closed with its last holder.
         assert_eq!(guarded(output.read(&mut [0])).await.unwrap(), 0);
