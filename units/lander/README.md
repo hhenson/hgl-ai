@@ -634,6 +634,8 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   `units/checks/` and not a unit that this one reads: `install` reads `rules`, `release`, `deploy`
   and `seat-agy`, and `tester` reads `builder` (`reads` in `src/past.rs`; a new read of another
   unit needs its row there).
+  A gate of `units/checks` itself runs the changed checks over the whole tree, so each path is
+  an input of it (#6035): it counts on a later `main` only if no path differs.
   Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
   can be one, so the gate no longer counts.
   So can `units/builder/plans/<repo>/<unit>/`, the plan that the builder holds a first unit to.
@@ -1280,7 +1282,7 @@ that is added after the gate.
 one that then fails, a restart between the gates, the order of the landings, which
 units pass one that waits and which do not, a gate that no builder takes, two asks for one unit and the figure `gates_ahead`. `ahead/stack.rs` has the gates
 on top of others: over a restart, a failure, a conflict, one that leaves, one that is late, a
-landing past them, a change of the checks, the figure `stack_ahead`, a base that the forge
+landing past them, a change of the checks below and on top, the figure `stack_ahead`, a base that the forge
 lost or does not let go, a fence that another holder moved, and a drop in the middle of a look.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
