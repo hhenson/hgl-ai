@@ -191,10 +191,11 @@ async fn a_statement_counts_from_its_unit_on_the_host_that_it_states() {
             "{wrong}"
         );
     }
-    // The statement names its sender's host and the record another.
-    let mut g = sent("builder.build-b", test);
-    g.built.body["host"] = json!("build-b");
-    assert!(g.pass().await.is_err());
+    // The run still names the exact build statement, but the build record has
+    // moved to a different host since that statement was made.
+    let mut g = sent(build, test);
+    g.build["host"] = json!("build-b");
+    assert_eq!(error(g).await, "event differs from record");
     let mut g = sent(build, "tester.test-b");
     g.verdict.body["host"] = json!("test-b");
     assert!(g.pass().await.is_err());
