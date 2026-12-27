@@ -1,6 +1,6 @@
 //! Account rotation, from routing/rotation.rs. A login identifies the account on
 //! its serving host. A guard supplies the collection age and the windows to gate.
-use crate::{Account, Cause, Refusal, standing::Against};
+use crate::{Account, Cause, Refusal, Rules, standing::Against};
 use hgl_ai_kit::{Time, clock::parse_stamp};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -228,6 +228,31 @@ impl Policy {
         }
         stops
     }
+}
+
+impl Rules {
+    /// A quota end on any login guarded by this vendor account invalidates
+    /// earlier readings for all of them. Use each login's current host.
+    fn spent_by_turn(
+        &self,
+        login: &str,
+        account: &Account,
+        record: &UsageRecord,
+        collected: Time,
+    ) -> bool {
+        let Some(cutoffs) = &record.cutoffs else {
+            return false;
+        };
+        cutoffs.spent(&account.host, login, collected)
+            || self.usage_dispatch.guards.values().any(|g| {
+                g.runtime == record.runtime
+                    && g.account == record.account
+                    && self.accounts.get(&g.profile).is_some_and(|peer| {
+                        peer.runtime == g.runtime
+                            && cutoffs.spent(&peer.host, &g.profile, collected)
+                    })
+            })
+    }
 
     /// The fullest applicable bucket, for ordering accounts that pass, or all
     /// that usage holds against the model. The first of it is the refusal.
@@ -239,7 +264,8 @@ impl Policy {
         records: &[UsageRecord],
         now: Time,
     ) -> Result<f64, Vec<Against>> {
-        let Some(record) = reading(login, account, self, records) else {
+        let policy = &self.usage_dispatch;
+        let Some(record) = reading(login, account, policy, records) else {
             return Err(vec![Against::new(Cause::Unread, "no collected usage")]);
         };
         let stale = || Against::new(Cause::Unread, STALE);
@@ -250,7 +276,7 @@ impl Policy {
         if read.is_none() {
             found.push(stale());
         }
-        for r in &self.reservations {
+        for r in &policy.reservations {
             let until = r.until.as_deref().and_then(parse_stamp);
             if r.runtime == record.runtime
                 && r.account == record.account
@@ -274,7 +300,7 @@ impl Policy {
             add_spent(&mut found, spent);
         }
         let before_guards = found.len();
-        for guard in self.guards(login, &record.runtime, model) {
+        for guard in policy.guards(login, &record.runtime, model) {
             if (now - observed).num_seconds() > guard.max_age_s
                 || (now - collected).num_seconds() > guard.max_age_s
             {
@@ -318,7 +344,7 @@ impl Policy {
         let applies = |scope: &str| {
             scope == "all"
                 || scope == model
-                || self
+                || policy
                     .guards(login, &record.runtime, model)
                     .any(|g| g.limits.iter().any(|l| l.scope == scope))
         };
@@ -344,12 +370,7 @@ impl Policy {
             }
             Err(why) => found.push(why.clone().into()),
         }
-        if record.limit_reached.is_some()
-            || record
-                .cutoffs
-                .as_ref()
-                .is_some_and(|c| c.spent(&account.host, login, collected))
-        {
+        if record.limit_reached.is_some() || self.spent_by_turn(login, account, record, collected) {
             // The vendor names no window. It is the spent one that the reading
             // shows, if any, and is refused before what a guard says.
             let shown = found.iter().position(Against::is_spent);

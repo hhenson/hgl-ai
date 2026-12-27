@@ -224,8 +224,10 @@ impl Pool<'_> {
             let why = format!("model limit for {model}: {taken} of {limit} workers");
             limits.push(Refusal::limit(places, why).into());
         }
-        let policy = &self.rules.usage_dispatch;
-        let (used, usage) = match policy.against(login, account, model, self.usage, self.now) {
+        let (used, usage) = match self
+            .rules
+            .against(login, account, model, self.usage, self.now)
+        {
             Ok(used) => (used, Vec::new()),
             Err(against) => (f64::INFINITY, against),
         };

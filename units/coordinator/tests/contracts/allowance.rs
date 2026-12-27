@@ -461,15 +461,28 @@ async fn a_quota_end_spends_only_the_login_on_the_host_of_the_turn() {
 }
 
 #[tokio::test]
-async fn a_shared_reading_must_follow_the_target_logins_quota_end() {
+async fn a_quota_end_blocks_both_logins_until_a_later_shared_reading() {
+    for target in ["claude-b", "other"] {
+        shared_quota_end(target).await;
+    }
+}
+
+// claude-b ran out on host-a. Only the other login on host-b writes usage.
+async fn shared_quota_end(target: &str) {
     let (p, unit, ctx, m) = quota_end("host-a").await;
     let answering = p.answer_requests(&unit).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
-        r["usage_dispatch"] = json!({"guards":{"b":{
-            "runtime":"claude","profile":"claude-b","model":"claude-opus-5-5",
-            "account":"000000000001","max_age_s":1800,
-            "limits":[{"scope":"all","window":"week"}]
-        }}});
+        r["accounts"]["other"] = r["accounts"]["claude-b"].clone();
+        r["accounts"]["other"]["host"] = json!("host-b");
+        r["mix"][0]["models"][0]["accounts"] = json!([target]);
+        let guard = |login| {
+            json!({
+                "runtime":"claude","profile":login,"model":"claude-opus-5-5",
+                "account":"000000000001","max_age_s":1800,
+                "limits":[{"scope":"all","window":"week","stop_at_pct":90}]
+            })
+        };
+        r["usage_dispatch"] = json!({"guards":{"b":guard("claude-b"),"peer":guard("other")}});
     })
     .await;
     let key = "doc.usage.account.claude.000000000001";
@@ -478,7 +491,7 @@ async fn a_shared_reading_must_follow_the_target_logins_quota_end() {
     for at in [ended - second, ended, ended + second] {
         p.clock.set(at.max(ended));
         revise(&p, "usage", key, |r| {
-            r["host"] = json!("host-z");
+            r["host"] = json!("host-b");
             r["login"] = json!("other");
             r["observed_at"] = json!(utc_stamp(at));
             r["collected_at"] = json!(utc_stamp(at));
