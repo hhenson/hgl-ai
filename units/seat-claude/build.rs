@@ -37,9 +37,12 @@ fn proc_suite(out: &Path) -> io::Result<()> {
     const SOURCE: &str = "../../kit/tests/proc.rs";
     println!("cargo:rerun-if-changed={SOURCE}");
     let source = fs::read_to_string(SOURCE)?;
-    let (docs, items) = source
-        .split_once("#![cfg(feature = \"integration\")]")
+    // Whatever else the gate asks for, such as Unix, it ends at its line.
+    let (docs, rest) = source
+        .split_once("#![cfg(")
         .expect("expected the kit process suite's integration gate");
+    let (gate, items) = rest.split_once('\n').unwrap();
+    assert!(gate.contains("feature = \"integration\"") && gate.ends_with(")]"));
     assert!(
         docs.lines()
             .all(|line| line.starts_with("//!") || line.is_empty())
