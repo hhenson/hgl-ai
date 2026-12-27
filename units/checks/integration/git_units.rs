@@ -54,6 +54,28 @@ fn a_checkout_of_clean_units_passes() {
 }
 
 #[test]
+fn tracked_production_release_workflow_passes() {
+    let path = ".github/workflows/release.yml";
+    let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workflow = std::fs::read_to_string(checkout.join(path)).unwrap();
+    let repo = repo();
+    repo.write(path, &workflow);
+    repo.commit();
+    assert_output(repo.check("units", &["--rule", "release-workflow"]), 0, &[]);
+}
+
+#[test]
+fn untracked_release_workflow_is_ignored_until_added() {
+    let repo = repo();
+    let path = ".github/workflows/release.yml";
+    repo.write(path, "concurrency: [");
+    let check = || repo.check("units", &["--rule", "release-workflow"]);
+    assert_output(check(), 0, &[]);
+    repo.git(&["add", "--", path]);
+    assert_output(check(), 3, &["cannot read workflow"]);
+}
+
+#[test]
 fn an_empty_root_is_rejected_even_from_a_subdirectory() {
     let repo = repo();
     repo.write("units/cap/README.md", "a unit without a manifest");

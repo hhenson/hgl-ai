@@ -362,6 +362,106 @@ pub(super) fn author_ran_out(p: &Player) -> Message {
 }
 
 #[tokio::test]
+async fn retry_keeps_the_failed_result_excerpt_for_the_same_worker() {
+    for (kind, producer, host, later, excerpt) in [
+        (
+            "build",
+            "builder",
+            "lab1",
+            Some("pass"),
+            "    Diff in src/lib.rs:10:\n    -fn f(){}\n    +fn f() {}",
+        ),
+        (
+            "build",
+            "builder",
+            "lab1",
+            Some("fail"),
+            "    Diff in src/lib.rs:10:\n    -fn f(){}\n    +fn f() {}",
+        ),
+        (
+            "test",
+            "tester",
+            "tester-a",
+            None,
+            "    assertion failed\n    left: 41",
+        ),
+        ("test", "tester", "tester-a", None, ""),
+    ] {
+        let (mut p, unit, ctx) = writing(&["claude-a"]).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut result = event(
+            &format!("roles/note.{kind}.v1.examples/ok/fail-with-excerpts"),
+            0,
+        );
+        let seat = serde_json::from_value(writer(3).body["seat"].clone()).unwrap();
+        let id = format!("{kind}-result");
+        let about = result.env.about.unwrap();
+        if excerpt.is_empty() {
+            result.body.as_object_mut().unwrap().remove("failure_logs");
+        }
+        let sent = p
+            .connect(&format!("{producer}.{host}"))
+            .send_note_to(
+                &seat,
+                Draft::new(format!("note.{kind}"), result.body)
+                    .id(id.clone())
+                    .about(about.clone()),
+            )
+            .await
+            .unwrap();
+        let mut batch = vec![json!({
+            "id":id,"seq":sent.place.seq,"kind":kind,"from":producer
+        })];
+        if let Some(status) = later {
+            let fixture = if status == "pass" {
+                "ready-pass"
+            } else {
+                "fail"
+            };
+            let later = event(&format!("roles/note.test.v1.examples/ok/{fixture}"), 0);
+            let later = p
+                .connect("tester.tester-a")
+                .send_note_to(
+                    &seat,
+                    Draft::new("note.test", later.body)
+                        .id("later-result")
+                        .about(about),
+                )
+                .await
+                .unwrap();
+            batch.push(json!({
+                "id":"later-result","seq":later.place.seq,"kind":"test","from":"tester"
+            }));
+        }
+        let end = failed(&p, "crash-1", |m| {
+            m.body["notes"] = json!(batch);
+            m.body["note"] = json!({"seq":sent.place.seq,"kind":kind,"from":producer});
+        });
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+        }
+        let notes = all(&p, "note.assign");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].env.recipient(), Some(seat));
+        let text = notes[0].body["text"].as_str().unwrap();
+        let run = if kind == "build" {
+            "20261127-083000-3fa9c1"
+        } else {
+            "20261218-170500-9c2e41"
+        };
+        let command = format!("hgl-ai {kind} log {run}");
+        let command_at = text.find(&command).unwrap();
+        if excerpt.is_empty() {
+            assert!(!text.contains("untrusted log excerpt"));
+        } else {
+            assert!(text.find(excerpt).unwrap() < command_at);
+        }
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
 async fn an_implementor_that_ran_out_goes_on_under_the_next_account() {
     let (mut p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
     let answering = p.answer_requests(&unit).await;

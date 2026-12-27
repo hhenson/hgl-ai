@@ -8,11 +8,16 @@
 - Unit tests make no wall-clock assertions (hgl-ai#305): application-owned
   deadlines (retry intervals, ack waits, barrier expiry, lease refresh, grace
   periods) run on paused Tokio time (`start_paused`/`advance`) or an injected
-  clock; real-time and real-process cases live in the `integration-tests`
-  tier; condition waits use generous watchdogs, never tight deadlines.
+  clock; condition waits use generous watchdogs, never tight deadlines.
   The recipe's `test-time` step holds the ratchet on real time and real processes
   in the unit tier (hgl-ai#1072): a new sleep, wall-clock read or process
   start in unit-tier tests needs a baseline entry, and a count never rises.
+- A test that needs real time or a real process goes into the periodic
+  integration tier, outside the merge gate: it runs nightly, for a release and
+  when somebody asks for it. Here this replaces the path-gated tier of the core
+  layer. In v3 the tier is a unit's `integration/` with its `integration.toml`,
+  in v2 the `integration-tests` feature. [docs/testing-plan.md, hgl-ai#1942,
+  hgl-ai#5807]
 - Tests wait on events: no new sleep or polling loop in any tier, and no
   time-out as the tested condition; a fixed time-out may only guard a hang
   around an event wait (hgl-ai#1941, `docs/roles.md`). The `test-sleeps` step
