@@ -223,6 +223,8 @@ dscl)
 id)
     case "$*" in
     -u) echo 0 ;;
+    '-u _old') echo 503 ;;
+    '-un 503') echo _old ;;
     '-u '*) cat "$state/$2" ;;
     '-un 460') [ -e "$state/_v3build" ] && echo _v3build || exit 1 ;;
     '-un 461') [ -e "$state/_v3deploy" ] && echo _v3deploy || exit 1 ;;
@@ -235,21 +237,33 @@ stat)
     case "$2" in
     %u) echo 0 ;;
     %Lp) mode "$@" ;;
-    '%u %Lp') case "$3" in */build) echo '460 700' ;; */deploy) echo '461 700' ;; *) exit 1 ;; esac ;;
+    '%u %Lp') case "$3" in */build) echo '460 700' ;; */stage|*/deploy) echo '461 700' ;; *) exit 1 ;; esac ;;
     '%u %Lp %l') echo "0 $(mode "$@") 1" ;;
     esac ;;
-ls) echo listed ;;
+ls) if [ "$1" = -A ]; then /bin/ls -A "$2"; else echo listed; fi ;;
 df) printf 'device\ndisk 2000 10 1990\n' ;;
 sysctl) echo 8192 ;;
 xcode-select) echo "$root/dev" ;;
 shasum)
     if [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum; fi
     exec /usr/bin/shasum -a 256 ;;
-chown|sync|lockf) ;;
-plutil|visudo) cat >/dev/null ;;
+chown|sync|lockf|sleep) ;;
+plutil)
+    case "$2" in
+        Label) echo example.builder ;;
+        UserName) echo _old ;;
+        ProgramArguments.0) echo /opt/fixture ;;
+        *) cat >/dev/null ;;
+    esac ;;
+visudo) cat >/dev/null ;;
 launchctl)
     case "$1" in
-    print-disabled) printf 'disabled services = {\n "example.builder" => disabled\n}\n' ;;
+    print-disabled)
+        status=enabled
+        if [ -f "$state/off.example.builder" ]; then status=disabled; fi
+        printf 'disabled services = {\n "example.builder" => %s\n}\n' "$status" ;;
+    enable) rm -f "$state/off.${2#system/}" ;;
+    disable) : > "$state/off.${2#system/}" ;;
     limit) echo "$2 2048 unlimited" ;;
     print) [ -e "$state/${2#system/}" ] || exit 113; cat "$state/${2#system/}" ;;
     bootstrap)
@@ -259,13 +273,17 @@ launchctl)
         user=$(sed -n 's|.*<key>UserName</key><string>\([^<]*\)</string>.*|\1|p' "$3")
         printf 'system/%s = {\npath = %s\nprogram = %s\nusername = %s\npid = 42\n}\n' \
             "$label" "$3" "$program" "$user" > "$state/$label" ;;
-    bootout) rm "$state/${2#system/}" ;;
+    bootout)
+        if [ -e "$state/refuse" ]; then exit 1; fi
+        rm "$state/${2#system/}" ;;
     *) exit 1 ;;
     esac ;;
 sudo)
     case "$4" in '#460'|'#461') ;; *) exit 1 ;; esac
     case "$*" in
-        *'/bin/cat services/bin/'*) printf program ;;
+        *'/bin/cat services/bin/'*|*'/bin/cat '*/services/bin/*) printf program ;;
+        *'/bin/cat '*/services/deploy.toml) cat "$root/staged.toml" ;;
+        *'/bin/cat '*) for last; do :; done; cat "$last" ;;
         *'install stage'*) cat >/dev/null ;;
         *'exec tar'*) cat >/dev/null ;;
         *'install mac-build-check'*) ;;
@@ -309,6 +327,7 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
         "shasum",
         "chown",
         "sync",
+        "sleep",
         "lockf",
         "plutil",
         "visudo",
@@ -318,7 +337,13 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
         symlink("mock", root.join("bin").join(tool)).unwrap();
     }
     let helper = "#!/bin/sh\ncase $1 in status) echo 'installed fixture' ;; verify) echo 'ready to roll' ;; *) exit 1 ;; esac\n";
-    let installer = "#!/bin/sh\n[ \"$*\" = 'install mac-budget build.toml 4 0 2' ]\n";
+    let installer = r#"#!/bin/sh
+case "$*" in
+"install mac-budget build.toml 80 0 8") ;;
+"install mac-retired demo 52") grep -qx idle ;;
+*) exit 1 ;;
+esac
+"#;
     executable("install", installer);
     write(&root.join("helper"), helper);
     for name in ["reboot", "deploy.tar", "build.tar"] {
@@ -326,7 +351,12 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     }
     let sha = |s: &str| format!("{:x}", Sha256::digest(s));
     let mut plan = String::from(
-        "parent='/Library/fixture-v3'\nbuild_uid=460\ndeploy_uid=461\nbridge=false\nheadroom_gib=4\nv2_gib=0\nv3_jobs=2\nv2_label='example.builder'\nmin_free_kib=100\nmin_files=1024\nmin_processes=128\nexit_seconds=3600\n[release]\n",
+        "parent='/Library/fixture-v3'\nbuild_uid=460\ndeploy_uid=461\nbridge=false\nheadroom_gib=80\nv2_gib=0\nv3_jobs=8\nv2_label='example.builder'\nmin_free_kib=100\nmin_files=1024\nmin_processes=128\nexit_seconds=3600\n[release]\n",
+    );
+    let plist = "<key>Label</key><string>example.builder</string>\n<key>UserName</key><string>_old</string>\n<array><string>/opt/fixture</string></array>\n";
+    let retirement = format!(
+        "[retire]\nlane='demo'\nuid=503\nuser='_old'\nplist_sha256='{}'\n",
+        sha(plist)
     );
     let header = "host='demo'\nmachine='fixture'\nendpoint='nats://hub.invalid:1234'\n";
     let mut build = format!(
@@ -345,7 +375,7 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     }
     for name in ["builder", "tester"] {
         build.push_str(&program(&format!("{name}.demo")));
-        build.push_str("settings.resources={concurrency=1,step_pool_gib=1,step_jobs=1");
+        build.push_str("settings.resources={concurrency=1,step_pool_gib=24,step_jobs=4");
         if name == "builder" {
             build.push_str(",step_max_parallel=1");
         }
@@ -386,6 +416,7 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     ] {
         plan.push_str(&format!("'{name}'='{}'\n", sha(data)));
     }
+    plan.push_str(&retirement);
     write(&root.join("build.toml"), &build);
     let render = |profile: &str, seat: &str| {
         write(&root.join("deploy.toml"), seat);
@@ -410,6 +441,8 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
             .success()
     );
     let seat_plan = plan
+        .replace(&retirement, "")
+        .replace("v2_gib=0", "v2_gib=1\nv2_config='/fixture/old'")
         .replace("bridge=false", "bridge=true")
         .replace("[release]", &format!("[release]\nbridge='{release}'"));
     let seat = render(&seat_plan, &full);
@@ -419,6 +452,12 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
             .unwrap()
             .contains("bridge/service-user) printf %s '_v3deploy 461")
     );
+    write(
+        &root.join("build.toml"),
+        &build.replace("step_jobs=4", "step_jobs=8"),
+    );
+    assert!(!render(&plan, &deploy).status.success());
+    write(&root.join("build.toml"), &build);
     let out = render(&plan, &deploy);
     ok(&out);
     let script = String::from_utf8(out.stdout).unwrap();
@@ -426,8 +465,58 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     assert!(script.contains("<string>test</string><string>serve</string>"));
     assert!(script.contains("<string>builder</string><string>serve</string>"));
     assert!(script.contains("<key>HGL_AI_CAP</key>"));
+    // Supply the same agent configuration that staging would publish.
+    let stage: toml::Table = toml::from_str(&deploy).unwrap();
+    let mut agent = stage["program"]["deploy-agent.demo"]["settings"]
+        .as_table()
+        .unwrap()
+        .clone();
+    for (key, value) in [
+        ("host", "demo"),
+        ("contracts", "/Library/fixture-v3/deploy/contracts"),
+        ("hub", "nats://hub.invalid:1234"),
+        (
+            "credential",
+            "/Library/fixture-v3/deploy/credentials/deploy-agent.demo.cred",
+        ),
+        ("manifests", "/Library/fixture-v3/deploy/manifests"),
+    ] {
+        agent.insert(key.into(), value.into());
+    }
+    let staged = toml::Table::from_iter([("deploy".into(), agent.into())]);
+    write(
+        &root.join("staged.toml"),
+        &toml::to_string(&staged).unwrap(),
+    );
+    executable("mac.sh", &script);
+    let dry = Command::new("/bin/sh")
+        .env_clear()
+        .current_dir(&root)
+        .args(["./mac.sh", "--dry-run"])
+        .output()
+        .unwrap();
+    ok(&dry);
+    let preview = String::from_utf8(dry.stdout).unwrap();
+    for part in [
+        "disable system/example.builder",
+        "24 GiB",
+        "four default jobs",
+        "builder-b",
+        "tester-b",
+        "--back",
+        "DONE: plan only",
+    ] {
+        assert!(
+            preview.to_lowercase().contains(&part.to_lowercase()),
+            "{preview}"
+        );
+    }
     let base = root.to_str().unwrap();
     let script = script
+        .replace(
+            "while [ -n \"$above\" ]",
+            &format!("while [ \"$above\" != {base} ]"),
+        )
         .replace("/Library", &format!("{base}/Library"))
         .replace("PATH=/usr/bin", &format!("PATH={base}/bin:/usr/bin"))
         .replace("/private/etc/sudoers.d", &format!("{base}/sudoers.d"))
@@ -454,9 +543,20 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     };
     let old = root.join("state/example.builder");
     let parent = root.join("Library/fixture-v3");
+    let definition = root.join("Library/LaunchDaemons/example.builder.plist");
+    write(&definition, plist);
+    let job = format!(
+        "system/example.builder = {{\npath = {}\nprogram = /opt/fixture\nusername = _old\npid = 52\n}}\n",
+        definition.display()
+    );
     write(&old, "pid = 52");
     run("--apply", "STOPPED at v2");
-    fs::remove_file(old).unwrap();
+    write(&old, &job);
+    write(&root.join("retired.json"), "busy");
+    run("--apply", "STOPPED at v2 retirement");
+    assert_eq!(fs::read_to_string(&old).unwrap(), job);
+    assert!(!root.join("state/off.example.builder").exists());
+    write(&root.join("retired.json"), "idle");
     write(&root.join("build.tar"), "bad");
     run("--apply", "STOPPED at reviewed kit");
     write(&root.join("build.tar"), "fixture");
@@ -464,7 +564,13 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     assert!(!parent.exists() && !root.join("state/_v3build").exists());
     let interrupt = root.join("state/interrupt");
     write(&interrupt, "");
-    run("--apply", "STOPPED at start and verify tester");
+    write(&root.join("state/refuse"), "refuse");
+    run("--apply", "STOPPED at stop retired");
+    assert!(old.exists() && !root.join("state/_v3build").exists());
+    fs::remove_file(root.join("state/refuse")).unwrap();
+    run("--apply", "STOPPED at install and verify");
+    assert!(!old.exists() && root.join("state/off.example.builder").exists());
+    assert!(root.join("state/org.hgl-ai.v3.builder-a").exists());
     fs::remove_file(interrupt).unwrap();
     run("--apply", "DONE: initial pairs");
     run("--apply", "DONE: initial pairs");
@@ -490,7 +596,7 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     let loaded = root.join("state/org.hgl-ai.v3.builder-a");
     let saved = fs::read_to_string(&loaded).unwrap();
     write(&loaded, &saved.replace("_v3build", "other"));
-    run("--back", "STOPPED at launchd names");
+    run("--back", "STOPPED at withdraw");
     assert!(grant.exists() && root.join("state/org.hgl-ai.v3.deploy-agent").exists());
     write(&loaded, &saved);
     run("--back", "DONE: initial boot jobs");
@@ -499,7 +605,9 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
         fs::read_dir(root.join("Library/LaunchDaemons"))
             .unwrap()
             .count(),
-        0
+        1
     );
+    assert_eq!(fs::read_to_string(definition).unwrap(), plist);
+    assert!(old.exists() && !root.join("state/off.example.builder").exists());
     assert!(parent.join("units/tester/private/live/journal").exists());
 }

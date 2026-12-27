@@ -9,7 +9,7 @@ trap 'rc=$?; if [ "$rc" != 0 ]; then echo "STOPPED at $step"; fi' EXIT
 trap 'exit 130' INT TERM HUP
 [ "$#" = 1 ] || exit 1
 mode=$1
-case "$mode" in --check|--apply|--back) ;; *) exit 1 ;; esac
+case "$mode" in --dry-run|--check|--apply|--back) ;; *) exit 1 ;; esac
 library=/Library
 parent=@PARENT@
 units=$parent/units
@@ -21,21 +21,42 @@ own=org.hgl-ai.v3
 v2=@V2@
 config=@CONFIG@
 kit=$(pwd -P)
-echo 'Checks: authority, host, locked paths, release, identities, jobs, v2, space, limits, SDK, kit, grants and worker budgets.'
-echo 'Apply: provision roles, stage privately, check tools and forge, install pairs and verify. Back: withdraw grants and boot jobs after drain.'
+@RETIRE@
+# The pair script runs in its own shell scope under our installation lock.
+pairs() (
+@PAIRS@
+)
+explain() {
+    echo "Target @MACHINE@. Check root, protected input files, installation lock and plan digest."
+    echo "Check role IDs, current and boot jobs, overrides, grants and previous journals."
+    echo "Require @MINIMUM@ KiB free, @MIN_FILES@ open files and @MIN_PROCESSES@ processes, native SDK and clang."
+    echo "Verify installer, helpers, private stages, archives, plists, grant syntax and fixed shares."
+    echo "@PLAN@"
+    if [ -n "$lane" ]; then
+        echo "Check retired.json for $lane and the PID of $v2 ($olduser UID $olduid). Require a fresh idle heartbeat after retirement."
+        echo "Record original enabled job, disable system/$v2, bootout and verify absent. Leave v2 files in place."
+    fi
+    echo "Create or verify $parent and private hidden roles @BUILD@ (@BUILD_UID@) and @DEPLOY@ (@DEPLOY_UID@)."
+    echo "Place the reviewed installer and helpers. Extract build.tar and deploy.tar as their respective users."
+    echo "Stage build.toml and deploy.toml. Verify private toolchain, commands, SDK and prompt-free forge read."
+    for unit in $services deploy; do
+        echo "Prepare $units/$unit and verify its helper, program, private stage and journal."
+        if [ "$unit" != deploy ]; then
+            echo "Prepare $own.$unit-a and $own.$unit-b with handover and one boot definition."
+        fi
+    done
+    echo "Grant only the reviewed helper verbs to @DEPLOY@. Lock both stages and check for pending rolls."
+    for unit in $services; do echo "Start or verify the selected $unit slot, keep its peer unloaded, verify ready to roll."; done
+    echo "Start and verify $own.deploy-agent. Leave hub routing unchanged."
+    echo "After drain, undo locally with /bin/sh ./mac.sh --back as root. Stop guard, revoke grant, unload pairs, retain work."
+    if [ -n "$lane" ]; then echo "Restore the original v2 job from its pinned plist. Resume $lane separately on the hub."; fi
+}
+explain
+if [ "$mode" = --dry-run ]; then
+    echo 'DONE: plan only. No checks or changes on the target.'
+    exit 0
+fi
 
-text() {
-    case "$1" in
-@FILES@
-    *) exit 1 ;;
-    esac
-}
-program() {
-    case "$1" in
-@PROGRAMS@
-    *) exit 1 ;;
-    esac
-}
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 no_acl() {
     listing=$(ls -lde "$1")
@@ -63,39 +84,9 @@ input() {
     case "$1" in install) file "$1" 700 ;; *) file "$1" 600 ;; esac
     [ "$(sum "$1")" = "$2" ] || exit 1
 }
-matches() {
-    file "$2" "$3"
-    text "$1" | cmp -s - "$2" || exit 1
-}
 absent() {
     if launchctl print "system/$1" >/dev/null; then return 1; else code=$?; fi
     case "$code" in 3|113|125) return 0 ;; *) exit 1 ;; esac
-}
-# The file at boot and the definition already loaded can disagree. Never
-# unload or adopt a job that came from another definition, login or program.
-inspect() {
-    if info=$(launchctl print "system/$1"); then
-        case "$1" in
-            "$own.deploy-agent") user=@DEPLOY@ exe=$units/deploy/hgl-ai-deploy ;;
-            "$own.bridge-a") user=@DEPLOY@ exe=$units/bridge/bin/bridge ;;
-            "$own.builder-a") user=@BUILD@ exe=$units/builder/bin/builder ;;
-            "$own.tester-a") user=@BUILD@ exe=$units/tester/bin/tester ;;
-            *) exit 1 ;;
-        esac
-        pid=$(printf '%s\n' "$info" | awk -v path="$2" -v exe="$exe" -v user="$user" '
-            $NF=="{" {depth++; next}
-            $1=="}" {depth--; next}
-            depth!=1 || $2!="=" {next}
-            seen[$1]++ {next}
-            $1=="path" && $3==path {p=1}
-            $1=="program" && $3==exe {e=1}
-            $1=="username" && $3==user {u=1}
-            $1=="pid" && $3 ~ /^[1-9][0-9]*$/ {pid=$3}
-            END {if (!(p && e && u)) exit 1; print pid}')
-        loaded=yes
-    else
-        case "$?" in 3|113|125) loaded=no pid= ;; *) exit 1 ;; esac
-    fi
 }
 override() {
     printf '%s\n' "$overrides" | awk -v label="\"$1\"" '
@@ -131,11 +122,6 @@ if exists "$parent"; then
     if exists "$units"; then protected "$units"; fi
     if exists "$parent/install"; then file "$parent/install" 755; fi
 fi
-if exists "$grant"; then
-    [ "$owned" = yes ] || exit 1
-    matches rules "$grant" 440
-fi
-
 step='role identities'
 users=$(dscl . -list /Users UniqueID)
 printf '%s\n' "$users" | awk '$1=="root" && $2==0 {ok=1} END {exit !ok}'
@@ -148,7 +134,6 @@ account() (
         END {print seen+0}')
     if [ "$found" = 0 ]; then
         if exists "$home" || id -u "$user" >/dev/null || id -un "$uid" >/dev/null; then exit 1; fi
-        [ "$mode" != --back ] || exit 1
         exit 0
     fi
     [ "$owned" = yes ] && [ "$(id -u "$user")" = "$uid" ] && [ "$(id -un "$uid")" = "$user" ] &&
@@ -170,75 +155,33 @@ account @DEPLOY@ @DEPLOY_UID@ deploy
 
 step='launchd names and overrides'
 overrides=$(launchctl print-disabled system)
+prepared=no
+if exists "$parent/build.staged" && exists "$parent/deploy.staged"; then
+    file "$parent/build.staged" 600
+    file "$parent/deploy.staged" 600
+    prepared=yes
+fi
 for role in bridge deploy builder tester; do
     absent "$own.$role" && ! exists "$daemons/$own.$role.plist" || exit 1
 done
-for role in bridge builder tester; do
-    for slot in a b; do
-        label=$own.$role-$slot
-        setting=$(override "$label")
-        [ "$setting" = default ] && ! exists "$daemons/$label.plist" || exit 1
-        boot=$daemons/$own.$role-a.pair.plist
-        if [ "$slot" = b ]; then
-            absent "$label" && ! exists "$daemons/$label.pair.plist" || exit 1
-        elif exists "$boot"; then
-            [ "$owned" = yes ] || exit 1
-            matches "$role/a.plist" "$boot" 644
-            inspect "$label" "$boot"
-        else
-            absent "$label" || exit 1
-        fi
-    done
+for job in bridge-a bridge-b builder-a builder-b tester-a tester-b deploy-agent; do
+    label=$own.$job
+    setting=$(override "$label")
+    case "$job" in
+        deploy-agent) expected=$daemons/$label.plist ;;
+        *) expected=$daemons/$label.pair.plist
+            if exists "$daemons/$label.plist"; then exit 1; fi ;;
+    esac
+    case "$job" in *-b) if exists "$expected"; then exit 1; fi ;; esac
+    case "$prepared: $services :$job" in
+        yes:*' bridge '*:bridge-*|yes:*:builder-*|yes:*:tester-*|yes:*:deploy-agent) ;;
+        *) absent "$label" && ! exists "$expected" && [ "$setting" = default ] || exit 1 ;;
+    esac
 done
-guard=$daemons/$own.deploy-agent.plist
-setting=$(override "$own.deploy-agent")
-[ "$setting" = default ] || exit 1
-if exists "$guard"; then
-    [ "$owned" = yes ] || exit 1
-    matches guard "$guard" 644
-    inspect "$own.deploy-agent" "$guard"
-else
-    absent "$own.deploy-agent" || exit 1
+if [ "$prepared" = no ]; then
+    if exists "$units" || exists "$grant"; then exit 1; fi
 fi
 
-step='protected unit state'
-for unit in $services deploy; do
-    dir=$units/$unit
-    if exists "$dir"; then
-        protected "$dir"
-        protected "$dir/private"
-        protected "$dir/bin"
-        file "$dir/hgl-ai-deploy" 755
-        program "$unit"
-        file "$dir/bin/$unit" 755
-        [ "$(sum "$dir/bin/$unit")" = "$hash" ] || exit 1
-        matches "$unit/profile" "$dir/profile" 644
-        if [ "$unit" != deploy ]; then
-            file "$dir/private/slot" 600
-            [ "$(cat "$dir/private/slot")" = a ] || exit 1
-            for part in labels service-user a.plist b.plist; do matches "$unit/$part" "$dir/$part" 644; done
-        fi
-    fi
-done
-if [ "$mode" = --back ]; then
-    step='backout of this bootstrap after external drain'
-    [ "$owned" = yes ] || exit 1
-    for item in deploy-agent $services; do
-        case "$item" in
-            deploy-agent) label=$own.deploy-agent boot=$guard ;;
-            *) label=$own.$item-a boot=$daemons/$label.pair.plist ;;
-        esac
-        if exists "$boot"; then
-            inspect "$label" "$boot"
-            if [ "$loaded" = yes ]; then launchctl bootout "system/$label" || :; fi
-            absent "$label" || exit 1
-            rm "$boot"
-        fi
-    done
-    if exists "$grant"; then rm "$grant"; fi
-    echo 'DONE: initial boot jobs and grant removed. Roles, work and journals retained. Routing unchanged.'
-    exit 0
-fi
 step='v2 placement and builder jobs'
 set +f
 for path in "$daemons"/*.builder.plist "$daemons"/*.builder-next.plist; do
@@ -247,17 +190,66 @@ for path in "$daemons"/*.builder.plist "$daemons"/*.builder-next.plist; do
     fi
 done
 set -f
-if [ "$config" = /dev/null ]; then
-    for label in "$v2" "$v2-next"; do
-        absent "$label" || exit 1
-        if exists "$daemons/$label.plist"; then
-            setting=$(override "$label")
-            [ "$setting" = disabled ] || exit 1
-        fi
-    done
-    echo 'Requires external v2 retirement and settlement. Local builder jobs absent.'
-else
+oldplist=$daemons/$v2.plist
+journal=$parent/v2.saved
+# Retire only a single known legacy builder. Never infer retirement from
+# an absent job, a launchd override, or the state of its bridge.
+old_job() {
+    oldpid=
+    if info=$(launchctl print "system/$v2"); then
+        oldpid=$(printf '%s\n' "$info" | awk -v p="$oldplist" -v u="$olduser" -v x="$oldexe" '
+            $NF=="{" {depth++; next}
+            $1=="}" {depth--; next}
+            depth!=1 || $2!="=" {next}
+            seen[$1]++ {next}
+            $1=="path" && $3==p {path=1}
+            $1=="program" && $3==x {exe=1}
+            $1=="username" && $3==u {user=1}
+            $1=="pid" && $3 ~ /^[1-9][0-9]*$/ {pid=$3}
+            END {if (!(path && exe && user && pid)) exit 1; print pid}')
+    else
+        case "$?" in 3|113|125) ;; *) exit 1 ;; esac
+    fi
+}
+if [ -n "$lane" ]; then
+    [ ! -L "$oldplist" ] && [ -f "$oldplist" ] || exit 1
+    bits=$(stat -f %Lp "$oldplist")
+    case "$bits" in 600|644) file "$oldplist" "$bits" ;; *) exit 1 ;; esac
+    [ "$(sum "$oldplist")" = "$oldsha" ] &&
+        [ "$(plutil -extract Label raw -o - "$oldplist")" = "$v2" ] &&
+        [ "$(plutil -extract UserName raw -o - "$oldplist")" = "$olduser" ] &&
+        [ "$(id -u "$olduser")" = "$olduid" ] &&
+        [ "$(id -un "$olduid")" = "$olduser" ] || exit 1
+    oldexe=$(plutil -extract ProgramArguments.0 raw -o - "$oldplist")
+    case "$oldexe" in /*) ;; *) exit 1 ;; esac
+    absent "$v2-next" && ! exists "$daemons/$v2-next.plist" || exit 1
+    old_job
+    state=$(override "$v2")
+    if exists "$journal"; then
+        file "$journal" 600
+        [ "$(cat "$journal")" = "$oldsha" ] || exit 1
+        case "$state" in enabled|disabled) ;; *) exit 1 ;; esac
+    else
+        [ "$state" = enabled ] && [ -n "$oldpid" ] || exit 1
+    fi
+elif [ "$mode" != --back ]; then
     [ -f "$config" ] && [ ! -L "$config" ] || exit 1
+fi
+if [ "$mode" = --back ]; then
+    step='withdraw the fresh pairs after drain'
+    if [ "$prepared" = yes ]; then pairs back; fi
+    if [ -n "$lane" ] && exists "$journal"; then
+        step='restore original builder'
+        launchctl enable "system/$v2"
+        old_job
+        if [ -z "$oldpid" ]; then launchctl bootstrap system "$oldplist" || :; fi
+        old_job
+        overrides=$(launchctl print-disabled system)
+        [ -n "$oldpid" ] && [ "$(override "$v2")" = enabled ] || exit 1
+        rm "$journal"
+    fi
+    echo 'DONE: initial boot jobs and grant removed. Original builder preserved. Routing unchanged.'
+    exit 0
 fi
 step='free space, limits and SDK'
 space=$(df -Pk "$library")
@@ -279,23 +271,21 @@ dev=$(xcode-select -p)
 [ -d "$dev/SDKs/MacOSX.sdk" ] || [ -d "$dev/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" ] || exit 1
 step='reviewed kit and definitions'
 @CHECKS@
-if exists "$parent/install"; then cmp -s install "$parent/install" || exit 1; fi
-for unit in $services deploy; do
-    if exists "$units/$unit"; then
-        cmp -s helper "$units/$unit/hgl-ai-deploy" || exit 1
-        if [ "$unit" = deploy ]; then
-            file "$units/deploy/hgl-ai-reboot" 755
-            cmp -s reboot "$units/deploy/hgl-ai-reboot" || exit 1
-        fi
+for program in install helper reboot; do
+    if exists "$parent/$program"; then
+        file "$parent/$program" 755
+        cmp -s "$program" "$parent/$program" || exit 1
     fi
 done
-text rules | visudo -cf - >/dev/null
-for unit in $services; do
-    for slot in a b; do text "$unit/$slot.plist" | plutil -lint - >/dev/null; done
-done
-text guard | plutil -lint - >/dev/null
+pairs definitions
+if [ "$prepared" = yes ]; then pairs check; fi
 step='fixed shares'
 ./install install mac-budget build.toml @BUDGET@ < "$config"
+if [ -n "$lane" ] && [ -n "$oldpid" ]; then
+    step='v2 retirement and settlement'
+    file retired.json 600
+    ./install install mac-retired "$lane" "$oldpid" < retired.json
+fi
 if [ "$mode" = --check ]; then
     echo 'DONE: read-only root checks. Role tools, stage and service health require apply.'
     exit 0
@@ -309,13 +299,30 @@ if [ "$owned" = no ]; then
     mv "$new" "$parent"
     owned=yes
 fi
-if ! exists "$units"; then mkdir -m 755 "$units"; fi
-if ! exists "$parent/install"; then
-    cp install "$parent/.installer"
-    chmod 755 "$parent/.installer"
-    mv "$parent/.installer" "$parent/install"
+if [ -n "$lane" ]; then
+    step='stop retired v2 builder'
+    if ! exists "$journal"; then
+        new=$(mktemp "$parent/.v2.XXXXXXXX")
+        echo "$oldsha" > "$new"
+        mv "$new" "$journal"
+    fi
+    previous=$oldpid
+    old_job
+    [ "$previous" = "$oldpid" ] || exit 1
+    if [ "$state" = enabled ]; then launchctl disable "system/$v2"; fi
+    overrides=$(launchctl print-disabled system)
+    [ "$(override "$v2")" = disabled ] || exit 1
+    if [ -n "$oldpid" ]; then launchctl bootout "system/$v2" || :; fi
+    absent "$v2" || exit 1
 fi
-cmp -s install "$parent/install" || exit 1
+for program in install helper reboot; do
+    if ! exists "$parent/$program"; then
+        new=$(mktemp "$parent/.program.XXXXXXXX")
+        cp "$program" "$new"
+        chmod 755 "$new"
+        mv "$new" "$parent/$program"
+    fi
+done
 as_role() (
     uid=$1 home=$parent/$2
     shift 2
@@ -381,76 +388,6 @@ case " $services " in
             for tool in codex codex-code-mode-host codex-exec-server; do command -v "$tool" >/dev/null; done
         ' ;;
 esac
-step='protected pairs and journals'
-for unit in $services deploy; do
-    dir=$units/$unit
-    program "$unit"
-    if ! exists "$dir"; then
-        new=$(mktemp -d "$units/.new.XXXXXXXX")
-        mkdir "$new/bin" "$new/stage" "$new/private" "$new/private/a" "$new/private/a/new"
-        chmod 755 "$new" "$new/bin"
-        cp helper "$new/hgl-ai-deploy"
-        case "$unit" in
-            builder|tester) as_role @BUILD_UID@ build /bin/cat "services/bin/$unit" > "$new/bin/$unit" ;;
-            *) as_role @DEPLOY_UID@ deploy /bin/cat "services/bin/$unit" > "$new/bin/$unit" ;;
-        esac
-        [ "$(sum "$new/bin/$unit")" = "$hash" ] || exit 1
-        cp "$new/bin/$unit" "$new/private/a/new/$unit"
-        chmod 755 "$new/hgl-ai-deploy" "$new/bin/$unit" "$new/private/a/new/$unit"
-        if [ "$unit" = deploy ]; then
-            parts=profile
-            cp reboot "$new/hgl-ai-reboot"
-            chmod 755 "$new/hgl-ai-reboot"
-        else
-            parts='profile labels service-user a.plist b.plist'
-            echo a > "$new/private/slot"
-        fi
-        for part in $parts; do
-            text "$unit/$part" > "$new/$part"
-            chmod 644 "$new/$part"
-        done
-        text "$unit/digests" > "$new/private/a/new/digests"
-        echo "bootstrap $release over none" > "$new/private/a/journal"
-        echo complete > "$new/private/a/phase"
-        ln -s a "$new/private/live"
-        chown @DEPLOY_UID@ "$new/stage"
-        sync
-        mv "$new" "$dir"
-    fi
-    cmp -s helper "$dir/hgl-ai-deploy" || exit 1
-    if [ "$unit" = deploy ]; then
-        file "$dir/hgl-ai-reboot" 755
-        cmp -s reboot "$dir/hgl-ai-reboot" || exit 1
-    fi
-    said=$("$dir/hgl-ai-deploy" status)
-    case "$said" in 'installed '*) ;; *) exit 1 ;; esac
-done
-
-publish() (
-    if exists "$2"; then matches "$1" "$2" "$3"; exit 0; fi
-    new=$(mktemp "${2%/*}/.v3.XXXXXXXX")
-    text "$1" > "$new"
-    chmod "$3" "$new"
-    mv "$new" "$2"
-)
-start() (
-    publish "$1" "$2" 644
-    inspect "$3" "$2"
-    if [ "$loaded" = no ]; then
-        launchctl bootstrap system "$2" || :
-    elif [ -z "$pid" ]; then
-        launchctl kickstart "system/$3" || :
-    fi
-    inspect "$3" "$2"
-    [ -n "$pid" ] || exit 1
-    "$units/$4/hgl-ai-deploy" verify >/dev/null
-)
-step='fixed helper grant'
-publish rules "$grant" 440
-for unit in $services; do
-    step="start and verify $unit"
-    start "$unit/a.plist" "$daemons/$own.$unit-a.pair.plist" "$own.$unit-a" "$unit"
-done
-step='deploy guard'
-start guard "$guard" "$own.deploy-agent" deploy
+step='install and verify service pairs and deploy guard'
+pairs
 echo 'DONE: initial pairs and deploy guard installed. Check hub health and effective shares before routing.'

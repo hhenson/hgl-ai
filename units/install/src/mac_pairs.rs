@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 const BRIDGE: &str = "bridge";
 /// What can be a pair on a Mac, in the order in which root moves them.
 const SERVICES: [&str; 3] = [BRIDGE, "builder", "tester"];
-const OWN: &str = "org.hgl-ai.v3";
+pub(crate) const OWN: &str = "org.hgl-ai.v3";
 
 /// A turn, a build or a test run that is under way may end.
 fn work_seconds() -> u32 {
@@ -114,7 +114,7 @@ impl Facts {
 }
 
 /// A path that means the same to the shell, launchd, sudo and the helper.
-fn plain(path: &str) -> Result<&str> {
+pub(crate) fn plain(path: &str) -> Result<&str> {
     let part = |part: &str| {
         !matches!(part, "" | "." | "..")
             && part
@@ -309,6 +309,70 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
         }),
         programs,
     })
+}
+
+/// The same definitions, grants, checks and handover as a migration, but
+/// neither direction runs an intermediate bootstrap job on a new Mac.
+pub(crate) fn fresh(
+    parent: &str,
+    roles: [(&str, u32); 2],
+    agent: &toml::Table,
+    releases: &BTreeMap<String, String>,
+    programs: BTreeMap<String, String>,
+    helpers: (&str, &str),
+    exit: u32,
+) -> Result<String> {
+    let login = |(user, uid): (&str, u32), role: &str| Login {
+        user: user.to_owned(),
+        uid,
+        home: format!("{parent}/{role}"),
+    };
+    let seat = login(roles[0], "deploy");
+    seat.check()?;
+    let units = format!("{parent}/units");
+    calls_reboot(agent, &units)?;
+    let (lock, services) = agent_lock(agent, &seat.home, &units)?;
+    let policy = |name: &str, hash: &str| Policy {
+        path: Path::new(parent).join(name),
+        sha256: hash.to_owned(),
+    };
+    let plan = Plan {
+        git_dir: "/usr/bin".into(),
+        bridge: releases.get(BRIDGE).cloned(),
+        builder: releases.get("builder").cloned(),
+        tester: releases.get("tester").cloned(),
+        deploy: releases
+            .get(DEPLOY)
+            .context("missing deploy release")?
+            .clone(),
+        bridge_exit_seconds: exit,
+        builder_exit_seconds: exit,
+        tester_exit_seconds: exit,
+        manager_seconds: manager_seconds(),
+        verify_seconds: verify_seconds(),
+        agent_exit_seconds: agent_exit_seconds(),
+        build: None,
+        helper: policy("helper", helpers.0),
+        reboot: policy("reboot", helpers.1),
+    };
+    ensure!(
+        plan.services()
+            .iter()
+            .map(|(name, _)| *name)
+            .eq(services.iter().map(String::as_str)),
+        "unexpected agent service set"
+    );
+    plan.render_for(
+        &Facts {
+            seat,
+            build: Some(login(roles[1], "build")),
+            units,
+            lock,
+            settings: digest(toml::to_string(agent)?.as_bytes()),
+            programs,
+        },
+        true,
+    )
 }
 
 /// One definition for launchd. All values are plain words, so none needs an escape.
@@ -510,6 +574,10 @@ impl Plan {
     }
 
     fn render(&self, facts: &Facts) -> Result<String> {
+        self.render_for(facts, false)
+    }
+
+    fn render_for(&self, facts: &Facts, fresh: bool) -> Result<String> {
         self.check(facts)?;
         let helper = text(&self.helper.path)?;
         let reboot = text(&self.reboot.path)?;
@@ -590,6 +658,7 @@ impl Plan {
         };
         let build = facts.build.as_ref().unwrap_or(&none);
         Ok(include_str!("mac-pairs.sh")
+            .replace("@FRESH@", if fresh { "yes" } else { "no" })
             .replace("@SERVICES@", &services.join(" "))
             .replace("@USER@", &seat.user)
             .replace("@UID@", &seat.uid.to_string())

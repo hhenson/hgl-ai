@@ -5,7 +5,6 @@ use super::*;
 use crate::{
     hub,
     mac_pairs::{self, OWN, plain},
-    pair,
 };
 use std::fmt::Write as _;
 
@@ -21,12 +20,22 @@ pub(crate) struct Plan {
     v3_jobs: u32,
     v2_label: String,
     v2_config: Option<String>,
+    retire: Option<Retire>,
     min_free_kib: u64,
     min_files: u32,
     min_processes: u32,
     exit_seconds: u32,
     release: BTreeMap<String, String>,
     sha256: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retire {
+    lane: String,
+    user: String,
+    uid: u32,
+    plist_sha256: String,
 }
 
 pub(crate) fn build_check() -> Result<()> {
@@ -71,9 +80,7 @@ impl Plan {
             Path::new(parent).parent() == Some(Path::new("/Library")) && parent.contains("v3"),
             "use a dedicated v3 parent in Library"
         );
-        let units = format!("{parent}/units");
         let home = format!("{parent}/deploy");
-        let worker = format!("{parent}/build");
         ensure!(
             build.user != deploy.user && self.build_uid != self.deploy_uid,
             "distinct roles required"
@@ -106,6 +113,32 @@ impl Plan {
                 && !self.v2_label.starts_with(OWN),
             "v2 builder label required"
         );
+        let retirement = match (&self.retire, self.bridge) {
+            (Some(old), false) => {
+                ensure!(
+                    self.v2_gib == 0 && self.v3_jobs == 8 && self.headroom_gib >= 80,
+                    "worker-only plan needs zero v2 share, eight default jobs and at least 80 GiB headroom"
+                );
+                ensure!(
+                    word(&old.lane)
+                        && word(&old.user)
+                        && old.uid > 0
+                        && ![self.build_uid, self.deploy_uid].contains(&old.uid)
+                        && old.user != deploy.user
+                        && old.user != build.user,
+                    "invalid previous builder identity"
+                );
+                format!(
+                    "lane={} olduser={} olduid={} oldsha={}",
+                    old.lane,
+                    old.user,
+                    old.uid,
+                    sha(&old.plist_sha256)?
+                )
+            }
+            (None, true) if self.v2_gib > 0 => "lane=".to_string(),
+            _ => anyhow::bail!("worker-only hosts require a retirement record, seat hosts keep v2"),
+        };
         let config = match (self.v2_gib, &self.v2_config) {
             (0, None) => "/dev/null",
             (1.., Some(path)) if self.bridge && path != "/dev/null" => plain(path)?,
@@ -182,9 +215,17 @@ impl Plan {
             !agent.settings.contains_key("signer"),
             "deploy agent cannot sign"
         );
-        let table = toml::Table::from_iter([("deploy".into(), agent.settings.clone().into())]);
-        let lock = mac_pairs::layout(&table, &home, &units, &names)?;
-        mac_pairs::calls_reboot(&table, &units)?;
+        let mut settings = agent.settings.clone();
+        let credential = Path::new(&home)
+            .join("credentials")
+            .join(format!("{}.cred", hub::agent_on(&deploy.host)));
+        launch::deploy_settings(&mut settings, Path::new(&home), deploy, &credential)?;
+        let table = toml::Table::from_iter([("deploy".into(), settings.into())]);
+        if !self.bridge {
+            for unit in ["builder", "tester"] {
+                mac_budget::daytime(unit, &program(unit)?.settings)?;
+            }
+        }
         let (_, scratch) = mac::scratch_settings(&program("tester")?.settings)?;
         ensure!(scratch == 0, "worker pairs require disk scratch");
         let mut sums = self.sha256.clone();
@@ -197,94 +238,28 @@ impl Plan {
             writeln!(checks, "input {file} {}", sha(&value)?)?;
         }
         writeln!(checks, "input build.toml {b}\ninput deploy.toml {d}")?;
-        let mut files = String::new();
-        let mut keep = |name: &str, text: &str| -> Result<()> {
-            ensure!(!text.contains('\''), "invalid text");
-            writeln!(files, "    {name}) printf %s '{text}' ;;")?;
-            Ok(())
-        };
-        keep("rules", &mac_pairs::rules(self.deploy_uid, &units, &names))?;
-        let mut programs = String::new();
-        for &name in &names {
-            let release = self
-                .release
-                .get(name)
-                .filter(|s| pair::is_release(s))
-                .with_context(|| format!("invalid release for {name}"))?;
-            let service = name != hub::DEPLOY;
-            let dir = format!("{units}/{name}");
-            let binary = format!("{dir}/bin/{name}");
-            let hash = sha(&program(name)?.sha256)?;
-            writeln!(programs, "    {name}) release={release} hash={hash} ;;")?;
-            let mut profile = format!(
-                "deploy_user {}\nbinary {binary}\nstage {dir}/stage\n",
-                deploy.user
-            );
-            if service {
-                profile.push_str("manager launchd-pair\nhands_over yes\n");
-            }
-            keep(&format!("{name}/profile"), &profile)?;
-            keep(
-                &format!("{name}/digests"),
-                &format!(
-                    "{}  {dir}/profile\n{hash}  {binary}\n",
-                    digest(profile.as_bytes())
-                ),
-            )?;
-            if !service {
-                let exe = format!("{dir}/hgl-ai-deploy");
-                let marker = format!("{lock}.rolling");
-                let file = format!("{home}/services/deploy.toml");
-                let path = service_path(Path::new(&home));
-                let env = [("HGL_AI_HOST_FILE", file.as_str()), ("PATH", &path)];
-                keep(
-                    "guard",
-                    &mac_pairs::plist(
-                        &deploy.user,
-                        &home,
-                        &format!("{OWN}.deploy-agent"),
-                        &[&exe, "guard", &marker],
-                        &env,
-                        300,
-                    ),
-                )?;
-                continue;
-            }
-            let bridge = name == "bridge";
-            let (user, uid, base) = if bridge {
-                (&deploy.user, self.deploy_uid, &home)
-            } else {
-                (&build.user, self.build_uid, &worker)
-            };
-            keep(&format!("{name}/service-user"), &format!("{user} {uid}\n"))?;
-            keep(
-                &format!("{name}/labels"),
-                &format!("{OWN}.{name}-a {OWN}.{name}-b\n"),
-            )?;
-            let mut args = vec![binary.as_str()];
-            args.extend(pair::arguments(name).split_ascii_whitespace());
-            let (config, path) = if bridge {
-                (format!("{home}/host.toml"), service_path(Path::new(base)))
-            } else {
-                (
-                    format!("{worker}/services/{name}.toml"),
-                    mac::service_path(Path::new(base)),
-                )
-            };
-            let cap = format!("{worker}/.local/bin/v3/bin/cap");
-            let cargo = format!("{worker}/cargo");
-            let mut env = vec![("HGL_AI_HOST_FILE", config.as_str()), ("PATH", &path)];
-            if !bridge {
-                env.extend([("HGL_AI_CAP", cap.as_str()), ("CARGO_HOME", cargo.as_str())]);
-            }
-            for slot in ["a", "b"] {
-                let label = format!("{OWN}.{name}-{slot}");
-                keep(
-                    &format!("{name}/{slot}.plist"),
-                    &mac_pairs::plist(user, base, &label, &args, &env, self.exit_seconds),
-                )?;
-            }
+        let mut programs = BTreeMap::new();
+        for name in &names {
+            ensure!(self.release.contains_key(*name), "missing {name} release");
+            programs.insert(name.to_string(), sha(&program(name)?.sha256)?.to_owned());
         }
+        let pairs = mac_pairs::fresh(
+            parent,
+            [
+                (&deploy.user, self.deploy_uid),
+                (&build.user, self.build_uid),
+            ],
+            &table,
+            &self.release,
+            programs,
+            (&self.sha256["helper"], &self.sha256["reboot"]),
+            self.exit_seconds,
+        )?;
+        let plan = if self.bridge {
+            "Keep the v2 builder and bridge serving. Check the private v2 builder share."
+        } else {
+            "Require v2 routing retired and settled. Disable and unload only the pinned v2 builder. Keep its plist, account and files. No AI login or bridge. Builder and tester each get one place, 24 GiB and four default jobs."
+        };
         Ok(include_str!("mac-fresh.sh")
             .replace("@PARENT@", parent)
             .replace("@MACHINE@", &build.machine)
@@ -303,7 +278,82 @@ impl Plan {
             )
             .replace("@SERVICES@", &services.join(" "))
             .replace("@CHECKS@", &checks)
-            .replace("@PROGRAMS@", &programs)
-            .replace("@FILES@", &files))
+            .replace("@RETIRE@", &retirement)
+            .replace("@PLAN@", plan)
+            .replace("@PAIRS@", &pairs))
+    }
+}
+
+pub(crate) fn retired(
+    lane: &str,
+    pid: &str,
+    text: &str,
+    now: hgl_ai_kit::clock::Time,
+) -> Result<()> {
+    use hgl_ai_kit::clock::parse_stamp;
+    let record: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| anyhow::anyhow!("invalid retirement report"))?;
+    let b = &record["builder"];
+    let pid: u32 = pid.parse().context("expected launchd PID")?;
+    ensure!(
+        pid != 0
+            && b["label"] == lane
+            && b["pid"] == pid
+            && b["state"] == "retired"
+            && b["busy"] == 0
+            && b["waiting"].is_null()
+            && b["outgoing"].is_null()
+            && b["reachable"] == true
+            && b["proxy"].is_null()
+            && b["restart_window"].is_null()
+            && (b.get("takeover_pending").is_none() || b["takeover_pending"] == false),
+        "no settled retirement of this builder PID"
+    );
+    let at = record["retired_at"]
+        .as_str()
+        .and_then(parse_stamp)
+        .context("missing retirement time")?;
+    let seen = b["updated_at"]
+        .as_str()
+        .and_then(parse_stamp)
+        .context("missing heartbeat time")?;
+    ensure!(
+        at < seen && seen <= now && (now - seen).num_seconds() < 120,
+        "need a fresh heartbeat after retirement"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_kit::{Clock, ScriptedClock};
+    #[test]
+    fn retirement_needs_the_same_idle_pid_after_the_routing_change() {
+        let value = serde_json::json!({"retired_at":"20261217T235950Z","builder":{
+            "label":"old","pid":85,"busy":0,"reachable":true,"state":"retired",
+            "updated_at":"20261217T235958Z"
+        }});
+        let now = ScriptedClock::at_epoch().now();
+        let check = |v: &serde_json::Value| retired("old", "85", &v.to_string(), now);
+        check(&value).unwrap();
+        for (field, bad) in [
+            ("pid", serde_json::json!(86)),
+            ("label", "elsewhere".into()),
+            ("state", "active".into()),
+            ("busy", 1.into()),
+            ("waiting", serde_json::json!({"jobs":1})),
+            ("outgoing", serde_json::json!({"jobs":0})),
+            ("updated_at", "20261217T235950Z".into()),
+            ("updated_at", "20261218T000100Z".into()),
+        ] {
+            let mut row = value.clone();
+            row["builder"][field] = bad;
+            assert!(check(&row).is_err(), "{field}");
+        }
+        let mut stale = value;
+        stale["retired_at"] = "20261217T220000Z".into();
+        stale["builder"]["updated_at"] = "20261217T235800Z".into();
+        assert!(check(&stale).is_err());
     }
 }

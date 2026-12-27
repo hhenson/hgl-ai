@@ -61,6 +61,27 @@ fn setting<'a>(table: &'a toml::Table, key: &str) -> Result<&'a str> {
 
 // A pinned profile cannot be completed later. Without these deploy either
 // does not load or rejects every order.
+pub(super) fn deploy_settings(
+    table: &mut toml::Table,
+    base: &Path,
+    s: &Stage,
+    credential: &Path,
+) -> Result<()> {
+    for (key, value) in [
+        ("host", s.host.clone()),
+        ("contracts", base.join("contracts").display().to_string()),
+        ("hub", s.endpoint.clone()),
+        ("credential", credential.display().to_string()),
+        ("manifests", base.join(MANIFESTS).display().to_string()),
+    ] {
+        ensure!(
+            table.insert(key.into(), value.into()).is_none(),
+            "reserved service setting {key}"
+        );
+    }
+    Ok(())
+}
+
 fn check_deploy(settings: &toml::Table) -> Result<()> {
     setting(settings, "repo")?;
     // Deploy's own HostKeys: unknown fields refuse to load.
@@ -635,17 +656,7 @@ esac
                 }
             }
             "deploy" => {
-                set("host", s.host.clone().into())?;
-                set(
-                    "contracts",
-                    host.base.join("contracts").display().to_string().into(),
-                )?;
-                set("hub", s.endpoint.clone().into())?;
-                set("credential", credential.display().to_string().into())?;
-                set(
-                    "manifests",
-                    host.base.join(MANIFESTS).display().to_string().into(),
-                )?;
+                deploy_settings(&mut table, &host.base, s, &credential)?;
                 if agent {
                     ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
                     self.check_agent(host, settings, &p.settings)?;

@@ -53,6 +53,21 @@ impl Resources {
     }
 }
 
+/// A daytime worker has one place and explicit per-step defaults. A recipe
+/// may still supply its own job count. There is no host CPU reservation.
+pub(super) fn daytime(name: &str, settings: &toml::Table) -> Result<()> {
+    let r = Resources::read(name, settings, u64::MAX)?;
+    ensure!(
+        r.concurrency == 1
+            && r.slots() == 1
+            && r.step_pool_gib == 24
+            && r.step_jobs == 4
+            && r.jobs_by_step.is_empty(),
+        "{name} must have one place, 24 GiB and four default jobs without named overrides"
+    );
+    Ok(())
+}
+
 fn v2(text: &str, share: u32, ram: u64) -> Result<String> {
     if share == 0 {
         ensure!(

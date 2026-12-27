@@ -10,6 +10,7 @@ umask 077
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 cd /
 mode=${1:-go}
+fresh=@FRESH@
 services='@SERVICES@'
 user=@USER@
 uid=@UID@
@@ -542,7 +543,9 @@ back() {
         echo 'DONE: nothing is there to take back'
         return 0
     fi
-    for unit in $services deploy; do protected_file "$daemons/$own.$unit.plist" 600; done
+    if [ "$fresh" = no ]; then
+        for unit in $services deploy; do protected_file "$daemons/$own.$unit.plist" 600; done
+    fi
     see deploy-agent
     if ! (quiet); then
         # An earlier run can have ended the agent in the middle of a roll.
@@ -566,11 +569,16 @@ back() {
             unload "$unit-b"
             drop "$daemons/$own.$unit-a.pair.plist" 644
         fi
+        [ "$fresh" = no ] || continue
         who "$unit"
         as_role /bin/sh -c 'umask 077; : > "$1"' sh "$role_home/queue-$unit/ready"
         begin "$unit" "$daemons/$own.$unit.plist"
         echo "$unit runs what is staged, from the job of the bootstrap"
     done
+    if [ "$fresh" = yes ]; then
+        echo 'Initial pairs and grant withdrawn. Work and journals retained.'
+        return 0
+    fi
     launchctl enable "system/$own.deploy"
     see deploy
     if [ "$state" = absent ]; then
@@ -585,6 +593,16 @@ back() {
     echo "DONE: deploy rolls nothing here. Its journals and programs are in $units.back-$n"
 }
 
+# On a fresh host the roles do not exist at preflight. Validate the
+# rendered grant and every definition before the first host change.
+if [ "$fresh" = yes ] && [ "$mode" = definitions ]; then
+    text rules | visudo -cf - >/dev/null
+    for unit in $services; do
+        for slot in a b; do text "$unit/$slot.plist" | plutil -lint - >/dev/null; done
+    done
+    text guard | plutil -lint - >/dev/null
+    exit 0
+fi
 me=$(id -u)
 case "$#:$mode" in
     0:go|1:back) [ "$me" = 0 ] || fail 'root runs this' ;;
@@ -597,8 +615,10 @@ if [ "$mode" = check ]; then
     exit 0
 fi
 # The lock of the bootstrap.
-exec 9<"$daemons"
-lockf -t 0 9 || fail 'another installation is under way'
+if [ "$fresh" = no ]; then
+    exec 9<"$daemons"
+    lockf -t 0 9 || fail 'another installation is under way'
+fi
 hold_stages
 before
 trap 'rm -rf "$tmp"' EXIT
@@ -631,11 +651,11 @@ itself
 see deploy-agent
 
 # Nothing rolls meanwhile.
-retire deploy
+if [ "$fresh" = no ]; then retire deploy; fi
 for unit in $services; do
     slots "$unit"
     alone "$unit"
-    retire "$unit"
+    if [ "$fresh" = no ]; then retire "$unit"; fi
     alone "$unit"
     keep "$unit/$slot.plist" "$boot" 644
     begin "$unit-$slot" "$boot"
@@ -644,4 +664,4 @@ done
 keep guard "$guard" 644
 begin deploy-agent "$guard"
 proved deploy
-echo "DONE: deploy rolls $services and itself. The jobs of the bootstrap stay disabled"
+if [ "$fresh" = no ]; then echo "DONE: deploy rolls $services and itself. The jobs of the bootstrap stay disabled"; fi

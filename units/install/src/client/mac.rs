@@ -798,32 +798,12 @@ fn job(sys: &dyn System, host: &Host, user: &str, name: &str) -> Job {
     let Some(parent) = host.home.parent() else {
         return Job::Unknown;
     };
-    inspect(
-        sys,
-        user,
-        name,
-        &parent.join(format!("launch-{name}")),
-        false,
-    )
-}
-
-fn inspect(sys: &dyn System, user: &str, name: &str, program: &Path, paired: bool) -> Job {
     let cmd = Cmd::new("/bin/launchctl")
         .args(["print", &format!("system/org.hgl-ai.v3.{name}")])
         .bounded_output(1 << 20);
     match sys.run(&cmd) {
         Ok(o) if o.ok() && !o.stdout_invalid => {
-            let state = printed(&o.stdout, program, user);
-            if paired
-                && state == Job::Active
-                && (field(&o.stdout, "state") != Some("running")
-                    || !field(&o.stdout, "pid")
-                        .and_then(|p| p.parse::<u32>().ok())
-                        .is_some_and(|n| n > 0))
-            {
-                return Job::Unknown;
-            }
-            state
+            printed(&o.stdout, &parent.join(format!("launch-{name}")), user)
         }
         Ok(o) if matches!(o.code, Some(3 | 113 | 125)) => Job::Unregistered,
         _ => Job::Unknown,
@@ -844,7 +824,7 @@ pub(crate) fn units(home: &Path) -> Result<PathBuf> {
 }
 
 /// Whether root's step has moved `app` there.
-pub(crate) fn handed_over(host: &Host, app: &str) -> Result<bool> {
+pub(super) fn handed_over(host: &Host, app: &str) -> Result<bool> {
     match units(&host.home)?.join(app).symlink_metadata() {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -880,37 +860,6 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
         let (job, asked, state) = local(sys, host, &s.user, app);
         let name = format!("{app} service");
         let staged = s.program.contains_key(app);
-        if handed_over(host, app).unwrap_or(true) {
-            let slots = units(&host.home).map(|root| {
-                let binary = root.join(app).join("bin").join(app);
-                ["a", "b"]
-                    .map(|slot| inspect(sys, &s.user, &format!("{app}-{slot}"), &binary, true))
-            });
-            match (job, asked, staged, slots) {
-                (
-                    Job::Unregistered,
-                    Some(false),
-                    true,
-                    Ok([Job::Active, Job::Unregistered] | [Job::Unregistered, Job::Active]),
-                ) => {
-                    out.push(Check::ok(name, "one pair slot running"));
-                    out.extend(health(sys, host, app));
-                }
-                (Job::Unregistered, Some(false), true, Ok([Job::Active, Job::Active])) => {
-                    out.push(Check::warn(
-                        name,
-                        "both pair slots running",
-                        "check the handover with deploy",
-                    ));
-                }
-                _ => out.push(Check::fail(
-                    name,
-                    "cannot verify the worker pair",
-                    "check both launchd slots and the helper journal",
-                )),
-            }
-            continue;
-        }
         out.push(match (state, staged) {
             (Local::Stopped, _) if job == Job::Unregistered => Check::fail(
                 name,
@@ -956,11 +905,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
 pub(super) fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
     let group = if app == "tester" { "test" } else { app };
     let run = || -> Result<Vec<Check>> {
-        let exe = if host.role == Role::Build && handed_over(host, app)? {
-            units(&host.home)?.join(app).join("bin").join(app)
-        } else {
-            host.base.join("services/bin").join(app)
-        };
+        let exe = host.base.join("services/bin").join(app);
         let file = host.base.join("services").join(format!("{app}.toml"));
         let cmd = Cmd::new(exe.to_str().context("bad program path")?)
             .args([group, "health", "--json"])
@@ -1150,40 +1095,6 @@ mod tests {
                 r#"{"version":"7","checks":[{"level":"ok","name":"root"}]}"#,
             ))
         }
-    }
-
-    #[test]
-    fn doctor_checks_both_pair_slots_and_the_protected_worker() -> Result<()> {
-        let home = Home::new(BUILD_DIRS)?;
-        let host = home.open()?;
-        let pair = units(&host.home)?.join("tester");
-        fs::create_dir_all(&pair)?;
-        let mut settings = Settings::bootstrap("one", "_v3b", "nats://127.0.0.1:0");
-        settings.program.insert("tester".into(), "0".into());
-        let running = Output::success(format!(
-            "state = running\nprogram = {}/bin/tester\nusername = _v3b\npid = 33\n",
-            pair.display()
-        ));
-        let absent = Output::failure(113, "");
-        let check = |a, b| {
-            let sys = Mac([
-                ("builder", absent.clone()),
-                ("tester", absent.clone()),
-                ("tester-a", a),
-                ("tester-b", b),
-            ]
-            .into());
-            rows(&sys, &host, &settings)
-        };
-        let rows = check(absent.clone(), running.clone());
-        assert_eq!(rows[1].level, Level::Ok);
-        assert_eq!(rows[2].name, "tester");
-        assert_eq!(
-            check(running.clone(), running.clone())[1].level,
-            Level::Warn
-        );
-        assert_eq!(check(Output::failure(1, ""), running)[1].level, Level::Fail);
-        Ok(())
     }
 
     #[test]

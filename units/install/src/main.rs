@@ -722,6 +722,10 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "mac-budget", stage, headroom, share, jobs] => {
             return client::mac_budget::run(stage.as_ref(), headroom, share, jobs);
         }
+        ["install", "mac-retired", lane, pid] => {
+            use hgl_ai_kit::{Clock, UtcClock};
+            return client::mac_host::retired(lane, pid, &read_input()?, UtcClock.now());
+        }
         ["install", "mac-host"] => {
             let script = client::mac_host::script(input()?)?;
             report!("{}", script.trim_end());
