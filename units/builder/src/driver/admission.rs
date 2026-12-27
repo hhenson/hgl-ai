@@ -381,6 +381,49 @@ struct Place {
     /// An older builder writes none and reads past it.
     #[serde(default, skip_serializing_if = "Turn::is_asked")]
     turn: Turn,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<Order>,
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Order {
+    since: Duration,
+    deadline: Duration,
+    cutoff: Option<Duration>,
+    turn: Turn,
+}
+
+impl Place {
+    // The predecessor omits later fixed jobs and stops yielding at the
+    // deadline. Give it an immediately protected gate or a yielding ordinary
+    // request. Updated peers compare the original order in both classes.
+    fn for_handover(&mut self) {
+        self.order = Some(Order {
+            since: self.since,
+            deadline: self.deadline,
+            cutoff: self.cutoff,
+            turn: self.turn,
+        });
+        if self.turn == Turn::Gate {
+            self.since = Duration::ZERO;
+            self.deadline = Duration::ZERO;
+            self.cutoff = Some(Duration::ZERO);
+        } else if self.ask.jobs != 0 {
+            self.turn = Turn::Yields;
+            self.deadline = Duration::MAX;
+            self.cutoff = Some(Duration::MAX);
+        }
+    }
+
+    fn restore(mut self) -> Self {
+        if let Some(order) = self.order {
+            self.since = order.since;
+            self.deadline = order.deadline;
+            self.cutoff = order.cutoff;
+            self.turn = order.turn;
+        }
+        self
+    }
 }
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
@@ -499,6 +542,7 @@ impl Waiting {
             ),
             ask: self.ask.clone(),
             turn: self.turn,
+            order: None,
         }
     }
 
@@ -1929,6 +1973,15 @@ impl Client {
             } else {
                 place.ask.peer_minimum(&state.peaks)
             };
+            // A predecessor sees our gate at time zero and yields to it
+            // even with an older gate of its own. Keep the same tie-break here.
+            if path != own
+                && place.order.is_none()
+                && place.turn == Turn::Gate
+                && self.turn == Turn::Gate
+            {
+                continue;
+            }
             if place.turn == Turn::Gate && self.turn != Turn::Gate {
                 if !ask.small || place.ask.fits(minimum, view, free.bytes, &rules) {
                     return behind((path, minimum), bytes);
@@ -2336,7 +2389,17 @@ impl Ledger {
         // Without this file the deadlines alone count, so remove it first and write it
         // last: a write that stops part way never leaves old sizes in force.
         remove_if_present(asks(&self.path))?;
-        if let Some(protection) = state.protection(bound) {
+        if let Some(mut protection) = state.protection(bound) {
+            for p in &mut protection.places {
+                p.for_handover();
+            }
+            let first = &protection.places[0];
+            let head = (first.since, first.deadline);
+            if head != protection.head {
+                // A torn or missing size file must still protect the original deadline.
+                protection.earlier.push(protection.head);
+                protection.head = head;
+            }
             if protection.earlier.is_empty() {
                 std::fs::write(path, serde_json::to_vec(&protection.head)?)?;
                 remove_if_present(deadlines(&self.path))?;
@@ -2498,7 +2561,7 @@ impl Ledger {
                         });
                     match places {
                         Some(line) => {
-                            let line = line.into_iter().map(|p| (path.clone(), p));
+                            let line = line.into_iter().map(|p| (path.clone(), p.restore()));
                             peers.places.extend(line);
                         }
                         None => peers.blocked |= blocked,
@@ -3668,6 +3731,75 @@ mod tests {
             assert!(run(&ordinary).is_none());
             drop(grant);
             assert!(run(&ordinary).is_some());
+        }
+    }
+
+    #[test]
+    fn fixed_gates_win_in_both_directions_of_a_mixed_handover() {
+        // The predecessor considers only earlier peers for a fixed request.
+        // It moves a yielding peer past a gate until that peer's deadline,
+        // and stops at a cutoff or a fundable protected request.
+        fn predecessor_waits(path: &std::path::Path, gate: bool, since: u64, now: u64) -> bool {
+            let head: Deadline =
+                serde_json::from_slice(&std::fs::read(waiter(path)).unwrap()).unwrap();
+            let line: Vec<Place> =
+                serde_json::from_slice(&std::fs::read(asks(path)).unwrap()).unwrap();
+            assert_eq!((line[0].since, line[0].deadline), head);
+            let now = Duration::from_secs(now);
+            line.iter().any(|p| {
+                if p.since >= Duration::from_secs(since)
+                    || (gate && p.turn == Turn::Yields && now < p.deadline)
+                {
+                    return false;
+                }
+                now >= p.cutoff.unwrap() || (now >= p.deadline && p.ask.minimum <= 16 << 30)
+            })
+        }
+        for new_gate in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let free = Arc::new(Mutex::new(0));
+            let ([new, old], at) = sharing_pools(dir.path(), &free, (0, 0));
+            let turn = |gate| if gate { Turn::Gate } else { Turn::Asked };
+            let client = new.build().of(turn(new_gate)).client(|| {});
+            let work = step("jobs=1\nmemory_per_job_mib=1024");
+            let ask = || client.admit(0, "demo", &work, 1).unwrap();
+            let (ours, theirs) = if new_gate { (122, 1) } else { (1, 122) };
+            at(ours);
+            assert!(ask().is_none());
+            let path = &old.ledger.as_ref().unwrap().path;
+            let since = Duration::from_secs(theirs);
+            let deadline = since + Duration::from_secs(120);
+            let place = Place {
+                since,
+                deadline,
+                cutoff: Some(deadline + Duration::from_secs(120)),
+                turn: turn(!new_gate),
+                order: None,
+                ask: Ask {
+                    jobs: 1,
+                    ..Ask::from(16 << 30)
+                },
+            };
+            std::fs::write(
+                waiter(path),
+                serde_json::to_vec(&(since, deadline)).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(asks(path), serde_json::to_vec(&[place]).unwrap()).unwrap();
+            *free.lock().unwrap() = 16 << 30;
+            for now in [123, 1900] {
+                at(now);
+                let new_path = &new.ledger.as_ref().unwrap().path;
+                assert_eq!(
+                    predecessor_waits(new_path, !new_gate, theirs, now),
+                    new_gate
+                );
+                if new_gate {
+                    assert!(ask().is_some());
+                    break;
+                }
+                assert!(ask().is_none());
+            }
         }
     }
 
