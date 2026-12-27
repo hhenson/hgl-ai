@@ -33,6 +33,8 @@ pub const TAG: &str = "hgl-session.json";
 const IMPORT_TAG: &str = ".hgl-import-tag";
 /// The most of a tag file: matches `read_tag`'s reader limit.
 pub const MAX_TAG: u64 = super::auth::LIMIT;
+// One JSON field containing a hyphenated UUID.
+const MAX_STORED_TAG: u64 = MAX_TAG + b",\"import_token\":\"\"".len() as u64 + 36;
 /// The most of a bundle read: a session file is text.
 pub const MAX_BUNDLE: u64 = 256 << 20;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,8 +158,15 @@ struct StoredTag {
 }
 
 fn read_stored_tag(dir: &Path) -> Option<StoredTag> {
-    let bytes = super::auth::read(&dir.join(TAG)).ok()?;
+    let bytes = super::auth::read_with_limit(&dir.join(TAG), MAX_STORED_TAG).ok()?;
     let stored: StoredTag = serde_json::from_slice(&bytes).ok()?;
+    if bytes.len() as u64 > MAX_TAG {
+        let token = stored.import_token.as_deref()?;
+        if token.len() != 36 || uuid::Uuid::parse_str(token).is_err() {
+            return None;
+        }
+        encode_tag(&stored.tag).ok()?;
+    }
     let tag = &stored.tag;
     (id_ok(&tag.id) && !tag.name.contains(['\r', '\n'])).then_some(stored)
 }
@@ -166,7 +175,7 @@ pub fn read_tag(dir: &Path) -> Option<Tag> {
     read_stored_tag(dir).map(|stored| stored.tag)
 }
 
-fn encode_tag(tag: &impl Serialize) -> io::Result<Vec<u8>> {
+fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(tag)?;
     if bytes.len() as u64 > MAX_TAG {
         return Err(io::Error::new(
@@ -177,17 +186,22 @@ fn encode_tag(tag: &impl Serialize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn encode_stored_tag(tag: &Tag, import_token: Option<String>) -> io::Result<Vec<u8>> {
+    let plain = encode_tag(tag)?;
+    if import_token.is_none() {
+        return Ok(plain);
+    }
+    Ok(serde_json::to_vec(&StoredTag {
+        tag: tag.clone(),
+        import_token,
+    })?)
+}
+
 pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
     let import_token = read_stored_tag(dir)
         .filter(|stored| stored.tag.id == tag.id)
         .and_then(|stored| stored.import_token);
-    save(
-        &dir.join(TAG),
-        &encode_tag(&StoredTag {
-            tag: tag.clone(),
-            import_token,
-        })?,
-    )
+    save(&dir.join(TAG), &encode_stored_tag(tag, import_token)?)
 }
 
 /// Open a directory for traversal without following links; Linux `O_PATH` needs only search
@@ -655,10 +669,7 @@ fn begin_mark_update(
             })
             .map(|prior| prior.id);
         let token = uuid::Uuid::new_v4().to_string();
-        let encoded = encode_tag(&StoredTag {
-            tag: tag.clone(),
-            import_token: Some(token.clone()),
-        })?;
+        let encoded = encode_stored_tag(tag, Some(token.clone()))?;
         let guard = serde_json::to_vec(&(&tag.name, &tag.id, prior_id, token))?;
         private_dir(dir)?;
         save(staged_tag, &encoded)?;
@@ -2106,11 +2117,27 @@ mod tests {
         let id = resume(&login, &b, &dir, &full.name, "gpt-5").unwrap();
         assert_eq!(id, "new");
 
+        assert!(forget(&login, &b, false, at(0)).unwrap());
+        assert_eq!(
+            load(new_bytes, Level::Full, &full_exact, "gpt-5").unwrap(),
+            full
+        );
+        assert_eq!(read_tag(&dir), Some(full.clone()));
+        write_tag(&dir, &full).unwrap();
+        assert_eq!(export(&login, &b, &full.id, &out).unwrap().tag, full);
+
         let replay_exact = "v".repeat(max - replay_overhead);
         let replayed = load(new_bytes, Level::Replay, &replay_exact, "gpt-5-mini").unwrap();
         assert_eq!(fs::metadata(dir.join(TAG)).unwrap().len(), MAX_TAG);
         assert_eq!(read_tag(&dir), Some(replayed.clone()));
         let id = resume(&login, &b, &dir, &replayed.name, "gpt-5-mini").unwrap();
         assert_eq!(id, replayed.id);
+        assert!(forget(&login, &b, false, at(0)).unwrap());
+        let reimported = load(new_bytes, Level::Replay, &replay_exact, "gpt-5-mini").unwrap();
+        assert_eq!(read_tag(&dir), Some(reimported.clone()));
+        assert_eq!(
+            export(&login, &b, &reimported.id, &out).unwrap().tag,
+            reimported
+        );
     }
 }

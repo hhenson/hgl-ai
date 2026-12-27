@@ -1473,17 +1473,21 @@ pub fn inspect_at(dir: BorrowedFd<'_>) -> Status {
 }
 
 pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+    read_with_limit(path, LIMIT)
+}
+
+pub(super) fn read_with_limit(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > LIMIT {
+    if !meta.is_file() || meta.len() > limit {
         return Err(std::io::Error::other("expected a small regular file"));
     }
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT {
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(std::io::Error::other("file too long"));
     }
     Ok(bytes)
