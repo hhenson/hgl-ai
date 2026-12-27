@@ -146,7 +146,10 @@ pub(super) fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
     let rest = &items[named..];
     let last = rest.iter().map(|i| i.seq).max();
     let tail = last.map(|seq| more(rest.len(), seq)).unwrap_or_default();
-    room = room.saturating_sub(encoded(&tail));
+    let Some(left) = room.checked_sub(encoded(&tail)) else {
+        return title;
+    };
+    room = left;
     let mut out = title;
     for item in &items[..named] {
         out.push_str(&item.head);

@@ -476,8 +476,12 @@ async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
 }
 
 #[tokio::test]
-async fn long_findings_leave_the_edits_whole() {
-    for (budget, lines, limit) in [(4096, 100, 4096), (262_144, 88_800, 960 << 10)] {
+async fn designer_edits_take_priority_over_long_findings_within_the_note_limit() {
+    for (budget, lines, limit, whole) in [
+        (4096, 100, 4096, true),
+        (262_144, 88_800, 960 << 10, true),
+        (262_144, 90_000, 960 << 10, false),
+    ] {
         let file = HostFile::new("read-room");
         file.set(&format!("sendback_note_bytes = {budget}"));
         let (p, unit, ctx, m) = contract(19).await;
@@ -503,8 +507,11 @@ async fn long_findings_leave_the_edits_whole() {
         let back = all(&p, "note.sendback").pop().unwrap();
         assert!(back.body["text"].to_string().len() <= limit + 2);
         let text = back.body["text"].as_str().unwrap();
-        for part in ["\n> the last\n", "\n> `src/b.rs:1` is wrong.\n"] {
-            assert!(text.contains(part), "{part}: {text}");
+        assert_eq!(text.contains("\n> the last\n"), whole);
+        assert_eq!(text.contains("\n> `src/b.rs:1` is wrong.\n"), whole);
+        if !whole {
+            assert!(text.contains("cut here; the EVT place has the rest"));
+            assert!(!text.contains("and 1 more"));
         }
         assert!(answering.findings().is_empty());
     }
