@@ -18,7 +18,6 @@
     "v": 1,
     "id": "20261127-083000-3fa9c1",
     "repo": "demo",
-    "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
     "host": "lab1",
     "platform": "linux",
     "executor": "local",
@@ -28,25 +27,12 @@
     "steps": [
       {
         "name": "fmt",
-        "status": "fail",
-        "exit": 1
+        "status": "fail"
       }
     ],
-    "errors": [
-      {
-        "step": "fmt",
-        "file": "src/lib.rs",
-        "line": 10,
-        "message": "formatting differs",
-        "count": 1,
-        "start": 0,
-        "end": 23
-      }
-    ],
-    "errors_total": 1,
     "failure_logs": [
       {
-        "text": "Diff in src/lib.rs:10:\n-fn f(){}\n+fn f() {}\n"
+        "text": "step output"
       }
     ]
   }

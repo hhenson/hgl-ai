@@ -38,16 +38,7 @@
     "tests": {
       "passed": 120,
       "failed": 1,
-      "skipped": 0,
-      "failures": [
-        {
-          "step": "unit",
-          "name": "drain::answers_once",
-          "message": "assertion failed",
-          "start": 10,
-          "end": 90
-        }
-      ]
+      "skipped": 0
     },
     "failure_logs": [
       {

@@ -45,6 +45,10 @@
       "properties": {
         "status": {
           "const": "pass"
+        },
+        "failure_logs": {
+          "description": "Omitted on pass. The excerpt field's array schema excludes null.",
+          "type": "null"
         }
       },
       "required": [
