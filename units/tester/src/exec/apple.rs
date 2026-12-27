@@ -4,7 +4,7 @@
 //! every profile. Copied from `units/builder/src/cache/apple.rs`, until the kit has it.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -53,23 +53,41 @@ fn find() -> Result<Tools, String> {
 /// What `xcode-select -p` prints, nothing where it fails. [`LIMIT`] holds for its output and
 /// for its end.
 fn selected() -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    let deadline = Instant::now() + LIMIT;
     let mut cmd = Command::new(SELECT);
     cmd.arg("-p").current_dir("/").env_clear();
     if let Some(dir) = std::env::var_os("DEVELOPER_DIR") {
         cmd.env("DEVELOPER_DIR", dir);
     }
+    let (status, out) = bounded_output(&mut cmd, 1 << 16)?;
+    Ok(if status.success() { out } else { Vec::new() })
+}
+
+/// The startup probes share a deadline for reading stdout and reaping each
+/// helper. Keep the group leader until the pipe closes so its ID stays ours.
+pub(crate) fn bounded_output(
+    cmd: &mut Command,
+    bytes: u64,
+) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    use std::os::unix::process::CommandExt;
+    let deadline = Instant::now() + LIMIT;
     cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
     let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    collect(&mut child, bytes, deadline)
+}
+
+fn collect(
+    child: &mut Child,
+    bytes: u64,
+    deadline: Instant,
+) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    use std::io::Read;
     let pipe = child.stdout.take().expect("piped");
     let (tell, told) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut out = Vec::new();
-        let read = pipe.take(1 << 16).read_to_end(&mut out);
+        let read = pipe.take(bytes + 1).read_to_end(&mut out);
         let _ = tell.send(read.map(|_| out));
     });
     let out = told.recv_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -84,11 +102,16 @@ fn selected() -> std::io::Result<Vec<u8>> {
         if let Some(status) = child.try_wait()? {
             let failed = |_| std::io::Error::from(std::io::ErrorKind::TimedOut);
             let out = out.map_err(failed)??;
-            return Ok(if status.success() { out } else { Vec::new() });
+            if out.len() as u64 > bytes {
+                return Err(std::io::Error::other("helper output too large"));
+            }
+            return Ok((status, out));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+crate::integration_items!("src_exec_apple.rs");
 
 /// What this tester knows of the host's tools.
 #[derive(Default)]

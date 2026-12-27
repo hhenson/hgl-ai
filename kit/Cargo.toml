@@ -53,3 +53,9 @@ large_futures = "deny"
 [[test]]
 name = "harness"
 path = "tests/harness.rs"
+
+[[test]]
+name = "command_main"
+path = "tests/command_main.rs"
+harness = false
+required-features = ["integration"]

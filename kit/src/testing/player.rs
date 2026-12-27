@@ -648,7 +648,7 @@ pub struct Player {
     /// The documents and the replies that the unit's dependencies are given.
     pub fixtures: Fixtures,
     given: u64,
-    /// The seat that a fixture named in `seat`, which the unit serves: [`Player::serves`].
+    /// The key of the seat that a fixture named in `seat`.
     served: Option<String>,
 }
 
@@ -680,10 +680,14 @@ impl Player {
     /// given to the inbox that reads them by a wildcard too, and the unit's own ending of
     /// one is a finding there.
     pub fn serves_the_seat_named(&mut self) {
-        self.served = (self.seat != PLAYED_SEAT).then(|| self.seat.clone());
+        self.served = if self.seat == PLAYED_SEAT {
+            None
+        } else {
+            seat_of(&self.seat).and_then(|seat| seat.key()).ok()
+        };
     }
 
-    /// The seat that a fixture named, which the unit serves.
+    /// The canonical key of the seat that a fixture named, which the unit serves.
     pub fn served(&self) -> Option<&str> {
         self.served.as_deref()
     }
