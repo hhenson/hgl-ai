@@ -2024,8 +2024,10 @@ before sending asks.
 For a host that can sleep or go offline, set `intermittent_hosts = ["portable-build"]`
 at the top level of the hub's `install stage` input. Use labels already in
 the hub's `other_hosts`. Stage can take this setting on its own and an empty
-list clears it. An expired heartbeat on a listed host gives an away warning
-and doctor queues no health request. A fresh heartbeat lets doctor check
+list clears it. The exemption applies to the current registration. Stage
+the list again to exempt a host that has been removed and registered anew.
+An expired heartbeat on a listed host gives an away warning and doctor
+queues no health request. A fresh heartbeat lets doctor check
 health again. Expired heartbeats on required hosts, missing or malformed
 heartbeats, reader errors, and failed health checks still fail.
 A staged singleton pins its credential in the private service file. `prepare`

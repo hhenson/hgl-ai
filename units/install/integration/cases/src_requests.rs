@@ -28,6 +28,40 @@ mod tests {
         Ok(batch)
     }
 
+    async fn failed_builder_health(
+        doctor: impl Future<Output = Result<Vec<hgl_ai_kit::Check>>>,
+        stream: &mut pull::Batch,
+        builder: &dyn Hub,
+    ) -> Result<Vec<hgl_ai_kit::Check>> {
+        // test-sleeps: exception: guard a hang while waiting for the health request and reply.
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::pin!(doctor);
+            let delivery = tokio::select! {
+                out = &mut doctor => anyhow::bail!("skipped builder health: {:?}", out?),
+                d = stream.try_next() => d?.context("missing health request")?,
+            };
+            let request = hgl_ai_kit::Message::decode(
+                &delivery.payload,
+                hgl_ai_kit::Place::new(REQUESTS, delivery.info().unwrap().stream_sequence),
+            )
+            .map_err(anyhow::Error::msg)?;
+            assert_eq!(request.env.kind, "req.builder.health");
+            let value: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../../contracts/common/health.v1.examples/ok/a-failed-check.json"
+            ))?;
+            builder
+                .answer(
+                    &request,
+                    serde_json::json!({"id": request.env.id, "state": "done", "value": value}),
+                )
+                .await?;
+            delivery.double_ack().await.unwrap();
+            doctor.await
+        })
+        .await
+        .context("builder health exchange hung")?
+    }
+
     #[tokio::test]
     async fn singleton_health_keeps_builder_results_with_absent_or_unready_tester() -> Result<()> {
         let layout = crate::hub::workers(false)?;
@@ -70,28 +104,7 @@ mod tests {
                 crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings, |_| {
                     Local::Running
                 });
-            tokio::pin!(doctor);
-            let d = tokio::select! {
-                out=&mut doctor => anyhow::bail!("skipped staged builder: {:?}",out?),
-                d=stream.try_next()=>d.unwrap().context("missing delivery")?,
-            };
-            let m = &hgl_ai_kit::hub::Message::decode(
-                &d.payload,
-                hgl_ai_kit::Place::new(REQUESTS, d.info().unwrap().stream_sequence),
-            )
-            .map_err(anyhow::Error::msg)?;
-            assert_eq!(m.env.kind, "req.builder.health");
-            let value: serde_json::Value = serde_json::from_str(include_str!(
-                "../../../../contracts/common/health.v1.examples/ok/a-failed-check.json"
-            ))?;
-            builder
-                .answer(
-                    m,
-                    serde_json::json!({"id":m.env.id,"state":"done","value":value}),
-                )
-                .await?;
-            d.double_ack().await.unwrap();
-            let checks = doctor.await?;
+            let checks = failed_builder_health(doctor, &mut stream, &builder).await?;
             assert!(
                 checks
                     .iter()
@@ -375,7 +388,9 @@ mod tests {
                 + std::time::Duration::from_secs(31),
         );
         let mut config = config;
-        config.intermittent_hosts.push("two".into());
+        config
+            .intermittent_hosts
+            .insert("two".into(), String::new());
         let checks =
             crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| {
                 Local::Stopped
@@ -409,28 +424,7 @@ mod tests {
             crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| {
                 Local::Stopped
             });
-        tokio::pin!(doctor);
-        let delivery = tokio::select! {
-            out = &mut doctor => anyhow::bail!("skipped the returning worker: {:?}", out?),
-            d = pulls[1].try_next() => d?.context("missing health request")?,
-        };
-        let request = hgl_ai_kit::Message::decode(
-            &delivery.payload,
-            hgl_ai_kit::Place::new(REQUESTS, delivery.info().unwrap().stream_sequence),
-        )
-        .map_err(anyhow::Error::msg)?;
-        assert_eq!(request.env.kind, "req.builder.health");
-        let value: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../contracts/common/health.v1.examples/ok/a-failed-check.json"
-        ))?;
-        builder
-            .answer(
-                &request,
-                serde_json::json!({"id": request.env.id, "state": "done", "value": value}),
-            )
-            .await?;
-        delivery.double_ack().await.unwrap();
-        let checks = doctor.await?;
+        let checks = failed_builder_health(doctor, &mut pulls[1], &builder).await?;
         assert!(
             checks
                 .iter()
@@ -441,6 +435,18 @@ mod tests {
                 .iter()
                 .any(|c| c.name == "two builder forge" && c.level == Level::Fail)
         );
+        kv.put("alive.two", "not JSON".into()).await?;
+        let checks =
+            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| {
+                Local::Stopped
+            })
+            .await?;
+        assert!(checks.iter().any(|c| c.name == "req_builder~two"
+            && c.level == Level::Fail
+            && c.detail.contains("malformed")));
+        assert!(checks.iter().any(|c| c.name == "req_builder~two"
+            && c.level == Level::Ok
+            && c.detail.contains("addressed filter")));
         drop(pulls);
         assert_eq!(kv.get("keep").await?, Some("work".into()));
         Ok(())

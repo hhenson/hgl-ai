@@ -326,8 +326,9 @@ pub struct Settings {
     pub includes: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Limits::is_default")]
     pub limits: Limits,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub intermittent_hosts: Vec<String>,
+    /// The public registration key each intermittent host was staged against.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intermittent_hosts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<crate::worker::Worker>,
     /// By worker, the digest of the contract tree that its settings name.
@@ -637,7 +638,6 @@ impl Stage {
                     "intermittent_hosts must name distinct remote hosts"
                 );
             }
-            settings.intermittent_hosts.clone_from(hosts);
         }
         self.load.as_ref().map(load::Load::table).transpose()
     }
@@ -1200,12 +1200,17 @@ impl Host {
                     == Some(&s.host),
                 "bootstrap host mismatch"
             );
-            let (_, hosts, _) = self.audit_on(layout, &settings)?;
+            let (keys, _, _) = self.audit_on(layout, &settings)?;
             if let Some(intermittent) = &s.intermittent_hosts {
-                ensure!(
-                    intermittent.iter().all(|host| hosts.contains(host)),
-                    "intermittent_hosts must name hosts registered on this hub"
-                );
+                settings.intermittent_hosts = intermittent
+                    .iter()
+                    .map(|host| {
+                        let key = keys
+                            .host_registration(host)
+                            .context("intermittent_hosts must name hosts registered on this hub")?;
+                        Ok((host.clone(), key))
+                    })
+                    .collect::<Result<_>>()?;
             }
         }
         if let Some(policy) = s.landing.clone() {
