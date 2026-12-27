@@ -410,9 +410,8 @@ struct Progress {
 
 impl Progress {
     fn bytes(&self, bytes: u64, size: u64) {
-        self.send.send_replace(
-            json!({"file":self.file,"files":self.files,"bytes":bytes,"size":size}),
-        );
+        self.send
+            .send_replace(json!({"file":self.file,"files":self.files,"bytes":bytes,"size":size}));
     }
 
     fn advance(&self, offset: &mut u64, len: usize, size: u64) {
@@ -1708,7 +1707,11 @@ mod piece_tests {
     #[test]
     fn progress_crosses_each_mib_after_a_builder_upgrade() {
         let (send, updates) = tokio::sync::watch::channel(Value::Null);
-        let progress = Progress { send, file: 1, files: 1 };
+        let progress = Progress {
+            send,
+            file: 1,
+            files: 1,
+        };
         let size = CHUNK + 4 * LARGE + 7;
         let mut offset = 0;
         progress.bytes(0, size);
