@@ -2326,6 +2326,69 @@ async fn dropped_at(fleet: &Fleet, head: &str, request: &str, id: &str) -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn a_late_gate_completion_leaves_a_dropped_ask_retired() -> Result<()> {
+    use futures::FutureExt;
+
+    let clock = ScriptedClock::at_epoch();
+    let idle = Arc::new(tokio::sync::Notify::new());
+    // Watch the repository loop's lease refresh wait at the end of a clean round.
+    let hub = memory(Watched(clock.clone(), seconds(41), idle.clone()));
+    let of = hub.clone();
+    let connect: Connect = Box::new(move |who| Arc::new(of.connect(who)));
+    let fleet = Fleet::new(connect, clock, Work::Silent).await?;
+    fleet.figures("lease_seconds=123\nlease_refreshes=3")?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |_| !fleet.gates.lock().unwrap().is_empty()).await;
+    dropped(&fleet, "land-34", "drop-1").await?;
+
+    let request = fleet.gates.lock().unwrap()[0].clone();
+    let requests = || {
+        hub.sent_calls()
+            .iter()
+            .filter(|(subject, _)| subject.starts_with("req.builder.run"))
+            .count()
+    };
+    let count = requests();
+    assert_eq!(count, 1);
+    let (builder, tester) = (fleet.hub("builder"), fleet.hub("tester"));
+    let id = request.body["id"].as_str().unwrap();
+    answer_gate(
+        &*builder,
+        &*tester,
+        Work::Pass,
+        &request,
+        id,
+        &fleet.rig.staged.tree,
+    )
+    .await?;
+    let through = stated(&hub, "evt.tester.verdict").last().unwrap().place.seq;
+    hub.until(|hub| {
+        hub.writes().iter().any(|w| {
+            w.name == EVIDENCE
+                && w.value["through"]
+                    .as_u64()
+                    .is_some_and(|seq| seq >= through)
+        })
+    })
+    .await;
+    // Discard any wait reported before the completion was read.
+    let _ = idle.notified().now_or_never();
+    tokio::select! {
+        biased;
+        ended = lander.work() => panic!("{ended:?}"),
+        () = idle.notified() => {}
+    }
+    assert_eq!(fleet.asks().await?, json!([]));
+    assert_eq!(requests(), count);
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
 /// #3384: a request that was on its way when the operator dropped the head.
 #[tokio::test]
 async fn a_dropped_head_comes_back_only_by_a_person_or_a_new_push() -> Result<()> {
