@@ -1078,7 +1078,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
 | `train_repositories` | [] | explicit repository names for [shared trains](#shared-trains-6010) |
-| `figures.batch` | 1 | maximum members in a new train. 0 holds new repository-only gates and drains shared trains. Individual gates under way can finish |
+| `figures.batch` | 16 | maximum members in a new train. 0 holds new repository-only gates and drains shared trains. Individual gates under way can finish |
 | `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |

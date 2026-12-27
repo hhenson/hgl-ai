@@ -161,7 +161,7 @@ impl Default for Figures {
             recheck_seconds: 60,
             ask_seconds: 30,
             gates_ahead: 6,
-            batch: 1,
+            batch: 16,
             trains: 4,
             stack_ahead: 0,
             risk_seconds: 60,
@@ -637,7 +637,7 @@ mod tests {
         assert!(live.current().gate.stop_on_failure);
         write("[lander.figures]\nretry_seconds=7\n")?;
         assert_eq!(live.current().figures.retry_seconds, 7);
-        assert_eq!(live.current().figures.batch, 1);
+        assert_eq!(live.current().figures.batch, 16);
         assert_eq!(live.current().figures.trains, 4);
         assert!(live.current().train_repositories.is_empty());
         assert_eq!(live.current().figures.stack_ahead, 0);
