@@ -1401,7 +1401,6 @@ impl Sorter<'_> {
         // Without its row the gate is asked for again.
         let sound = |gate: &AskedOn| crate::git::full_head(&gate.main);
         kept.gates = last_of_each(rows(raw, "gates", sound, dropped), dropped);
-        kept.train_place = raw["train_place"] == true;
         kept.train = rows(
             raw,
             "train",
@@ -1415,6 +1414,15 @@ impl Sorter<'_> {
             Err(e) => {
                 dropped.push(format!("train_gate: {e:#}"));
                 train::repair_ownership(raw)?
+            }
+        };
+        // A gate owns its place in the roster, whichever copy it came from.
+        kept.train_place = match part(raw, "train_place") {
+            Ok(mark) => mark.unwrap_or(false) || kept.train_gate.is_some(),
+            // It is only ever saved as set. A release of a place that is not there does no harm.
+            Err(e) => {
+                dropped.push(format!("train_place: {e:#}. It counts as set"));
+                true
             }
         };
         match part::<crate::plan::Asked>(raw, "train_answers") {
