@@ -417,7 +417,7 @@ does not name is unknown there: that host would end its artifacts as not run.
   The preferred tester can claim the run or platform plan immediately. Each
   other recipient allows one second per tester ahead of it in that order.
   A saved claim ends the wait.
-  The saved owner keeps it through stops and replays. If no known tester can
+  The saved owner keeps it through replays and short stops. If no known tester can
   run the artifact, one of them ends the run as not run.
 - A tick has one plan for each platform, `doc.tester.nightly.<tick>.<os>-<arch>`.
   The owner saves its claim before scanning the build history. Only that
@@ -446,8 +446,27 @@ does not name is unknown there: that host would end its artifacts as not run.
   During transfer `test status` shows the file number and count, then bytes
   copied and size for that file.
 
-A tester that is down keeps the runs that it owns until it starts again, and
-no other takes them over by itself. A request passed to it gets no answer until then.
+A compatible tester watches queued and running tests and unfinished nightly plans
+of configured peers. After three missed beats it waits another `peer_grace_seconds`
+(1 to 86400, default 300, in `[tester]`). The hub dates both the sign of life and
+the latest claim write. Grace starts at the later of sign expiry and that write,
+or at the write alone if there is no sign. Checks repeat at most 30 seconds apart
+while the hub answers. The first tester to update that revision takes over.
+
+The run keeps its ID, original ask, retry links and start notification. Its
+`claims` list records previous owners, revisions, states and transfer times.
+The new owner runs interrupted tests from the beginning. A former owner's late
+result cannot replace the current attempt. Each attempt has its own progress IDs
+and logs. A former owner that missed task closure drains its old job and removes
+that run's output on reconnect or restart, even if the task has reopened.
+Cleanup retries separately for each run so other claims can still transfer.
+
+A nightly plan keeps its saved selection. Older claims and selections too large
+to fit beside a transfer are linked from the plan to immutable
+`doc.tester.night-data` documents. The hub revision of a child's creation
+determines which host owned the plan at that point. Assignment follows the
+saved revisions back across transfers if needed. Already assigned children keep
+their own claims. A request already passed to a stopped host still waits for it.
 
 ## Past a stall
 
@@ -682,7 +701,7 @@ than a tester takes. The refusal then names the file, its size and this limit.
 `step_env` (default `["RUSTUP_HOME"]`) names the variables that a step takes over from the
 tester's own environment, and `rustup_home` (an absolute path, default none) is the
 `RUSTUP_HOME` of a step where the tester has none set, or one without `toolchains`.
-The running service reads these twelve, and `peers`, again before each use, so a
+The running service reads these settings, `peer_grace_seconds` and `peers`, again before each use, so a
 change needs no restart. A run keeps the `step_artifacts_mib` and the `failed_`
 figures that it started with. A value out of range, or a file that does not load, keeps the last
 good ones; a tester that starts has none, so a bad value, a `step_env` that names

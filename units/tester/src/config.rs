@@ -189,6 +189,8 @@ pub struct Figures {
     /// What a result shows of its failed tests.
     #[serde(flatten)]
     pub failed: Failed,
+    /// Extra hub seconds after a peer falls silent before taking its claims.
+    pub peer_grace_seconds: u32,
     /// The testers on the other hosts, by the host in their hub identity.
     /// They count only where this tester's own identity names its host.
     pub peers: BTreeMap<String, Peer>,
@@ -208,6 +210,7 @@ impl Default for Figures {
             step_env: vec![RUSTUP_HOME.into()],
             rustup_home: None,
             failed: Failed::default(),
+            peer_grace_seconds: 300,
             peers: BTreeMap::new(),
         }
     }
@@ -258,6 +261,9 @@ impl Figures {
             return Err("rustup_home is not an absolute path".into());
         }
         self.failed.check()?;
+        if !(1..=86400).contains(&self.peer_grace_seconds) {
+            return Err("peer_grace_seconds is not 1 to 86400".into());
+        }
         for (host, peer) in &self.peers {
             if !hgl_ai_kit::hub::is_host(host) {
                 return Err("peers has an invalid host".into());
@@ -349,6 +355,7 @@ impl std::fmt::Display for Figures {
             step_env,
             rustup_home,
             failed,
+            peer_grace_seconds,
             peers,
         } = self;
         let Failed {
@@ -365,6 +372,7 @@ impl std::fmt::Display for Figures {
              progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
              standby_return_seconds={standby} rules_retry_seconds={rules} \
+             peer_grace_seconds={peer_grace_seconds} \
              after_failure={after_failure} after_failure_minutes={after_failure_minutes} \
              step_env={step_env} \
              rustup_home={rustup_home} failed_tests={tests} \
@@ -425,6 +433,8 @@ fn the_limits_and_waits_are_settings() {
         ("build_artifacts_gib=1025", "build_artifacts_gib"),
         ("standby_return_seconds=0", "standby_return_seconds"),
         ("standby_return_seconds=301", "standby_return_seconds"),
+        ("peer_grace_seconds=0", "peer_grace_seconds"),
+        ("peer_grace_seconds=86401", "peer_grace_seconds"),
         ("rules_retry_seconds=0", "rules_retry_seconds"),
         ("rules_retry_seconds=3601", "rules_retry_seconds"),
         ("failed_tests=0", "failed_tests"),

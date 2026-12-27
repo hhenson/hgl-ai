@@ -698,6 +698,44 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stop_during_the_build_read_keeps_the_queue_visible_through_the_threshold() {
+        stop_before_admission(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_first_run_read_keeps_the_registration_visible() {
+        stop_before_admission(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transferred_registration_is_removed_when_the_drain_read_returns() {
+        let site = Site::new();
+        let w = site.start();
+        let h = site.h.as_ref();
+        let id = "20261218-181500-000024";
+        let name = key(id);
+        let mut row = json!({"id":id,"host":"test-a","status":"queued"});
+        let revision = h.doc_create(&name, row.clone()).await.unwrap();
+        let activate = w.prepare(site.h.clone()).await.unwrap();
+        let point = format!("get:{name}");
+        let first = site.memory.gate(&point);
+        activate();
+        first.reached().await;
+        row["host"] = "test-b".into();
+        row["claims"] = json!([{"host":"test-a"}]);
+        h.doc_update(&name, row, revision).await.unwrap();
+        let check = site.memory.gate(&point);
+        w.quiesce();
+        w.drained().await;
+        check.reached().await;
+        let mut line = w.line.subscribe();
+        assert!(line.borrow().returned.contains(id));
+        check.open();
+        line.changed().await.unwrap();
+        assert!(!line.borrow().returned.contains(id));
+        w.shutdown().await;
+    }
+
+    async fn stop_before_admission(first_read: bool) {
         let site = Site::new();
         site.file("slots=2");
         let w = site.start();
@@ -714,14 +752,28 @@ mod tests {
             "platform":w.lane.here.platform,"arch":w.lane.here.arch
         });
         h.doc_create(&key(id), row).await.unwrap();
-        let read = site.memory.gate(&format!("get:doc.builder.build.{id}"));
-        w.start(site.h.clone()).await.unwrap();
+        // Let registration see the queued row before blocking the job.
+        let activate = w.prepare(site.h.clone()).await.unwrap();
+        let point = if first_read {
+            format!("get:{}", key(id))
+        } else {
+            format!("get:doc.builder.build.{id}")
+        };
+        let read = site.memory.gate(&point);
+        activate();
         read.reached().await;
         assert_eq!(w.line.borrow().counts(), (1, 0));
+        let observer = first_read.then(|| site.memory.gate(&point));
         w.quiesce();
         w.drained().await;
+        if let Some(check) = &observer {
+            check.reached().await;
+        }
         assert_eq!(get(h, id).await.unwrap().value["status"], "queued");
         check_idle_interval(&site, &mut figures).await;
+        if let Some(check) = observer {
+            check.open();
+        }
         drop(long);
         w.shutdown().await;
     }
@@ -804,7 +856,11 @@ mod tests {
         let site = Site::new();
         let w = site.start();
         let id = "20261218-181500-000018";
-        let row = json!({"id":id,"host":"test-a","status":"running","taking":true});
+        let row = json!({
+            "id":id,"host":"test-a","status":"running","taking":true,
+            "claims":[{"host":"test-b"}]
+        });
+        let owner = w.for_run(&row);
         let dir = w.lane.take(&row).unwrap();
         let h = site.h.as_ref();
         h.doc_create(&key(id), row).await.unwrap();
@@ -812,7 +868,11 @@ mod tests {
         *cut.offline.lock().unwrap() = Some(key(id));
         w.quiesce();
         let cancel = Cancel::default();
-        w.give_back(cut, id, dir, &cancel).await.unwrap();
+        owner.give_back(cut, id, dir, &cancel).await.unwrap();
+        // A retry from an earlier generation on the same host cannot
+        // use the new owner's marker to change the run.
+        let stale = w.requeue(h, id, None).await.unwrap();
+        assert_eq!(stale.value["status"], "running");
         assert_eq!(get(h, id).await.unwrap().value["status"], "running");
         w.shutdown().await;
         let mut changes = h.doc_watch(&key(id)).await.unwrap();
