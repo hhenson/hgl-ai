@@ -701,22 +701,40 @@ async fn set_aside(p: &Player, ctx: &Ctx, mut old: Message) -> Message {
     old
 }
 
+// An older kit saved the place without the acceptance timestamp.
+async fn legacy_aside(ctx: &Ctx, m: &Message) -> Message {
+    let body = json!({"message":m.to_json(),"place":m.place});
+    ctx.hub
+        .doc_create(&format!("doc.coordinator.aside.{}", m.env.id), body.clone())
+        .await
+        .unwrap();
+    let aside: hgl_ai_kit::Aside = serde_json::from_value(body).unwrap();
+    let restored = aside.message().unwrap();
+    assert_eq!(restored.accepted_at(), None);
+    restored
+}
+
 #[tokio::test]
 async fn a_restored_task_alone_cannot_close_a_fresh_member() {
-    restored_conflict(None, MAIN).await;
+    restored_conflict(None, MAIN, false).await;
 }
 
 #[tokio::test]
 async fn a_restored_member_still_needs_the_right_predecessor() {
-    restored_conflict(Some(40), MAIN).await;
+    restored_conflict(Some(40), MAIN, false).await;
 }
 
 #[tokio::test]
 async fn a_landing_before_the_fresh_push_cannot_be_its_member() {
-    restored_conflict(Some(40), PREFIX).await;
+    restored_conflict(Some(40), PREFIX, false).await;
 }
 
-async fn restored_conflict(pr: Option<u64>, previous: &str) {
+#[tokio::test]
+async fn an_undated_aside_cannot_close_a_fresh_member() {
+    restored_conflict(Some(40), PREFIX, true).await;
+}
+
+async fn restored_conflict(pr: Option<u64>, previous: &str, legacy: bool) {
     let (mut p, unit, ctx, _a) = ordinary().await;
     let mut wrong = second(90);
     wrong.env.about.as_mut().unwrap().pr = pr;
@@ -728,9 +746,18 @@ async fn restored_conflict(pr: Option<u64>, previous: &str) {
     give(&ctx, &prefix(&p, &ctx, 43).await).await;
     let fresh = saved(&ctx).await;
     assert!(fresh["train"][LATER].is_object());
+    let (wrong, other) = if legacy {
+        (
+            legacy_aside(&ctx, &wrong).await,
+            legacy_aside(&ctx, &other).await,
+        )
+    } else {
+        (wrong, other)
+    };
     let result = lands().handle(&ctx, &wrong).await;
     assert_eq!(decisions(&p, "landed").len(), 1, "{result:?}");
     assert!(matches!(result, Handled::Refused(_)));
+    assert_eq!(saved(&ctx).await, fresh);
     give(&ctx, &other).await;
     assert_eq!(saved(&ctx).await, fresh);
     give(&ctx, &second(45)).await;
@@ -760,15 +787,7 @@ async fn a_remade_evt_starts_a_new_landing_history() {
     assert_eq!(on(decisions(&p, "landed").last().unwrap()).0, Some(15));
     next_train(&p, &ctx).await;
     let fresh = saved(&ctx).await;
-    // Legacy set-asides have a place but no acceptance timestamp.
-    let legacy = re(&p, status(91, MAIN));
-    ctx.hub
-        .doc_create(
-            &format!("doc.coordinator.aside.{}", legacy.env.id),
-            json!({"message":legacy.to_json(),"place":legacy.place}),
-        )
-        .await
-        .unwrap();
+    let legacy = legacy_aside(&ctx, &re(&p, status(91, MAIN))).await;
     give(&ctx, &legacy).await;
     give(&ctx, &old).await;
     assert_eq!(saved(&ctx).await, fresh);

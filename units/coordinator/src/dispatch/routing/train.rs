@@ -165,12 +165,11 @@ pub(super) async fn advance(
         let Some(i) = members.iter().position(|n| l.pr == Some(n.pr)) else {
             continue;
         };
-        // Even an identical merge reported before the stream that
-        // witnessed this push cannot be a delivery of this member.
-        if end != tip
+        // An undated set-aside cannot prove it belongs to the stream
+        // that witnessed this push, even if the merge fields match.
+        if stream != Some(train.remaining.created)
+            || end != tip
             || !train.matches(i, m, l, suffix.as_ref())
-            || m.accepted_at()
-                .is_some_and(|at| at < train.remaining.created)
         {
             return Ok(Advance::Refuse);
         }
@@ -180,9 +179,7 @@ pub(super) async fn advance(
         // The tip is already known. Commit this delivery's progress
         // and retire its binding together, only after the pool write.
         let mut retired = value.clone();
-        if stream.is_some() {
-            retired["landed_at"] = json!(last.max(m.place.seq));
-        }
+        retired["landed_at"] = json!(last.max(m.place.seq));
         if train.outstanding.is_empty() {
             trains.remove(tip);
         }
