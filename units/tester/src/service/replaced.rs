@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 
 /// What two gate builds have in common if the newer one replaces the other. A run that
 /// somebody asked for by hand, by `again` or `fresh`, is not replaced.
+/// A tester's automatic retry after withholding a result has no `retry_request`
+/// and follows the same supersession rules as the original gate.
 fn gate(r: &Value) -> Option<[&Value; 5]> {
     let pr = &r["about"]["pr"];
     let is = r["kind"] == "release"
@@ -246,6 +248,11 @@ mod tests {
         })
         .await?;
 
+        let hash = crate::lane::digest(format!("{OLD}:withheld-gate").as_bytes());
+        let occupied = format!("20261219-101502-{:06x}", hash & 0xffffff);
+        let other = plan::repeat(h.as_ref(), "test-b", &occupied, &gate);
+        h.doc_create(&key(&occupied), other.clone()).await?;
+
         // Lose the final write after the retry has been queued, then take over again.
         p.hub.cut(&key(OLD), 0);
         let successor = worker(dir.path());
@@ -257,6 +264,8 @@ mod tests {
         let retries: Vec<_> = rows.iter().filter(|r| r["retry_of"] == OLD).collect();
         assert_eq!(retries.len(), 1);
         let retry = retries[0];
+        assert_ne!(retry["id"], occupied);
+        assert_eq!(get(h.as_ref(), &occupied).await?.value, other);
         assert_eq!(retry["build"], build);
         assert_eq!(retry["asked"], gate["asked"]);
         assert_eq!(retry["status"], "queued");

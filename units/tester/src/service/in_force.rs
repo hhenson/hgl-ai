@@ -46,6 +46,43 @@ async fn reused(h: &dyn Hub, from: &Value) -> Result<Option<String>> {
     tested(h, &leader).await
 }
 
+async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result<()> {
+    let (stamp, _) = id.rsplit_once('-').context("invalid run id")?;
+    let hash = crate::lane::digest(format!("{id}:withheld-gate").as_bytes());
+    // A successful create both queues the retry and binds its ID to the old run.
+    // On recovery, probe in the same order until that record is found. Advance
+    // only past a confirmed foreign record, including after a create conflict.
+    for offset in 0..(1 << 24) {
+        let next = format!("{stamp}-{:06x}", (hash + offset) & 0xffffff);
+        let mut retry = plan::repeat(h, &worker.lane.cfg.host, &next, r);
+        retry["retry_of"] = id.into();
+        retry["automatic_retry"] = true.into();
+        Worker::check_submission(&retry)?;
+        let reserved = worker.intake.lock().await;
+        ensure!(!reserved.contains(&next), "gate retry id is reserved");
+        let queued = match h.doc_create(&key(&next), retry.clone()).await {
+            Ok(_) => true,
+            Err(HubError::Conflict { .. }) => {
+                let saved = get(h, &next).await?.value;
+                if saved["retry_of"] != id
+                    || saved["automatic_retry"] != true
+                    || !saved["retry_request"].is_null()
+                {
+                    continue;
+                }
+                Worker::check_replay(&saved, &retry)?;
+                saved["status"] == "queued" && worker.owns(&saved)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if queued {
+            worker.dispatch(next);
+        }
+        return Ok(());
+    }
+    bail!("gate retry id space exhausted")
+}
+
 /// Keep the saved outcome, which may already have been stated by the run end.
 pub(super) async fn withheld(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<bool> {
     let id = field(r, "id")?;
@@ -66,16 +103,7 @@ pub(super) async fn withheld(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<
         && r["asked"]["event"]["kind"] == "evt.builder.built"
         && r["asked"]["event"]["build"] == r["build"]
     {
-        // A replacement of the reused run serves its own build. Queue work for this
-        // gate before closing publication. A lost create reply or another restart
-        // replays the same retry ID and frozen build event.
-        let (stamp, _) = id.rsplit_once('-').context("invalid run id")?;
-        let hash = crate::lane::digest(format!("{id}:withheld-gate").as_bytes());
-        let next = format!("{stamp}-{:06x}", hash & 0xffffff);
-        let mut retry = plan::repeat(h, &worker.lane.cfg.host, &next, r);
-        retry["retry_of"] = id.into();
-        retry["automatic_retry"] = true.into();
-        worker.queue(h, retry, false).await?;
+        retry_gate(worker, h, r, id).await?;
     }
     let Some(why) = build
         .or(source)

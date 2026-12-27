@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "automatic_retry": {
-      "description": "The coordinator requested this retry. Without this stamp a retry may be manual and the lander leaves it alone.",
+      "description": "The coordinator requested this retry, or the tester queued it after withholding a gate result whose reused work was replaced. The tester's retry names the withheld run in retry_of and has no retry_request. Without this stamp a retry may be manual and the lander leaves it alone.",
       "type": "boolean"
     },
     "asked": {
