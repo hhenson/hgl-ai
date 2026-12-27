@@ -18,6 +18,8 @@ pub mod powershell;
 pub mod redact;
 pub mod service;
 pub mod settings;
+#[cfg(target_os = "linux")]
+pub mod slice_record;
 pub mod testing;
 pub mod way;
 #[cfg(windows)]
