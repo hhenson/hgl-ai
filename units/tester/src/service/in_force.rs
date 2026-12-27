@@ -35,6 +35,10 @@ pub(super) async fn why(h: &dyn Hub, r: &Value, from: &Value) -> Result<Option<S
     if let Some(why) = tested(h, r).await? {
         return Ok(Some(why));
     }
+    reused(h, from).await
+}
+
+async fn reused(h: &dyn Hub, from: &Value) -> Result<Option<String>> {
     let leader = read(h, PREFIX, from).await?;
     if !leader["replaced"].is_null() {
         return Ok(Some("the test run that it reuses is replaced".into()));
@@ -42,18 +46,41 @@ pub(super) async fn why(h: &dyn Hub, r: &Value, from: &Value) -> Result<Option<S
     tested(h, &leader).await
 }
 
-/// Whether to say no more of the saved result `r`, as its work, or the run itself, is
-/// replaced by now. The run that replaces it answers its asker. The outcome stays as it was saved: its end can be told already, also where the answer to
-/// that was lost, and another one would contradict it. The record says why no more came.
-pub(super) async fn withheld(h: &dyn Hub, r: &Value) -> Result<bool> {
+/// Keep the saved outcome, which may already have been stated by the run end.
+pub(super) async fn withheld(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<bool> {
     let id = field(r, "id")?;
-    let mut why = why(h, r, &r["reused"]["from"]).await?;
-    if why.is_none() {
-        // Read last and anew: `fresh` can have written it since `r` was read.
-        let own = get(h, id).await?.value;
-        why = (!own["replaced"].is_null()).then(|| "the test run is replaced".into());
+    let build = tested(h, r).await?;
+    let source = if build.is_none() {
+        reused(h, &r["reused"]["from"]).await?
+    } else {
+        None
+    };
+    // Read last and anew: `fresh` can have written it since `r` was read.
+    let own = get(h, id).await?.value;
+    let replaced = !own["replaced"].is_null();
+    if build.is_none()
+        && source.is_some()
+        && !replaced
+        && own["sent_verdict"] != true
+        && r["purpose"] == "gate"
+        && r["asked"]["event"]["kind"] == "evt.builder.built"
+        && r["asked"]["event"]["build"] == r["build"]
+    {
+        // A replacement of the reused run serves its own build. Queue work for this
+        // gate before closing publication. A lost create reply or another restart
+        // replays the same retry ID and frozen build event.
+        let (stamp, _) = id.rsplit_once('-').context("invalid run id")?;
+        let hash = crate::lane::digest(format!("{id}:withheld-gate").as_bytes());
+        let next = format!("{stamp}-{:06x}", hash & 0xffffff);
+        let mut retry = plan::repeat(h, &worker.lane.cfg.host, &next, r);
+        retry["retry_of"] = id.into();
+        retry["automatic_retry"] = true.into();
+        worker.queue(h, retry, false).await?;
     }
-    let Some(why) = why else {
+    let Some(why) = build
+        .or(source)
+        .or_else(|| replaced.then(|| "the test run is replaced".into()))
+    else {
         return Ok(false);
     };
     tracing::info!(%id, %why, "a saved result is withheld");
