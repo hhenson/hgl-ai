@@ -1188,7 +1188,8 @@ impl Handling<'_> {
             snapshot.tasks.insert(task.clone(), work);
             self.reading.restore(hub, task, &mut snapshot).await?;
             let usage = self.reading.usage(hub).await?;
-            let signed_out = allowance::signed_out(hub).await?;
+            let (signed_out, waiting) = allowance::state(hub).await?;
+            snapshot.waiting_accounts = waiting;
             // List waits using the same instant at which the picker saw the limit.
             let now = hub.clock().now();
             if j.row.routing.quota.is_some() {

@@ -96,6 +96,9 @@ pub struct Snapshot {
     pub task_prs: BTreeMap<Task, u64>,
     /// What usage held back at the last pick, if that alone could be short.
     pub(crate) spent: BTreeSet<crate::allowance::Offered>,
+    /// Accounts each task is on record as waiting for an allowance on, kept
+    /// until its review or start binds (allowance.rs).
+    pub waiting_accounts: BTreeMap<Task, BTreeSet<String>>,
     /// The tasks with a worker that an open question to the owner holds,
     /// whoever asked it (question.rs).
     pub(crate) asked: BTreeSet<Task>,
@@ -368,6 +371,15 @@ impl Snapshot {
 
     pub(crate) fn ended(&self, task: &Task) -> bool {
         self.tasks.get(task).is_some_and(|w| w.ended)
+    }
+
+    pub(crate) fn waits_for_any(&self, task: &Task, options: &[Binding]) -> bool {
+        let Some(accounts) = self.waiting_accounts.get(task) else {
+            return false;
+        };
+        options
+            .iter()
+            .any(|b| b.account.as_deref().is_some_and(|a| accounts.contains(a)))
     }
 }
 

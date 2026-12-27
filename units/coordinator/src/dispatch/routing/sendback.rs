@@ -583,7 +583,8 @@ impl Handling<'_> {
         snapshot.tasks.insert(task.clone(), j.row.work.clone());
         self.reading.restore(hub, &task, &mut snapshot).await?;
         let usage = self.reading.usage(hub).await?;
-        let signed_out = allowance::signed_out(hub).await?;
+        let (signed_out, waiting) = allowance::state(hub).await?;
+        snapshot.waiting_accounts = waiting;
         let pool = Pool {
             rules,
             snapshot: &snapshot,

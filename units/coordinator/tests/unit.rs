@@ -1604,27 +1604,31 @@ fn five_accounts(d_workers: usize) -> Fixture {
     f
 }
 
+fn add_complex_pair(f: &mut Fixture, writer: &str, reviewer: &str) {
+    f.rules.mix.extend([
+        Row {
+            role: "impl".into(),
+            class: Complexity::Complex,
+            models: vec![serde_json::from_value(offer("balanced", &[writer])).unwrap()],
+        },
+        Row {
+            role: "review".into(),
+            class: Complexity::Complex,
+            models: vec![serde_json::from_value(offer("frontier", &[reviewer])).unwrap()],
+        },
+    ]);
+}
+
 #[test]
 fn a_task_waiting_for_an_account_only_holds_work_needing_that_account() {
     for mode in ["spent", "stop", "hold"] {
         let mut f = five_accounts(2);
-        f.rules.mix.extend([
-            Row {
-                role: "impl".into(),
-                class: Complexity::Complex,
-                models: vec![serde_json::from_value(offer("balanced", &["d"])).unwrap()],
-            },
-            Row {
-                role: "review".into(),
-                class: Complexity::Complex,
-                models: vec![serde_json::from_value(offer("frontier", &["e"])).unwrap()],
-            },
-            Row {
-                role: "review-final".into(),
-                class: Complexity::Complex,
-                models: vec![serde_json::from_value(offer("final", &["e"])).unwrap()],
-            },
-        ]);
+        add_complex_pair(&mut f, "d", "e");
+        f.rules.mix.push(Row {
+            role: "review-final".into(),
+            class: Complexity::Complex,
+            models: vec![serde_json::from_value(offer("final", &["e"])).unwrap()],
+        });
         f.bound(1, "impl", "a", "balanced");
         match mode {
             "spent" => f.usage[1].limit_reached = Some("primary".into()),
@@ -1696,18 +1700,7 @@ fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
 
     // A new task needing b for impl (non-exhausted model) is held for task 9.
     let base_len = f.rules.mix.len();
-    f.rules.mix.extend([
-        Row {
-            role: "impl".into(),
-            class: Complexity::Complex,
-            models: vec![serde_json::from_value(offer("balanced", &["b"])).unwrap()],
-        },
-        Row {
-            role: "review".into(),
-            class: Complexity::Complex,
-            models: vec![serde_json::from_value(offer("frontier", &["e"])).unwrap()],
-        },
-    ]);
+    add_complex_pair(&mut f, "b", "e");
     let held_impl = f
         .pool()
         .recommend(
@@ -1774,93 +1767,97 @@ fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
 
 #[test]
 fn a_subsequent_review_pick_preserves_an_older_tasks_waiting_claim_through_reset() {
-    let mut f = five_accounts(2);
-    f.bound(1, "impl", "a", "balanced");
-    f.bound(1, "review", "c", "frontier");
-    f.usage[1].exhaustion =
-        serde_json::from_value(json!([{"scope":"final","resets_at":"20261215T000000Z"}])).unwrap();
-    // Task 2 prefers b (usable for frontier) over e for its review.
-    f.rules.mix.extend([
-        Row {
-            role: "impl".into(),
-            class: Complexity::Complex,
-            models: vec![serde_json::from_value(offer("balanced", &["d"])).unwrap()],
-        },
-        Row {
-            role: "review".into(),
-            class: Complexity::Complex,
-            models: vec![
-                serde_json::from_value(offer("frontier", &["b"])).unwrap(),
-                serde_json::from_value(offer("frontier", &["e"])).unwrap(),
-            ],
-        },
-    ]);
-    let start = f
-        .pool()
-        .recommend(
-            &task(2).worker("impl"),
-            Complexity::Complex,
-            Request::Bind,
-            None,
-        )
-        .unwrap();
-    assert_eq!(start.binding.host, "d");
-    f.bound(2, "impl", "d", "balanced");
-    f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+    for reset_before_bind in [false, true] {
+        let mut f = five_accounts(2);
+        f.bound(1, "impl", "a", "balanced");
+        f.bound(1, "review", "c", "frontier");
+        f.usage[1].exhaustion =
+            serde_json::from_value(json!([{"scope":"final","resets_at":"20261215T000000Z"}]))
+                .unwrap();
+        f.snapshot
+            .waiting_accounts
+            .insert(task(1), BTreeSet::from(["b".into()]));
+        // Task 2 prefers b (usable for frontier) over e for its review.
+        add_complex_pair(&mut f, "d", "b");
+        f.rules
+            .mix
+            .last_mut()
+            .unwrap()
+            .models
+            .push(serde_json::from_value(offer("frontier", &["e"])).unwrap());
+        let start = f
+            .pool()
+            .recommend(
+                &task(2).worker("impl"),
+                Complexity::Complex,
+                Request::Bind,
+                None,
+            )
+            .unwrap();
+        assert_eq!(start.binding.host, "d", "{reset_before_bind}");
+        f.bound(2, "impl", "d", "balanced");
+        f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
 
-    // When task 2 binds its review, it takes e so b stays free for task 1.
-    let review = f
-        .pool()
-        .recommend(
-            &task(2).worker("review"),
-            Complexity::Complex,
-            Request::Bind,
-            None,
-        )
-        .unwrap();
-    assert_eq!(review.binding.host, "e");
-    f.bound(2, "review", "e", "frontier");
-    f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+        // Cover both binding before reset and binding during the reset-to-bind
+        // interval while task 1's final review is still unbound.
+        if reset_before_bind {
+            f.usage[1].exhaustion.clear();
+        }
+        let review = f
+            .pool()
+            .recommend(
+                &task(2).worker("review"),
+                Complexity::Complex,
+                Request::Bind,
+                None,
+            )
+            .unwrap();
+        assert_eq!(review.binding.host, "e", "{reset_before_bind}");
+        f.bound(2, "review", "e", "frontier");
+        f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
 
-    // Once b resets, task 1 binds its final review on b immediately.
-    f.usage[1].exhaustion.clear();
-    let final_review = f.select(1, "review-final").unwrap();
-    assert_eq!(final_review.host, "b");
+        f.usage[1].exhaustion.clear();
+        let final_review = f.select(1, "review-final").unwrap();
+        assert_eq!(final_review.host, "b", "{reset_before_bind}");
+    }
 }
 
 #[test]
 fn a_jointly_displaced_stage_keeps_its_claim_on_its_waiting_alternative() {
-    let mut f = five_accounts(1);
-    // Task 1's final needs b (1 slot, usable) and its first review offers b or
-    // d (1 slot, exhausted only for frontier).
-    f.rules.mix[1].models[0].accounts = vec!["b".into(), "d".into()];
-    f.bound(1, "impl", "a", "balanced");
-    f.usage[3].exhaustion =
-        serde_json::from_value(json!([{"scope":"frontier","resets_at":"20261215T000000Z"}]))
-            .unwrap();
-    f.rules.mix.extend([
-        Row {
-            role: "impl".into(),
-            class: Complexity::Complex,
-            models: vec![serde_json::from_value(offer("balanced", &["d"])).unwrap()],
-        },
-        Row {
-            role: "review".into(),
-            class: Complexity::Complex,
-            models: vec![serde_json::from_value(offer("frontier", &["e"])).unwrap()],
-        },
-    ]);
-    let why = f
-        .pool()
-        .recommend(
-            &task(2).worker("impl"),
-            Complexity::Complex,
-            Request::Bind,
-            None,
-        )
-        .unwrap_err();
-    assert_eq!(why.word(), Some(For::Room), "{why:?}");
-    assert_eq!(why.why, "impl Complex: d is held for demo#1 review");
+    // Cover both orders: flexible stage after fixed stage, and flexible stage
+    // sorting before the fixed stage (`review-final` before `review`).
+    for (flexible_final, scope, expected_holder) in [
+        (false, "frontier", "demo#1 review"),
+        (true, "final", "demo#1 review-final"),
+    ] {
+        let mut f = five_accounts(1);
+        if flexible_final {
+            f.rules.mix[1].models[0].accounts = vec!["b".into()];
+            f.rules.mix[2].models[0].accounts = vec!["b".into(), "d".into()];
+        } else {
+            f.rules.mix[1].models[0].accounts = vec!["b".into(), "d".into()];
+        }
+        f.bound(1, "impl", "a", "balanced");
+        f.usage[3].exhaustion =
+            serde_json::from_value(json!([{"scope":scope,"resets_at":"20261215T000000Z"}]))
+                .unwrap();
+        add_complex_pair(&mut f, "d", "e");
+        let why = f
+            .pool()
+            .recommend(
+                &task(2).worker("impl"),
+                Complexity::Complex,
+                Request::Bind,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(why.word(), Some(For::Room), "{flexible_final}: {why:?}");
+        assert_eq!(
+            why.why,
+            format!("impl Complex: d is held for {expected_holder}"),
+            "{flexible_final}"
+        );
+    }
 }
 
 #[test]
@@ -1870,18 +1867,7 @@ fn a_family_blocked_task_does_not_hold_another_stages_account() {
     // Task 1 also wrote with family "two", barring its entire `review` mix,
     // while `review-final` (family "three") still offers b (1 slot).
     f.wrote("two");
-    f.rules.mix.extend([
-        Row {
-            role: "impl".into(),
-            class: Complexity::Complex,
-            models: vec![serde_json::from_value(offer("balanced", &["b"])).unwrap()],
-        },
-        Row {
-            role: "review".into(),
-            class: Complexity::Complex,
-            models: vec![serde_json::from_value(offer("frontier", &["e"])).unwrap()],
-        },
-    ]);
+    add_complex_pair(&mut f, "b", "e");
     let pick = f
         .pool()
         .recommend(

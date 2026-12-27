@@ -355,7 +355,8 @@ impl Handling<'_> {
         self.reading.restore(hub, &task, &mut s).await?;
         let rules = rules(hub).await?;
         let usage = self.reading.usage(hub).await?;
-        let signed_out = allowance::signed_out(hub).await?;
+        let (signed_out, waiting) = allowance::state(hub).await?;
+        s.waiting_accounts = waiting;
         let now = hub.clock().now();
         let own = current.account.clone().zip(current.model.clone());
         // A reading for a login that moved cannot revive the old binding.

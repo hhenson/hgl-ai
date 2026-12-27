@@ -173,6 +173,24 @@ pub(crate) async fn signed_out(hub: &dyn Hub) -> Result<BTreeSet<Login>> {
     Ok(Known::read(hub).await?.0.signed_out())
 }
 
+/// The logins that are signed out, and the accounts each task is listed as
+/// waiting for an allowance on (from the same document).
+pub(crate) async fn state(
+    hub: &dyn Hub,
+) -> Result<(BTreeSet<Login>, BTreeMap<Task, BTreeSet<String>>)> {
+    let (known, _) = Known::read(hub).await?;
+    let out = known.signed_out();
+    let waiting = known
+        .waits
+        .into_iter()
+        .map(|(task, short)| {
+            let accounts = short.spent.into_iter().map(|o| o.account).collect();
+            (task, accounts)
+        })
+        .collect();
+    Ok((out, waiting))
+}
+
 /// Whether this turn is over and its allowance ran out. The bridge states it as
 /// `ended`: only an outcome `failed` has the phase of that name.
 pub(crate) fn spent_by(turn: &serde_json::Value) -> bool {

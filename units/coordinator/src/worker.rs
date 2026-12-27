@@ -1368,24 +1368,45 @@ impl Pool<'_> {
         let mut room = crate::cap::Room::default();
         let mut fitted = Vec::new();
         let mut waiting = Vec::new();
+        let mut saved_waiting: BTreeMap<Worker, Vec<Vec<Binding>>> = BTreeMap::new();
         let mut claim_id = 0usize;
         for entry in stages {
-            if !entry.usable.is_empty()
-                && room
-                    .reserve_claim(self.rules, counts, &entry.stage, claim_id, &entry.usable)
-                    .is_ok()
-            {
-                claim_id += 1;
-                fitted.push(Claim {
-                    waiting: false,
-                    stage: entry.stage,
-                    options: entry.usable,
-                });
-            } else {
-                claim_id += 1;
-                for options in entry.waiting {
-                    waiting.push((entry.stage.clone(), options));
+            if !entry.usable.is_empty() {
+                let res = room.reserve_claim(
+                    self.rules,
+                    counts,
+                    &entry.stage,
+                    claim_id,
+                    &entry.usable,
+                );
+                match res {
+                    Ok(()) => {
+                        claim_id += 1;
+                        let kept = self.snapshot.waits_for_any(&entry.stage.task, &entry.usable);
+                        if !entry.waiting.is_empty() {
+                            saved_waiting.insert(entry.stage.clone(), entry.waiting);
+                        }
+                        fitted.push(Claim {
+                            waiting: kept,
+                            stage: entry.stage,
+                            options: entry.usable,
+                        });
+                        continue;
+                    }
+                    Err(blockers) => {
+                        for blocker in blockers {
+                            if let Some(alts) = saved_waiting.remove(&blocker) {
+                                for options in alts {
+                                    waiting.push((blocker.clone(), options));
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            claim_id += 1;
+            for options in entry.waiting {
+                waiting.push((entry.stage.clone(), options));
             }
         }
         for (stage, options) in waiting {
