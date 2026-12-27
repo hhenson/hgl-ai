@@ -42,12 +42,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Services",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
+# Exercise the actual SCM status and control values on every test host.
+windows-sys = { version = "0.61", features = ["Win32_System_Services"] }
 
 [[test]]
 name = "contracts"

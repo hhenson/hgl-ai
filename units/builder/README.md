@@ -450,7 +450,12 @@ A start reads the peaks from the hub's records of this host's builds. The builde
 processes of a lane share those of their steps in `ledger/.peaks`, so a handover
 loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
-process ends. Waits for memory share one line across handover.
+process ends.
+
+During handover ordinary steps in a new pool wait while an earlier live
+pool has a queued step. Gates can start as soon as memory is free. Both
+pools count running reservations under the pool lock. A gate that joins
+an outgoing build waits for its result and leaves its priority unchanged.
 
 While a ready step waits, the build's `status.json` records the first such
 step under `admission`. It includes the requested `jobs`, the reason
@@ -482,10 +487,13 @@ A build gets its checkout and its place on the host together, so a waiting build
 neither. The next free place goes to the first waiting build whose checkout is free: a
 gate before any ordinary build, then arrival order within each class.
 A gate whose checkout is in use changes the order of no other build.
-At the step pool gates also pass ordinary requests, even after their
+Within a step pool gates also pass ordinary requests, even after their
 backfill window expires.
 
-Artifact and release builds take turns by repository and unit on this host.
+Artifact and release builds take turns by repository, unit, platform and
+architecture across hosts. Each host records its intent before checking for
+running builds and earlier intents in hub revision order. A waiting peer
+returns its slot and names the build it waits for.
 Different units can run together. Each borrows the first free detached task
 checkout from 9300000000000000000 upwards, above the signed forge issue
 range. These numbers appear in `tree list`. Tree owns the claim as for Ready,
@@ -493,7 +501,8 @@ and the builder verifies the exact head and its ancestry on main. The real
 landing keeps its own task number for cleanup.
 
 Before starting a queued artifact the builder checks for a later landing of
-that unit for the same platform and architecture. The older build ends as
+that unit for the same platform and architecture. A queued submission in the
+ownership record counts even before its build record exists. The older build ends as
 `not-run` and names the newer build. Explicit retries keep their turn.
 Recipe activation uses the dedicated main checkout. Builds arriving during
 the refresh wait without a slot until the recipe has been checked.

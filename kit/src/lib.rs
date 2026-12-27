@@ -8,6 +8,7 @@
 extern crate self as hgl_ai_kit;
 
 pub mod adaptor;
+pub mod admission;
 pub mod clock;
 pub mod command;
 pub mod hub;

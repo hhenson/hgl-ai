@@ -1,12 +1,15 @@
-//! `hgl-ai seat add|list|remove`: this host's seats in `config.toml` (docs/design.md §3).
+//! Seat configuration and review publisher placement.
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use hgl_ai_config::{Binding, Config, CostClass, SeatConfig};
 use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 
-use super::{Ctx, EXIT_OK};
+use super::{Ctx, EXIT_OK, client::relabel::guard_config_edit};
+
+mod review;
 
 const APPLY_SEAT_CHANGE: &str = "Running bridges reload seat edits automatically. Changes to the bridge role or other configuration may require `hgl-ai bridge handover`.";
 
@@ -22,6 +25,12 @@ enum Cmd {
     Add(AddArgs),
     /// List the seats with their resolved models.
     List,
+    /// Register an existing reviewer on a bridge in this review verifier's configuration.
+    RegisterReview {
+        name: Seat,
+        #[arg(long)]
+        host: String,
+    },
     /// Remove a seat.
     Remove { name: Seat },
 }
@@ -68,6 +77,9 @@ struct AddArgs {
     /// without it a controller is interactive (`agent start`, `note wait`).
     #[arg(long)]
     headless: bool,
+    /// Also register this reviewer in a trusted verifier's config (repeat for each verifier).
+    #[arg(long, value_name = "FILE")]
+    review_config: Vec<PathBuf>,
 }
 
 fn fallback(s: &str) -> Result<Binding, String> {
@@ -86,14 +98,21 @@ fn fallback(s: &str) -> Result<Binding, String> {
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    run_with_seat_check(ctx, args, hgl_ai_bus::privilege::check_seats)
+}
+
+fn run_with_seat_check(
+    ctx: &Ctx,
+    args: Args,
+    check_seats: impl FnOnce(&Config) -> hgl_ai_bus::Result<()>,
+) -> anyhow::Result<i32> {
     let path = ctx.config_path()?;
-    let mut cfg = ctx.load_config()?;
     match args.cmd {
         Cmd::Add(a) => {
-            if cfg.seat(a.name.as_str()).is_some() {
-                bail!("seat {} exists; remove it first", a.name);
+            if !a.review_config.is_empty() && a.role != Role::Reviewer {
+                bail!("--review-config requires --role reviewer");
             }
-            cfg.seats.push(SeatConfig {
+            let seat = SeatConfig {
                 name: a.name.clone(),
                 role: a.role,
                 binding: Binding {
@@ -109,23 +128,49 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 fallback: a.fallback,
                 memcap_gb: None,
                 headless: a.headless,
-            });
-            hgl_ai_bus::privilege::check_seats(&cfg)?;
-            cfg.validate()?;
-            if let Some(why) = cfg
-                .seats
-                .last()
-                .and_then(|s| s.binding.profile.as_deref())
-                .and_then(|name| hgl_ai_usage::auth::login_refusal(&cfg, name))
-            {
-                bail!("seat {}: {why}", a.name);
+            };
+            let _relabel = guard_config_edit(&path)?;
+            let edit = review::lock_config(&path)?;
+            let mut cfg = ctx.load_config()?;
+            match cfg.seat(a.name.as_str()) {
+                Some(existing) if !a.review_config.is_empty() && *existing == seat => {}
+                Some(_) => bail!("seat {} exists; remove it first", a.name),
+                None => {
+                    cfg.seats.push(seat);
+                    check_seats(&cfg)?;
+                    cfg.validate()?;
+                    let seat = cfg.seat(a.name.as_str()).expect("added");
+                    if let Some(why) = seat
+                        .binding
+                        .profile
+                        .as_deref()
+                        .and_then(|name| hgl_ai_usage::auth::login_refusal(&cfg, name))
+                    {
+                        bail!("seat {}: {why}", a.name);
+                    }
+                    cfg.save(&path)
+                        .with_context(|| format!("seat {}", a.name))?;
+                    println!("added {}. {APPLY_SEAT_CHANGE}", describe(&cfg, seat));
+                }
             }
-            cfg.save(&path)
-                .with_context(|| format!("seat {}", a.name))?;
-            let s = cfg.seat(a.name.as_str()).expect("added");
-            println!("added {}. {APPLY_SEAT_CHANGE}", describe(&cfg, s));
+            drop(edit);
+            for verifier in &a.review_config {
+                review::register(verifier, &cfg.host, &a.name).with_context(|| {
+                    format!(
+                        "seat {} is configured locally; registration in {} failed. Retry the same seat add command after correcting the verifier",
+                        a.name, verifier.display()
+                    )
+                })?;
+            }
+            if a.role == Role::Reviewer && a.review_config.is_empty() {
+                println!(
+                    "For other review verifiers, run `hgl-ai --config FILE seat register-review {} --host {}` for each profile that needs this bridge placement.",
+                    a.name, cfg.host
+                );
+            }
         }
         Cmd::List => {
+            let cfg = ctx.load_config()?;
             if ctx.json {
                 let v: Vec<serde_json::Value> = cfg.seats.iter().map(|s| json(&cfg, s)).collect();
                 println!("{}", serde_json::Value::Array(v));
@@ -139,6 +184,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
         }
         Cmd::Remove { name } => {
+            let _relabel = guard_config_edit(&path)?;
+            let _edit = review::lock_config(&path)?;
+            let mut cfg = ctx.load_config()?;
             let before = cfg.seats.len();
             cfg.seats.retain(|s| s.name != name);
             if cfg.seats.len() == before {
@@ -147,6 +195,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             cfg.save(&path)?;
             println!("removed seat {name}. {APPLY_SEAT_CHANGE}");
         }
+        Cmd::RegisterReview { name, host } => review::register(&path, &host, &name)?,
     }
     Ok(EXIT_OK)
 }

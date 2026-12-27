@@ -35,6 +35,7 @@ pub(crate) struct Script {
     pub freed: tokio::sync::Notify,
     pub run: Mutex<Option<Arc<Run>>>,
     pub kept: AtomicBool,
+    pub kept_dir: Mutex<Option<String>>,
     pub kit: AtomicBool,
 }
 
@@ -281,8 +282,9 @@ impl Executor for Script {
     fn unsettled(&self) -> bool {
         self.kept.load(Ordering::Relaxed)
     }
-    fn settle(&self, _: Option<&str>) -> Result<(), HostError> {
-        if self.unsettled() {
+    fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
+        let kept = self.kept_dir.lock().unwrap();
+        if self.unsettled() && (dir.is_none() || kept.is_none() || kept.as_deref() == dir) {
             return Err(HostError::Failed("command still running".into()));
         }
         Ok(())

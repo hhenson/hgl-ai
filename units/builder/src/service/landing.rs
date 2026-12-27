@@ -42,6 +42,12 @@ fn unsubmitted<'a>(r: &'a Value, rows: &[Value]) -> Option<&'a Value> {
     (!submitted).then_some(next)
 }
 
+fn same_target(r: &Value, other: &Value) -> bool {
+    ["repo", "unit", "platform", "arch"]
+        .iter()
+        .all(|k| r[*k] == other[*k])
+}
+
 /// Compare original landing deliveries, never the issue numbers, build ID
 /// suffixes or the order in which builders happened to resume their queues.
 pub(super) fn newer<'a>(r: &Value, rows: impl Iterator<Item = &'a Value>) -> Option<&'a str> {
@@ -65,10 +71,7 @@ pub(super) fn newer<'a>(r: &Value, rows: impl Iterator<Item = &'a Value>) -> Opt
     rows.filter(|next| {
         next["purpose"] == "artifact"
             && next["landing"].is_u64()
-            && next["repo"] == r["repo"]
-            && next["unit"] == r["unit"]
-            && next["platform"] == r["platform"]
-            && next["arch"] == r["arch"]
+            && same_target(r, next)
             && next["retry_of"].is_null()
             && next["replaces"].is_null()
             && later(next)
@@ -78,7 +81,63 @@ pub(super) fn newer<'a>(r: &Value, rows: impl Iterator<Item = &'a Value>) -> Opt
     .and_then(|next| next["id"].as_str())
 }
 
+pub(super) enum UnitTurn {
+    Start,
+    Wait(String),
+    Superseded(String),
+}
+
+pub(super) fn starting_or_running(r: &Value) -> bool {
+    r["status"] == "running" || r["status"] == "queued" && r["starting_unit"] == true
+}
+
 impl Worker {
+    /// Each host announces its start before reading the others. Revisions in
+    /// the builder bucket increase across keys. Of simultaneous contenders
+    /// only the first can see no earlier announcement. A running build keeps
+    /// the turn even when progress writes have raised its revision.
+    pub(super) async fn unit_turn(&self, h: &dyn Hub, d: &Doc) -> Result<UnitTurn> {
+        let r = &d.value;
+        let claims = if r["landing"].is_u64() && h.host().is_some() {
+            let held = self
+                .artifact_claims
+                .get_or_try_init(|| h.doc_hold(CLAIMS))
+                .await?;
+            Some(held.newest().await?)
+        } else {
+            None
+        };
+        // Read projections second. A claim retains its queued submission
+        // forever, even after the projected build was cancelled or moved.
+        let history = self.history(h).await?;
+        let unprojected = claims
+            .iter()
+            .flat_map(|docs| docs.iter())
+            .filter_map(|(name, doc)| {
+                let id = name.strip_prefix(CLAIMS)?;
+                let row = &doc.value["submission"];
+                (row["status"] == "queued" && row["id"] == id && !history.contains_key(&key(id)))
+                    .then_some(row)
+            });
+        let rows = history.values().map(|doc| &doc.value);
+        if let Some(id) = newer(r, rows.chain(unprojected)) {
+            return Ok(UnitTurn::Superseded(id.into()));
+        }
+        for other in history.values() {
+            let v = &other.value;
+            if v["host"] != r["host"]
+                && v["id"] != r["id"]
+                && crate::lane::pooled(v)
+                && same_target(r, v)
+                && starting_or_running(v)
+                && (v["status"] == "running" || other.revision < d.revision)
+            {
+                return Ok(UnitTurn::Wait(field(v, "id")?.into()));
+            }
+        }
+        Ok(UnitTurn::Start)
+    }
+
     // A queued build or a claim has no checkout version yet. Its head
     // may still identify that version through a snapshot or Git history.
     async fn can_supply(

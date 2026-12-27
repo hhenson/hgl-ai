@@ -25,6 +25,8 @@ pub(super) type Tree = Option<(String, u64)>;
 /// What a build asks for.
 enum Ask {
     Build(Tree, String, Option<Gate>, Option<String>),
+    /// A build of this unit already starting or running on a peer.
+    Peer(String),
     /// The end of a build that replaces an input. Like the next, nothing here gives it.
     Inputs,
     /// The end of a drain.
@@ -124,7 +126,7 @@ impl Held {
             Ask::Build(tree, _, gate, _) => {
                 !self.capped(ask) && self.trees.get(tree).is_none_or(|users| users.accepts(gate))
             }
-            Ask::Inputs | Ask::Resume => false,
+            Ask::Inputs | Ask::Resume | Ask::Peer(_) => false,
             #[cfg(test)]
             Ask::Slot => true,
         };
@@ -155,7 +157,9 @@ impl Held {
         let mut deferred = Vec::new();
         let mut same: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (n, (turn, ask)) in &self.line {
-            if after_activation(*n, ask) {
+            if let Ask::Peer(id) = ask {
+                deferred.push((*n, For::Tree(id.clone())));
+            } else if after_activation(*n, ask) {
                 deferred.push((*n, For::Activation));
             } else if self.capped(ask) {
                 deferred.push((*n, For::TestSlot));
@@ -947,6 +951,16 @@ impl Worker {
         let _end = cancel.hook(move || wake.notify_one());
         let wake = stop.clone();
         let _closing = self.closing.hook(move || wake.notify_one());
+        // A successor can inherit a queued announcement from a stopped
+        // process. It competes afresh, including if this host is drained.
+        if d.value
+            .as_object_mut()
+            .unwrap()
+            .remove("starting_unit")
+            .is_some()
+        {
+            self.save(h, d).await?;
+        }
         let turn = turn(&d.value);
         let mut row = Row::of(d);
         loop {
@@ -1013,21 +1027,56 @@ impl Worker {
                 continue;
             }
             self.settle(h, &mut row).await?;
-            // Look again after waiting, while holding this unit's turn.
-            // A newer landing can have arrived while all slots were busy.
-            if row.doc.value["landing"].is_u64() {
-                let history = self.history(h).await?;
-                if let Some(by) = landing::newer(&row.doc.value, history.values().map(|d| &d.value))
-                {
-                    let reason = format!("newer landing in build {by}");
-                    waits_no_more(&mut row.doc.value);
-                    row.doc.value["superseded_by"] = by.into();
-                    drop((tree, slot));
-                    self.conclude(h, row.doc.clone(), Some(&reason)).await?;
-                    return Ok(None);
+            let fleet = h.host().is_some() && crate::lane::pooled(&row.doc.value);
+            if fleet {
+                row.doc.value["starting_unit"] = true.into();
+                self.save(h, row.doc).await?;
+            }
+            if fleet || row.doc.value["landing"].is_u64() {
+                let decision = self.unit_turn(h, row.doc).await?;
+                row.doc
+                    .value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("starting_unit");
+                match decision {
+                    landing::UnitTurn::Superseded(by) => {
+                        let reason = format!("newer landing in build {by}");
+                        waits_no_more(&mut row.doc.value);
+                        row.doc.value["superseded_by"] = by.into();
+                        drop((tree, slot));
+                        self.conclude(h, row.doc.clone(), Some(&reason)).await?;
+                        return Ok(None);
+                    }
+                    landing::UnitTurn::Wait(id) => {
+                        drop((tree, slot));
+                        self.save(h, row.doc).await?;
+                        deadline::queued();
+                        let ended = async {
+                            let mut updates = h.doc_watch(&key(&id)).await?;
+                            loop {
+                                tokio::select! {
+                                    () = stop.notified() => return Ok(()),
+                                    () = self.slots.closed() => return Ok(()),
+                                    next = updates.next() => {
+                                        if !landing::starting_or_running(&next.context("build stream ended")??.value) {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let asker = self.slots.ask(asked, turn, Ask::Peer(id.clone()));
+                        self.wait_for(h, &mut row, &asker, "", ended).await?;
+                        continue;
+                    }
+                    landing::UnitTurn::Start => {}
                 }
             }
             if self.starts_none() {
+                if fleet {
+                    self.save(h, row.doc).await?;
+                }
                 return Ok(None);
             }
             // Before the record says so: the next builder tells by the file whether the
@@ -1035,6 +1084,9 @@ impl Worker {
             let id = field(&row.doc.value, "id")?;
             if !self.live.take(id).context("cannot hold the build")? {
                 tracing::error!(%id, "another process of this host runs this queued build");
+                if fleet {
+                    self.save(h, row.doc).await?;
+                }
                 return Ok(None);
             }
             waits_no_more(&mut row.doc.value);

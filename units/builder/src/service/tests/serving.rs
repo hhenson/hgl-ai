@@ -2548,6 +2548,42 @@ async fn figures_are_followed_into_a_rules_bucket_made_again() {
     follow.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_kept_writer_only_blocks_its_own_pool_checkout() {
+    let site = Site::new("").await;
+    let lane = &site.worker.lane;
+    let first = crate::lane::FIRST_POOL_TREE;
+    let second = format!("host-a=demo={}", first + 1);
+    let kept = site.root.path().canonicalize().unwrap();
+    let dir = kept.join("busy");
+    fs::create_dir(&dir).unwrap();
+    *site.script.kept_dir.lock().unwrap() = Some(dir.to_str().unwrap().into());
+    site.script
+        .kept
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut tree = site.script.tree.lock().unwrap();
+        tree.checkout["key"] = second.clone().into();
+        tree.list = Some(json!([
+            {"host":"host-a","key":format!("host-a=demo={first}"),"path":dir,
+             "user":{"kind":"build","build":FIRST}},
+            {"host":"host-a","key":second,"path":tree.checkout["dir"]}
+        ]));
+    }
+    let row = landed_artifact(SECOND, "two", 1);
+    let cancel = Cancel::default();
+    // An unknown writer still fences even the second directory.
+    let scoped = site.script.kept_dir.lock().unwrap().take();
+    assert!(lane.take(&row, &cancel).is_err());
+    *site.script.kept_dir.lock().unwrap() = scoped;
+    let (_, taken) = lane.take(&row, &cancel).unwrap();
+    assert_eq!(taken, second);
+    assert!(lane.free(&taken, SECOND).unwrap());
+    let tree = site.script.tree.lock().unwrap();
+    assert_eq!(tree.makes.len(), 1);
+    assert_eq!(tree.makes[0]["task"]["issue"], first + 1);
+}
+
 fn landed_artifact(id: &str, unit: &str, seq: u64) -> Value {
     let mut r = record(id, "queued");
     r["purpose"] = "artifact".into();

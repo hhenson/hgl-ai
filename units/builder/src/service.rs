@@ -426,6 +426,7 @@ pub struct Worker {
     lane: Arc<Lane>,
     admin: Arc<dyn Admin>,
     history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
+    artifact_claims: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
     /// From taking the checkout through its verified release, even across
@@ -476,6 +477,7 @@ impl Worker {
             shows: Default::default(),
             admin: lane.clone(),
             history: Default::default(),
+            artifact_claims: Default::default(),
             lane,
             active: Default::default(),
             slots: queue::Places::new(slots),
@@ -1854,6 +1856,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "landing",
         "landing_seq",
         "superseded_by",
+        "starting_unit",
         "fingerprint",
         "replaced",
         "replacement",

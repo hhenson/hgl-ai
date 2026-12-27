@@ -134,6 +134,12 @@ impl Drop for Lane {
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
 
+struct ListedCheckout {
+    key: String,
+    dir: Result<String>,
+    user: Value,
+}
+
 pub struct Lane {
     pub cfg: Settings,
     pub exec: Arc<dyn Executor>,
@@ -770,15 +776,20 @@ impl Lane {
     }
 
     /// Settle any former writer before asking tree to move checkout `key`.
-    fn before_change(&self, key: &str) -> Result<()> {
+    fn before_change(&self, key: &str, borrower: Option<&Value>) -> Result<bool> {
         if self.exec.unsettled() {
             let mut others = Vec::new();
             let mut listed = false;
-            for (row, dir) in self.checkouts()? {
-                if row == key {
-                    self.settle(&dir?)?;
+            for row in self.checkouts()? {
+                if row.key == key {
+                    // A kept writer on another user's claimed checkout
+                    // cannot prevent a borrower from trying the next one.
+                    if !row.user.is_null() && borrower.is_some_and(|user| *user != row.user) {
+                        return Ok(false);
+                    }
+                    self.settle(&row.dir?)?;
                     listed = true;
-                } else if let Ok(dir) = dir {
+                } else if let Ok(dir) = row.dir {
                     others.push(dir);
                 }
             }
@@ -786,11 +797,11 @@ impl Lane {
                 self.settle_new(others)?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
-        self.before_change(key)?;
+        self.before_change(key, None)?;
         self.tree(cmd, &[], Some(request))
     }
 
@@ -807,7 +818,9 @@ impl Lane {
         for issue in FIRST_POOL_TREE..=9_999_999_999_999_999_999 {
             ensure!(!cancel.is_cancelled(), "ended");
             let key = format!("{}={repo}={issue}", self.cfg.host);
-            self.before_change(&key)?;
+            if !self.before_change(&key, Some(user))? {
+                continue;
+            }
             let request = json!({"task":{"repo":repo,"issue":issue},"user":user,"at":head});
             let (exit, result) = self.tree_command("make", &[], Some(request))?;
             if exit == Some(1) && matches!(result["code"].as_str(), Some("in-use" | "removed")) {
@@ -841,7 +854,7 @@ impl Lane {
         let _one = self.looking.lock().unwrap_or_else(|e| e.into_inner());
         let free = || {
             let listed = self.checkouts()?.into_iter();
-            self.settle_new(listed.filter_map(|(_, dir)| dir.ok()).collect())
+            self.settle_new(listed.filter_map(|row| row.dir.ok()).collect())
         };
         let refuses = self.ssh.is_none() && self.exec.unsettled() && free().is_err();
         self.refuses
@@ -880,13 +893,17 @@ impl Lane {
     }
 
     /// The key and directory of each checkout that tree lists for this host.
-    fn checkouts(&self) -> Result<Vec<(String, Result<String>)>> {
+    fn checkouts(&self) -> Result<Vec<ListedCheckout>> {
         let rows = self.tree("list", &[], None)?;
         let mut found = Vec::new();
         for row in rows.as_array().context("invalid tree list")? {
             if row["host"] == self.cfg.host {
                 let dir = self.checkout_dir(&json!({"dir":row["path"]}));
-                found.push((field(row, "key")?.to_owned(), dir));
+                found.push(ListedCheckout {
+                    key: field(row, "key")?.to_owned(),
+                    dir,
+                    user: row["user"].clone(),
+                });
             }
         }
         Ok(found)
@@ -895,7 +912,7 @@ impl Lane {
     /// Before tree removes the checkouts of `place`.
     pub(crate) fn settle_place(&self, place: &str) -> Result<()> {
         if self.exec.unsettled() {
-            for (key, dir) in self.checkouts()? {
+            for ListedCheckout { key, dir, .. } in self.checkouts()? {
                 if key
                     .strip_prefix(place)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
