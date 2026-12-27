@@ -113,6 +113,8 @@ impl Line {
 
 /// A run in the line, until it is dropped.
 pub(super) struct Turn {
+    // Holding a place does not mean the run has left the durable queue.
+    pub(super) queued: bool,
     line: Arc<tokio::sync::watch::Sender<Line>>,
     id: String,
 }
@@ -142,8 +144,7 @@ impl Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         self.line.send_modify(|line| {
-            let waiting = |e: &Entry| e.id == self.id && e.at != At::Runs;
-            if line.draining && line.entries.iter().any(waiting) {
+            if line.draining && self.queued {
                 line.returned += 1;
             }
             line.entries.retain(|e| e.id != self.id);
@@ -198,6 +199,7 @@ impl Worker {
         };
         self.line.send_modify(|line| line.entries.push(entry));
         Turn {
+            queued: true,
             line: self.line.clone(),
             id,
         }

@@ -160,9 +160,6 @@ pub fn status(row: &Value, s: &Summary, way: Option<&str>) -> String {
     let mut t = fit("`--json` gives the whole run", |width, shown| {
         status_at(row, s, width, shown)
     });
-    if let Some(wait) = row["handover"].as_str() {
-        let _ = writeln!(t, "standby {wait}");
-    }
     if let Some(way) = way {
         let _ = writeln!(t, "way out: {way}");
     }
@@ -195,18 +192,13 @@ fn status_at(row: &Value, s: &Summary, width: usize, shown: usize) -> String {
     if let Some(by) = text(&row["replaced"]["by"]) {
         let _ = writeln!(o, "  replaced by test run {by}");
     }
-    body(
-        &mut o,
-        s,
-        row["steps"].as_array().map(Vec::as_slice),
-        width,
-        shown,
-    );
+    body(&mut o, s, Some(row), width, shown);
     o
 }
 
 /// All that follows the first line.
-fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown: usize) {
+fn body(o: &mut String, s: &Summary, row: Option<&Value>, width: usize, shown: usize) {
+    let rows = row.and_then(|r| r["steps"].as_array());
     if let Some(rev) = s.recipe_rev {
         let _ = write!(o, "  imported recipe r{rev}");
         if let Some(sha) = &s.checkout_sha {
@@ -252,7 +244,9 @@ fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown
     if let Some(n) = s.queue_position.filter(|_| s.status == BuildStatus::Queued) {
         let _ = writeln!(o, "  position {n} in the queue of {}", s.host);
     }
-    if let Some(r) = &s.reason {
+    if let Some(wait) = row.and_then(|r| r["handover"].as_str()) {
+        let _ = writeln!(o, "  standby {wait}");
+    } else if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
     for (name, jobs) in &s.held_jobs {

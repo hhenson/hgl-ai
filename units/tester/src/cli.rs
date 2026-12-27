@@ -196,16 +196,24 @@ pub(crate) async fn serve_lane(
         if let Some(id) = way::boot_id() {
             service = service.boot_id(&id);
         }
-        let mut running = service
-            .start(Tester::new(contracts, worker.clone()))
-            .await?;
+        // Recovery can already be fetching while the kit opens its streams.
+        // Before start returns there is no runner to stop.
+        let mut running = tokio::select! {
+            biased;
+            Some(()) = stops.next() => {
+                worker.quiesce();
+                drain(&worker, second_stop(&mut stops)).await;
+                return Ok(());
+            }
+            up = service.start(Tester::new(contracts, worker.clone())) => up?,
+        };
         if let Some(open) = open {
             let take = async {
-                if let Err(e) = resources::standby(h.as_ref(), &host, true).await {
-                    tracing::warn!(%e, "could not report standby");
-                }
-                lock = Some(FileLock::wait(path).await?);
-                if let Err(e) = resources::standby(h.as_ref(), &host, false).await {
+                lock = Some(tokio::select! {
+                    got = FileLock::wait(path) => got?,
+                    () = resources::waiting(h.as_ref(), &worker.lane) => unreachable!(),
+                });
+                if let Err(e) = resources::standby(h.as_ref(), &worker.lane, false).await {
                     tracing::warn!(%e, "could not clear standby");
                 }
                 tracing::info!("the other tester has ended: taking work");
@@ -239,7 +247,7 @@ pub(crate) async fn serve_lane(
     worker.shutdown().await;
     if standby
         && lock.is_none()
-        && let Err(e) = resources::standby(h.as_ref(), &host, false).await
+        && let Err(e) = resources::standby(h.as_ref(), &worker.lane, false).await
     {
         tracing::warn!(%e, "could not clear standby");
     }
@@ -263,11 +271,7 @@ async fn finish(
 ) -> Result<()> {
     worker.quiesce();
     tracing::info!("stopping: no new test starts, a second signal ends those that run");
-    let again = async {
-        if stops.next().await.is_none() {
-            std::future::pending().await
-        }
-    };
+    let again = second_stop(stops);
     tokio::pin!(again);
     let Some(stopped) = running.stop_unless(&mut again).await else {
         return Ok(());
@@ -276,6 +280,17 @@ async fn finish(
     if let Err(error) = &stopped {
         tracing::error!(%error, "the service failed as it stopped");
     }
+    drain(worker, again).await;
+    Ok(stopped?)
+}
+
+async fn second_stop(stops: &mut (impl Stream<Item = ()> + Unpin)) {
+    if stops.next().await.is_none() {
+        std::future::pending().await
+    }
+}
+
+async fn drain(worker: &Worker, again: impl Future<Output = ()>) {
     let left = worker.at_work();
     if !left.is_empty() {
         tracing::info!(runs = %left.join(" "), "the exit waits for these");
@@ -283,9 +298,8 @@ async fn finish(
     tokio::select! {
         biased;
         () = worker.drained() => {}
-        () = &mut again => tracing::warn!("stopped again: ending what still runs"),
+        () = again => tracing::warn!("stopped again: ending what still runs"),
     }
-    Ok(stopped?)
 }
 fn override_id(value: &str) -> Result<&str> {
     ensure!(hgl_ai_kit::hub::is_id(value), "invalid request id");
@@ -817,7 +831,7 @@ pub(crate) async fn client(
                 {
                     row["load"] = json!(load);
                 }
-                if let Some(reason) = resources::handover(&row) {
+                if let Some(reason) = resources::handover(h, &mut row) {
                     row["reason"] = reason.into();
                 }
                 rows.push(row);
@@ -835,15 +849,14 @@ pub(crate) async fn client(
                 .value;
             if matches!(r["status"].as_str(), Some("queued" | "running"))
                 && let Some(host) = r["host"].as_str()
-                && let Ok(Some(row)) = h.doc_get(&format!("{IN_FORCE}{host}")).await
-                && let Some(reason) = resources::handover(&row.value)
+                && let Ok(Some(mut row)) = h.doc_get(&format!("{IN_FORCE}{host}")).await
+                && let Some(reason) = resources::handover(h, &mut row.value)
             {
                 if r["status"] == "queued" {
-                    r["reason"] = reason.into();
+                    r["reason"] = reason.clone().into();
                     r.as_object_mut().unwrap().remove("queue_position");
-                } else {
-                    r["handover"] = reason.into();
                 }
+                r["handover"] = reason.into();
             }
             let mut s: crate::build::Summary = serde_json::from_value(r.clone())?;
             s.wall_ms = s.wall_ms_at(h.clock().now());

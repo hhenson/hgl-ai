@@ -2,6 +2,44 @@
 use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, start_gated, until, waits};
 use super::*;
 
+/// The kit has not published up yet, but recovered work is already fetching.
+/// Stop must interrupt both waits. Losing the return write's reply and the
+/// next read must leave the durable queue intact.
+#[tokio::test]
+async fn stop_during_service_start_reconciles_a_lost_return_to_the_queue() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, _) = pack_files(&p, BTreeMap::new()).await;
+    let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), worker(dir.path()));
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: h.clone(),
+    };
+    assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
+    let cut = cut::Cut::new(h.clone());
+    cut.stall_publish("evt.tester.up");
+    let mut reads = p.connect("builder").requests("builder").await.unwrap();
+    let (stop, signals) = futures::channel::mpsc::unbounded();
+    let cfg = json!({"host":"test-a","root":dir.path()});
+    let cfg = serde_json::from_value(cfg).unwrap();
+    let slot = crate::cli::serve_lane(cut.clone(), cfg, signals, Lane::new);
+    let served = tokio::spawn(slot);
+    cut.publish_stalled.notified().await;
+    reads.next().await.unwrap().unwrap().ack().await.unwrap();
+    let name = format!("doc.tester.run.{GATE_RUN}");
+    cut.lose_update_and_readback(&name);
+    stop.unbounded_send(()).unwrap();
+    cut.read_failed.notified().await;
+    p.clock.advance(chrono::Duration::seconds(1));
+    served.await.unwrap().unwrap();
+    let row = h.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(row["status"], "queued", "{row}");
+    assert!(row["taking"].is_null());
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+}
+
 /// No builder reply or clock advance releases the first slot. Only the second
 /// slot can get the files, and the original sixteen ids must all get verdicts.
 #[tokio::test]
@@ -10,7 +48,14 @@ async fn a_pair_hands_sixteen_pending_reads_to_the_next_slot() {
     let p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let h = p.connect("tester");
-    let (built, files) = pack_files(&p, BTreeMap::new()).await;
+    let (built, mut files) = pack_files(&p, BTreeMap::new()).await;
+    let mut gate = Gate::new();
+    let pipes = gate.pipes();
+    let step = std::time::Duration::from_secs(60);
+    let recipe = files.get_mut("artifacts/pack/tests.toml").unwrap();
+    let text = std::str::from_utf8(recipe).unwrap();
+    let command = format!("name='unit'\ntime='{}s'", step.as_secs());
+    *recipe = text.replace("name='unit'", &command).into_bytes();
     let seed = worker(dir.path());
     seed.quiesce();
     let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), seed);
@@ -32,11 +77,18 @@ async fn a_pair_hands_sixteen_pending_reads_to_the_next_slot() {
     assert_eq!(runs.len(), 16);
     assert!(runs.iter().all(|r| r["status"] == "queued"));
 
+    let build = runs[0]["build"].as_str().unwrap();
+    files.insert(format!("{build}:{CHECK}"), gate.program.clone());
     let start_slot = || {
         let cfg = json!({"host":"test-a","root":dir.path(),"resources":{"slots":16}});
         let (signal, signals) = futures::channel::mpsc::unbounded();
         let cfg = serde_json::from_value(cfg).unwrap();
-        let slot = crate::cli::serve_lane(h.clone(), cfg, signals, Lane::new);
+        let pipes = pipes.clone();
+        let slot = crate::cli::serve_lane(h.clone(), cfg, signals, move |cfg| {
+            let mut lane = Lane::new(cfg)?;
+            lane.launcher.marks.push(pipes);
+            Ok(lane)
+        });
         (signal, tokio::spawn(slot))
     };
     // A pending stop and an immediately available root must choose the stop.
@@ -67,16 +119,20 @@ async fn a_pair_hands_sixteen_pending_reads_to_the_next_slot() {
         .unwrap();
     assert!(status.value["handover"].as_str().unwrap().contains(id));
 
-    let before = h.clock().now();
+    let mut record = h.doc_watch(&format!("doc.tester.run.{id}")).await.unwrap();
+    drop(reads);
+    let before = std::time::Instant::now();
     stop.unbounded_send(()).unwrap();
     first.await.unwrap().unwrap();
-    // A new read while the builder is still silent proves takeover before
-    // even one step's time can elapse on the scripted clock.
-    let delivery = reads.next().await.unwrap().unwrap();
-    assert_eq!(h.clock().now(), before);
-    drop(delivery);
-    drop(reads);
     let server = builder(&p, files).await;
+    // A pipe from inside the successor's packed program proves a real step
+    // has started. Compare the entire pause with that step's recipe budget.
+    gate.reached(until(&mut record, |r| r["published"] == true))
+        .await;
+    let pause = before.elapsed();
+    gate.open();
+    // test-sleeps: exception: #6265 measures the real pause after the step signals its start.
+    assert!(pause < step, "handover took {pause:?}, step limit {step:?}");
     for r in runs {
         let key = format!("doc.tester.run.{}", r["id"].as_str().unwrap());
         let mut record = h.doc_watch(&key).await.unwrap();

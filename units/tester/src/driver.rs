@@ -15,6 +15,7 @@ mod capacity;
 mod failed;
 pub(crate) mod figures;
 pub(crate) mod peaks;
+mod resident;
 mod schedule;
 mod step;
 pub(crate) mod times;

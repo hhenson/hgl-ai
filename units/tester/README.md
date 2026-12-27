@@ -203,6 +203,9 @@ more messages and starts no more tests. A stop takes precedence over a
 simultaneous offer. A run still fetching its pack or the build under test drops
 the read, removes partial files and returns to the queue with its original ID.
 The next tester keeps the admission claim and sends no duplicate start event.
+This also applies while the service is still announcing its start. If the hub
+loses the reply to the queue write, the tester reconciles the run record
+before deciding whether work remains.
 A run past preparation finishes and sends its result. The tester then exits
 with code 0. A run that waits for its task,
 its place or another run's result stays `queued`, and the next start takes it up,
@@ -228,7 +231,12 @@ ending the commands that were left finishes that first, and keeps the lock until
 over, as where a launch record proves nothing, ends with the error.
 
 During hand-over, `test resources` and `test status RUN` show the outgoing
-process ID and the run IDs it still holds. The host row records when a queue
+process ID and the run IDs it still holds. When an older tester reports only
+counts, the standby reads the live locks and checks which runs have started.
+The standby refreshes its marker every 10 seconds. After 30 seconds without
+a refresh, the commands show the run's own queue reason again.
+
+The host row records when a queue
 first has a free place and resets that time on a step start. It also reports
 the threshold for the queue alert tracked in #6292. Set `queue_stall_seconds`
 under `[tester]` and restart to change the default of 180 seconds. Zero

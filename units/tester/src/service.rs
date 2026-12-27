@@ -738,8 +738,10 @@ impl Worker {
     /// Begin no run from now on (hgl-ai#4091). One that waits leaves its place
     /// and stays `queued` in its record, for the next start to take up.
     pub fn quiesce(&self) {
-        self.quiet.send_replace(true);
-        self.line.send_modify(|line| line.draining = true);
+        self.line.send_modify(|line| {
+            line.draining = true;
+            self.quiet.send_replace(true);
+        });
     }
     async fn quieted(&self) {
         let mut quiet = self.quiet.subscribe();
@@ -1013,7 +1015,7 @@ impl Worker {
                 replaced::check(h.as_ref(), &d.value, &b).await?;
                 // Only the answer starts it: until then it waited for the leader.
                 begun.store(true, Ordering::Relaxed);
-                let Some(d) = self.begin(h.as_ref(), id).await? else {
+                let Some(d) = self.begin(h.as_ref(), id, None).await? else {
                     return Ok(());
                 };
                 let own: Summary = serde_json::from_value(d.value)?;
@@ -1025,7 +1027,7 @@ impl Worker {
         let r = &d.value;
         let of = task(r).map(|t| t.to_string());
         let lock = of.clone().map(|t| self.tasks.get(t));
-        let turn = self.enter(id, of);
+        let mut turn = self.enter(id, of);
         let _task = match &lock {
             Some(l) => Some(self.wait_for(h.as_ref(), id, l, cancel).await?),
             None => None,
@@ -1038,7 +1040,7 @@ impl Worker {
         replaced::check(h.as_ref(), r, &b).await?;
         ensure!(!cancel.is_cancelled(), "ended");
         begun.store(true, Ordering::Relaxed);
-        let Some(d) = self.begin(h.as_ref(), id).await? else {
+        let Some(d) = self.begin(h.as_ref(), id, Some(&mut turn)).await? else {
             return Ok(());
         };
         let r = &d.value;
@@ -1100,8 +1102,7 @@ impl Worker {
         .await??;
         let requeue = || {
             amend(h, id, |row| {
-                ensure!(!cancel.is_cancelled(), "ended");
-                if row["status"] != "running" {
+                if row["status"] != "running" || cancel.is_cancelled() {
                     return Ok(false);
                 }
                 row["status"] = "queued".into();
@@ -1109,12 +1110,34 @@ impl Worker {
                 Ok(true)
             })
         };
-        // A lost acknowledgement can leave the row queued already.
-        let saved = match requeue().await {
-            Ok(d) => d,
-            Err(e) if e.is::<HubError>() => requeue().await?,
-            Err(e) => return Err(e),
+        // A lost acknowledgement can leave the row queued already. A hub
+        // error here is never a test outcome. Reconcile until the row is
+        // known or a second stop leaves recovery to the next process.
+        let initial = match requeue().await {
+            Err(e) if unreachable(&e) => requeue().await,
+            result => result,
         };
+        let saved = match initial {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(%id, %e, "checking the return to the queue");
+                let mut stop = self.stop.subscribe();
+                let stopped = async {
+                    let _ = stop.wait_for(|s| *s).await;
+                    None
+                };
+                let clock = h.clock();
+                let retry = || async { requeue().await.map(|d| Some(Some(d))) };
+                let now = clock.now();
+                match retry_on_clock(clock, now, id, stopped, retry).await {
+                    Some(doc) => doc,
+                    None => return Ok(()),
+                }
+            }
+        };
+        if saved.value["status"] == "running" && cancel.is_cancelled() {
+            bail!("ended");
+        }
         if saved.value["status"] == "queued" {
             self.line.send_modify(|line| line.returned += 1);
         }
@@ -1123,7 +1146,12 @@ impl Worker {
 
     /// A queued run starts: its record says so, and then its event. `None`
     /// when something else took the run on, or ended it.
-    async fn begin(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+    async fn begin(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        turn: Option<&mut line::Turn>,
+    ) -> Result<Option<Doc>> {
         let mut started = false;
         let d = amend(h, id, |r| {
             started = r["status"] == "queued" && !*self.quiet.borrow();
@@ -1136,6 +1164,9 @@ impl Worker {
             Ok(started)
         })
         .await?;
+        if let Some(turn) = turn {
+            turn.queued = d.value["status"] == "queued";
+        }
         if !started {
             return Ok(None);
         }

@@ -429,15 +429,46 @@ impl Following {
     }
 }
 
-/// The standby changes only its own marker. The lock holder supplies the run list.
-pub(crate) async fn standby(h: &dyn Hub, host: &str, waiting: bool) -> Result<()> {
-    let name = format!("{IN_FORCE}{host}");
+// A crashed standby cannot clear its marker. Refresh it while waiting for
+// tester.lock, independently of changes to the holder's resource counts.
+const REFRESH: i64 = 10;
+
+pub(crate) async fn waiting(h: &dyn Hub, lane: &Lane) {
+    let clock = h.clock();
+    loop {
+        if let Err(e) = standby(h, lane, true).await {
+            tracing::warn!(%e, "could not report standby");
+        }
+        let next = clock.now() + chrono::Duration::seconds(REFRESH);
+        clock.until(next).await;
+    }
+}
+
+pub(crate) async fn standby(h: &dyn Hub, lane: &Lane, waiting: bool) -> Result<()> {
+    let name = format!("{IN_FORCE}{}", lane.cfg.host);
     let pid = std::process::id();
     while let Some(mut d) = h.doc_get(&name).await? {
         if waiting {
+            // Older holders write only counts. Their live locks include
+            // queued runs too, so check the records before naming the work.
+            if !d.value["slot_pid"].is_number() {
+                let live = lane.live.others()?;
+                let mut running = Vec::new();
+                for id in live.runs.keys() {
+                    if let Some(r) = h.doc_get(&key(id)).await?
+                        && r.value["status"] == "running"
+                    {
+                        running.push(id);
+                    }
+                }
+                d.value["holder_pid"] = json!(live.outgoing().map(|(pid, _)| pid));
+                d.value["holder_runs"] = json!(running);
+            }
+            let until = h.clock().now() + chrono::Duration::seconds(3 * REFRESH);
             d.value["standby_pid"] = pid.into();
+            d.value["standby_until"] = utc_stamp(until).into();
         } else if d.value["standby_pid"] == pid {
-            d.value.as_object_mut().unwrap().remove("standby_pid");
+            clear_standby(&mut d.value);
         } else {
             break;
         }
@@ -452,9 +483,32 @@ pub(crate) async fn standby(h: &dyn Hub, host: &str, waiting: bool) -> Result<()
     Ok(())
 }
 
-pub(crate) fn handover(row: &Value) -> Option<String> {
-    if !row["standby_pid"].is_number() && row["draining"] != true {
+fn clear_standby(row: &mut Value) {
+    if let Some(fields) = row.as_object_mut() {
+        for field in ["standby_pid", "standby_until", "holder_pid", "holder_runs"] {
+            fields.remove(field);
+        }
+    }
+}
+
+fn present(h: &dyn Hub, row: &Value) -> bool {
+    row["standby_pid"].is_number()
+        && row["standby_until"]
+            .as_str()
+            .and_then(hgl_ai_kit::clock::parse_stamp)
+            .is_some_and(|until| until > h.clock().now())
+}
+
+pub(crate) fn handover(h: &dyn Hub, row: &mut Value) -> Option<String> {
+    if !present(h, row) {
+        clear_standby(row);
         return None;
+    }
+    // Give the CLI the same fields across versions. Only the actual holder
+    // may persist slot_pid and running in the shared resource document.
+    if !row["slot_pid"].is_number() && row["holder_pid"].is_number() {
+        row["slot_pid"] = row["holder_pid"].take();
+        row["running"] = row["holder_runs"].take();
     }
     let pid = row["slot_pid"].as_u64()?;
     let runs = row["running"]
@@ -477,8 +531,9 @@ async fn replace(h: &dyn Hub, name: &str, v: &Value) -> Result<()> {
         let wrote = match h.doc_get(name).await? {
             Some(d) => {
                 let mut next = v.clone();
-                if d.value["slot_pid"] == v["slot_pid"] && d.value["standby_pid"].is_number() {
+                if d.value["slot_pid"] == v["slot_pid"] && present(h, &d.value) {
                     next["standby_pid"] = d.value["standby_pid"].clone();
+                    next["standby_until"] = d.value["standby_until"].clone();
                 }
                 h.doc_update(name, next, d.revision).await
             }
@@ -630,8 +685,8 @@ mod tests {
         following.take(h, None).await.unwrap();
         let since = site.row().await["idle_since"].clone();
         assert!(since.is_string());
-        standby(h, "test-a", true).await.unwrap();
         site.clock.advance(chrono::Duration::seconds(60));
+        standby(h, &w.lane, true).await.unwrap();
         w.line.send_modify(|line| line.starts += 1);
         following.show(h).await;
         let row = site.row().await;
@@ -640,12 +695,84 @@ mod tests {
         w.quiesce();
         drop(waiting);
         following.show(h).await;
+        let mut row = site.row().await;
+        assert_eq!(row["waiting"], 1);
+        assert_eq!(row["used"], 0);
+        let reason = handover(h, &mut row).unwrap();
+        assert!(reason.contains("waits for the other slot to end"));
+        assert_eq!(row["idle_since"], utc_stamp(site.clock.now()));
+        site.clock.advance(chrono::Duration::seconds(3 * REFRESH));
+        w.line.send_modify(|line| line.starts += 1);
+        following.show(h).await;
+        assert!(site.row().await["standby_pid"].is_null());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unbegun_run_returns_even_if_it_already_had_a_place() {
+        let site = Site::new();
+        let w = site.start();
+        let mut following = Following::new(&w);
+        let turn = w.enter("a", None);
+        turn.acquire(&Cancel::default()).await.unwrap();
+        assert_eq!(w.line.borrow().counts(), (1, 0));
+        // The stop drops the run before begin can commit.
+        w.quiesce();
+        drop(turn);
+        following.take(site.h.as_ref(), None).await.unwrap();
         let row = site.row().await;
         assert_eq!(row["waiting"], 1);
         assert_eq!(row["used"], 0);
-        let reason = handover(&row).unwrap();
-        assert!(reason.contains("waits for the other slot to end"));
-        assert_eq!(row["idle_since"], utc_stamp(site.clock.now()));
+        assert!(row["idle_since"].is_string());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_reports_an_old_holders_live_runs_until_its_lease_expires() {
+        let site = Site::new();
+        let h = site.h.as_ref();
+        let old = site.start();
+        let next = site.start();
+        let row = json!({"host":"test-a","used":16,"waiting":1,"in_force":null,
+            "refused":null,"unknown":[]});
+        h.doc_create(ROW, row).await.unwrap();
+        let mut held = Vec::new();
+        let mut ids = Vec::new();
+        for n in 0..16 {
+            let id = format!("20261218-181500-{n:06}");
+            held.push(old.lane.live.register(&id, n).unwrap());
+            h.doc_create(&key(&id), json!({"status":"running"}))
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let id = "20261218-181500-000017";
+        let _queued = old.lane.live.register(id, 17).unwrap();
+        let reason = "waits for a free place";
+        let run = json!({"v":1,"id":id,"repo":"demo","host":"test-a","platform":"linux",
+            "executor":"local","log_dir":"","started_at":"20261218T181500Z","steps":[],
+            "status":"queued","reason":reason,"queue_position":1});
+        h.doc_create(&key(id), run).await.unwrap();
+        standby(h, &next.lane, true).await.unwrap();
+        let args = [id.to_owned()];
+        let status = crate::cli::client(h, "status", &args, None).await.unwrap();
+        let table = crate::cli::client(h, "resources", &[], None).await.unwrap();
+        assert_eq!(table.value[0]["slot_pid"], std::process::id());
+        assert_eq!(table.value[0]["running"], json!(ids));
+        let pid = format!("pid {}", std::process::id());
+        for text in [&status.text, &table.text] {
+            assert!(text.contains(&pid), "{text}");
+            for run in &ids {
+                assert!(text.contains(run), "{text}");
+            }
+        }
+        assert!(!table.text.contains(id));
+        assert!(status.text.len() <= crate::render::TEXT_LIMIT);
+        // No clear write, as when a standby dies.
+        site.clock.advance(chrono::Duration::seconds(3 * REFRESH));
+        let status = crate::cli::client(h, "status", &args, None).await.unwrap();
+        assert_eq!(status.value["reason"], reason);
+        assert_eq!(status.value["queue_position"], 1);
+        assert!(status.value["handover"].is_null());
+        drop(held);
     }
 
     fn default_jobs(row: &Value) -> &Value {
