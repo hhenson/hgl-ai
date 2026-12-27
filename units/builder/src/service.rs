@@ -1004,18 +1004,26 @@ impl Worker {
             Some((leader, ReuseKind::Pass))
         } else {
             let input = r.clone();
-            let admitted = admit_while(h.as_ref(), &input, &name, cancel, &self.shutdown, async {
-                self.phase(h.as_ref(), &mut d, "cleanup").await?;
-                ensure!(
-                    self.free(h.as_ref(), &tree_key, &d.value).await?,
-                    "an earlier command may still run in the checkout"
-                );
-                self.phase(h.as_ref(), &mut d, "admission").await?;
-                drop(slot.take());
-                suspended = deadline::suspend(h.as_ref());
-                released = true;
-                Ok(())
-            })
+            let admitted = admit_while(
+                Some(self),
+                h.as_ref(),
+                &input,
+                &name,
+                cancel,
+                &self.shutdown,
+                async {
+                    self.phase(h.as_ref(), &mut d, "cleanup").await?;
+                    ensure!(
+                        self.free(h.as_ref(), &tree_key, &d.value).await?,
+                        "an earlier command may still run in the checkout"
+                    );
+                    self.phase(h.as_ref(), &mut d, "admission").await?;
+                    drop(slot.take());
+                    suspended = deadline::suspend(h.as_ref());
+                    released = true;
+                    Ok(())
+                },
+            )
             .await?;
             let r = &d.value;
             match admitted {
@@ -1586,7 +1594,7 @@ async fn admit_work(
     cancel: &Cancel,
 ) -> Result<Option<(Summary, ReuseKind)>> {
     let running = Cancel::default();
-    match admit_while(h, r, name, cancel, &running, async { Ok(()) }).await? {
+    match admit_while(None, h, r, name, cancel, &running, async { Ok(()) }).await? {
         Admitted::Lead => Ok(None),
         Admitted::Answer(leader, how) => Ok(Some((*leader, how))),
         Admitted::Successor => bail!("left to a successor"),
@@ -1594,6 +1602,7 @@ async fn admit_work(
 }
 
 async fn admit_while(
+    worker: Option<&Worker>,
     h: &dyn Hub,
     r: &Value,
     name: &str,
@@ -1643,6 +1652,13 @@ async fn admit_while(
             if pending(&d.value)
                 && (d.value["fingerprint"].is_null() || d.value["fingerprint"] == name)
             {
+                // Give the leader priority before releasing the follower's place.
+                let _priority = match worker {
+                    Some(worker) if turn(r) == Turn::Gate && turn(&d.value) != Turn::Gate => {
+                        Some(worker.attach_gate(field(&d.value, "id")?))
+                    }
+                    _ => None,
+                };
                 if let Some(free) = release.take() {
                     free.await?;
                 }

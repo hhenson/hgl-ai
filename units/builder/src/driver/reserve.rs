@@ -53,6 +53,39 @@ fn reserved(host: &Arc<Host>, scope: &str, step: &Step) -> u64 {
 }
 
 #[test]
+fn the_raw_peak_decides_the_bypass_and_the_scaled_charge_stays_in_the_pool() {
+    let host = pool();
+    let work = step("unit", "memcap_gb=8");
+    let owner = host.build().client(|| {});
+    let running = owner.take(48 * GIB, false).unwrap();
+    let client = host.build().client(|| {});
+    let run = || ask(&client, "gate", &work);
+    let change = |small| {
+        set(&host, |c| {
+            c.step_count_percent = Some(50);
+            c.step_small_mib = Some(small);
+        })
+    };
+    change(1024);
+    assert!(run().is_none());
+    assert_eq!(client.blocked().unwrap().request, 8 * GIB);
+    ended(&host, 1, StepStatus::Pass, GIB);
+    for limit in [0, 1023] {
+        change(limit);
+        assert!(run().is_none());
+        assert_eq!(client.blocked().unwrap().request, 640 << 20);
+    }
+    change(1024);
+    let grant = run().unwrap();
+    assert_eq!(grant.reserved, 640 << 20);
+    assert_eq!(grant.session_limit(work.memcap_bytes()), 8 * GIB);
+    drop(running);
+    assert!(owner.take(48 * GIB, false).is_none());
+    drop(grant);
+    assert!(owner.take(48 * GIB, false).is_some());
+}
+
+#[test]
 fn a_step_reserves_its_highest_measured_peak_and_the_margin() {
     for host in [pool(), mac()] {
         let (plain, capped) = (step("unit", ""), step("unit", "memcap_gb=4"));
