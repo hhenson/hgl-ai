@@ -71,7 +71,7 @@
       }
     },
     "compared": {
-      "description": "Added (hgl-ai#3548), a gate or Ready build of the unit `repository`: the commit that its changes were compared with to choose steps by their `paths`. A gate: `base_sha`. Ready: the merge base of the head and `main`. Absent where the comparison was not possible: no path then leaves out a step, and with `[release]` in `tests.toml` the build is planned as a release cut.",
+      "description": "Added (hgl-ai#3548), a gate or Ready build of the unit `repository`: the commit that its changes were compared with to choose steps by their `paths`. A gate: `base_sha`. Ready: the merge base of the head and `main`. Absent where the comparison was not possible: no path then leaves out a step, and with `[release]` in `tests.toml` the plan runs the full union of pull-request and nightly steps.",
       "type": "string",
       "pattern": "^[0-9a-f]{40}$"
     },

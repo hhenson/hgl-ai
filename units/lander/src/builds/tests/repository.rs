@@ -376,6 +376,21 @@ async fn a_build_step_of_a_repository_can_be_left_out_by_the_landed_recipe() {
 }
 
 #[tokio::test]
+async fn an_old_nightly_fallback_cannot_prove_an_individual_gate() {
+    let mut g = Gate::planned(json!([{"name":"full"}, by_on("quick")]));
+    g.change = Some(change(RELEASE, &["src/a", "src/b"]).unwrap());
+    g.without("compared");
+    g.refused("without a release-path comparison").await;
+
+    let plan = json!([{"name":"full"}, {"name":"quick"},
+        {"name":"publish","trigger_skip":"release-only"}]);
+    let mut g = Gate::planned(plan);
+    g.change = Some(change(RELEASE, &["src/a", "src/b"]).unwrap());
+    g.without("compared");
+    g.pass().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_release_cut_is_proved_by_its_steps_and_not_by_the_comparison() {
     let cut = &["docs/releases/1.md"];
     let gate = |plan: Value, compared: bool, paths: &[&str]| {
@@ -389,10 +404,14 @@ async fn a_release_cut_is_proved_by_its_steps_and_not_by_the_comparison() {
     for compared in [true, false] {
         let out = json!([{"name":"unit"}, by_on("full")]);
         let g = gate(out.clone(), compared, cut);
-        g.refused("[release] steps did not pass").await;
-        // The same plan is right for a change of no release path.
-        for other in ["docs/releases-old.md", "docs"] {
-            gate(out.clone(), compared, &[other]).pass().await.unwrap();
+        if compared {
+            g.refused("[release] steps did not pass").await;
+            // The same plan is right for a change of no release path.
+            for other in ["docs/releases-old.md", "docs"] {
+                gate(out.clone(), compared, &[other]).pass().await.unwrap();
+            }
+        } else {
+            g.refused("without a release-path comparison").await;
         }
         // `mac-full` has no row on this platform.
         let all = json!([{"name":"unit"}, {"name":"full"}]);
