@@ -6,7 +6,6 @@
 //! minutes beside 100 GB free). So one reading keeps steps waiting for the next [`FRESH`].
 //! A step starts only on a reading taken for it.
 use super::capacity::Capacity;
-use crate::container::{NONCE_ENV, valid_nonce};
 use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
@@ -44,10 +43,17 @@ pub(super) struct Readings {
 impl Readings {
     /// The host's own processes, by the nonce in their environment, which names those of
     /// one reservation across launcher restarts. None where no process shows it.
+    #[cfg(target_os = "linux")]
     pub fn live() -> Option<Self> {
-        cfg!(target_os = "linux").then_some(Self::by(pass))
+        Some(Self::by(pass))
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn live() -> Option<Self> {
+        None
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     pub fn by(pass: fn() -> Bytes) -> Self {
         Self { pass, last: None }
     }
@@ -81,7 +87,10 @@ impl Readings {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn pass() -> Bytes {
+    use crate::container::{NONCE_ENV, valid_nonce};
+
     let me = std::process::id();
     let mut all = Bytes::new();
     for process in crate::procs::list() {
@@ -110,6 +119,7 @@ fn pass() -> Bytes {
     all
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn anonymous(status: &str) -> Option<u64> {
     let kib = status.lines().find_map(|l| l.strip_prefix("RssAnon:"))?;
     let kib: u64 = kib.split_whitespace().next()?.parse().ok()?;

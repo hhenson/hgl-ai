@@ -1395,8 +1395,8 @@ fn ready_steps_keep_cargo_groups_exclusive() {
             "small" => (3, "/groups/lint"),
             _ => unreachable!(),
         };
-        assert!(get("TMPDIR").ends_with(&format!("/s{index}")));
-        assert!(get("HOME").ends_with(&format!("/s{index}.home")));
+        assert!(std::path::Path::new(get("TMPDIR")).ends_with(format!("s{index}")));
+        assert!(std::path::Path::new(get("HOME")).ends_with(format!("s{index}.home")));
         let jobs = get("CARGO_BUILD_JOBS").parse::<usize>().unwrap();
         assert_eq!(jobs, 1);
         assert_eq!(get("RUST_TEST_THREADS"), jobs.min(2).to_string());
