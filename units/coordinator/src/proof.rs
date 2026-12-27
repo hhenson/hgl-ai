@@ -3,13 +3,14 @@
 use crate::{
     Binding, Candidate, LandingSettings, Task, Worker,
     events::commit,
+    evt::{At, Origin},
     redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
     review_judge::{possible, takes},
     tuning::Tuning,
     worker::valid_family as family,
 };
-use hgl_ai_kit::{Message, Seat, hub};
+use hgl_ai_kit::{Hub, Message, Seat, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -88,6 +89,9 @@ struct Request {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Seen {
     seq: u64,
+    /// The EVT that `seq` is of, once dispatch has read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     sender: String,
     pr: u64,
     head: String,
@@ -194,6 +198,13 @@ impl Seen {
     /// Its EVT place.
     pub fn place(&self) -> u64 {
         self.seq
+    }
+
+    fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
+        }
     }
 
     /// The role of the worker that gave it.
@@ -314,6 +325,7 @@ impl Seen {
         let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
         Ok(Self {
             seq: m.place.seq,
+            origin: None,
             sender: m.env.sender.clone(),
             pr,
             head: head.into(),
@@ -352,6 +364,8 @@ pub(crate) struct Checked<'a> {
     pub open_finding: bool,
     /// The newest place of a credited receipt or signoff at this head.
     pub evidence: u64,
+    /// The newest of those places, across an EVT that was remade.
+    pub newest: At,
     past: Vec<&'a Seen>,
     /// Places of the receipts whose reviewer's family may review this change.
     credit: BTreeSet<u64>,
@@ -359,6 +373,16 @@ pub(crate) struct Checked<'a> {
 }
 
 impl Proofs {
+    /// Find the EVT of each answer that an earlier version saved without it.
+    pub async fn date(&mut self, hub: &dyn Hub) -> anyhow::Result<()> {
+        for (id, s) in &mut self.seen {
+            if s.origin.is_none() {
+                s.origin = Some(Origin::of_event(hub, s.seq, id).await?);
+            }
+        }
+        Ok(())
+    }
+
     /// Keep `evidence_bytes` of the evidence for a later round.
     pub fn record(&mut self, id: &str, mut seen: Seen, evidence_bytes: usize) {
         seen.evidence = bound(seen.evidence, evidence_bytes);
@@ -370,8 +394,12 @@ impl Proofs {
             // A row from before this field lacks it. `original` covers it too.
             old.signoff_request = old.signoff_request.or(copy.signoff_request);
             copy.signoff_request = old.signoff_request;
-            let first = old.seq.min(copy.seq);
-            copy.seq = old.seq;
+            let first = if old.at().newer(&copy.at()) {
+                copy.at()
+            } else {
+                old.at()
+            };
+            (copy.seq, copy.origin) = (old.seq, old.origin);
             if old != &copy {
                 if old.signoff() || copy.signoff() {
                     self.conflict = true;
@@ -380,7 +408,7 @@ impl Proofs {
                     self.review_conflicts.insert(copy.target());
                 }
             }
-            old.seq = first;
+            (old.seq, old.origin) = (first.seq, first.origin);
         } else {
             self.conflict |= self.seen.values().any(|s| s.seq == seen.seq);
             self.seen.insert(id.into(), seen);
@@ -630,8 +658,8 @@ impl Proofs {
         (rules, snapshot): (&crate::Rules, &crate::Snapshot),
         settings: &LandingSettings,
         main: Option<&str>,
-        carry: Option<u64>,
-        signoff_after: u64,
+        carry: Option<At>,
+        signoff_after: At,
     ) -> Result<Checked<'a>, String> {
         if self.conflict {
             return Err("conflicting review evidence".into());
@@ -649,6 +677,7 @@ impl Proofs {
         let mut last_finding = None;
         let mut earlier_finding = None;
         let mut signed_at = 0;
+        let mut newest = At::default();
         let mut signoff_unproved = false;
         let mut conflict = false;
         let mut split = BTreeSet::new();
@@ -673,7 +702,7 @@ impl Proofs {
                 (Some(main), _) if s.main == main => MainFact::Current,
                 // Possible, not proved. A stage that needs current `main`
                 // takes no receipt while `main` is unknown.
-                (_, Some(after)) if s.seq > after => MainFact::Disjoint,
+                (_, Some(after)) if s.at().newer(&after) => MainFact::Disjoint,
                 _ => MainFact::NotCarried("requires current main".into()),
             },
             carry: how,
@@ -740,8 +769,9 @@ impl Proofs {
             if let Seat::Control { name } = reviewer {
                 if here && s.base.is_none() && s.architect(rules, name) {
                     signers.insert(s.family.clone());
-                    if s.seq > signoff_after {
+                    if s.at().newer(&signoff_after) {
                         signed_at = s.seq;
+                        newest = newest.or_newer(s.at());
                     }
                 }
                 continue;
@@ -771,6 +801,7 @@ impl Proofs {
             if s.verdict == "findings" {
                 objections.push(s);
             }
+            newest = newest.or_newer(s.at());
             receipts.push(receipt(s, key, Carry::Exact));
         }
         let evidence = receipts.iter().map(|r| r.seq).max().unwrap_or(0);
@@ -783,7 +814,10 @@ impl Proofs {
         {
             found_before = earlier_finding;
             last_finding = last_finding.max(earlier_finding);
-            for s in past.iter().filter(|s| s.head == old.head && s.seq > after) {
+            for s in past
+                .iter()
+                .filter(|s| s.head == old.head && s.at().newer(&after))
+            {
                 let key = s.reviewer.as_ref().ok_or("missing reviewer")?.key()?;
                 receipts.push(receipt(s, key, Carry::Merge));
             }
@@ -835,6 +869,7 @@ impl Proofs {
             objections,
             open_finding,
             evidence: evidence.max(signed_at),
+            newest,
             conflict: conflict || self.review_conflicts.contains(&(c.pr, c.head.clone())),
             past,
             credit,
@@ -860,11 +895,15 @@ impl Checked<'_> {
 
     /// The `main` in the checkout of the newest review that counts here and
     /// came after this place. It proves nothing of `main` now.
-    pub fn checkout_main(&self, after: u64) -> Option<String> {
-        let counts = |r: &&Receipt| r.seq > after && self.credit.contains(&r.seq);
-        let newest = self.receipts.iter().filter(counts).map(|r| r.seq).max()?;
-        let seen = self.past.iter().find(|s| s.seq == newest)?;
-        Some(seen.main.clone())
+    pub fn checkout_main(&self, after: At) -> Option<String> {
+        let counts = |s: &&&Seen| {
+            s.at().newer(&after)
+                && self.credit.contains(&s.seq)
+                && self.receipts.iter().any(|r| r.seq == s.seq)
+        };
+        let seen = self.past.iter().filter(counts);
+        let newest = seen.reduce(|a, b| if b.at().newer(&a.at()) { b } else { a })?;
+        Some(newest.main.clone())
     }
 
     /// The EVT places of the receipts whose request is at or before this NOTE

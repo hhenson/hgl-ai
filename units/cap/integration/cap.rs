@@ -90,6 +90,27 @@ fn helper() {
             let code = hgl_ai_cap::run_with(&spec, Method::Scope, &argv).unwrap();
             std::process::exit(code);
         }
+        // A process that no other may inspect runs a command without a slice record and
+        // then with one. Each lists its descriptors in this directory.
+        #[cfg(target_os = "linux")]
+        ["recorded", ref dir @ ..] => {
+            let dir = std::path::PathBuf::from(dir.join(":"));
+            // SAFETY: changes only who may inspect this process.
+            assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+            let list = |name: &str| {
+                let mut cmd = sh(r#"ls -l /proc/$$/fd >"$1" && exit 42"#);
+                cmd.arg("sh").arg(dir.join(name));
+                cmd
+            };
+            let (spec, soft) = (CapSpec::new(512 * MIB), hgl_ai_cap::SoftLimits::default);
+            let (plain, recorded) = (list("plain"), list("recorded"));
+            let scope = Method::Scope;
+            let code = hgl_ai_cap::run_command(&spec, scope, &plain, soft(), None, None);
+            assert_eq!(code.unwrap(), 42);
+            let file = dir.join("record");
+            let code = hgl_ai_cap::run_recorded(&spec, scope, &recorded, soft(), None, None, &file);
+            std::process::exit(code.unwrap());
+        }
         // Holds a share of a scripted host until it is killed.
         #[cfg(target_os = "linux")]
         ["share", space] => {
@@ -784,6 +805,33 @@ fn a_dead_bridges_turn_slice_is_removed() {
     assert!(gone.contains(&slice), "{gone:?}");
     assert!(!gone.contains(&live), "a live process's slice stays");
     let _ = systemctl().args(["revert", &live]).output();
+}
+
+/// The start of a recorded run is told also where nobody may look into cap's `/proc`, and
+/// the command gets no descriptor for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cap_that_cannot_be_inspected_starts_a_recorded_command() {
+    if Method::detect() != Method::Scope {
+        eprintln!("skipped: systemd-run --user --scope is not available here");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let out = helper_cmd(&format!("recorded:{}", dir.display()))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(42), "{text}");
+    assert!(dir.join("record").is_file(), "{text}");
+    let pipes = |name: &str| {
+        let list = std::fs::read_to_string(dir.join(name)).unwrap();
+        list.lines().filter(|l| l.contains("pipe:")).count()
+    };
+    // Standard error is one, so an empty list does not pass.
+    assert_ne!(pipes("plain"), 0, "{text}");
+    assert_eq!(pipes("recorded"), pipes("plain"), "{text}");
 }
 
 /// Whether shares can be tested here: a build step's own sandbox refuses their names.

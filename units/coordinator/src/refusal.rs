@@ -7,7 +7,7 @@ use crate::{
     review::Visit,
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Message, hub};
+use hgl_ai_kit::{Hub, Message, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -216,6 +216,17 @@ impl Refusals {
         if !refusal.retry {
             self.ended.entry(id.into()).or_insert(refusal);
         }
+    }
+
+    /// Find the EVT of each status that an earlier version saved without it.
+    pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        for (request, a) in &mut self.heard {
+            if a.origin.is_none() {
+                let is = |m: &Message| m.body["request"] == **request;
+                a.origin = Some(Origin::of_answer(hub, a.seq, is).await?);
+            }
+        }
+        Ok(())
     }
 
     /// Take over what came before the PR's task was proved.

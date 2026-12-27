@@ -51,9 +51,6 @@ pub(super) struct Land {
     wrote: BTreeSet<String>,
     // The newest status, and the head at which it finds that chain broken.
     status: (u64, Option<String>),
-    // The EVT that the place of that status is of.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    status_origin: Option<Origin>,
     // The newest status finds no review that counts. This is its place.
     #[serde(default)]
     missing: Option<u64>,
@@ -63,6 +60,9 @@ pub(super) struct Land {
     // Signoffs through this place did not count for the lander.
     #[serde(default)]
     signoff_after: u64,
+    // The EVT that each of these places is of.
+    #[serde(default)]
+    origins: Origins,
     // The answers that had ended an ask by this place are older than the
     // step. A newer one can be of the entry that its request joined.
     #[serde(default)]
@@ -80,6 +80,21 @@ pub(super) struct Land {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wanted: Option<AskedBy>,
     state: Standing,
+}
+
+/// The EVT of a step's places of the lander's word.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Origins {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    denied: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missing: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsigned: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signoff: Option<Origin>,
 }
 
 /// The gate of this head that was not run. Nothing runs for the change until
@@ -176,8 +191,51 @@ impl Land {
     fn status_at(&self) -> At {
         At {
             seq: self.status.0,
-            origin: self.status_origin,
+            origin: self.origins.status,
         }
+    }
+
+    /// Evidence through this place did not give the lander its review.
+    fn denied_through(&self) -> At {
+        At {
+            seq: self.denied_at,
+            origin: self.origins.denied,
+        }
+    }
+
+    /// Signoffs through this place did not count for the lander.
+    fn unsigned_through(&self) -> At {
+        At {
+            seq: self.signoff_after,
+            origin: self.origins.signoff,
+        }
+    }
+
+    fn deny(&mut self, at: At) {
+        if at.newer(&self.denied_through()) {
+            (self.denied_at, self.origins.denied) = (at.seq, at.origin);
+        }
+    }
+
+    /// Find the EVT of each place that an earlier version saved without it.
+    async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        let is = |m: &Message| {
+            let about = m.env.about.as_ref();
+            about.is_some_and(|a| a.pr == Some(self.pr) && a.head.as_ref() == Some(&self.head))
+        };
+        let o = &mut self.origins;
+        for (seq, origin) in [
+            (self.status.0, &mut o.status),
+            (self.denied_at, &mut o.denied),
+            (self.missing.unwrap_or(0), &mut o.missing),
+            (self.unsigned.unwrap_or(0), &mut o.unsigned),
+            (self.signoff_after, &mut o.signoff),
+        ] {
+            if seq > 0 && origin.is_none() {
+                *origin = Some(Origin::of_answer(hub, seq, is).await?);
+            }
+        }
+        Ok(())
     }
 
     fn answered(&mut self, a: &Said) {
@@ -195,17 +253,18 @@ impl Land {
                     return;
                 }
                 self.status = (a.seq, None);
-                self.status_origin = a.origin;
+                self.origins.status = a.origin;
                 self.missing = None;
                 match review {
-                    Review::Holds => self.denied_at = 0,
+                    Review::Holds => (self.denied_at, self.origins.denied) = (0, None),
                     // It says nothing new of the review.
                     Review::Unjudged => (),
                     // Another review mends no broken chain.
                     Review::Breaks(at) => self.status.1 = Some(at.clone()),
                     Review::Missing | Review::Wrote(_) => {
-                        self.denied_at = self.denied_at.max(a.seq);
+                        self.deny(a.at());
                         self.missing = Some(a.seq);
+                        self.origins.missing = a.origin;
                     }
                 }
                 if let Review::Wrote(wrote) = review {
@@ -213,14 +272,16 @@ impl Land {
                 }
                 self.unsigned = None;
                 match signoff {
-                    Signoff::Holds => self.signoff_after = 0,
+                    Signoff::Holds => (self.signoff_after, self.origins.signoff) = (0, None),
                     Signoff::Unjudged => (),
                     // Ask for one fresh signoff. If the lander does not count
                     // that either, no other will help.
                     Signoff::Missing => {
                         self.unsigned = Some(a.seq);
+                        self.origins.unsigned = a.origin;
                         if self.signoff_after == 0 {
                             self.signoff_after = a.seq;
+                            self.origins.signoff = a.origin;
                         }
                     }
                 }
@@ -250,21 +311,18 @@ impl Land {
             return self.end(r);
         }
         self.state = Standing::Queued;
-        // One of an earlier EVT says nothing against a status of a later one.
-        let (at, status) = (r.at(), self.status_at());
-        if r.failure == "review" && at.origins(&status).is_ge() {
-            self.denied_at = self.denied_at.max(r.seq);
-            if at.newer(&status) {
-                self.status.0 = r.seq;
-                self.status_origin = r.origin;
-            }
+        // An older one says nothing against the newest status.
+        if r.failure == "review" && r.at().newer(&self.status_at()) {
+            self.deny(r.at());
+            self.status.0 = r.seq;
+            self.origins.status = r.origin;
         }
     }
 
     /// This answer ended the entry that the step stands in.
     fn end(&mut self, r: &Refusal) {
         if r.failure == "review" {
-            self.denied_at = self.denied_at.max(r.seq);
+            self.deny(r.at());
         }
         self.entry = Some(r.request.clone());
         self.unrun.due = None;
@@ -355,7 +413,8 @@ impl Land {
     /// An ask that no evidence, time or author will move on. A `dropped`
     /// head has an operator's drop of any of its entries.
     fn attention(&self, t: &Task, ask: &Ask<'_>, dropped: bool) -> Option<String> {
-        let evidence = ask.evidence;
+        let since =
+            |seq: Option<u64>, origin| seq.is_some_and(|seq| At { seq, origin }.newer(&ask.newest));
         match &self.state {
             Standing::Queued if dropped && self.listed_ours() => Some(format!(
                 "an operator dropped this head, but our land ask {} went out before that was known and is in the lander's queue: drop it too",
@@ -363,13 +422,13 @@ impl Land {
             )),
             Standing::Queued => self.broken().or_else(|| {
                 // The review holds here on evidence that the lander had.
-                self.missing.filter(|at| *at > evidence).map(|_| {
+                since(self.missing, self.origins.missing).then(|| {
                     "the lander finds no review that counts, but the review holds here: compare the landing settings of both".into()
                 })
             }).or_else(|| {
                 // The owner's word reaches the lander alone.
                 let owner = ask.change.assessment.bar == Some(Bar::Owner);
-                self.unsigned.filter(|at| !owner && *at > evidence).map(|_| {
+                (!owner && since(self.unsigned, self.origins.unsigned)).then(|| {
                     "the lander finds no signoff that counts, but the signoff holds here: compare the landing settings of both".into()
                 })
             }),
@@ -503,6 +562,8 @@ pub(super) fn reviewed(
 pub(super) struct Ask<'a> {
     pub change: &'a Candidate,
     pub evidence: u64,
+    /// The same across an EVT that was remade.
+    pub newest: At,
     pub rules: Revision,
     pub main: Option<&'a str>,
     /// The newest `main` that a lander event named, and its place.
@@ -519,6 +580,14 @@ impl routing::Routing {
         }
     }
 
+    /// See `Row::date`.
+    pub(super) async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        match &mut self.land {
+            Some(land) => land.date(hub).await,
+            None => Ok(()),
+        }
+    }
+
     /// The families that wrote this head by the lander's account.
     pub(super) fn wrote(&self, now: Option<&Visit>) -> BTreeSet<String> {
         self.step(now)
@@ -526,13 +595,15 @@ impl routing::Routing {
     }
 
     /// Receipts through this place cannot stand on a possible carry.
-    pub(super) fn denied(&self, now: Option<&Visit>) -> u64 {
-        self.step(now).map_or(0, |l| l.denied_at)
+    pub(super) fn denied(&self, now: Option<&Visit>) -> At {
+        self.step(now)
+            .map_or_else(At::default, Land::denied_through)
     }
 
     /// Signoffs through this place did not count for the lander.
-    pub(super) fn signoff_after(&self, now: Option<&Visit>) -> u64 {
-        self.step(now).map_or(0, |l| l.signoff_after)
+    pub(super) fn signoff_after(&self, now: Option<&Visit>) -> At {
+        self.step(now)
+            .map_or_else(At::default, Land::unsigned_through)
     }
 
     /// Why another review of this visit cannot help.
@@ -808,10 +879,14 @@ impl Handling<'_> {
             denied_at: same.map_or(0, |l| l.denied_at),
             wrote: same.map_or_else(BTreeSet::new, |l| l.wrote.clone()),
             status: (0, None),
-            status_origin: None,
             missing: None,
             unsigned: None,
             signoff_after: same.map_or(0, |l| l.signoff_after),
+            origins: Origins {
+                denied: same.and_then(|l| l.origins.denied),
+                signoff: same.and_then(|l| l.origins.signoff),
+                ..Origins::default()
+            },
             seen: last.map_or(0, |r| r.seq),
             fault: None,
             unrun: match same.and_then(|l| Some((l, l.unrun()?))) {
@@ -1110,7 +1185,7 @@ impl Land {
             self.entry_seen = Some((evt.created, evt.last));
             // What was said of the entry before is not of this one.
             self.status = (0, None);
-            self.status_origin = None;
+            self.origins.status = None;
             self.missing = None;
             self.unsigned = None;
         }

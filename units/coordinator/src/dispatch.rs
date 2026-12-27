@@ -188,6 +188,9 @@ struct Row {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended_asks: BTreeMap<String, BTreeSet<String>>,
     label_id: Option<String>,
+    // The place of the last Ready, and the EVT that it is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    readied: Option<(u64, crate::evt::Origin)>,
     pending: Option<Step>,
     deferred: Option<Waiting>,
     // Refused for want of room, held by `start_labels`, or of a repository
@@ -335,6 +338,7 @@ impl Row {
             closing: Default::default(),
             ended_asks: BTreeMap::new(),
             label_id: None,
+            readied: None,
             pending: None,
             deferred: None,
             wants_room: false,
@@ -363,6 +367,23 @@ impl Row {
             landed_answers: BTreeMap::new(),
             held: false,
             forge_conflicts: false,
+        }
+    }
+
+    /// Find the EVT of each place that an earlier version saved without it,
+    /// where a step compares it with the lander's answers.
+    async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        self.refusals.date(hub).await?;
+        self.proofs.date(hub).await?;
+        self.routing.date(hub).await
+    }
+
+    /// The place of this Ready, with its EVT where that is known.
+    fn ready_place(&self, seq: u64) -> crate::evt::At {
+        let readied = self.readied.filter(|(at, _)| *at == seq);
+        crate::evt::At {
+            seq,
+            origin: readied.map(|(_, origin)| origin),
         }
     }
 
@@ -559,6 +580,7 @@ impl Journal {
         };
         journal.reading = reading.clone();
         journal.loaded = loaded;
+        journal.row.date(hub).await?;
         // A stop after saving a refusal leaves its timer or the next request
         // to publish the wake before anything can replace the wait.
         journal.row.renew_wait(hub).await?;
@@ -2084,10 +2106,14 @@ impl Handling<'_> {
             Ok(f) => f,
             Err(e) => return Err(Handled::Refused(e.to_string())),
         };
-        // The order of the lander's answers is told across a remade EVT.
-        if let Fact::Lander(crate::lander::Answer { origin, .. })
-        | Fact::Refusal(crate::refusal::Refusal { origin, .. }) = &mut fact
-        {
+        // Their order is told across a remade EVT.
+        let origin = match &mut fact {
+            Fact::Lander(a) => Some(&mut a.origin),
+            Fact::Refusal(r) => Some(&mut r.origin),
+            Fact::Receipt(_, seen) => Some(&mut seen.origin),
+            _ => None,
+        };
+        if let Some(origin) = origin {
             let read = crate::evt::Origin::read(hub, m).await;
             *origin = Some(read.map_err(|e| Handled::Stuck(e.to_string()))?);
         }
@@ -2536,13 +2562,14 @@ impl Handling<'_> {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
+                row.readied = Some((trigger, crate::evt::Origin::read(hub, m).await?));
                 if let Some(order) = self.told_before(hub, row, m).await? {
                     row.routing.repeated.push((trigger, order));
                 }
                 false
             }
             Fact::Pull(o) => {
-                let staged = initial.context("missing staged PR")?;
+                let mut staged = initial.context("missing staged PR")?;
                 let pull = if row.closing.retires(Some(o.number)) {
                     let began = row.closing.started;
                     let Some(pull) = row.review.returns(hub, &o, began).await? else {
@@ -2554,6 +2581,7 @@ impl Handling<'_> {
                 } else if row.review.knows(o.number) {
                     staged.pull
                 } else {
+                    staged.refusals.date(hub).await?;
                     row.absorb(staged)
                 };
                 match row.review.observe(hub, &o, pull).await? {

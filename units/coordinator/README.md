@@ -1296,9 +1296,12 @@ entry that another has replaced sends nobody back.
 Keep the newest status of each ask from before its PR's task is proved, as
 what it says and not only its place. It then counts as if it came after.
 A place orders the statuses of one EVT alone, and an `unskip` can give an old
-one again after EVT is remade. So each status is saved with the time at which
-its EVT was made. One of an earlier EVT never replaces one of a later EVT,
-whatever their places (#6079).
+one again after EVT is remade. So each status, receipt and signoff is saved
+with the time at which its EVT was made. A status of an earlier EVT never
+replaces one of a later EVT, and evidence of an earlier EVT never answers a
+later denial, whatever their places (#6079). For a row that an earlier version
+saved, EVT itself tells: a place that no longer holds the answer is of an
+earlier EVT.
 
 Keep an operator's drop as a fact of its head, even if no step knows the
 entry yet or the PR's task is not proved. It counts for the task that the

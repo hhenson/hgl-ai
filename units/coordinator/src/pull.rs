@@ -220,6 +220,7 @@ impl Observation {
             let repo = repo.into();
             return Ok(Some(Task { repo, issue }));
         }
+        staged.refusals.date(hub).await?;
         if keep(&mut staged) {
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }

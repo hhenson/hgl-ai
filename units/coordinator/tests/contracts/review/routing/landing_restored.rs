@@ -33,15 +33,43 @@ enum Old {
     Undated,
     /// Taken in before EVT was remade.
     Saved,
+    /// The same, by a version that did not save which EVT a place is of.
+    Unmarked,
 }
-const OLD: [Old; 3] = [Old::Restored, Old::Undated, Old::Saved];
+const OLD: [Old; 4] = [Old::Restored, Old::Undated, Old::Saved, Old::Unmarked];
+
+/// Leave the coordinator's rows as an earlier version saved them.
+async fn unmark(ctx: &Ctx) {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                for key in ["origin", "origins", "readied"] {
+                    o.remove(key);
+                }
+                o.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => (),
+        }
+    }
+    for key in ["doc.coordinator.pool", "doc.coordinator.pull.demo.40"] {
+        if let Some(mut doc) = ctx.hub.doc_get(key).await.unwrap() {
+            strip(&mut doc.value);
+            let saved = ctx.hub.doc_update(key, doc.value, doc.revision).await;
+            saved.unwrap();
+        }
+    }
+}
 
 /// Remake EVT, with `fresh` and then the old message after it. Each delivery
 /// is handled by a new process.
 async fn across(p: &Player, ctx: &Ctx, way: Old, old: Message, fresh: &Message) {
     let old = kept(p, old);
-    if way == Old::Saved {
+    if matches!(way, Old::Saved | Old::Unmarked) {
         give(ctx, &old).await;
+    }
+    if way == Old::Unmarked {
+        unmark(ctx).await;
     }
     remake(p);
     give(ctx, fresh).await;
@@ -54,8 +82,9 @@ async fn across(p: &Player, ctx: &Ctx, way: Old, old: Message, fresh: &Message) 
 
 #[tokio::test]
 async fn a_missing_receipt_counts_after_a_restored_status() {
-    for way in OLD {
-        let (mut p, unit, ctx, _a) = queued(carries).await;
+    // The receipt is below the fresh places, or above them.
+    for (way, at) in OLD.into_iter().flat_map(|way| [(way, 41), (way, 81)]) {
+        let (mut p, unit, ctx, _a) = queued_at(carries, at).await;
         let holds = |seq| re(&p, stands(seq, LATER, "holds"));
         let request = asked(&p)[0].env.id.clone();
         let fresh = holds(52);
@@ -188,4 +217,118 @@ async fn a_status_kept_before_the_prs_task_is_proved_is_of_todays_evt() {
         assert!(told(&p).is_empty(), "{way:?}");
         keeps_contracts(&mut p, &unit);
     }
+}
+
+#[tokio::test]
+async fn a_status_that_an_earlier_version_saved_still_counts_in_its_own_evt() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    let mut late = re(&p, stands(42, LATER, "missing"));
+    let mut last = re(&p, stands(43, LATER, "holds"));
+    inject(&p, &mut late);
+    inject(&p, &mut last);
+    assert!(late.place < last.place);
+    give(&ctx, &last).await;
+    unmark(&ctx).await;
+    give(&ctx, &late).await;
+    let step = land(&ctx).await;
+    assert_eq!(
+        (&step["status"], &step["denied_at"]),
+        (&json!([last.place.seq, null]), &json!(0))
+    );
+    assert_eq!(asks(&p).len(), 1);
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_undated_status_does_not_replace_a_dated_one_after_two_recreations() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    let request = asked(&p)[0].env.id.clone();
+    let first = kept(&p, re(&p, stands(91, MAIN, "holds")));
+    remake(&p);
+    let second = kept(&p, re(&p, stands(53, MAIN, "missing")));
+    remake(&p);
+    give(&ctx, &second).await;
+    give(&ctx, &train::legacy_aside(&ctx, &first).await).await;
+    let row = standing(&ctx).await;
+    let step = &row["routing"]["land"];
+    assert_eq!(
+        (&step["status"], &step["denied_at"]),
+        (&json!([53, null]), &json!(53))
+    );
+    assert_eq!(row["refusals"]["heard"][&request]["seq"], 53);
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_review_of_todays_evt_answers_a_higher_old_denial() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    give(&ctx, &re(&p, stands(91, LATER, "missing"))).await;
+    assert_eq!(asks(&p).len(), 2);
+    remake(&p);
+    // Its checkout had another `main`, so it counts by a carry alone.
+    give(&ctx, &receipt(&asks(&p)[1], 54, NEON, "clean")).await;
+    let row = standing(&ctx).await;
+    assert_eq!(row["routing"]["land"]["denied_at"], 91);
+    assert!(row["routing"]["review"].is_null());
+    assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_signoff_counts_against_the_landers_word_of_its_own_evt() {
+    let notes = |p: &Player| all(p, "note.signoff").len();
+    let said = |seq, signoff| names(entries::signs(seq, signoff), "console-ask");
+    let again = |seq| {
+        let mut m = arch(seq, HEAD);
+        m.env.id = "signed-again".into();
+        m.body["evidence"] = json!("Read again at this head.");
+        m
+    };
+    // The old signoff is above the fresh word, or the old word is above the
+    // fresh signoff.
+    for high in [true, false] {
+        let (mut p, unit, ctx, _a) = console_asked().await;
+        give(&ctx, &arch(if high { 81 } else { 45 }, HEAD)).await;
+        assert_eq!(notes(&p), 1, "{high}");
+        if high {
+            remake(&p);
+            give(&ctx, &said(52, "missing")).await;
+        } else {
+            give(&ctx, &said(91, "missing")).await;
+            remake(&p);
+        }
+        assert_eq!((notes(&p), told(&p).len()), (2, 0), "{high}");
+        assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
+        give(&ctx, &again(54)).await;
+        assert!(standing(&ctx).await["routing"]["signoff"].is_null());
+        assert_eq!((notes(&p), told(&p).len()), (2, 0), "{high}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_late_or_repeated_refusal_does_not_take_a_newer_status_back() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    let refused = |seq| re(&p, refusal(seq, "review", "BLOCKED", true));
+    let (late, next) = (refused(51), refused(53));
+    let holds = [52, 54].map(|seq| re(&p, stands(seq, LATER, "holds")));
+    for (m, at, denied) in [
+        (&holds[0], 52, 0),
+        (&late, 52, 0),
+        (&next, 53, 53),
+        (&next, 53, 53),
+        (&holds[1], 54, 0),
+        (&next, 54, 0),
+        (&late, 54, 0),
+    ] {
+        give(&ctx, m).await;
+        let step = land(&ctx).await;
+        assert_eq!(
+            (&step["status"], &step["denied_at"]),
+            (&json!([at, null]), &json!(denied)),
+            "{} after {at}",
+            m.place.seq
+        );
+    }
+    keeps_contracts(&mut p, &unit);
 }

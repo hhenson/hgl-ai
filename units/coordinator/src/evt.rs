@@ -5,7 +5,7 @@
 //! EVT that was deleted and made again, whose places start anew.
 use anyhow::Result;
 use futures::StreamExt;
-use hgl_ai_kit::{Hub, Message, Place, Time, hub::EVENTS};
+use hgl_ai_kit::{EventStep, Hub, Message, Place, Time, hub::EVENTS};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -35,6 +35,39 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
+    /// Of an EVT that has gone, and nothing tells when.
+    pub const GONE: Self = Self {
+        created: None,
+        taken: None,
+    };
+
+    /// The origin of a place that an earlier version saved without one. It is
+    /// of today's EVT only if that still holds what `is` tells to be the
+    /// lander's answer there.
+    pub async fn of_answer(hub: &dyn Hub, seq: u64, is: impl Fn(&Message) -> bool) -> Result<Self> {
+        let state = hub.stream_state("evt.forge.pr").await?;
+        if seq == 0 || seq > state.last {
+            return Ok(Self::GONE);
+        }
+        let filters = ["evt.lander.status", "evt.lander.refused"].map(str::to_owned);
+        let (after, at) = (Place::new(EVENTS, seq - 1), Place::new(EVENTS, seq));
+        Ok(match hub.event_next(&filters, &after, &at).await? {
+            EventStep::Event(m) if is(&m) => Self {
+                created: Some(state.created),
+                taken: m.accepted_at(),
+            },
+            _ => Self::GONE,
+        })
+    }
+
+    /// The same for the event with this ID.
+    pub async fn of_event(hub: &dyn Hub, seq: u64, id: &str) -> Result<Self> {
+        match hub.fetch(id).await? {
+            Some(m) if m.place == Place::new(EVENTS, seq) => Self::read(hub, &m).await,
+            _ => Ok(Self::GONE),
+        }
+    }
+
     pub async fn read(hub: &dyn Hub, m: &Message) -> Result<Self> {
         let created = hub.stream_state("evt.forge.pr").await?.created;
         Ok(Self {
@@ -55,18 +88,16 @@ impl Origin {
             (None, Some(b)) if self.before(b) => Ordering::Less,
             (Some(a), None) if other.before(a) => Ordering::Greater,
             // Both can be of one EVT that has gone since. The hub's times then
-            // tell what the places cannot.
-            _ => match (self.taken, other.taken) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => Ordering::Equal,
-            },
+            // tell what the places cannot. One without a time is not known to
+            // be newer than one that has it.
+            _ => self.taken.cmp(&other.taken),
         }
     }
 }
 
-/// A place of EVT with its origin. A row of an earlier version has none, and
-/// its place is then compared as it is.
-#[derive(Clone, Copy, Debug)]
+/// A place of EVT with its origin. Without one, as for no place at all, it is
+/// compared as it is.
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct At {
     pub seq: u64,
     pub origin: Option<Origin>,
@@ -83,6 +114,11 @@ impl At {
 
     pub fn newer(&self, other: &Self) -> bool {
         self.origins(other).then(self.seq.cmp(&other.seq)) == Ordering::Greater
+    }
+
+    /// The newer of the two.
+    pub fn or_newer(self, other: Self) -> Self {
+        if other.newer(&self) { other } else { self }
     }
 }
 
@@ -149,13 +185,16 @@ mod tests {
         older(at(88, None, Some(40)), saved);
         // Of an EVT between that one and today's.
         older(saved, at(3, None, Some(70)));
+        // Both had gone, and the undated one can be of any EVT.
+        older(at(91, None, None), at(53, None, Some(50)));
+        older(at(90, None, None), at(91, None, None));
         // The same message again.
         let again = at(91, None, Some(50));
         assert!(!again.newer(&saved) && !saved.newer(&again));
     }
 
     #[test]
-    fn a_place_of_an_earlier_version_is_compared_as_it_is() {
+    fn a_place_without_an_origin_is_compared_as_it_is() {
         let saved = At {
             seq: 91,
             origin: None,

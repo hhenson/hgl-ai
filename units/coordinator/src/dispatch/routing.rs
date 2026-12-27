@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     Bar, Candidate,
     again::Later,
+    evt::At,
     proof::Checked,
     redact::single_line,
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
@@ -713,12 +714,12 @@ struct ReviewChecks<'a> {
     rules: &'a Rules,
     snapshot: &'a Snapshot,
     landing: &'a crate::LandingSettings,
-    after: u64,
-    denied: u64,
+    after: At,
+    denied: At,
 }
 
 impl<'a> ReviewChecks<'a> {
-    fn check(&self, main: Option<&str>, carry: Option<u64>) -> Result<Checked<'a>, String> {
+    fn check(&self, main: Option<&str>, carry: Option<At>) -> Result<Checked<'a>, String> {
         self.row.proofs.check(
             &self.row.task,
             self.candidate,
@@ -740,7 +741,7 @@ impl<'a> ReviewChecks<'a> {
         self.check(None, None).ok()?.checkout_main(self.denied)
     }
 
-    fn carries(&self) -> [Option<u64>; 2] {
+    fn carries(&self) -> [Option<At>; 2] {
         [None, Some(self.denied)]
     }
 }
@@ -1273,7 +1274,7 @@ impl Handling<'_> {
             if !signed {
                 signoff = Some(if independent {
                     let mut why = "architect bar applies".to_owned();
-                    let after = j.row.routing.signoff_after(visit.as_ref());
+                    let after = j.row.routing.signoff_after(visit.as_ref()).seq;
                     if after > 0 {
                         why += &format!(
                             "; the lander finds no signoff that counts (EVT {after}): sign again, a copy of the same text does not count"
@@ -1318,7 +1319,7 @@ impl Handling<'_> {
             let mut last = false;
             evidence = reviewed
                 .filter(|_| signed && read.is_none_or(|r| r.open()))
-                .map(|facts| facts.evidence.max(c.ready_at));
+                .map(|facts| (facts.evidence.max(c.ready_at), facts.newest));
             if sendback.is_none()
                 && let Some(why) = j.row.routing.broken(visit.as_ref())
             {
@@ -1395,15 +1396,19 @@ impl Handling<'_> {
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;
         }
-        let ask = candidate.as_ref().zip(evidence).map(|(c, evidence)| Ask {
-            change: c,
-            evidence,
-            rules: rules_doc.revision,
-            main,
-            known,
-            limits: Limits::new(&rules, &tuning),
-            now: hub.clock().now(),
-        });
+        let ask = candidate
+            .as_ref()
+            .zip(evidence)
+            .map(|(c, (evidence, newest))| Ask {
+                change: c,
+                evidence,
+                newest: newest.or_newer(j.row.ready_place(c.ready_at)),
+                rules: rules_doc.revision,
+                main,
+                known,
+                limits: Limits::new(&rules, &tuning),
+                now: hub.clock().now(),
+            });
         let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)

@@ -371,9 +371,10 @@ impl Row {
     /// row. True if there was one.
     pub(super) async fn reconcile_pulls(&mut self, hub: &dyn Hub) -> Result<bool> {
         let mut found = false;
-        for staged in crate::pull::Observation::proved(hub, &self.task).await? {
+        for mut staged in crate::pull::Observation::proved(hub, &self.task).await? {
             let n = staged.pull.number;
             if !self.review.knows(n) && !self.closing.retires(Some(n)) {
+                staged.refusals.date(hub).await?;
                 let pull = self.absorb(staged);
                 self.review.adopt(pull);
                 found = true;
