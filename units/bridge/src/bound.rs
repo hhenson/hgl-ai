@@ -271,7 +271,8 @@ impl Admission {
                 tracing::warn!("{} is not read for an admission: {error:#}", record.name);
                 return None;
             }
-            if list(&record.value, "asks")
+            let scoped = replies::scoped(bus, &record.value).await.ok()?;
+            if list(&scoped, "asks")
                 .iter()
                 .any(|a| dispatch::waiting(a) && (all || task(a)))
             {
@@ -335,11 +336,13 @@ impl Admission {
         if serving.is_some_and(|host| host != self.host) {
             return Ok(false);
         }
-        let mut asks = list(&doc.value, "asks").iter();
+        let mut scoped = doc.value;
+        replies::scope_waits(bus, &mut scoped).await?;
+        let mut asks = list(&scoped, "asks").iter();
         if asks.any(|a| dispatch::waiting(a) && of(&a["task"])) {
             return Ok(true);
         }
-        for topic in list(&doc.value, "topics") {
+        for topic in list(&scoped, "topics") {
             let Ok(topic) = serde_json::from_value::<Seat>(topic.clone()) else {
                 continue;
             };
@@ -1575,7 +1578,9 @@ pub(super) async fn drop_note(bus: &Bus, name: &str, at: u64, msg: &Message) -> 
         }
         // An end that a turn wrote is that turn's: there is no drop to state.
         if let Some(end) = note.get("end") {
-            break end["kind"] == "drop" && end.get("cleared").is_some();
+            break end["kind"] == "drop"
+                && end.get("cleared").is_some()
+                && ways::ours(name, &note["seat"]);
         }
         if !ways::ours(name, &note["seat"]) {
             return Ok(false);
@@ -1701,6 +1706,38 @@ pub(super) async fn late(
         }
     }
     Ok(d.term().await?)
+}
+
+/// Consume only the place reserved for Ready. This says nothing about the
+/// turn's lifetime or whether the subsequent binding write succeeds. In
+/// particular, a fresh start would cancel an escalation and mislead renewal.
+pub(super) async fn fence_ready(bus: &Bus, turn: &str, tail: u64) -> Result<()> {
+    let body = json!({"turn":turn,"tail":tail});
+    bus.check("evt.bridge.fence.v1", &body)?;
+    let fence = Draft::new("evt.bridge.fence", body).expected_events_tail(tail);
+    let through = match bus.hub.publish(fence).await {
+        Ok(receipt) => receipt.place.seq,
+        Err(kit::HubError::Conflict { .. }) => bus.hub.events_tail().await?.seq,
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(through > tail, "Ready slot still open after {tail}");
+    Ok(())
+}
+
+/// A Ready in flight can only take the place immediately after its saved
+/// tail. A new reservation invalidates the seat write. Neither host's disk
+/// report is needed.
+pub(super) async fn save_binding(bus: &Bus, doc: &mut Record, next: Value) -> Result<bool> {
+    let turn = &doc.value["turn"];
+    if next.get("turn").is_none()
+        && let Some(tail) = turn["ready_tail"].as_u64()
+        && bus.hub.events_tail().await?.seq <= tail
+    {
+        ensure!(completion::startable(bus, turn), "invalid Ready turn start");
+        let id = turn["id"].as_str().context("missing Ready turn id")?;
+        fence_ready(bus, id, tail).await?;
+    }
+    doc.save_if_current(bus, next).await
 }
 
 impl Bridge {
@@ -1895,7 +1932,7 @@ impl Bridge {
     }
 
     /// The tree of each worker here and what the others do to it, in one pass.
-    pub(super) fn trees(&self) -> Trees {
+    pub(super) async fn trees(&mut self) -> Trees {
         let host = self.opts.host.as_str();
         let seats = self.seats.iter();
         let topics = self.topics();
@@ -1942,9 +1979,20 @@ impl Bridge {
             for tree in runs.filter_map(|run| run.claims.clone()) {
                 trees.add(tree, name, Tree::Busy);
             }
-            match seat.doc.try_lock() {
+        }
+        for (name, record) in trees.seats.clone() {
+            let name = name.as_str();
+            match record.try_lock() {
                 Ok(doc) => {
-                    for ask in list(&doc.value, "asks")
+                    let scoped = match replies::scoped(&self.bus, &doc.value).await {
+                        Ok(value) => value,
+                        Err(error) => {
+                            tracing::warn!("cannot read waits of {name}: {error:#}");
+                            trees.add(format!("{host}={ANY_TREE}=0"), name, Tree::Busy);
+                            continue;
+                        }
+                    };
+                    for ask in list(&scoped, "asks")
                         .iter()
                         .filter(|a| dispatch::waiting(a))
                     {
@@ -1992,7 +2040,7 @@ impl Bridge {
         }
         self.bound
             .retain(|name, b| b.kept(&host) || listed.contains(name));
-        let mut trees = self.trees();
+        let mut trees = self.trees().await;
         let names: Vec<_> = self.bound.keys().cloned().collect();
         for name in names {
             let (bus, opts, state) = (&self.bus, &self.opts, &self.state);
@@ -2160,7 +2208,7 @@ impl Bridge {
                                 return Ok(Reply::refused(why));
                             }
                         }
-                        if doc.save_if_current(&self.bus, next).await? {
+                        if save_binding(&self.bus, &mut doc, next).await? {
                             break;
                         }
                     }
@@ -2319,6 +2367,48 @@ mod tests {
             bound: Default::default(),
             senders: Default::default(),
             link: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_wait_reserves_only_the_proven_tree_on_either_bridge() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let build: Value = serde_json::from_str(include_str!(
+            "../../../contracts/builder/doc.builder.build.v2.examples/ok/v2-protocol-summary.json"
+        ))
+        .unwrap();
+        let request = &build["asked"]["request"]["env"];
+        let wait = json!({"kind":"build","id":request["id"],"ref":build["id"]});
+        let task = request["about"].clone();
+        let name = "seat-a";
+        let value = json!({"seat":{"kind":"control","name":name},"serving":"one","asks":[wait]});
+        let key = format!("doc.builder.build.{}", build["id"].as_str().unwrap());
+        p.hub
+            .connect("builder.lab1")
+            .doc_create(&key, build)
+            .await
+            .unwrap();
+        let bus = bus_of(p);
+        let doc = bus.bound.open(name);
+        bus.hub
+            .doc_create(&seat::document(name), value.clone())
+            .await
+            .unwrap();
+        seat::read(&bus, &mut *doc.lock().await).await.unwrap();
+        for local in [true, false] {
+            let mut trees = Trees {
+                host: "one".into(),
+                ..Default::default()
+            };
+            if local {
+                trees.seats.push((name.into(), doc.clone()));
+            } else {
+                trees.elsewhere.push(name.into());
+            }
+            assert!(trees.admission(&task, &[]).hold(&bus).await.is_none());
+            let other = json!({"repo":task["repo"],"issue":13});
+            assert!(trees.admission(&other, &[]).hold(&bus).await.is_some());
+            assert_eq!(doc.lock().await.value, value);
         }
     }
 
@@ -2572,6 +2662,13 @@ mod tests {
                 } else {
                     let came = passed::arrived(&bus, "desk", &Default::default(), d).await;
                     assert!(came.unwrap().is_none());
+                }
+                if !gone && time == "a" {
+                    let original = bus.hub.fetch(first).await.unwrap().unwrap();
+                    let source = "worker.review.demo.12";
+                    assert!(drop_note(&bus, source, 99, &original).await.unwrap());
+                    let doc = bus.hub.doc_get(&key).await.unwrap().unwrap();
+                    assert_eq!(doc.value["end"]["cleared"]["revision"], 7);
                 }
                 let acked = p.hub.events(&place).contains(&kit::hub::memory::Ev::Ack);
                 assert!(acked, "{first}");

@@ -114,7 +114,19 @@ fn body(answer: &[u8]) -> Result<&[u8]> {
     let mut words = head.split_ascii_whitespace();
     let http = words.next().is_some_and(|w| w.starts_with("HTTP/1."));
     ensure!(http && words.next() == Some("200"), "it is not a 200");
-    Ok(&answer[end + END.len()..])
+    let body = &answer[end + END.len()..];
+    for header in head.lines().skip(1) {
+        let (name, value) = header.split_once(':').context("invalid HTTP header")?;
+        if name.eq_ignore_ascii_case("Content-Length") {
+            let value = value.trim();
+            ensure!(
+                value.bytes().all(|b| b.is_ascii_digit())
+                    && value.parse::<usize>() == Ok(body.len()),
+                "the monitor body differs from its Content-Length"
+            );
+        }
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -188,6 +200,10 @@ mod tests {
     fn only_a_whole_answer_of_the_hub_counts() {
         let answer = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\":1}";
         assert_eq!(body(answer).unwrap(), b"{\"a\":1}");
+        for n in [7, 8, 0] {
+            let reply = format!("HTTP/1.0 200 OK\r\ncontent-length: {n}\r\n\r\n{{\"a\":1}}");
+            assert_eq!(body(reply.as_bytes()).is_ok(), n == 7);
+        }
         for bad in [
             "HTTP/1.0 404 Not Found\r\n\r\n{}",
             "HTTP/1.0 200 OK\r\n",
