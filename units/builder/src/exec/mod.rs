@@ -1549,26 +1549,9 @@ fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
 
 pub use crate::recipe::expand_vars;
 
-/// `*` and `?` within one path segment.
-pub fn wildcard(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], n: &[u8]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
-            _ => false,
-        }
-    }
-    go(pattern.as_bytes(), name.as_bytes())
-}
-
-/// The default of `step_artifacts_mib`, in bytes.
-pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+pub use crate::recipe::{ARTIFACT_FILES, ARTIFACT_LIMIT, wildcard};
 /// Why a link, a directory or a device is not kept.
 const NOT_REGULAR: &str = "is not a regular file";
-/// The most artifacts kept of one step.
-pub const ARTIFACT_FILES: usize = 100;
 
 #[cfg(test)]
 mod tests {

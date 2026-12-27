@@ -157,27 +157,18 @@ pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> 
 }
 
 fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let dir = openat(CWD, parent, DIRECTORY, Mode::empty())?;
-    save_at(&dir, name, bytes)
+    let tmp = path.with_file_name(format!(".hgl-tmp-{}", uuid::Uuid::new_v4()));
+    save_at(CWD, path, &tmp, bytes)
 }
 
-fn save_at(dir: &OwnedFd, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
-    let tmp = format!(".hgl-tmp-{}", uuid::Uuid::new_v4());
+fn save_at(dir: impl AsFd, name: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut file = std::fs::File::from(openat(dir, tmp.as_str(), flags, Mode::RUSR | Mode::WUSR)?);
+    let mut file = std::fs::File::from(openat(&dir, tmp, flags, Mode::RUSR | Mode::WUSR)?);
     let written = file.write_all(bytes);
     drop(file);
-    let saved =
-        written.and_then(|()| renameat(dir, tmp.as_str(), dir, name).map_err(io::Error::from));
+    let saved = written.and_then(|()| renameat(&dir, tmp, &dir, name).map_err(io::Error::from));
     if saved.is_err() {
-        let _ = unlinkat(dir, tmp.as_str(), AtFlags::empty());
+        let _ = unlinkat(&dir, tmp, AtFlags::empty());
     }
     saved
 }
@@ -500,7 +491,8 @@ fn clear_mark(dir: &OwnedFd, key: &str, tag: &Tag) -> io::Result<Option<String>>
         .collect();
     let old = format!(".hgl-tmp-{}", uuid::Uuid::new_v4());
     linkat(dir, key, dir, old.as_str(), AtFlags::empty())?;
-    if let Err(e) = save_at(dir, std::ffi::OsStr::new(key), kept.as_bytes()) {
+    let tmp = format!(".hgl-tmp-{}", uuid::Uuid::new_v4());
+    if let Err(e) = save_at(dir, Path::new(key), Path::new(&tmp), kept.as_bytes()) {
         let _ = unlinkat(dir, old.as_str(), AtFlags::empty());
         return Err(e);
     }
@@ -1228,6 +1220,22 @@ mod tests {
         let e = import(login, &one, bundle, Level::Replay, "m-a", "1", "m-b").unwrap_err();
         assert_eq!(e.code, Some("bad-bundle"));
         assert!(!binding_dir(login, &one).exists());
+    }
+
+    #[test]
+    fn save_replaces_a_file_in_a_write_search_only_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let path = dir.join(TAG);
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let saved = save(&path, b"new");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        saved.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
     }
 
     #[test]
