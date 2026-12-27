@@ -1869,6 +1869,7 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
         let want = "\
 waits on host-a (owner 1734540000000000000)
 WAIT            DURATION
+absent_for      45m
 alive_every     30s
 alive_for       2m
 artifact_copy   1m
