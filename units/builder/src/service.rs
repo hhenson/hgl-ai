@@ -15,10 +15,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use hgl_ai_kit::{
     About, Changed, Ctx, Doc, Draft, Handled, Hub, HubError, Message, Override, Reply, Service,
-    Unit, WayOutcome,
-    clock::utc_stamp,
-    hub::{Held, HeldDocs, Seat},
-    testing::player::Contracts,
+    Unit, WayOutcome, clock::utc_stamp, hub::Seat, testing::player::Contracts,
 };
 use serde_json::{Value, json};
 use std::{
@@ -406,7 +403,7 @@ impl Unit for Builder {
 pub struct Worker {
     lane: Arc<Lane>,
     admin: Arc<dyn Admin>,
-    history: Arc<tokio::sync::OnceCell<Held>>,
+    history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
     /// From taking the checkout through its verified release, even across
@@ -477,7 +474,7 @@ impl Worker {
             own: Default::default(),
         }
     }
-    async fn history(&self, h: &dyn Hub) -> Result<HeldDocs> {
+    async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
         let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
         Ok(held.newest().await?)
     }
@@ -809,6 +806,7 @@ impl Worker {
             return Ok(false);
         };
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
+        let host = &self.lane.cfg.host;
         let rows = records(h).await?;
         let mut replaced = false;
         for p in packed {
@@ -816,7 +814,7 @@ impl Worker {
             let stands = rows.iter().any(|v| {
                 v["unit"] == unit
                     && p["build"] == work(v)
-                    && package_available(rows.iter(), v, r, &self.lane.cfg.host, os.as_str(), arch)
+                    && package_available(rows.iter(), v, r, host, os.as_str(), arch)
             });
             if stands {
                 continue;
@@ -1197,9 +1195,8 @@ impl Worker {
     ) -> Vec<crate::lane::Landed> {
         let home = json!({"repo":crate::unit::HOME});
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
-        let here = |r: &&Value| {
-            package_available(rows.clone(), r, &home, &self.lane.cfg.host, os.as_str(), arch)
-        };
+        let host = &self.lane.cfg.host;
+        let here = |r: &&Value| package_available(rows.clone(), r, &home, host, os.as_str(), arch);
         let mut found: Vec<_> = rows.clone().filter(here).collect();
         // The ids begin with the time of the ask.
         found.sort_by_key(|r| r["id"].as_str());
@@ -1914,10 +1911,11 @@ impl Worker {
         version: &str,
     ) -> Option<&'a Value> {
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
+        let host = &self.lane.cfg.host;
         rows.iter().rev().find(|v| {
             v["unit"] == unit
                 && v["version"] == version
-                && package_available(rows.iter(), v, r, &self.lane.cfg.host, os.as_str(), arch)
+                && package_available(rows.iter(), v, r, host, os.as_str(), arch)
                 && self.has_package(work(v))
         })
     }
