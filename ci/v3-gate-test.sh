@@ -648,6 +648,7 @@ unset REAL_TESTS
 git restore --source="$good" --staged --worktree .
 
 # A feature-gated integration target is checked, and its test body never runs.
+commit
 mkdir -p units/first/src units/first/tests
 touch units/first/src/lib.rs
 cat >units/first/Cargo.toml <<'TOML'
