@@ -258,6 +258,9 @@ struct Intent {
     // The EVT place of the designer's edits that a send-back has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edits: Option<u64>,
+    // The note has less than the whole of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    excerpt: bool,
     // The note has none of its text, so no Ready can dispute it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     untold: bool,
@@ -347,6 +350,7 @@ impl Intent {
             clash: None,
             objection: None,
             edits: None,
+            excerpt: false,
             untold: false,
             stamp: None,
             answered: None,
@@ -1178,6 +1182,12 @@ impl Handling<'_> {
                 return Ok(ControlFlow::Continue(()));
             };
             let read = read.as_ref();
+            // The author has a send-back from before the designer's turn was
+            // over. One more has the edits, with all that still stands.
+            let edits = read.and_then(contract_read::Gate::edits);
+            if edits.is_some_and(|e| j.row.routing.lacks(e)) {
+                sendback = None;
+            }
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
             let signer = control(&rules, "architect");
@@ -1278,7 +1288,7 @@ impl Handling<'_> {
                 objections.extend(told.map(Withheld::objection));
                 let raised = sendback::Raised {
                     objections: &objections,
-                    edits: read.and_then(contract_read::Gate::edits),
+                    edits,
                 };
                 // The implementor that takes over must leave the reviewer
                 // that may still be bound independent. Settle that bind first.

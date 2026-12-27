@@ -187,8 +187,8 @@ fn opening(quote: &str) -> Option<&str> {
     Some(&said[..at + c.len_utf8()])
 }
 
-/// The note, and whether it states some of the architect's objection, if there
-/// is one.
+/// The note, whether it states some of the architect's objection, if there is
+/// one, and whether it has less than the whole of the designer's edits.
 async fn text(
     hub: &dyn Hub,
     task: &Task,
@@ -197,7 +197,7 @@ async fn text(
     raised: Raised<'_>,
     faults: &[(Refusal, Fault)],
     tuning: &Tuning,
-) -> Result<(String, bool)> {
+) -> Result<(String, bool, bool)> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
     let max = tuning.sendback_note_bytes;
     let mut note = format!(
@@ -255,6 +255,30 @@ async fn text(
             items.push(item);
         }
     }
+    let mut excerpt = false;
+    if let Some(e) = raised.edits {
+        let source = hub.read_at(&Place::new(hub::EVENTS, e.seq)).await?;
+        let source = source.filter(|m| m.env.id == e.id);
+        let said = source.as_ref().and_then(|m| m.body["text"].as_str());
+        let mut head = format!(
+            "\nThe designer read the change and asks for these edits, at EVT {}. A new head \
+             gets a new read, and a Ready at this one does not:\n",
+            e.seq
+        );
+        if said.is_none() {
+            head += "EVT no longer has the text. This is how it began, and more can be missing:\n";
+        }
+        let part = format!("\n{}", quoted(said.unwrap_or(&e.summary), usize::MAX));
+        let item = Item {
+            seq: e.seq,
+            head,
+            parts: vec![part.clone()],
+        };
+        // Before the findings, which leave it no room if they are long. They
+        // keep a quarter of the note.
+        note = fit(note, &[item], max - max / 4);
+        excerpt = said.is_none() || !note.ends_with(&part);
+    }
     // The newest answer describes the head best.
     for (r, fault) in faults.iter().rev() {
         let onto = r.main.as_deref().unwrap_or("main");
@@ -273,23 +297,7 @@ async fn text(
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
     }
-    if let Some(e) = raised.edits {
-        let whole = hub.read_at(&Place::new(hub::EVENTS, e.seq)).await?;
-        let whole = whole.filter(|m| m.env.id == e.id);
-        let said = whole.as_ref().and_then(|m| m.body["text"].as_str());
-        // Whole, but for the bound of the note.
-        let said = quoted(said.unwrap_or(&e.summary), usize::MAX);
-        items.push(Item {
-            seq: e.seq,
-            head: format!(
-                "\nThe designer read the change and asks for these edits, at EVT {}. A new head \
-                 gets a new read, and a Ready at this one does not:\n",
-                e.seq
-            ),
-            parts: vec![format!("\n{said}")],
-        });
-    }
-    Ok((fit(note, &items, max), told))
+    Ok((fit(note, &items, max), told, excerpt))
 }
 
 /// Whether this visit's faults start an implementor for a pin update. `entry`
@@ -327,7 +335,7 @@ pub(super) async fn correct(
         why.push((FINDINGS, "an architect's objection"));
     }
     if raised.edits.is_some() {
-        why.push((contract_read::RULE, "the designer's edits"));
+        why.push((contract_read::RULE, "edits of the designer"));
     }
     for (fault, rule, what) in [
         (Fault::Conflict, "merge-conflict", "merge conflict"),
@@ -350,7 +358,7 @@ pub(super) async fn correct(
     }
     // The decision names the place of the whole text.
     if let Some(e) = raised.edits {
-        what += &format!(" (the designer's whole text is at EVT {})", e.seq);
+        what += &format!(" (the whole text of the designer is at EVT {})", e.seq);
     }
     let mut intent = match author(row, c, pool) {
         Err(e) => {
@@ -380,9 +388,11 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        let (note, told) = text(by.0, &row.task, c, &what, raised, &faults, tuning).await?;
+        let (note, told, excerpt) =
+            text(by.0, &row.task, c, &what, raised, &faults, tuning).await?;
         intent.text = Some(note);
         intent.edits = raised.edits.map(|e| e.seq);
+        intent.excerpt = excerpt;
         let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
         intent.objection = signs.next().map(|o| o.seq);
         intent.untold = intent.objection.is_some() && !told;
@@ -576,7 +586,11 @@ impl Unbound {
         if self.revision != at || self.intent != Self::plain(want) {
             return None;
         }
-        let why = format!("no implementor took over the pin update: {}", self.reason);
+        let mut why = "no implementor took over the pin update".to_owned();
+        if let Some(at) = want.edits {
+            why += &format!(" (the whole text of the designer is at EVT {at})");
+        }
+        why += &format!(": {}", self.reason);
         let mut told = Intent::escalate(c, rules, why.into(), tuning.escalation_bytes);
         told.rule = want.rule.clone();
         Some(told)
@@ -721,8 +735,10 @@ impl Handling<'_> {
             return Ok(());
         };
         let current = !j.row.review.awaits_push() && j.row.visits(&order);
+        let mut told = false;
         if order.told_first() {
-            if !self.record_told(hub, &j.row.task, &order).await? && current {
+            told = self.record_told(hub, &j.row.task, &order).await?;
+            if !told && current {
                 return Ok(());
             }
         } else if current {
@@ -734,7 +750,8 @@ impl Handling<'_> {
             }
         }
         order.sent = true;
-        if order.told_first() {
+        // A head that has gone can have left its note unsent.
+        if told {
             j.row.sent_back(&order);
         }
         j.row.routing.sendback = current.then_some(order);

@@ -823,9 +823,10 @@ The read holds by two events of one bridge that is not revoked:
 | --- | --- |
 | has not finished | wait |
 | sends `evt.roles.blocked` with the same `about`, `ask` or not | `sendback` to the author once the turn is over, unless a later done of the same turn lifts it |
-| does so with a text that begins with `could not read` | `escalate` with its text |
+| does so with a text that begins with `could not read` | `escalate` with its text, also once the turn is over |
 | does so again after the author had a send-back for an earlier read | `escalate` with its text |
-| ends the turn without that done, or the turn fails | `escalate` |
+| ends the turn without that done, or the turn fails, also after a `blocked` | `escalate`, with the text of the `blocked` |
+| sends a `blocked` that is not from the bridge of that turn, or comes after its end | `escalate` with its text |
 | is not configured, or not alone in its role | `escalate` |
 | wrote part of the change, by the bridge's turns that can write | `escalate` |
 
@@ -834,15 +835,18 @@ due. The request asks the designer to begin with `could not read` (or `cannot
 read`) where that is so. The names of the runtime and the role can stand before it.
 Any other `blocked` asks for edits.
 
-The edits go to the author as findings do (#6151, "Send-backs" below), with the
-rule `contract-read`, or `receipt-findings` where review findings or an architect's
-objection go with them. The note has the designer's text whole, up to
-`sendback_note_bytes`. The decision of the send-back and that of an `escalate` name
-the EVT place of the text, since a reason is cut at `escalation_bytes`. The comment
-with the text on the pull request is for `units/forge` (#6152). Only a new
-head gets a new request: a Ready at the same one disputes nothing and records one
-wait. The next refusal on this pull request then goes to a person, until a read
-has held.
+The edits go to the author as findings do (#6151, "Send-backs" below), with the rule
+`contract-read`, or `receipt-findings` where review findings or an architect's
+objection go with them. If a send-back for this head was out before the designer's
+turn was over, one more takes its place, with the edits and what else still stands.
+The note has the designer's text whole, up to `sendback_note_bytes` less a quarter
+for findings. If it is cut there, or EVT no longer has it, the note says so, and the
+round does not count as the author's. The decision of the send-back and that of an
+`escalate` name the EVT place of the text, since a reason is cut at
+`escalation_bytes`. The comment with the text on the pull request is for
+`units/forge` (#6152). Only a new head gets a new request: a Ready at the same one
+disputes nothing and records one wait. The next refusal on this pull request then
+goes to a person, until a read has held.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
@@ -916,14 +920,16 @@ again at the next delivery. If the bridge refuses it for any other reason and
 no turn runs, one `escalate` says so, and the same pick is not asked for
 again under the same rules. An author that cannot be named goes to the controller.
 
-A send-back is made once for each visit. It stays as decided once its note,
-decision or bind is out, and until then it is decided again from what is
-known. While it stands, no review goes out for that head. Each Ready that
-arrives there after the note records one wait, except one that opens a dispute
-(below). A new head, or a push that returns to this one, starts a new visit and
-its review carries the earlier findings. An order belongs to the visit in which its Ready stands, by EVT
-place, so an earlier event that comes late sends nothing again. A note that is out gets its
-decision even if the head has moved. A bind that has not won is made void.
+A send-back is made once for each visit, but for a newer `main` (below) and for
+edits of the designer that came after it (above). It stays as decided once its note,
+decision or bind is out, and until then it is decided again from what is known.
+While it stands, no review goes out for that head. Each Ready that arrives there
+after the note records one wait, except one that opens a dispute (below). A new
+head, or a push that returns to this one, starts a new visit and its review carries
+the earlier findings. An order belongs to the visit in which its Ready stands, by
+EVT place, so an earlier event that comes late sends nothing again. A note that is
+out gets its decision even if the head has moved. A bind that has not won is made
+void.
 
 The note quotes the receipt from its EVT place, or the line saved in the
 task row once EVT has dropped it. Text is redacted and bounded, first each

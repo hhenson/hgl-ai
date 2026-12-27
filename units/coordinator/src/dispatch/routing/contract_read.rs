@@ -30,6 +30,14 @@ static UNREAD: LazyLock<Regex> = LazyLock::new(|| {
     .expect("unread pattern")
 });
 
+/// Whether this text, as the row keeps it, says that the change was not read. In
+/// one line a line end is written out.
+fn unread(line: &str) -> bool {
+    let text = [r"\r", r"\n", r"\t"].iter();
+    let text = text.fold(line.to_owned(), |text, end| text.replace(*end, "\n"));
+    UNREAD.is_match(&text)
+}
+
 /// What the texts call the change.
 fn subject(c: &Candidate) -> &'static str {
     if c.area.contracts {
@@ -64,9 +72,6 @@ struct Word {
     seq: u64,
     sender: String,
     text: String,
-    /// An objection that says that the change could not be read.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    unread: bool,
 }
 
 /// The edits that the designer asks for, by the EVT place that has them whole.
@@ -217,39 +222,27 @@ impl Read {
 
     /// True once the read holds, false while the designer has yet to finish.
     fn holds(&self, landing: &crate::LandingSettings, what: &str) -> Result<bool, Gate> {
-        let refused = |why: String| Err(Gate::Refused(why));
+        // Until the turn is over a later done of it can lift what it said.
+        let Some(end) = &self.end else {
+            return Ok(false);
+        };
         // A copy of what a revoked bridge said earlier cannot name a request
         // that came after its cutoff.
         let counts = |sender: &str, seq: u64| {
             let cutoff = landing.cutoff_below(sender, seq);
             !landing.revoked(sender, seq) && cutoff.is_none_or(|at| at < self.order.trigger)
         };
+        let of_turn = |w: &Word| w.seq < end.seq && w.sender == format!("bridge.{}", end.host);
         let done = self.done.as_ref().filter(|w| counts(&w.sender, w.seq));
-        if let Some(o) = &self.objection
-            && done.is_none_or(|d| d.seq < o.seq)
-        {
-            // The place comes first, since the text is cut.
-            let whole = format!("(the whole text is at EVT {}): {}", o.seq, o.text);
-            if o.unread {
-                return refused(format!("the designer could not read this {what} {whole}"));
-            }
-            if self.again {
-                return refused(format!(
-                    "the designer does not pass this {what} after a round of the author {whole}"
-                ));
-            }
-            // A later done of the same turn can still lift it.
-            if self.end.is_none() {
-                return Ok(false);
-            }
-            return Err(Gate::Edits(Edits {
-                id: o.id.clone(),
-                seq: o.seq,
-                summary: o.text.clone(),
-            }));
-        }
-        let Some(end) = &self.end else {
-            return Ok(false);
+        // Like the lander, let one stand whoever sent it.
+        let objection = self.objection.as_ref();
+        let objection = objection.filter(|o| done.is_none_or(|d| d.seq < o.seq));
+        // The place comes before the text, since that is cut.
+        let refused = |why: String| {
+            Err(Gate::Refused(match objection {
+                Some(o) => format!("{why} (the whole text is at EVT {}): {}", o.seq, o.text),
+                None => why,
+            }))
         };
         if !counts(&end.sender, end.seq) {
             return refused("the bridge that ran the designer's turn is revoked".into());
@@ -257,13 +250,34 @@ impl Read {
         if !end.clean {
             return refused(format!("the designer's turn ended {}", end.outcome));
         }
+        if let Some(o) = objection {
+            if !of_turn(o) || !counts(&o.sender, o.seq) {
+                return refused(
+                    "the refusal by the designer is not of the turn that took the request in"
+                        .into(),
+                );
+            }
+            if unread(&o.text) {
+                return refused(format!("the designer could not read this {what}"));
+            }
+            if self.again {
+                return refused(format!(
+                    "the designer does not pass this {what} after a round of the author"
+                ));
+            }
+            return Err(Gate::Edits(Edits {
+                id: o.id.clone(),
+                seq: o.seq,
+                summary: o.text.clone(),
+            }));
+        }
         match done {
             None => refused(
                 "the designer's turn ended with no done that names this step, \
                  pull request and head, and the note as its ask"
                     .into(),
             ),
-            Some(d) if d.seq < end.seq && d.sender == format!("bridge.{}", end.host) => Ok(true),
+            Some(d) if of_turn(d) => Ok(true),
             Some(_) => {
                 refused("the designer's done is not of the turn that took the request in".into())
             }
@@ -300,7 +314,6 @@ impl Routing {
             .is_none_or(|old| old.id != s.id && old.seq < s.seq)
         {
             *kept = Some(Word {
-                unread: s.objects && UNREAD.is_match(&s.text),
                 text: single_line(&s.text, max_bytes),
                 id: s.id,
                 seq: s.seq,
@@ -309,11 +322,19 @@ impl Routing {
         }
     }
 
-    /// The author has this send-back's note. If that has the designer's edits,
-    /// the next refusal is a person's.
+    /// Whether the author's send-back is out without these edits, which came
+    /// only after it.
+    pub(super) fn lacks(&self, edits: &Edits) -> bool {
+        let back = self.sendback.as_ref().filter(|o| o.sent);
+        back.is_some_and(|o| o.intent.edits != Some(edits.seq))
+    }
+
+    /// The author has this send-back's note. If that has the designer's edits
+    /// whole, the next refusal is a person's.
     pub(super) fn returned(&mut self, back: &Order) {
         let i = &back.intent;
         if i.edits.is_some()
+            && !i.excerpt
             && let Some(read) = &mut self.read
             && read.order.intent.pr == i.pr
             && read.order.intent.head == i.head
@@ -516,7 +537,7 @@ mod tests {
             "[claude] (designer) Could not read it.",
             "[claude]\ncould not read it",
         ] {
-            assert!(UNREAD.is_match(unread), "{unread:?}");
+            assert!(super::unread(&single_line(unread, 1024)), "{unread:?}");
         }
         for edits in [
             "",
@@ -525,7 +546,7 @@ mod tests {
             "a.json:1: a v1 reader could not read this field",
             "could not reading",
         ] {
-            assert!(!UNREAD.is_match(edits), "{edits:?}");
+            assert!(!unread(&single_line(edits, 1024)), "{edits:?}");
         }
     }
 }

@@ -28,16 +28,20 @@ fn designer() -> Seat {
     }
 }
 
+async fn seat_designer(p: &Player) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        let seat = json!({"name":"designer","role":"designer","account":"claude-a","model":"claude-opus-5-5"});
+        r["seat"].as_array_mut().unwrap().push(seat);
+    })
+    .await;
+}
+
 /// A change of these files, and its Ready. Day 19 has two stages, day 14 one.
 async fn change(day: u8, files: Value) -> (Player, UnitToml, Ctx, Message) {
     let mut w = writer(3);
     w.body["family"] = json!("gpt");
     let (p, unit, ctx) = setup_unopened(day, true, Some(MAIN), Some(w)).await;
-    revise(&p, "rules", "doc.rules.rules", |r| {
-        let seat = json!({"name":"designer","role":"designer","account":"claude-a","model":"claude-opus-5-5"});
-        r["seat"].as_array_mut().unwrap().push(seat);
-    })
-    .await;
+    seat_designer(&p).await;
     let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
     opened.body["files"] = files;
     give(&ctx, &opened).await;
@@ -224,6 +228,13 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
         ("revoked", Some("revoked")),
         ("objection", None),
         ("objection-no-ask", None),
+        ("objection-host", Some("not of the turn")),
+        ("objection-after", Some("not of the turn")),
+        (
+            "objection-failed",
+            Some("turn ended failed (the whole text is at EVT 41)"),
+        ),
+        ("objection-no-end", None),
         ("other-turn", None),
         ("other-seat", None),
         ("no-end", None),
@@ -248,9 +259,9 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
                 done.env.seat = Some("designer".into());
             }
             "role" => done.env.role = Some("architect".into()),
-            "host" => done.env.sender = "bridge.host-b".into(),
-            "after-the-turn" => done.place.seq = 45,
-            "failed" => {
+            "host" | "objection-host" => done.env.sender = "bridge.host-b".into(),
+            "after-the-turn" | "objection-after" => done.place.seq = 45,
+            "failed" | "objection-failed" => {
                 end.body["phase"] = json!("failed");
                 end.body["outcome"] = json!("failed");
                 end.body["ending"] = json!({"kind":"crashed"});
@@ -268,7 +279,7 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
         if case != "prose" {
             assert_eq!(d.handle(&ctx, &done).await, Handled::Done, "{case}");
         }
-        if case != "no-end" {
+        if !case.ends_with("no-end") {
             assert_eq!(d.handle(&ctx, &end).await, Handled::Done, "{case}");
         }
         assert!(asks(&p).is_empty() && asked(&p).is_empty(), "{case}");
@@ -278,7 +289,7 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
             None => assert!(shown.is_empty(), "{case}: {shown:?}"),
         }
         let backs = all(&p, "note.sendback").len();
-        let objects = case.starts_with("objection");
+        let objects = matches!(case, "objection" | "objection-no-ask");
         assert_eq!(backs, usize::from(objects), "{case}");
         assert_eq!(requests(&p).len(), 1, "{case}");
         assert!(answering.findings().is_empty());
@@ -293,6 +304,27 @@ fn says(p: &Player, note: &Message, id: &str, text: &str) -> Message {
     m.body["text"] = json!(text);
     inject(p, &mut m);
     m
+}
+
+/// The author pushes NEXT and says that it is ready, in five events from `at`.
+async fn pushed(ctx: &Ctx, at: u64) {
+    let mut push = pr(at, "synchronized-with-files", NEXT, Some(12));
+    push.body["files"] = json!(["contracts/demo/a.json"]);
+    push.body["whole"] = json!(true);
+    let mut next = writer(at + 1);
+    next.body["id"] = json!("20261220T090000Z-next");
+    next.body["start_head"] = json!(HEAD);
+    next.body["end_head"] = json!(NEXT);
+    next.body["family"] = json!("gpt");
+    for m in [
+        push,
+        next,
+        pr(at + 2, "read", NEXT, Some(12)),
+        pr(at + 3, "unlabelled", NEXT, None),
+        ready(at + 4, NEXT, Some(40)),
+    ] {
+        give(ctx, &m).await;
+    }
 }
 
 #[tokio::test]
@@ -324,7 +356,7 @@ async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
     }
     assert_eq!(said[0].body["rule"], "contract-read");
     assert_eq!(said[0].body["note"]["id"], json!(notes[0].env.id));
-    let place = format!("whole text is at EVT {at}");
+    let place = format!("the whole text of the designer is at EVT {at}");
     let reason = said[0].body["reason"].as_str().unwrap();
     assert!(reason.contains(&place), "{reason}");
     assert!(decisions(&p, "escalate").is_empty());
@@ -337,23 +369,7 @@ async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
     waits.retain(|m| m.body["reason"].to_string().contains("sent back by"));
     assert_eq!(waits.len(), 1);
 
-    let mut push = pr(at + 4, "synchronized-with-files", NEXT, Some(12));
-    push.body["files"] = json!(["contracts/demo/a.json"]);
-    push.body["whole"] = json!(true);
-    let mut next = writer(at + 5);
-    next.body["id"] = json!("20261220T090000Z-next");
-    next.body["start_head"] = json!(HEAD);
-    next.body["end_head"] = json!(NEXT);
-    next.body["family"] = json!("gpt");
-    for m in [
-        push,
-        next,
-        pr(at + 6, "read", NEXT, Some(12)),
-        pr(at + 7, "unlabelled", NEXT, None),
-        ready(at + 8, NEXT, Some(40)),
-    ] {
-        give(&ctx, &m).await;
-    }
+    pushed(&ctx, at + 4).await;
     let again = requests(&p);
     assert_eq!(again.len(), 2);
     give(&ctx, &word(&again[1], at + 9, true)).await;
@@ -369,6 +385,159 @@ async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
     assert!(asks(&p).is_empty() && asked(&p).is_empty());
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
+}
+
+/// The findings of the first stage are with the author when the read ends.
+#[tokio::test]
+async fn edits_after_a_send_back_go_to_the_author_too() {
+    let (mut p, unit, ctx, m) = contract(19).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    upgrade(&p, 20);
+    let mut finding = receipt(&asks(&p)[0], 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    finding.body["evidence"] = json!("`src/b.rs:1` is wrong.");
+    inject(&p, &mut finding);
+    give(&ctx, &finding).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    let edits = says(&p, &note, "edits-1", "1. a\n2. b");
+    let at = edits.place.seq;
+    for m in [&edits, &ended(&note, at + 1), &changed(at + 2), &edits] {
+        give(&ctx, m).await;
+    }
+    let (notes, said) = (all(&p, "note.sendback"), decisions(&p, "sendback"));
+    assert_eq!((notes.len(), said.len()), (2, 2));
+    assert_eq!(said[1].body["supersedes"], json!(said[0].env.id));
+    let reason = said[1].body["reason"].as_str().unwrap();
+    assert!(reason.contains(&format!("at EVT {at}")), "{reason}");
+    let text = notes[1].body["text"].as_str().unwrap();
+    for part in ["\n> 1. a\n> 2. b\n", "> `src/b.rs:1` is wrong."] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(asks(&p).len(), 1);
+    assert!(decisions(&p, "escalate").is_empty());
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The first round counts as the author's only where its note had all of it.
+#[tokio::test]
+async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
+    for case in ["unsent", "cut", "gone"] {
+        let file = HostFile::new(&format!("read-{case}"));
+        file.set("sendback_note_bytes = 4096");
+        let (p, unit, ctx, m) = contract(14).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        let note = requests(&p).remove(0);
+        upgrade(&p, 20);
+        let long = "1. an edit of the text.\n".repeat(400);
+        let edits = match case {
+            "gone" => word(&note, 41, true),
+            _ => says(&p, &note, "edits-1", &long),
+        };
+        give(&ctx, &edits).await;
+        let at = edits.place.seq;
+        let end = ended(&note, at + 1);
+        let mut d = file.start(reads());
+        if case == "unsent" {
+            d.notes = Arc::new(super::sendbacks::Lost {
+                kind: "note.sendback",
+                written: false,
+            });
+            let outcome = d.handle(&ctx, &end).await;
+            assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+        } else {
+            assert_eq!(d.handle(&ctx, &end).await, Handled::Done, "{case}");
+        }
+        let sent = all(&p, "note.sendback");
+        assert_eq!(sent.len(), usize::from(case != "unsent"), "{case}");
+        if let Some(back) = sent.first() {
+            let text = back.body["text"].as_str().unwrap();
+            let sign = if case == "cut" {
+                "cut here"
+            } else {
+                "EVT no longer has"
+            };
+            assert!(text.contains(sign), "{case}: {text}");
+        }
+        pushed(&ctx, at + 2).await;
+        let again = requests(&p).pop().unwrap();
+        give(&ctx, &word(&again, at + 7, true)).await;
+        give(&ctx, &ended(&again, at + 8)).await;
+        assert_eq!(all(&p, "note.sendback").len(), sent.len() + 1, "{case}");
+        assert!(reasons(&p, "contract-read").is_empty(), "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn long_findings_leave_the_edits_whole() {
+    let file = HostFile::new("read-room");
+    file.set("sendback_note_bytes = 4096");
+    let (p, unit, ctx, m) = contract(19).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = file.start(reads());
+    let give = async |m: &Message| assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+    give(&m).await;
+    let note = requests(&p).remove(0);
+    upgrade(&p, 20);
+    let mut finding = receipt(&asks(&p)[0], 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    finding.body["evidence"] = json!("`src/b.rs:1` is wrong.\n".repeat(400));
+    inject(&p, &mut finding);
+    give(&finding).await;
+    let edits = says(
+        &p,
+        &note,
+        "edits-1",
+        &format!("{}the last", "an edit\n".repeat(100)),
+    );
+    give(&edits).await;
+    give(&ended(&note, edits.place.seq + 1)).await;
+    let back = all(&p, "note.sendback").pop().unwrap();
+    assert!(back.body["text"].to_string().len() <= 4096 + 2);
+    let text = back.body["text"].as_str().unwrap();
+    for part in ["\n> the last\n", "\n> `src/b.rs:1` is wrong.\n"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// A pin update has no author to answer, and its takeover is refused.
+#[tokio::test]
+async fn a_refused_takeover_names_the_place_of_the_edits() {
+    let (p, _unit, ctx) = setup_unopened(14, true, Some(MAIN), None).await;
+    let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
+    opened.body["files"] = json!(["contracts/demo/a.json"]);
+    give(&ctx, &opened).await;
+    give(&ctx, &pr(6, "read", HEAD, Some(12))).await;
+    super::sendbacks::pin_worker(&p, &ctx, 1).await;
+    seat_designer(&p).await;
+    give(&ctx, &pin_updater_ready(9, HEAD, Some(40))).await;
+    let note = requests(&p).remove(0);
+    give(&ctx, &word(&note, 41, true)).await;
+    let (d, end) = (reads(), ended(&note, 42));
+    let (done, ()) = tokio::join!(d.handle(&ctx, &end), async {
+        p.hub
+            .until(|h| {
+                let mut kept = h.stored().into_iter();
+                kept.any(|s| s.decode().unwrap().env.kind == "req.bridge.bind")
+            })
+            .await;
+        let bind = all(&p, "req.bridge.bind").remove(0);
+        let reply = Reply::refused("no such account").body(&bind.env.id);
+        let bridge = p.connect("bridge.host-a");
+        bridge.answer(&bind, reply).await.unwrap();
+    });
+    assert_eq!(done, Handled::Done);
+    let shown = reasons(&p, "contract-read");
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    for part in ["is at EVT 41)", "no such account"] {
+        assert!(shown[0].contains(part), "{shown:?}");
+    }
+    assert!(all(&p, "note.sendback").is_empty());
 }
 
 #[tokio::test]
@@ -405,7 +574,9 @@ async fn an_unverified_sender_is_refused_and_a_later_done_lifts_an_objection() {
     foreign.env.sender = "roles".into();
     let refused = reads().handle(&ctx, &foreign).await;
     assert!(matches!(refused, Handled::Refused(_)), "{refused:?}");
-    give(&ctx, &word(&note, 41, true)).await;
+    let mut unread = word(&note, 41, true);
+    unread.body["text"] = json!("Could not read it yet.");
+    give(&ctx, &unread).await;
     give(&ctx, &word(&note, 42, false)).await;
     assert!(asks(&p).is_empty());
     give(&ctx, &ended(&note, 43)).await;
