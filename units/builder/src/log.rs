@@ -169,7 +169,7 @@ fn read_in(
         return Err("log is not a regular file".into());
     }
     let len = metadata.len();
-    let range = byte_range(bytes, len)?;
+    let range = byte_range(bytes, len, MAX)?;
     if redact {
         return redacted_reader(f.take(len), range).map_err(|e| e.to_string());
     }
@@ -327,15 +327,17 @@ fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File>
     Ok(current)
 }
 
-/// req.builder.artifact uses the same no-follow walk and byte bound as
-/// req.builder.log. Only the final declared inventory can be fetched.
+/// Both forms of req.builder.artifact use the log's no-follow walk.
+/// Only the final declared inventory can be fetched.
 pub fn artifact(
     root: &Path,
     s: &Summary,
     step: &str,
     bytes: Option<&str>,
+    local: bool,
+    large: bool,
 ) -> anyhow::Result<serde_json::Value> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
     anyhow::ensure!(
         s.status == crate::build::BuildStatus::Pass
             && s.steps
@@ -351,8 +353,22 @@ pub fn artifact(
         "invalid artifact"
     );
     let file = open_file(&open_dir(root)?, Path::new(path))?;
-    let mode = file.metadata()?.permissions().mode() & 0o777;
-    crate::pieces::reply(file, bytes, Some(mode))
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "not a file");
+    let mode = meta.mode() & 0o777;
+    let limit = if large { 512 << 10 } else { MAX };
+    let range = byte_range(bytes, meta.len(), limit).map_err(anyhow::Error::msg)?;
+    if local
+        && bytes.is_some()
+        && range.start == 0
+        && let Ok(dir) = root.canonicalize()
+        && let Some(path) = dir.join(path).to_str()
+    {
+        return Ok(serde_json::json!({
+            "path":path,"size":meta.len(),"mode":mode,"dev":meta.dev(),"ino":meta.ino()
+        }));
+    }
+    crate::pieces::reply(file, bytes, Some(mode), limit)
 }
 #[cfg(test)]
 mod tests {
