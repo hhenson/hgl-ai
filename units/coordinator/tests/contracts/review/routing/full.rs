@@ -415,3 +415,76 @@ async fn a_bad_seat_document_holds_back_the_review_of_its_own_task_alone() {
     }
     assert!(answering.findings().is_empty());
 }
+
+/// #6139: a review waiting for a spent account lets a disjoint task start, and
+/// takes first claim on its account when virtual time passes the reset.
+#[tokio::test]
+async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_reset() {
+    let (mut p, unit, ctx, m) = asking(false, |_| ()).await;
+    add_account(&p, &ctx, "codex-b", "codex-c").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+        r["dispatch_hold"]["holds"] = json!([]);
+        r["accounts"]["claude-a"]
+            .as_object_mut()
+            .unwrap()
+            .remove("models");
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+        r["accounts"]["codex-c"]["workers"] = json!(2);
+        let mix = r["mix"].as_array_mut().unwrap();
+        mix.retain(|row| row["role"] != "review-final");
+        mix.extend([
+            json!({"role":"impl","class":"complex","models":[{"model":"claude-opus-5-5","accounts":["claude-a"]}]}),
+            json!({"role":"impl","class":"standard","models":[{"model":"claude-opus-5-5","accounts":["claude-b"]}]}),
+            json!({"role":"review","class":"standard","models":[{"model":NEON,"accounts":["codex-c"]}]}),
+        ]);
+    })
+    .await;
+    let now = ctx.hub.clock().now();
+    let hour = chrono::Duration::hours(1);
+    let (key, _) = reading(&ctx, "codex-b").await;
+    revise(&p, "usage", &key, |r| {
+        r["exhaustion"] = json!([{"scope":"all","window":"week",
+            "observed_at":hgl_ai_kit::clock::utc_stamp(now),
+            "resets_at":hgl_ai_kit::clock::utc_stamp(now + hour)}]);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+
+    // demo#12 waits for codex-b (at its limit) for its review.
+    waits(&p, &ctx, &m, "allowance").await;
+
+    // demo#77 uses disjoint accounts (claude-b, codex-c) and starts at once.
+    let mut disjoint = queued(&p, 30, 77).await;
+    disjoint.body["names"] = json!(["complexity:standard", "ready", "risk:ordinary", "tooling"]);
+    give(&ctx, &disjoint).await;
+    assert_eq!(crate::room::assigned(&p), [77]);
+
+    // demo#66 needs codex-b too and parks with its own reason, not demo#12's.
+    let overlapping = queued(&p, 31, 66).await;
+    give(&ctx, &overlapping).await;
+    assert_eq!(crate::room::assigned(&p), [77]);
+    let park = parks(&p)
+        .into_iter()
+        .filter(|d| d.env.about.as_ref().and_then(|a| a.issue) == Some(66))
+        .next_back()
+        .unwrap();
+    assert_eq!(park.body["for"], "allowance");
+    let why = park.body["reason"].as_str().unwrap();
+    assert!(why.contains("demo#66 review"), "{why}");
+    assert!(!why.contains("demo#12"), "{why}");
+
+    // Virtual time passes the reset: demo#12's waiting review gets codex-b
+    // first, while demo#66 stays parked.
+    upgrade(&p, 40);
+    assert!(resets(&p, &ctx).await.is_empty());
+    p.clock.advance(hour);
+    let wake = resets(&p, &ctx).await.remove(0);
+    give(&ctx, &wake).await;
+    let reviews = asks(&p);
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].env.about.as_ref().unwrap().issue, Some(12));
+    assert_eq!(crate::room::assigned(&p), [77]);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}

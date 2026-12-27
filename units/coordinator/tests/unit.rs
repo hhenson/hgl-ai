@@ -1628,7 +1628,8 @@ fn a_task_waiting_for_an_account_only_holds_work_needing_that_account() {
                     "runtime":"codex","profile":"b","model":"final","account":"0123456789ab",
                     "max_age_s":1800,
                     "limits":[{"scope":"all","window":"week","stop_at_pct":85}]
-                }}})).unwrap();
+                }}}))
+                .unwrap();
                 f.usage[1].buckets[0].used_pct = 90.;
             }
             "hold" => f
@@ -1642,7 +1643,12 @@ fn a_task_waiting_for_an_account_only_holds_work_needing_that_account() {
         // Disjoint accounts (d, e) start even while task 1 waits for b.
         let disjoint = f
             .pool()
-            .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+            .recommend(
+                &task(2).worker("impl"),
+                Complexity::Complex,
+                Request::Bind,
+                None,
+            )
             .unwrap();
         assert_eq!(disjoint.binding.host, "d", "{mode}");
 
@@ -1713,7 +1719,12 @@ fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
     ]);
     let held_impl = f
         .pool()
-        .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+        .recommend(
+            &task(2).worker("impl"),
+            Complexity::Complex,
+            Request::Bind,
+            None,
+        )
         .unwrap_err();
     assert_eq!(held_impl.word(), Some(For::Room), "{held_impl:?}");
     assert_eq!(
@@ -1726,7 +1737,12 @@ fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
     f.rules.mix[base_len + 1].models[0].accounts = vec!["c".into()];
     let picked = f
         .pool()
-        .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+        .recommend(
+            &task(2).worker("impl"),
+            Complexity::Complex,
+            Request::Bind,
+            None,
+        )
         .unwrap();
     assert_eq!(picked.binding.host, "e");
 
@@ -1736,7 +1752,12 @@ fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
     f.rules.mix[base_len + 1].models[0].accounts = vec!["d".into()];
     let held_review = f
         .pool()
-        .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+        .recommend(
+            &task(2).worker("impl"),
+            Complexity::Complex,
+            Request::Bind,
+            None,
+        )
         .unwrap_err();
     assert_eq!(held_review.word(), Some(For::Room), "{held_review:?}");
     assert!(
@@ -1750,7 +1771,12 @@ fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
     f.limit("d", 2);
     let ok = f
         .pool()
-        .recommend(&task(2).worker("impl"), Complexity::Complex, Request::Bind, None)
+        .recommend(
+            &task(2).worker("impl"),
+            Complexity::Complex,
+            Request::Bind,
+            None,
+        )
         .unwrap();
     assert_eq!(ok.binding.host, "e");
 }
