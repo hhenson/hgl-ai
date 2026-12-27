@@ -478,6 +478,32 @@ async fn a_build_ending_while_waiting_drops_its_admission_report() {
     assert!(ended.get("admission").is_none(), "{ended}");
 }
 
+/// hgl-ai#6271, review 15010: a follower has the answer of its leader when a stop comes.
+#[tokio::test(start_paused = true)]
+async fn only_a_build_that_ends_as_passed_keeps_the_reason_of_an_unsaved_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    for stopped in [false, true] {
+        let (_, h) = hub();
+        let row = record(SECOND, "running");
+        h.doc_create(&key(SECOND), row.clone()).await.unwrap();
+        let running = get(h.as_ref(), SECOND).await.unwrap();
+        let mut leader: Summary = serde_json::from_value(record(FIRST, "pass")).unwrap();
+        leader.cxx_cache_unsaved = Some("no space".into());
+        let own = serde_json::from_value(row).unwrap();
+        let answer = admit::answer(own, &leader, ReuseKind::Attached, h.clock().now());
+        let cancel = Cancel::default();
+        if stopped {
+            cancel.cancel();
+        }
+        let done = worker.complete(h.as_ref(), running, answer, &cancel);
+        done.await.unwrap();
+        let ended = get(h.as_ref(), SECOND).await.unwrap().value;
+        assert_eq!(ended["status"] == "pass", !stopped, "{ended}");
+        assert_eq!(ended.get("cxx_cache_unsaved").is_none(), stopped, "{ended}");
+    }
+}
+
 /// hgl-ai#3028, item 1
 #[tokio::test(start_paused = true)]
 async fn a_tree_removal_leaves_a_waiting_build_its_record() {

@@ -1429,8 +1429,8 @@ impl Lane {
             only,
             plan: whole.as_ref().map(|w| w.steps.clone()),
             main: known,
-            cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
-                url: url.clone(),
+            cxx_origin: Some(driver::CxxOrigin {
+                url: self.cfg.git_urls.get(repo).cloned(),
                 active: cxx_active,
             }),
             env,
@@ -1607,7 +1607,9 @@ impl Lane {
             }
         }
         if let Some(candidate) = cxx_candidate {
-            candidate.finish(&job.ws, summary.status, cancel);
+            summary.cxx_cache_unsaved = candidate.finish(&job.ws, summary.status, cancel);
+        } else if summary.status != BuildStatus::Pass {
+            summary.cxx_cache_unsaved = None;
         }
         self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
