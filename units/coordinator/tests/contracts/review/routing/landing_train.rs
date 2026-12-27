@@ -922,6 +922,30 @@ async fn proved_console(dropped_step: bool, settled: bool) {
     keeps_contracts(&mut p, &unit);
 }
 
+async fn before_step() -> (Player, UnitToml, Ctx, Answering) {
+    let open = pr(6, "opened-with-files", HEAD, Some(12));
+    let (p, unit, ctx, answering, clean) = before_land(open).await;
+    // Save the receipt, then stop before committing a land step.
+    p.hub.cut("doc.coordinator.pool", 1);
+    assert!(matches!(
+        lands().handle(&ctx, &clean).await,
+        Handled::Stuck(_)
+    ));
+    assert!(standing(&ctx).await["routing"]["land"].is_null());
+    (p, unit, ctx, answering)
+}
+
+async fn console_prefix(p: &Player, ctx: &Ctx, seq: u64, proved: bool) -> Message {
+    let mut a = prefix_for(p, ctx, seq, "console").await;
+    if !proved {
+        a.body["train_remaining"]["members"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("request");
+    }
+    a
+}
+
 #[tokio::test]
 async fn a_proved_console_entry_can_precede_a_land_step() {
     for (proved, listed, reviews) in [
@@ -930,32 +954,88 @@ async fn a_proved_console_entry_can_precede_a_land_step() {
         (true, Some("replacement"), 2),
         (false, Some("console"), 2),
     ] {
-        let open = pr(6, "opened-with-files", HEAD, Some(12));
-        let (mut p, unit, ctx, _a, clean) = before_land(open).await;
-        // Save the receipt, then stop before committing a land step.
-        p.hub.cut("doc.coordinator.pool", 1);
-        assert!(matches!(
-            lands().handle(&ctx, &clean).await,
-            Handled::Stuck(_)
-        ));
-        assert!(standing(&ctx).await["routing"]["land"].is_null());
+        let (mut p, unit, ctx, _a) = before_step().await;
         if let Some(id) = listed {
             entries::lists(&p, id).await;
         } else {
             queue(&p, None).await;
         }
-        let mut a = prefix_for(&p, &ctx, 43, "console").await;
-        if !proved {
-            a.body["train_remaining"]["members"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("request");
-        }
+        let a = console_prefix(&p, &ctx, 43, proved).await;
         give(&ctx, &a).await;
         give(&ctx, &changed(44)).await;
         assert!(asked(&p).is_empty());
         assert_eq!(asks(&p).len(), reviews, "proved={proved} listed={listed:?}");
         give(&ctx, &second(45)).await;
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_first_step_can_adopt_the_proved_entry_before_a_delayed_prefix() {
+    step_before_prefix(false).await;
+}
+
+#[tokio::test]
+async fn a_renewal_can_adopt_the_proved_entry_before_a_delayed_prefix() {
+    step_before_prefix(true).await;
+}
+
+async fn step_before_prefix(renew: bool) {
+    for (proved, entry, reviews) in [
+        (true, Some("replacement"), 2),
+        (false, Some("console"), 2),
+        (false, None, 2),
+        (true, Some("console"), 1),
+        (true, None, 1),
+    ] {
+        let (mut p, unit, ctx, answering) = if renew {
+            ordinary().await
+        } else {
+            before_step().await
+        };
+        upgrade(&p, 42);
+        let _answering = if renew {
+            // The queue has settled. The renewal reply may identify
+            // the earlier request that the new ask joined.
+            queue(&p, None).await;
+            give(&ctx, &re(&p, no_gate(42))).await;
+            drop(answering);
+            let mut reply = Reply::accepted();
+            reply.value = entry.map(|id| json!({"request":id}));
+            p.fixtures = p.fixtures.reply("req.lander.land.v1", reply);
+            let answering = p.answer_requests(&unit).await;
+            due(&p, &ctx, 43).await;
+            answering
+        } else {
+            if let Some(id) = entry {
+                entries::lists(&p, id).await;
+            } else {
+                queue(&p, None).await;
+            }
+            give(&ctx, &changed(43)).await;
+            answering
+        };
+        let land = &standing(&ctx).await["routing"]["land"];
+        assert_eq!(land["trigger"], 43);
+        assert_eq!(land["state"], "Queued");
+        assert_eq!(land["entry"], json!(entry));
+        let requests = if renew {
+            2
+        } else {
+            usize::from(entry.is_none())
+        };
+        assert_eq!((asked(&p).len(), asks(&p).len()), (requests, 1));
+        let a = console_prefix(&p, &ctx, 45, proved).await;
+        give(&ctx, &a).await;
+        queue(&p, None).await;
+        give(&ctx, &changed(46)).await;
+        assert_eq!(
+            (asked(&p).len(), asks(&p).len()),
+            (requests, reviews),
+            "proved={proved} entry={entry:?}"
+        );
+        give(&ctx, &second(47)).await;
+        assert_eq!(decisions(&p, "landed").len(), 2);
         keeps_contracts(&mut p, &unit);
     }
 }

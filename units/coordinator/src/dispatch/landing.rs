@@ -652,9 +652,8 @@ impl routing::Routing {
         let Some(land) = self.step(Some(now)).filter(|l| l.open()) else {
             return proved;
         };
-        if land.visit > after || land.trigger > after {
-            return None;
-        }
+        // A later step can join the very entry proved by the push.
+        // Only a different confirmed entry contradicts that request.
         if let Some(id) = proved {
             return land
                 .entry
@@ -662,8 +661,11 @@ impl routing::Routing {
                 .is_none_or(|entry| entry == id)
                 .then_some(id);
         }
-        // Without request proof, an adopted entry must have been seen
-        // on this stream before the push.
+        // Without request proof, both the step and any adopted entry
+        // must already have been known at the bound.
+        if land.visit > after || land.trigger > after {
+            return None;
+        }
         let entry = land.entry.as_ref().unwrap_or(&land.request);
         let seen = land
             .entry_seen
