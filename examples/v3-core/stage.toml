@@ -1,0 +1,17 @@
+# Contributions to the installer's lists. Append missing entries only.
+# Substitute the forge owner and include only unserved dependencies in worker_reads.
+[receiver]
+repositories = ["OWNER/hgl_core"]
+
+[forge]
+worker_reads = ["OWNER/hgl_spec", "OWNER/hgraph", "OWNER/hgl-compiler"]
+
+[program.forge.settings]
+repositories = ["hgl_core"]
+
+[[program.forge.settings.ready]]
+repo = "hgl_core"
+writer_id = 7 # Example only. Use the existing adaptor's numeric ID.
+
+[[program.forge.settings.ready.scope]]
+paths = ["/"]
