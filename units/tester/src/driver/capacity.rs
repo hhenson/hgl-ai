@@ -2,7 +2,7 @@
 use crate::recipe::Step;
 use std::io;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Capacity {
     pub bytes: u64,
 }

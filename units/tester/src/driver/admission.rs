@@ -655,8 +655,7 @@ impl Host {
         if let Some(readings) = &self.readings {
             let mut readings = readings.lock().unwrap();
             let reading = readings.get(|| self.now(monotonic), || self.capacity())?;
-            // What is free now, in case other work took memory or the reserve grew since.
-            free = reading.free.min(self.capacity()?);
+            free = reading.free;
             for r in &running {
                 let (before, after) = reading.of(r.slice.as_deref());
                 free.deduct(&mut pool, r.bytes, before, after);
@@ -1032,6 +1031,7 @@ impl Client {
                     need,
                     clock(),
                     source.map_or("", |(_, s)| &s.name),
+                    false,
                 )
                 .unwrap_or_else(|e| {
                     tracing::warn!("step admission unavailable: {e}");
@@ -1090,7 +1090,8 @@ impl Client {
         permit
     }
 
-    /// Hold the registry lock across the sample, job sizing and publication.
+    /// Hold the registry lock across the sample, job sizing and publication. A reading
+    /// that serves many questions can only keep a step waiting; a start needs its own.
     fn reserve(
         &self,
         state: &mut State,
@@ -1098,6 +1099,7 @@ impl Client {
         need: Need,
         now: Duration,
         step: &str,
+        own: bool,
     ) -> std::io::Result<Option<Permit>> {
         let ledger = self.host.ledger.as_ref();
         if let Some(l) = ledger
@@ -1148,6 +1150,10 @@ impl Client {
         };
         if granted > free.bytes {
             return Ok(None);
+        }
+        if let Some(readings) = self.host.readings.as_ref().filter(|_| !own) {
+            readings.lock().unwrap().renew();
+            return self.reserve(state, key, need, now, step, true);
         }
         let id = state.next_id;
         state.next_id += 1;
@@ -2504,27 +2510,22 @@ mod tests {
         NOW.store(1_000, Ordering::SeqCst);
         PASSES.store(0, Ordering::SeqCst);
 
-        // 32 free, and 10 of the held 30 may still come.
+        // 32 free, and 10 of the held 30 may still come. A step that waits costs no pass.
         let asks = |bytes| host.build().client(|| {}).take(bytes, false).is_some();
         for _ in 0..50 {
             assert!(!asks(23));
         }
         assert_eq!(PASSES.load(Ordering::SeqCst), 2);
-        // The step lets its memory go within the second: nothing is promised twice.
+        // Within the second the step lets its memory go, and other work takes it. The
+        // step may want it back, so a start on the reading of before would promise it twice.
         RSS.store(0, Ordering::SeqCst);
-        FREE.store(52, Ordering::SeqCst);
-        NOW.store(1_999, Ordering::SeqCst);
-        assert!(!asks(23) && asks(22));
-        NOW.store(2_000, Ordering::SeqCst);
-        assert!(!asks(23) && asks(22));
+        assert!(!asks(22));
         assert_eq!(PASSES.load(Ordering::SeqCst), 4);
-        // Other work takes memory within the second.
-        FREE.store(35, Ordering::SeqCst);
-        assert!(!asks(6) && asks(5));
-        FREE.store(200, Ordering::SeqCst);
-        // It grows past its reservation: the pool is charged with what it has.
+        assert!(!asks(3) && asks(2));
+        // It has more than it reserved: the pool is charged with that.
         RSS.store(90, Ordering::SeqCst);
-        NOW.store(3_000, Ordering::SeqCst);
+        FREE.store(200, Ordering::SeqCst);
+        NOW.store(2_000, Ordering::SeqCst);
         assert!(!asks(11) && asks(10));
     }
 
