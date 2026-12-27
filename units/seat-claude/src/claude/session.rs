@@ -1051,7 +1051,10 @@ mod tests {
             assert!(forget(login, &one, at(0)).is_err());
 
             let outside_mark = outside.join(mark.strip_prefix(&parent).unwrap());
-            assert_eq!(std::fs::read_to_string(outside_mark).unwrap(), "old\nid-1\n");
+            assert_eq!(
+                std::fs::read_to_string(outside_mark).unwrap(),
+                "old\nid-1\n"
+            );
             assert_eq!(std::fs::read(file).unwrap(), bundle);
             assert!(!login.join("bundle").exists());
         }
