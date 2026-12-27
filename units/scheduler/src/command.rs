@@ -44,7 +44,7 @@ pub enum Cmd {
     },
     #[command(skip)]
     TriggerBody(Value),
-    /// Give one scheduled tick under the generator lease (operator only).
+    /// Give one immediate manual tick under the generator lease (operator only).
     Tick {
         name: TimerName,
         #[arg(long, value_parser = reason_line)]
@@ -144,21 +144,20 @@ impl Cmd {
                 if scheduler.identity() != "scheduler" {
                     bail!("schedule tick requires the scheduler key in [scheduler.hub]");
                 }
-                let audit = Attribution {
-                    by: by.into(),
-                    reason,
+                let now = scheduler.clock().now().timestamp();
+                let audit = Attribution::new(&name, now, by, reason);
+                let manual_id = audit.manual_id.clone();
+                let receipt = crate::runner::tick_once(scheduler, &name, now, audit).await?;
+                let due = secs_to_stamp(now);
+                let action = if receipt.duplicate {
+                    "already published"
+                } else {
+                    "published"
                 };
-                let tick = crate::runner::tick_once(scheduler, &name, audit).await?;
-                let Some(tick) = tick else {
-                    return Ok(Done::new(
-                        json!({"schedule": name, "published": false}),
-                        format!("no tick due for {name}"),
-                    ));
-                };
-                let due = secs_to_stamp(tick.due);
                 Ok(Done::new(
-                    json!({"schedule": name, "published": true, "id": tick.id, "due": due}),
-                    format!("published {name} tick for {due} ({})", tick.id),
+                    json!({"schedule": name, "published": !receipt.duplicate, "id": receipt.id,
+                           "manual_id": manual_id, "due": due}),
+                    format!("{action} manual {name} tick for {due} ({})", receipt.id),
                 ))
             }
         }
@@ -388,16 +387,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_tick_is_one_named_slot_across_retries_and_service_restart() {
+    async fn offline_tick_retries_by_schedule_second_actor_and_reason() {
         let (memory, clock) = MemoryHub::scripted();
         register(&memory).await;
         let hub = Arc::new(memory.connect("scheduler"));
         assert!(tick(&memory, "unknown", "down").await.is_err());
         let first = tick(&memory, "roll", "service down").await.unwrap();
         assert_eq!(first.value["published"], true);
-        clock.advance(Duration::seconds(15));
-        let again = tick(&memory, "roll", "retry").await.unwrap();
+        let again = tick(&memory, "roll", "service down").await.unwrap();
         assert_eq!(again.value["published"], false);
+        assert_eq!(again.value["id"], first.value["id"]);
+        assert_eq!(again.value["manual_id"], first.value["manual_id"]);
         assert_eq!(memory.sent_calls().len(), 1);
         let msg = memory.stored()[0].decode().unwrap();
         assert_eq!(msg.env.kind, TICK_KIND);
@@ -406,56 +406,132 @@ mod tests {
             msg.body,
             json!({
                 "schedule": "roll", "seq": 1, "by": "operator", "reason": "service down",
+                "manual": true, "manual_id": first.value["manual_id"],
                 "due": "20261218T000000Z", "not_after": "20261218T000200Z"
             })
         );
         assert!(hub.doc_get(HB_DOC).await.unwrap().is_none());
         assert_eq!(schedule_list(hub.as_ref()).await.unwrap().len(), 1);
+        memory.cut(TICK_KIND, 0);
+        assert!(tick(&memory, "roll", "another reason").await.is_err());
+        let retry = tick(&memory, "roll", "service down").await.unwrap();
+        assert_eq!(retry.value["published"], false);
+        assert_eq!(memory.stored().len(), 1);
+        let second = tick(&memory, "roll", "another reason").await.unwrap();
+        assert_ne!(second.value["manual_id"], first.value["manual_id"]);
+        let retry = tick(&memory, "roll", "service down").await.unwrap();
+        assert_eq!(retry.value["published"], false);
+        assert_eq!(retry.value["id"], first.value["id"]);
+        assert_eq!(memory.sent_calls().len(), 2);
+        clock.advance(Duration::seconds(1));
+        let next = tick(&memory, "roll", "service down").await.unwrap();
+        assert_ne!(next.value["manual_id"], first.value["manual_id"]);
+        assert_eq!(next.value["due"], "20261218T000001Z");
+        assert_eq!(memory.stored()[2].decode().unwrap().body["seq"], 3);
         let (running, driver) = service::start_with(hub, "service".into()).await.unwrap();
-        let ticks = || {
-            memory
-                .stored()
-                .into_iter()
-                .filter(|s| s.subject == TICK_KIND)
-        };
-        assert_eq!(ticks().count(), 1);
         let err = tick(&memory, "roll", "busy").await.unwrap_err();
         assert!(err.downcast_ref::<StoreError>().unwrap().is_held());
         running.stop().await.unwrap();
         driver.stop().await.unwrap();
-        clock.advance(Duration::seconds(300));
-        let next = tick(&memory, "roll", "down again").await.unwrap();
-        assert_eq!(next.value["due"], "20261218T000500Z");
-        assert_eq!(ticks().nth(1).unwrap().decode().unwrap().body["seq"], 2);
     }
 
     #[tokio::test]
-    async fn tick_respects_grace_and_a_slot_already_given_by_the_service() {
+    async fn tick_outside_grace_leaves_the_planned_tick_due() {
         let (memory, clock) = MemoryHub::scripted();
         register(&memory).await;
         clock.advance(Duration::seconds(61));
+        let hub = Arc::new(memory.connect("scheduler"));
+        let name = TimerName::new("roll").unwrap();
+        let late = tick(&memory, "roll", "late").await.unwrap();
+        assert_eq!(late.value["due"], "20261218T000101Z");
+        let before = schedule_get(hub.as_ref(), &name).await.unwrap().unwrap();
+        assert_eq!(before.last_due, None);
         assert_eq!(
-            tick(&memory, "roll", "late").await.unwrap().value["published"],
-            false
+            before.next.map(secs_to_stamp).as_deref(),
+            Some("20261218T000500Z")
         );
+        clock.advance(Duration::seconds(239));
+        // A manual tick even at the exact planned instant does not take that slot.
+        tick(&memory, "roll", "at slot").await.unwrap();
+        let after = schedule_get(hub.as_ref(), &name).await.unwrap().unwrap();
+        assert_eq!(after.next, before.next);
+        assert_eq!(after.last_due, None);
+        assert_eq!(after.misses, 0);
+        let (running, driver) = service::start_with(hub, "service".into()).await.unwrap();
+        running.stop().await.unwrap();
+        driver.stop().await.unwrap();
+        let ticks: Vec<_> = memory
+            .stored()
+            .into_iter()
+            .filter(|s| s.subject == TICK_KIND)
+            .map(|s| s.decode().unwrap().body)
+            .collect();
+        assert_eq!(ticks.len(), 3);
+        assert_eq!(ticks[1]["manual"], true);
+        assert_eq!(ticks[2]["seq"], 3);
+        assert_eq!(ticks[2]["due"], "20261218T000500Z");
+        assert!(ticks[2].get("manual").is_none());
+        assert!(ticks[2].get("reason").is_none());
+    }
 
+    #[tokio::test]
+    async fn tick_before_a_one_shot_does_not_disarm_it() {
+        let (memory, clock) = MemoryHub::scripted();
+        let rules = memory.connect("rules");
+        let due = rules.clock().now().timestamp() + 300;
+        rules
+            .doc_create(
+                RULES_DOC,
+                json!({"schedules": {"once": {
+                    "name": "once", "by": "owner", "at": "20261218T000000Z",
+                    "spec": {"schedule": {"at": {"at": due}}, "grace": 0, "not_after": 60}
+                }}}),
+            )
+            .await
+            .unwrap();
+        let early = tick(&memory, "once", "early").await.unwrap();
+        assert_eq!(early.value["due"], "20261218T000000Z");
+        clock.advance(Duration::seconds(300));
         let hub = Arc::new(memory.connect("scheduler"));
         let (running, driver) = service::start_with(hub.clone(), "service".into())
             .await
             .unwrap();
+        let state = schedule_get(hub.as_ref(), &TimerName::new("once").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.last_due, Some(due));
+        assert_eq!(state.last_manual, Some(due - 300));
+        assert_eq!(state.seq, 2);
         running.stop().await.unwrap();
         driver.stop().await.unwrap();
-        clock.advance(Duration::seconds(239));
+    }
+
+    #[tokio::test]
+    async fn service_recovers_an_operator_publish_when_the_receipt_write_failed() {
+        let (memory, _) = MemoryHub::scripted();
+        register(&memory).await;
+        let hub = Arc::new(memory.connect("scheduler"));
+        let name = TimerName::new("roll").unwrap();
+        let now = hub.clock().now().timestamp();
+        let audit = Attribution::new(&name, now, "operator", "down".into());
+        memory.cut(&format!("doc.scheduler.manual.{}", audit.manual_id), 0);
+        assert!(tick(&memory, "roll", "down").await.is_err());
+        let original = memory.stored()[0].decode().unwrap();
         let (running, driver) = service::start_with(hub, "service".into()).await.unwrap();
         running.stop().await.unwrap();
         driver.stop().await.unwrap();
-        let before = memory.sent_calls();
-        assert!(before.iter().any(|(kind, _)| kind == TICK_KIND));
+        let retry = tick(&memory, "roll", "down").await.unwrap();
+        assert_eq!(retry.value["published"], false);
+        assert_eq!(retry.value["id"], original.env.id);
         assert_eq!(
-            tick(&memory, "roll", "retry").await.unwrap().value["published"],
-            false
+            memory
+                .stored()
+                .iter()
+                .filter(|s| s.subject == TICK_KIND)
+                .count(),
+            1
         );
-        assert_eq!(memory.sent_calls(), before);
     }
 
     #[tokio::test]
@@ -469,7 +545,7 @@ mod tests {
             let name = TimerName::new("roll").unwrap();
             let state = schedule_get(&hub, &name).await.unwrap().unwrap();
             let pending = state.pending_tick.unwrap();
-            tick(&memory, "roll", "retry").await.unwrap();
+            tick(&memory, "roll", "original").await.unwrap();
             assert_eq!(memory.stored().len(), 1);
             let msg = memory.stored()[0].decode().unwrap();
             assert_eq!(msg.env.id, pending.id);

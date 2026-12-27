@@ -81,7 +81,6 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
     let mut rules_doc: Value =
         serde_json::from_str(&CONTRACTS["rules/doc.rules.v2.examples/ok/fleet.json"]).unwrap();
     rules_doc["schedules"]["watch"]["spec"]["schedule"]["every"]["period"] = json!(10);
-    rules_doc["schedules"]["watch"]["at"] = json!("19700101T000000Z");
     rules.doc_create(RULES_DOC, rules_doc).await.unwrap();
 
     let mut hb_watch = watcher.doc_watch(HB_DOC).await.unwrap();
@@ -110,6 +109,9 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
     let msg = delivery.message.as_ref().unwrap();
     assert_eq!(msg.env.sender, "scheduler");
     assert_eq!(msg.env.id, result["id"]);
+    assert_eq!(msg.body["manual"], true);
+    assert_eq!(msg.body["manual_id"], result["manual_id"]);
+    assert_eq!(msg.body["due"], result["due"]);
     assert_eq!(msg.body["by"], "operator");
     assert_eq!(msg.body["reason"], "before start");
     delivery.ack().await.unwrap();

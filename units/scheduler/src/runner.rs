@@ -12,15 +12,16 @@ use std::sync::Arc;
 use hgl_ai_kit::{Hub, SendReceipt};
 
 use crate::engine::{
-    DesiredSchedule, DueOutcome, PendingTick, ScheduleState, build_hb, next_wakeup,
-    reconcile_schedule, step_accepted_trigger, step_due, step_manual_trigger,
+    DesiredSchedule, DueOutcome, PendingTick, ScheduleState, TickSource, allocate_tick, build_hb,
+    next_wakeup, reconcile_schedule, step_accepted_trigger, step_due, step_manual_trigger,
 };
 use crate::rules::{ScheduleDefsSnapshot, desired_from_def};
 use crate::schedule::Secs;
 use crate::schema;
 use crate::store::{
     QueuedTrigger, Result, StoreError, TimerStore, delete_trigger_if_same, list_triggers,
-    read_rules_schedules, record_trigger_group, trigger_group_taken,
+    manual_outcome, read_rules_schedules, record_manual_outcome, record_trigger_group,
+    trigger_group_taken,
 };
 use crate::wire::{
     Attribution, Created, HB_EVERY, Hb, LEASE_REFRESH_EVERY, TimerName, TriggerRequest,
@@ -98,8 +99,9 @@ impl HubSchedulerBackend {
     async fn tick_named(
         &mut self,
         name: &TimerName,
+        now: Secs,
         audit: Attribution,
-    ) -> Result<Option<PendingTick>> {
+    ) -> Result<SendReceipt> {
         let def = self
             .list_schedules()
             .await?
@@ -108,41 +110,36 @@ impl HubSchedulerBackend {
             .find(|def| def.name == *name)
             .ok_or_else(|| StoreError::Invalid(format!("no such schedule `{name}`")))?;
         let mut existing = self.store.state(name);
+        // A repeat must not flush an unrelated pending tick. If only our own
+        // final state write failed, finish it without another publish.
+        if let Some(receipt) = manual_outcome(self.hub.as_ref(), &audit.manual_id).await? {
+            if let Some(st) = &mut existing
+                && st.pending_tick.as_ref().is_some_and(|p| p.id == receipt.id)
+            {
+                st.pending_tick = None;
+                self.put_state(st).await?;
+            }
+            return Ok(receipt);
+        }
         if let Some(st) = &mut existing
             && let Some(tick) = st.pending_tick.take()
         {
             // Finish the original commit with its own attribution and id.
-            self.publish_tick(name, &tick).await?;
+            let receipt = self.publish_tick(name, &tick).await?;
             self.put_state(st).await?;
-            return Ok(Some(tick));
+            if tick.operator.as_ref() == Some(&audit) {
+                return Ok(receipt);
+            }
         }
-        let now = self.hub.clock().now().timestamp();
         let want = desired_from_def(&def);
         let (mut st, _) = reconcile_schedule(existing, &want, self.next_generation(), now);
-        // A service that has never run would arm the *next* slot. The operator
-        // can also give the current one, within grace and since registration.
-        let Some(slot) = st.spec.schedule.slot_at_or_before(now).or(st.next) else {
-            return Ok(None);
-        };
-        if slot > now
-            || slot < st.created_at
-            || want.registered_at.is_some_and(|at| slot < at)
-            || st.last_due.is_some_and(|due| due >= slot)
-        {
-            return Ok(None);
-        }
-        if !st.is_overdue(now) {
-            st.next = Some(slot);
-        }
-        let DueOutcome::TickAllocated { mut tick, .. } =
-            step_due(&mut st, self.timers_identity(), now)
-        else {
-            return Ok(None);
-        };
-        tick.operator = Some(audit);
-        st.pending_tick = Some(tick.clone());
-        publish_allocated(self, &mut st, &tick).await?;
-        Ok(Some(tick))
+        let tick = allocate_tick(
+            &mut st,
+            self.timers_identity(),
+            now,
+            TickSource::Operator(audit),
+        );
+        publish_allocated(self, &mut st, &tick).await
     }
 }
 
@@ -150,11 +147,12 @@ impl HubSchedulerBackend {
 pub(crate) async fn tick_once(
     hub: Arc<dyn Hub>,
     name: &TimerName,
+    now: Secs,
     audit: Attribution,
-) -> Result<Option<PendingTick>> {
+) -> Result<SendReceipt> {
     let store = TimerStore::try_acquire(hub.clone(), &crate::default_instance()).await?;
     let mut backend = HubSchedulerBackend::new(hub, store);
-    let result = backend.tick_named(name, audit).await;
+    let result = backend.tick_named(name, now, audit).await;
     let release = backend.into_store().release().await;
     let tick = result?;
     release?;
@@ -166,7 +164,7 @@ async fn publish_allocated<B: SchedulerBackend>(
     backend: &mut B,
     st: &mut ScheduleState,
     tick: &PendingTick,
-) -> Result<()> {
+) -> Result<SendReceipt> {
     backend.put_state(st).await?;
     let receipt = backend.publish_tick(&st.name, tick).await?;
     if receipt.duplicate {
@@ -176,7 +174,8 @@ async fn publish_allocated<B: SchedulerBackend>(
         )));
     }
     st.pending_tick = None;
-    backend.put_state(st).await
+    backend.put_state(st).await?;
+    Ok(receipt)
 }
 
 impl SchedulerBackend for HubSchedulerBackend {
@@ -242,6 +241,16 @@ impl SchedulerBackend for HubSchedulerBackend {
                 "tick {} failed evt.scheduler.tick.v1 schema",
                 tick.id
             )));
+        }
+        // A recovering service can also finish an interrupted operator call.
+        // Record the receipt before the fenced write clears pending_tick.
+        if let Some(audit) = &tick.operator {
+            if let Some(receipt) = manual_outcome(self.hub.as_ref(), &audit.manual_id).await? {
+                return Ok(receipt);
+            }
+            let receipt = self.hub.publish(draft).await?;
+            record_manual_outcome(self.hub.as_ref(), &audit.manual_id, &receipt).await?;
+            return Ok(receipt);
         }
         Ok(self.hub.publish(draft).await?)
     }

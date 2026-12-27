@@ -314,8 +314,21 @@ impl TriggerRequest {
 /// Operator attribution travels with the pending tick through crash recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attribution {
+    pub manual_id: String,
     pub by: String,
     pub reason: String,
+}
+
+impl Attribution {
+    /// Identify the operator call independently of the event's sequence number.
+    pub fn new(name: &TimerName, now: Secs, by: &str, reason: String) -> Self {
+        let key = serde_json::to_vec(&(name, now, by, &reason)).expect("serializable tick key");
+        Self {
+            manual_id: format!("manual-{:x}", Sha256::digest(key)),
+            by: by.into(),
+            reason,
+        }
+    }
 }
 
 /// Body of `evt.scheduler.tick.v1` (moved from v2 `crates/proto/src/events.rs`).
