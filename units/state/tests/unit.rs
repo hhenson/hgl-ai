@@ -8538,14 +8538,22 @@ async fn a_ready_override_starts_and_ends_its_turn_with_no_note() {
     for restart in [false, true] {
         let (_, c) = context();
         let mut p = Projector::default();
-        apply(&p, &c, ready_override("started"), 1).await;
+        // The turn runs no model: the binding completes the worker's record.
+        let mut bound = example("evt.bridge.seat.v1", "bound");
+        bound["body"]["host"] = json!("host-a");
+        bound["body"]["seat"]["issue"] = json!(24);
+        bound["body"]["task"]["issue"] = json!(24);
+        bound["body"]["binding"]["host"] = json!("host-a");
+        bound["body"]["binding"]["number"] = json!(1);
+        apply(&p, &c, bound, 1).await;
+        apply(&p, &c, ready_override("started"), 2).await;
         let seat = get(&c, "seat.worker.impl.demo.24").await;
         assert_eq!(seat["state"], "busy");
         assert_eq!(seat["turn"]["started_at"], "20261219T130000Z");
         if restart {
             p = Projector::default();
         }
-        apply(&p, &c, ready_override("ended"), 2).await;
+        apply(&p, &c, ready_override("ended"), 3).await;
         let seat = get(&c, "seat.worker.impl.demo.24").await;
         assert_eq!(seat["state"], "idle");
         assert!(seat.get("turn").is_none());
@@ -8553,7 +8561,7 @@ async fn a_ready_override_starts_and_ends_its_turn_with_no_note() {
         assert!(get(&c, "task.demo.24").await.get("last").is_none());
         let live = picture(&c).await;
         // A cold projector folds the whole index again.
-        apply(&Projector::default(), &c, ready_override("ended"), 2).await;
+        apply(&Projector::default(), &c, ready_override("ended"), 3).await;
         assert_eq!(picture(&c).await, live);
     }
 }
