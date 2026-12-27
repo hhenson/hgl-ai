@@ -367,6 +367,8 @@ async fn long_findings_leave_room_for_the_objection_that_a_ready_disputes() {
         let d = file.start(service());
         let play = async |m: &Message| assert_eq!(d.handle(&ctx, m).await, Handled::Done);
         play(&said(&p, "ready-1", HEAD, "Ready")).await;
+        // The first sign-off request goes out beside the review.
+        assert_eq!((asks(&p).len(), requests(&p).len()), (1, 1), "{name}");
         let mut finding = receipt(&asks(&p)[0], 0, NEON, "findings");
         finding.env.id = "finding-1".into();
         finding.body["evidence"] = json!("`src/b.rs:1` is wrong.\n".repeat(400));
@@ -399,8 +401,9 @@ async fn long_findings_leave_room_for_the_objection_that_a_ready_disputes() {
         assert_eq!(notes.len(), 2, "{name}");
         give(&ctx, &answer(&p, &notes[1], "review-2", NEON, "clean")).await;
         let signoffs = requests(&p);
-        assert_eq!(signoffs.len(), 1, "{name}");
-        assert!(text(&signoffs[0]).contains(&at(&objection)), "{name}");
+        assert_eq!(signoffs.len(), 2, "{name}");
+        assert!(!text(&signoffs[0]).contains(&at(&objection)), "{name}");
+        assert!(text(&signoffs[1]).contains(&at(&objection)), "{name}");
         assert_eq!(all(&p, "note.sendback").len(), 1, "{name}");
     }
 }
