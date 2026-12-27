@@ -233,11 +233,13 @@ async fn the_checkout_of_a_build_that_moved_to_a_peer_is_freed_once_it_is_let_go
     let freed = async {
         let mut finished = next.finished.subscribe();
         old.release(FIRST);
-        while armed.recv().await.unwrap() != RETRY {}
+        let retry = crate::waits::Waits::default().kept_retry;
+        let retry = chrono::Duration::from_std(retry).unwrap();
+        while armed.recv().await.unwrap() != retry {}
         // Its place stays taken until tree has said what is left.
         assert_eq!(next.slots.available_permits(), 0);
         site.list_build();
-        site.clock.advance(RETRY);
+        site.clock.advance(retry);
         while next.held_beside(FIRST) || next.slots.available_permits() == 0 {
             finished.changed().await.unwrap();
         }

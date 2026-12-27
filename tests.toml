@@ -3,6 +3,7 @@ unit = "repository"
 
 [[step]]
 name = "tiers"
-run = "tests/hgl_ai_checks tiers::"
+run.default = "tests/hgl_ai_checks tiers::"
+run.windows = "./tests/hgl_ai_checks.exe tiers::"
 parser = "cargo"
 time = "10m"
