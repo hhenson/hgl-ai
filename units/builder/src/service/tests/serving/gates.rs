@@ -323,16 +323,22 @@ async fn the_last_reader_waits_for_recovery_while_the_lender_publishes() {
     drain_with_recovery_writer(true).await;
 }
 
-async fn drain_with_recovery_writer(publishing: bool) {
-    let site = kit().await;
-    let row = lender(&site, "pass").await;
+async fn kept_lender(site: &Site) -> Value {
+    let row = lender(site, "pass").await;
     let worker = &site.worker;
-    let owner = publishing.then(|| active(worker, FIRST));
-    let reader = active(worker, SECOND);
     let lent = worker.lane.release(PLACE, FIRST).unwrap();
     assert_eq!(lent, Outcome::Lent);
     worker.returned(FIRST, lent);
     worker.keep(site.h.as_ref(), &row).await;
+    row
+}
+
+async fn drain_with_recovery_writer(publishing: bool) {
+    let site = kit().await;
+    let worker = &site.worker;
+    let owner = publishing.then(|| active(worker, FIRST));
+    let reader = active(worker, SECOND);
+    kept_lender(&site).await;
 
     // A sweep lost its waiter. Only its blocking writer remains.
     let writer = worker.slots.releasing(FIRST).await.unwrap();
@@ -355,6 +361,45 @@ async fn drain_with_recovery_writer(publishing: bool) {
     finish.await;
     worker.drained().await;
     assert_retired(&site).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sweep_cannot_start_a_late_writer_for_a_retired_lender() {
+    const EARLIER: &str = "20261218-163500-4c2a18";
+    let site = kit().await;
+    let worker = &site.worker;
+    let owner = active(worker, FIRST);
+    let reader = active(worker, SECOND);
+    let mut row = kept_lender(&site).await;
+    let place = owner::place(&row);
+    row["id"] = EARLIER.into();
+    site.h.doc_create(&key(EARLIER), row.clone()).await.unwrap();
+    worker.kept.add(&row);
+
+    // The sweep has selected both builds but is still clearing the first.
+    let clearing = site.memory.gate(&format!("wrote:{}", key(EARLIER)));
+    let mut sweep = Box::pin(worker.free_kept(site.h.as_ref(), Some(&place)));
+    tokio::select! {
+        () = clearing.reached() => {}
+        () = &mut sweep => panic!("sweep missed the earlier build"),
+    }
+    worker.quiesce();
+    assert!(worker.free_owned(site.h.as_ref(), SECOND).await.unwrap());
+    drop(reader);
+    assert!(!worker.kept.has(FIRST));
+    assert!(worker.lane.cfg.root.join("live").join(FIRST).exists());
+
+    // Resume the stale snapshot, then finish publication and cancel the waiter.
+    let changes = worker.slots.changes();
+    clearing.open();
+    let _ = sweep.as_mut().now_or_never();
+    drop(owner);
+    worker.drained().await;
+    drop(sweep);
+    worker.slots.writer_done(FIRST).await;
+    assert!(!worker.kept.has(EARLIER));
+    assert_retired(&site).await;
+    assert!(!changes.has_changed().unwrap(), "admitted a stale writer");
 }
 
 async fn stop_lender(site: &Site, writer_exited: bool) {

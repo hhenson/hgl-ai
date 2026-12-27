@@ -300,10 +300,19 @@ impl Worker {
     }
 
     pub(super) async fn release_owned(&self, h: &dyn Hub, id: &str) -> Result<Outcome> {
+        self.release_if(h, id, || true).await
+    }
+
+    async fn release_if(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        needed: impl Fn() -> bool,
+    ) -> Result<Outcome> {
         self.cleanup_attempt(h, async {
             let lane = self.lane.clone();
             let user = id.to_owned();
-            let Some(writing) = self.slots.releasing(id).await else {
+            let Some(writing) = self.slots.releasing_if(id, needed).await else {
                 return Ok(Outcome::Kept);
             };
             let live = self.live.clone();
@@ -393,7 +402,7 @@ impl Worker {
 
     async fn free_kept_build(&self, h: &dyn Hub, id: &str) -> Outcome {
         let release = async {
-            let outcome = self.release_owned(h, id).await?;
+            let outcome = self.release_if(h, id, || self.kept.has(id)).await?;
             if outcome == Outcome::Freed {
                 self.clear_claim(h, id).await?;
                 self.retire(id);

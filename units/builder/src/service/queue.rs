@@ -470,7 +470,19 @@ impl Places {
     /// Hold the checkout independently of the slot until synchronous work has returned.
     /// Recovery by ID alone also excludes a concurrent release of that build.
     pub(super) fn writer(&self, id: &str, tree: Option<Tree>) -> Option<Hold> {
+        self.writer_if(id, tree, || true)
+    }
+
+    fn writer_if(
+        &self,
+        id: &str,
+        tree: Option<Tree>,
+        needed: impl FnOnce() -> bool,
+    ) -> Option<Hold> {
         let took = self.0.send_if_modified(|held| {
+            if !needed() {
+                return false;
+            }
             // After the last slot returns, idle() and root replacement
             // must see the same writer set until the pause is lifted.
             if (held.stopped > 0 && held.used == 0) || held.writers.contains_key(id) {
@@ -491,14 +503,22 @@ impl Places {
     /// Sweeps never wait on a running build. Concurrent releases of a kept
     /// checkout must, however, finish before preparation can use it again.
     pub(super) async fn releasing(&self, id: &str) -> Option<Hold> {
+        self.releasing_if(id, || true).await
+    }
+
+    /// Recheck the sweep's snapshot on every attempt, under the same lock
+    /// that excludes writers while without_writer retires the build.
+    pub(super) async fn releasing_if(&self, id: &str, needed: impl Fn() -> bool) -> Option<Hold> {
         let mut changed = self.0.subscribe();
         loop {
             drop(changed.borrow_and_update());
-            if let Some(held) = self.writer(id, None) {
-                return Some(held);
-            }
-            if self.build_writing(id) {
-                return None;
+            let mut stale = false;
+            let writer = self.writer_if(id, None, || {
+                stale = !needed();
+                !stale
+            });
+            if writer.is_some() || stale || self.build_writing(id) {
+                return writer;
             }
             changed.changed().await.expect("places alive");
         }
