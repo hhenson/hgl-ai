@@ -52,6 +52,7 @@ pub struct Guard {
     runtime: String,
     profile: String,
     model: String,
+    #[serde(default)]
     account: String,
     max_age_s: i64,
     limits: Vec<Limit>,
@@ -77,29 +78,39 @@ fn used(buckets: impl Iterator<Item = f64>) -> Result<f64, Refusal> {
     used.ok_or_else(|| Refusal::new(Cause::Unread, "no collected usage"))
 }
 
-/// The reading that says what is left of this login.
-pub(crate) fn reading<'a>(
+/// Prefer the login's own reading. Another host can have written the
+/// vendor account's only document, but only a guard can identify it.
+pub(crate) fn reading<'a, 'g>(
     login: &str,
     account: &Account,
+    guards: impl Iterator<Item = &'g Guard>,
     records: &'a [UsageRecord],
 ) -> Option<&'a UsageRecord> {
+    let mut named = guards.map(|g| g.account.as_str()).filter(|a| !a.is_empty());
+    let vendor = named.next();
+    if named.any(|a| Some(a) != vendor) {
+        return None;
+    }
+    let local = |r: &UsageRecord| {
+        r.host == account.host
+            && r.user.as_ref() == Some(&account.user)
+            && r.login.as_deref() == Some(login)
+    };
     records
         .iter()
-        .filter(|r| {
-            r.host == account.host
-                && r.runtime == account.runtime
-                && r.user.as_ref() == Some(&account.user)
-                && r.login.as_deref() == Some(login)
-                && r.replaced_by.is_none()
-        })
+        .filter(|r| r.runtime == account.runtime && r.replaced_by.is_none())
+        .filter(|r| local(r) || Some(r.account.as_str()) == vendor)
         .max_by_key(|r| {
             (
+                local(r),
                 r.place,
                 parse_stamp(&r.collected_at),
                 parse_stamp(&r.observed_at),
                 &r.account,
             )
         })
+        // A login reporting a different account must stay closed.
+        .filter(|r| vendor.is_none_or(|v| r.account == v))
 }
 
 impl Bucket {
@@ -158,7 +169,14 @@ impl Policy {
             stamps.push(Some(r.collected_at.as_str()));
             stamps.extend(r.exhaustion.iter().map(|e| Some(e.resets_at.as_str())));
             stamps.extend(r.buckets.iter().map(|b| b.resets_at.as_deref()));
-            let own = |g: &&Guard| r.login.as_ref() == Some(&g.profile);
+            let own = |g: &&Guard| {
+                g.runtime == r.runtime
+                    && if g.account.is_empty() {
+                        r.login.as_ref() == Some(&g.profile)
+                    } else {
+                        g.account == r.account
+                    }
+            };
             for guard in self.guards.values().filter(own) {
                 // It is too old once more than this many whole seconds passed.
                 let age = chrono::TimeDelta::try_seconds(guard.max_age_s.saturating_add(1));
@@ -171,7 +189,12 @@ impl Policy {
         turns
     }
 
-    fn guards(&self, login: &str, runtime: &str, model: &str) -> impl Iterator<Item = &Guard> {
+    pub(crate) fn guards(
+        &self,
+        login: &str,
+        runtime: &str,
+        model: &str,
+    ) -> impl Iterator<Item = &Guard> {
         self.guards
             .values()
             .filter(move |g| g.profile == login && g.runtime == runtime && g.model == model)
@@ -206,7 +229,8 @@ impl Policy {
         records: &[UsageRecord],
         now: Time,
     ) -> Result<f64, Vec<Against>> {
-        let Some(record) = reading(login, account, records) else {
+        let guards = self.guards(login, &account.runtime, model);
+        let Some(record) = reading(login, account, guards, records) else {
             return Err(vec![Against::new(Cause::Unread, "no collected usage")]);
         };
         let stale = || Against::new(Cause::Unread, STALE);
@@ -242,8 +266,7 @@ impl Policy {
         }
         let before_guards = found.len();
         for guard in self.guards(login, &record.runtime, model) {
-            if guard.account != record.account
-                || (now - observed).num_seconds() > guard.max_age_s
+            if (now - observed).num_seconds() > guard.max_age_s
                 || (now - collected).num_seconds() > guard.max_age_s
             {
                 found.push(stale());

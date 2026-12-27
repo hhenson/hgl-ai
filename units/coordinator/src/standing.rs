@@ -256,9 +256,9 @@ impl Pool<'_> {
         let state = |(login, account): (&String, &Account)| {
             let mut models = BTreeMap::new();
             let mut closed = Vec::new();
+            let policy = &self.rules.usage_dispatch;
             for (model, roles) in offers.remove(login.as_str()).unwrap_or_default() {
                 let last = self.last_against(login, account, (model, &roles), &counts, &seats);
-                let policy = &self.rules.usage_dispatch;
                 let stops = policy.stops(login, &account.runtime, model).into_iter();
                 let stops = stops.map(|((scope, window), stop)| Window {
                     scope: Some(scope.to_owned()),
@@ -282,7 +282,10 @@ impl Pool<'_> {
             // One model is enough, so the one that works again first counts.
             let first = closed.iter().min_by_key(|a| a.rank(self.now));
             let first = first.filter(|_| !open);
-            let read = reading(login, account, self.usage);
+            let guards = models
+                .keys()
+                .flat_map(|m| policy.guards(login, &account.runtime, m));
+            let read = reading(login, account, guards, self.usage);
             let state = AccountState {
                 host: account.host.clone(),
                 runtime: account.runtime.clone(),

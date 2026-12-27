@@ -138,9 +138,18 @@ async fn one_look_serves_the_changes_of_five_seconds() {
 async fn time_alone_changes_the_document() {
     type Edit = fn(&mut Value, &mut Value, [String; 2]);
     // What stands before and after each time.
-    let cases: [(Edit, &[Option<&str>], i64); 4] = [
+    let cases: [(Edit, &[Option<&str>], i64); 5] = [
         // The reading is still good at the guard's age, and not after it.
         (|_, _, _| (), &[None, Some("unread")], 1801),
+        // The same guard expires even when another login collected the reading.
+        (
+            |_, reading, _| {
+                reading["host"] = json!("host-b");
+                reading["login"] = json!("other");
+            },
+            &[None, Some("unread")],
+            1801,
+        ),
         // A reservation begins, and ends.
         (
             |rules, _, [soon, later]| {
