@@ -171,7 +171,7 @@ of another way, line 8 names none. `drop` stands for
 | The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
 | EVT was made again | the health check `evidence` | it starts again by itself |
 | `doc.lander.dispatch` cannot be read | the health check `landing`, with the part, the revision and the whole command. Nothing is written, so the revision stays | [`queue-renew`](#a-saved-queue-that-cannot-be-read) |
-| `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand` or `doc.lander.skipped` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
+| `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand`, `doc.lander.skipped` or `doc.lander.trains` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
 | `doc.lander.newest`, `place` or `fence` cannot be read, or `spent` or `dropped` while the dispatch document still has the same row | the health check `documents`, once the lander has met it | none needed: it is [rebuilt](#a-saved-document-that-cannot-be-read) |
 | `doc.lander.spent` cannot be read, and its row has left the dispatch document | only the refusal of the same ask when it is sent again: it names the document and says to ask again. No health check names it | it is not rebuilt, and holds up nothing else. See `hgl-ai land pending` for what is still open, and ask for that under a new ID |
 | `doc.lander.dropped` cannot be read, and its row has left the dispatch document | the override that it is of has no answer when it is sent again, as its drop was done. The health check `landing` names the document. A `queue-renew` goes on and names it in `set_aside`. Where only the answer of a `set-aside` does not read, its ask still counts as dropped, and the record says so. Else it is taken for no drop. A `set-aside` as missed that still reads in it counts. Each row of the dispatch document becomes this document, a damaged one as it is. One that is there for the same ask and lacks what the `set-aside` answered gets that from the row. A row that says something else is kept [beside it](#a-saved-document-that-cannot-be-read), and counts in the same way | it is not rebuilt, and holds up nothing else. See `hgl-ai land pending` for what is still open |
@@ -510,6 +510,8 @@ such copy.
 | `doc.lander.spent` and `dropped` | from the dispatch document, when a save moves the same row there. Once the row has left, there is nothing to rebuild it from: it stays, and only a repeat under the same ID has no use of it: an ask is refused, and an override waits |
 | `doc.lander.place` | from the dispatch document in the same way. An ask from the same place that meets it first deletes it |
 | `doc.lander.newest.<repo>.<pr>` | from the dispatch document in the same way. An ask for that pull request that meets it first deletes it: the forge's head still decides what lands |
+| `doc.lander.trains` | from the dispatch documents: each with `train_place`, or with a gate in `train_gate` or `train_sent`, has its place. One that cannot be read and names none of these may hide a place: the health check `landing` names it, and no train is admitted or gives up its place until it reads again. Individual landings go on |
+| `doc.lander.dispatch.<repo>` of a followed repository, where only a part of its train reads | the train alone, from `train_gate`, `train_jobs` and `train_sent`, so that it drains and gives up its place. A `train_place` that cannot be read counts as set. Copies that contradict each other and any other damage stay as they are. On a served repository `queue-renew` does this |
 | `doc.lander.fence.<repo>.<pr>.<task>.<head>` | from the dispatch document in the same way. An ask of the coordinator that meets it first is refused, and the head counts as dropped at that time. A landing, also one that `queue-renew` states, ends it |
 
 The evidence head:
@@ -706,8 +708,12 @@ Keep the newer readers through rollback. Before setting or reverting
    reserves places by revision before gate admission. Lease expiry frees
    none. The journal sets `train_place` before reserving and clears it
    after release. This fences a delayed admission on takeover, even
-   when switching to `followed`. A damaged roster blocks admission and
-   release. Individual repositories without a reservation skip it. Line 5
+   when switching to `followed`. A damaged roster is
+   [rebuilt](#a-saved-document-that-cannot-be-read) at the next admission
+   or release. That can bring back a place given up at that very moment:
+   the next admission that finds no place free drops each one whose
+   journal reads and marks none. Individual repositories without a
+   reservation skip it. Line 5
    reports a wait for capacity. Individual gates elsewhere are outside
    this count. Neither `gates_ahead` nor wide hours schedule trains.
 3. For a graceful stop, set `trains = 0` and let admitted trains finish.

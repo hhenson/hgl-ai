@@ -1868,7 +1868,15 @@ async fn late_binding_without_run_and_bound_only_reopen_advance_folded() {
     })
     .await;
     let both = b.host_doc("doc.usage.host.host-b").await.unwrap();
-    assert_eq!(both["by"][0]["tasks"].as_array().unwrap().len(), 2);
+    let groups = both["by"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    let mut closed_issues: Vec<_> = groups
+        .iter()
+        .flat_map(|group| group["tasks"].as_array().unwrap())
+        .map(|row| row["task"]["issue"].as_u64().unwrap())
+        .collect();
+    closed_issues.sort_unstable();
+    assert_eq!(closed_issues, [89, 90]);
     assert_eq!(both["folded"]["id"], "close-90");
     let closed_place = both["folded"]["place"].as_u64().unwrap();
 
@@ -1883,7 +1891,9 @@ async fn late_binding_without_run_and_bound_only_reopen_advance_folded() {
     })
     .await;
     let after = b.host_doc("doc.usage.host.host-b").await.unwrap();
-    let tasks = after["by"][0]["tasks"].as_array().unwrap();
+    let groups = after["by"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    let tasks = groups[0]["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0]["task"]["issue"], 89);
     assert_eq!(after["folded"]["id"], "reopen-90");

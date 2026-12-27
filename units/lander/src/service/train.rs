@@ -216,6 +216,24 @@ impl Lander {
         Ok(true)
     }
 
+    /// [Self::drain_train] of a repository that is not served any more.
+    pub(super) async fn drain_followed(
+        &self,
+        slot: &mut Slot,
+        repo: &str,
+        figures: &Figures,
+    ) -> Result<bool> {
+        if !Journal::needs_drain(self.hub.as_ref(), repo).await? {
+            return Ok(false);
+        }
+        if slot.journal.is_none() {
+            let ttl = seconds(figures.lease_seconds);
+            Journal::mend_train(self.hub.clone(), repo, &self.holder, ttl, &self.mended).await?;
+        }
+        let j = self.journal(slot, repo, figures).await?;
+        self.drain_train(j, repo).await
+    }
+
     /// Run one look in an isolated workspace without dispatch.
     #[cfg(feature = "integration")]
     pub async fn preview_train(&self, repo: &str) -> Result<Vec<Staged>> {
