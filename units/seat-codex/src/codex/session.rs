@@ -1854,7 +1854,8 @@ mod tests {
     #[test]
     fn an_interrupted_import_stays_forgotten_until_a_retry_commits() {
         let root = tempfile::tempdir().unwrap();
-        let login = root.path();
+        let account = root.path().canonicalize().unwrap().join("logins/login");
+        let login = account.as_path();
         let b = binding();
         let tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
         let dir = binding_dir(login, &b);
@@ -1882,7 +1883,7 @@ mod tests {
         // Even if a matching tag is already present, the staged tag gates both aliases.
         write_tag(&dir, &incoming).unwrap();
 
-        let out = login.join("export");
+        let out = root.path().join("export");
         for session in [&incoming.name, &incoming.id, &tag.id] {
             assert_eq!(
                 resume(login, &b, &dir, session, "m").unwrap_err().code,
@@ -1903,7 +1904,7 @@ mod tests {
         fs::write(fresh_rollout, bundle(&fresh.id)).unwrap();
         write_tag(&dir, &fresh).unwrap();
         assert_eq!(resume(login, &b, &dir, &fresh.id, "m").unwrap(), fresh.id);
-        export(login, &b, &fresh.id, &out).unwrap();
+        assert_eq!(export(login, &b, &fresh.id, &out).unwrap().tag, fresh);
 
         fs::remove_file(dir.join(IMPORT_TAG)).unwrap();
         assert_eq!(forgotten(login, &b, &tag.name).unwrap(), Forgotten::Yes);
