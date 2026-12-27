@@ -18,6 +18,9 @@ case "$*" in
     printf '%s\n' "${args%% --bin *}" >>"$LOG.runner"
     exec "$REAL_CARGO" "$@" ;;
   *'--bin v3-recipe') exec "$REAL_CARGO" "$@" ;;
+  'check --all-targets --all-features --locked')
+    echo "${PWD##*/}: cargo $*" >>"$LOG"
+    [ -z "${REAL_CHECKS:-}" ] || exec "$REAL_CARGO" "$@" ;;
   'test '*)
     echo "${PWD##*/}: cargo $*" >>"$LOG"
     [ -z "${REAL_TESTS:-}" ] || exec "$REAL_CARGO" "$@" ;;
@@ -84,6 +87,7 @@ recipe=units/first/recipe.toml
 gate first
 diff - "$LOG" <<'EXPECTED'
 first
+first: cargo check --all-targets --all-features --locked
 first: cargo test --locked
 EXPECTED
 # An identical manifest keeps its inode. A stale one must be replaced.
@@ -156,6 +160,7 @@ diff - "$LOG" <<'EXPECTED'
 first
 unique
 after
+first: cargo check --all-targets --all-features --locked
 first: cargo test --locked
 EXPECTED
 # The integration tier runs the separate recipe and judges no change (#3362).
@@ -238,6 +243,7 @@ test ! -s "$LOG"
 gate --hub rules
 diff - "$LOG" <<'EXPECTED'
 rules
+rules: cargo check --all-targets --all-features --locked
 rules: cargo test --locked
 EXPECTED
 
@@ -640,6 +646,43 @@ for tier in '' --integration; do
 done
 unset REAL_TESTS
 git restore --source="$good" --staged --worktree .
+
+# A feature-gated integration target is checked, and its test body never runs.
+mkdir -p units/first/src units/first/tests
+touch units/first/src/lib.rs
+cat >units/first/Cargo.toml <<'TOML'
+[package]
+name = "integration-check"
+version = "0.1.0"
+edition = "2021"
+[features]
+integration = []
+[[test]]
+name = "integration_case"
+required-features = ["integration"]
+[workspace]
+TOML
+cat >units/first/tests/integration_case.rs <<'RUST'
+#[test]
+fn integration_case() {
+    let unused = 1;
+    panic!("the ordinary gate must not run this test");
+}
+RUST
+(cd units/first && "$REAL_CARGO" generate-lockfile --offline)
+commit
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) REAL_CHECKS=1 REAL_TESTS=1
+export HGL_AI_STRUCTURE_BASE REAL_CHECKS REAL_TESTS
+gate) >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+grep -F 'warning: unused variable' "$work/out"
+echo 'compile_error!("broken integration target");' >>units/first/tests/integration_case.rs
+commit
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) REAL_CHECKS=1 REAL_TESTS=1
+export HGL_AI_STRUCTURE_BASE REAL_CHECKS REAL_TESTS
+reject 'error: broken integration target')
+grep -F 'FAIL units/first: cargo check --all-targets --all-features --locked' "$work/out"
+git restore --source="$good" --staged --worktree .
+
 for bad in x 05 100000; do
   (HGL_AI_V3_TEST_SILENCE_SECONDS=$bad && export HGL_AI_V3_TEST_SILENCE_SECONDS && gate first) >"$work/out"
   grep -F 'is stopped after 300 s of silence' "$work/out"
