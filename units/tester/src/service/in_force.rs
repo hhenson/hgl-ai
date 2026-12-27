@@ -60,20 +60,27 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
         retry["withheld_gate"] = id.into();
         Worker::check_submission(&retry)?;
         let reserved = worker.intake.lock().await;
-        ensure!(!reserved.contains(&next), "gate retry id is reserved");
-        let queued = match h.doc_create(&key(&next), retry.clone()).await {
-            Ok(_) => true,
-            Err(HubError::Conflict { .. }) => {
-                let saved = get(h, &next).await?.value;
-                if saved["withheld_gate"] != id {
-                    continue;
+        let saved = if reserved.contains(&next) {
+            // A peer can have taken the ID before a local replacement committed.
+            h.doc_get(&key(&next))
+                .await?
+                .context("gate retry id is reserved")?
+        } else {
+            match h.doc_create(&key(&next), retry.clone()).await {
+                Ok(_) => {
+                    worker.dispatch(next);
+                    return Ok(());
                 }
-                Worker::check_replay(&saved, &retry)?;
-                saved["status"] == "queued" && worker.owns(&saved)
+                Err(HubError::Conflict { .. }) => get(h, &next).await?,
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
         };
-        if queued {
+        let saved = saved.value;
+        if saved["withheld_gate"] != id {
+            continue;
+        }
+        Worker::check_replay(&saved, &retry)?;
+        if saved["status"] == "queued" && worker.owns(&saved) {
             worker.dispatch(next);
         }
         return Ok(());

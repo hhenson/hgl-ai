@@ -247,12 +247,17 @@ mod tests {
 
         let hash = crate::lane::digest(format!("{OLD}:withheld-gate").as_bytes());
         let occupied = format!("20261219-101502-{:06x}", hash & 0xffffff);
+        let successor = worker(dir.path());
+        successor.intake.lock().await.insert(occupied.clone());
+        let err = successor.recover(h.as_ref(), OLD).await.unwrap_err();
+        assert_eq!(err.to_string(), "gate retry id is reserved");
+        assert!(h.doc_get(&key(&occupied)).await?.is_none());
+
         let other = plan::repeat(h.as_ref(), "test-b", &occupied, &gate);
         h.doc_create(&key(&occupied), other.clone()).await?;
 
         // Lose the final write after the retry has been queued, then take over again.
         p.hub.cut(&key(OLD), 0);
-        let successor = worker(dir.path());
         assert!(successor.recover(h.as_ref(), OLD).await.is_err());
         assert_ne!(get(h.as_ref(), OLD).await?.value["published"], true);
         successor.recover(h.as_ref(), OLD).await?;
