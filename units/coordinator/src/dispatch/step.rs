@@ -857,12 +857,14 @@ impl Handling<'_> {
             request: request.into(),
             what,
         }));
+        j.row.renewal = j.row.awaits.map(|_| step.id());
         j.row.pending = None;
         j.row.deferred = None;
         if asked {
             j.row.stepped = None;
         }
         *rev = j.save(hub, Some(*rev)).await?;
+        j.row.renew_wait(hub).await?;
         let task = &j.row.task;
         again::step(hub, task, *rev, 0, None).await?;
         self.bind_over(hub, task).await?;
@@ -915,6 +917,7 @@ impl Handling<'_> {
         let order = open.cloned();
         let step = j.row.stepped.as_ref().filter(|s| !s.done);
         let turn = step.is_some_and(|s| s.asked.seat.is_some());
+        let admission = j.row.pending.as_ref().and_then(Step::admission);
         let outcome = if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?
         } else if let Some(pending) = &j.row.pending {
@@ -940,6 +943,7 @@ impl Handling<'_> {
         }
         if let (Some(at), Handled::Refused(why) | Handled::Stuck(why)) = (park, &outcome) {
             j.row.unassigned = Some(Unassigned {
+                admission,
                 review: order.is_some(),
                 turn,
                 ..self.unassigned(at, why, false)

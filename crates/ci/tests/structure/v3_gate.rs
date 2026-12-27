@@ -246,11 +246,15 @@ fn gated(dir: &str) -> String {
     [
         "cargo fmt --check",
         "cargo clippy --all-targets --locked -- -D warnings",
-        "cargo clippy --all-targets --all-features --locked -- -D warnings",
+        // The kit lints its integration cases, a unit only compiles them (#6083).
+        if dir == "kit" {
+            "cargo clippy --all-targets --all-features --locked -- -D warnings"
+        } else {
+            "cargo check --all-targets --all-features --locked"
+        },
         "cargo test --locked",
     ]
     .into_iter()
-    .filter(|command| dir == "kit" || !command.contains("--all-features"))
     .map(|command| format!("{dir}: {command}\n"))
     .collect()
 }

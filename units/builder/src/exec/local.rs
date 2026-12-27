@@ -1339,6 +1339,11 @@ fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd
     use rustix::fs::{Mode, OFlags, open, openat};
     let roots = [&ws.src, &ws.build, &ws.tmp];
     let (root, rel) = if let Some(job) = &ws.job {
+        // A tree slot may have sibling gate builds. Keep the no-follow walk
+        // from the job root, but only collect inside this build's roots.
+        if ws.slot && ws.clone.is_none() && !roots.iter().any(|root| dir.starts_with(root)) {
+            return Err(std::io::Error::other("artifact directory outside build"));
+        }
         dir.strip_prefix(job).ok().map(|rel| (job, rel))
     } else {
         roots
@@ -2508,6 +2513,27 @@ pub fn free_gb(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_gate_artifacts_stay_with_their_build() {
+        let task = tempfile::tempdir().unwrap();
+        let root = task.path().display();
+        let ws = Workspace {
+            src: format!("{root}/src"),
+            build: format!("{root}/tmp/reader/build"),
+            tmp: format!("{root}/tmp/reader"),
+            job: Some(root.to_string()),
+            clone: None,
+            base_sha: None,
+            slot: true,
+        };
+        let warm = task.path().join("build");
+        std::fs::create_dir(&warm).unwrap();
+        std::fs::create_dir_all(&ws.build).unwrap();
+        assert!(artifact_directory(&ws, Path::new(&ws.build)).is_ok());
+        assert!(artifact_directory(&ws, &warm).is_err());
+        assert!(artifact_directory(&ws, &Path::new(&ws.tmp).join("../../build")).is_err());
+    }
 
     /// A directory itself, not a link to one (hgl-ai#1160), as the remote dialects read
     /// it: on Windows a junction's `symlink_metadata` reports a directory too, and only

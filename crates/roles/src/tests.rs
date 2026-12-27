@@ -45,7 +45,14 @@ pub(crate) type Launcher = Arc<
     dyn Fn(&hgl_ai_seats::proc::CmdSpec, Runtime, bool) -> hgl_ai_seats::TurnOutput + Send + Sync,
 >;
 
+/// Drive the real bridge stop channel and return a turn outcome without a process.
+pub(crate) type ScriptedTurn = (
+    hgl_ai_bridge::turn::Job,
+    tokio::sync::oneshot::Sender<hgl_ai_bridge::turn::Outcome>,
+);
+
 struct H {
+    turns: Option<tokio::sync::mpsc::UnboundedSender<ScriptedTurn>>,
     launcher: Option<Launcher>,
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -299,6 +306,7 @@ fn harness() -> H {
             .unwrap_or_else(|| Err("gh: Could not resolve to an issue".into()))
     });
     let h = H {
+        turns: None,
         launcher: None,
         _dir: dir,
         root,
@@ -468,7 +476,6 @@ esac"#,
 
     /// The configuration of another host, `host`, on the same hub: its own work root and
     /// data directory.
-    #[cfg(feature = "integration-tests")]
     fn other_host(&self, host: &str) -> Config {
         let mut cfg = self.cfg.clone();
         cfg.host = host.into();
@@ -507,7 +514,9 @@ esac"#,
             ready: self.ready.clone(),
         };
         let mut service = Service::new(trees, deps);
-        Arc::get_mut(&mut service).unwrap().launcher = self.launcher.clone();
+        let hooks = Arc::get_mut(&mut service).unwrap();
+        hooks.turns = self.turns.clone().map(|tx| (tx, self.bus.clone()));
+        hooks.launcher = self.launcher.clone();
         Bridge::new(
             cfg.clone(),
             bus,

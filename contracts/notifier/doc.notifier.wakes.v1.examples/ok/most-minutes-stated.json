@@ -1,0 +1,14 @@
+{
+  "days": {
+    "20261225": [
+      {
+        "event": "evt.deploy.rolled_back",
+        "stage": "count",
+        "wakes": 1,
+        "events": 1,
+        "notes": 0
+      }
+    ]
+  },
+  "most_minutes": 2880
+}

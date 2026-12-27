@@ -9,7 +9,7 @@
         "type": "string",
         "pattern": "^(--host-file|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})$"
       },
-      "description": "After `hgl-ai land`, as the kit runs a unit's command (health is [\"health\"]): pending [REPO]. REPO is v2's check_repo with no leading - (crates/hgl-ai/src/cmd/gh/crossing.rs check_repo), so an option is never a repository. The kit adds --json and takes it and --host-file FILE out before it matches a run to an example (kit command::parse), so an example names no --json. --host-file names the host file whose hub the command reads: hub-away names one whose hub is not there."
+      "description": "After `hgl-ai land`, as the kit runs a unit's command (health is [\"health\"]): pending [REPO]. REPO is v2's check_repo with no leading - (crates/hgl-ai/src/cmd/gh/crossing.rs check_repo), so an option is never a repository. The kit adds --json and takes it and --host-file FILE out before it matches a run to an example (kit command::parse), so an example names no --json. --host-file names the host file whose hub the command reads: hub-away names one whose hub is not there. For the filters added in hgl-ai#5411 see `cmd.lander.pending.v2`. `pending [REPO | --repo REPO] [--overdue] [--limit N]` also accepts `--repo=REPO` and `--limit=N`. Filter by repository and overdue status before taking the first N in the usual order. Each option may appear once, in any order. A positional repository and `--repo` cannot appear together. N must use ASCII decimal digits and fit a positive `usize`. A duplicate, unknown option, missing value or invalid argument gives exit 1 (reader check)."
     },
     "result": {
       "oneOf": [

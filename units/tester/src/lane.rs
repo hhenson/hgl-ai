@@ -88,6 +88,8 @@ pub struct Lane {
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
     followed: Arc<Followed>,
+    /// Looked up at the start, for every run.
+    apple: Arc<crate::exec::apple::Host>,
 }
 
 pub const BUILDS: &str = "doc.builder.build.";
@@ -362,7 +364,11 @@ impl Lane {
         Self::with_method(cfg, Method::detect())
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
-        Self::with_processors(cfg, method, std::thread::available_parallelism()?.get())
+        Self::with_processors(
+            cfg,
+            method,
+            std::thread::available_parallelism().map_or(usize::MAX, usize::from),
+        )
     }
     pub(crate) fn with_processors(
         cfg: Settings,
@@ -375,6 +381,11 @@ impl Lane {
         let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
+        let apple = Arc::new(crate::exec::apple::Host::default());
+        apple.tools();
+        if let Some(check) = apple.check() {
+            tracing::info!(check = %check.line(), "compiler of the steps");
+        }
         fs::create_dir_all(&cfg.root)?;
         let root = cfg.root.canonicalize()?;
         let scratch = scratch::Scratch::new(&cfg, &root);
@@ -390,7 +401,6 @@ impl Lane {
                 false,
                 #[cfg(target_os = "macos")]
                 crate::exec::record::Records::new(records.clone()),
-                cfg.resources.concurrency,
                 processors,
                 &cfg.root.join("ledger"),
                 move || figures.read().rules.clone(),
@@ -404,6 +414,7 @@ impl Lane {
             launcher: Launcher::recorded(records, method),
             task_dirs: Mutex::default(),
             followed,
+            apple,
             roots,
             scratch,
             #[cfg(all(test, feature = "integration"))]
@@ -556,6 +567,10 @@ impl Lane {
     }
     pub(crate) fn rustup_check(&self) -> hgl_ai_kit::Check {
         self.figures().rustup_check(|name| std::env::var(name).ok())
+    }
+    /// Apple's compiler for the steps, on a Mac.
+    pub(crate) fn apple_check(&self) -> Option<hgl_ai_kit::Check> {
+        self.apple.check()
     }
     /// After how long the hub gives a request again that a standby returned.
     pub(crate) fn standby_return(&self) -> std::time::Duration {
@@ -988,6 +1003,7 @@ impl Lane {
             inputs,
             sdk: self.cfg.sdk.clone(),
             rustup_home,
+            apple: self.apple.clone(),
             states: Default::default(),
         };
         Ok(Prepared {
@@ -1445,12 +1461,7 @@ mod piece_tests {
             &recipe,
             crate::build::Platform::current().unwrap()
         ));
-        assert!(
-            lane.check_jobs(&recipe)
-                .unwrap_err()
-                .to_string()
-                .contains("2 processors")
-        );
+        lane.check_jobs(&recipe).unwrap();
     }
 
     /// hgl-ai#3940

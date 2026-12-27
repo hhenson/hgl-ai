@@ -30,6 +30,144 @@ pub struct GateUnit {
     pub platforms: Vec<String>,
 }
 
+/// One member as last staged. Only the order survives a restack.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Admission {
+    pub request: String,
+    pub visit: String,
+    pub after: u64,
+    pub staged: Staged,
+    /// Earlier PRs in this train that touched a path of this member.
+    pub overlaps: Vec<u64>,
+}
+
+/// Once recorded, this prefix owns the gate even as the queue grows.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrainGate {
+    pub members: Vec<Admission>,
+    pub platforms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<Search>,
+    /// A discarded search cannot reuse the gate whose documents changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<String>,
+}
+
+/// Prefix lengths. The first incompatible member lies after `good` and
+/// within `bad`. Keep its failed work even when the next probe passes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Search {
+    pub good: usize,
+    pub bad: usize,
+    pub failure: crate::plan::TrainFailure,
+    /// All failed siblings at the upper bound and every record behind
+    /// the last passing probe. Both bounds must still hold to narrow.
+    pub siblings: Vec<crate::plan::TrainFailure>,
+    pub passed: BTreeMap<String, u64>,
+}
+
+impl Search {
+    pub(crate) async fn current(&self, h: &dyn Hub) -> Result<bool> {
+        if (self.good == 0) != self.passed.is_empty() {
+            return Ok(false);
+        }
+        for (key, rev) in &self.passed {
+            if !h
+                .doc_get(key)
+                .await?
+                .is_some_and(|doc| doc.revision.0 == *rev && doc.value["replaced"].is_null())
+            {
+                return Ok(false);
+            }
+        }
+        for failure in std::iter::once(&self.failure).chain(&self.siblings) {
+            match failure.evidence(h).await {
+                Ok(_) => {}
+                Err(e) if e.is::<HubError>() => return Err(e),
+                Err(_) => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn probe(&self) -> usize {
+        self.good.midpoint(self.bad)
+    }
+}
+
+impl TrainGate {
+    pub(crate) fn tip(&self) -> &Staged {
+        &self.members[self.width() - 1].staged
+    }
+
+    pub(crate) fn restart(&mut self) {
+        self.search = None;
+        self.restart = Some(hub::new_id());
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.search
+            .as_ref()
+            .map_or(self.members.len(), Search::probe)
+    }
+
+    pub(crate) fn after(&self) -> u64 {
+        self.members
+            .iter()
+            .map(|m| m.after)
+            .max()
+            .expect("nonempty train gate")
+    }
+
+    // The stable request includes *all* visits, merges and platforms.
+    pub(crate) fn request(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        Ok(format!(
+            "train-{:x}",
+            Sha256::digest(serde_json::to_vec(self)?)
+        ))
+    }
+
+    fn read(value: &Value) -> Result<Option<Self>> {
+        let Some(gate) = part::<Self>(value, "train_gate")? else {
+            return Ok(None);
+        };
+        let mut seen = BTreeSet::new();
+        let sound = !gate.members.is_empty()
+            && !gate.platforms.is_empty()
+            && gate.search.as_ref().is_none_or(|s| {
+                s.bad <= gate.members.len()
+                    && s.good.saturating_add(1) < s.bad
+                    && gate.platforms.contains(&s.failure.platform)
+            })
+            && gate.members.iter().all(|m| seen.insert(&m.request))
+            && gate
+                .members
+                .windows(2)
+                .all(|w| w[0].staged.merge == w[1].staged.main);
+        in_part(
+            "train_gate",
+            if sound {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("invalid train prefix"))
+            },
+        )?;
+        Ok(Some(gate))
+    }
+}
+
+/// Written before sending a request. Its owner and deadline still matter
+/// if the last PR (which routed the job) is withdrawn or the reply is lost.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrainJob {
+    pub build: String,
+    pub platform: String,
+    pub until: Time,
+}
+
+pub(crate) type TrainJobs = BTreeMap<String, TrainJob>;
+
 /// The work that proved one target on one platform: its EVT places and the
 /// revision of each record behind them.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -76,6 +214,10 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<crate::contract_read::Read>,
     pub review: Judgement,
+    /// In a train the active queue entry is the last member. The single
+    /// attempt owns every earlier entry until settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    train: Option<Box<SavedTrain>>,
     /// Of an override. Then `unit`, `proofs` and `review` state nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     over: Option<Over>,
@@ -92,11 +234,11 @@ enum State {
 
 impl Record {
     /// Check the persisted evidence without rerunning a newer policy.
-    fn valid_success(&self) -> bool {
-        if self.review.revision.is_none_or(|n| n == 0) {
+    fn valid_success(review: &Judgement) -> bool {
+        if review.revision.is_none_or(|n| n == 0) {
             return false;
         }
-        let (rule, path, stages) = match &self.review.outcome {
+        let (rule, path, stages) = match &review.outcome {
             Outcome::Holds { rule, path, stages } => (rule, path, stages),
             Outcome::Waived { tier } => return (1..=3).contains(tier),
             _ => return false,
@@ -141,7 +283,7 @@ impl Record {
     fn valid_ground(&self) -> bool {
         match &self.over {
             Some(_) => self.proofs.is_empty() && self.read.is_none(),
-            None => self.valid_proofs() && self.valid_success(),
+            None => self.valid_proofs() && Self::valid_success(&self.review),
         }
     }
 
@@ -180,7 +322,10 @@ impl Record {
                 && self.valid_ground(),
             "invalid landing record"
         );
-        self.landed()?;
+        if let Some(train) = &self.train {
+            train.validate(self)?;
+        }
+        self.events()?;
         Ok(())
     }
 }
@@ -188,10 +333,13 @@ impl Record {
 mod gate;
 mod landed;
 mod renew;
+mod train;
 pub use gate::{Asked, Gate, Work, Works};
 pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
+use train::SavedTrain;
+pub(crate) use train::{MemberCheck, TrainWork, train_key};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";
@@ -220,6 +368,10 @@ struct Dropped {
     /// recorded that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aside: Option<Value>,
+    /// Private copy bound by the landed answer's digest. Keep it out of
+    /// the override reply and validate it only when repairing the train.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed: Option<Value>,
 }
 
 impl Dropped {
@@ -286,9 +438,15 @@ impl Dropped {
         {
             return Beside::Other;
         }
-        match known.says() > self.says() {
-            true => Beside::Enough,
-            false => Beside::Less(json!(self)),
+        match (&known.confirmed, &self.confirmed) {
+            (Some(old), Some(own)) if old != own => Beside::Other,
+            // The stronger answer and its confirmation can be split
+            // between the two copies in either direction.
+            (Some(_), None) if known.says() < self.says() => Beside::Other,
+            (None, Some(_)) if known.says() > self.says() => Beside::Other,
+            (Some(_), None) => Beside::Enough,
+            _ if known.says() > self.says() => Beside::Enough,
+            _ => Beside::Less(json!(self)),
         }
     }
 
@@ -607,6 +765,15 @@ struct Kept {
     counted: Counted,
     /// The gates of the open asks.
     gates: Vec<AskedOn>,
+    /// Open requests in the order first admitted to the train. This grants
+    /// no standing: every look proves each member again.
+    train: Vec<Admission>,
+    /// Set before attempting the roster CAS, cleared after its release.
+    train_place: bool,
+    train_gate: Option<TrainGate>,
+    train_jobs: TrainJobs,
+    /// Replies are separate from the membership that determines request IDs.
+    train_answers: crate::plan::Asked,
     /// By the request of each `queue-renew` whose answer the kit has not recorded: what
     /// it set aside.
     renewed: BTreeMap<String, Vec<String>>,
@@ -626,9 +793,20 @@ impl Kept {
             refusal: None,
             counted: Counted::default(),
             gates: Vec::new(),
+            train: Vec::new(),
+            train_place: false,
+            train_gate: None,
+            train_jobs: TrainJobs::new(),
+            train_answers: BTreeMap::new(),
             renewed: BTreeMap::new(),
             untold: None,
         })
+    }
+
+    fn replace_gate(&mut self, gate: Option<TrainGate>) {
+        self.train_gate = gate;
+        self.train_jobs.clear();
+        self.train_answers.clear();
     }
 
     /// The dispatch document with this in it.
@@ -652,6 +830,24 @@ impl Kept {
         }
         if !self.gates.is_empty() {
             value["gates"] = json!(self.gates);
+        }
+        if !self.train.is_empty() {
+            value["train"] = json!(self.train);
+        }
+        if self.train_place {
+            value["train_place"] = json!(true);
+        }
+        if let Some(gate) = &self.train_gate {
+            value["train_gate"] = json!(gate);
+            value["train_jobs"] = json!(self.train_jobs);
+            // The send fence survives damage to either queue field. Never
+            // release the ahead ref on the strength of an empty default.
+            if !self.train_jobs.is_empty() {
+                value["train_sent"] = json!({"train_gate":gate, "train_jobs":self.train_jobs});
+            }
+            if !self.train_answers.is_empty() {
+                value["train_answers"] = json!(self.train_answers);
+            }
         }
         if !self.renewed.is_empty() {
             value["renewed"] = json!(self.renewed);
@@ -759,6 +955,16 @@ pub struct Journal {
 /// State an event once under its id. What an earlier copy says is checked:
 /// ids are shared with every other sender, and with the notes.
 async fn state_once(hub: &dyn Hub, event: Draft) -> Result<()> {
+    if let Some(group) = event.body.get("train_remaining") {
+        let evt = hub.stream_state("evt.forge.pr").await?;
+        ensure!(
+            group["created"] == json!(evt.created)
+                && group["after"]
+                    .as_u64()
+                    .is_some_and(|after| after <= evt.last),
+            "train evidence belongs to a different EVT history"
+        );
+    }
     let id = event.id.clone().context("missing event id")?;
     let says = |m: &Message| {
         m.env.id == id
@@ -1241,7 +1447,13 @@ impl Journal {
             return Kept::empty(repo);
         }
         let queue = Queue::restore(repo, value)?;
-        let attempt = in_part("attempt", Self::saved_attempt(repo, value, &queue))?;
+        let (train_gate, train_jobs) = train::ownership(value)?;
+        let train_answers: crate::plan::Asked = part(value, "train_answers")?.unwrap_or_default();
+        train::check_answers(train_gate.as_ref(), &train_jobs, &train_answers)?;
+        let attempt = in_part(
+            "attempt",
+            Self::saved_attempt(repo, value, &queue, train_gate.as_ref()),
+        )?;
         let refusal = part::<Option<Refusal>>(value, "refusal")?.flatten();
         if let Some(r) = &refusal {
             in_part("refusal", queue.refusable(&r.ask))?;
@@ -1270,12 +1482,23 @@ impl Journal {
             refusal,
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
+            train: part(value, "train")?.unwrap_or_default(),
+            // Damage can drop the mark alone. The gate still owns its place.
+            train_place: part(value, "train_place")?.unwrap_or(false) || train_gate.is_some(),
+            train_gate,
+            train_jobs,
+            train_answers,
             renewed: part(value, "renewed")?.unwrap_or_default(),
             untold,
         })
     }
 
-    fn saved_attempt(repo: &str, value: &Value, queue: &Queue) -> Result<Option<Record>> {
+    fn saved_attempt(
+        repo: &str,
+        value: &Value,
+        queue: &Queue,
+        gate: Option<&TrainGate>,
+    ) -> Result<Option<Record>> {
         let raw = value.get("attempt").context("missing dispatch state")?;
         let attempt: Option<Record> = serde_json::from_value(raw.clone())?;
         ensure!(
@@ -1284,6 +1507,7 @@ impl Journal {
         );
         if let Some(record) = &attempt {
             record.validate(repo)?;
+            record.check_train_gate(gate)?;
         }
         Self::check_front(queue, attempt.as_ref())?;
         Ok(attempt)
@@ -1295,6 +1519,12 @@ impl Journal {
         let queued = attempt.filter(|r| r.outstanding() && r.over.is_none());
         let expected = queued.map(|r| &r.ask);
         ensure!(active == expected, "attempt does not match active entry");
+        if let Some(record) = queued {
+            ensure!(
+                record.prefix().all(|p| queue.asks().contains(&p.ask)),
+                "train member changed during dispatch"
+            );
+        }
         Ok(())
     }
 
@@ -1696,6 +1926,9 @@ impl Journal {
     /// What a save of `kept` writes. What is moved out of it before that holds already.
     async fn document(&self, kept: &mut Kept) -> Result<Value> {
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
+        if let Some(record) = &kept.attempt {
+            record.check_train_gate(kept.train_gate.as_ref())?;
+        }
         let batch = self.compact_batch;
         let spent = kept.queue.compact(&self.kept.queue, batch);
         self.archive(&spent).await?;
@@ -1735,6 +1968,8 @@ impl Journal {
         let asks = kept.queue.asks();
         kept.gates
             .retain(|gate| asks.iter().any(|ask| ask.request == gate.request));
+        kept.train
+            .retain(|m| asks.iter().any(|ask| ask.request == m.request));
         let pending = kept.queue.dropping().map(|ask| &ask.request);
         if kept.untold.as_ref() != pending {
             kept.untold = None;
@@ -1745,6 +1980,107 @@ impl Journal {
     /// The main that each gate of an open ask was last asked for on.
     pub fn gates(&self) -> &[AskedOn] {
         &self.kept.gates
+    }
+
+    pub(crate) fn train(&self) -> &[Admission] {
+        &self.kept.train
+    }
+
+    pub(crate) fn train_gate(&self) -> Option<&TrainGate> {
+        self.kept.train_gate.as_ref()
+    }
+
+    pub(crate) fn train_place(&self) -> bool {
+        self.kept.train_place
+    }
+
+    pub(crate) async fn set_train_place(&mut self, reserved: bool) -> Result<()> {
+        if self.kept.train_place == reserved {
+            return Ok(());
+        }
+        let mut kept = self.kept.clone();
+        kept.train_place = reserved;
+        self.save(kept).await
+    }
+
+    pub(crate) fn train_answers(&self) -> &crate::plan::Asked {
+        &self.kept.train_answers
+    }
+
+    pub(crate) fn train_jobs(&self) -> &TrainJobs {
+        &self.kept.train_jobs
+    }
+
+    pub(crate) async fn sending_train(
+        &mut self,
+        gate: &TrainGate,
+        requests: &[Draft],
+        until: Time,
+    ) -> Result<()> {
+        ensure!(
+            self.train_gate() == Some(gate) && self.train().starts_with(&gate.members),
+            "train changed before its gate"
+        );
+        let mut kept = self.kept.clone();
+        for request in requests {
+            let id = request.id.as_ref().context("missing train request ID")?;
+            let build = request.body["id"]
+                .as_str()
+                .context("missing train build ID")?;
+            let platform = crate::builds::platform(&request.body);
+            ensure!(
+                gate.platforms.contains(&platform),
+                "unexpected train platform"
+            );
+            kept.train_jobs.insert(
+                id.clone(),
+                TrainJob {
+                    build: build.into(),
+                    platform,
+                    until,
+                },
+            );
+        }
+        self.save(kept).await
+    }
+
+    /// The pause arrived during the send fence. Still under the slot
+    /// lock, before any request left, restore even prior retry deadlines.
+    pub(crate) async fn unsent_train(&mut self, gate: &TrainGate, jobs: TrainJobs) -> Result<()> {
+        ensure!(self.train_gate() == Some(gate), "train changed before send");
+        let mut kept = self.kept.clone();
+        kept.train_jobs = jobs;
+        self.save(kept).await
+    }
+
+    pub(crate) async fn save_train_answers(
+        &mut self,
+        gate: &TrainGate,
+        replies: crate::plan::Asked,
+    ) -> Result<()> {
+        ensure!(
+            self.train_gate() == Some(gate),
+            "train changed during gate requests"
+        );
+        let mut kept = self.kept.clone();
+        kept.train_answers.extend(replies);
+        self.save(kept).await
+    }
+
+    pub(crate) async fn save_train(
+        &mut self,
+        train: Vec<Admission>,
+        gate: Option<TrainGate>,
+    ) -> Result<()> {
+        if self.kept.train == train && self.kept.train_gate == gate {
+            return Ok(());
+        }
+        let mut kept = self.kept.clone();
+        kept.train = train;
+        if kept.train_gate != gate {
+            kept.replace_gate(gate);
+        }
+        self.save(kept).await
     }
 
     /// Save these before their requests leave. Each replaces the earlier one of its gate,
@@ -1871,6 +2207,7 @@ impl Journal {
             by: by.into(),
             ask: ask.clone(),
             aside: None,
+            confirmed: None,
         });
         kept.fence(&ask, tail, self.revision());
         self.save_if(kept, allowed).await?;
@@ -1930,12 +2267,16 @@ impl Journal {
         );
         // Before main is read: no push of it can land after this.
         let mark = match named.outcome {
+            Some(outcome) if record.train.is_some() => Some(
+                self.fence_aside(&record, remote, named, outcome, allowed)
+                    .await?,
+            ),
             Some(_) => Some(remote.advance_mark_if(allowed).await?),
             None => None,
         };
         // An override has no entry to take out, and its head no ask to fence.
         let queued = record.over.is_none();
-        let main = match remote.on_primary(&record.staged).await {
+        let main = match record.on_primary(remote).await {
             Ok(true) => "main holds",
             Ok(false) => "main does not hold",
             Err(_) => "it is not known whether main holds",
@@ -1945,7 +2286,7 @@ impl Journal {
             "{main} the landing of that attempt. Say which is right: run it again with \
              --outcome landed or --outcome missed"
         );
-        let set_aside = json!({
+        let mut set_aside = json!({
             "attempt":record.nonce,
             "was":record.primary,
             "receiver":named.receiver,
@@ -1963,9 +2304,18 @@ impl Journal {
             Some(outcome) => outcome == Said::Missed,
             None => record.state == State::Missed,
         };
+        if record.train.is_some() {
+            set_aside["members"] = json!(record.asks().map(|a| a.pr).collect::<Vec<_>>());
+            // The outcome is for the push. The drop names one entry only
+            // (override.lander.v3). After a miss the others still wait.
+        }
+        if open && missed {
+            kept.replace_gate(None);
+        }
         if missed && !queued {
             self.end(&mut kept, &ask.request, Ended::SetAside).await?;
         }
+        let mut confirmed = None;
         match (named.outcome, mark) {
             (Some(Said::Landed), Some(mark)) => {
                 ensure!(
@@ -1978,8 +2328,15 @@ impl Journal {
                 }
                 kept.counted.add(&record.nonce, Fate::Landed, first);
                 // What is left is to state it, as after any landing.
+                if let Some(train) = &mut record.train {
+                    train.aside = Some(by.into());
+                }
                 (record.primary, record.mark) = (named.receiver.clone(), mark);
                 record.state = State::Landed;
+                if record.train.is_some() {
+                    set_aside["decision"] = json!(record.decision_digest()?);
+                    confirmed = Some(json!(record));
+                }
                 kept.attempt = Some(record);
             }
             (Some(_), _) => {
@@ -2006,6 +2363,7 @@ impl Journal {
             by: by.into(),
             ask: ask.clone(),
             aside: Some(set_aside.clone()),
+            confirmed,
         });
         self.save_if(kept, allowed).await?;
         Ok((ask, set_aside))
@@ -2243,6 +2601,7 @@ impl Journal {
                 &staged,
                 &mark,
                 proof,
+                None,
                 &current_evt,
             )
             .await?;
@@ -2256,6 +2615,7 @@ impl Journal {
             mark,
             nonce: hub::new_id(),
             review: decision.review.clone(),
+            train: None,
             unit: decision.changed()?.clone(),
             proofs: decision.proofs(),
             read: decision.read.clone(),
@@ -2274,6 +2634,7 @@ impl Journal {
                 &record.staged,
                 &record.mark,
                 proof,
+                None,
                 &current_evt,
             )
             .await?;
@@ -2357,6 +2718,7 @@ impl Journal {
         allowed: &Allowed<'_>,
     ) -> Result<()> {
         ensure!(!self.outstanding(), UNSETTLED);
+        ensure!(self.train_gate().is_none(), "a train still owns the gate");
         self.sent = Sent::No;
         let (receiver, visit) = answered;
         let primary = remote.identity().await?;
@@ -2380,6 +2742,7 @@ impl Journal {
                 outcome: Outcome::Unreadable("set aside by an override".into()),
             },
             over: Some(over),
+            train: None,
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
@@ -2426,7 +2789,11 @@ impl Journal {
         // A former holder stops here even before a successor advances the mark.
         self.require_held()?;
         self.sent = Sent::Yes(None);
-        let pushed = remote.land(&record.staged, &record.mark, next).await?;
+        let mut movement = record.staged.clone();
+        if let Some(train) = &record.train {
+            movement.main.clone_from(&train.attempt.land.base);
+        }
+        let pushed = remote.land(&movement, &record.mark, next).await?;
         if pushed.taken {
             return Ok(());
         }
@@ -2473,9 +2840,7 @@ impl Journal {
         };
         match record.state {
             State::Dispatched => {
-                let (_, landed) = remote
-                    .resume(&record.staged, &record.mark, &record.primary)
-                    .await?;
+                let landed = record.resolve(remote).await?;
                 let mut kept = self.kept.clone();
                 let outcome = match landed {
                     true => Some(Fate::Landed),
@@ -2488,6 +2853,8 @@ impl Journal {
                 if landed {
                     record.state = State::Landed;
                 } else {
+                    // A fenced miss settles the push only. Retain the passed
+                    // group and its jobs until the next look revalidates them.
                     if record.over.is_none() {
                         if kept.untold.as_ref() == Some(&record.ask.request) {
                             // The fence made the miss final, so this holds also if the save
@@ -2503,11 +2870,9 @@ impl Journal {
                 self.save(kept).await?;
             }
             State::Landed => {
-                remote.bound(&record.mark).await?;
-                ensure!(
-                    remote.on_primary(&record.staged).await?,
-                    "saved landing missing from primary"
-                );
+                record
+                    .verify_landed(remote, &self.kept, self.hub.as_ref())
+                    .await?;
                 self.refresh().await?;
             }
             State::Missed | State::Finished => return Ok(None),
@@ -2521,11 +2886,16 @@ impl Journal {
             .await?
             .context("no landed record to finish")?
             .clone();
-        state_once(self.hub.as_ref(), record.landed()?).await?;
-        self.end_fences(record.ask.pr).await?;
-        if self.owes {
+        for event in record.events()? {
+            state_once(self.hub.as_ref(), event).await?;
+        }
+        for ask in record.asks() {
+            self.end_fences(ask.pr).await?;
+            if !self.owes {
+                continue;
+            }
             // Before the save: until then a restart does all this again.
-            let (hub, repo, ask) = (self.hub.clone(), self.repo.clone(), &record.ask);
+            let (hub, repo) = (self.hub.clone(), self.repo.clone());
             let asks = self.queue().asks().iter().chain([ask]);
             let same = asks.filter(|a| a.pr == ask.pr && a.head == ask.head);
             let requests: Vec<_> = same.map(|a| a.request.clone()).collect();
@@ -2548,9 +2918,16 @@ impl Journal {
             });
             self.end(&mut kept, &record.ask.request, landed).await?;
         } else {
+            if record.train.is_some() {
+                for member in record.prefix() {
+                    kept.queue.landed(member.ask.pr, &member.ask.head, None);
+                }
+                record.archive_overlaps(self.hub.as_ref()).await?;
+            }
+            kept.replace_gate(None);
             kept.queue.settle(&record.ask, true)?;
         }
-        kept.fences.retain(|f| f.pr != record.ask.pr);
+        kept.fences.retain(|f| !record.asks().any(|a| a.pr == f.pr));
         record.state = State::Finished;
         kept.attempt = Some(record);
         self.save(kept).await

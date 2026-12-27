@@ -11,6 +11,8 @@ use std::{cmp::Reverse, fmt};
 pub enum Cause {
     /// Every place of a limit is taken.
     Full,
+    /// The repository's pull request limit holds this start.
+    RepoFull,
     /// A window is at the rules' own figure.
     Stop,
     /// The vendor's limit is reached.
@@ -20,6 +22,8 @@ pub enum Cause {
     Unread,
     SignedOut,
     Hold,
+    /// The fleet has stopped new starts.
+    Pause,
     /// The rules give no place at all: none will ever come free.
     Off,
     /// The family wrote the change, or none is left that did not.
@@ -38,14 +42,17 @@ pub enum For {
     Hold,
     Family,
     Owner,
+    /// Private journal word. On the wire this refines a hold.
+    Pause,
 }
 
 impl Cause {
     pub fn word(self) -> For {
         match self {
-            Self::Full => For::Room,
+            Self::Full | Self::RepoFull => For::Room,
             Self::Stop | Self::Spent | Self::Reserved | Self::Unread => For::Allowance,
             Self::Hold => For::Hold,
+            Self::Pause => For::Pause,
             Self::Family => For::Family,
             Self::SignedOut | Self::Off | Self::Wrong => For::Owner,
         }

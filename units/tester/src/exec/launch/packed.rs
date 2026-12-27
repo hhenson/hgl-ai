@@ -5,7 +5,7 @@ use std::{
     io,
     os::{fd::AsFd, unix::process::ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{Command, ExitCode, ExitStatus, Stdio},
 };
 
 pub const ARG: &str = "--tester-exec-packed";
@@ -16,6 +16,19 @@ pub(super) const EXIT: &str = "tester-packed-exit=";
 pub(super) const REFUSED: &str = "tester-packed-refused=";
 /// The same, where `run` names what the pack does not have. No host can start it.
 pub(super) const ABSENT: &str = "tester-packed-absent=";
+
+/// The need whose compiler neither this host nor the step has.
+pub(super) const BLOCKED: &str = "tester-packed-blocked=";
+
+/// A step's need that is missing here.
+#[derive(Debug)]
+struct Blocked(String);
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Blocked {}
 
 /// What `run` names and the pack does not have.
 #[derive(Debug)]
@@ -103,15 +116,17 @@ pub(crate) fn command(
     script: &str,
     env: &BTreeMap<String, String>,
 ) -> io::Result<Command> {
-    command_in(cwd, cwd, script, env)
+    command_in(cwd, cwd, script, env, &[])
 }
 
-/// Run `script` from `cwd`, a directory of the workspace `root`.
+/// Run `script` from `cwd`, a directory of the workspace `root`. `needs` are the compilers
+/// that the step has to have of its own: how its reason names each, and the program.
 pub(crate) fn command_in(
     root: &Path,
     cwd: &Path,
     script: &str,
     env: &BTreeMap<String, String>,
+    needs: &[(String, String)],
 ) -> io::Result<Command> {
     if env
         .keys()
@@ -125,6 +140,9 @@ pub(crate) fn command_in(
         .arg(root)
         .arg(script)
         .arg(serde_json::to_string(env)?);
+    if !needs.is_empty() {
+        cmd.arg(serde_json::to_string(needs)?);
+    }
     Ok(cmd)
 }
 
@@ -239,7 +257,42 @@ impl Boundary {
     }
 }
 
-fn execute() -> io::Result<u8> {
+fn status_code(status: ExitStatus) -> u8 {
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    code as u8
+}
+
+fn reraise_signal(status: ExitStatus) -> Option<i32> {
+    (status.signal() == Some(libc::SIGKILL)).then_some(libc::SIGKILL)
+}
+
+/// Whether a program of `commands`, which follow from `cwd`, can still find the compiler
+/// `tool`. What is not unpacked or made yet can have it.
+fn finds_later(
+    commands: &[Vec<String>],
+    boundary: &Boundary,
+    cwd: &Path,
+    tool: &str,
+    search: &std::ffi::OsStr,
+) -> bool {
+    let mut cwd = cwd.to_owned();
+    for command in commands {
+        match command[0].as_str() {
+            "tar" => return true,
+            "cd" => match boundary.resolve(&cwd.join(&command[1])) {
+                Ok(dir) => cwd = dir,
+                Err(_) => return true,
+            },
+            _ if !super::super::apple::lacks(tool, search, Some(&cwd)) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn execute() -> io::Result<ExitStatus> {
     use std::io::{Read, Write};
     // This helper only runs once cap has installed its signal handlers.
     // Wait for the owner to authorize the pack before launching any child.
@@ -267,8 +320,13 @@ fn execute() -> io::Result<u8> {
             .next()
             .ok_or_else(|| io::Error::other("missing environment"))??,
     )?;
+    let mut needs: Vec<(String, String)> = match args.next() {
+        Some(needs) => serde_json::from_str(&needs?)?,
+        None => Vec::new(),
+    };
     let mut cwd = boundary.resolve(&std::env::current_dir()?)?;
-    for command in super::super::local::packed_command(&script)? {
+    let commands = super::super::local::packed_command(&script)?;
+    for (index, command) in commands.iter().enumerate() {
         let program = match command[0].as_str() {
             "cd" => {
                 cwd = boundary.named(&cwd, &command[1])?;
@@ -289,6 +347,17 @@ fn execute() -> io::Result<u8> {
                 // Keep the name given: a program can go by its own link.
                 let program = cwd.join(path);
                 boundary.named(&cwd, path)?;
+                // A need is the step's, and nothing says which program has it: one that
+                // finds the compiler is enough.
+                let search = Path::new(env.get("PATH").map_or("", String::as_str)).as_os_str();
+                needs.retain(|(_, tool)| super::super::apple::lacks(tool, search, Some(&cwd)));
+                let rest = &commands[index + 1..];
+                let lost = needs
+                    .iter()
+                    .find(|(_, tool)| !finds_later(rest, &boundary, &cwd, tool, search));
+                if let Some((need, _)) = lost {
+                    return Err(io::Error::other(Blocked(need.clone())));
+                }
                 program
             }
         };
@@ -309,34 +378,49 @@ fn execute() -> io::Result<u8> {
             if command[0] == "tar" {
                 return Err(io::Error::other("could not unpack tests"));
             }
-            return Ok(status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
-                as u8);
+            return Ok(status);
         }
         if command[0] == "tar" {
             boundary.check_links()?;
         }
     }
-    Ok(0)
+    Ok(ExitStatus::from_raw(0))
 }
 
 pub fn run() -> ExitCode {
     match execute() {
-        Ok(code) => {
+        Ok(status) => {
+            let code = status_code(status);
             eprintln!("{EXIT}{code}");
+            // Preserve the distinction in cap's wait result: an ordinary exit
+            // 137 must stay an ordinary exit, while SIGKILL stays SIGKILL.
+            if let Some(sig) = reraise_signal(status) {
+                // SAFETY: raise targets only this launcher, after its writes completed.
+                unsafe { libc::raise(sig) };
+            }
             ExitCode::from(code)
         }
         Err(e) => {
-            let absent = e.get_ref().is_some_and(|e| e.is::<Absent>());
-            eprintln!(
-                "{}{}",
-                if absent { ABSENT } else { REFUSED },
-                crate::redact::single_line(&e.to_string(), 240)
-            );
+            let mark = match e.get_ref() {
+                Some(e) if e.is::<Absent>() => ABSENT,
+                Some(e) if e.is::<Blocked>() => BLOCKED,
+                _ => REFUSED,
+            };
+            eprintln!("{mark}{}", crate::redact::single_line(&e.to_string(), 240));
             ExitCode::from(125)
         }
     }
+}
+
+#[test]
+fn normal_exit_137_is_not_re_raised_as_sigkill() {
+    let got = |raw| {
+        let status = ExitStatus::from_raw(raw);
+        (status_code(status), reraise_signal(status))
+    };
+    assert_eq!(got(137 << 8), (137, None));
+    assert_eq!(got(libc::SIGKILL), (137, Some(libc::SIGKILL)));
+    assert_eq!(got(libc::SIGTERM), (143, None));
 }
 
 crate::integration_items!("src_exec_launch_packed.rs");

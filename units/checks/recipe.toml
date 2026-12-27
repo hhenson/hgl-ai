@@ -1,5 +1,5 @@
-# How the checks unit is built (file.builder.recipe.v1). It is a command that runs before
-# any compile and builds no unit: its own build is the unit's. No platform is left out.
+# How the checks unit is built (file.builder.recipe.v1). Proof builds also run
+# the built program's four file checks over the checkout. No platform is left out.
 repo = "hgl-ai"
 unit = "checks"
 
@@ -20,6 +20,6 @@ time = "30m"
 name = "compile"
 run = "sh pack.sh"
 parser = "cargo"
-needs = ["tool:cargo", "tool:jq", "step:clippy"]
+needs = ["tool:cargo", "tool:git", "tool:jq", "step:clippy"]
 memcap_gb = 8
 time = "30m"

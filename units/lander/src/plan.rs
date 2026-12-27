@@ -2,7 +2,7 @@
 //! answer them. A request's ids follow from the ask, both commits and the
 //! work it replaces, so a restart asks the same request again.
 use crate::{
-    builds::{Change, Want, is_service, platform as stated},
+    builds::{Change, DispatchPass, Want, is_service, platform as stated},
     evidence::{Target, earlier},
     journal::{Work, current_visit},
     landing::Staged,
@@ -16,6 +16,9 @@ use hgl_ai_kit::{Draft, Hub, HubError, Message, Time};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod failure;
+pub(crate) use failure::TrainFailure;
 
 /// The reserved unit whose directory is the root (contracts/README.md).
 pub const REPOSITORY: &str = "repository";
@@ -62,7 +65,10 @@ pub fn out_of_date(repo: &str, unit: &str) -> anyhow::Error {
 /// The release test recipe of a target, as a Git object name. A change of the
 /// kit or the contracts is tested by the plan of `main`, never by its own.
 pub fn tests_file(repo: &str, unit: &str, staged: &Staged) -> String {
-    let (main, merge) = (&staged.main, &staged.merge);
+    tests_file_at(repo, unit, &staged.main, &staged.merge)
+}
+
+pub fn tests_file_at(repo: &str, unit: &str, main: &str, merge: &str) -> String {
     match unit {
         REPOSITORY => format!("{merge}:tests.toml"),
         KIT | CONTRACTS => format!("{main}:units/builder/plans/{repo}/{unit}/tests.toml"),
@@ -193,7 +199,7 @@ pub const LATE: &str = "late: received after its until";
 /// The builder's answer to a gate request. The hub keeps it for the request's
 /// id, so a request that was not taken is sent again under another, from `again`
 /// on: whatever wakes the lander before that, a short fault can still last.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Told {
     Accepted,
     /// It was too late for the builder, which never saw it.
@@ -349,7 +355,7 @@ impl Gate<'_> {
         &self,
         hub: &dyn Hub,
         platform: &str,
-    ) -> Result<Result<Work, BTreeMap<String, String>>> {
+    ) -> Result<Result<(Work, DispatchPass), BTreeMap<String, String>>> {
         let mut refused = BTreeMap::new();
         for verdict in self.events("tester", "evt.tester.verdict").rev() {
             let Some(built) = self
@@ -392,15 +398,18 @@ impl Gate<'_> {
                 change: self.change,
             };
             match want.verdict_state(hub, built, verdict).await {
-                Ok(_) => {
-                    return Ok(Ok(Work {
-                        build: built.place.seq,
-                        verdict: verdict.place.seq,
-                        build_recipe,
-                        test_recipe: self.test_recipe,
-                        packed,
-                        base,
-                    }));
+                Ok(pass) => {
+                    return Ok(Ok((
+                        Work {
+                            build: built.place.seq,
+                            verdict: verdict.place.seq,
+                            build_recipe,
+                            test_recipe: self.test_recipe,
+                            packed,
+                            base,
+                        },
+                        pass,
+                    )));
                 }
                 // Unread is not refuted: the next look reads it again.
                 Err(e) if e.is::<HubError>() => {
@@ -438,7 +447,7 @@ impl Gate<'_> {
     /// that was last asked for. `None`: nothing does yet, and nothing is asked for.
     pub async fn decided(&self, hub: &dyn Hub, platform: &str) -> Result<Option<Work>> {
         let refusals = match self.pass(hub, platform).await? {
-            Ok(work) => return Ok(Some(work)),
+            Ok((work, _)) => return Ok(Some(work)),
             Err(refusals) => refusals,
         };
         let asked = |past: &Past<'_>| {
@@ -461,10 +470,31 @@ impl Gate<'_> {
 
     /// `Err` ends the ask: the gate failed, or was not run.
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
-        let refusals = match self.pass(hub, platform).await? {
-            Ok(work) => return Ok(State::Pass(work)),
-            Err(refusals) => refusals,
-        };
+        match self.pass(hub, platform).await? {
+            Ok((work, _)) => Ok(State::Pass(work)),
+            Err(refusals) => self.pending(hub, platform, refusals).await,
+        }
+    }
+
+    /// A train keeps the revisions of every producer behind the pass.
+    pub(crate) async fn train_state(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+    ) -> Result<Result<DispatchPass, State>> {
+        ensure!(self.past.is_none(), "a train needs its own gate");
+        match self.pass(hub, platform).await? {
+            Ok((_, pass)) => Ok(Ok(pass)),
+            Err(refusals) => Ok(Err(self.pending(hub, platform, refusals).await?)),
+        }
+    }
+
+    async fn pending(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+        refusals: BTreeMap<String, String>,
+    ) -> Result<State> {
         // Asked for on an earlier main, it stays there for as long as that counts.
         let on = |past: &Past<'_>| {
             let main = past.asked_on(&self.ask.request, self.unit, platform)?;
@@ -544,17 +574,42 @@ impl Gate<'_> {
                     None => no_more_retries = true,
                 }
             }
+            // A damaged negative answer cannot authorize another train
+            // build. IdTaken can, even if the foreign build has events.
+            let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
+            let owned = if self.change.is_some_and(Change::is_train)
+                && matches!(sent, Some((_, Told::Late { .. } | Told::Refused { .. })))
+            {
+                let original = request.id.as_deref().context("missing train request")?;
+                hub.doc_get(&format!("{BUILD}.{id}")).await?.map(|doc| {
+                    doc.value["id"] == id
+                        && owns_gate(
+                            &doc.value,
+                            &self.ask.repo,
+                            &self.ask.head,
+                            main,
+                            platform,
+                            &id,
+                            original,
+                        )
+                })
+            } else {
+                None
+            };
+            let matches = |b: &&Value| owned != Some(false) && b["id"] == id;
             if let Some(b) = self
                 .statements("builder", "evt.builder.not_run")
-                .find(|b| b["id"] == id)
+                .find(matches)
             {
                 return Err(not_run("build", platform, b));
             }
             let Some(b) = self
                 .statements("builder", "evt.builder.built")
-                .find(|b| b["id"] == id)
+                .find(matches)
             else {
-                let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
+                if owned == Some(true) {
+                    return Ok(State::Building(id));
+                }
                 match sent.map(|(_, told)| told) {
                     // The builder records a build before it replies.
                     None if recorded(hub, &id).await? => {
@@ -586,11 +641,14 @@ impl Gate<'_> {
                 tree.is_none_or(|tree| b["base_sha"] == *main && b["tree"] == *tree),
                 "the build {id} states another main or tree"
             );
-            if any_replaced(&records(hub, BUILD, &id).await?) {
+            if build_replaced(hub, &id).await? {
                 after = id;
                 continue;
             }
             if b["status"] != "pass" {
+                if self.change.is_some_and(Change::is_train) {
+                    return Err(self.failure(hub, platform, &request, b, None).await?.into());
+                }
                 return Err(failed("build", platform, &id));
             }
             if let Some(v) = self
@@ -604,6 +662,12 @@ impl Gate<'_> {
                     continue;
                 }
                 if v["word"] != "pass" {
+                    if self.change.is_some_and(Change::is_train) {
+                        return Err(self
+                            .failure(hub, platform, &request, b, Some(v))
+                            .await?
+                            .into());
+                    }
                     return Err(failed("tests", platform, run));
                 }
                 let why = refusals.get(&id).map_or("no reason known", String::as_str);
@@ -622,6 +686,30 @@ impl Gate<'_> {
 
 const BUILD: &str = "doc.builder.build";
 const RUN: &str = "doc.tester.run";
+
+/// Automatic retries retain the original request and get a new build ID.
+pub(crate) fn owns_gate(
+    build: &Value,
+    repo: &str,
+    head: &str,
+    base: &str,
+    platform: &str,
+    original: &str,
+    request: &str,
+) -> bool {
+    let asked = &build["asked"]["request"];
+    let body = &asked["body"];
+    asked["env"]["id"] == request
+        && asked["env"]["sender"] == "lander"
+        && asked["env"]["kind"] == "req.builder.run"
+        && body["repo"] == repo
+        && body["head"] == head
+        && body["base"] == base
+        && body["purpose"] == "gate"
+        && body["unit"] == REPOSITORY
+        && body["id"] == original
+        && stated(body) == platform
+}
 
 fn request_digest(
     ask: &LandAsk,
@@ -657,7 +745,11 @@ fn build_id_of(ask: &LandAsk, digest: &str) -> String {
 /// Stable prefix in `req.builder.run`'s envelope `id` binding every attempt and retry of
 /// `(ask.request, visit_after)` without changing `env.about`.
 pub(crate) fn ask_tag(ask: &LandAsk, visit_after: u64) -> String {
-    let key = format!("{}\0{visit_after}", ask.request);
+    request_tag(&ask.request, visit_after)
+}
+
+pub(crate) fn request_tag(request: &str, visit_after: u64) -> String {
+    let key = format!("{request}\0{visit_after}");
     format!("{:x}", Sha256::digest(key))[..16].to_owned()
 }
 
@@ -911,16 +1003,20 @@ fn any_replaced(records: &[Value]) -> bool {
     records.iter().any(|r| !r["replaced"].is_null())
 }
 
+pub(crate) async fn build_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
+    Ok(any_replaced(&records(hub, BUILD, id).await?))
+}
+
 /// As the judge follows it (builds.rs `verdict_state`): reused tests also
 /// rest on the build that they ran on.
-async fn run_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
+pub(crate) async fn run_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
     let runs = records(hub, RUN, id).await?;
     if any_replaced(&runs) {
         return Ok(true);
     }
     for run in &runs {
         let build = run["build"].as_str().context("a run names no build")?;
-        if any_replaced(&records(hub, BUILD, build).await?) {
+        if build_replaced(hub, build).await? {
             return Ok(true);
         }
     }

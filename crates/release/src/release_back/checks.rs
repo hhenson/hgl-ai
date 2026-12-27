@@ -40,7 +40,7 @@ fn same_workflow(configured: &str, path: &str) -> bool {
 
 /// Judge `checks` against the `runs` seen at `release_commit` (FORGE-9).
 ///
-/// `since_push` is the time since the candidate branch was first seen at `R`.
+/// `since_push` is the time since the candidate push began.
 pub fn judge(
     checks: &[ReleaseCheck],
     runs: &[WorkflowRun],

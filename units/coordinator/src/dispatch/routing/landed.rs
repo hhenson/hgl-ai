@@ -221,6 +221,36 @@ async fn opened_before(hub: &dyn Hub, line: &Line, end: u64) -> Result<Option<u6
     Ok(None)
 }
 
+/// An issue opening alone does not prove a boundary: its PR can stay open
+/// throughout. Require the coordinator's recorded end after the older work.
+async fn ended_between(
+    hub: &dyn Hub,
+    line: &Line,
+    owner: &Task,
+    after: u64,
+    before: u64,
+    reads: usize,
+) -> Result<bool> {
+    let mut rows = line.of("evt.coordinator.decision");
+    rows.retain(|(_, at)| after < *at && *at < before);
+    let Some(events) = kept(hub, &rows, reads).await? else {
+        return Ok(false);
+    };
+    Ok(events.iter().any(|m| {
+        m.env.sender == "coordinator"
+            && m.env.v == 2
+            && m.env.about.as_ref().is_some_and(|a| {
+                a.repo.as_deref() == Some(owner.repo.as_str()) && a.issue == Some(owner.issue)
+            })
+            && m.body["rule"] == "task-end"
+            && m.body["state"] == "applied"
+            && matches!(m.body["action"].as_str(), Some("closed" | "landed"))
+            && m.body["trigger"]
+                .as_u64()
+                .is_some_and(|at| at == 0 || after < at && at < before)
+    }))
+}
+
 /// Where the pull request landed, by the timeline of its task.
 enum Landing {
     At(u64),
@@ -360,7 +390,10 @@ async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules, reads: usize) -> Result<
     {
         // The turns of an earlier life wrote another change.
         let (early, late) = turns.split_at(turns.partition_point(|m| m.place.seq < began));
-        if !early.is_empty() && !joined(early, late) {
+        if let Some(last) = early.last()
+            && !joined(early, late)
+            && ended_between(hub, &line, &owner, last.place.seq, began, reads).await?
+        {
             found = chain(late, &owner, head, rules).or(found);
         }
     }
@@ -1030,7 +1063,11 @@ impl Handling<'_> {
                             Ok(())
                         }
                         Some(false) => {
-                            if let Some(old) = &mut j.row.routing.review {
+                            // A published decision includes the rules revision.
+                            if let Some(old) = &mut j.row.routing.review
+                                && old.revision != plan.revision
+                                && hub.fetch(&old.id).await?.is_none()
+                            {
                                 old.revision = plan.revision;
                             }
                             *rev = j.save(hub, Some(*rev)).await?;

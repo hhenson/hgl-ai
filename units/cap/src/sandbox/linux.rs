@@ -379,7 +379,7 @@ impl Rules {
         let served = match &self.served {
             Some(served) => {
                 let (ours, its) = UnixStream::pair()?;
-                Some((above_shell(&its.into())?, ours, served.clone()))
+                Some((step_fd(&its.into())?, ours, served.clone()))
             }
             None => None,
         };
@@ -387,8 +387,8 @@ impl Rules {
         let rewrite_host_flag = self.host_snapshot.as_ref().is_some_and(|s| s.rewrite_flag);
         Ok(Step {
             program: std::env::current_exe()?,
-            ruleset: above_shell(&self.fd)?,
-            refused: above_shell(&write)?,
+            ruleset: step_fd(&self.fd)?,
+            refused: step_fd(&write)?,
             refusal: Refusal {
                 pipe: read.into(),
                 calls: Arc::default(),
@@ -403,8 +403,8 @@ impl Rules {
     }
 }
 
-// The scope's shell uses descriptors 3 and 9. Keep clear of any it could pick.
-fn above_shell(fd: &OwnedFd) -> io::Result<OwnedFd> {
+// Keep the step's inherited descriptors clear of low numbers used during launch.
+fn step_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
     // SAFETY: duplicates a live descriptor.
     let new = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
     if new < 0 {

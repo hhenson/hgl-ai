@@ -1,0 +1,22 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "hosts": [],
+    "notes": [
+      {
+        "note": "lines",
+        "seat": {
+          "kind": "control",
+          "name": "designer"
+        },
+        "revision": null,
+        "kind": "distil",
+        "waits": "tick",
+        "text": "Waiting for the next tick of the distil schedule."
+      }
+    ]
+  }
+}

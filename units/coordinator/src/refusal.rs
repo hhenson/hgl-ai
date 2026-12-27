@@ -1,12 +1,13 @@
 //! The lander's typed refusals. Only a failed gate or a merge conflict at
 //! this head is the author's to correct. Never read authority from the line.
 use crate::{
-    lander::{Answer, What},
+    evt::{At, Origin},
+    lander::{ANSWERS, Answer, What},
     redact::single_line,
     review::Visit,
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Message, hub};
+use hgl_ai_kit::{Hub, Message, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,9 @@ pub(crate) struct Refusal {
     pub issue: Option<u64>,
     pub head: String,
     pub seq: u64,
+    /// The EVT that `seq` is of, once dispatch has read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     /// The `req.lander.land` this answers.
     pub request: String,
     pub failure: String,
@@ -83,6 +87,7 @@ impl Refusal {
                 .filter(|h| crate::events::commit(h))
                 .context("bad head")?,
             seq: m.place.seq,
+            origin: None,
             request: text("request"),
             failure: text("failure"),
             kind: text("kind"),
@@ -102,6 +107,7 @@ impl Refusal {
             issue: Some(task.issue),
             head: now.head.clone(),
             seq,
+            origin: None,
             request: String::new(),
             failure: "blocked".into(),
             kind: "CONFLICT".into(),
@@ -109,6 +115,13 @@ impl Refusal {
             main: Some(main.into()),
             line: "The forge says that this head no longer merges with main.".into(),
             ids: BTreeSet::new(),
+        }
+    }
+
+    pub fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
         }
     }
 
@@ -205,6 +218,19 @@ impl Refusals {
         }
     }
 
+    /// Find the EVT of each status that an earlier version saved without it.
+    pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        for a in self.heard.values_mut().filter(|a| a.origin.is_none()) {
+            let same = |m: &Message| {
+                let there = crate::lander::read(m).ok().flatten();
+                there.is_some_and(|there| there == *a)
+            };
+            let found = Origin::of_place(hub, &ANSWERS, a.seq, same).await?;
+            a.origin = Some(found);
+        }
+        Ok(())
+    }
+
     /// Take over what came before the PR's task was proved.
     pub fn absorb(&mut self, staged: Self, issue: u64) {
         for (request, at) in &staged.asked {
@@ -232,7 +258,8 @@ impl Refusals {
             self.heard
                 .retain(|_, h| h.head.as_ref() == Some(&now.head) || h.seq > now.after);
         }
-        let newer = self.heard.get(request).is_none_or(|h| a.seq > h.seq);
+        let known = self.heard.get(request);
+        let newer = known.is_none_or(|h| a.at().newer(&h.at()));
         if newer {
             self.heard.insert(request.clone(), a.clone());
         }

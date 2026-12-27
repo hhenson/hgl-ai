@@ -149,13 +149,15 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-/// `reads` is a directory beside the checkout that the run may read.
+/// `reads` is a directory beside the checkout that the run may read, and `record` the file
+/// for the slice of the run.
 fn cap(
     env: &Env,
     j: &Job,
     (cwd, reads): (&Path, Option<&Path>),
     session: &Path,
     binding: &Path,
+    record: Option<&Path>,
 ) -> Result<Command> {
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
@@ -172,6 +174,9 @@ fn cap(
         "--profile",
         profile,
     ]);
+    if let Some(file) = record {
+        cmd.arg("--slice-record").arg(file);
+    }
     if j.edits() {
         cmd.arg("--writable").arg(cwd);
     }
@@ -590,12 +595,17 @@ pub async fn launch(
         );
     }
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    #[cfg(target_os = "linux")]
+    let record = Some(idle.slice_record()?);
+    #[cfg(not(target_os = "linux"))]
+    let record: Option<PathBuf> = None;
     let mut cmd = cap(
         env,
         j,
         (cwd.as_path(), output.as_deref()),
         &session,
         binding.path(),
+        record.as_deref(),
     )?;
     let endpoint = Endpoint::bind().await?;
     cmd.env("HGL_AI_SEAT", j.serves())

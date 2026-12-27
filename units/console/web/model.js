@@ -2,6 +2,7 @@
 // here: a row is put in a group by its state, sorted by its own fields, and put in words.
 
 const TASK = "doc.state.task.";
+const USUAL = "doc.state.usual.";
 const RULES = "doc.rules.rules";
 const THREAD = "doc.state.thread.";
 const BUILD = "doc.builder.build.";
@@ -187,7 +188,7 @@ function group(t, now, landedHours, asked) {
   }
   if (t.closed_at) return null;
   // A dispatch pause and a full pool both leave the task in queue order.
-  if (state && state !== "QUEUED" && reason !== "room" && reason !== "paused") return "active";
+  if (activeTask(state, reason)) return "active";
   if (state === "WAITING") return "queue";
   return t.queue ? "queue" : "unready";
 }
@@ -241,8 +242,27 @@ function act(state, asked) {
   return state.detail ? "Read why it stopped and decide" : "Look why it stopped";
 }
 
+/** Whether an open task is in work or waiting outside the dispatch queue. */
+function activeTask(state, reason) {
+  return Boolean(state && state !== "DONE" && state !== "QUEUED" && reason !== "room" && reason !== "paused");
+}
+
+/**
+ * The usual duration in whole seconds for an active task's current step from
+ * `doc.state.usual.<repo>`, preferring its unit's row over the repository-wide row.
+ */
+function usualFor(docs, t, unit) {
+  const rows = docs[USUAL + token(t.repo)]?.rows;
+  if (!rows?.length) return null;
+  const state = t.state;
+  const same = (r) => r.state === state.name && (r.for ?? null) === (state.for ?? null);
+  const matched = (unit ? rows.find((r) => same(r) && r.unit === unit) : null)
+    ?? rows.find((r) => same(r) && !r.unit);
+  return typeof matched?.usual_s === "number" && matched.usual_s >= 0 ? matched.usual_s : null;
+}
+
 /** `title` is the issue's, from the task's thread. `asked`: a question about it is open. */
-export function row(key, t, status, title = "", asked = false, locale = []) {
+export function row(key, t, status, title = "", asked = false, locale = [], docs = null, now = null) {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
   const state = stateOf(t, asked);
@@ -251,6 +271,11 @@ export function row(key, t, status, title = "", asked = false, locale = []) {
   const landed = t.landed && stateName === "DONE";
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
+  const usualSec = docs && !t.closed_at && activeTask(stateName, state?.for) ? usualFor(docs, t, area) : null;
+  const usualMs = usualSec === null ? null : usualSec * 1000;
+  // Eligibility can change without a change of state.
+  const since = stateName === "QUEUED" ? null : state?.since ?? null;
+  const started = time(since);
   return {
     key,
     name,
@@ -269,8 +294,10 @@ export function row(key, t, status, title = "", asked = false, locale = []) {
     blocked,
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
-    // Eligibility can change without a change of state.
-    since: stateName === "QUEUED" ? null : state?.since ?? null,
+    since,
+    usual: usualMs === null ? "" : length(usualMs),
+    usualMs,
+    late: Boolean(usualMs !== null && started !== null && now !== null && now - started > usualMs),
     workers: workers(t, locale),
     cost: figure(t.cost, locale),
     round: t.round || null,
@@ -293,7 +320,7 @@ export function tasks(docs, status, now, locale = []) {
     const id = group(t, now, status.landed_hours, asked.has(key));
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale));
+    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now));
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -348,9 +375,9 @@ export function days(rows, now, locale = []) {
   }));
 }
 
-export const task = (docs, key, status, locale = []) => {
+export const task = (docs, key, status, locale = [], now = null) => {
   const t = docs[TASK + key];
-  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale) : null;
+  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale, docs, now) : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
@@ -1466,15 +1493,27 @@ function store(load, silent) {
  * refuses the record that would tell of it.
  */
 export function machines(docs, now) {
-  return under(docs, LOAD).map(([, load]) => {
+  const hosts = new Map(under(docs, LOAD).map(([, load]) => [load.host, load]));
+  const resources = new Map();
+  for (const unit of ["builder", "tester"]) {
+    for (const [, row] of under(docs, `doc.${unit}.resources.`)) {
+      const { host, used, waiting } = row;
+      const { slots, step_jobs: jobs } = row.in_force?.figures ?? {};
+      if (!hosts.has(host)) hosts.set(host, { host, history: [] });
+      if (!resources.has(host)) resources.set(host, []);
+      resources.get(host).push({ unit, slots, used, waiting, jobs });
+    }
+  }
+  return Array.from(hosts.values(), (load) => {
     const n = load.now ?? {};
-    const silent = now - time(load.at) > 3000 * load.every_s;
+    const silent = !load.at || now - time(load.at) > 3000 * load.every_s;
     const part = (used, all) => (used === undefined || !all ? null : { share: Math.min(100, (100 * used) / all), says: bytes(used, all) });
     const volumes = n.volumes?.length ? n.volumes
       : [{ name: "Disk", used_bytes: n.disk_used_bytes, total_bytes: n.disk_total_bytes, busy_pct: n.disk_busy_pct, bytes_per_s: n.disk_bytes_per_s }];
     const loads = [n.load_1, n.load_5, n.load_15];
     return {
       host: load.host,
+      resources: resources.get(load.host) ?? [],
       at: load.at,
       silent,
       cpu: silent || n.cpu_pct === undefined ? null : { share: n.cpu_pct, says: n.cores ? `of ${n.cores} cores` : "" },
@@ -1488,7 +1527,7 @@ export function machines(docs, now) {
         rate: v.bytes_per_s === undefined ? "" : `${bytes(v.bytes_per_s)}/s`,
       })),
       store: store(load, silent),
-      loads: silent || loads.includes(undefined) ? "" : loads.map((x) => x.toFixed(1)).join(", "),
+      loads: silent || n.load_1 === undefined ? "" : loads.map((x) => x?.toFixed(1) ?? "–").join(", "),
       past: lines(load).map((line) => {
         const all = pieces(load, line);
         const points = all.flat();

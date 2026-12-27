@@ -1,7 +1,8 @@
 #!/bin/sh
 # The gate of a v3 change (hgl-ai#2382; hgl-ai#2379, section 3) until v3's own
 # builder and tester gate it. The `v3` and `v3-hub` steps of recipes/hgl-ai.toml
-# run it, for pull requests only: format, clippy and the unit tier. The nightly and the
+# run it, for pull requests only: format, clippy, an all-feature compile check for
+# units, and the unit tier. The nightly and the
 # release run the integration tier, by the steps `v3-integration`, `v3-hub-integration`
 # and `v3-landing-integration` (hgl-ai#3362). units/README.md states the rules it holds.
 #
@@ -505,6 +506,8 @@ silent_tests() {
 tests() {
   if [ "$1" = kit ]; then
     run "$1" cargo clippy --all-targets --all-features --locked -- -D warnings
+  else
+    run "$1" cargo check --all-targets --all-features --locked
   fi
   run_tests "$1" cargo test --locked
 }

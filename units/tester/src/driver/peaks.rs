@@ -203,14 +203,14 @@ mod tests {
         assert_eq!(grant(&few), (16, 1024 + 256 + 16 * 1024));
         // Without an estimate the peak is all there is to go by.
         let plain = step("unit", "");
-        assert_eq!(grant(&plain), (2, 1024 + 256));
+        assert_eq!(grant(&plain), (8, 1024 + 256));
     }
 
-    /// Its share of the cores is fixed, and what it reserves is not more than the pool.
+    /// What it reserves is not more than the pool.
     #[test]
     fn a_measured_step_of_a_session_reserves_for_the_jobs_it_gets() {
         let mut host = Host::new(24 * GIB, 32, false);
-        host.session(8);
+        host.session();
         let unit = step("unit", "jobs=8\nmemcap_gb=20\nmemory_per_job_mib=2048");
         let client = host.build().client(|| {});
         let mut row = StepSummary::new("unit", StepStatus::Pass);
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn a_measured_step_of_a_session_leaves_the_rest_of_the_pool_to_others() {
         let mut host = Host::new(48 * GIB, 32, false);
-        host.session(8);
+        host.session();
         let unit = step("unit", "");
         let row = |peak| {
             let mut row = StepSummary::new("unit", StepStatus::Pass);
