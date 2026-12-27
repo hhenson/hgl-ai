@@ -171,7 +171,7 @@ of another way, line 8 names none. `drop` stands for
 | The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
 | EVT was made again | the health check `evidence` | it starts again by itself |
 | `doc.lander.dispatch` cannot be read | the health check `landing`, with the part, the revision and the whole command. Nothing is written, so the revision stays | [`queue-renew`](#a-saved-queue-that-cannot-be-read) |
-| `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand` or `doc.lander.skipped` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
+| `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand`, `doc.lander.skipped` or `doc.lander.trains` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
 | `doc.lander.newest`, `place` or `fence` cannot be read, or `spent` or `dropped` while the dispatch document still has the same row | the health check `documents`, once the lander has met it | none needed: it is [rebuilt](#a-saved-document-that-cannot-be-read) |
 | `doc.lander.spent` cannot be read, and its row has left the dispatch document | only the refusal of the same ask when it is sent again: it names the document and says to ask again. No health check names it | it is not rebuilt, and holds up nothing else. See `hgl-ai land pending` for what is still open, and ask for that under a new ID |
 | `doc.lander.dropped` cannot be read, and its row has left the dispatch document | the override that it is of has no answer when it is sent again, as its drop was done. The health check `landing` names the document. A `queue-renew` goes on and names it in `set_aside`. Where only the answer of a `set-aside` does not read, its ask still counts as dropped, and the record says so. Else it is taken for no drop. A `set-aside` as missed that still reads in it counts. Each row of the dispatch document becomes this document, a damaged one as it is. One that is there for the same ask and lacks what the `set-aside` answered gets that from the row. A row that says something else is kept [beside it](#a-saved-document-that-cannot-be-read), and counts in the same way | it is not rebuilt, and holds up nothing else. See `hgl-ai land pending` for what is still open |
@@ -510,6 +510,8 @@ such copy.
 | `doc.lander.spent` and `dropped` | from the dispatch document, when a save moves the same row there. Once the row has left, there is nothing to rebuild it from: it stays, and only a repeat under the same ID has no use of it: an ask is refused, and an override waits |
 | `doc.lander.place` | from the dispatch document in the same way. An ask from the same place that meets it first deletes it |
 | `doc.lander.newest.<repo>.<pr>` | from the dispatch document in the same way. An ask for that pull request that meets it first deletes it: the forge's head still decides what lands |
+| `doc.lander.trains` | from the dispatch documents: each with `train_place`, or with a gate in `train_gate` or `train_sent`, has its place. One that cannot be read and names none of these may hide a place: the health check `landing` names it, and no train is admitted or gives up its place until it reads again. Individual landings go on |
+| `doc.lander.dispatch.<repo>` of a followed repository, where only a part of its train reads | the train alone, from `train_gate`, `train_jobs` and `train_sent`, so that it drains and gives up its place. A `train_place` that cannot be read counts as set. Copies that contradict each other and any other damage stay as they are. On a served repository `queue-renew` does this |
 | `doc.lander.fence.<repo>.<pr>.<task>.<head>` | from the dispatch document in the same way. An ask of the coordinator that meets it first is refused, and the head counts as dropped at that time. A landing, also one that `queue-renew` states, ends it |
 
 The evidence head:
@@ -634,6 +636,8 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   `units/checks/` and not a unit that this one reads: `install` reads `rules`, `release`, `deploy`
   and `seat-agy`, and `tester` reads `builder` (`reads` in `src/past.rs`; a new read of another
   unit needs its row there).
+  A gate of `units/checks` itself runs the changed checks over the whole tree, so each path is
+  an input of it (#6035): it counts on a later `main` only if no path differs.
   Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
   can be one, so the gate no longer counts.
   So can `units/builder/plans/<repo>/<unit>/`, the plan that the builder holds a first unit to.
@@ -683,6 +687,128 @@ chosen gate (not in a `repository`-only repository, which has no separate units)
 - One whose gate has already begun on the current `main` (work running or a proof passed) may
   finish, retry untaken platforms, and land even after `wide.hours` ends or `wide.at_once`
   falls. `override merge` is unaffected.
+
+### Shared trains (#6010)
+
+Off by default. Only a repository with the sole gate target `repository`
+can opt in. Roll Forge's v2 receiver, Tree on every builder, Rules,
+Coordinator and all Lander recovery readers before enabling the writer.
+Keep the newer readers through rollback. Before setting or reverting
+`train_main`, follow [the Rules procedure](../rules/README.md#switch-the-train-review-base).
+
+1. Set `[lander.figures] batch = 0`. Verify the settings health check.
+   Drain earlier individual gates and their tests, retry work, pending
+   sends, unsettled pushes and publication. Stop any hand train. Saved
+   `gates` rows record history. On selection the lander waits for running
+   builds and release tests, even after a change of main.
+2. Set `train_repositories = ["demo"]` in `[lander]` for the served project
+   and `trains = 4`, then `batch = 16` in `[lander.figures]`. Use the same
+   settings for every holder. One train per selected repository owns a
+   place through publication. The private hub document `doc.lander.trains`
+   reserves places by revision before gate admission. Lease expiry frees
+   none. The journal sets `train_place` before reserving and clears it
+   after release. This fences a delayed admission on takeover, even
+   when switching to `followed`. A damaged roster is
+   [rebuilt](#a-saved-document-that-cannot-be-read) at the next admission
+   or release. That can bring back a place given up at that very moment:
+   the next admission that finds no place free drops each one whose
+   journal reads and marks none. Individual repositories without a
+   reservation skip it. Line 5
+   reports a wait for capacity. Individual gates elsewhere are outside
+   this count. Neither `gates_ahead` nor wide hours schedule trains.
+3. For a graceful stop, set `trains = 0` and let admitted trains finish.
+   For handoff, set `batch = 0`. The next look settles prior pushes,
+   waits for issued work and releases the gate without starting another
+   train push. Selected repositories keep unlanded asks queued even
+   with a passing individual gate. Wait for no saved attempt in
+   progress, no `train_gate` or running work and no place in the roster.
+   Keep the pause through the hand merges and their Forge reports.
+   Remove the project from the list before restoring `batch = 1` for
+   individual gates. These figures apply across repositories.
+
+Multi-unit gates, local quick checks and a train override accepting an
+external pass or waiver remain separate work. Never substitute individual
+`override merge` pushes for one verified train.
+
+The dispatch journal records
+the first parent, visit and overlapping PRs for each member in `train`.
+Each look judges them again, then tries new asks in queue order.
+Each member must lack only the gate on its proposed first parent. Line 9
+shows that parent, the member's place and the tip. The status's `main` stays
+at published main. A conflict waits beside the train and line 6 names the
+first member whose merge conflicts. A restart rebuilds the same commits
+from the same base and heads.
+
+Above a predecessor, a stage can select `train_main` (#6020). With
+`stacked`, only an exact receipt on published main qualifies. Otherwise
+each stage keeps its own base check. A prefix wait appears on line 9
+while line 2 reports the standalone review.
+
+For a single repository target the gate keeps the tip under
+`refs/landing/ahead/`. It checks that the comparison from published main
+covers every member path, then asks once per platform. Members that need
+different triggers (pull request or nightly) use separate gates. A change
+to `recipe.toml` or `tests.toml` lands alone. Later arrivals wait in the
+next train. The journal saves each request before sending and the reply
+separately. A second copy of the gate and job IDs (`train_sent`) protects
+the tip ref during queue repair. A main move waits for the old builds and
+release tests, including automatic retries. A withdrawal can stop that
+work. A fenced miss keeps the same group for revalidation.
+
+Wait for every failed sibling's evidence before attributing a failure.
+A step naming one member's unit or crate, or a complete set of failures
+naming only its changed files, returns that ask with the build or test ID.
+A non-run ends the routing ask with `build_not_run` and the available IDs.
+A conflict on main ends the ask. A conflict only with a predecessor waits.
+
+Shared or unknown ownership starts a search. The journal pins the group,
+the passing and failing prefix lengths and the work revisions behind both.
+The gate tests a prefix halfway between those bounds against published
+main. A probe never lands. Once the bounds differ by one, the lander
+returns that member and gates the survivors together. A changed base,
+visit, membership or bound invalidates the search.
+
+The integration-only preview can stop with the pass pinned.
+Dispatch refreshes every
+member's risk and records one decision under the lease. It judges each
+member again and checks the revisions behind the shared build and tests.
+For two or more members, one v2 mark binds the earliest bound per hub
+subject and each member's Forge answer. A single push advances the mark
+and moves main from the published base to the tip. One member uses v1.
+
+Recovery reads both mark versions. A saved train uses the final PR as
+its active queue entry and pins the earlier asks with their reviews.
+Until publication finishes, the dispatch must match the pinned gate.
+If either half is lost, queue renewal checks the whole mark in Git.
+After a lost reply the lander checks the primary, fences late pushes and
+compares the accepted mark and the entire merge chain with the decision.
+An incomplete chain stays pending. Publication resumes in member order
+with each merge's original event ID and the common tip as `resulting_main`.
+For `set-aside` the outcome covers the push. After a miss only the named
+entry leaves the queue. Before moving the fence, check any inherited
+acceptance or prior confirmation. A landed drop keeps a private copy of
+the decision beside its digest. Renewal checks it against the fence,
+gate, merge chain and published events if the active record is lost.
+Repeated confirmations must agree apart from receiver, fence and
+override ID. Renewal uses the newest fence on the current receiver.
+After another failover it can retain the previous confirmation with
+all its asks, pending a new operator decision before publication.
+If a member was published or the active train tip reached main without
+a recorded miss, renewal waits for proof of the landing. The gate stays
+pinned and `skip-merge` cannot publish a second landing.
+
+Each nonfinal rules event carries `train_remaining` (#6065). It lists the
+later members in order with the saved Forge PR event bound. Renewal uses
+the original decision or a published suffix when available. From Git
+alone the entry IDs are unknown. Omit them and verify tasks against Forge
+history through that bound. Older decisions finish in their original
+shape. Roll out Coordinator before enabling emission.
+
+Before retiring a landed train, save the overlapping PR pairs and each
+member's head, visit and merge in `doc.lander.overlaps.<repo>.<tip>` for
+later review (#6020). Even with no shared paths, this immutable record
+lets a replacement primary match a late Forge report at the common tip
+to the member's own landing event.
 
 ### A gate on top of those ahead
 
@@ -963,7 +1089,9 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for a gate request or cancellation reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line, and those that no builder took before. The builder's own limits say what runs |
-| `figures.batch` | 1 | set to 0 to hold new gates in repositories whose only unit is `repository`. Asks wait and line 5 names the setting. Gates under way can finish |
+| `train_repositories` | [] | explicit repository names for [shared trains](#shared-trains-6010) |
+| `figures.batch` | 16 | maximum members in a new train. 0 holds new repository-only gates and drains shared trains. Individual gates under way can finish |
+| `figures.trains` | 4 | concurrent shared gates across selected repositories. 0 holds fresh trains |
 | `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |
@@ -1132,10 +1260,14 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   the latest original at this PR and head to report zero. A PR read's
   unresolved total cannot establish that the blocking count is zero.
 - The architect bar requires an eligible signoff at this head in addition
-  to the clean review. As in `crates/gh/src/gate/owner_questions.rs`,
-  check current labels and read `doc.owner.thread.*` on each dispatch
-  check. The label default is `needs-owner`. An empty replacement leaves
-  the thread check in force.
+  to the clean review. A later `evt.roles.blocked` of an architect that names this head
+  withdraws every earlier one, whichever seat of the role sent either (#6080). Line 3 then
+  `fails` and names the objection, and the ask waits for a new signoff. It counts from a
+  revoked bridge too. The withdrawn signer's family stays excluded where a stage excludes
+  `signers`. The attempt binds that kind under this bar. As in
+  `crates/gh/src/gate/owner_questions.rs`, check current labels and read
+  `doc.owner.thread.*` on each dispatch check. The label default is `needs-owner`.
+  An empty replacement leaves the thread check in force.
 
 ## Not carried
 
@@ -1197,7 +1329,7 @@ that is added after the gate.
 one that then fails, a restart between the gates, the order of the landings, which
 units pass one that waits and which do not, a gate that no builder takes, two asks for one unit and the figure `gates_ahead`. `ahead/stack.rs` has the gates
 on top of others: over a restart, a failure, a conflict, one that leaves, one that is late, a
-landing past them, a change of the checks, the figure `stack_ahead`, a base that the forge
+landing past them, a change of the checks below and on top, the figure `stack_ahead`, a base that the forge
 lost or does not let go, a fence that another holder moved, and a drop in the middle of a look.
 
 The integration tier runs isolated NATS servers and bare Git repositories.

@@ -381,9 +381,21 @@ impl GitWorkspace {
     /// The tree of merging `theirs` into `ours` (Git's `merge-tree --write-tree`), or
     /// `Ok(None)` when the two conflict.
     pub async fn merge_tree(&self, ours: &str, theirs: &str) -> Result<Option<String>> {
+        self.merge(ours, theirs, false).await
+    }
+
+    /// Match the receiver and checks: a batch uses the first parent's attributes.
+    pub(crate) async fn batch_tree(&self, ours: &str, theirs: &str) -> Result<Option<String>> {
+        self.merge(ours, theirs, true).await
+    }
+
+    async fn merge(&self, ours: &str, theirs: &str, batch: bool) -> Result<Option<String>> {
         check_head(ours)?;
         check_head(theirs)?;
         let mut cmd = self.base_command(None)?;
+        if batch {
+            cmd.arg(format!("--attr-source={ours}"));
+        }
         cmd.args(["merge-tree", "--write-tree", "--no-messages", ours, theirs]);
         // On conflict git lists every conflicted file; exit 0 prints only the tree id.
         let cap = StdoutLimit::Cap(MERGE_TREE_STDOUT);

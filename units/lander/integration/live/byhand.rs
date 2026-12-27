@@ -9,7 +9,7 @@ use super::*;
 const BYHAND: &str = "doc.lander.byhand.demo";
 
 /// The place after this merge is saved.
-fn passed(hub: &MemoryHub, merge: &str) -> bool {
+pub(super) fn passed(hub: &MemoryHub, merge: &str) -> bool {
     let last = hub.writes().into_iter().rfind(|w| w.name == BYHAND);
     let mains = last.and_then(|w| w.value["mains"].as_array().cloned());
     mains.is_some_and(|mains| mains.iter().any(|main| main == merge))

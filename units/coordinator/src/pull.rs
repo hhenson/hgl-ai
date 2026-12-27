@@ -4,6 +4,7 @@
 use crate::{
     Task,
     events::{Landing, commit, timestamp},
+    proof::Withheld,
     refusal::Refusals,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -188,6 +189,18 @@ impl Observation {
         Self::owner(hub, (repo, pr), keep).await
     }
 
+    /// The task proved to own the PR that an architect objects to. Until one is
+    /// proved, keep the objection with the PR.
+    pub async fn withheld(
+        hub: &dyn Hub,
+        (repo, pr): (&str, u64),
+        id: &str,
+        said: &Withheld,
+    ) -> Result<Option<Task>> {
+        let keep = |s: &mut Stage| s.withheld.insert(id.into(), said.clone()).is_none();
+        Self::owner(hub, (repo, pr), keep).await
+    }
+
     /// The task proved to own this PR.
     pub async fn task_of(hub: &dyn Hub, (repo, pr): (&str, u64)) -> Result<Owner> {
         let key = stage_key(repo, pr)?;
@@ -220,6 +233,7 @@ impl Observation {
             let repo = repo.into();
             return Ok(Some(Task { repo, issue }));
         }
+        staged.refusals.date(hub).await?;
         if keep(&mut staged) {
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
@@ -291,6 +305,9 @@ struct Stage {
     // Landings that named the PR alone, by EVT place.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     landings: BTreeMap<u64, Landing>,
+    // Objections of an architect that named the PR alone, by event ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withheld: BTreeMap<String, Withheld>,
 }
 
 /// What a task takes over with its PR.
@@ -298,6 +315,19 @@ pub(crate) struct Staged {
     pub pull: Pull,
     pub refusals: Refusals,
     pub landings: BTreeMap<u64, Landing>,
+    pub withheld: BTreeMap<String, Withheld>,
+}
+
+impl Staged {
+    /// Find the EVT of each place that an earlier version saved without it.
+    pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        self.refusals.date(hub).await?;
+        for (id, said) in &mut self.withheld {
+            // It named the pull request alone.
+            said.date(hub, id, None).await?;
+        }
+        Ok(())
+    }
 }
 
 impl From<Stage> for Staged {
@@ -306,6 +336,7 @@ impl From<Stage> for Staged {
             pull: s.pull,
             refusals: s.refusals,
             landings: s.landings,
+            withheld: s.withheld,
         }
     }
 }
@@ -357,6 +388,7 @@ impl Stamp {
 #[derive(Default)]
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
+    pub push: Option<u64>,
     pub ready_after: u64,
     /// The EVT place after which receipts and refusals can count. An opening
     /// after a close needs a new Ready, but keeps what was said of its head.
@@ -601,6 +633,24 @@ impl Pull {
     // Reads can precede the push they describe. Only a distinct push
     // establishes a return to a retired SHA.
     pub fn current(&self) -> Current<'_> {
+        self.through(u64::MAX)
+    }
+
+    /// A close at the bound counts even without a later timeline stamp.
+    /// Keep the closed head in current() for a late landing.
+    pub fn open_at(&self, at: u64) -> Option<Current<'_>> {
+        if self
+            .states
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, open)| !open)
+        {
+            return None;
+        }
+        Some(self.through(at))
+    }
+
+    fn through(&self, through: u64) -> Current<'_> {
         let mut c = Current::default();
         let mut retired = BTreeSet::new();
         // A pending visit can have a binding or read even after the read
@@ -612,7 +662,7 @@ impl Pull {
         let mut established = false;
         let mut closes = self.states.iter().filter(|(_, open)| !**open).peekable();
         let mut shut = false;
-        for (&at, stamp) in &self.timeline {
+        for (&at, stamp) in self.timeline.range(..=through) {
             while closes.next_if(|(close, _)| **close < at).is_some() {
                 shut = true;
             }
@@ -726,6 +776,7 @@ impl Pull {
                 }
                 pending_read = None;
                 c.push_issue = stamp.issue;
+                c.push = Some(push);
                 last_push = push;
             } else if push.is_some() {
                 // An unbound supplement cannot erase this push's task.

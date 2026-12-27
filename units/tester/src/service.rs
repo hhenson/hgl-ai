@@ -310,6 +310,7 @@ impl Unit for Tester {
             lane.figures_check(),
             lane.rustup_check(),
         ];
+        checks.extend(lane.apple_check());
         checks.extend(lane.scratch_check());
         if self.jobs.serving.lock().unwrap().is_none() {
             checks.push(Check::ok("standby", "no work until the other tester ends"));

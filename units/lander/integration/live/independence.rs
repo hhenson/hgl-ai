@@ -270,6 +270,23 @@ async fn finding_on_replay(family: &str, bad_stamp: bool) -> Result<()> {
     Ok(())
 }
 
+/// The architect's sign-off of the staged change at EVT 10, about what `of` is about.
+fn architect_signoff(staged: &Staged, of: &Message) -> Message {
+    let mut signoff = Message::decode(
+        include_bytes!(
+            "../../../../contracts/roles/evt.roles.signoff.v2.examples/ok/v3-architect.json"
+        ),
+        Place::new("EVT", 10),
+    )
+    .unwrap();
+    signoff.env.seat = Some("architect".into());
+    signoff.env.about = of.env.about.clone();
+    signoff.body["pr"] = json!(34);
+    signoff.body["head"] = json!(staged.head);
+    signoff.body["main"] = json!(staged.main);
+    signoff
+}
+
 #[tokio::test]
 async fn architect_bar_requires_both_signoff_and_clean_review() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
@@ -293,18 +310,7 @@ async fn architect_bar_requires_both_signoff_and_clean_review() -> Result<()> {
         "{err}"
     );
 
-    let mut signoff = Message::decode(
-        include_bytes!(
-            "../../../../contracts/roles/evt.roles.signoff.v2.examples/ok/v3-architect.json"
-        ),
-        Place::new("EVT", 10),
-    )
-    .unwrap();
-    signoff.env.seat = Some("architect".into());
-    signoff.env.about = msg.env.about.clone();
-    signoff.body["pr"] = json!(34);
-    signoff.body["head"] = json!(r.staged.head);
-    signoff.body["main"] = json!(r.staged.main);
+    let mut signoff = architect_signoff(&r.staged, &msg);
     signoff.body["review_base"] = json!(r.staged.head);
     peers.events.push(signoff);
     let err = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
@@ -331,6 +337,55 @@ async fn architect_bar_requires_both_signoff_and_clean_review() -> Result<()> {
     std::fs::write(file, &settings)?;
     dispatch(&mut journal, &r, &peers, 10).await?;
     let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+    assert_eq!(review["stages"][0]["seq"], 6);
+    Ok(())
+}
+
+/// #6080: the architect's last word at the head counts.
+#[tokio::test]
+async fn an_objection_after_the_signoff_holds_the_landing_until_a_new_one() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (mut journal, mut peers) = fences::ready(&hub, &r).await?;
+    let h = hub.connect("lander");
+    let file = peers.settings.path();
+    let settings = std::fs::read_to_string(file)?;
+    std::fs::write(
+        file,
+        settings.replace("tier3_paths=[]", "tier3_paths=[]\nowner_bar=true"),
+    )?;
+
+    // The review is about the same change as the request.
+    let signoff = architect_signoff(&r.staged, &peers.events[5]);
+    let mut objection = Message::decode(
+        include_bytes!("../../../../contracts/roles/evt.roles.blocked.v1.examples/ok/blocked.json"),
+        Place::new("EVT", 11),
+    )
+    .unwrap();
+    objection.env.seat = Some("architect".into());
+    objection.env.role = Some("architect".into());
+    objection.env.about = signoff.env.about.clone();
+    let mut again = signoff.clone();
+    again.place.seq = 12;
+    again.env.id = "signoff-again".into();
+    again.body["evidence"] = json!("Read again after the objection.");
+
+    peers.events.extend([signoff, objection]);
+    let err = dispatch(&mut journal, &r, &peers, 11).await.unwrap_err();
+    assert!(
+        err.to_string().contains("architect objection at EVT 11"),
+        "{err}"
+    );
+    assert!(journal.record().is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+
+    peers.events.push(again);
+    dispatch(&mut journal, &r, &peers, 12).await?;
+    // The receiver refuses the push where another objection came meanwhile.
+    let attempt = attempts(&r.primary)[0].to_string();
+    assert!(attempt.contains("evt.roles.blocked"), "{attempt}");
+    let review = landed_review(&mut journal, &r, &h).await?;
     assert_eq!(review["stages"][0]["seq"], 6);
     Ok(())
 }

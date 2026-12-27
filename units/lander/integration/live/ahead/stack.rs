@@ -2,8 +2,8 @@
 use super::super::queue_renew::{done, edit, renewal, set_aside};
 use super::*;
 
-/// Two of one unit, and one that lands before neither: the checks are an input of each gate.
-const SAME: [&str; 3] = ["units/demo/src/a", "units/demo/src/b", "units/checks/src/a"];
+/// Two of one unit, and one that lands before neither: it is an input of the gate of each.
+const SAME: [&str; 3] = ["units/demo/src/a", "units/demo/src/b", DEMO_PLAN];
 const OTHER: &str = "units/next/src/a";
 
 /// The staged merges that the forge keeps.
@@ -41,7 +41,7 @@ async fn replace(run: &Run, pr: u64) -> Result<()> {
     Ok(())
 }
 
-async fn leaves(run: &Run, pr: u64) -> Result<()> {
+pub(super) async fn leaves(run: &Run, pr: u64) -> Result<()> {
     let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
     let item = json!({"repo":"demo","pr":pr,"head":head,"at":1,"id":format!("land-{pr}")});
     let body = json!({"way":"drop","item":item,"reason":"gone"});
@@ -240,6 +240,27 @@ async fn nothing_is_stacked_on_a_change_of_the_checks() -> Result<()> {
     let main = first(&run);
     assert_eq!(gates(&run.hub), [34, 35, 36].map(|pr| (pr, main.clone())));
     assert_eq!(kept(&run).await?, [""; 0]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// The gate of the checks reads the whole tree, so it is on the one that they land on.
+#[tokio::test]
+async fn a_change_of_the_checks_stands_on_another_unit_ahead_of_it() -> Result<()> {
+    let run = begun(&[SAME[0], "units/checks/src/a"], (6, 3), "").await?;
+    run.until_or_refused(|hub| says(hub, 35, "passed on top of #34"))
+        .await?;
+    let on = gates(&run.hub);
+    let main = first(&run);
+    assert_eq!(asked_for(&run.hub), [34, 35]);
+    assert_eq!(on[0].1, main);
+    is_on(&run, &on[1].1, &main, 34).await?;
+    assert!(landings(&run.hub).is_empty());
+    end(&run, 34, Work::Pass).await?;
+    run.until_or_refused(|hub| landings(hub).len() == 2).await?;
+    // The tree is the same once the first has landed, so no gate is asked for again.
+    assert_eq!(landings(&run.hub), [34, 35]);
+    assert_eq!(gates(&run.hub), on);
     run.running.stop().await?;
     Ok(())
 }

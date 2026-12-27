@@ -96,7 +96,7 @@ impl Hub for FaultyReadHub {
     }
 
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
-        if let Some(err) = &self.list_error {
+        if let Some(err) = self.faults.get(prefix).or(self.list_error.as_ref()) {
             return Err(err.clone());
         }
         let mut keys = self.inner.doc_keys(prefix).await?;

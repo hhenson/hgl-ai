@@ -152,6 +152,8 @@ pub(crate) enum Fact {
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
+    /// An architect objects to a head. Without a task its PR names it.
+    Withheld(Option<Task>, Box<crate::proof::Withheld>),
     // A worker's own build or test run was not run.
     NotRun(Box<NotRun>),
     /// The designer's answer to a contract read.
@@ -201,6 +203,7 @@ impl Fact {
             | Self::Asked(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
+            Self::Withheld(t, _) => t.as_ref(),
             Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::NotRun(n) => Some(&n.worker.task),
             Self::HelperAsked(a) => Some(&a.task),
@@ -665,6 +668,9 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             if let Some((task, said)) = Said::read(m, true)? {
                 return Ok(Fact::Said(task, Box::new(said)));
             }
+            if let Some((task, said)) = crate::proof::Withheld::read(m) {
+                return Ok(Fact::Withheld(task, Box::new(said)));
+            }
             // A control seat's own words must never be escalated back to it.
             let Some(seat @ Seat::Worker { .. }) = m.env.seat_parts.as_ref().map(|p| &p.seat)
             else {
@@ -986,6 +992,15 @@ impl Step {
         self.replay.unwrap_or(self.trigger)
     }
 
+    fn scoped_key(trigger: u64, scope: &str) -> String {
+        format!("{trigger}-{scope}")
+    }
+
+    pub fn offer_id(trigger: u64, task: &Task) -> String {
+        let key = Self::scoped_key(trigger, &crate::review::scope(task));
+        format!("route-{key}")
+    }
+
     fn key(&self) -> String {
         if let Some(asked) = &self.asked {
             return asked.key();
@@ -994,7 +1009,7 @@ impl Step {
             return resent.key(&self.worker.task);
         }
         match &self.scope {
-            Some(scope) => format!("{}-{scope}", self.trigger),
+            Some(scope) => Self::scoped_key(self.trigger, scope),
             None => self.trigger.to_string(),
         }
     }
@@ -1030,7 +1045,10 @@ impl Step {
             Err(why) => {
                 event["action"] = json!("park");
                 event["reason"] = json!(why.why);
-                if let Some(word) = why.word() {
+                if why.word() == Some(crate::For::Pause) {
+                    event["for"] = json!("hold");
+                    event["paused"] = json!(true);
+                } else if let Some(word) = why.word() {
                     event["for"] = json!(word);
                 }
             }

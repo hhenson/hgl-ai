@@ -21,7 +21,7 @@ use support::Fixture;
 const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 /// What the script and git need.
 const TOOLS: &[&str] = &[
-    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "rm", "cat",
+    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "rm", "cat", "jq",
 ];
 const SCHEMA: &str = "contracts/tree/evt.tree.changed.v1.schema.json";
 const OK_EXAMPLE: &str = "contracts/tree/evt.tree.changed.v1.examples/ok/one.json";
@@ -36,6 +36,7 @@ fn corp_host() -> String {
 /// The gate and its list, embedded: a tester has no checkout.
 const GATE: &str = include_str!("../../../ci/v3-gate.sh");
 const HUB_UNITS: &str = include_str!("../../../ci/v3-hub-units.txt");
+const PACK: &str = include_str!("../pack.sh");
 
 fn lock(packages: &[(&str, &str)]) -> String {
     let mut text = String::from("version = 4\n");
@@ -257,6 +258,71 @@ fn the_gate_runs_the_four_commands_of_the_unit() {
         ["contracts", "units", "literals"],
         "{log}"
     );
+}
+
+#[test]
+fn a_checks_only_change_is_gated_against_another_units_files() {
+    let gate = Gate::new();
+    // Only Cargo is stubbed. The compile script selects and runs the real executable
+    // from its artifact stream, then packs a test artifact if validation succeeds.
+    gate.stub(
+        "cargo",
+        "case $1 in\nbuild) printf '%s\\n' \"$RELEASE_ARTIFACT\";;\ntest) printf '%s\\n' \"$TEST_ARTIFACT\";;\n*) exit 2;;\nesac",
+    );
+    let artifact = |name: &str, test: bool| {
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": {"name": name},
+            "profile": {"test": test},
+            "executable": support::binary(),
+        })
+        .to_string()
+    };
+    let run = |base: &str| {
+        let path =
+            std::env::join_paths([gate.bin.path().join("stubs"), gate.bin.path().join("tools")])
+                .unwrap();
+        Command::new(gate.bin.path().join("tools/sh"))
+            .arg("pack.sh")
+            .current_dir(gate.root.join("units/checks"))
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", gate.bin.path())
+            .env("TMPDIR", gate.bin.path())
+            .env("ROOT", &gate.root)
+            .env("LOG", gate.bin.path().join("log"))
+            .env("HGL_AI_BUILD_DIR", gate.bin.path())
+            .env("HGL_AI_CHECKS_PROOF_BASE", base)
+            .env("RELEASE_ARTIFACT", artifact("hgl-ai-checks", false))
+            .env("TEST_ARTIFACT", artifact("hgl_ai_checks", true))
+            .output()
+            .unwrap()
+    };
+    let base = gate.repo.rev("HEAD");
+    gate.change(&[("units/checks/pack.sh", PACK)]);
+    let out = run(&base);
+    assert!(out.status.success(), "{out:?}");
+
+    // The candidate's binary rejects this lock entry, which is already in the base.
+    let lockfile = "units/tree/Cargo.lock";
+    gate.change(&[(lockfile, &lock(&[("serde", "1.0.1")]))]);
+    let base = gate.repo.rev("HEAD");
+    gate.change(&[("units/checks/src/lib.rs", "// changed checks\n")]);
+    let out = run(&base);
+    let all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(3), "{all}");
+    assert!(
+        all.lines()
+            .any(|line| line.starts_with(lockfile) && line.contains(": lock-source: ")),
+        "{all}"
+    );
+
+    let out = run("");
+    assert!(out.status.success(), "{out:?}");
 }
 
 #[test]

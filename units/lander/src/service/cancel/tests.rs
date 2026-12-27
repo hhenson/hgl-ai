@@ -112,7 +112,7 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
     let lander = bus.connect("lander");
     let builder = bus.connect("builder.build-a");
     let tester = bus.connect("tester.test-a");
-    let (old, new) = ("a".repeat(40), "b".repeat(40));
+    let (old, new, tip) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
     let about = About {
         repo: Some("demo".into()),
         pr: Some(34),
@@ -129,6 +129,8 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
         (3, "ready", "operator", "running", &old),
         (4, "gate", "lander", "queued", &new),
         (5, "ready", "bridge.host-a", "queued", &new),
+        // The routing PR can still point to its own head during a train.
+        (6, "gate", "lander", "queued", &tip),
     ] {
         let id = format!("20261218-000000-00000{n}");
         let about = if purpose == "gate" {
@@ -156,7 +158,7 @@ async fn another_head_interrupts_the_old_gate_and_ready_but_leaves_manual_work()
     }
     let work = Work::default();
     let figures = Figures::default();
-    let cancel = work.replaced(&lander, "demo", 34, &new, &facts, &figures);
+    let cancel = work.replaced(&lander, "demo", 34, (&new, Some(&tip)), &facts, &figures);
     let (_, b, t) = tokio::try_join!(
         cancel,
         receive(&builder, "builder"),
