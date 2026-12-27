@@ -454,6 +454,41 @@ async fn the_step_peaks_kept_are_set_by_host_up_to_their_bound() {
 }
 
 #[tokio::test]
+async fn test_slots_edit_one_repository_on_one_host() {
+    let (_, ctx) = fixture();
+    let key = "builder.test_slots.build-1.demo.lib";
+    ok(&ctx, &set("one", key, json!(2))).await;
+    ok(
+        &ctx,
+        &set("two", "builder.test_slots.build-1.demo", json!(0)),
+    )
+    .await;
+    refuse(&ctx, &controller(set("denied", key, json!(3)))).await;
+    refuse(&ctx, &set("negative", key, json!(-1))).await;
+    refuse(
+        &ctx,
+        &set("host", "builder.test_slots.bad_host.demo", json!(1)),
+    )
+    .await;
+    refuse(
+        &ctx,
+        &set("missing", "builder.test_slots.build-1", json!(1)),
+    )
+    .await;
+    let invalid = json!({"test_slots":{"build-1":{"bad/repo":1}}});
+    refuse(&ctx, &set("section", "builder", invalid)).await;
+    assert_eq!(
+        current(&ctx).await["builder"]["test_slots"],
+        json!({"build-1":{"demo.lib":2,"demo":0}})
+    );
+    ok(&ctx, &set("clear", key, Value::Null)).await;
+    assert_eq!(
+        current(&ctx).await["builder"]["test_slots"],
+        json!({"build-1":{"demo":0}})
+    );
+}
+
+#[tokio::test]
 async fn a_builder_figure_is_set_only_for_a_host_name() {
     let (_, ctx) = fixture();
     let figure = "builder.step_backfill_seconds";
