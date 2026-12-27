@@ -230,10 +230,7 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
         ("objection-no-ask", None),
         ("objection-host", Some("not of the turn")),
         ("objection-after", Some("not of the turn")),
-        (
-            "objection-failed",
-            Some("turn ended failed (the whole text is at EVT 41)"),
-        ),
+        ("objection-failed", Some("turn ended failed: the field")),
         ("objection-no-end", None),
         ("other-turn", None),
         ("other-seat", None),
@@ -356,7 +353,7 @@ async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
     }
     assert_eq!(said[0].body["rule"], "contract-read");
     assert_eq!(said[0].body["note"]["id"], json!(notes[0].env.id));
-    let place = format!("the whole text of the designer is at EVT {at}");
+    let place = format!("EVT {at} has the whole text of the designer; ");
     let reason = said[0].body["reason"].as_str().unwrap();
     assert!(reason.contains(&place), "{reason}");
     assert!(decisions(&p, "escalate").is_empty());
@@ -377,7 +374,7 @@ async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
     let shown = reasons(&p, "contract-read");
     assert_eq!(shown.len(), 1, "{shown:?}");
     let place = format!(
-        "after a round of the author (the whole text is at EVT {})",
+        "EVT {} has the whole text of the designer; the designer does not pass this contract after a round",
         at + 9
     );
     assert!(shown[0].contains(&place), "{shown:?}");
@@ -410,7 +407,7 @@ async fn edits_after_a_send_back_go_to_the_author_too() {
     assert_eq!((notes.len(), said.len()), (2, 2));
     assert_eq!(said[1].body["supersedes"], json!(said[0].env.id));
     let reason = said[1].body["reason"].as_str().unwrap();
-    assert!(reason.contains(&format!("at EVT {at}")), "{reason}");
+    assert!(reason.contains(&format!("EVT {at} has")), "{reason}");
     let text = notes[1].body["text"].as_str().unwrap();
     for part in ["\n> 1. a\n> 2. b\n", "> `src/b.rs:1` is wrong."] {
         assert!(text.contains(part), "{part}: {text}");
@@ -508,60 +505,99 @@ async fn long_findings_leave_the_edits_whole() {
 /// A pin update has no author to answer, and its takeover is refused.
 #[tokio::test]
 async fn a_refused_takeover_names_the_place_of_the_edits() {
-    let (p, _unit, ctx) = setup_unopened(14, true, Some(MAIN), None).await;
-    let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
-    opened.body["files"] = json!(["contracts/demo/a.json"]);
-    give(&ctx, &opened).await;
-    give(&ctx, &pr(6, "read", HEAD, Some(12))).await;
-    super::sendbacks::pin_worker(&p, &ctx, 1).await;
-    seat_designer(&p).await;
-    give(&ctx, &pin_updater_ready(9, HEAD, Some(40))).await;
-    let note = requests(&p).remove(0);
-    give(&ctx, &word(&note, 41, true)).await;
-    let (d, end) = (reads(), ended(&note, 42));
-    let (done, ()) = tokio::join!(d.handle(&ctx, &end), async {
-        p.hub
-            .until(|h| {
-                let mut kept = h.stored().into_iter();
-                kept.any(|s| s.decode().unwrap().env.kind == "req.bridge.bind")
-            })
-            .await;
-        let bind = all(&p, "req.bridge.bind").remove(0);
-        let reply = Reply::refused("no such account").body(&bind.env.id);
-        let bridge = p.connect("bridge.host-a");
-        bridge.answer(&bind, reply).await.unwrap();
-    });
-    assert_eq!(done, Handled::Done);
-    let shown = reasons(&p, "contract-read");
-    assert_eq!(shown.len(), 1, "{shown:?}");
-    for part in ["is at EVT 41)", "no such account"] {
-        assert!(shown[0].contains(part), "{shown:?}");
+    for bytes in [64, 1024] {
+        let file = HostFile::new(&format!("read-pin-{bytes}"));
+        file.set(&format!("escalation_bytes = {bytes}"));
+        let (p, _unit, ctx) = setup_unopened(14, true, Some(MAIN), None).await;
+        let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
+        opened.body["files"] = json!(["contracts/demo/a.json"]);
+        give(&ctx, &opened).await;
+        give(&ctx, &pr(6, "read", HEAD, Some(12))).await;
+        super::sendbacks::pin_worker(&p, &ctx, 1).await;
+        seat_designer(&p).await;
+        give(&ctx, &pin_updater_ready(9, HEAD, Some(40))).await;
+        let note = requests(&p).remove(0);
+        give(&ctx, &word(&note, 41, true)).await;
+        let (d, end) = (file.start(reads()), ended(&note, 42));
+        let (done, ()) = tokio::join!(d.handle(&ctx, &end), async {
+            p.hub
+                .until(|h| {
+                    let mut kept = h.stored().into_iter();
+                    kept.any(|s| s.decode().unwrap().env.kind == "req.bridge.bind")
+                })
+                .await;
+            let bind = all(&p, "req.bridge.bind").remove(0);
+            let reply = Reply::refused("no such account").body(&bind.env.id);
+            let bridge = p.connect("bridge.host-a");
+            bridge.answer(&bind, reply).await.unwrap();
+        });
+        assert_eq!(done, Handled::Done);
+        let shown = reasons(&p, "contract-read");
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].contains("EVT 41 has"), "{shown:?}");
+        let whole = shown[0].contains("no such account");
+        assert_eq!(whole, bytes == 1024, "{shown:?}");
+        assert!(all(&p, "note.sendback").is_empty());
     }
-    assert!(all(&p, "note.sendback").is_empty());
 }
 
 #[tokio::test]
 async fn a_read_that_could_not_be_made_goes_to_a_person() {
-    let (mut p, unit, ctx, m) = contract(14).await;
+    // The kept line can end before the words that say so.
+    let late = format!("{}Could not read it.", " \n".repeat(200));
+    for (name, bytes, why, shows) in [
+        (
+            "whole",
+            1024,
+            "[claude] (designer) Could not read the contract: its card is gone.",
+            "the designer could not read this contract: [claude] (designer) Could not",
+        ),
+        ("short", 64, late.as_str(), ""),
+    ] {
+        let file = HostFile::new(&format!("unread-{name}"));
+        file.set(&format!("escalation_bytes = {bytes}"));
+        let (mut p, unit, ctx, m) = contract(14).await;
+        let answering = p.answer_requests(&unit).await;
+        let d = file.start(reads());
+        let give = async |m: &Message| assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+        give(&m).await;
+        let note = requests(&p).remove(0);
+        upgrade(&p, 20);
+        let word = says(&p, &note, "unread-1", why);
+        give(&word).await;
+        give(&ended(&note, word.place.seq + 1)).await;
+        let shown = reasons(&p, "contract-read");
+        assert_eq!(shown.len(), 1, "{name}: {shown:?}");
+        for part in [format!("EVT {} has", word.place.seq).as_str(), shows] {
+            assert!(shown[0].contains(part), "{name}: {shown:?}");
+        }
+        assert!(all(&p, "note.sendback").is_empty() && asks(&p).is_empty());
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// Nothing else needs the room that findings would have.
+#[tokio::test]
+async fn edits_alone_can_fill_the_note() {
+    let file = HostFile::new("read-alone");
+    file.set("sendback_note_bytes = 4096");
+    let (p, unit, ctx, m) = contract(14).await;
     let answering = p.answer_requests(&unit).await;
     give(&ctx, &m).await;
     let note = requests(&p).remove(0);
     upgrade(&p, 20);
-    let why = "[claude] (designer) Could not read the contract: its card is gone.";
-    let word = says(&p, &note, "unread-1", why);
-    give(&ctx, &word).await;
-    give(&ctx, &ended(&note, word.place.seq + 1)).await;
-    let shown = reasons(&p, "contract-read");
-    assert_eq!(shown.len(), 1, "{shown:?}");
-    let place = format!(
-        "could not read this contract (the whole text is at EVT {})",
-        word.place.seq
-    );
-    assert!(shown[0].contains(&place), "{shown:?}");
-    assert!(shown[0].contains("its card is gone"), "{shown:?}");
-    assert!(all(&p, "note.sendback").is_empty() && asks(&p).is_empty());
+    let text = format!("{}the last", "an edit\n".repeat(300));
+    let edits = says(&p, &note, "edits-1", &text);
+    give(&ctx, &edits).await;
+    let end = ended(&note, edits.place.seq + 1);
+    assert_eq!(file.start(reads()).handle(&ctx, &end).await, Handled::Done);
+    let back = all(&p, "note.sendback").pop().unwrap();
+    let encoded = back.body["text"].to_string().len();
+    assert!((3073..=4096 + 2).contains(&encoded), "{encoded}");
+    let text = back.body["text"].as_str().unwrap();
+    assert!(text.ends_with("\n> the last\n"), "{text}");
     assert!(answering.findings().is_empty());
-    keeps_contracts(&mut p, &unit);
 }
 
 #[tokio::test]
@@ -934,7 +970,7 @@ async fn a_read_path_escalates_as_a_contract_does_and_names_none() {
         ("wrote", "the designer wrote this change"),
         (
             "unread",
-            "could not read this change (the whole text is at EVT 41)",
+            "EVT 41 has the whole text of the designer; the designer could not read this change",
         ),
         ("no-done", "no done that names"),
     ] {

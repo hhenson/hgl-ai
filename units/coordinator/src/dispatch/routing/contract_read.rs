@@ -30,12 +30,10 @@ static UNREAD: LazyLock<Regex> = LazyLock::new(|| {
     .expect("unread pattern")
 });
 
-/// Whether this text, as the row keeps it, says that the change was not read. In
-/// one line a line end is written out.
-fn unread(line: &str) -> bool {
-    let text = [r"\r", r"\n", r"\t"].iter();
-    let text = text.fold(line.to_owned(), |text, end| text.replace(*end, "\n"));
-    UNREAD.is_match(&text)
+/// How a reason begins that rests on the designer's text. The place comes first,
+/// since a reason is cut.
+pub(super) fn whole_at(seq: u64) -> String {
+    format!("EVT {seq} has the whole text of the designer; ")
 }
 
 /// What the texts call the change.
@@ -72,6 +70,20 @@ struct Word {
     seq: u64,
     sender: String,
     text: String,
+    /// Whether the whole text says that the change could not be read. Rows from
+    /// before #6151 do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread: Option<bool>,
+}
+
+impl Word {
+    fn unread(&self) -> bool {
+        self.unread.unwrap_or_else(|| {
+            // Only the bounded line is left, which has its line ends written out.
+            let text = self.text.replace(r"\r", "\n").replace(r"\n", "\n");
+            UNREAD.is_match(&text.replace(r"\t", "\t"))
+        })
+    }
 }
 
 /// The edits that the designer asks for, by the EVT place that has them whole.
@@ -237,10 +249,9 @@ impl Read {
         // Like the lander, let one stand whoever sent it.
         let objection = self.objection.as_ref();
         let objection = objection.filter(|o| done.is_none_or(|d| d.seq < o.seq));
-        // The place comes before the text, since that is cut.
         let refused = |why: String| {
             Err(Gate::Refused(match objection {
-                Some(o) => format!("{why} (the whole text is at EVT {}): {}", o.seq, o.text),
+                Some(o) => format!("{}{why}: {}", whole_at(o.seq), o.text),
                 None => why,
             }))
         };
@@ -257,7 +268,7 @@ impl Read {
                         .into(),
                 );
             }
-            if unread(&o.text) {
+            if o.unread() {
                 return refused(format!("the designer could not read this {what}"));
             }
             if self.again {
@@ -314,6 +325,7 @@ impl Routing {
             .is_none_or(|old| old.id != s.id && old.seq < s.seq)
         {
             *kept = Some(Word {
+                unread: Some(UNREAD.is_match(&s.text)),
                 text: single_line(&s.text, max_bytes),
                 id: s.id,
                 seq: s.seq,
@@ -528,16 +540,24 @@ fn request(
 mod tests {
     use super::*;
 
+    /// A word as a row from before #6151 has it.
+    fn old(text: &str) -> Word {
+        let text = single_line(text, 1024);
+        serde_json::from_value(json!({"id":"a","seq":1,"sender":"bridge.host-a","text":text}))
+            .unwrap()
+    }
+
     #[test]
     fn only_a_text_that_begins_so_says_that_the_change_was_not_read() {
         for unread in [
             "could not read",
             "Could not read `a.json`: it is gone.",
-            "\n**Cannot read** the diff",
+            "\n\t**Cannot read** the diff",
             "[claude] (designer) Could not read it.",
-            "[claude]\ncould not read it",
+            "[claude]\r\ncould not read it",
         ] {
-            assert!(super::unread(&single_line(unread, 1024)), "{unread:?}");
+            assert!(UNREAD.is_match(unread), "{unread:?}");
+            assert!(old(unread).unread(), "{unread:?}");
         }
         for edits in [
             "",
@@ -546,7 +566,20 @@ mod tests {
             "a.json:1: a v1 reader could not read this field",
             "could not reading",
         ] {
-            assert!(!unread(&single_line(edits, 1024)), "{edits:?}");
+            assert!(!UNREAD.is_match(edits), "{edits:?}");
+            assert!(!old(edits).unread(), "{edits:?}");
         }
+        // The text itself has a backslash there, and no line end.
+        assert!(!UNREAD.is_match(r"\ncould not read"));
+    }
+
+    #[test]
+    fn what_the_whole_text_said_counts_before_the_line_that_is_left() {
+        let mut word = old("could not read");
+        word.unread = Some(false);
+        assert!(!word.unread());
+        word = old("1. an edit");
+        word.unread = Some(true);
+        assert!(word.unread());
     }
 }

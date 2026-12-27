@@ -255,6 +255,24 @@ async fn text(
             items.push(item);
         }
     }
+    // The newest answer describes the head best.
+    for (r, fault) in faults.iter().rev() {
+        let onto = r.main.as_deref().unwrap_or("main");
+        let what = match fault {
+            Fault::Gate => "The gate failed on this head merged onto",
+            Fault::Conflict => "This head has a merge conflict with",
+        };
+        let by = match r.request.as_str() {
+            "" => "the forge".to_owned(),
+            request => format!("land ask {request}, {}", r.failure),
+        };
+        items.push(Item {
+            seq: r.seq,
+            head: format!("\n{what} {onto} ({by} at EVT {}):\n", r.seq),
+            // Bounded when it was kept.
+            parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
+        });
+    }
     let mut excerpt = false;
     if let Some(e) = raised.edits {
         let source = hub.read_at(&Place::new(hub::EVENTS, e.seq)).await?;
@@ -274,28 +292,15 @@ async fn text(
             head,
             parts: vec![part.clone()],
         };
-        // Before the findings, which leave it no room if they are long. They
-        // keep a quarter of the note.
-        note = fit(note, &[item], max - max / 4);
+        // It goes before the others, which leave it no room if they are long.
+        // They keep what they need, up to a quarter of the note.
+        let need = |i: &Item| {
+            let parts = i.parts.iter().map(|p| encoded(p));
+            encoded(&i.head) + encoded(CUT) + parts.sum::<usize>()
+        };
+        let others = items.iter().map(need).sum::<usize>();
+        note = fit(note, &[item], max - others.min(max / 4));
         excerpt = said.is_none() || !note.ends_with(&part);
-    }
-    // The newest answer describes the head best.
-    for (r, fault) in faults.iter().rev() {
-        let onto = r.main.as_deref().unwrap_or("main");
-        let what = match fault {
-            Fault::Gate => "The gate failed on this head merged onto",
-            Fault::Conflict => "This head has a merge conflict with",
-        };
-        let by = match r.request.as_str() {
-            "" => "the forge".to_owned(),
-            request => format!("land ask {request}, {}", r.failure),
-        };
-        items.push(Item {
-            seq: r.seq,
-            head: format!("\n{what} {onto} ({by} at EVT {}):\n", r.seq),
-            // Bounded when it was kept.
-            parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
-        });
     }
     Ok((fit(note, &items, max), told, excerpt))
 }
@@ -357,28 +362,27 @@ pub(super) async fn correct(
         what += " after a dispute, so only a new head enters review again";
     }
     // The decision names the place of the whole text.
-    if let Some(e) = raised.edits {
-        what += &format!(" (the whole text of the designer is at EVT {})", e.seq);
-    }
+    let place = raised.edits.map(|e| contract_read::whole_at(e.seq));
+    let place = place.unwrap_or_default();
     let mut intent = match author(row, c, pool) {
         Err(e) => {
-            let why = format!("{what}: {e}").into();
+            let why = format!("{place}{what}: {e}").into();
             Intent::escalate(c, pool.rules, why, tuning.escalation_bytes)
         }
         Ok(Author::Bound(seat)) => {
-            let reason = format!("{what}; {} stays bound", seat.written());
+            let reason = format!("{place}{what}; {} stays bound", seat.written());
             Intent::new(c, "sendback", Some(seat), reason)
         }
         Ok(Author::Pin) => match take_over(by, row, c, pool).await? {
             Ok(pick) => {
                 let worker = row.task.worker("impl");
-                let reason = format!("{what} on a pin update: {}", pick.reason);
+                let reason = format!("{place}{what} on a pin update: {}", pick.reason);
                 let mut intent = Intent::new(c, "sendback", Some(worker.seat()), reason);
                 intent.reviewer = Some((worker, pick.binding));
                 intent
             }
             Err(e) => {
-                let reason = format!("{what} on a pin update: no implementor yet: {e}");
+                let reason = format!("{place}{what} on a pin update: no implementor yet: {e}");
                 let reason = single_line(&reason, tuning.escalation_bytes);
                 let mut intent = Intent::new(c, "park", None, reason);
                 intent.waits = e.wait();
@@ -586,11 +590,11 @@ impl Unbound {
         if self.revision != at || self.intent != Self::plain(want) {
             return None;
         }
-        let mut why = "no implementor took over the pin update".to_owned();
-        if let Some(at) = want.edits {
-            why += &format!(" (the whole text of the designer is at EVT {at})");
-        }
-        why += &format!(": {}", self.reason);
+        let place = want.edits.map(contract_read::whole_at).unwrap_or_default();
+        let why = format!(
+            "{place}no implementor took over the pin update: {}",
+            self.reason
+        );
         let mut told = Intent::escalate(c, rules, why.into(), tuning.escalation_bytes);
         told.rule = want.rule.clone();
         Some(told)

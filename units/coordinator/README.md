@@ -839,14 +839,14 @@ The edits go to the author as findings do (#6151, "Send-backs" below), with the 
 `contract-read`, or `receipt-findings` where review findings or an architect's
 objection go with them. If a send-back for this head was out before the designer's
 turn was over, one more takes its place, with the edits and what else still stands.
-The note has the designer's text whole, up to `sendback_note_bytes` less a quarter
-for findings. If it is cut there, or EVT no longer has it, the note says so, and the
-round does not count as the author's. The decision of the send-back and that of an
-`escalate` name the EVT place of the text, since a reason is cut at
-`escalation_bytes`. The comment with the text on the pull request is for
-`units/forge` (#6152). Only a new head gets a new request: a Ready at the same one
-disputes nothing and records one wait. The next refusal on this pull request then
-goes to a person, until a read has held.
+The note has the designer's text whole, up to `sendback_note_bytes`. What goes with
+it keeps the room that it needs, up to a quarter. If it is cut there, or EVT no
+longer has it, the note says so, and the round does not count as the author's. The
+decision of the send-back and that of an `escalate` begin with the EVT place of the
+text, since a reason is cut at `escalation_bytes`. The comment with the text on the
+pull request is for `units/forge` (#6152). Only a new head gets a new request: a
+Ready at the same one disputes nothing and records one wait. The next refusal on
+this pull request then goes to a person, until a read has held.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
