@@ -1272,7 +1272,7 @@ mod tests {
             let job = Output::success(format!(
                 "state = {state}\nprogram = {parent}/launch-scheduler\nusername = seat\n"
             ));
-            let report = rows(&Mac([(SCHEDULER, job)].into()), &host, &s);
+            let report = rows(&Mac([(SCHEDULER, job)].into(), PathBuf::new()), &host, &s);
             assert_eq!(report.len(), 1);
             assert_eq!(report[0].name, "scheduler service");
             report[0].level
