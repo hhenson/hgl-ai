@@ -2,7 +2,7 @@
 //! Its age is by the hub's own times alone, that of its write and that of the reader's
 //! own mark, so no clock of a builder counts.
 use super::*;
-use crate::waits::Shown;
+use crate::waits::{Shown, Waits};
 use hgl_ai_kit::clock::Time;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -81,6 +81,8 @@ pub(super) struct Signs {
     pub owner: i64,
     /// The last sign was withdrawn. What still runs here goes on.
     withdrawn: bool,
+    /// The interval that was in force for that sign. It may not last for a longer one.
+    every: Duration,
 }
 
 /// [`give`], by a builder that can make a new checkout.
@@ -251,18 +253,21 @@ impl Worker {
         self.admits.send_replace(false);
         let mut signs = self.signs.lock().await;
         signs.withdrawn = true;
+        let waits = self.lane.cfg.waits.get();
+        signs.every = waits.alive_every;
         if h.host().is_some() {
-            withdrawn(h, &self.lane.cfg.host, signs.owner, self.keeps()).await?;
+            let keeps = self.keeps(&waits);
+            withdrawn(h, &self.lane.cfg.host, signs.owner, keeps).await?;
         }
         Ok(())
     }
 
     /// For how long a withdrawn sign says that the builds here are this builder's.
-    fn keeps(&self) -> Duration {
+    fn keeps(&self, waits: &Waits) -> Duration {
         if self.active.lock().unwrap().is_empty() {
             return Duration::ZERO;
         }
-        self.lane.cfg.waits.get().alive_for
+        waits.alive_for
     }
 
     /// After the withdrawal, while builds still run here: withdraw the sign anew each time,
@@ -270,27 +275,33 @@ impl Worker {
     /// last sign may not last until a later one. Never returns.
     async fn beats_while_ending(&self, h: &dyn Hub, changes: &mut watch::Receiver<Shown>) {
         let clock = h.clock();
-        let waits = &self.lane.cfg.waits;
-        let mut every = waits.get().alive_every;
         loop {
+            // Not the interval in force: a change can have come just after the withdrawal.
+            let every = {
+                let signs = self.signs.lock().await;
+                match signs.withdrawn {
+                    true => signs.every,
+                    false => self.lane.cfg.waits.get().alive_every,
+                }
+            };
             let due = clock.now() + every;
             tokio::select! {
                 () = clock.until(due) => {}
                 _ = changes.changed() => {}
             }
-            let next = waits.get().alive_every;
-            let signs = self.signs.lock().await;
-            let keeps = self.keeps();
+            let mut signs = self.signs.lock().await;
+            let waits = self.lane.cfg.waits.get();
+            let (keeps, next) = (self.keeps(&waits), waits.alive_every);
             if !signs.withdrawn || keeps.is_zero() || h.host().is_none() {
-                every = next;
+                signs.every = next;
                 continue;
             }
-            every = match withdrawn(h, &self.lane.cfg.host, signs.owner, keeps).await {
+            signs.every = match withdrawn(h, &self.lane.cfg.host, signs.owner, keeps).await {
                 Ok(()) => next,
                 Err(error) => {
                     tracing::warn!(%error, "cannot say that builds still run here");
                     // The sign that the hub has was made for the former interval.
-                    every.min(next)
+                    signs.every.min(next)
                 }
             };
         }

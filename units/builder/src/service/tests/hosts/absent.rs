@@ -621,6 +621,42 @@ async fn a_submitted_artifact_moves_and_its_claim_still_fits() {
     }
 }
 
+fn longer() -> Waits {
+    Waits {
+        alive_every: std::time::Duration::from_secs(300),
+        alive_for: std::time::Duration::from_secs(600),
+        ..Waits::default()
+    }
+}
+
+/// The builder finds both at once, in either order: that it stops, and that it has longer
+/// waits. The withdrawn sign was made for the shorter ones.
+#[tokio::test(start_paused = true)]
+async fn waits_that_change_right_after_the_withdrawal_leave_no_gap() {
+    // Which of the two it sees first is random.
+    for _ in 0..16 {
+        let (memory, clock) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        let worker = &site.worker;
+        let peer = memory.connect("builder.host-b");
+        let beats = worker.beats(site.h.as_ref());
+        tokio::pin!(beats);
+        worker.admit();
+        assert!(beats.as_mut().now_or_never().is_none());
+        let running = (FIRST.to_owned(), Cancel::default());
+        worker.active.lock().unwrap().extend([running]);
+        worker.withdraw(site.h.as_ref()).await.unwrap();
+        worker.lane.cfg.waits.set(longer());
+        let grace = std::time::Duration::from_secs(5);
+        for _ in 0..30 {
+            assert!(beats.as_mut().now_or_never().is_none());
+            let gone = alive::is_absent(&peer, MAC, LINUX, grace).await;
+            assert!(!gone.unwrap(), "{}", clock.now());
+            clock.advance(chrono::Duration::seconds(5));
+        }
+    }
+}
+
 /// An orderly stop withdraws the sign, and the builds that run can take hours.
 #[tokio::test(start_paused = true)]
 async fn a_builder_that_ends_its_last_builds_is_not_absent() {
@@ -656,11 +692,7 @@ async fn a_builder_that_ends_its_last_builds_is_not_absent() {
     }
     // Longer waits come into force. The last sign would not last until the next one by them.
     let waits = &worker.lane.cfg.waits;
-    waits.set(Waits {
-        alive_every: std::time::Duration::from_secs(300),
-        alive_for: std::time::Duration::from_secs(600),
-        ..Waits::default()
-    });
+    waits.set(longer());
     assert!(beats.as_mut().now_or_never().is_none());
     let sign = signs.next().now_or_never().unwrap().unwrap().unwrap();
     assert_eq!(sign.value["keeps_secs"], 600);
