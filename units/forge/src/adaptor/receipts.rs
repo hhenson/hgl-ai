@@ -1,6 +1,6 @@
-//! The text of a review's receipt as one comment on its pull request (#3767). The
+//! Review receipts and designer contract reads as pull request comments. The
 //! comment is saved first, masked, so a forge that is away holds back no other event,
-//! and one worker writes. What the reviewer wrote stands in a code block: there it
+//! and one worker writes. What the author wrote stands in a code block: there it
 //! mentions nobody, refers to no issue and is no markup.
 use super::{
     ForgejoForge, Ingress,
@@ -11,6 +11,7 @@ use super::{
     ready,
 };
 use crate::{MAX_JSON, fact::digest};
+use hgl_ai_kit::hub::{is_head, is_host};
 use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, redact::redact};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 pub(super) const SUBJECT: &str = "evt.roles.receipt";
+pub(super) const BLOCKED: &str = "evt.roles.blocked";
+pub(super) const DONE: &str = "evt.roles.done";
 const PREFIX: &str = "doc.forge.receipt.";
 /// How far the receipts in EVT are saved: a start reads on from there.
 const THROUGH: &str = "doc.forge.receipts";
@@ -50,7 +53,7 @@ impl Figures {
     }
 }
 
-/// The comment of one receipt.
+/// One comment, shared by receipts and contract reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Comment {
     /// The digest of the event's ID.
@@ -78,7 +81,7 @@ impl Comment {
 }
 
 /// None: a batch, which v3's roles do not make.
-fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
+fn receipt(msg: &Message) -> Result<Option<Comment>, Handled> {
     let refuse = || Handled::Refused("invalid review receipt".into());
     let body = &msg.body;
     if msg.env.kind != SUBJECT
@@ -101,6 +104,51 @@ fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
         text: text(body),
         settled: false,
     }))
+}
+
+fn contract_read(msg: &Message, outcome: &str) -> Option<Comment> {
+    if msg.env.role.as_deref() != Some("designer")
+        || !msg.env.sender.strip_prefix("bridge.").is_some_and(is_host)
+    {
+        return None;
+    }
+    let about = msg.env.about.as_ref()?;
+    about
+        .step
+        .as_deref()
+        .filter(|step| step.starts_with("read-"))?;
+    let head = about.head.as_deref().filter(|head| is_head(head))?;
+    let pr = about.pr.filter(|pr| *pr > 0)?;
+    let repo = about.repo.clone()?;
+    if msg.env.kind == DONE && (msg.body.get("for").is_some() || msg.body.get("ask").is_some()) {
+        return None;
+    }
+    let said = block(msg.body["text"].as_str()?);
+    let seq = msg.place.seq;
+    Some(Comment {
+        event: digest(&msg.env.id),
+        repo,
+        pr,
+        text: format!(
+            "Designer contract read: **{outcome}** for head {head} at EVT {seq}.\n\n{said}"
+        ),
+        settled: false,
+    })
+}
+
+fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
+    // The subscription receives every role's result. Check the event contract
+    // before deciding whether valid text belongs on a pull request.
+    let (schema, outcome) = match (msg.env.kind.as_str(), msg.env.v) {
+        (SUBJECT, _) => return receipt(msg),
+        (BLOCKED, 1) => ("evt.roles.blocked.v1", "blocked"),
+        (DONE, 2) => ("evt.roles.done.v2", "passed"),
+        _ => return Err(Handled::Refused("unsupported role result".into())),
+    };
+    if !crate::schema::accepts(schema, &msg.body) {
+        return Err(Handled::Refused("invalid role result".into()));
+    }
+    Ok(contract_read(msg, outcome))
 }
 
 /// The comment's text, of a body that the schema accepts.
@@ -162,18 +210,19 @@ pub(super) fn block(said: &str) -> String {
     format!("{fence}text\n{said}\n{fence}{cut}")
 }
 
-/// What stands before the code block of a comment by [`text`], and the block's fence.
+/// What stands before a saved comment's code block, and the block's fence.
 static OPENING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"\AReview receipt: \*\*(?:clean|findings)\*\* for head [0-9a-f]{40}, on main [0-9a-f]{40}",
-        r"(?:, without what is in [0-9a-f]{40})?\.\n\n(`{3,})text\n",
+        r"\A(?:Review receipt: \*\*(?:clean|findings)\*\* for head [0-9a-f]{40}, on main [0-9a-f]{40}",
+        r"(?:, without what is in [0-9a-f]{40})?|",
+        r"Designer contract read: \*\*(?:blocked|passed)\*\* for head [0-9a-f]{40} at EVT [0-9]+",
+        r")\.\n\n(`{3,})text\n",
     ))
     .expect("opening pattern")
 });
 
-/// What the forge can take for a reference: of a comment as [`text`] writes it, only what
-/// follows the code block, and else all of it. The form alone decides, whoever wrote it,
-/// and what an edit puts outside the block counts.
+/// Closing references in generated comments count only after the code block.
+/// The form alone decides, whoever wrote the comment.
 pub(super) fn outside_block(comment: &str) -> &str {
     let Some(opening) = OPENING.captures(comment) else {
         return comment;
@@ -218,39 +267,61 @@ fn fence(text: &str) -> String {
 pub(super) struct Receipts {
     figures: Source<Figures>,
     due: Due,
-    missed: Missed,
+    missed: [Missed; 3],
 }
 
 impl Receipts {
     pub fn new(figures: Figures, file: Option<PathBuf>) -> Self {
         Self {
             figures: Source::new(figures, file, |cfg| cfg.receipt.valid()),
-            due: Due::new("a review receipt is not on its pull request"),
-            missed: Missed::new(
-                SUBJECT,
-                THROUGH,
-                "a review receipt among them may not be on its pull request",
-            )
-            .starting_now(),
+            due: Due::new("a review receipt or contract read is not on its pull request"),
+            missed: [
+                Missed::new(
+                    SUBJECT,
+                    THROUGH,
+                    "a review receipt among them may not be on its pull request",
+                )
+                .starting_now(),
+                Missed::new(
+                    BLOCKED,
+                    "doc.forge.contract-read-blocked",
+                    "a blocked contract read among them may not be on its pull request",
+                ),
+                Missed::new(
+                    DONE,
+                    "doc.forge.contract-read-done",
+                    "a passed contract read among them may not be on its pull request",
+                ),
+            ],
         }
+    }
+
+    fn cursor(&self, kind: &str) -> Option<&Missed> {
+        self.missed.iter().find(|cursor| cursor.kind() == kind)
     }
 
     pub fn check(&self) -> Check {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
-        let gone = self.missed.gone();
-        let told = gone.as_ref().map(|gone| format!("; {gone}"));
-        let told = told.unwrap_or_default();
+        let gone = self
+            .missed
+            .iter()
+            .filter_map(Missed::gone)
+            .collect::<Vec<_>>();
+        let told = gone
+            .iter()
+            .map(|gone| format!("; {gone}"))
+            .collect::<String>();
         match (self.due.trouble(), wrong) {
-            (None, None) if gone.is_none() => Check::ok("receipt", figures),
+            (None, None) if gone.is_empty() => Check::ok("receipt", figures),
             (None, None) => Check::warn(
                 "receipt",
                 format!("{figures}{told}"),
-                "nothing waits for the text of a receipt; the next start clears this",
+                "nothing waits for a receipt or contract read; the next start clears this",
             ),
             (Some(((pr, why), more)), _) => Check::warn(
                 "receipt",
-                format!("{figures}; {pr} lacks a review receipt: {why}; {more} more{told}"),
+                format!("{figures}; {pr} has a comment waiting: {why}; {more} more{told}"),
                 "let the forge token read and write comments on pull requests",
             ),
             (None, Some(why)) => Check::warn(
@@ -263,24 +334,27 @@ impl Receipts {
 }
 
 pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
+    let Some(cursor) = ingress.receipts.cursor(&msg.env.kind) else {
+        return Handled::Done;
+    };
     let comment = match comment(msg) {
         Ok(Some(comment)) => comment,
         Ok(None) => return Handled::Done,
         Err(refused) => return refused,
     };
-    if ingress.receipts.missed.leaves_out(&msg.place) {
+    if cursor.leaves_out(&msg.place) {
         return Handled::Done;
     }
     match take(ingress, hub, &comment).await {
         Ok(()) => {
-            ingress.receipts.missed.passed(hub, &msg.place).await;
+            cursor.passed(hub, &msg.place).await;
             Handled::Done
         }
-        Err(_) => Handled::Stuck("could not save the review receipt".into()),
+        Err(_) => Handled::Stuck("could not save the pull request comment".into()),
     }
 }
 
-// A receipt that comes again changes nothing.
+// An event that comes again does not change its saved comment.
 async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(), HubError> {
     if ready::ours(ingress, &comment.repo).is_none() {
         return Ok(());
@@ -297,27 +371,28 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(),
     Ok(())
 }
 
-/// Before the first event: what a stop left, and each receipt in EVT since the last one
-/// that was saved. The consumer does not give one that it passed before this kind was
+/// Before the first event: what a stop left, and comments from each event kind since
+/// its last saved event. The consumer does not give one that it passed before this kind was
 /// among its filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| crate::invalid("could not read the review receipts");
+    let unread = |_| crate::invalid("could not recover pull request comments");
     for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
         let doc = hub.doc_get(&key).await.map_err(unread)?;
         if doc.is_some_and(|doc| doc.value["settled"] != true) {
             ingress.receipts.due.add(key, hub.clock().now());
         }
     }
-    let missed = &ingress.receipts.missed;
-    let mut scan = missed.scan(hub).await.map_err(unread)?;
-    while let Some(msg) = scan.next().await.map_err(unread)? {
-        // One that is not valid is refused when it is delivered.
-        if let Ok(Some(comment)) = comment(&msg) {
-            take(ingress, hub, &comment).await.map_err(unread)?;
+    for missed in &ingress.receipts.missed {
+        let mut scan = missed.scan(hub).await.map_err(unread)?;
+        while let Some(msg) = scan.next().await.map_err(unread)? {
+            if let Ok(Some(comment)) = comment(&msg) {
+                take(ingress, hub, &comment).await.map_err(unread)?;
+            }
         }
+        scan.finish().await.map_err(unread)?;
     }
-    scan.finish().await.map_err(unread)
+    Ok(())
 }
 
 struct Post<'a>(&'a Ingress);
@@ -371,7 +446,7 @@ async fn post(repo: &ForgejoForge, writer: u64, comment: &Comment) -> Result<(),
     let path = format!("{api}/pulls/{}", comment.pr);
     let pull = repo.get_opt("pull request", &path, MAX_JSON).await;
     let Some(pull) = pull.map_err(|_| "the pull request could not be read")? else {
-        tracing::warn!(pr=%comment.name(), "a reviewed pull request is gone from the forge");
+        tracing::warn!(pr=%comment.name(), "a pull request for a saved comment is gone from the forge");
         return Ok(());
     };
     if pull["number"] != comment.pr {

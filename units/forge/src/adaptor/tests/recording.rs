@@ -212,6 +212,8 @@ async fn contracts_for_signed_facts_and_read() {
                 decisions::DECIDED,
                 decisions::ANSWER,
                 receipts::SUBJECT,
+                receipts::BLOCKED,
+                receipts::DONE,
             ])
             .ways(&["read"])
             .start(read::Reader(ingress))
