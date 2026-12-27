@@ -162,11 +162,15 @@ fn packed() -> [(&'static str, String); 2] {
 
 /// A passing gate build `id`: its record, then its event.
 async fn build(hub: &NatsHub, event: &Value, record: &Value, id: &str) {
+    build_files(hub, event, record, id, &PACK.map(|(name, _)| name)).await;
+}
+
+async fn build_files(hub: &NatsHub, event: &Value, record: &Value, id: &str, files: &[&str]) {
     let mut body = event["body"].clone();
     body["id"] = id.into();
     body["platform"] = std::env::consts::OS.into();
     body["arch"] = std::env::consts::ARCH.into();
-    body["steps"] = json!([{"name":"pack","status":"pass","artifacts":PACK.map(|(name, _)| name)}]);
+    body["steps"] = json!([{"name":"pack","status":"pass","artifacts":files}]);
     let mut doc = body.clone();
     doc["asked"] = record["asked"].clone();
     hub.doc_create(&format!("doc.builder.build.{id}"), doc)
@@ -175,6 +179,99 @@ async fn build(hub: &NatsHub, event: &Value, record: &Value, id: &str) {
     let about: About = serde_json::from_value(event["env"]["about"].clone()).unwrap();
     let draft = Draft::new("evt.builder.built", body).about(about);
     hub.publish(draft.id(format!("built-{id}"))).await.unwrap();
+}
+
+/// This process serves real files to the tester daemon over JetStream. A
+/// request for even the first piece fails the test.
+#[tokio::test]
+async fn local_pack_crosses_processes_without_sending_bytes() {
+    guarded(local_pack()).await;
+}
+
+async fn local_pack() {
+    use std::{io::Write, os::unix::fs::MetadataExt};
+    let contracts = examples::Examples::new();
+    let [root] = contracts.roots();
+    for unit in ["tester", "builder"] {
+        examples::Examples::per_host(&root, unit, true);
+    }
+    let layout = Layout::read(&root).unwrap();
+    let live = LaidOut::start(&layout, &["tester.host-a", "builder.host-a", "operator"]).await;
+    let example = |path: &str| -> Value {
+        serde_json::from_slice(&fs::read(root.join("builder").join(path)).unwrap()).unwrap()
+    };
+    let event = example("evt.builder.built.v1.examples/ok/gate-task.json");
+    let record = example("doc.builder.build.v2.examples/ok/gate-pass-replaced.json");
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let id = "20261219-090500-ab6319";
+    let base = source
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("artifacts")
+        .join(id);
+    fs::create_dir_all(base.join("pack/tests")).unwrap();
+    let payload = base.join("pack/payload");
+    let size = 640u64 << 20;
+    {
+        let mut file = fs::File::create_new(&payload).unwrap();
+        let block = vec![0x31; 1 << 20];
+        for _ in 0..(size >> 20) {
+            file.write_all(&block).unwrap();
+        }
+    }
+    fs::write(base.join("pack/tests.toml"), PACK[0].1).unwrap();
+    let program = base.join("pack/tests/check");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+test "$(wc -c < payload)" -eq {size}
+echo changed > payload
+echo 'test packed ... ok'
+"#
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let builder = live
+        .connect("builder.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let mut requests = builder.requests("builder").await.unwrap();
+    let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
+    let kinds = ["evt.tester.verdict", "evt.tester.not_run"].map(String::from);
+    let mut results = operator.consume("results", &kinds).await.unwrap();
+    let more = format!("builder_root = {:?}", source.path().canonicalize().unwrap());
+    let _daemon = daemon(&live, "tester.host-a", "host-a", dir.path(), &more);
+    let files = ["artifacts/pack/payload", PACK[0].0, PACK[1].0];
+    build_files(&builder, &event, &record, id, &files).await;
+    let start = std::time::Instant::now();
+    for name in files {
+        let d = requests.next().await.unwrap().unwrap();
+        let m = d.message.as_ref().unwrap();
+        assert_eq!(m.env.sender, "tester.host-a");
+        assert_eq!(m.body["step"], name);
+        assert_eq!(m.body["local"], true);
+        let path = base.join(name.strip_prefix("artifacts/").unwrap());
+        let meta = path.metadata().unwrap();
+        let reply = Reply::value(json!({"size":meta.len(),"mode":meta.mode() & 0o777,
+                "path":path,"dev":meta.dev(),"ino":meta.ino()}));
+        builder.answer(m, reply.body(&m.env.id)).await.unwrap();
+        d.ack().await.unwrap();
+    }
+    let run = tokio::select! {
+        run = passed(&mut results,id) => run,
+        _ = requests.next() => panic!("unexpected piece request")
+    };
+    eprintln!("640 MiB pack through verdict in {:?}", start.elapsed());
+    assert_eq!(payload.metadata().unwrap().len(), size);
+    let row = operator
+        .doc_get(&format!("doc.tester.run.{run}"))
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert!(row.get("fetching").is_none());
 }
 
 /// The run of the build `id`, by the tester's next result.

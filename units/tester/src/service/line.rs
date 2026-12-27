@@ -206,6 +206,7 @@ pub(super) fn clear(r: &mut Value) {
         r.remove("waiting_jobs");
         r.remove("held_jobs");
         r.remove("admission");
+        r.remove("fetching");
         r.remove("queue_position");
         r.remove("reason");
     }
