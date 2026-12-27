@@ -83,15 +83,16 @@ fn violations(workflow: &Value) -> Vec<&'static str> {
         }
     }
 
-    let steps = job_map.iter().flat_map(|(name, job)| {
-        job["steps"]
-            .as_sequence()
-            .into_iter()
-            .flatten()
-            .map(move |step| (name, step))
-    });
-    let attest: Vec<_> = steps
-        .clone()
+    let steps = || {
+        job_map.iter().flat_map(|(name, job)| {
+            job["steps"]
+                .as_sequence()
+                .into_iter()
+                .flatten()
+                .map(move |step| (name, step))
+        })
+    };
+    let attest: Vec<_> = steps()
         .filter(|(_, step)| {
             step["uses"]
                 .as_str()
@@ -103,8 +104,7 @@ fn violations(workflow: &Value) -> Vec<&'static str> {
         errors.push("attest the archives once in the build job");
     }
 
-    let verify: Vec<_> = steps
-        .clone()
+    let verify: Vec<_> = steps()
         .filter(|(_, step)| step["run"].as_str().map(str::trim) == Some(VERIFY))
         .collect();
     if !matches!(verify.as_slice(), [(name, step)] if name.as_str() == Some("verify")
@@ -125,7 +125,7 @@ fn violations(workflow: &Value) -> Vec<&'static str> {
         .strip_prefix("${{")
         .and_then(|s| s.strip_suffix("}}"))
         .unwrap_or(guard);
-    let publish: Vec<_> = steps
+    let publish: Vec<_> = steps()
         .filter(|(_, step)| step["run"].as_str().map(str::trim) == Some(PUBLISH))
         .collect();
     if !needs_verify
