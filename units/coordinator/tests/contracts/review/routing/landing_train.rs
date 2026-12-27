@@ -681,25 +681,71 @@ async fn a_cut_retiring_a_member_retries_against_the_newest_train() {
     keeps_contracts(&mut p, &unit);
 }
 
+fn unrelated(seq: u64) -> Message {
+    let mut old = first(seq, PREFIX);
+    let about = old.env.about.as_mut().unwrap();
+    about.pr = Some(43);
+    about.issue = Some(15);
+    old
+}
+
+async fn set_aside(p: &Player, ctx: &Ctx, mut old: Message) -> Message {
+    let seq = old.place.seq;
+    upgrade(p, seq - 2);
+    inject(p, &mut old);
+    assert_eq!(old.place.seq, seq);
+    // A set-aside retains its original place and acceptance time in KV.
+    old.place = old.place.with_accepted_at(p.clock.now());
+    p.hub.cut("doc.coordinator.main.demo", 0);
+    assert!(matches!(lands().handle(ctx, &old).await, Handled::Stuck(_)));
+    old
+}
+
+#[tokio::test]
+async fn a_restored_task_alone_cannot_close_a_fresh_member() {
+    restored_conflict(None, MAIN).await;
+}
+
+#[tokio::test]
+async fn a_restored_member_still_needs_the_right_predecessor() {
+    restored_conflict(Some(40), MAIN).await;
+}
+
+#[tokio::test]
+async fn a_landing_before_the_fresh_push_cannot_be_its_member() {
+    restored_conflict(Some(40), PREFIX).await;
+}
+
+async fn restored_conflict(pr: Option<u64>, previous: &str) {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let mut wrong = second(90);
+    wrong.env.about.as_mut().unwrap().pr = pr;
+    wrong.body["merge"]["previous_main"] = json!(previous);
+    let wrong = set_aside(&p, &ctx, wrong).await;
+    let other = set_aside(&p, &ctx, unrelated(91)).await;
+    p.clock.advance(chrono::Duration::seconds(1));
+    p.hub.remake_stream("EVT");
+    give(&ctx, &prefix(&p, &ctx, 43).await).await;
+    let fresh = saved(&ctx).await;
+    assert!(fresh["train"][LATER].is_object());
+    let result = lands().handle(&ctx, &wrong).await;
+    assert_eq!(decisions(&p, "landed").len(), 1, "{result:?}");
+    assert!(matches!(result, Handled::Refused(_)));
+    give(&ctx, &other).await;
+    assert_eq!(saved(&ctx).await, fresh);
+    give(&ctx, &second(45)).await;
+    let ended: Vec<_> = decisions(&p, "landed").iter().map(|m| on(m).0).collect();
+    assert_eq!(ended, [Some(13), Some(15), Some(12)]);
+    assert!(saved(&ctx).await.get("train").is_none());
+    keeps_contracts(&mut p, &unit);
+}
+
 #[tokio::test]
 async fn a_remade_evt_starts_a_new_landing_history() {
     let (mut p, unit, ctx, _a) = ordinary().await;
     let a = prefix(&p, &ctx, 43).await;
     give(&ctx, &a).await;
-    let mut old = first(90, PREFIX);
-    let about = old.env.about.as_mut().unwrap();
-    about.pr = Some(43);
-    about.issue = Some(15);
-    upgrade(&p, 88);
-    inject(&p, &mut old);
-    assert_eq!(old.place.seq, 90);
-    // A set-aside retains its original place and acceptance time in KV.
-    old.place = old.place.with_accepted_at(p.clock.now());
-    p.hub.cut("doc.coordinator.main.demo", 0);
-    assert!(matches!(
-        lands().handle(&ctx, &old).await,
-        Handled::Stuck(_)
-    ));
+    let old = set_aside(&p, &ctx, unrelated(90)).await;
     p.clock.advance(chrono::Duration::seconds(1));
     p.hub.remake_stream("EVT");
     let mut b = second(1);

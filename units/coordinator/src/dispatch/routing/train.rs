@@ -124,20 +124,15 @@ pub(super) enum Advance {
     Retire(Value),
 }
 
-pub(super) fn valid_restored(m: &Message, l: &Landing) -> bool {
-    m.body
-        .get("train_remaining")
-        .is_none_or(|group| Remaining::read(m, l, group).is_some())
-}
-
 /// Validate before the revisioned main write. The watermark prevents a
 /// replay from installing a new snapshot. It never settles a skipped PR.
+/// Only a place on the current stream can advance that watermark.
 pub(super) async fn advance(
     hub: &dyn Hub,
     value: &mut Value,
     m: &Message,
     l: &Landing,
-    created: Time,
+    stream: Option<Time>,
 ) -> Result<Advance> {
     let suffix = match m.body.get("train_remaining") {
         None => None,
@@ -145,7 +140,7 @@ pub(super) async fn advance(
             let Some(s) = Remaining::read(m, l, group) else {
                 return Ok(Advance::Refuse);
             };
-            if created == s.created && s.after >= m.place.seq {
+            if stream == Some(s.created) && s.after >= m.place.seq {
                 return Ok(Advance::Refuse);
             }
             Some(s)
@@ -170,7 +165,13 @@ pub(super) async fn advance(
         let Some(i) = members.iter().position(|n| l.pr == Some(n.pr)) else {
             continue;
         };
-        if end != tip || !train.matches(i, m, l, suffix.as_ref()) {
+        // Even an identical merge reported before the stream that
+        // witnessed this push cannot be a delivery of this member.
+        if end != tip
+            || !train.matches(i, m, l, suffix.as_ref())
+            || m.accepted_at()
+                .is_some_and(|at| at < train.remaining.created)
+        {
             return Ok(Advance::Refuse);
         }
         if train.outstanding.remove(&members[i].pr).is_none() {
@@ -179,7 +180,9 @@ pub(super) async fn advance(
         // The tip is already known. Commit this delivery's progress
         // and retire its binding together, only after the pool write.
         let mut retired = value.clone();
-        retired["landed_at"] = json!(last.max(m.place.seq));
+        if stream.is_some() {
+            retired["landed_at"] = json!(last.max(m.place.seq));
+        }
         if train.outstanding.is_empty() {
             trains.remove(tip);
         }
@@ -190,6 +193,9 @@ pub(super) async fn advance(
         }
         return Ok(Advance::Retire(retired));
     }
+    let Some(created) = stream else {
+        return Ok(Advance::Save);
+    };
     if last >= m.place.seq {
         return Ok(Advance::Save);
     }

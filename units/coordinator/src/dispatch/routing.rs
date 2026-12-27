@@ -771,54 +771,43 @@ impl MainWrite {
                     .await?
                     .is_none(),
             };
-        if !current {
-            if let Fact::Landed(l) = fact
-                && !train::valid_restored(m, l)
-            {
-                return Ok(None);
+        // Check every landing against the live chain, including a
+        // restored delivery that cannot advance either watermark.
+        let saved = old.as_ref().map(|doc| &doc.value).filter(|value| {
+            value
+                .get("created")
+                .is_none_or(|made| *made == json!(created))
+        });
+        let mut value = saved.cloned().unwrap_or_else(|| json!({}));
+        if current {
+            value["created"] = json!(created);
+            let main = if matches!(fact, Fact::Landed(_)) {
+                &m.body["merge"]["resulting_main"]
+            } else {
+                &m.body["main"]
+            };
+            let new = json!({"at":m.place.seq,"main":main});
+            if saved.is_none() || value["at"].as_u64().context("bad main place")? < m.place.seq {
+                value["at"] = new["at"].clone();
+                value["main"] = main.clone();
             }
-            return Ok(Some(write));
-        }
-        let mut value = old
-            .as_ref()
-            .map_or_else(|| json!({}), |doc| doc.value.clone());
-        // No saved place, including the last landing, orders events in
-        // another EVT stream. Keep the old revision for the replacing write.
-        let reset = value
-            .get("created")
-            .is_some_and(|made| *made != json!(created));
-        if reset {
-            value = json!({});
-        }
-        value["created"] = json!(created);
-        let main = if matches!(fact, Fact::Landed(_)) {
-            &m.body["merge"]["resulting_main"]
-        } else {
-            &m.body["main"]
-        };
-        let new = json!({"at":m.place.seq,"main":main});
-        let known = old
-            .as_ref()
-            .filter(|_| !reset)
-            .and_then(|d| known_main(&d.value));
-        if reset || old.is_none() || value["at"].as_u64().context("bad main place")? < m.place.seq {
-            value["at"] = new["at"].clone();
-            value["main"] = main.clone();
-        }
-        // An event that could not read main hides no earlier move.
-        if main.is_string() && known.is_none_or(|(at, _)| at < m.place.seq) {
-            value["known"] = new;
-        } else if let Some((at, main)) = known {
-            value["known"] = json!({"at":at,"main":main});
+            // An event that could not read main hides no earlier move.
+            let known = saved.and_then(known_main);
+            if main.is_string() && known.is_none_or(|(at, _)| at < m.place.seq) {
+                value["known"] = new;
+            } else if let Some((at, main)) = known {
+                value["known"] = json!({"at":at,"main":main});
+            }
         }
         if let Fact::Landed(l) = fact {
-            match Box::pin(train::advance(hub, &mut value, m, l, created)).await? {
+            let stream = current.then_some(created);
+            match Box::pin(train::advance(hub, &mut value, m, l, stream)).await? {
                 train::Advance::Refuse => return Ok(None),
                 train::Advance::Save => (),
                 train::Advance::Retire(retired) => write.after_pool = Some(retired),
             }
         }
-        if old.is_none_or(|doc| doc.value != value) {
+        if current && saved != Some(&value) {
             write.before_pool = Some(value);
         }
         Ok(Some(write))
