@@ -1,5 +1,9 @@
 //! Local Windows builder storage. Keep each checked directory open without
 //! delete sharing for as long as a caller uses a path below it.
+#[path = "job.rs"]
+pub mod job;
+pub mod prepared;
+
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read},
@@ -122,18 +126,22 @@ impl Directory {
         Ok(())
     }
 
-    fn lock(&self, name: &str, wait: bool) -> io::Result<Option<Lock>> {
+    fn lock_file(&self, name: &str, create: bool) -> io::Result<File> {
         // Preserve any cleanup marker on open. Contenders use the same
         // file, including over a crash. Only the OS lock denotes ownership.
-        let file = checked(
+        checked(
             &self.path.join(name),
             File::options()
-                .create(true)
+                .create(create)
                 .truncate(false)
                 .write(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE),
             false,
-        )?;
+        )
+    }
+
+    fn lock(&self, name: &str, wait: bool) -> io::Result<Option<Lock>> {
+        let file = self.lock_file(name, true)?;
         if wait {
             file.lock()?;
         } else {
@@ -234,11 +242,11 @@ impl Checkout {
     }
 
     /// Leave a marker if the supervisor itself dies or cannot confirm cleanup.
-    pub fn supervise(&mut self, run: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+    pub fn supervise<T>(&mut self, run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
         self.lock.0.set_len(1)?;
-        run()?;
+        let value = run()?;
         self.lock.0.set_len(0)?;
-        Ok(())
+        Ok(value)
     }
 }
 
@@ -274,7 +282,10 @@ mod tests {
         drop(checkout);
 
         let mut next = Checkout::try_open(dir.path()).unwrap().unwrap();
-        assert!(next.supervise(|| anyhow::bail!("cleanup failed")).is_err());
+        assert!(
+            next.supervise::<()>(|| anyhow::bail!("cleanup failed"))
+                .is_err()
+        );
         drop(next);
         assert!(Checkout::try_open(dir.path()).is_err());
     }

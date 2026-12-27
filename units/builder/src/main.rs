@@ -11,29 +11,43 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
-mod job;
-
-#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
+    use hgl_ai_builder::windows::{job, prepared};
     use std::{env, path::Path};
     anyhow::ensure!(
         cfg!(all(target_arch = "x86_64", target_env = "msvc")),
-        "build-one requires Windows x64 MSVC"
+        "builder requires Windows x64 MSVC"
     );
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, action, flag, root, tree] = args.as_slice()
+        && command == "builder"
+        && action == "serve"
+        && flag == "--prepared"
+    {
+        return prepared::serve(Path::new(root), Path::new(tree));
+    }
+    if let [command, root, tree, id, step] = args.as_slice()
+        && command == "__prepared-owner"
+    {
+        return prepared::own(Path::new(root), Path::new(tree), id, step);
+    }
     if let [command, tree] = args.as_slice()
         && command == "__checkout-guard"
     {
         return job::supervise(Path::new(tree));
     }
-    let usage = "usage: hgl-ai-builder build-one TREE STEP";
+    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve --prepared ROOT TREE";
     let [command, tree, name] = args.as_slice() else {
         anyhow::bail!(usage);
     };
-    anyhow::ensure!(command == "build-one", usage);
     let name = name.to_str().ok_or_else(|| anyhow::anyhow!(usage))?;
     let tree = Path::new(tree);
-    job::contain_build_one(tree)?;
+    if command == "__prepared-step" {
+        prepared::await_assignment()?;
+    } else {
+        anyhow::ensure!(command == "build-one", usage);
+        job::contain_build_one(tree)?;
+    }
     std::process::exit(
         hgl_ai_builder::windows::run_in_job(tree, name)?
             .code()

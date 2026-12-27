@@ -61,6 +61,34 @@ Run `cargo test --locked --features integration --test integration_installed`
 to exercise an offline build, a compiler error, both cleanup paths, lock
 contention and junction rejection.
 
+### Local Windows service on a prepared tree
+
+`hgl-ai-builder builder serve --prepared ROOT TREE` takes one trusted
+checkout per instance. Use a private, writable local root. Keep instances
+sharing it in the same Windows session. This mode uses local input and
+output only. It neither fetches a commit nor joins the fleet.
+
+The first reply is `{"status":"active"}`, preceded by
+`{"status":"standby"}` if another instance holds intake. Send one JSON
+object per line on stdin and read one reply per line on stdout. Step
+stdout is discarded. Diagnostics go to stderr.
+
+| Request | Effect |
+|---|---|
+| `{"cmd":"run","id":"20261227-110000-123456","step":"compile"}` | Claims the build ID and checkout before reporting `running`. Reused IDs and busy checkouts are refused. |
+| `{"cmd":"status"}` | Reports intake state and the number of this instance's owners. |
+| `{"cmd":"status","id":"20261227-110000-123456"}` | Reports the build across restarts and handovers. |
+| `{"cmd":"cancel","id":"20261227-110000-123456"}` | Signals the owner, even on an older instance, and returns the settled result. |
+| `{"cmd":"wait","id":"20261227-110000-123456"}` | Blocks this input stream until the result is available. |
+| `{"cmd":"drain"}`, `{"cmd":"resume"}` | Refuse or resume new work. Running builds continue. |
+| `{"cmd":"handover"}` | Releases intake, replies `handover` and exits once its owners finish. EOF does the same without a reply. |
+
+Each owner holds its file in `ROOT/live` through job cleanup, checkout
+release and the local result write. A successor can use another tree
+while that owner finishes. Killing the service stops its unfinished jobs.
+An admitted ID left without a final result or a live owner reads as
+`stopped`. Completed steps report `pass` or `fail` and their exit code.
+
 ## Running
 
 `hgl-ai-builder builder serve` reads the kit's hub settings and

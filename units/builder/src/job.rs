@@ -1,7 +1,7 @@
 //! The supervisor owns the checkout and job outside the build-one process
 //! tree. Killing build-one cannot release the checkout before the job drains.
+use super::Checkout;
 use anyhow::{Context, Result};
-use hgl_ai_builder::windows::Checkout;
 use std::{
     io::{self, Read, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -28,32 +28,33 @@ use windows_sys::Win32::{
     },
 };
 
-/// Pass the real process handle as the supervisor's stdin. No PID lookup,
-/// named job or inheritable job handle. Only the supervisor writes the reply.
-pub(super) fn contain_build_one(tree: &Path) -> Result<()> {
+/// Pass a real process handle as the supervisor's stdin. No PID lookup,
+/// named job or inheritable job handle.
+fn process_input(access: u32) -> Result<Stdio> {
     let mut process = ptr::null_mut();
     // SAFETY: turn the current process pseudo-handle into an owned handle
     // with just the rights needed for job assignment and waiting.
     let process = unsafe {
         let this = GetCurrentProcess();
-        if DuplicateHandle(
-            this,
-            this,
-            this,
-            &mut process,
-            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-            0,
-            0,
-        ) == 0
-        {
+        if DuplicateHandle(this, this, this, &mut process, access, 0, 0) == 0 {
             return Err(io::Error::last_os_error()).context("duplicate builder handle");
         }
         OwnedHandle::from_raw_handle(process)
     };
+    Ok(Stdio::from(process))
+}
+
+pub(super) fn service_input() -> Result<Stdio> {
+    process_input(PROCESS_SYNCHRONIZE)
+}
+
+pub fn contain_build_one(tree: &Path) -> Result<()> {
     let mut guard = Command::new(std::env::current_exe()?)
         .arg("__checkout-guard")
         .arg(tree)
-        .stdin(Stdio::from(process))
+        .stdin(process_input(
+            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+        )?)
         .stdout(Stdio::piped())
         .spawn()?;
     // The supervisor intentionally outlives us. It replies only after we
@@ -69,11 +70,30 @@ pub(super) fn contain_build_one(tree: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn supervise(tree: &Path) -> Result<()> {
+pub fn supervise(tree: &Path) -> Result<()> {
     let mut checkout =
         Checkout::try_open(tree)?.ok_or_else(|| anyhow::anyhow!("checkout already in use"))?;
     let input = io::stdin();
-    let builder = input.as_raw_handle();
+    let job = assign(&input)?;
+    checkout.supervise(|| {
+        // A broken pipe means the builder went away before the reply.
+        let mut reply = io::stdout().lock();
+        let _ = reply.write_all(&[1]).and_then(|_| reply.flush());
+        // SAFETY: the builder handle has SYNCHRONIZE. Waiting for it before
+        // termination preserves the builder's own exit status.
+        if unsafe { WaitForSingleObject(input.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+            return Err(io::Error::last_os_error()).context("wait for builder exit");
+        }
+        job.finish()
+    })
+}
+
+pub(super) struct Job {
+    job: OwnedHandle,
+    port: OwnedHandle,
+}
+
+pub(super) fn assign(builder: &impl AsRawHandle) -> Result<Job> {
     // SAFETY: private, non-inheritable handles. Both calls return NULL on
     // failure and otherwise transfer ownership to the supervisor.
     let (port, job) = unsafe {
@@ -94,8 +114,8 @@ pub(super) fn supervise(tree: &Path) -> Result<()> {
         CompletionKey: ptr::null_mut(),
         CompletionPort: port.as_raw_handle(),
     };
-    // SAFETY: the structures match their information classes. The standard
-    // handle and both owned handles remain open through cleanup.
+    // SAFETY: the structures match their information classes. The builder
+    // handle and both owned handles are live throughout assignment.
     unsafe {
         if SetInformationJobObject(
             job.as_raw_handle(),
@@ -115,26 +135,21 @@ pub(super) fn supervise(tree: &Path) -> Result<()> {
         {
             return Err(io::Error::last_os_error()).context("associate job completion port");
         }
-        if AssignProcessToJobObject(job.as_raw_handle(), builder) == 0 {
+        if AssignProcessToJobObject(job.as_raw_handle(), builder.as_raw_handle()) == 0 {
             return Err(io::Error::last_os_error()).context("join step job");
         }
     }
-    checkout.supervise(|| {
-        // A broken pipe means the builder went away before the reply.
-        let mut reply = io::stdout().lock();
-        let _ = reply.write_all(&[1]).and_then(|_| reply.flush());
-        // SAFETY: the builder handle has SYNCHRONIZE. Waiting for it before
-        // termination preserves the builder's own exit status.
-        unsafe {
-            if WaitForSingleObject(builder, INFINITE) != WAIT_OBJECT_0 {
-                return Err(io::Error::last_os_error()).context("wait for builder exit");
-            }
-            if TerminateJobObject(job.as_raw_handle(), 1) == 0 {
-                return Err(io::Error::last_os_error()).context("end step descendants");
-            }
+    Ok(Job { job, port })
+}
+
+impl Job {
+    pub(super) fn finish(self) -> Result<()> {
+        // SAFETY: the private job and completion port remain open through drain.
+        if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
+            return Err(io::Error::last_os_error()).context("end step descendants");
         }
-        drain(job.as_raw_handle(), port.as_raw_handle())
-    })
+        drain(self.job.as_raw_handle(), self.port.as_raw_handle())
+    }
 }
 
 // Termination requests cancellation of pending writes. The job's active
