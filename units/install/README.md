@@ -305,6 +305,172 @@ HGL_AI_HOST_FILE=$v3/operator.toml "$v3/bin/hgl-ai" schedule tick NAME --reason 
 The command refuses a held lease. Otherwise it gives one immediate tick,
 records the operator and reason, and leaves planned ticks unchanged.
 
+## Before adding a Mac
+
+Give the owner the reviewed `mac-host.sh` alone. From its directory, in an
+ordinary login, run `/usr/bin/env -i /bin/sh ./mac-host.sh --check` (#6159).
+This inventory needs no profile, network, sudo or service login. It reads
+system limits, space, occupied local role IDs, launchd and slot selections.
+It checks tool locations without running the tools. A system compiler may
+be a stub. The SDK reading comes from the selected developer directory.
+
+`unknown` or `incomplete` means the reading could not be confirmed. An
+override and a running job can disagree during handover. `DONE:` means the
+inventory finished. It does not authorize a switch. Private configuration,
+the shared memory budget and the build login's actual tools still need
+verification. This version accepts only `--check`.
+
+### Fixed shares for simultaneous builds
+
+Use the reviewed installer's read-only check before staging both workers.
+The build stage is the caller's private 0600 file. Keep the old builder's
+configuration on its own host and out of both v3 homes.
+
+```sh
+hgl-ai-install install mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG
+```
+
+Once v2 has retired and its work has finished, pass 0 for its share and
+redirect from `/dev/null`.
+Otherwise the v2 configuration must set a positive `builder.step_memory_gib`
+within that share. The report gives the configured places, pool and reserve.
+
+In each worker's `settings.resources` set positive `concurrency`,
+`step_jobs` and `step_pool_gib`. Set the builder's `step_max_parallel=1`.
+The two pools, the v2 share and positive headroom for
+the system, seats and peaks must fit physical RAM. Each pool must also fit
+after its own `step_reserve_gib`. Memory scratch comes out of the tester's
+pool once. It must leave space for tests.
+
+Budget `V3_JOBS` across both workers. Each uses `slots` (default
+`concurrency`) times `step_jobs`. Leave `jobs_by_step` empty on both workers.
+Recipes and live rules can still exceed these defaults (#6180, #6181).
+Keep a host requiring a strict ceiling out of routing until that is enforced.
+
+The check only reads startup settings. Before routing work, verify the
+running v2 builder's figures separately. Check v3 overrides with
+`build resources` and `test resources`. Reservations can be exceeded.
+On macOS `cap` limits each command tree. Its host-wide admission settings
+apply on Linux only (#6176).
+
+### Fresh dedicated Mac with worker pairs
+
+`install mac-host < profile > mac.sh` prints a host-specific script for
+review. Generate it in the private input directory. Keep the inputs, output
+and their digests off the forge. Use the same reviewed installer revision
+for generation and execution. Do not combine this with the four-job
+bootstrap or the bridge migration below.
+
+| Local input | Contents |
+|---|---|
+| `build.toml`, `deploy.toml` | Private 0600 `install stage` files for the same host, endpoint and `uname -n`, under different role names |
+| `build.tar` | Native toolchain, private Cargo and Git settings, read-only forge include, worker keys, contracts, tools (including nats, nats-server and node), programs and stage sources |
+| `deploy.tar` | Host deploy-agent key, contracts, archived manifests and stage sources. Only a seat host also takes the bridge key, roles, adaptors and all three Codex executables |
+| `install`, `helper`, `reboot` | Reviewed native hgl-ai-install, hgl-ai-deploy-mac and hgl-ai-reboot-mac |
+
+Use reviewed archives relative to each new home. Include only inputs,
+no queues, prior installation state, operator keys or signing keys.
+Extracted private directories need mode 0700, secrets 0600. Only the
+respective unprivileged role extracts its archive. Stage paths refer to the
+final homes `PARENT/build` and `PARENT/deploy`. Use the build stage described
+below with disk scratch. The agent settings follow “The deploy agent of a
+Mac”, with `UNITS=PARENT/units`. Use exactly builder and tester (both
+services), deploy (no service), and bridge (service) only where requested.
+Include each unit's archived manifest. A deploy-only stage has exactly
+`deploy-agent.HOST` and no seat or AI programs.
+
+The profile is TOML. Supply all fields locally.
+
+| Field | Value |
+|---|---|
+| `parent` | New direct child of /Library containing v3 |
+| `build_uid`, `deploy_uid` | Distinct free IDs in 450–499. Both stage users start with an underscore and contain v3 |
+| `bridge` | false for a worker-only host |
+| `headroom_gib`, `v2_gib`, `v3_jobs` | As in the share check above |
+| `v2_label` | Existing builder label without the standby suffix |
+| `[retire]` | Required only without a bridge. Supply the hub label `lane`, login `user`, numeric `uid` and reviewed `plist_sha256` of the single enabled v2 builder |
+| `v2_config` | Only with a positive v2 share on a seat host. Absolute path to the active builder's private config |
+| `min_free_kib`, `min_files`, `min_processes` | Positive floors for space including rollback, open files and processes. No global changes |
+| `exit_seconds` | Positive launchd allowance at least as long as the longest job |
+| `verify_seconds` | Optional positive wait for worker startup and v2 recovery. Defaults to 60. Both require three stable PID observations |
+| `[release]` | Each agent unit by name with its staged COMMIT.BUILD |
+| `[sha256]` | Lowercase hex for install, helper, reboot, "build.tar" and "deploy.tar" |
+
+Worker-only hosts require `bridge=false` and `v2_gib=0`. For example,
+on a daytime worker set `headroom_gib=80`, `v3_jobs=8` and both workers'
+`settings.resources` to
+`concurrency=1`, `step_pool_gib=24` and `step_jobs=4`, with no named
+overrides. Set `step_max_parallel=1` on the builder only. Adjust places,
+pools, jobs and headroom to the approved shares. The dry plan prints the
+configured figures. Startup defaults can be overridden by recipes and live
+rules. No bridge, AI login or seat credentials belong here.
+
+State `includes=["hgl-ai#3193"]` in the tester service's program when
+verified. Bare builder and tester commands on a seat take no settings
+or includes. Generation checks stage inputs and pins both worker service
+files. Replay compares both files under the stage locks before stopping
+v2, even when interrupted before the stage marker was written.
+Activation checks them again under the locks.
+
+Review `/usr/bin/env -i /bin/sh ./mac.sh --dry-run` as an ordinary user.
+It prints the plan without inspecting the target. For an inventory use
+`mac-host.sh --check`. Before a switch get clearance, exclude the new
+roles from placement and keep deploy orders off the host. Keep an
+intermittent host out of landing traffic pending #6162–#6166.
+
+For a worker-only host the hub operator identifies the local builder
+`$lane` and every row whose `proxy` is that label in
+`hgl-ai builder list --json`. Run `hgl-ai builder retire LABEL` for each,
+then set `at=$(date -u +%Y%m%dT%H%M%SZ)`. Confirm accepted and queued work
+has settled on every lane. From subsequent heartbeats prepare the private
+report on the hub using the same shell.
+
+```sh
+umask 077
+hgl-ai builder list --json > builders.jsonl &&
+jq -se --arg lane "$lane" --arg at "$at" '
+  map(select(.label == $lane or .proxy == $lane)) |
+  if any(.label == $lane) then {retired_at:$at,builders:.} else error("missing local lane") end
+' builders.jsonl > retired.json
+```
+
+Include only `retired.json` in the kit from this step. Root requires
+each lane to be reachable, retired and idle with the local PID, updated
+after retirement and less than 120 seconds ago. Refresh the report if stale.
+The script stages both private homes with the reviewed installer under
+their respective logins and checks the tools while v2 is still running.
+Under both stage locks it rechecks the worker settings, job and retirement
+report before disabling and unloading v2. If the report ages out, refresh
+it and rerun. The plist and work stay in place. A seat host keeps v2 running.
+
+For an authorized run use one noninteractive root invocation in a protected
+root-owned 0700 kit directory. Use single-link root copies, 0700 for
+`mac.sh` and `install`, 0600 for the rest. Verify the reviewed script
+digest independently before execution. Run `/usr/bin/env -i /bin/sh ./mac.sh
+--apply`. It performs the same preflight as the generated script's
+`--check` before creating the parent.
+
+On `STOPPED at`, preflight refusals leave the target alone. A failure
+during provisioning, private stage, role checks or startup can leave
+partial state. Correct the cause and repeat the identical kit. Do not
+edit a journal. `DONE:` still needs hub health, live resources, SDK and
+access checks before routing. After an external drain, undo locally as
+root with `/usr/bin/env -i /bin/sh ./mac.sh --back`. This unloads the
+initial jobs, removes the grant and boot files and restores the saved
+v2 job. It retains accounts, work and journals. Verify the old builder
+before the operator runs `hgl-ai builder resume LABEL` for each retired lane.
+Routing stays with the operator. Once deploy has rolled, use its rollback
+and handover procedures. The bootstrap refuses a changed slot or binary.
+
+If a permanent kit error prevented staging, use the original kit's
+`--back` first. Before unit creation only, run
+`/usr/bin/env -i /bin/sh ./mac.sh --retire-plan` with that kit. It requires
+the undo record, no grant or jobs and a restored v2 builder on a worker-only
+host. It archives the prior homes and programs under a private root directory
+and keeps the role identities. Generate the corrected kit for the same roles,
+repeat the retirement checks and apply. A partial account can resume only
+with the UUID recorded by root before creation.
+
 ## The build home of a Mac
 
 The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them

@@ -1620,6 +1620,10 @@ async fn admit_while(
         return Ok(Admitted::Lead);
     }
     let id = field(r, "id")?;
+    // A build that a peer took over from here does other work now: the host is one of its
+    // inputs.
+    let here = r["host"].as_str().unwrap_or_default();
+    let moved = |other: &Value| other["host"] != here && had(other, here);
     let mut attached = None;
     let stopped = Arc::new(tokio::sync::Notify::new());
     let wake = stopped.clone();
@@ -1653,9 +1657,8 @@ async fn admit_while(
                     }
                 }
             }
-            // One that moved to another host does other work: the host is one of its inputs.
-            if d.value["host"] == r["host"]
-                && pending(&d.value)
+            if pending(&d.value)
+                && !moved(&d.value)
                 && (d.value["fingerprint"].is_null() || d.value["fingerprint"] == name)
             {
                 if let Some(free) = release.take() {
@@ -1666,10 +1669,7 @@ async fn admit_while(
                 // With other inputs than before, as a release that is queued again, it may
                 // lead this work no more: read the claim again.
                 let inputs = d.value["fingerprint"].clone();
-                while pending(&d.value)
-                    && d.value["fingerprint"] == inputs
-                    && d.value["host"] == r["host"]
-                {
+                while pending(&d.value) && d.value["fingerprint"] == inputs && !moved(&d.value) {
                     // A running leader ends by itself. A queued one starts only
                     // under the successor, which waits for this build to let go.
                     // One read decides both: a stop after it still wakes the wait.

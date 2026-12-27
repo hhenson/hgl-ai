@@ -31,12 +31,14 @@ fn left(ask: &Message, status: &str) -> Value {
     row
 }
 
-/// A worker of `site` on Linux that takes over builds, and never starts one of them.
-async fn rescuer(site: &Site) -> (Worker, queue::Stopped) {
+/// A worker of `site` on Linux that takes over builds, and never starts one of them: its
+/// only place is taken. A pause of the places would hold up its cleanup too.
+async fn rescuer(site: &Site) -> (Worker, queue::Hold) {
     let worker = live(site).await;
     worker.admit();
-    let stopped = worker.slots.pause();
-    (worker, stopped)
+    let busy = worker.slots.acquire().await.unwrap();
+    assert_eq!(worker.slots.available_permits(), 0);
+    (worker, busy)
 }
 
 /// Time goes on, and the builder of `site` alone gives a sign.
@@ -71,7 +73,7 @@ async fn a_build_moves_only_after_the_grace_and_its_former_attempt_counts_no_mor
         let a = Site::new(&memory, LINUX).await;
         let b = Site::new(&memory, MAC).await;
         let owner = placement::pair(&a, "x86_64").await;
-        let (peer, _stopped) = rescuer(&b).await;
+        let (peer, _busy) = rescuer(&b).await;
         let ask = role_request(FIRST);
         let before = left(&ask, status);
         a.h.doc_create(&key(FIRST), before.clone()).await.unwrap();
@@ -133,8 +135,8 @@ async fn one_of_two_rescuers_gets_the_build() {
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
     let c = Site::new(&memory, "host-c").await;
-    let (first, _one) = rescuer(&b).await;
-    let (second, _two) = rescuer(&c).await;
+    let (first, _busy) = rescuer(&b).await;
+    let (second, _taken) = rescuer(&c).await;
     let row = left(&role_request(FIRST), "running");
     a.h.doc_create(&key(FIRST), row).await.unwrap();
     later(&clock, &b, patience()).await;
@@ -160,7 +162,7 @@ async fn a_builder_that_is_back_in_time_keeps_its_build() {
     let (memory, clock) = fleet();
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
-    let (peer, _stopped) = rescuer(&b).await;
+    let (peer, _busy) = rescuer(&b).await;
     let row = left(&role_request(FIRST), "running");
     a.h.doc_create(&key(FIRST), row).await.unwrap();
     later(&clock, &b, patience()).await;
@@ -200,7 +202,7 @@ async fn a_build_that_was_taken_over_starts_after_a_lost_answer_or_a_restart() {
         let (memory, clock) = fleet();
         let a = Site::new(&memory, LINUX).await;
         let b = Site::new(&memory, MAC).await;
-        let (peer, _stopped) = rescuer(&b).await;
+        let (peer, _busy) = rescuer(&b).await;
         let row = left(&role_request(FIRST), "running");
         a.h.doc_create(&key(FIRST), row).await.unwrap();
         later(&clock, &b, patience()).await;
@@ -210,7 +212,7 @@ async fn a_build_that_was_taken_over_starts_after_a_lost_answer_or_a_restart() {
         assert_eq!(get(b.h.as_ref(), FIRST).await.unwrap().value["host"], MAC);
         assert!(!has(&peer, FIRST));
         if restart {
-            let (next, _stopped) = rescuer(&b).await;
+            let (next, _busy) = rescuer(&b).await;
             next.reconcile_runs(b.h.clone()).await.unwrap();
             assert!(has(&next, FIRST));
             stop(&next).await;
@@ -229,7 +231,7 @@ async fn a_build_waits_for_its_builder_where_no_peer_may_run_it() {
     let (memory, clock) = fleet();
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
-    let (peer, _stopped) = rescuer(&b).await;
+    let (peer, _busy) = rescuer(&b).await;
     let mut pinned = role_request(FIRST);
     pinned.body["host"] = LINUX.into();
     let mut bare = role_request(FIRST);
@@ -270,7 +272,7 @@ async fn a_build_that_was_cancelled_or_whose_task_is_over_does_not_run_on_the_pe
         let (memory, clock) = fleet();
         let a = Site::new(&memory, LINUX).await;
         let b = Site::new(&memory, MAC).await;
-        let (peer, _stopped) = rescuer(&b).await;
+        let (peer, _busy) = rescuer(&b).await;
         let row = left(&role_request(FIRST), "running");
         a.h.doc_create(&key(FIRST), row).await.unwrap();
         let reason = if cancelled {
@@ -310,7 +312,7 @@ async fn a_result_that_an_absent_builder_did_not_tell_is_told() {
     let (memory, clock) = fleet();
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
-    let (peer, _stopped) = rescuer(&b).await;
+    let (peer, _busy) = rescuer(&b).await;
     let mut row = left(&role_request(FIRST), "not-run");
     row["reason"] = "builder host fault".into();
     a.h.doc_create(&key(FIRST), row).await.unwrap();
@@ -333,7 +335,7 @@ async fn a_submitted_artifact_moves_and_its_claim_still_fits() {
         let a = Site::new(&memory, LINUX).await;
         let b = Site::new(&memory, MAC).await;
         let owner = placement::pair(&a, "x86_64").await;
-        let (peer, _stopped) = rescuer(&b).await;
+        let (peer, _busy) = rescuer(&b).await;
         a.control("draining").await;
         b.control("draining").await;
         let (event, id, claim) = landing();
@@ -356,7 +358,9 @@ async fn a_submitted_artifact_moves_and_its_claim_still_fits() {
         );
         assert!(row["landing"].is_number());
         assert!(has(&peer, &id));
-        // Both builders look at the claim again at their next start.
+        // Both builders look at the claim again at their next start. The peer still has it
+        // to look at from its election of the other one.
+        peer.unsubmitted.lock().unwrap().clear();
         let back = placement::pair(&a, "x86_64").await;
         for (worker, h) in [(&back, &a.h), (&peer, &b.h)] {
             worker.resume_artifacts(h.clone(), true).await.unwrap();
@@ -399,13 +403,43 @@ async fn a_builder_that_ends_its_last_builds_is_not_absent() {
     assert!(signs.next().now_or_never().is_none());
 }
 
+/// The host is one of the inputs, so a build that moved away does other work from then on.
+#[tokio::test(start_paused = true)]
+async fn a_build_follows_no_leader_that_has_moved_away() {
+    let (memory, _) = fleet();
+    let h = memory.connect("builder.host-a");
+    let leader = record(FIRST, "running");
+    let mut away = record(FIRST, "queued");
+    away["host"] = MAC.into();
+    away["fingerprint"] = Value::Null;
+    away["moved"] = json!([{"from":LINUX,"at":"20261218T173000Z"}]);
+    let own = record(SECOND, "running");
+    let revision = h.doc_create(&key(FIRST), leader).await.unwrap();
+    h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    // It moves while the other build waits for its result.
+    let end = Cancel::default();
+    let waits = admit_work(&h, &own, CLAIM, &end);
+    tokio::pin!(waits);
+    assert!(waits.as_mut().now_or_never().is_none());
+    h.doc_update(&key(FIRST), away, revision).await.unwrap();
+    assert!(waits.await.unwrap().is_none());
+    assert_eq!(doc(&h, CLAIM).await["id"], SECOND);
+
+    // Or it had moved before.
+    owner::replace(&h, CLAIM, json!({"id":FIRST}))
+        .await
+        .unwrap();
+    assert!(admit_work(&h, &own, CLAIM, &end).await.unwrap().is_none());
+    assert_eq!(doc(&h, CLAIM).await["id"], SECOND);
+}
+
 /// Nobody does anything: the running builder finds the build by itself.
 #[tokio::test(start_paused = true)]
 async fn a_running_builder_takes_over_without_being_asked() {
     let (memory, clock) = fleet();
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
-    let (peer, _stopped) = rescuer(&b).await;
+    let (peer, _busy) = rescuer(&b).await;
     let row = left(&role_request(FIRST), "running");
     a.h.doc_create(&key(FIRST), row).await.unwrap();
     let start = clock.now();

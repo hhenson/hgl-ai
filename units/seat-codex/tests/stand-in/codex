@@ -48,7 +48,11 @@ case "$1" in
     fi
     [ ! -f "$login/refuse" ] || exit 1
     [ ! -f "$login/no-write" ] || exit 0
-    echo '{"tokens":{"account_id":"acct-fixture-0001","access_token":"fixture"}}' > "$CODEX_HOME/auth.json"
+    if [ -f "$login/next-auth.json" ]; then
+      cat "$login/next-auth.json" > "$CODEX_HOME/auth.json"
+    else
+      echo '{"tokens":{"account_id":"acct-fixture-0001","access_token":"fixture"}}' > "$CODEX_HOME/auth.json"
+    fi
     exit 0 ;;
   app-server)
     # hgl-ai#3687: nor may the limits call. The CLI refuses --ignore-user-config here.
@@ -60,6 +64,10 @@ case "$1" in
     echo '{"id":1,"result":{}}'
     ask initialized
     ask account/rateLimits/read
+    if [ -f "$CODEX_HOME/app-server-refresh.json" ]; then
+      cat "$CODEX_HOME/app-server-refresh.json" > "$CODEX_HOME/auth.json"
+      rm -f "$CODEX_HOME/app-server-refresh.json"
+    fi
     echo '{"method":"remoteControl/status/changed","params":{}}'
     if [ -f "$CODEX_HOME/limits.json" ]; then
       echo '{"id":2,"result":'"$(cat "$CODEX_HOME/limits.json")"'}'
@@ -71,7 +79,7 @@ case "$1" in
   exec) shift ;;
   *) exit 2 ;;
 esac
-[ -L "$CODEX_HOME/auth.json" ]
+[ -f "$CODEX_HOME/auth.json" ] && [ ! -L "$CODEX_HOME/auth.json" ]
 grep -q acct-fixture-0001 "$CODEX_HOME/auth.json"
 resume=no
 if [ "$1" = resume ]; then resume=yes; shift; fi
@@ -123,12 +131,21 @@ if [ "$prompt" = hang ]; then
   echo $$ > "$CODEX_HOME/run.pid"
   mkfifo "$CODEX_HOME/block"
 fi
+if [ "$prompt" = wait-renew ]; then
+  exec 3< "$CODEX_HOME/auth.json"
+fi
 echo '{"type":"thread.started","thread_id":"'"$id"'"}'
 echo '{"type":"turn.started"}'
 case "$prompt" in
   swap-captures)
     mv "$CODEX_HOME/captures" "$CODEX_HOME/old-captures"
     ln -s "$(pwd -P)" "$CODEX_HOME/captures" ;;
+  wait-renew)
+    read -r _ < "$CODEX_HOME/continue"
+    cat <&3 > "$CODEX_HOME/auth-before"
+    exec 3<&-
+    [ -f "$CODEX_HOME/auth.json" ] && [ ! -L "$CODEX_HOME/auth.json" ]
+    cat "$CODEX_HOME/auth.json" > "$CODEX_HOME/auth-after" ;;
   hang) exec cat "$CODEX_HOME/block" ;;
   quota) echo '{"type":"turn.failed","error":{"message":"You hit your usage limit."}}'; exit 1 ;;
   refuse) echo '{"type":"turn.failed","error":{"message":"model unavailable"}}'; exit 1 ;;

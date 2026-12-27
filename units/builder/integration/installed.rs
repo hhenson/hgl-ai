@@ -1,3 +1,5 @@
+mod revision;
+
 #[cfg(unix)]
 #[test]
 fn installed_program_reads_a_unit_recipe() {
@@ -87,11 +89,14 @@ Write-Output 'finished'
 }
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
-mod job {
+mod windows {
+    mod prepared;
+
+    use hgl_ai_builder::windows::{BuilderRoot, Checkout};
     use std::{
         fs, io,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::Command,
+        process::{Command, Stdio},
         ptr,
     };
     use windows_sys::Win32::{
@@ -158,17 +163,26 @@ $null = $rescue.WaitOne()
         unsafe { OwnedHandle::from_raw_handle(handle) }
     }
 
+    fn exit_code(process: &OwnedHandle) -> u32 {
+        let mut code = 0;
+        // SAFETY: the process handle and output buffer live through the call.
+        assert_ne!(
+            unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) },
+            0
+        );
+        code
+    }
+
     fn live_process(pid: &str) -> OwnedHandle {
         let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
-        // SAFETY: OpenProcess returns a new handle or NULL. The handle and
-        // output buffer stay valid throughout GetExitCodeProcess.
-        unsafe {
-            let process = owned(OpenProcess(access, 0, pid.parse().unwrap()));
-            let mut code = 0;
-            assert_ne!(GetExitCodeProcess(process.as_raw_handle(), &mut code), 0);
-            assert_eq!(code, STILL_ACTIVE as u32, "fixture {pid} exited early");
-            process
-        }
+        // SAFETY: OpenProcess returns a new handle or NULL.
+        let process = unsafe { owned(OpenProcess(access, 0, pid.parse().unwrap())) };
+        assert_eq!(
+            exit_code(&process),
+            STILL_ACTIVE as u32,
+            "fixture {pid} exited early"
+        );
+        process
     }
 
     fn wait_for_first(handles: &[&dyn AsRawHandle], what: &str) {
@@ -177,6 +191,11 @@ $null = $rescue.WaitOne()
         // test-sleeps: exception: hang guard for fixture readiness and process exit
         let result = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, 120_000) };
         assert_eq!(result, WAIT_OBJECT_0, "waiting for {what}");
+    }
+
+    fn acquired(waiter: std::thread::JoinHandle<()>) {
+        wait_for_first(&[&waiter], "contender to acquire the lock");
+        waiter.join().unwrap();
     }
 
     fn check_cleanup(kill_builder: bool) {
@@ -191,7 +210,7 @@ $null = $rescue.WaitOne()
             .arg("build-one")
             .arg(tree.path())
             .arg("hold")
-            .env("EVENTS", prefix)
+            .env("EVENTS", &prefix)
             .env("PID_FILE", &pids)
             .env(
                 "DESCENDANT",
@@ -209,6 +228,21 @@ $null = $rescue.WaitOne()
         let (step, child) = pids.split_once(' ').unwrap();
         let step = live_process(step);
         let child = live_process(child);
+        let waiting = Event::new(&prefix, "waiting");
+        let path = tree.path().to_owned();
+        let contender = std::thread::spawn(move || {
+            assert!(Checkout::try_open(&path).unwrap().is_none());
+            Event::new(&prefix, "waiting").signal();
+            let _checkout = Checkout::open(&path).unwrap();
+            // Check at acquisition, before the test waits on either process.
+            assert_ne!(
+                exit_code(&child),
+                STILL_ACTIVE as u32,
+                "descendant still running"
+            );
+            assert_ne!(exit_code(&step), STILL_ACTIVE as u32, "step still running");
+        });
+        wait_for_first(&[&waiting.0, &contender], "checkout contention");
         if kill_builder {
             builder.kill().unwrap();
         } else {
@@ -221,8 +255,7 @@ $null = $rescue.WaitOne()
         } else {
             assert_eq!(status.code(), Some(37));
         }
-        wait_for_first(&[&step], "PowerShell exit");
-        wait_for_first(&[&child], "descendant exit");
+        acquired(contender);
     }
 
     #[test]
@@ -233,5 +266,95 @@ $null = $rescue.WaitOne()
     #[test]
     fn killing_builder_ends_step_and_descendants() {
         check_cleanup(true);
+    }
+
+    #[test]
+    fn root_and_build_locks_end_with_the_owner() {
+        const ID: &str = "20261227-123456-abc123";
+        const OWNER: &str = "HGL_TEST_BUILDER_LOCK_OWNER";
+        if let Some(prefix) = std::env::var_os(OWNER) {
+            let root = BuilderRoot::open(std::path::Path::new(".")).unwrap();
+            let _lead = root.try_lead().unwrap().unwrap();
+            let _build = root.try_build(ID).unwrap().unwrap();
+            Event::new(prefix.to_str().unwrap(), "locked").signal();
+            // EOF also frees the fixture if the parent fails an assertion.
+            io::stdin().read_line(&mut String::new()).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!(r"Local\root-{}", std::process::id());
+        let locked = Event::new(&prefix, "locked");
+        let mut owner = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "windows::root_and_build_locks_end_with_the_owner",
+            ])
+            .current_dir(dir.path())
+            .env(OWNER, prefix)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_first(&[&locked.0, &owner], "owner to take both locks");
+        let root = BuilderRoot::open(dir.path()).unwrap();
+        assert!(root.try_lead().unwrap().is_none());
+        assert!(root.try_build(ID).unwrap().is_none());
+        owner.kill().unwrap();
+        wait_for_first(&[&owner], "owner exit");
+        assert!(!owner.wait().unwrap().success());
+        acquired(std::thread::spawn(move || {
+            let _lead = root.lead().unwrap();
+            let _build = root.build(ID).unwrap();
+        }));
+    }
+
+    #[test]
+    fn junctions_cannot_redirect_root_checkout_or_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let outside = base.join("outside");
+        let tree = base.join("tree");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::create_dir(&tree).unwrap();
+        for link in ["alias", r"tree\link", "live"] {
+            let out = Command::new("cmd.exe")
+                .current_dir(base)
+                .args(["/d", "/c", "mklink", "/J", link, "outside"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        assert!(BuilderRoot::open(&base.join("alias/new")).is_err());
+        assert!(BuilderRoot::open(base).is_err());
+        assert!(Checkout::try_open(&base.join("alias/sub")).is_err());
+        assert!(!outside.join("new").exists());
+        assert!(!outside.join("sub/.hgl-ai-checkout.lock").exists());
+
+        fs::write(
+            tree.join("recipe.toml"),
+            r#"
+repo = "tiny"
+[[step]]
+name = "redirect"
+cwd = "link/sub"
+run.windows = "Set-Content escaped yes"
+"#,
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"))
+            .arg("build-one")
+            .arg(&tree)
+            .arg("redirect")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unsafe builder path"),
+            "{out:?}"
+        );
+        assert!(!outside.join("sub/escaped").exists());
+        acquired(std::thread::spawn(move || {
+            let _checkout = Checkout::open(&tree).unwrap();
+        }));
     }
 }
