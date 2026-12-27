@@ -11,8 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::adaptor::proc::NOTE_TOKEN_ENV;
-use crate::hub::relay::{RELAY_ENV, read_line};
+use crate::hub::relay::{NOTE_TOKEN_ENV, RELAY_ENV, read_line};
 use crate::hub::{About, Answer, Draft, Hub, HubError, Revision, new_id};
 
 /// The token of a played turn.

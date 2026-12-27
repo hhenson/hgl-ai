@@ -1216,7 +1216,7 @@ impl Host {
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
         if self.role == Role::Hub {
-            bundle.operator(self, &s.endpoint)?;
+            bundle.operator(self, &settings)?;
         }
         let mut alone = vec![];
         for (role, input) in &s.program {
@@ -1349,7 +1349,7 @@ impl Host {
                     self.issued_for(role)?;
                     self.keeps_places(&input.settings)?;
                 }
-                if self.role.builds() && name != "bridge" {
+                if self.role.builds() && crate::requests::WORKERS.contains(&name) {
                     let tree = contracts.as_ref().context("missing contract tree")?;
                     settings.contracts.insert(name.into(), tree.sha.clone());
                     let work = self.base.join(launch::work_root(name));
@@ -1494,7 +1494,7 @@ impl Host {
         }
         // cap alone holds what these services run, and only apply looks whether it does.
         if self.role == Role::Single && ready.replaces_command(self, "cap") {
-            for app in single_user::SERVICES {
+            for app in single_user::CAP_USERS {
                 ensure!(
                     stopped(self, app),
                     "{app} is not seen stopped. Before cap is replaced: install stop --single-user"
@@ -1505,7 +1505,7 @@ impl Host {
         let jobs: &[&str] = match self.role {
             // A person's own Mac has no queue: apply alone starts a service there.
             Role::Hub | Role::Single => &[],
-            Role::Seat => &["bridge", crate::hub::DEPLOY],
+            Role::Seat => &["bridge", crate::hub::DEPLOY, crate::hub::SCHEDULER],
             Role::Build => &crate::requests::WORKERS,
         };
         for app in jobs {

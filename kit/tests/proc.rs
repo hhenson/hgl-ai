@@ -1,6 +1,6 @@
 //! v2's real-process tests of the process start (`crates/seats/src/proc.rs`, the
 //! `integration-tests` feature), on the shared half. Each waits on the run's end.
-#![cfg(feature = "integration")]
+#![cfg(all(unix, feature = "integration"))]
 
 use hgl_ai_kit::adaptor::proc::testing::{limits, marker, pids, sh};
 use hgl_ai_kit::adaptor::proc::{

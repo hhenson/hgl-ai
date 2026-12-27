@@ -1,10 +1,10 @@
 //! The two homes of a Mac, as `packaging/v3-macos/bootstrap.sh` prepares them
-//! (#2663). The seat role runs the bridge. The build role runs the builder and
+//! (#2663). The seat role can also run the scheduler. The build role runs the builder and
 //! the tester, and has no logins and no bridge (#2775). A home is adopted as it
 //! is: nothing here makes an account or a directory of the bootstrap, asks for
 //! a job or starts one.
 use super::*;
-use crate::{components::Local, requests::WORKERS};
+use crate::{components::Local, hub::SCHEDULER, requests::WORKERS};
 use hgl_ai_kit::Check;
 use rustix::{
     fs::{Dir, statat},
@@ -21,7 +21,7 @@ pub enum Role {
     Single,
 }
 
-const SEAT: [&str; 3] = ["logins", "queue-bridge", "queue-deploy"];
+const SEAT: [&str; 4] = ["logins", "queue-bridge", "queue-deploy", "queue-scheduler"];
 const BUILD: [&str; 2] = ["queue-builder", "queue-tester"];
 /// The rest of what the bootstrap makes in a build home.
 const PRIVATE: [&str; 6] = ["work", "logs", "cache", "credentials", "cargo", "toolchain"];
@@ -111,7 +111,7 @@ impl Role {
             Role::Seat => {
                 ensure!(!worker, "{unit} belongs in the home of the build role");
                 ensure!(
-                    !service || unit == "bridge" || unit == crate::hub::DEPLOY,
+                    !service || matches!(unit, "bridge" | crate::hub::DEPLOY | SCHEDULER),
                     "{unit} runs on the hub's host: remote services need host-specific issuance"
                 );
             }
@@ -126,8 +126,8 @@ impl Role {
                 );
             }
             Role::Single => ensure!(
-                !service || single_user::SERVICES.contains(&unit) && per_host,
-                "{unit} does not run on a single-user Mac, which has the bridge, the builder and the tester of its own host"
+                !service || unit == SCHEDULER || single_user::CAP_USERS.contains(&unit) && per_host,
+                "{unit} does not run on a single-user Mac"
             ),
         }
         Ok(())
@@ -773,8 +773,26 @@ enum Job {
 
 /// The first value of `key` in what `launchctl print` says: that of the job itself.
 pub(super) fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
+    first(text.lines(), key)
+}
+
+/// The first value of `key` in these lines of it.
+fn first<'a>(lines: impl Iterator<Item = &'a str>, key: &str) -> Option<&'a str> {
+    let mut rows = lines.filter_map(|l| l.trim().split_once(" = "));
     rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
+}
+
+/// The lines of the job itself, without those of its endpoints and the like.
+fn top(text: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0;
+    text.lines().filter(move |line| {
+        match line.trim() {
+            "}" => depth -= 1,
+            line if line.ends_with('{') => depth += 1,
+            _ => return depth == 1,
+        }
+        false
+    })
 }
 
 /// The bootstrap's own reading of `launchctl print` (`loaded` there).
@@ -798,16 +816,43 @@ fn job(sys: &dyn System, host: &Host, user: &str, name: &str) -> Job {
     let Some(parent) = host.home.parent() else {
         return Job::Unknown;
     };
+    let program = parent.join(format!("launch-{name}"));
+    asked(sys, name, |text| printed(text, &program, user))
+}
+
+/// What `read` makes of launchd's answer for the job `name`.
+fn asked(sys: &dyn System, name: &str, read: impl Fn(&str) -> Job) -> Job {
     let cmd = Cmd::new("/bin/launchctl")
         .args(["print", &format!("system/org.hgl-ai.v3.{name}")])
         .bounded_output(1 << 20);
     match sys.run(&cmd) {
-        Ok(o) if o.ok() && !o.stdout_invalid => {
-            printed(&o.stdout, &parent.join(format!("launch-{name}")), user)
-        }
+        Ok(o) if o.ok() && !o.stdout_invalid => read(&o.stdout),
         Ok(o) if matches!(o.code, Some(3 | 113 | 125)) => Job::Unregistered,
         _ => Job::Unknown,
     }
+}
+
+/// What launchd says of a job that root's step or a roll loaded, as the root helper reads it
+/// (units/deploy, `src/mac/launchd.rs`): one of these definitions, program and login. It runs
+/// only with a process of its own, whatever its `state` says and its endpoints have.
+fn moved(sys: &dyn System, name: &str, files: &[PathBuf], program: &Path, user: &str) -> Job {
+    asked(sys, name, |text| {
+        let field = |key: &str| first(top(text), key);
+        let ours = files.iter().any(|file| field("path") == file.to_str());
+        if !ours || field("program") != program.to_str() || field("username") != Some(user) {
+            return Job::Unknown;
+        }
+        match field("pid").and_then(|pid| pid.parse::<u32>().ok()) {
+            Some(1..) => Job::Active,
+            _ => Job::Dormant,
+        }
+    })
+}
+
+/// Where launchd finds at boot what `install mac-pairs` and a roll keep there.
+fn at_boot(name: &str) -> PathBuf {
+    let daemons = Path::new("/Library").join("LaunchDaemons");
+    daemons.join(format!("org.hgl-ai.v3.{name}.plist"))
 }
 
 /// Whether launchd will start `app` as soon as its program is there.
@@ -852,13 +897,32 @@ pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
     identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
 }
 
-/// Doctor's rows of the build role's services. The hub's own checks need the operator's
+/// Doctor's rows of the bootstrap's services. The hub's own checks need the operator's
 /// key, which stays on the hub.
 pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     let mut out = vec![];
-    for app in WORKERS {
-        let (job, asked, state) = local(sys, host, &s.user, app);
+    let apps: &[&str] = if host.role == Role::Build {
+        &WORKERS
+    } else if s.program.contains_key(SCHEDULER) {
+        &[SCHEDULER]
+    } else {
+        &[]
+    };
+    for &app in apps {
+        let worker = WORKERS.contains(&app);
         let name = format!("{app} service");
+        match handed_over(host, app) {
+            Ok(false) => {}
+            there => {
+                let (row, program) = rolled(sys, host, &s.user, app, there);
+                out.push(row);
+                if worker && let Some(program) = program {
+                    out.extend(health(sys, host, app, &program));
+                }
+                continue;
+            }
+        }
+        let (job, asked, state) = local(sys, host, &s.user, app);
         let staged = s.program.contains_key(app);
         out.push(match (state, staged) {
             (Local::Stopped, _) if job == Job::Unregistered => Check::fail(
@@ -867,6 +931,11 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
                 "finish the Mac bootstrap, see packaging/v3-macos",
             ),
             (Local::Stopped, false) => Check::ok(name, "inactive, no program staged"),
+            (Local::Stopped, true) if app == SCHEDULER => Check::warn(
+                name,
+                "staged, its launchd job is dormant",
+                "on the chosen scheduler host, run ../launch-scheduler start from the seat home",
+            ),
             (Local::Stopped, true) => Check::warn(
                 name,
                 "inactive: staged, its launchd job is dormant and its queue is empty",
@@ -893,19 +962,125 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
                 )
             }
         });
-        if state == Local::Running && staged {
-            out.extend(health(sys, host, app));
+        if state == Local::Running && staged && worker {
+            let program = host.base.join("services/bin").join(app);
+            out.extend(health(sys, host, app, &program));
         }
     }
     out
 }
 
+/// Doctor's rows of what root's step moved to its own directory from a seat home
+/// (`install mac-pairs`).
+pub(crate) fn seat_rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
+    ["bridge", crate::hub::DEPLOY]
+        .into_iter()
+        .filter_map(|app| match handed_over(host, app) {
+            Ok(false) => None,
+            there => Some(rolled(sys, host, &s.user, app, there).0),
+        })
+        .collect()
+}
+
+/// The row of a unit that deploy rolls here, and its program if that runs.
+fn rolled(
+    sys: &dyn System,
+    host: &Host,
+    user: &str,
+    app: &str,
+    there: Result<bool>,
+) -> (Check, Option<PathBuf>) {
+    let agent = app == crate::hub::DEPLOY;
+    let name = if agent {
+        "deploy agent service".into()
+    } else {
+        format!("{app} service")
+    };
+    let dir = match there.and_then(|_| units(&host.home)) {
+        Ok(units) => units.join(app),
+        Err(e) => {
+            let fix = "inspect the directory units beside this home";
+            return (Check::fail(name, format!("state unsure: {e:#}"), fix), None);
+        }
+    };
+    if agent {
+        // One job: its guard, which starts the agent.
+        let label = crate::hub::AGENT;
+        let guard = [at_boot(label)];
+        let state = moved(sys, label, &guard, &dir.join("hgl-ai-deploy"), user);
+        let why = match state {
+            Job::Active => return (Check::ok(name, "running"), None),
+            Job::Dormant => "launchd has its job, but no process of it",
+            Job::Unregistered => "its launchd job is not loaded",
+            Job::Unknown => "launchd does not say, or has another job of that name",
+        };
+        let fix = format!("inspect it: launchctl print system/org.hgl-ai.v3.{label}");
+        return (Check::fail(name, why, fix), None);
+    }
+    let program = dir.join("bin").join(app);
+    // One file at boot holds the definition of the selected slot.
+    let boot = at_boot(&format!("{app}-a.pair"));
+    let slots = ["a", "b"].map(|slot| {
+        let files = [boot.clone(), dir.join(format!("{slot}.plist"))];
+        moved(sys, &format!("{app}-{slot}"), &files, &program, user)
+    });
+    // As the root helper reads it.
+    let hands_over = fs::read_to_string(dir.join("profile"))
+        .is_ok_and(|text| text.lines().any(|line| line == "hands_over yes"));
+    let verify = format!("ask as root: {}/hgl-ai-deploy verify", dir.display());
+    let half = |runs: &str, other: &str| {
+        format!(
+            "state unsure: slot {runs} runs, but of slot {other} launchd does not say, or has \
+             another job of that name"
+        )
+    };
+    let idle = |runs: &str, other: &str| {
+        format!(
+            "running, slot {runs} of its pair, but launchd has slot {other} without a process, \
+             so no roll can start"
+        )
+    };
+    let row = match slots {
+        [Job::Active, Job::Unregistered] => Check::ok(name, "running, slot a of its pair"),
+        [Job::Unregistered, Job::Active] => Check::ok(name, "running, slot b of its pair"),
+        [Job::Active, Job::Active] if hands_over => Check::ok(
+            name,
+            "running in both slots: the old process ends its work beside the new one",
+        ),
+        [Job::Active, Job::Active] => Check::warn(
+            name,
+            "running in both slots: a roll is under way or was cut off",
+            "hgl-ai deploy status",
+        ),
+        [Job::Active, Job::Unknown] => Check::fail(name, half("a", "b"), verify),
+        [Job::Unknown, Job::Active] => Check::fail(name, half("b", "a"), verify),
+        [Job::Unknown, _] | [_, Job::Unknown] => Check::fail(
+            name,
+            "state unsure: launchd does not say, or has another job of that name",
+            verify,
+        ),
+        [Job::Active, Job::Dormant] => Check::warn(name, idle("a", "b"), verify),
+        [Job::Dormant, Job::Active] => Check::warn(name, idle("b", "a"), verify),
+        [Job::Dormant, _] | [_, Job::Dormant] => Check::fail(
+            name,
+            "not running: launchd has its slot, but no process of it",
+            verify,
+        ),
+        [Job::Unregistered, Job::Unregistered] => Check::fail(
+            name,
+            "not running: neither slot of its pair is loaded",
+            verify,
+        ),
+    };
+    let runs = slots.contains(&Job::Active) && !slots.contains(&Job::Unknown);
+    (row, runs.then_some(program))
+}
+
 /// The worker's report on its own settings, asked of its program and not of
 /// the hub.
-pub(super) fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
+pub(super) fn health(sys: &dyn System, host: &Host, app: &str, exe: &Path) -> Vec<Check> {
     let group = if app == "tester" { "test" } else { app };
     let run = || -> Result<Vec<Check>> {
-        let exe = host.base.join("services/bin").join(app);
         let file = host.base.join("services").join(format!("{app}.toml"));
         let cmd = Cmd::new(exe.to_str().context("bad program path")?)
             .args([group, "health", "--json"])
@@ -932,7 +1107,8 @@ pub(super) mod home {
 
     /// The directories that the bootstrap makes for each role, and the build
     /// user's own toolchain.
-    pub const SEAT_DIRS: &str = "work logs cache credentials bin logins queue-bridge queue-deploy";
+    pub const SEAT_DIRS: &str =
+        "work logs cache credentials bin logins queue-bridge queue-deploy queue-scheduler";
     pub const BUILD_DIRS: &str =
         "work logs cache credentials bin cargo queue-builder queue-tester toolchain toolchain/bin";
 
@@ -1001,6 +1177,7 @@ mod tests {
             ("seat", SEAT_DIRS, "queue-tester"),
             ("build", BUILD_DIRS, "logins"),
             ("build", BUILD_DIRS, "queue-deploy"),
+            ("build", BUILD_DIRS, "queue-scheduler"),
         ] {
             let home = Home::new(&format!("{dirs} {other}"))?;
             let e = home.open().err().context(role)?.to_string();
@@ -1077,8 +1254,8 @@ mod tests {
         Ok(())
     }
 
-    /// launchd with these answers for the workers, and their programs.
-    struct Mac<'a>(BTreeMap<&'a str, Output>);
+    /// launchd with these answers for the workers, and the tester's program at that place.
+    struct Mac<'a>(BTreeMap<&'a str, Output>, PathBuf);
     impl System for Mac<'_> {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
             if cmd.program == "/bin/launchctl" {
@@ -1086,8 +1263,7 @@ mod tests {
                 let job = cmd.args[1].strip_prefix("system/org.hgl-ai.v3.").unwrap();
                 return Ok(self.0[job].clone());
             }
-            let app = Path::new(&cmd.program).file_name().unwrap();
-            assert_eq!(app, "tester");
+            assert_eq!(Path::new(&cmd.program), self.1);
             assert_eq!(cmd.args, ["test", "health", "--json"]);
             let file = cmd.env.iter().find(|(k, _)| k == "HGL_AI_HOST_FILE");
             assert!(file.unwrap().1.ends_with("/services/tester.toml"));
@@ -1095,6 +1271,29 @@ mod tests {
                 r#"{"version":"7","checks":[{"level":"ok","name":"root"}]}"#,
             ))
         }
+    }
+
+    #[test]
+    fn doctor_checks_the_scheduler_job_and_queue_together() -> Result<()> {
+        let home = Home::new(SEAT_DIRS)?;
+        let host = home.open()?;
+        let parent = home.path.parent().unwrap().display();
+        let mut s = Settings::bootstrap("one", "seat", "nats://127.0.0.1:0");
+        s.program.insert(SCHEDULER.into(), "0".into());
+        let level = |state: &str| {
+            let job = Output::success(format!(
+                "state = {state}\nprogram = {parent}/launch-scheduler\nusername = seat\n"
+            ));
+            let report = rows(&Mac([(SCHEDULER, job)].into(), PathBuf::new()), &host, &s);
+            assert_eq!(report.len(), 1);
+            assert_eq!(report[0].name, "scheduler service");
+            report[0].level
+        };
+        assert_eq!(level("not running"), Level::Warn);
+        put(&home.path.join("queue-scheduler/ready"), "", 0o600)?;
+        assert_eq!(level("not running"), Level::Fail);
+        assert_eq!(level("running\npid = 41"), Level::Ok);
+        Ok(())
     }
 
     #[test]
@@ -1108,13 +1307,12 @@ mod tests {
             ))
         };
         let mut s = Settings::bootstrap("one", "_v3b", "nats://127.0.0.1:0");
-        let look = |s: &Settings, builder: Output, tester: Output| {
-            rows(
-                &Mac([("builder", builder), ("tester", tester)].into()),
-                &host,
-                s,
-            )
+        let mac = |builder: Output, tester: Output| {
+            let jobs = [("builder", builder), ("tester", tester)];
+            Mac(jobs.into(), host.base.join("services/bin/tester"))
         };
+        let look =
+            |s: &Settings, builder: Output, tester: Output| rows(&mac(builder, tester), &host, s);
         let dormant = |job: &str| said(job, "not running");
         let running = |job: &str| said(job, "running\n\tpid = 41");
         let levels = |rows: &[Check]| rows.iter().map(|r| r.level).collect::<Vec<_>>();
@@ -1148,10 +1346,174 @@ mod tests {
         ] {
             let out = look(&s, builder.clone(), tester.clone());
             assert_eq!(levels(&out), [Level::Fail, Level::Fail], "{out:?}");
-            let mac = Mac([("builder", builder), ("tester", tester)].into());
+            let mac = mac(builder, tester);
             for app in WORKERS {
                 assert_eq!(local(&mac, &host, "_v3b", app).2, Local::Unsure);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_reads_the_slots_of_what_deploy_rolls_here() -> Result<()> {
+        let home = Home::new(BUILD_DIRS)?;
+        let host = home.open()?;
+        let units = units(&home.path)?;
+        let s = Settings::bootstrap("one", "_v3b", "nats://127.0.0.1:0");
+        for app in WORKERS {
+            fs::create_dir_all(units.join(app))?;
+        }
+        let boot = at_boot("tester-a.pair");
+        let said = |job: &str, file: &Path, state: &str| {
+            Output::success(format!(
+                "system/org.hgl-ai.v3.{job} = {{\n\tpath = {}\n\tstate = {state}\n\tprogram = {}\n\tusername = _v3b\n\tendpoints = {{\n\t\tpid = 77\n\t}}\n}}\n",
+                file.display(),
+                units.join("tester/bin/tester").display()
+            ))
+        };
+        let runs = |slot: &str| said(&format!("tester-{slot}"), &boot, "running\n\tpid = 41");
+        let is = |slot: &str, state: &str| {
+            let file = units.join(format!("tester/{slot}.plist"));
+            said(&format!("tester-{slot}"), &file, state)
+        };
+        let gone = || Output::failure(113, "");
+        // The bootstrap's own jobs are not asked for: `Mac` knows none.
+        let look = |a: Output, b: Output| {
+            let jobs = [
+                ("builder-a", gone()),
+                ("builder-b", gone()),
+                ("tester-a", a),
+                ("tester-b", b),
+            ];
+            rows(
+                &Mac(jobs.into(), units.join("tester/bin/tester")),
+                &host,
+                &s,
+            )
+        };
+        // An endpoint's process is none of the job, and a start that is due is no process.
+        for idle in ["not running", "spawn scheduled", "running\n\tpid = 0"] {
+            for (a, b, detail) in [
+                (
+                    runs("a"),
+                    is("b", idle),
+                    "slot a of its pair, but launchd has slot b",
+                ),
+                (
+                    is("a", idle),
+                    runs("b"),
+                    "slot b of its pair, but launchd has slot a",
+                ),
+            ] {
+                let out = look(a, b);
+                assert_eq!(out[1].level, Level::Warn, "{idle}: {out:?}");
+                assert!(out[1].detail.contains(detail), "{idle}: {out:?}");
+                assert!(out[1].detail.contains("no roll can start"), "{out:?}");
+                assert_eq!(out.last().unwrap().name, "tester root");
+            }
+            for (a, b) in [(is("a", idle), gone()), (gone(), is("b", idle))] {
+                let out = look(a, b);
+                assert_eq!(out.len(), 2, "{idle}: {out:?}");
+                assert_eq!(out[1].level, Level::Fail, "{idle}: {out:?}");
+            }
+        }
+        for (a, b, level, detail) in [
+            (runs("a"), gone(), Level::Ok, "slot a"),
+            (gone(), runs("b"), Level::Ok, "slot b"),
+            (is("a", "running\n\tpid = 41"), gone(), Level::Ok, "slot a"),
+            (runs("a"), runs("b"), Level::Warn, "cut off"),
+        ] {
+            let out = look(a, b);
+            assert!(out[0].detail.contains("neither slot"), "{out:?}");
+            assert_eq!(out[0].level, Level::Fail);
+            assert_eq!(out[1].level, level, "{out:?}");
+            assert!(out[1].detail.contains(detail), "{out:?}");
+            // The program that runs answers for itself.
+            assert_eq!(out.last().unwrap().name, "tester root");
+        }
+        fs::write(units.join("tester/profile"), "binary /x\nhands_over yes\n")?;
+        let out = look(runs("a"), runs("b"));
+        assert_eq!(out[1].level, Level::Ok, "{out:?}");
+
+        // Another definition, program or login under the slot's label. The other slot stays
+        // named.
+        let other = |from: &str, to: &str| Output::success(runs("a").stdout.replace(from, to));
+        let foreign = [
+            other(boot.to_str().unwrap(), at_boot("other").to_str().unwrap()),
+            // The definition of the other slot.
+            said(
+                "tester-a",
+                &units.join("tester/b.plist"),
+                "running\n\tpid = 41",
+            ),
+            other("/bin/tester", "/bin/other"),
+            other("_v3b", "_v3s"),
+            Output::failure(1, ""),
+        ];
+        for a in foreign {
+            let out = look(a.clone(), runs("b"));
+            assert_eq!(out.len(), 2, "{out:?}");
+            assert_eq!(out[1].level, Level::Fail, "{out:?}");
+            assert!(
+                out[1].detail.contains("slot b runs, but of slot a"),
+                "{out:?}"
+            );
+            let out = look(a, gone());
+            assert_eq!((out.len(), out[1].level), (2, Level::Fail), "{out:?}");
+            assert!(!out[1].detail.contains("runs"), "{out:?}");
+        }
+        let out = look(runs("a"), Output::failure(1, ""));
+        assert!(
+            out[1].detail.contains("slot a runs, but of slot b"),
+            "{out:?}"
+        );
+        let out = look(gone(), gone());
+        assert_eq!((out.len(), out[1].level), (2, Level::Fail), "{out:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_shows_the_bridge_and_the_agent_once_root_has_moved_them() -> Result<()> {
+        let home = Home::new(SEAT_DIRS)?;
+        let host = home.open()?;
+        let units = units(&home.path)?;
+        let s = Settings::bootstrap("one", "_v3s", "nats://127.0.0.1:0");
+        let none = Mac(BTreeMap::new(), PathBuf::new());
+        assert!(seat_rows(&none, &host, &s).is_empty());
+        for app in ["bridge", "deploy"] {
+            fs::create_dir_all(units.join(app))?;
+        }
+        let said = |file: &str, program: &str, state: &str| {
+            let (file, program) = (at_boot(file), units.join(program));
+            Output::success(format!(
+                "x = {{\n\tpath = {}\n\tstate = {state}\n\tprogram = {}\n\tusername = _v3s\n}}\n",
+                file.display(),
+                program.display()
+            ))
+        };
+        let bridge = said("bridge-a.pair", "bridge/bin/bridge", "running\n\tpid = 41");
+        let agent = |state: &str| said("deploy-agent", "deploy/hgl-ai-deploy", state);
+        let look = |agent: Output| {
+            let gone = Output::failure(113, "");
+            let jobs = [
+                ("bridge-a", bridge.clone()),
+                ("bridge-b", gone),
+                ("deploy-agent", agent),
+            ];
+            seat_rows(&Mac(jobs.into(), PathBuf::new()), &host, &s)
+        };
+        let out = look(agent("running\n\tpid = 42"));
+        let names: Vec<_> = out.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["bridge service", "deploy agent service"]);
+        assert!(out.iter().all(|r| r.level == Level::Ok), "{out:?}");
+        for agent in [
+            agent("not running"),
+            agent("spawn scheduled"),
+            said("other", "deploy/hgl-ai-deploy", "running\n\tpid = 42"),
+            Output::failure(113, ""),
+            Output::failure(1, ""),
+        ] {
+            assert_eq!(look(agent)[1].level, Level::Fail);
         }
         Ok(())
     }
