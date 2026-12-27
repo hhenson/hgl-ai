@@ -371,11 +371,17 @@ fi
             wanted.push(format!("enable {unit}-a"));
             wanted.push(format!("bootstrap {unit}-a"));
         }
-        wanted.extend(["enable deploy-agent".into(), "bootstrap deploy-agent".into()]);
+        wanted.extend([
+            "enable deploy-agent".into(),
+            "bootstrap deploy-agent".into(),
+        ]);
         assert_eq!(mac.calls(), wanted);
         for unit in WORKERS {
             assert!(!mac.there(&format!("build/queue-{unit}/ready")));
-            assert_eq!(mac.read(&format!("units/{unit}/bin/{unit}")), format!("{unit} 1"));
+            assert_eq!(
+                mac.read(&format!("units/{unit}/bin/{unit}")),
+                format!("{unit} 1")
+            );
             let job = mac.read(&format!("state/loaded.org.hgl-ai.v3.{unit}-a"));
             assert!(job.contains("username = _build"), "{job}");
         }
@@ -470,10 +476,26 @@ fi
         }
         mac.put(slot, "a\n");
         for (file, text, why) in [
-            ("units/deploy/private/said", "install x\n", "a roll of deploy is"),
-            ("units/tester/private/said", "install x\n", "a roll of tester is"),
-            ("units/bridge/private/ending", "this-boot b\n", "an abandon is"),
-            ("seat/work/agent.lock.rolling", "x\n", "agent.lock.rolling is there"),
+            (
+                "units/deploy/private/said",
+                "install x\n",
+                "a roll of deploy is",
+            ),
+            (
+                "units/tester/private/said",
+                "install x\n",
+                "a roll of tester is",
+            ),
+            (
+                "units/bridge/private/ending",
+                "this-boot b\n",
+                "an abandon is",
+            ),
+            (
+                "seat/work/agent.lock.rolling",
+                "x\n",
+                "agent.lock.rolling is there",
+            ),
         ] {
             fs::create_dir_all(mac.root.join("seat/work")).unwrap();
             mac.put(file, text);
@@ -546,7 +568,11 @@ fi
         mac.put(boot, &kept);
 
         // What a run that was cut off had not made yet is no obstacle.
-        for path in [GUARD, RULES, "Library/LaunchDaemons/org.hgl-ai.v3.tester-a.pair.plist"] {
+        for path in [
+            GUARD,
+            RULES,
+            "Library/LaunchDaemons/org.hgl-ai.v3.tester-a.pair.plist",
+        ] {
             mac.remove(path);
         }
         for job in ["deploy-agent", "tester-a"] {
@@ -577,10 +603,19 @@ fi
         // The pair as it runs, its job alone, the other slot alone, and its file alone.
         gone(tester, "tester is gone, but ");
         fs::rename(at(boot), at("boot")).unwrap();
-        gone(tester, "tester is gone, but launchd has org.hgl-ai.v3.tester-a");
+        gone(
+            tester,
+            "tester is gone, but launchd has org.hgl-ai.v3.tester-a",
+        );
         mac.remove(&a);
-        mac.put(&b, &runs.replace(at(boot).to_str().unwrap(), of_b.to_str().unwrap()));
-        gone(tester, "tester is gone, but launchd has org.hgl-ai.v3.tester-b");
+        mac.put(
+            &b,
+            &runs.replace(at(boot).to_str().unwrap(), of_b.to_str().unwrap()),
+        );
+        gone(
+            tester,
+            "tester is gone, but launchd has org.hgl-ai.v3.tester-b",
+        );
         mac.remove(&b);
         fs::rename(at("boot"), at(boot)).unwrap();
         gone(tester, "tester-a.pair.plist is there");
@@ -628,8 +663,15 @@ fi
         mac.put("state/bootout.org.hgl-ai.v3.bridge-a", "refused\n");
         let hook = "state/on.bootout.org.hgl-ai.v3.bridge-a";
         mac.put(hook, "cp \"$state/naps\" \"$state/naps.before\"\n");
-        mac.refused(&["back"], "did not take the request to unload org.hgl-ai.v3.bridge-a");
-        assert_eq!(mac.read("state/naps"), mac.read("state/naps.before"), "it waits for nothing");
+        mac.refused(
+            &["back"],
+            "did not take the request to unload org.hgl-ai.v3.bridge-a",
+        );
+        assert_eq!(
+            mac.read("state/naps"),
+            mac.read("state/naps.before"),
+            "it waits for nothing"
+        );
         mac.remove(hook);
         let boot = "Library/LaunchDaemons/org.hgl-ai.v3.bridge-a.pair.plist";
         assert!(mac.there("units") && mac.there(boot));
@@ -719,10 +761,16 @@ fi
                 let line = |l: &&str| l.starts_with("not checked") && l.ends_with(part);
                 assert!(said.lines().any(|l| line(&l)), "{part}: {said}");
             }
-            mac.put("units/tester/profile.kept", &mac.read("units/tester/profile"));
+            mac.put(
+                "units/tester/profile.kept",
+                &mac.read("units/tester/profile"),
+            );
             mac.put("units/tester/profile", "other\n");
             mac.refused(&["check"], "another ");
-            mac.put("units/tester/profile", &mac.read("units/tester/profile.kept"));
+            mac.put(
+                "units/tester/profile",
+                &mac.read("units/tester/profile.kept"),
+            );
         }
         assert!(mac.calls().is_empty());
     }
@@ -732,13 +780,19 @@ fi
         let mac = Mac::moved();
         // A whole roll of the builder, to slot b.
         let journal = "units/builder/private/live/journal";
-        mac.put(journal, &format!("{}install {TWO} over {ONE}\n", mac.read(journal)));
+        mac.put(
+            journal,
+            &format!("{}install {TWO} over {ONE}\n", mac.read(journal)),
+        );
         mac.put("units/builder/private/slot", "b\n");
         mac.put("units/builder/bin/builder", "builder 2");
         let boot = "Library/LaunchDaemons/org.hgl-ai.v3.builder-a.pair.plist";
         mac.put(boot, &mac.read("units/builder/b.plist"));
         let runs = mac.read(&format!("{JOB}.builder-a"));
-        mac.put(&format!("{JOB}.builder-b"), &runs.replace("pid = 7", "pid = 9"));
+        mac.put(
+            &format!("{JOB}.builder-b"),
+            &runs.replace("pid = 7", "pid = 9"),
+        );
         mac.remove(&format!("{JOB}.builder-a"));
         mac.goes_back();
         assert!(!mac.there(&format!("{JOB}.builder-b")));
