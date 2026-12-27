@@ -117,7 +117,7 @@ impl Worker {
             return Ok(gone());
         }
         let id = field(&leader, "id")?;
-        match self.lane.log(id, &m.body) {
+        match self.lane.log(&leader, &m.body) {
             Ok(bytes) => Ok(Reply::value(json!({"data":STANDARD.encode(bytes)}))),
             Err(e) => {
                 // Closure removes the output first, one file after another, and marks the run

@@ -15,7 +15,7 @@ fn open(name: &str, row: &Value) -> bool {
     if name.starts_with(nightly::PLANS) {
         nightly::open(row)
     } else {
-        pending(row)
+        pending(row) && row["night_pending"].is_null()
     }
 }
 
@@ -81,7 +81,12 @@ impl Worker {
             };
             let d = next.context("claim watch ended")??;
             let own = self.owns(&d.value);
-            let resumed = d.value["claims"].is_array() && d.value["status"] != "running";
+            // A watch reopening after takeover may see only the final row.
+            // Confirm ownership against a fresh read before stopping local work.
+            if !own {
+                self.stop_displaced(h, &d.name).await?;
+            }
+            let resumed = Self::resumable(&d.value);
             if !open(&d.name, &d.value) || (own && !resumed) {
                 waiting.remove(&d.name);
             } else if (waiting.insert(d.name.clone()) || own)
@@ -90,6 +95,25 @@ impl Worker {
                 tracing::warn!(name = %d.name, %e, "claim needs another look");
             }
         }
+    }
+
+    fn resumable(r: &Value) -> bool {
+        r["status"] != "running" && (r["claims"].is_array() || r["purpose"] == "nightly")
+    }
+
+    fn local_job(&self, name: &str) -> Option<Cancel> {
+        let id = name.strip_prefix(PREFIX).unwrap_or(name);
+        self.active.lock().unwrap().get(id).map(|v| v.0.clone())
+    }
+
+    async fn stop_displaced(&self, h: &dyn Hub, name: &str) -> Result<()> {
+        if let Some(cancel) = self.local_job(name)
+            && let Some(row) = h.doc_get(name).await?
+            && !self.owns(&row.value)
+        {
+            cancel.cancel();
+        }
+        Ok(())
     }
 
     /// Keep the clock read before the sign read. A beat that arrives during
@@ -116,6 +140,10 @@ impl Worker {
         let Some(d) = h.doc_get(name).await? else {
             return Ok(());
         };
+        if !self.owns(&d.value) && self.local_job(name).is_some() {
+            self.stop_displaced(h, name).await?;
+            return Ok(());
+        }
         if !open(name, &d.value) {
             return Ok(());
         }
@@ -136,13 +164,6 @@ impl Worker {
         let id = id.to_owned();
         let host = field(&d.value, "host")?;
         if !self.owns(&d.value) {
-            // A returning host may still have the old job in memory. Stop it
-            // before reusing its local scratch or queue entry.
-            let active = self.active.lock().unwrap().get(&id).cloned();
-            if let Some((cancel, _)) = active {
-                cancel.cancel();
-                return Ok(());
-            }
             if !self.peers(h).contains_key(host) {
                 return Ok(());
             }
@@ -163,7 +184,9 @@ impl Worker {
             let claims = history.as_array_mut().context("invalid claim history")?;
             claims.push(previous);
             next["host"] = self.lane.cfg.host.clone().into();
-            if !night {
+            if night {
+                nightly::compact(h, &mut next).await?;
+            } else {
                 line::clear(&mut next);
                 next["status"] = "queued".into();
                 next["steps"] = json!([]);
@@ -178,7 +201,7 @@ impl Worker {
                 Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
-        } else if d.value["claims"].is_array() {
+        } else if Self::resumable(&d.value) {
             // Also covers a successful update whose reply was lost.
             self.resume_claim(&id, &d.value, night);
         }

@@ -795,19 +795,23 @@ impl Lane {
         );
         Ok(Some(dir))
     }
+    fn attempt_dir(&self, r: &Value) -> Result<Option<PathBuf>> {
+        let id = field(r, "id")?;
+        let generation = r["claims"].as_array().map_or(0, Vec::len);
+        let mut suffix = PathBuf::from(id);
+        if generation != 0 {
+            suffix.push(format!("claim-{generation}"));
+        }
+        Ok(self.indexed(id)?.filter(|dir| dir.ends_with(suffix)))
+    }
     pub fn saved_result(&self, r: &Value) -> Result<Option<crate::build::Summary>> {
         if r["taking"] != true || r["status"] != "running" {
             return Ok(None);
         }
         let id = field(r, "id")?;
-        let Some(dir) = self.indexed(id)? else {
+        let Some(dir) = self.attempt_dir(r)? else {
             return Ok(None);
         };
-        if let Some(history) = r["claims"].as_array()
-            && !dir.ends_with(format!("claim-{}", history.len()))
-        {
-            return Ok(None);
-        }
         let bytes = match fs::read(dir.join(crate::store::SUMMARY_FILE)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             other => other?,
@@ -838,8 +842,9 @@ impl Lane {
             None => false,
         })
     }
-    pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
-        let dir = self.indexed(id)?.context("missing run directory")?;
+    pub fn log(&self, r: &Value, body: &Value) -> Result<Vec<u8>> {
+        let id = field(r, "id")?;
+        let dir = self.attempt_dir(r)?.context("missing run directory")?;
         let (host, step) = (&self.cfg.host, body["step"].as_str());
         crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
     }

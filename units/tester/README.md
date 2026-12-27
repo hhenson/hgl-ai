@@ -401,9 +401,16 @@ while the hub answers. The first tester to update that revision takes over.
 The run keeps its ID, original ask, retry links and start notification. Its
 `claims` list records previous owners, revisions, states and transfer times.
 The new owner runs interrupted tests from the beginning. A former owner's late
-result cannot replace the current attempt. A nightly plan keeps its saved selection
-and already queued children keep their own claims. A request already passed to a
-stopped host still waits for it.
+result cannot replace the current attempt. Each attempt has its own progress IDs
+and logs. On task closure each former owner removes its local output, including
+on restart if it missed the closure.
+
+A nightly plan keeps its saved selection. Older claims and selections too large
+to fit beside a transfer are linked from the plan to immutable
+`doc.tester.night-data` documents. A child waits for assignment until the hub
+revision of its creation can be compared with the transfer. Children created
+before the transfer keep their own claims. A request already passed to a stopped
+host still waits for it.
 
 ## Past a stall
 

@@ -653,6 +653,15 @@ impl Worker {
         let rows = records(h.as_ref()).await?;
         for r in &rows {
             let Ok(id) = field(r, "id") else { continue };
+            // A closure may have finished on the new owner during our absence.
+            if self.former(r)
+                && let Some(t) = task(r)
+                && (r["gone"] == true
+                    || r["closed"] == true
+                    || closing::is_closed(h.as_ref(), &t).await?)
+            {
+                self.remove_local(t, vec![id.into()]).await?;
+            }
             if self.owns(r)
                 && r["status"] != "queued"
                 && let Err(e) = self.for_run(r).recover(h.as_ref(), id).await
@@ -672,7 +681,7 @@ impl Worker {
         let runs = records(h.as_ref()).await?;
         self.lane.learn(&runs);
         for r in runs {
-            if self.owns(&r) && r["status"] == "queued" {
+            if self.owns(&r) && r["status"] == "queued" && r["night_pending"].is_null() {
                 self.for_run(&r).dispatch(field(&r, "id")?.into())
             }
         }
@@ -900,6 +909,16 @@ impl Worker {
     }
 
     async fn queue(&self, h: &dyn Hub, r: Value, delivery: bool) -> Result<Reply> {
+        self.queue_for(h, r, delivery, None).await
+    }
+
+    async fn queue_for(
+        &self,
+        h: &dyn Hub,
+        r: Value,
+        delivery: bool,
+        night: Option<&str>,
+    ) -> Result<Reply> {
         let id = Self::check_submission(&r)?;
         let mut reply = Reply {
             value: Some(json!({"id":id})),
@@ -919,7 +938,11 @@ impl Worker {
             !self.intake.lock().await.contains(id) || plan::is_replacement(&r),
             "replacement id reserved"
         );
-        let queued = match h.doc_create(&key(id), r.clone()).await {
+        let mut initial = r.clone();
+        if let Some(name) = night {
+            initial["night_pending"] = name.into();
+        }
+        let queued = match h.doc_create(&key(id), initial).await {
             Ok(_) => self.owns(&r).then(|| self.for_run(&r)),
             // A lost create reply needs the same proof as redelivery.
             Err(e)
@@ -937,13 +960,14 @@ impl Worker {
                 let old = doc.value;
                 Self::check_replay(&old, &r)?;
                 reply.repeated = true;
-                (old["status"] == "queued" && self.owns(&old)).then(|| self.for_run(&old))
+                let ready = old["status"] == "queued" && old["night_pending"].is_null();
+                (ready && self.owns(&old)).then(|| self.for_run(&old))
             }
             Err(e) => return Err(e.into()),
         };
         // Keep dispatch ordered with the task closure fence.
         let mut reserved = self.intake.lock().await;
-        if let Some(worker) = queued {
+        if let Some(worker) = queued.filter(|_| night.is_none()) {
             worker.dispatch(id.into());
         }
         reserved.remove(id);
@@ -1002,7 +1026,10 @@ impl Worker {
     /// `begun` is set before the record says that the run runs.
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
-        if d.value["status"] != "queued" || !self.current(&d.value) {
+        if d.value["status"] != "queued"
+            || !d.value["night_pending"].is_null()
+            || !self.current(&d.value)
+        {
             return Ok(());
         }
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
@@ -1288,12 +1315,29 @@ impl Worker {
         }
         Ok(())
     }
-    async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    fn former(&self, r: &Value) -> bool {
+        !self.owns(r)
+            && r["claims"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| self.owns(row)))
+    }
+
+    async fn remove_local(&self, task: Value, ids: Vec<String>) -> Result<()> {
+        ensure!(!self.lane.launcher.fenced(), RECOVERY);
+        let lane = self.lane.clone();
+        tokio::task::spawn_blocking(move || lane.remove(&task, &ids)).await?
+    }
+
+    async fn stop_local(&self, id: &str) {
         let active = self.active.lock().unwrap().get(id).cloned();
         if let Some((cancel, mut done)) = active {
             cancel.cancel();
             let _ = done.wait_for(|v| *v).await;
         }
+    }
+
+    async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        self.stop_local(id).await;
         let d = get(h, id).await?;
         ensure!(self.owns(&d.value), "only the owner can end a run");
         if pending(&d.value) {
@@ -1508,7 +1552,8 @@ impl Worker {
                 }
                 let mut ids = Vec::new();
                 for r in records(h).await? {
-                    if task(&r).as_ref() == Some(&t) && self.owns(&r) && r["gone"] != true {
+                    let local = (self.owns(&r) && r["gone"] != true) || self.former(&r);
+                    if local && task(&r).as_ref() == Some(&t) {
                         ids.push(field(&r, "id")?.to_owned());
                     }
                 }
@@ -1531,8 +1576,14 @@ impl Worker {
                     hook();
                 }
                 tombstone?;
+                let mut owned = Vec::new();
                 for id in &ids {
+                    self.stop_local(id).await;
+                    if !self.owns(&get(h, id).await?.value) {
+                        continue;
+                    }
                     let d = self.end(h, id).await?;
+                    owned.push(id.clone());
                     if d.value["taking"] == true
                         && d.value["freed"] != true
                         && d.value["published"] != true
@@ -1542,18 +1593,12 @@ impl Worker {
                 }
                 // Before the output goes: once the task is open again, this alone tells a
                 // run of its former life from one that has no output yet.
-                for id in &ids {
+                for id in &owned {
                     publish::mark(h, id, "closed").await?;
                 }
                 if !ids.is_empty() {
-                    ensure!(!self.lane.launcher.fenced(), RECOVERY);
-                    let lane = self.lane.clone();
-                    let ids = tokio::task::spawn_blocking(move || {
-                        lane.remove(&t, &ids)?;
-                        Ok::<_, anyhow::Error>(ids)
-                    })
-                    .await??;
-                    for id in ids {
+                    self.remove_local(t, ids).await?;
+                    for id in owned {
                         amend(h, &id, |r| {
                             r["gone"] = true.into();
                             r["kept"] = false.into();

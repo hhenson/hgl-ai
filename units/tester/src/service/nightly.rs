@@ -20,6 +20,49 @@ pub(super) fn open(plan: &Value) -> bool {
     matches!(state, Some(SELECTING | CHOOSING | QUEUING))
 }
 
+// Immutable pieces are saved before the conditional plan write. Competing
+// transfers of the same data share one document, including on lost replies.
+async fn archive(h: &dyn Hub, value: Value) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(serde_json::to_vec(&value)?));
+    let name = format!("doc.tester.night-data.{digest}");
+    match h.doc_create(&name, value).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(name.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Keep just the latest transfer inline. A frozen selection may already
+/// fill the document, even before the first change of host.
+pub(super) async fn compact(h: &dyn Hub, plan: &mut Value) -> Result<()> {
+    if let Some(history) = plan["claims"].as_array()
+        && history.len() > 1
+    {
+        let (last, earlier) = history.split_last().unwrap();
+        let mut latest = last.clone();
+        latest["previous"] = archive(h, Value::Array(earlier.to_vec())).await?;
+        plan["claims"] = json!([latest]);
+    }
+    if serde_json::to_vec(plan)?.len() > hgl_ai_kit::hub::nats::MAX_DOC_BYTES
+        && plan["runs"].is_array()
+    {
+        let runs = plan["runs"].take();
+        plan["runs"] = archive(h, runs).await?;
+    }
+    Ok(())
+}
+
+async fn children(h: &dyn Hub, plan: &Value) -> Result<Vec<Value>> {
+    let runs = match plan["runs"].as_str() {
+        Some(name) => {
+            let saved = h.doc_get(name).await?.context("missing night selection")?;
+            saved.value
+        }
+        None => plan["runs"].clone(),
+    };
+    Ok(serde_json::from_value(runs)?)
+}
+
 impl Worker {
     pub(super) async fn plan_night(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let host = &self.lane.cfg.host;
@@ -95,13 +138,12 @@ impl Worker {
             place: serde_json::from_value(doc.value["place"].clone())?,
         };
         let selected = select(h, &self.lane, &m, tick).await;
-        match selected.and_then(|mut plan| {
-            if let Some(history) = doc.value.get("claims") {
-                plan["claims"] = history.clone();
-            }
-            checked(plan)
-        }) {
-            Ok(plan) => {
+        match selected.and_then(checked) {
+            Ok(mut plan) => {
+                if let Some(history) = doc.value.get("claims") {
+                    plan["claims"] = history.clone();
+                    compact(h, &mut plan).await?;
+                }
                 h.doc_update(name, plan, doc.revision).await?;
                 Ok(())
             }
@@ -145,7 +187,41 @@ impl Worker {
         });
     }
 
-    async fn finish_night(&self, h: &dyn Hub, name: &str, cancel: &Cancel) -> Result<()> {
+    // The tester bucket orders parent transfers and child creates. Until
+    // this marker is cleared no job can start or update the child's revision.
+    // Read the parent after the create, including on replay after a crash.
+    async fn assign_child(&self, h: &dyn Hub, name: &str, id: &str) -> Result<()> {
+        loop {
+            let mut child = get(h, id).await?;
+            if child.value["status"] != "queued" {
+                return Ok(());
+            }
+            if child.value["night_pending"].is_null() {
+                if self.owns(&child.value) {
+                    self.for_run(&child.value).dispatch(id.into());
+                }
+                return Ok(());
+            }
+            ensure!(child.value["night_pending"] == name, "wrong night");
+            let plan = h.doc_get(name).await?.context("missing nightly plan")?;
+            if child.revision > plan.revision {
+                child.value["host"] = plan.value["host"].clone();
+            }
+            child.value.as_object_mut().unwrap().remove("night_pending");
+            let write = h.doc_update(&child.name, child.value, child.revision).await;
+            match write {
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    pub(super) async fn finish_night(
+        &self,
+        h: &dyn Hub,
+        name: &str,
+        cancel: &Cancel,
+    ) -> Result<()> {
         loop {
             let mut doc = h.doc_get(name).await?.context("missing nightly plan")?;
             if !self.owns(&doc.value) || doc.value["state"] == REFUSED {
@@ -162,9 +238,11 @@ impl Worker {
                 }
                 continue;
             }
-            let runs: Vec<Value> = serde_json::from_value(doc.value["runs"].clone())?;
+            if doc.value["state"] == QUEUED {
+                return Ok(());
+            }
+            let runs = children(h, &doc.value).await?;
             let next = match doc.value["state"].as_str() {
-                Some(QUEUED) => return Ok(()),
                 Some(CHOOSING) => {
                     let chosen = tokio::select! {
                         biased;
@@ -172,6 +250,7 @@ impl Worker {
                         chosen = choose(h, &self.lane, runs) => chosen?,
                     };
                     doc.value["runs"] = chosen.into();
+                    compact(h, &mut doc.value).await?;
                     QUEUING
                 }
                 _ => {
@@ -184,7 +263,9 @@ impl Worker {
                         }
                         run["host"] = self.lane.cfg.host.clone().into();
                         let id = field(&run, "id")?.to_owned();
-                        match self.queue(h, run, false).await {
+                        let parent = h.host().map(|_| name);
+                        match self.queue_for(h, run, false, parent).await {
+                            Ok(_) if parent.is_some() => self.assign_child(h, name, &id).await?,
                             Ok(_) => {}
                             Err(e) if e.is::<HubError>() => return Err(e),
                             // No later try would take it, and the others are due.

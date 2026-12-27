@@ -1190,3 +1190,162 @@ async fn a_wake_without_another_tick_resumes_the_saved_nightly_selection() {
     assert_eq!(saved.value["claims"][0]["host"], "test-b");
     tester.jobs.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_returning_run_only_serves_logs_from_its_new_attempt() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |_| {}).await;
+    output(&h, &tester, OLD, &["old"]).await;
+    let mut back = get(h.as_ref(), OLD).await.unwrap();
+    back.value["claims"] = json!([{"host":"test-a"},{"host":"test-b"}]);
+    let write = h.doc_update(&back.name, back.value, back.revision);
+    write.await.unwrap();
+    let old = message(&log_of(&two, OLD, "old"));
+    assert!(data(&tester.request(&ctx(&h), &old).await).is_none());
+    output(&h, &tester, OLD, &["new"]).await;
+    let new = message(&log_of(&two, OLD, "new"));
+    let reply = tester.request(&ctx(&h), &new).await;
+    assert_eq!(data(&reply).as_deref(), Some(OLD));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watch_that_first_sees_the_final_row_stops_the_displaced_job() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-b", &linux(), |r| {
+        r["claims"] = json!([{"host":"test-a"}]);
+    })
+    .await;
+    let cancel = Cancel::default();
+    let (_ended, done) = tokio::sync::watch::channel(false);
+    let active = &tester.jobs.active;
+    let job = (cancel.clone(), done);
+    active.lock().unwrap().insert(OLD.into(), job);
+    tokio::select! {
+        _ = tester.jobs.watch_claims(h.as_ref()) => panic!("watch ended"),
+        _ = cancelled(&cancel) => {}
+    }
+    assert!(cancel.is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn closure_and_restart_remove_former_output_without_touching_the_new_verdict() {
+    for restart in [false, true] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        two.row(OLD, "test-b", &linux(), |r| {
+            r["about"]["issue"] = 12.into();
+            r["claims"] = json!([{"host":"test-a"}]);
+            r["gone"] = true.into();
+        })
+        .await;
+        let saved = get(h.as_ref(), OLD).await.unwrap();
+        let mut former = saved.value.clone();
+        former.as_object_mut().unwrap().remove("claims");
+        let lane = &tester.jobs.lane;
+        let dir = lane.take(&former).unwrap();
+        if restart {
+            tester.jobs.start(h.clone()).await.unwrap();
+            tester.jobs.shutdown().await;
+        } else {
+            let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+            close["env"]["about"] = task(&saved.value).unwrap();
+            close["body"]["action"] = "closed".into();
+            close["body"].as_object_mut().unwrap().remove("note");
+            let close = message(&close);
+            tester.jobs.handle(h.as_ref(), &close).await.unwrap();
+        }
+        assert!(!dir.exists());
+        assert!(!lane.cfg.root.join("index").join(OLD).exists());
+        assert_eq!(get(h.as_ref(), OLD).await.unwrap().revision, saved.revision);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_progress_cannot_flush_or_deduplicate_progress_after_transfer() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-b", linux(), &[]);
+    let old = interrupted(&two, &h);
+    let mut new = old.clone();
+    new["host"] = "test-a".into();
+    new["claims"] = json!([{"host":"test-b"}]);
+    h.doc_create(&key(OLD), new.clone()).await.unwrap();
+    let change = progress::Change {
+        passed: 0,
+        failed: 0,
+        left: 1,
+        suite: None,
+    };
+    let first = publish::progress(&old, 0, &change);
+    let second = publish::progress(&new, 0, &change);
+    assert_ne!(first.id, second.id);
+    let (send, queued) = tokio::sync::mpsc::unbounded_channel();
+    assert!(send.send(change).is_ok());
+    drop(send);
+    let (_over, stop) = tokio::sync::watch::channel(true);
+    progress::tell(h, old, queued, stop, tester.jobs.lane.clone()).await;
+    assert!(two.p.hub.stored().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_child_created_across_transfer_belongs_to_the_owner_at_creation() {
+    let mut two = Two::new();
+    let (a, old) = two.tester("test-a", linux(), &[]);
+    let (b, new) = two.tester("test-b", linux(), &[("test-a", linux())]);
+    let name = format!("doc.tester.nightly.tick.{}", linux());
+    let tick = message(&two.example("evt.scheduler.tick.v1", "slot.json"));
+    let build = two.example("doc.builder.build.v2", "artifact-files.json");
+    let child = |id| plan::event(a.as_ref(), "test-a", id, &tick, &build).unwrap();
+    let next = "20261219-090000-00000b";
+    let plan = json!({"host":"test-a","state":"queuing","runs":[child(OLD),child(next)]});
+    a.doc_create(&name, plan).await.unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let create = two.p.hub.gate(&format!("create:{}", key(next)));
+    let cancel = Cancel::default();
+    let finish = old.jobs.finish_night(a.as_ref(), &name, &cancel);
+    let (result, ()) = tokio::join!(finish, async {
+        create.reached().await;
+        new.jobs.rescue_one(b.as_ref(), &name).await.unwrap();
+        create.open();
+    });
+    result.unwrap();
+    let resumed = new.jobs.finish_night(b.as_ref(), &name, &cancel);
+    resumed.await.unwrap();
+    let earlier = get(a.as_ref(), OLD).await.unwrap();
+    let later = get(a.as_ref(), next).await.unwrap();
+    assert_eq!(earlier.value["host"], "test-a");
+    assert_eq!(later.value["host"], "test-b");
+    assert!(later.value["night_pending"].is_null());
+    let done = a.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(done.value["state"], "queued");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_nightly_plan_can_move_twice_without_losing_selection_or_history() {
+    use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+    let mut two = Two::new();
+    let (a, first) = two.tester("test-a", linux(), &[("test-b", linux())]);
+    let (b, second) = two.tester("test-b", linux(), &[("test-a", linux())]);
+    let name = format!("doc.tester.nightly.tick.{}", linux());
+    let mut plan = json!({"host":"test-a","state":"choosing","runs":[{"data":""}]});
+    let space = MAX_DOC_BYTES - serde_json::to_vec(&plan).unwrap().len();
+    plan["runs"][0]["data"] = "x".repeat(space).into();
+    a.doc_create(&name, plan.clone()).await.unwrap();
+    for (h, tester) in [(&b, &second), (&a, &first)] {
+        two.p.clock.advance(chrono::Duration::seconds(300));
+        tester.jobs.rescue_one(h.as_ref(), &name).await.unwrap();
+        let saved = h.doc_get(&name).await.unwrap().unwrap().value;
+        assert!(tester.jobs.owns(&saved));
+        assert!(serde_json::to_vec(&saved).unwrap().len() <= MAX_DOC_BYTES);
+        let link = field(&saved, "runs").unwrap();
+        let frozen = h.doc_get(link).await.unwrap().unwrap();
+        assert_eq!(frozen.value, plan["runs"]);
+    }
+    let saved = a.doc_get(&name).await.unwrap().unwrap().value;
+    let latest = &saved["claims"][0];
+    assert_eq!(latest["host"], "test-b");
+    let link = field(latest, "previous").unwrap();
+    let history = a.doc_get(link).await.unwrap().unwrap();
+    assert_eq!(history.value[0]["host"], "test-a");
+}

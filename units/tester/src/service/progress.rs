@@ -183,7 +183,15 @@ impl Worker {
         let (over, stop) = tokio::sync::watch::channel(false);
         let id = field(r, "id")?;
         let record = h.clone();
-        let telling = tokio::spawn(tell(h, r.clone(), queued, stop, self.lane.clone()));
+        let telling = tell(h, r.clone(), queued, stop, self.lane.clone());
+        let lost = cancel.clone();
+        let telling = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancelled(&lost) => {}
+                _ = telling => {}
+            }
+        });
         let recipe = job.meta.recipe_rev;
         let (rows, stated) = tokio::sync::watch::channel(None);
         let own = self.lane.clone();
@@ -273,7 +281,7 @@ impl Worker {
 /// says nothing about the tests, so it delays these events and nothing else.
 /// After the program's end what is left has the wait then in force in all,
 /// and is dropped.
-async fn tell(
+pub(super) async fn tell(
     h: Bus,
     r: Value,
     mut queued: tokio::sync::mpsc::UnboundedReceiver<Change>,
@@ -297,8 +305,14 @@ async fn tell(
             let draft = publish::progress(&r, seq, &change);
             seq += 1;
             let send = || async {
+                if h.host().is_some() {
+                    let current = get(h.as_ref(), id).await?.value;
+                    if rescue::claim(&current) != rescue::claim(&r) || !pending(&current) {
+                        return Ok(false);
+                    }
+                }
                 h.publish(draft.clone()).await?;
-                Ok(())
+                Ok(true)
             };
             let sent = tokio::select! {
                 biased;
@@ -309,6 +323,9 @@ async fn tell(
                 Some(sent) => sent,
                 None => send().await,
             };
+            if matches!(sent, Ok(false)) {
+                return;
+            }
             if let Err(e) = sent {
                 tracing::warn!(%id, %e, "progress not published");
                 if *over.borrow() {
