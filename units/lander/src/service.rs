@@ -2256,8 +2256,10 @@ impl Lander {
                     && refusal.is_some_and(NoAnswer::missing_repository)
                     && Self::confirms_base(remotes, &receiver, pr, asks).await?
                 {
-                    // The base may have recovered between questions. Retry
-                    // queued PRs now and never cache an ambiguous miss.
+                    // Preserve the observation cutoff even if this round
+                    // completes a rebuild. The miss itself stays retryable.
+                    self.visits(seen, repo).await?.missing_fork(pr, told, &evt);
+                    // The base may have recovered between questions.
                     if !queued {
                         continue;
                     }

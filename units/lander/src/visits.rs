@@ -27,9 +27,9 @@ struct Seen {
     first: bool,
 }
 
-/// The receiver did not answer about a pull request: it is not open onto `main`, or its
-/// source branch is gone. It is asked again once Forge tells of the head again, or of an
-/// edit that can have moved the base.
+/// The receiver did not answer about a pull request. A local refusal lasts
+/// until Forge reports the head or a possible base edit. Other rows only
+/// carry uncertainty across a rebuild and never suppress a question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Refused {
     /// The newest place that told of the head when it was asked.
@@ -131,7 +131,7 @@ impl Visits {
         Some((self.name.as_str(), self.mended.as_deref()?))
     }
 
-    /// Each open pull request that EVT told of up to `through` has its visit now,
+    /// Each open pull request that EVT told of up to `through` has a visit or refusal now,
     /// where `through` is of an EVT with no earlier one lost and no gap up to it.
     /// Otherwise `unsure` stays set: a pre-existing pull request can still be silent.
     pub async fn sure(&mut self, through: Option<(Time, u64)>) -> Result<()> {
@@ -172,6 +172,21 @@ impl Visits {
     pub fn refused(&self, pr: u64, told: u64, evt: &StreamState) -> bool {
         let row = self.refused.get(&pr);
         row.is_some_and(|r| r.local && r.told >= told && r.made == evt.created)
+    }
+
+    /// A missing fork may have lost its visit in the rebuild. Save that
+    /// fact with the write that clears `unsure` in [Self::sure]. Until
+    /// then the saved global flag already protects a restart.
+    pub(crate) fn missing_fork(&mut self, pr: u64, told: u64, evt: &StreamState) {
+        if self.unsure.is_some() {
+            let row = Refused {
+                told,
+                made: evt.created,
+                local: false,
+                unsure: true,
+            };
+            self.refused.insert(pr, row);
+        }
     }
 
     /// Keep that the receiver does not answer about this pull request.

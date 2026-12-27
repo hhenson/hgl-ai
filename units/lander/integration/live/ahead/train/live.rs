@@ -87,6 +87,43 @@ async fn a_missing_fork_allows_an_unrelated_train_only_with_a_known_base() -> Re
     Ok(())
 }
 
+#[tokio::test]
+async fn a_missing_fork_keeps_its_lost_visit_cutoff_after_restart() -> Result<()> {
+    use hgl_ai_lander::visits::Visits;
+
+    // PR 35 is either unqueued or asked twice while its fork is missing.
+    for queued in [1, 2] {
+        let (run, _) = repository(&["src/a", "src/b"], queued).await?;
+        enable(&run, 16, 1)?;
+        let hub = run.fleet.hub("lander");
+        let mut doc = hub.doc_get(VISITS).await?.unwrap();
+        doc.value["seen"]["35"] = json!("damaged");
+        hub.doc_update(VISITS, doc.value, doc.revision).await?;
+        let hooks = run.fleet.rig.primary.path().join("hooks");
+        let missing = hooks.join("missing-fork-35");
+        std::fs::write(&missing, "")?;
+        idle(&run).await;
+        assert_eq!(saved_tip(&run).await?.pr, 34);
+        let saved = hub.doc_get(VISITS).await?.unwrap().value;
+        assert!(saved["unsure"].is_null());
+        let row = &saved["refused"]["35"];
+        assert_eq!(row["local"], json!(false));
+        assert_eq!(row["unsure"], json!(true));
+
+        // The same head becomes visible without another Forge event.
+        let run = run.restarted().await?;
+        std::fs::remove_file(missing)?;
+        let before = hub.events_tail().await?.seq;
+        idle(&run).await;
+        let visits = Visits::load(hub, "demo").await?;
+        let after = visits.after(35, visits.evt().await?.created).unwrap();
+        assert!(after >= before);
+        assert_eq!(visits.began(35), Some(after + 1));
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
 async fn observe_pull(run: &Run, pr: u64) -> Result<()> {
     // The fixture normally puts told at u64::MAX. Let the initial
     // Forge read and any later base edits advance it normally.
