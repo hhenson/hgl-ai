@@ -156,27 +156,30 @@ pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> 
     Ok(buf)
 }
 
-fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
+fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = openat(CWD, parent, DIRECTORY, Mode::empty())?;
+    save_at(&dir, name, bytes)
+}
 
-    let tmp = path.with_file_name(format!(".hgl-tmp-{}", uuid::Uuid::new_v4()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&tmp)?;
+fn save_at(dir: &OwnedFd, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
+    let tmp = format!(".hgl-tmp-{}", uuid::Uuid::new_v4());
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file = std::fs::File::from(openat(dir, tmp.as_str(), flags, Mode::RUSR | Mode::WUSR)?);
     let written = file.write_all(bytes);
     drop(file);
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    let saved =
+        written.and_then(|()| renameat(dir, tmp.as_str(), dir, name).map_err(io::Error::from));
+    if saved.is_err() {
+        let _ = unlinkat(dir, tmp.as_str(), AtFlags::empty());
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    saved
 }
 
 fn encode_tag(tag: &Tag) -> std::io::Result<Vec<u8>> {
@@ -207,10 +210,13 @@ fn current(dir: &Path, session: &str) -> Option<Tag> {
     read_tag(dir).filter(|t| t.name == session || t.id == session)
 }
 
+#[cfg(target_os = "linux")]
+const DIRECTORY: OFlags = OFlags::DIRECTORY.union(OFlags::CLOEXEC).union(OFlags::PATH);
+#[cfg(not(target_os = "linux"))]
+const DIRECTORY: OFlags = OFlags::DIRECTORY.union(OFlags::CLOEXEC);
+
 fn open_mark_parent(at: impl AsFd, name: impl Arg + Copy, create: bool) -> io::Result<OwnedFd> {
-    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    #[cfg(target_os = "linux")]
-    let flags = flags | OFlags::PATH;
+    let flags = DIRECTORY | OFlags::NOFOLLOW;
     match openat(&at, name, flags, Mode::empty()) {
         Err(Errno::NOENT) if create => {
             match mkdirat(&at, name, Mode::RWXU) {
@@ -494,24 +500,11 @@ fn clear_mark(dir: &OwnedFd, key: &str, tag: &Tag) -> io::Result<Option<String>>
         .collect();
     let old = format!(".hgl-tmp-{}", uuid::Uuid::new_v4());
     linkat(dir, key, dir, old.as_str(), AtFlags::empty())?;
-    if let Err(e) = save_mark(dir, key, kept.as_bytes()) {
+    if let Err(e) = save_at(dir, std::ffi::OsStr::new(key), kept.as_bytes()) {
         let _ = unlinkat(dir, old.as_str(), AtFlags::empty());
         return Err(e);
     }
     Ok(Some(old))
-}
-
-fn save_mark(dir: &OwnedFd, key: &str, bytes: &[u8]) -> io::Result<()> {
-    let tmp = format!(".hgl-tmp-{}", uuid::Uuid::new_v4());
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut file = std::fs::File::from(openat(dir, tmp.as_str(), flags, Mode::RUSR | Mode::WUSR)?);
-    let saved = file
-        .write_all(bytes)
-        .and_then(|()| renameat(dir, tmp.as_str(), dir, key).map_err(io::Error::from));
-    if saved.is_err() {
-        let _ = unlinkat(dir, tmp.as_str(), AtFlags::empty());
-    }
-    saved
 }
 
 /// Write an imported session and its tag into the binding's directory, under the login's
@@ -1010,11 +1003,13 @@ mod tests {
     fn assert_forgotten_refused(
         login: &Path,
         one: &Binding,
+        target: &Binding,
         dir: &Path,
         bundle: &[u8],
         what: &str,
     ) {
-        let new = binding(2);
+        let target_dir = binding_dir(login, target);
+        let target_existed = target_dir.exists();
         let no_code = |e: Refusal| {
             assert_eq!(e.code, None, "{what}");
             assert!(e.error.starts_with("the forgotten mark:"), "{what}: {e:?}");
@@ -1022,10 +1017,10 @@ mod tests {
         let out = login.join("bundle");
         no_code(resume(login, one, dir, "old", Path::new("/w/src")).unwrap_err());
         no_code(export(login, one, "old", &out).unwrap_err());
-        no_code(import(login, &new, bundle, Level::Full, "m", "1", "m").unwrap_err());
+        no_code(import(login, target, bundle, Level::Full, "m", "1", "m").unwrap_err());
         assert!(forget(login, one, at(0)).is_err(), "{what}");
         assert!(!out.exists(), "{what}");
-        assert!(!binding_dir(login, &new).exists(), "{what}");
+        assert_eq!(target_dir.exists(), target_existed, "{what}");
         assert_eq!(
             std::fs::read(find(dir, "id-1").unwrap()).unwrap(),
             bundle,
@@ -1043,7 +1038,7 @@ mod tests {
         let login = d.path();
         let (one, new) = (binding(1), binding(2));
         let (dir, bundle) = forgotten_fixture(login, &one);
-        let refused = |what| assert_forgotten_refused(login, &one, &dir, &bundle, what);
+        let refused = |what| assert_forgotten_refused(login, &one, &new, &dir, &bundle, what);
         let marks = [forgotten_mark(login, &one), forgotten_mark(login, &new)];
         let clear = || marks.iter().for_each(|m| std::fs::remove_file(m).unwrap());
 
@@ -1085,7 +1080,7 @@ mod tests {
             std::fs::rename(&parent, &outside).unwrap();
             std::os::unix::fs::symlink(&outside, &parent).unwrap();
 
-            assert_forgotten_refused(login, &one, &dir, &bundle, "a linked parent");
+            assert_forgotten_refused(login, &one, &one, &dir, &bundle, "a linked parent");
 
             let outside_mark = outside.join(mark.strip_prefix(&parent).unwrap());
             assert_eq!(
