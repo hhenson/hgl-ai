@@ -826,10 +826,10 @@ fn a_turn_starts_while_an_unrelated_process_cannot_be_read() {
     let mut stderr = BufReader::new(other.stderr.take().unwrap());
     stderr.read_line(&mut said).unwrap();
     assert_eq!(said, "closed\n");
-    match fs::read(format!("/proc/{}/environ", other.id())) {
-        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
-        Ok(_) => eprintln!("with CAP_SYS_PTRACE every process can be read"),
-    }
+    // Readable, it would prove nothing. So this fails for root, or with CAP_SYS_PTRACE.
+    let denied = fs::read(format!("/proc/{}/environ", other.id()))
+        .expect_err("this case needs an account that may not read a closed process");
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
     j["owed"] = json!({"turn":"evt-killed"});
     j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
     let r = f.turn(&j);

@@ -71,11 +71,16 @@ mod tests {
 
     impl Writer {
         async fn start(runs: &RunLock) -> Self {
+            Self::start_as(runs, "cat").await
+        }
+
+        /// `cat` is the shell's words that become the writer.
+        async fn start_as(runs: &RunLock, cat: &str) -> Self {
             let idle = runs.settle().await.unwrap();
             let fd = idle.0.as_raw_fd();
             // Give the background cat a pipe even in a non-interactive shell.
             let input = if fd == 9 { 8 } else { 9 };
-            let child = format!("trap '' TERM; exec {fd}>&-; exec cat");
+            let child = format!("trap '' TERM; exec {fd}>&-; exec {cat}");
             let script = format!("exec {input}<&0; ({child}) <&{input} & echo $!; wait");
             let mut cmd = tokio::process::Command::new("bash");
             cmd.args(["-c", &script])
@@ -291,8 +296,8 @@ mod tests {
                 std::fs::read(path)
             }
         };
-        runs.settle_with(|path, file, run, _| {
-            imp::scan(path, file, run, hgl_ai_kit::adaptor::proc::started, environ)
+        runs.settle_with(|_, file, run, _| {
+            imp::scan(file, run, hgl_ai_kit::adaptor::proc::started, environ)
         })
         .await
         .unwrap();
@@ -302,9 +307,10 @@ mod tests {
         old.kill().await.unwrap();
     }
 
-    /// [`RunLock::settle`] where the kernel refuses the environment of `pid`.
+    /// [`RunLock::settle`] where the kernel refuses the environment of `pid`, and whether it
+    /// was asked for.
     #[cfg(target_os = "linux")]
-    async fn settle_refused(runs: &RunLock, pid: i32) -> Result<Idle> {
+    async fn settle_refused(runs: &RunLock, pid: i32) -> (Result<Idle>, bool) {
         let target = PathBuf::from(format!("/proc/{pid}/environ"));
         let denied = std::cell::Cell::new(false);
         let environ = |path: &std::path::Path| {
@@ -316,10 +322,9 @@ mod tests {
         };
         let started = hgl_ai_kit::adaptor::proc::started;
         let idle = runs
-            .settle_with(|path, file, run, _| imp::scan(path, file, run, started, environ))
+            .settle_with(|_, file, run, _| imp::scan(file, run, started, environ))
             .await;
-        assert!(denied.get());
-        idle
+        (idle, denied.get())
     }
 
     /// hgl-ai#6097: it started after the run, so its age does not clear it.
@@ -339,30 +344,46 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = other.id().unwrap() as i32;
-        drop(settle_refused(&runs, pid).await.unwrap());
+        let (idle, denied) = settle_refused(&runs, pid).await;
+        drop(idle.unwrap());
+        assert!(denied);
         writer.eof().await;
-        assert!(!runs.path.with_extension("launch").exists());
         // The marker of a role that recorded nothing else.
         std::fs::write(&runs.path, b"previous-run").unwrap();
-        drop(settle_refused(&runs, pid).await.unwrap());
+        let (idle, denied) = settle_refused(&runs, pid).await;
+        drop(idle.unwrap());
+        assert!(denied);
         assert!(other.try_wait().unwrap().is_none());
         other.kill().await.unwrap();
     }
 
-    /// The writer has no lock and no parent of the run, and ignores TERM. The group that
-    /// was launched ties it to the run.
+    /// What cap launches leads a session of its own, also where it has no slice. Here the
+    /// supervisor is gone before the first look. The writer has no lock, no parent of the
+    /// run, another group and session, and an empty environment, and ignores TERM.
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
-    async fn an_unreadable_writer_that_is_tied_to_the_run_is_ended() {
-        if !alone("an_unreadable_writer_that_is_tied_to_the_run_is_ended") {
+    async fn a_writer_that_only_its_mark_ties_to_the_run_is_ended() {
+        if !alone("a_writer_that_only_its_mark_ties_to_the_run_is_ended") {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let runs = lock(&dir);
-        let mut writer = Writer::start(&runs).await;
-        writer.orphan().await;
-        drop(settle_refused(&runs, writer.pid).await.unwrap());
-        writer.eof().await;
+        for refused in [true, false] {
+            let cat = r#"setsid env -i "$(command -v cat)""#;
+            let mut writer = Writer::start_as(&runs, cat).await;
+            // SAFETY: getsid reads no memory.
+            assert_eq!(unsafe { libc::getsid(writer.pid) }, writer.pid);
+            let environ = std::fs::read(format!("/proc/{}/environ", writer.pid));
+            assert!(environ.unwrap().is_empty());
+            writer.orphan().await;
+            let idle = if refused {
+                settle_refused(&runs, writer.pid).await.0
+            } else {
+                runs.settle().await
+            };
+            drop(idle.unwrap());
+            writer.eof().await;
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -382,11 +403,11 @@ mod tests {
         let since = runs.path.with_extension("since");
         let before = std::fs::read(&since).unwrap();
         assert!(before.starts_with(&marker));
-        let target = PathBuf::from(format!("/proc/{pid}/environ"));
-        for fail_stat in [true, false] {
+        let of_writer = |file: &str| PathBuf::from(format!("/proc/{pid}/{file}"));
+        for fail in ["stat", "limits", "environ"] {
             let failed = std::cell::Cell::new(false);
             let started = |p| {
-                if fail_stat && p == pid {
+                if fail == "stat" && p == pid {
                     failed.set(true);
                     // The kit returns None for EMFILE as well as a vanished pid.
                     None
@@ -394,16 +415,19 @@ mod tests {
                     hgl_ai_kit::adaptor::proc::started(p)
                 }
             };
-            let environ = |path: &std::path::Path| {
-                if !fail_stat && path == target {
+            let read = |path: &std::path::Path| {
+                if path == of_writer(fail) {
                     failed.set(true);
                     Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+                } else if fail == "environ" && path == of_writer("limits") {
+                    // As of a run that an older role launched without a mark.
+                    Ok(Vec::new())
                 } else {
                     std::fs::read(path)
                 }
             };
             let result = runs
-                .settle_with(|path, file, run, _| imp::scan(path, file, run, started, environ))
+                .settle_with(|_, file, run, _| imp::scan(file, run, started, read))
                 .await;
             assert!(failed.get());
             assert_eq!(std::fs::read(&since).unwrap(), before);
@@ -446,8 +470,8 @@ mod tests {
                 hgl_ai_kit::adaptor::proc::started(p)
             }
         };
-        runs.settle_with(|path, file, run, _| {
-            imp::scan(path, file, run, started, |path| std::fs::read(path))
+        runs.settle_with(|_, file, run, _| {
+            imp::scan(file, run, started, |path| std::fs::read(path))
         })
         .await
         .unwrap();

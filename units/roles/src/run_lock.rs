@@ -20,12 +20,12 @@ use std::{
 };
 use tokio::time::{Instant, sleep};
 
+#[cfg(target_os = "linux")]
+mod mark;
 #[cfg(target_os = "macos")]
 mod registration;
 #[cfg(target_os = "linux")]
 mod snapshot;
-#[cfg(target_os = "linux")]
-mod ties;
 
 /// Names the run in its environment, for a child that closed the lock (Linux).
 const RUN_ENV: &str = "HGL_AI_RUN";
@@ -284,8 +284,9 @@ impl Idle {
             let mut since = crate::turn::open_lock(&path.with_extension("since"))?;
             since.set_len(0)?;
             since.write_all(snapshot::encode(&run)?.as_bytes())?;
-            // SAFETY: the hook only reads its own stat line and writes it to the record.
-            unsafe { cmd.pre_exec(ties::launch(&path, &run)?) };
+            let mark = mark::of(&run).context("no mark for the run")?;
+            // SAFETY: the hook only sets a limit of the new process.
+            unsafe { cmd.pre_exec(mark::set(mark)?) };
         }
         #[cfg(target_os = "macos")]
         registration::prepare(&path, cmd)?;
@@ -316,7 +317,7 @@ fn taken(file: &File) -> Result<bool> {
 #[cfg(target_os = "linux")]
 mod imp {
     //! `/proc` and pidfds.
-    use super::{Found, Groups, Proc, RUN_ENV, snapshot, ties};
+    use super::{Found, Groups, Proc, RUN_ENV, mark, snapshot};
     use anyhow::Result;
     use hgl_ai_kit::adaptor::proc::started;
     use std::{
@@ -342,7 +343,7 @@ mod imp {
 
         /// A pidfd becomes readable on exit, including before the parent reaps
         /// the zombie. Signal zero alone can still succeed in that interval.
-        pub(super) fn exited(&self) -> bool {
+        fn exited(&self) -> bool {
             self.exit_notification(0)
         }
 
@@ -397,22 +398,21 @@ mod imp {
     }
 
     /// The live processes of the run, never this one: those that hold the lock's file, those
-    /// that carry the run's name, and those that may not be read and are tied to it.
+    /// that have the run's mark, and those that carry its name.
     pub fn members(
-        path: &Path,
+        _path: &Path,
         file: &File,
         run: Option<&str>,
         _groups: &mut Groups,
     ) -> Result<Found> {
-        scan(path, file, run, started, |path| std::fs::read(path))
+        scan(file, run, started, |path| std::fs::read(path))
     }
 
     pub(super) fn scan(
-        path: &Path,
         file: &File,
         run: Option<&str>,
         started: impl Fn(i32) -> Option<u64>,
-        environ: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+        read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
     ) -> Result<Found> {
         use std::os::unix::fs::MetadataExt as _;
         let id = |m: std::fs::Metadata| (m.dev(), m.ino());
@@ -424,12 +424,12 @@ mod imp {
             }
             None => (None, None),
         };
+        let mark = run_id.and_then(mark::of);
         let name = run_id.map(|id| format!("{RUN_ENV}={id}").into_bytes());
         let me = std::process::id() as i32;
         // SAFETY: geteuid only returns the effective user ID.
         let uid = unsafe { libc::geteuid() };
         let mut found = Found::new();
-        let mut dark = Vec::new();
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
             let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
@@ -457,27 +457,31 @@ mod imp {
             });
             if !holds {
                 let Some(name) = &name else { continue };
-                let env = match environ(&entry.path().join("environ")) {
-                    Ok(env) => env,
-                    Err(e) => {
-                        let denied = e.kind() == std::io::ErrorKind::PermissionDenied;
-                        let older = since
-                            .as_ref()
-                            .is_some_and(|s| snapshot::older(s, pid, token));
-                        if (denied && foreign()) || older || bound.exited() {
-                            continue;
-                        }
-                        // A refusal is about that process, and routine. Any other
-                        // failure is one of this look, which then proves nothing.
-                        if denied {
-                            dark.push((proc, bound));
+                let refused = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+                let older = || {
+                    let since = since.as_ref();
+                    since.is_some_and(|s| snapshot::older(s, pid, token))
+                };
+                // Any process may read the limits. So a failure is one of this look, which
+                // then proves nothing.
+                let marked = match mark.map(|_| read(&entry.path().join("limits"))) {
+                    None => false,
+                    Some(Ok(limits)) => mark.is_some_and(|mark| mark::has(&limits, mark)),
+                    Some(Err(e)) => {
+                        if older() || bound.exited() || (refused(&e) && foreign()) {
                             continue;
                         }
                         return Err(anyhow::Error::new(e).context("in-use"));
                     }
                 };
-                if !env.split(|b| *b == 0).any(|v| v == name) {
-                    continue;
+                if !marked {
+                    match read(&entry.path().join("environ")) {
+                        Ok(env) if env.split(|b| *b == 0).any(|v| v == name) => {}
+                        Ok(_) => continue,
+                        // A refusal is about that process, and routine: no evidence.
+                        Err(e) if refused(&e) || older() || bound.exited() => continue,
+                        Err(e) => return Err(anyhow::Error::new(e).context("in-use")),
+                    }
                 }
             }
             // Still there after the reads, so they were of the process that is bound. One that
@@ -485,10 +489,6 @@ mod imp {
             if !bound.gone() {
                 found.insert(proc, bound);
             }
-        }
-        if let Some(id) = run_id.filter(|_| !dark.is_empty()) {
-            let tied = ties::tied(path, id, dark, &found)?;
-            found.extend(tied);
         }
         Ok(found)
     }

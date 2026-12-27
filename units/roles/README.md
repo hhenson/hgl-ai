@@ -36,12 +36,12 @@ before launch and the processes already present in that tick. A
 start time or environment lookup that fails for want of a descriptor or the
 like blocks checkout and leaves the run ID for retry. Where the kernel
 refuses the environment of a process, that alone is no evidence
-(hgl-ai#6097). The process counts, and is ended with the run, only where it is
-no older than the run and one of these ties it to the run: the slice that cap
-made for it, a parent of the run, a group or session of the run, or its number
-and start time in `.run.launch`. That file has the launched process and each
-unreadable one found so far. An unreadable process that left all of these is
-not seen. Recovery clears the run ID before deleting both files so an
+(hgl-ai#6097). So the role gives each run a mark of its own before exec: a soft
+`RLIMIT_RTTIME` made from the run ID, so high that it limits nothing. Every
+process of the run inherits it, also in a new session, without its parent or
+with an empty environment, and any process may read it in
+`/proc/PID/limits`. A process with the mark is ended with the run. A launch
+fails where the hard limit is below the mark. Recovery clears the run ID before deleting the snapshot so an
 interruption cannot leave a marked run without its launch information.
 If release fails, the role keeps the commit and push facts and restores
 the previous waits.

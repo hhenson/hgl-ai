@@ -1,6 +1,6 @@
 //! The bridge reads the plain ID in .run.lock. Keep the process snapshot
 //! separately and only use it with the matching ID and boot.
-use super::{boot, ties};
+use super::boot;
 use anyhow::Result;
 use hgl_ai_kit::adaptor::proc::{Since, started};
 use std::{fs, path::Path};
@@ -15,13 +15,10 @@ pub(super) fn read(path: &Path, run: &str) -> Result<String> {
 }
 
 pub(super) fn clear(path: &Path) -> Result<()> {
-    for file in ["since", ties::FILE] {
-        match fs::remove_file(path.with_extension(file)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+    match fs::remove_file(path.with_extension("since")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The newest observed start tick is a lower bound on the launch. Only
