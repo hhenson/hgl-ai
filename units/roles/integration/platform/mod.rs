@@ -179,8 +179,8 @@ fn a_followup_names_the_unit_and_only_the_built_processor_makes_ready() {
     let text = prompt();
     assert!(
         text.contains("Your branch changes the unit `coordinator`")
-            && text.contains("--unit coordinator --platform linux --body-file -")
-            && text.contains("on linux-x86_64"),
+            && text.contains("--unit coordinator --body-file -")
+            && text.contains("only when the change is specific to that OS"),
         "{text}"
     );
 }
@@ -345,8 +345,7 @@ fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
             said("other")
         );
         let offer = format!(
-            "Your branch changes `{area}/`. Ask with `hgl-ai note send --kind ready --headline \"TEXT\" --unit {area} --platform {} --body-file -`",
-            here.0
+            "Your branch changes `{area}/`. Ask with `hgl-ai note send --kind ready --headline \"TEXT\" --unit {area} --body-file -`"
         );
         assert_eq!(said("prompt").contains(&offer), offered, "{files:?}");
         let builds = r["messages"].as_array().unwrap().iter();

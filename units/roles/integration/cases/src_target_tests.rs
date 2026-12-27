@@ -20,7 +20,7 @@ fn the_kit_is_offered_with_locks_that_are_modified_and_none_that_comes_or_goes()
     let trees = Trees::new(seed.clone(), git.clone());
     let kit = || {
         let ask = Ask::of(&trees, Some(&main)).unwrap();
-        assert!(matches!(ask, Ask::Area("kit", _) | Ask::Units(_)));
+        assert!(matches!(ask, Ask::Area("kit") | Ask::Units));
         matches!(ask, Ask::Area(..))
     };
     commit("kit/Cargo.toml", "new");
