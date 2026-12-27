@@ -173,8 +173,10 @@ pub(super) const THREE: [&str; 3] = [
     "units/builder/src/a",
 ];
 
-/// The last is independent of neither: the checks are an input of each gate.
-const CHECKED: [&str; 3] = [THREE[0], THREE[1], "units/checks/src/a"];
+/// Files of `builder` that are an input of the gate of `demo`, and of that of `next`. Neither
+/// unit is an input of the gate of `builder`.
+const DEMO_PLAN: &str = "units/builder/plans/demo/demo/a";
+const NEXT_PLAN: &str = "units/builder/plans/demo/next/a";
 
 /// The unit `checks` on `main`.
 const CHECKS: [(&str, &str); 3] = [
@@ -273,12 +275,13 @@ async fn with_path(ws: &GitWorkspace, parent: &str, path: &[u8]) -> Result<Strin
 /// stop. Gives `main` before and after.
 async fn moved(unit: &'static str, path: &[u8]) -> Result<(Run, [String; 2])> {
     let manifest = "name='install'\nplatforms=['linux-x86_64']\n";
-    let more = [
+    let mut more = vec![
         ("units/install/unit.toml", manifest),
         ("units/install/recipe.toml", TESTS),
         ("units/install/tests.toml", TESTS),
         ("units/rules/unit.toml", "name='rules'\n"),
     ];
+    more.extend(CHECKS);
     let file = format!("units/{unit}/src/a");
     let rig = rig_with(&more, &[(file.as_str(), "2\n")]).await?;
     let (fleet, hub, idle) = set_up(rig, Work::Slow(unit), 6).await?;
@@ -359,6 +362,9 @@ async fn a_gate_is_asked_for_again_once_one_of_its_inputs_can_differ() -> Result
         ("demo", "units/next/src/b", false),
         ("demo", "docs/a", false),
         ("demo", "design/v3/a.md", false),
+        // The gate of the checks reads the whole tree (hgl-ai#6035).
+        ("checks", "units/next/src/b", true),
+        ("checks", "docs/a", true),
     ] {
         let (run, [first, main]) = moved(unit, path.as_bytes()).await?;
         run.until(|hub| under_way(hub, 34, &main)).await?;
@@ -440,7 +446,7 @@ async fn independent_units_pass_one_whose_gate_is_under_way() -> Result<()> {
 /// The second is of the unit of the first, and the third an input of its gate.
 #[tokio::test]
 async fn a_change_that_is_not_independent_does_not_pass_a_gate_under_way() -> Result<()> {
-    let files = [THREE[0], "units/demo/src/b", CHECKED[2]];
+    let files = [THREE[0], "units/demo/src/b", DEMO_PLAN];
     let run = asked(Work::Slow("demo"), files, 6).await?;
     run.until(|hub| gates(hub).len() == 3).await?;
     end(&run, 35, Work::Pass).await?;
@@ -463,7 +469,7 @@ async fn a_change_that_is_not_independent_does_not_pass_a_gate_under_way() -> Re
 /// waits for the first.
 #[tokio::test]
 async fn one_that_waits_with_its_pass_is_not_passed_over_either() -> Result<()> {
-    let files = [CHECKED[0], CHECKED[2], CHECKED[1]];
+    let files = [THREE[0], DEMO_PLAN, THREE[2]];
     let run = asked(Work::Slow("demo"), files, 6).await?;
     run.until(|hub| !landings(hub).is_empty() || behind(hub, 35, 34) && behind(hub, 36, 35))
         .await?;
@@ -609,7 +615,8 @@ async fn one_whose_attempt_stops_before_the_push_is_not_passed_over() -> Result<
 #[tokio::test]
 async fn a_gate_whose_reply_was_lost_keeps_its_place() -> Result<()> {
     for built in [false, true] {
-        let run = asked(Work::Lost("demo", built), CHECKED, 6).await?;
+        let files = [THREE[0], THREE[1], DEMO_PLAN];
+        let run = asked(Work::Lost("demo", built), files, 6).await?;
         run.until(|hub| landings(hub).len() > 1 || landings(hub) == [35] && behind(hub, 36, 34))
             .await?;
         assert_eq!(landings(&run.hub), [35], "built: {built}");
@@ -625,7 +632,8 @@ async fn a_gate_whose_reply_was_lost_keeps_its_place() -> Result<()> {
 /// second runs since before the figure fell, and has the only one.
 #[tokio::test]
 async fn a_running_gate_keeps_its_place_when_the_figure_falls() -> Result<()> {
-    let run = asked(Work::LateAndSlow("demo", "next"), CHECKED, 3).await?;
+    let files = [THREE[0], THREE[1], NEXT_PLAN];
+    let run = asked(Work::LateAndSlow("demo", "next"), files, 3).await?;
     let of_first = |hub: &MemoryHub| gates(hub).iter().filter(|(pr, _)| *pr == 34).count();
     let lowered = std::cell::Cell::new(None);
     // The loops go on over the change. A round looks at every ask before it sends, so
@@ -707,7 +715,7 @@ async fn the_figure_says_how_many_gates_there_are_at_once() -> Result<()> {
 /// Each has its gate at once. The landing of one asks for that of the other again.
 #[tokio::test]
 async fn two_asks_of_one_unit_land_with_one_gate_more() -> Result<()> {
-    let files = [THREE[0], "units/demo/src/b", CHECKED[2]];
+    let files = [THREE[0], "units/demo/src/b", DEMO_PLAN];
     let run = asked(Work::Together(3), files, 6).await?;
     run.until_or_refused(|hub| landings(hub).len() == 3).await?;
     assert_eq!(landings(&run.hub), [34, 35, 36]);

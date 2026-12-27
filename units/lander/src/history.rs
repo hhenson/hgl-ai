@@ -60,8 +60,10 @@ const FACTS: [&str; 11] = [
 ];
 const NOT_RUN: &str = "evt.tester.not_run";
 /// The designer's word on a change, and the requests for it and for the
-/// reviews. Only a change that needs the designer's read rests on them.
-const READS: [&str; 3] = ["evt.roles.done", "evt.roles.blocked", DECISION];
+/// reviews. Only a change that needs the designer's read rests on them all.
+const READS: [&str; 3] = ["evt.roles.done", OBJECTION, DECISION];
+/// The word of a designer or an architect against a change.
+const OBJECTION: &str = "evt.roles.blocked";
 const DECISION: &str = "evt.coordinator.decision";
 /// The rule of the request for the designer's read. That and each request for a
 /// review are the decisions that are facts. The others follow what the lander
@@ -69,9 +71,11 @@ const DECISION: &str = "evt.coordinator.decision";
 pub(crate) const READ_RULE: &str = "contract-read";
 
 /// The kinds that a landing rests on, each a subject of EVT. `read`: it
-/// needs the designer's read.
-pub(crate) fn kinds(read: bool) -> impl Iterator<Item = &'static str> {
-    let reads = READS.into_iter().filter(move |_| read);
+/// needs the designer's read. `bar`: it needs the architect's sign-off, which a
+/// later objection withdraws.
+pub(crate) fn kinds(read: bool, bar: bool) -> impl Iterator<Item = &'static str> {
+    let reads = READS.into_iter();
+    let reads = reads.filter(move |kind| read || (bar && *kind == OBJECTION));
     FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 
