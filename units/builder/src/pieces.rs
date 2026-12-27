@@ -43,11 +43,17 @@ pub(crate) fn read_status<T: serde::de::DeserializeOwned>(
 }
 
 pub const MAX: u64 = 64 << 10;
+
+pub(crate) fn requested_range(bytes: &str) -> Result<(u64, u64), String> {
+    let (a, b) = bytes.split_once('-').ok_or("--bytes START-END")?;
+    let start = a.parse().map_err(|_| "--bytes START-END")?;
+    let end = b.parse().map_err(|_| "--bytes START-END")?;
+    Ok((start, end))
+}
+
 pub(crate) fn byte_range(bytes: Option<&str>, len: u64, limit: u64) -> Result<Range<u64>, String> {
     let (start, end) = if let Some(r) = bytes {
-        let (a, b) = r.split_once('-').ok_or("--bytes START-END")?;
-        let a: u64 = a.parse().map_err(|_| "--bytes START-END")?;
-        let b: u64 = b.parse().map_err(|_| "--bytes START-END")?;
+        let (a, b) = requested_range(r)?;
         (a.min(len), b.min(len).max(a.min(len)))
     } else {
         (len.saturating_sub(MAX), len)
