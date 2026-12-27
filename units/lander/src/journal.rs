@@ -438,9 +438,15 @@ impl Dropped {
         {
             return Beside::Other;
         }
-        match known.says() > self.says() {
-            true => Beside::Enough,
-            false => Beside::Less(json!(self)),
+        match (&known.confirmed, &self.confirmed) {
+            (Some(old), Some(own)) if old != own => Beside::Other,
+            // The stronger answer and its confirmation can be split
+            // between the two copies in either direction.
+            (Some(_), None) if known.says() < self.says() => Beside::Other,
+            (None, Some(_)) if known.says() > self.says() => Beside::Other,
+            (Some(_), None) => Beside::Enough,
+            _ if known.says() > self.says() => Beside::Enough,
+            _ => Beside::Less(json!(self)),
         }
     }
 
