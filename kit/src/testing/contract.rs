@@ -339,10 +339,9 @@ async fn give_to_inboxes(
     for id in unit.consumes.iter().filter(|id| id.starts_with("note.")) {
         match player.contracts.examples(id) {
             Ok((ok, bad)) => {
-                let example = |ex: Example| (ex.file.display().to_string(), ex.value);
+                let example = |ex: Example| (ex.report_name(), ex.value);
                 examples.extend(ok.into_iter().map(example));
-                let files = bad.iter().map(|ex| ex.file.display().to_string());
-                r.not_run.extend(files);
+                r.not_run.extend(bad.iter().map(Example::report_name));
             }
             Err(e) => r.findings.push(e),
         }
@@ -521,7 +520,7 @@ async fn play(
             let place = match player.give_example(id, &ex.value, good) {
                 Ok(given) => given.place,
                 Err(e) => {
-                    r.findings.push(format!("{}: {e}", ex.file.display()));
+                    r.findings.push(format!("{}: {e}", ex.report_name()));
                     continue;
                 }
             };
@@ -531,15 +530,15 @@ async fn play(
             else {
                 return false;
             };
-            r.played.push(ex.file.display().to_string());
+            r.played.push(ex.report_name());
             let handled = status.handled.iter().find(|(p, _, _)| *p == place);
             match (handled.map(|(_, _, h)| h), good) {
                 (Some(Handled::Done), true) | (Some(Handled::Refused(_)), false) => {}
-                (Some(h), _) => r.findings.push(format!("{}: {h:?}", ex.file.display())),
+                (Some(h), _) => r.findings.push(format!("{}: {h:?}", ex.report_name())),
                 (None, _) => {
                     r.findings.push(format!(
                         "{}: the unit is stuck: {:?}",
-                        ex.file.display(),
+                        ex.report_name(),
                         status.stuck
                     ));
                     return false;
@@ -575,7 +574,7 @@ async fn ask_examples(
     let ways = split_version(id).is_some_and(|(stem, _)| stem.starts_with("override."));
     for (examples, good) in [(ok, true), (bad, false)] {
         for ex in examples {
-            let file = ex.file.display();
+            let file = ex.report_name();
             if good {
                 for e in player.contracts.check(id, &ex.value) {
                     r.findings.push(format!("{file}: {e}"));
@@ -612,7 +611,7 @@ async fn ask_examples(
             else {
                 return;
             };
-            r.played.push(ex.file.display().to_string());
+            r.played.push(file.clone());
             if put_off(&status) && !status.settled.contains(&destination(&status)) {
                 if !good {
                     r.findings.push(format!("{file}: not refused, but put off"));
@@ -734,13 +733,13 @@ pub fn files(
                     true => player.contracts.with_unknown(id, &ex.value),
                     false => ex.value.clone(),
                 };
-                r.played.push(ex.file.display().to_string());
-                let file = ex.file.display();
+                let file = ex.report_name();
                 match (good, read(id, &value)) {
                     (true, Err(e)) => r.findings.push(format!("{file}: the unit refuses it: {e}")),
                     (false, Ok(())) => r.findings.push(format!("{file}: the unit reads it")),
                     _ => {}
                 }
+                r.played.push(file);
             }
         }
     }
@@ -787,7 +786,7 @@ pub fn command(contracts: &[PathBuf], unit_toml: &Path, cmd: &dyn Command) -> Re
         };
         for (examples, good) in [(ok, true), (bad, false)] {
             for ex in examples {
-                let file = ex.file.display().to_string();
+                let file = ex.report_name();
                 let record = match play_command(cmd, cmd.words(id), ex.value, lines) {
                     Ok(None) => {
                         r.not_run.push(file);
@@ -1000,16 +999,14 @@ pub fn examples(roots: &[PathBuf]) -> Report {
         }
         for (examples, good) in [(ok, true), (bad, false)] {
             for ex in examples {
-                r.played.push(ex.file.display().to_string());
+                let file = ex.report_name();
                 let errors = contracts.check(&id, &ex.value);
                 match (good, errors.is_empty()) {
-                    (true, false) => {
-                        r.findings
-                            .push(format!("{}: {}", ex.file.display(), errors.join("; ")))
-                    }
-                    (false, true) => r.findings.push(format!("{}: passes", ex.file.display())),
+                    (true, false) => r.findings.push(format!("{file}: {}", errors.join("; "))),
+                    (false, true) => r.findings.push(format!("{file}: passes")),
                     _ => {}
                 }
+                r.played.push(file);
             }
         }
     }

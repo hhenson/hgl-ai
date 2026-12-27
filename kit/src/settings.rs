@@ -478,9 +478,10 @@ anything = ["is", "not", "read"]
             p(&[("HOME", "/h")]),
             Path::new("/h/.config/hgl-ai/host.toml")
         );
+        const CONFIG: &str = if cfg!(windows) { "C:/x" } else { "/x" };
         assert_eq!(
-            p(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")]),
-            Path::new("/x/hgl-ai/host.toml")
+            p(&[("HOME", "/h"), ("XDG_CONFIG_HOME", CONFIG)]),
+            Path::new(CONFIG).join("hgl-ai/host.toml")
         );
         assert_eq!(
             p(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "rel")]),

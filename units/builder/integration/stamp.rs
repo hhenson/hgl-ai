@@ -1,4 +1,4 @@
-#![cfg(feature = "integration")]
+#![cfg(all(unix, feature = "integration"))]
 //! Deploy verifies a roll by `running_commit` in the started service's `up`
 //! (hgl-ai#3467). A real service of this tree is built, packed and started.
 //! The kit and the contracts of this tree are built by their reviewed plans, and their

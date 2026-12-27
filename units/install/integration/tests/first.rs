@@ -195,8 +195,55 @@ impl Beside {
     }
 }
 
-// A Mac stages no service that has settings. What it does stage is replaced in
-// `a_staged_command_is_replaced_only_where_its_table_says_so`.
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "the hub's host is Linux only")]
+async fn restaging_adds_the_scheduler_key_to_the_pinned_operator_file() -> Result<()> {
+    let f = Beside::new().await?;
+    let table = "[limits]\nadaptor_seconds=600\n";
+    f.stage(table, false)?;
+    let file = f.base.join("operator.toml");
+    let wanted = fs::read_to_string(&file)?;
+    let mut cfg: toml::Table = toml::from_str(&wanted)?;
+    let scheduler = cfg.remove("scheduler").context("missing scheduler")?;
+    for (id, hub) in [("operator", &cfg["hub"]), ("scheduler", &scheduler["hub"])] {
+        let key = f.base.join(format!("nats/credentials/{id}.cred"));
+        assert_eq!(hub["url"].as_str(), Some(f.url().as_str()));
+        assert_eq!(hub["credential"].as_str(), key.to_str());
+        Credential::load(id, &key)?;
+    }
+    for unit in ["rules", "state", "usage", "lander"] {
+        assert_eq!(cfg[unit]["hub"], cfg["hub"]);
+    }
+
+    // Recreate the old file and its matching pin. A different pinned file
+    // must not grant the installer permission to change the operator's key.
+    let key = file.strip_prefix(&f.p.home)?.to_str().unwrap();
+    let pin = |text: &str| -> Result<()> {
+        let mut host = Host::open_at(f.p.home.clone(), false)?;
+        let mut settings = host.tables["install"].clone();
+        settings["files"][key]["sha"] = digest(text.as_bytes()).into();
+        host.save(&settings.try_into()?)?;
+        write(&file, text)
+    };
+    let old = toml::to_string(&cfg)?;
+    cfg["hub"]["credential"] = "other.cred".into();
+    pin(&toml::to_string(&cfg)?)?;
+    let err = f.stage(table, false).unwrap_err();
+    assert!(err.to_string().contains("staged artifact changed"), "{err}");
+    pin(&old)?;
+    INTERRUPT.set(Some("operator.toml"));
+    let interrupted = f.stage(table, false);
+    INTERRUPT.set(None);
+    assert!(interrupted.unwrap_err().to_string().contains("interrupted"));
+    assert_eq!(fs::read_to_string(&file)?, old);
+    f.stage(table, false)?;
+    assert_eq!(fs::read_to_string(&file)?, wanted);
+    let staged = f.files()?;
+    f.stage(table, false)?;
+    assert_eq!(f.files()?, staged);
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "services with settings are Linux only")]
 async fn a_staged_service_is_replaced_only_where_its_table_says_so() -> Result<()> {
@@ -714,6 +761,88 @@ impl Drop for Running {
     }
 }
 
+/// The staged launcher and the operator command use distinct keys. A real
+/// scheduler answers doctor and publishes a tick deploy can read.
+#[tokio::test]
+#[ignore = "needs the scheduler program: sh real.sh"]
+async fn the_real_scheduler_serves_from_a_stage() -> Result<()> {
+    let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
+    let f = Beside::new().await?;
+    let table = f.program("scheduler", &fs::read(bin.join("scheduler"))?, "")?;
+    f.stage(&table, false)?;
+    let service: toml::Table = toml::from_str(&f.staged("scheduler.toml")?)?;
+    let commands: toml::Table = toml::from_str(&fs::read_to_string(f.base.join("operator.toml"))?)?;
+    assert_eq!(service.len(), 1);
+    assert_eq!(service["scheduler"], commands["scheduler"]);
+    let unit = fs::read_to_string(
+        f.p.home
+            .join(".config/systemd/user/hgl-v3-scheduler.service"),
+    )?;
+    assert!(unit.contains("After=hgl-v3-rules.service hgl-v3-deploy.service "));
+    assert!(unit.contains("hgl-v3-rules-b.service"));
+    assert!(unit.contains("ExecStart=%h/.local/share/hgl-v3/bin/scheduler\n"));
+    let connect = async |id: &str| -> Result<NatsHub> {
+        let key = Credential::load(id, &f.base.join(format!("nats/credentials/{id}.cred")))?;
+        Ok(NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?)
+    };
+    let operator = connect("operator").await?;
+    let deploy = connect("deploy").await?;
+    let rules = connect("rules").await?;
+    let now = rules.clock().now();
+    let at = hgl_ai_kit::clock::utc_stamp(now);
+    // No automatic slot can race this manual one.
+    let later = now.timestamp() + 86400;
+    rules
+        .doc_create(
+            "doc.rules.rules",
+            json!({"schedules": {"roll": {
+                "name": "roll", "by": "operator", "at": at,
+                "spec": {"schedule": {"at": {"at": later}},
+                         "grace": 60, "not_after": 120}
+            }}}),
+        )
+        .await?;
+    let child = Command::new(f.base.join("bin/scheduler"))
+        .env_clear()
+        .env("HOME", &f.p.home)
+        .spawn()?;
+    let _running = Running(vec![("scheduler", child)]);
+    let checks =
+        crate::doctor::service_within(&operator, "scheduler", None, Duration::from_secs(120))
+            .await?;
+    assert!(
+        checks
+            .iter()
+            .any(|row| row.name == "scheduler lease" && row.detail.starts_with("held"))
+    );
+    let command =
+        f.p.home
+            .join(".local/bin/v3/units/scheduler/bin/hgl-ai-scheduler");
+    let mut ticks = deploy
+        .consume("deploy", &["evt.scheduler.tick".into()])
+        .await?;
+    let out = tokio::process::Command::new(command)
+        .args(["schedule", "trigger", "roll"])
+        .env_clear()
+        .env("HOME", &f.p.home)
+        .env("HGL_AI_HOST_FILE", f.base.join("operator.toml"))
+        .output()
+        .await?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tick = ticks.next().await.context("no tick")??;
+    let event = tick.message.as_ref().ok().context("malformed tick")?;
+    assert_eq!(event.env.kind, "evt.scheduler.tick");
+    assert_eq!(event.env.sender, "scheduler");
+    assert_eq!(event.body["schedule"], "roll");
+    assert_eq!(event.body["manual"], true);
+    tick.ack().await?;
+    Ok(())
+}
+
 const COMMANDS: [&str; 7] = [
     "cap",
     "tree",
@@ -723,7 +852,7 @@ const COMMANDS: [&str; 7] = [
     "seat-claude",
     "seat-codex",
 ];
-const SERVICES: [&str; 11] = [
+const SERVICES: [&str; 12] = [
     "rules",
     "state",
     "usage",
@@ -734,6 +863,7 @@ const SERVICES: [&str; 11] = [
     "deploy",
     "notifier",
     "console",
+    "scheduler",
     "forge",
 ];
 
@@ -978,6 +1108,7 @@ async fn real_services() -> Result<()> {
         &["rules", "show"][..],
         &["status"],
         &["usage", "show"],
+        &["schedule", "list"],
         &["build", "list"],
         &["test", "list"],
     ] {
