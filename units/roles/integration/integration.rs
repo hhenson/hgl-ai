@@ -2193,4 +2193,28 @@ esac
     for path in &formatted {
         assert!(notice.contains(path), "{notice}");
     }
+
+    // Simulate interruption after archiving but before clearing the journal.
+    let id = "b1483ca6-5c7a-4b68-b72b-4da66625a45d";
+    let saved_name = format!("hgl-ai-rustfmt-original-{id}");
+    fs::write(git_dir.join(&saved_name), unformatted).unwrap();
+    let mut journal = read(&work);
+    journal["formatting"] = json!({
+        "path": b"changed-0.rs",
+        "parent": format!("{}:{}", parent.dev(), parent.ino()),
+        "archive": id
+    });
+    fs::write(&work, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    next["turn_id"] = "20261219T120000Z-host-a-impl-demo-12-1-3".into();
+    let result = f.turn(&next);
+    f.pushed(&result);
+    let request = find(&result, "req.builder.run").unwrap();
+    let warnings = request["body"]["format_warnings"].as_str().unwrap();
+    assert!(warnings.contains(&saved_name), "{warnings}");
+    assert!(read(&work).get("formatting").is_none());
+    assert_eq!(
+        fs::read_to_string(git_dir.join(saved_name)).unwrap(),
+        unformatted
+    );
 }

@@ -127,7 +127,7 @@ impl Trees {
                         add.push(os_path(path).into_os_string());
                     }
                     Ok(false) => {}
-                    Err(e) if rec.formatting.is_some() => {
+                    Err(e) if rec.formatting.is_some() || e.is::<ChangedOriginal>() => {
                         return Err(TreeError::Invalid(e.to_string()));
                     }
                     Err(why) => {
@@ -221,6 +221,17 @@ const DIRECTORY: OFlags = OFlags::RDONLY
 pub(super) struct Recovery {
     path: Vec<u8>,
     parent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "rustfmt original of {path} changed during replacement and is kept at {saved}; restore those edits before committing"
+)]
+struct ChangedOriginal {
+    path: String,
+    saved: PathBuf,
 }
 
 fn parent_id(st: &Stat) -> String {
@@ -233,43 +244,70 @@ pub(super) fn recover(
     git_dir: &Path,
     rec: &mut WorkRecord,
     errors: &mut String,
-) -> Result<()> {
-    let Some(saved) = &rec.formatting else {
-        return Ok(());
+) -> Result<Option<PathBuf>> {
+    let Some(saved) = rec.formatting.clone() else {
+        return Ok(None);
     };
     let backup = git_dir.join(ORIGINAL);
     let git =
         open(git_dir, DIRECTORY, Mode::empty()).map_err(|e| TreeError::io(git_dir, e.into()))?;
-    match statat(&git, ORIGINAL, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => {
-            let root =
-                open(src, DIRECTORY, Mode::empty()).map_err(|e| TreeError::io(src, e.into()))?;
-            let restored = if let Some((parent, name)) = open_parent(&root, src, &saved.path)? {
-                let state = fstat(&parent).map_err(|e| TreeError::io(src, e.into()))?;
-                parent_id(&state) == saved.parent
-                    && renameat_with(&git, ORIGINAL, &parent, &name, RenameFlags::NOREPLACE).is_ok()
-            } else {
-                false
-            };
-            if !restored {
-                let kept = format!("hgl-ai-rustfmt-original-{}", uuid::Uuid::new_v4());
-                renameat_with(&git, ORIGINAL, &git, kept.as_str(), RenameFlags::NOREPLACE)
-                    .map_err(|e| TreeError::io(&backup, e.into()))?;
-                report(
-                    errors,
-                    &format!(
-                        "rustfmt kept the original of {} at {} because its worktree slot could not be restored",
-                        whole(&saved.path),
-                        git_dir.join(kept).display()
-                    ),
-                );
-            }
-        }
-        Err(Errno::NOENT) => {}
+    let held = match statat(&git, ORIGINAL, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => true,
+        Err(Errno::NOENT) => false,
         Err(e) => return Err(TreeError::io(&backup, e.into())),
+    };
+    let restored = if held && saved.archive.is_none() {
+        let root = open(src, DIRECTORY, Mode::empty()).map_err(|e| TreeError::io(src, e.into()))?;
+        if let Some((parent, name)) = open_parent(&root, src, &saved.path)? {
+            let state = fstat(&parent).map_err(|e| TreeError::io(src, e.into()))?;
+            parent_id(&state) == saved.parent
+                && renameat_with(&git, ORIGINAL, &parent, &name, RenameFlags::NOREPLACE).is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let archived = if let Some(id) = saved.archive {
+        let id = uuid::Uuid::parse_str(&id)
+            .map_err(|_| TreeError::Invalid("invalid rustfmt archive identifier".into()))?;
+        Some(archive_original(git_dir, &git, id, held)?)
+    } else if held && !restored {
+        let id = uuid::Uuid::new_v4();
+        rec.formatting.as_mut().unwrap().archive = Some(id.to_string());
+        write_work(dir, rec)?;
+        Some(archive_original(git_dir, &git, id, true)?)
+    } else {
+        None
+    };
+    if let Some(at) = &archived {
+        report(
+            errors,
+            &format!(
+                "rustfmt kept the original of {} at {} because its worktree slot could not be restored",
+                whole(&saved.path),
+                at.display()
+            ),
+        );
     }
     rec.formatting = None;
-    write_work(dir, rec)
+    write_work(dir, rec)?;
+    Ok(archived)
+}
+
+fn archive_original(
+    git_dir: &Path,
+    git: &std::os::fd::OwnedFd,
+    id: uuid::Uuid,
+    held: bool,
+) -> Result<PathBuf> {
+    let name = format!("hgl-ai-rustfmt-original-{id}");
+    let path = git_dir.join(&name);
+    if held {
+        renameat_with(git, ORIGINAL, git, name.as_str(), RenameFlags::NOREPLACE)
+            .map_err(|e| TreeError::io(&path, e.into()))?;
+    }
+    Ok(path)
 }
 
 fn report(errors: &mut String, reason: &str) {
@@ -361,10 +399,11 @@ async fn format_file(
     rec.formatting = Some(Recovery {
         path: path.to_vec(),
         parent: parent_id(&parent_state),
+        archive: None,
     });
     write_work(dir, rec)?;
     if let Err(e) = renameat_with(&parent, &name, &git, ORIGINAL, RenameFlags::NOREPLACE) {
-        recover(src, dir, git_dir, rec, errors)?;
+        let _ = recover(src, dir, git_dir, rec, errors)?;
         return Err(std::io::Error::from(e).into());
     }
     let backup = git_dir.join(ORIGINAL);
@@ -387,7 +426,7 @@ async fn format_file(
     {
         // Use the bound descriptor here even if its parent no longer has the same path.
         let _ = renameat_with(&git, ORIGINAL, &parent, &name, RenameFlags::NOREPLACE);
-        recover(src, dir, git_dir, rec, errors)?;
+        let _ = recover(src, dir, git_dir, rec, errors)?;
         bail!("file changed while rustfmt was running");
     }
     let replacement_name = replacement
@@ -401,7 +440,7 @@ async fn format_file(
         &name,
         RenameFlags::NOREPLACE,
     ) {
-        recover(src, dir, git_dir, rec, errors)?;
+        let _ = recover(src, dir, git_dir, rec, errors)?;
         return Err(std::io::Error::from(e).into());
     }
     let discarded = discard_if_untouched(
@@ -418,21 +457,15 @@ async fn format_file(
         true,
     )?;
     if let Discard::Kept(at) = discarded {
-        if at != backup {
-            report(
-                errors,
-                &format!(
-                    "rustfmt kept the original of {} at {}",
-                    whole(path),
-                    at.display()
-                ),
-            );
+        let archived = recover(src, dir, git_dir, rec, errors)?;
+        return Err(ChangedOriginal {
+            path: whole(path),
+            saved: archived.unwrap_or(if at == backup { file } else { at }),
         }
-        recover(src, dir, git_dir, rec, errors)?;
-    } else {
-        rec.formatting = None;
-        write_work(dir, rec)?;
+        .into());
     }
+    rec.formatting = None;
+    write_work(dir, rec)?;
     if !parent_still_bound(&root, src, path, &parent_state)? {
         bail!("parent directory moved during replacement");
     }

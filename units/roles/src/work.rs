@@ -947,7 +947,7 @@ impl Trees {
             };
         };
         let mut format_errors = String::new();
-        format::recover(&src, dir, &git_dir, rec, &mut format_errors)?;
+        let _ = format::recover(&src, dir, &git_dir, rec, &mut format_errors)?;
         // A commit a stopped step journaled: finished, or found never applied.
         if let Some(j) = rec.committing.clone() {
             self.finish_journal(dir, &src, &git_dir, local, &j, rec, &mut locks, rules)?;
