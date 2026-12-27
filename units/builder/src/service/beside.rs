@@ -13,8 +13,8 @@ use std::sync::atomic::Ordering::SeqCst;
 pub(super) struct Known {
     /// The builds that they run, each until this builder may look at it.
     builds: Mutex<BTreeSet<String>>,
-    /// When those of them ended whose record says so. The process still holds such a build,
-    /// so this gives no right to free it.
+    /// When those of them ended whose record says so, or whose process let them go, each
+    /// until its place here is free. This gives no right to free its checkout.
     ended: tokio::sync::watch::Sender<BTreeMap<String, Time>>,
     /// One at a time ends what a process left.
     pub(super) leaving: Arc<tokio::sync::Mutex<()>>,
@@ -194,11 +194,18 @@ impl Worker {
         }
         freed?;
         self.beside.builds.lock().unwrap().remove(&id);
-        // If its checkout is not free then, this builder keeps it from now on.
+        // `place` still has the checkout, and what follows can take for ever. So the deadline
+        // of those that wait for it goes on until then, also if the record names no end.
         let ended = &self.beside.ended;
-        ended.send_if_modified(|ended| ended.remove(&id).is_some());
+        let now = h.clock().now();
+        ended.send_modify(|ended| {
+            ended.entry(id.clone()).or_insert(now);
+        });
         let settled = self.settle_released(h, &id).await;
         drop(place);
+        ended.send_modify(|ended| {
+            ended.remove(&id);
+        });
         // An `end` can wait for it.
         self.finished.send_replace(());
         settled

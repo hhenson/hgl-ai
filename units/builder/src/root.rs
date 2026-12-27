@@ -10,6 +10,8 @@ pub mod client {
 pub mod config;
 pub mod powershell;
 pub mod recipe;
+#[cfg(windows)]
+pub mod windows;
 
 pub use build::ProtoError;
 pub use hgl_ai_kit::clock::parse_stamp;

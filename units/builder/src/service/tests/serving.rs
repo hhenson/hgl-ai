@@ -1471,11 +1471,17 @@ async fn a_waiter_learns_of_a_kept_checkout_before_its_build_is_published() {
 }
 
 /// A former process has stated the end of its build, before this start or after it, and
-/// still holds it for a writer. The deadline counts, but nothing of that build is freed.
+/// still holds it for a writer. Or it lets the build go, with or without a stated end, and
+/// this builder cannot read the record. The deadline counts, but nothing is freed.
 #[tokio::test(start_paused = true)]
 async fn a_checkout_that_a_former_process_never_frees_ends_the_builds_that_wait_for_it() {
     use hgl_ai_kit::Clock as _;
-    for before in [true, false] {
+    for (before, after, lets_go) in [
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+        (false, false, true),
+    ] {
         let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
         site.list_build();
         let (h, next) = (site.h.as_ref(), &site.worker);
@@ -1501,7 +1507,7 @@ async fn a_checkout_that_a_former_process_never_frees_ends_the_builds_that_wait_
         let waits = async {
             site.submit(SECOND).await;
             next.slots.asked().await;
-            if !before {
+            if after {
                 // A build that still runs there has a limit of its own.
                 site.clock.advance(chrono::Duration::hours(1));
                 end().await;
@@ -1509,17 +1515,29 @@ async fn a_checkout_that_a_former_process_never_frees_ends_the_builds_that_wait_
                 ended.wait_for(|e| e.contains_key(FIRST)).await.unwrap();
                 assert_eq!(site.saved(SECOND).await["status"], "queued");
             }
+            let mut finished = next.finished.subscribe();
+            let mut read = None;
+            if lets_go {
+                let held = site.memory.gate(&format!("get:{}", key(FIRST)));
+                former.release(FIRST);
+                held.reached().await;
+                read = Some(held);
+            }
             site.clock.advance(chrono::Duration::minutes(15));
             let row = site.ended(SECOND).await;
             assert_eq!(row["status"], "not-run", "{row}");
             assert!(row["reason"].as_str().unwrap().contains(FIRST), "{row}");
-            assert!(next.held_beside(FIRST) && !next.kept.has(FIRST));
+            assert_eq!(next.held_beside(FIRST), !lets_go);
+            assert!(!next.kept.has(FIRST));
+            assert_eq!(next.slots.available_permits(), 0);
             assert_eq!(site.saved(FIRST).await["taking_tree"], true);
             assert!(site.script.tree.lock().unwrap().events.is_empty());
 
             // Once that process lets it go, this one frees the checkout.
-            let mut finished = next.finished.subscribe();
-            former.release(FIRST);
+            match read {
+                Some(held) => held.open(),
+                None => former.release(FIRST),
+            }
             while next.held_beside(FIRST) || next.slots.available_permits() == 0 {
                 finished.changed().await.unwrap();
             }
