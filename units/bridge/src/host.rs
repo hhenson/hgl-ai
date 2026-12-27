@@ -39,7 +39,9 @@ struct Here;
 impl Look for Here {
     async fn list(&self) -> Result<Said, Fault> {
         let (front, group) = TREE;
-        Program::new(front.into(), vec![group.into()]).ask(&LIST).await
+        Program::new(front.into(), vec![group.into()])
+            .ask(&LIST)
+            .await
     }
 
     async fn free(&self, work: &Path) -> Option<u64> {
