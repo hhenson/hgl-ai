@@ -6,7 +6,7 @@ use crate::{
     recipe::unit_ok,
     render::{self, SpeedRow},
     service::{
-        Builder, CLAIMS, Worker, check_identity, claim_doc, follow_waits, records,
+        Builder, CLAIMS, PREFIX, Worker, check_identity, claim_doc, follow_waits, records,
         resources::IN_FORCE, restore_waits, saved_host, stand_in, standby, waits_doc,
     },
     waits::Live,
@@ -703,7 +703,7 @@ impl Filter {
         }
         Ok(filter)
     }
-    fn apply(&self, rows: &mut Vec<Value>) {
+    fn matches(&self, row: &Value) -> bool {
         let wanted = [
             ("unit", self.unit.as_deref()),
             ("repo", self.repo.as_deref()),
@@ -712,18 +712,47 @@ impl Filter {
             ("host", self.host.as_deref()),
             ("purpose", self.purpose.as_deref()),
         ];
-        rows.retain(|r| {
-            wanted
-                .iter()
-                .all(|(key, want)| want.is_none_or(|want| r[*key] == want))
-        });
-        if let Some(limit) = self.limit {
-            // An ID starts with the time it was made.
-            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
-            rows.truncate(limit);
+        wanted
+            .iter()
+            .all(|(key, want)| want.is_none_or(|want| row[*key] == want))
+    }
+
+    async fn newest(&self, h: &dyn Hub, limit: usize) -> Result<Vec<Value>> {
+        let builds = h.doc_keys(PREFIX).await?;
+        let claims = h.doc_keys(CLAIMS).await?;
+        let mut names = BTreeMap::new();
+        for name in &claims {
+            if let Some(id) = name.strip_prefix(CLAIMS) {
+                names.entry(id).or_insert((None, None)).1 = Some(name);
+            }
         }
+        for name in &builds {
+            if let Some(id) = name.strip_prefix(PREFIX) {
+                names.entry(id).or_insert((None, None)).0 = Some(name);
+            }
+        }
+
+        let mut rows = Vec::new();
+        // The ID starts with the time of the request and is the suffix of both keys.
+        for (id, (build, claim)) in names.into_iter().rev() {
+            let mut row = match build {
+                Some(name) => h.doc_get(name).await?.map(|doc| doc.value),
+                None => None,
+            };
+            if let (None, Some(name)) = (&row, claim) {
+                row = h.doc_get(name).await?.map(|doc| untaken(id, &doc.value));
+            }
+            if let Some(row) = row.filter(|r| self.matches(r)) {
+                rows.push(row);
+                if rows.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
     }
 }
+
 const SPEED: &str = "speed [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--limit N]";
 /// Platform selector for `speed`: an OS alone, or `<os>-<arch>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1018,20 +1047,25 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
     match cmd {
         "list" => {
             let filter = Filter::parse(args)?;
-            let mut rows = records(h).await?;
-            let known: BTreeSet<_> = rows
-                .iter()
-                .filter_map(|r| r["id"].as_str().map(str::to_owned))
-                .collect();
-            for name in h.doc_keys(CLAIMS).await? {
-                if let Some(id) = name.strip_prefix(CLAIMS)
-                    && !known.contains(id)
-                    && let Some(claim) = h.doc_get(&name).await?
-                {
-                    rows.push(untaken(id, &claim.value));
+            let mut rows = if let Some(limit) = filter.limit {
+                filter.newest(h, limit).await?
+            } else {
+                let mut rows = records(h).await?;
+                let known: BTreeSet<_> = rows
+                    .iter()
+                    .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                    .collect();
+                for name in h.doc_keys(CLAIMS).await? {
+                    if let Some(id) = name.strip_prefix(CLAIMS)
+                        && !known.contains(id)
+                        && let Some(claim) = h.doc_get(&name).await?
+                    {
+                        rows.push(untaken(id, &claim.value));
+                    }
                 }
-            }
-            filter.apply(&mut rows);
+                rows.retain(|row| filter.matches(row));
+                rows
+            };
             // `status` has the texts of an artifact's files.
             for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                 row.remove("files");
@@ -1460,6 +1494,14 @@ mod tests {
         ] {
             let want: Vec<_> = want.iter().map(|n| id(*n)).collect();
             assert_eq!(list(line).await, want, "{line}");
+        }
+
+        // A short list has enough matches before it reaches this older build.
+        let old = hub.gate(&format!("get:doc.builder.build.{}", id(0)));
+        tokio::select! {
+            biased;
+            () = old.reached() => panic!("the limited list read an older build"),
+            shown = list("--status fail --limit 1") => assert_eq!(shown, vec![id(3)]),
         }
     }
 

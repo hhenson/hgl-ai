@@ -268,6 +268,9 @@ impl Hub for Standby {
     async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
         self.hub.doc_watch_all(prefix).await
     }
+    async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+        self.hub.doc_hold(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }
@@ -422,6 +425,9 @@ mod tests {
         }
         async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
             self.hub.doc_watch_all(prefix).await
+        }
+        async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
+            self.hub.doc_hold(prefix).await
         }
         async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
             self.hub.doc_keys(prefix).await
