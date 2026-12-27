@@ -365,10 +365,11 @@ impl Lane {
     pub fn new(cfg: Settings) -> Result<Self> {
         Self::with_method(cfg, Method::detect())
     }
-    /// The lane of a service, whose program can be replaced while it serves.
-    pub fn of_service(cfg: Settings) -> Result<Self> {
+    /// The lane of a service that runs `program`, whose file can be replaced while it serves.
+    pub fn of_service(cfg: Settings, program: fs::File) -> Result<Self> {
         let mut lane = Self::new(cfg)?;
-        let kept = lane.launcher.keep_program(&lane.cfg.root.join("program"));
+        let dir = lane.cfg.root.join("program");
+        let kept = lane.launcher.keep_program(&dir, program);
         kept.context("cannot keep the tester's own program for its steps")?;
         Ok(lane)
     }

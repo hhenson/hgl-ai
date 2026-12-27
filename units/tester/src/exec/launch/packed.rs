@@ -9,6 +9,8 @@ use std::{
 };
 
 pub const ARG: &str = "--tester-exec-packed";
+/// What it says first, before it has a permit.
+pub(crate) const THERE: &[u8] = b"R";
 /// The program that unpacks a packed step's tests: no search of `PATH` finds it.
 pub const TAR: &str = "/usr/bin/tar";
 pub(super) const EXIT: &str = "tester-packed-exit=";
@@ -64,7 +66,7 @@ fn cargo_binary(exe: &Path, split: Option<(&Path, &Path)>) -> io::Result<PathBuf
     dir.join("hgl-ai-tester").canonicalize()
 }
 
-pub(super) fn executable() -> io::Result<PathBuf> {
+pub(in crate::exec) fn executable() -> io::Result<PathBuf> {
     #[cfg(test)]
     {
         // Cargo builds the binary alongside the integration targets. In
@@ -297,7 +299,7 @@ fn execute() -> io::Result<ExitStatus> {
     use std::io::{Read, Write};
     // This helper only runs once cap has installed its signal handlers.
     // Wait for the owner to authorize the pack before launching any child.
-    io::stdout().write_all(b"R")?;
+    io::stdout().write_all(THERE)?;
     io::stdout().flush()?;
     let mut start = [0; 4];
     io::stdin().read_exact(&mut start)?;

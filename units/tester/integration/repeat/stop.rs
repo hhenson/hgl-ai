@@ -152,7 +152,7 @@ async fn a_stop_keeps_the_lock_until_the_takeover_has_ended() {
     let cfg = json!({"host":"test-a","root":dir.path()});
     let cfg = serde_json::from_value(cfg).unwrap();
     let (signal, signals) = futures::channel::mpsc::unbounded();
-    let served = crate::cli::serve(p.connect("tester"), cfg, signals);
+    let served = crate::cli::serve(p.connect("tester"), crate::exec::own::running().unwrap(), cfg, signals);
     tokio::pin!(served);
     // The first poll begins the takeover, and the second one takes the stop.
     assert!(futures::poll!(&mut served).is_pending());

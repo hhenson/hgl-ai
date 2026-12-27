@@ -398,6 +398,10 @@ impl Drop for Site {
 
 impl Site {
     async fn new() -> Self {
+        Self::with_steps(1).await
+    }
+    /// Each build's pack has so many steps, all of the one test program.
+    async fn with_steps(steps: usize) -> Self {
         let contracts = examples::Examples::new();
         let [root] = contracts.roots();
         let layout = Layout::read(&root).unwrap();
@@ -418,6 +422,11 @@ impl Site {
         let (gate, reached) = (fifo("gate"), fifo("reached"));
         // Each test fails if the one before it still runs.
         let mut pack = packed();
+        let step = pack[0].1.find("[[step]]").unwrap();
+        let step = pack[0].1.split_off(step);
+        for n in 0..steps {
+            pack[0].1 += &step.replace("\"unit\"", &format!("\"unit{n}\""));
+        }
         pack[1].1 = format!(
             "#!/bin/sh\ncd '{}' || exit 1\n\
              if [ -e pid ] && kill -0 \"$(cat pid)\"; then echo 'test packed ... FAILED'; exit 1; fi\n\
@@ -522,32 +531,35 @@ fn is_standby(health: &Value) -> bool {
 
 const BUILDS: [&str; 2] = ["20261219-090500-ab12cd", "20261219-090501-ab12cd"];
 
-/// hgl-ai#6190: a roll replaces the program while the old one still has steps to start, and
-/// a way back that was cut off leaves none.
+/// hgl-ai#6190: a roll replaces the program while a run of the old one still has steps to
+/// start, and a way back that was cut off leaves none.
 #[tokio::test]
-async fn a_tester_whose_program_is_replaced_or_gone_starts_its_next_steps() {
+async fn a_tester_whose_program_is_replaced_or_gone_starts_the_next_steps_of_its_run() {
     guarded(async {
-        let mut site = Site::new().await;
+        let mut site = Site::with_steps(3).await;
         let place = site.dir.path().join("installed");
         fs::copy(program(), &place).unwrap();
         let daemon = daemon_of(&place, &site.live, "tester", "test-a", site.dir.path(), "");
         next(&mut site.ups).await;
-        for (n, id) in BUILDS.into_iter().enumerate() {
-            if n == 0 {
-                let other = site.dir.path().join("other");
-                fs::write(&other, "#!/bin/sh\nexit 9\n").unwrap();
-                fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
-                fs::rename(&other, &place).unwrap();
-            } else {
-                fs::remove_file(&place).unwrap();
-            }
+        for id in BUILDS {
             site.build(id).await;
-            let mut line = String::new();
-            tokio::select! {
-                read = site.reached.0.read_line(&mut line) => assert_ne!(read.unwrap(), 0),
-                end = next(&mut site.results) => panic!("no step ran: {end}"),
+            for step in 0..3 {
+                let mut line = String::new();
+                tokio::select! {
+                    read = site.reached.0.read_line(&mut line) => assert_ne!(read.unwrap(), 0),
+                    end = next(&mut site.results) => panic!("step {step} did not run: {end}"),
+                }
+                // While this step runs, so before the next one of this run starts.
+                if id == BUILDS[0] && step == 0 {
+                    let other = site.dir.path().join("other");
+                    fs::write(&other, "#!/bin/sh\nexit 9\n").unwrap();
+                    fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+                    fs::rename(&other, &place).unwrap();
+                } else if id == BUILDS[0] && step == 1 {
+                    fs::remove_file(&place).unwrap();
+                }
+                site.go();
             }
-            site.go();
             passed(&mut site.results, id).await;
         }
         sigterm(&daemon);

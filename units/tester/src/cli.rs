@@ -114,13 +114,16 @@ impl Command for Test {
         } else if cmd == "resources" {
             parse_resources_args(args)?;
         }
+        // Before all waits: a roll can replace the file meanwhile.
+        let program = (cmd == "serve").then(crate::exec::own::running);
         tokio::runtime::Runtime::new()?.block_on(async {
-            if cmd != "serve" {
+            let Some(program) = program else {
                 // In a turn this is the turn's relay, and no setting is read.
                 let hub = command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?))
                     .await?;
                 return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
-            }
+            };
+            let program = program.context("cannot open the tester's own program")?;
             ensure!(args.is_empty(), "unexpected arguments");
             let path = ctx.host_file()?;
             let config: HubSettings = settings::load_from(&path, "hub")?;
@@ -128,7 +131,7 @@ impl Command for Test {
             let hub = NatsHub::connect(&config.url, &credential, Arc::new(UtcClock)).await?;
             let mut cfg: Settings = settings::load_from(&path, "tester")?;
             cfg.host_file = Some(path);
-            serve(Arc::new(hub), cfg, stops()?).await
+            serve(Arc::new(hub), program, cfg, stops()?).await
         })
     }
 }
@@ -150,13 +153,14 @@ fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
 }
 /// Serve until the first of `stops`. Then no test starts, and those that run
 /// finish. The second one ends them. While another tester has `tester.lock`,
-/// this one is a standby.
+/// this one is a standby. `program` is what this process runs.
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
+    program: std::fs::File,
     cfg: Settings,
     stops: impl Stream<Item = ()> + Unpin,
 ) -> Result<Done> {
-    serve_lane(h, cfg, stops, Lane::of_service).await
+    serve_lane(h, cfg, stops, |cfg| Lane::of_service(cfg, program)).await
 }
 /// `serve`, with the lane that `lane` makes of the settings once `tester.lock` was tried.
 pub(crate) async fn serve_lane(

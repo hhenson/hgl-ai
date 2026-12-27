@@ -226,7 +226,9 @@ over, as where a launch record proves nothing, ends with the error.
 Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
 for that, in `program` of its `root`, from its start to its end. So a roll that replaces the
 installed program changes nothing for the steps of the old tester (hgl-ai#6190). A start
-removes the copies that no tester holds. One that cannot make its copy ends with the error.
+removes the copies that no tester holds, and nothing else there. It also tries its own copy
+once, before it takes work. If it cannot make, lock or run one, as where `root` is mounted
+`noexec`, it ends with the error, and in a roll the old tester stays.
 
 A step that fails is tried once more. If a stop cuts off that retry, the step
 keeps the exit, errors, tests and log of its first attempt, and its reason ends

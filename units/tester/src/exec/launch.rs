@@ -317,9 +317,9 @@ impl Launcher {
         }
     }
 
-    /// Start the packed steps by a copy of this program in `dir`, whatever becomes of its file.
-    pub fn keep_program(&mut self, dir: &Path) -> io::Result<()> {
-        self.own = Some(Arc::new(super::own::Own::keep(dir)?));
+    /// Start the packed steps by a copy of `program` in `dir`, whatever becomes of its file.
+    pub fn keep_program(&mut self, dir: &Path, program: std::fs::File) -> io::Result<()> {
+        self.own = Some(Arc::new(super::own::Own::keep(dir, program)?));
         Ok(())
     }
 
@@ -703,7 +703,7 @@ impl Launch {
             let mut ready = [0];
             let mut input = child.stdin.take().unwrap();
             let armed = if reader.read_exact(&mut ready).is_ok()
-                && ready == *b"R"
+                && ready == packed::THERE
                 && rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).is_ok()
             {
                 self.start_command(child.id(), leader, &mut input, cancel)
