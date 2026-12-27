@@ -14,7 +14,7 @@ pub(super) struct Change {
 struct Rows {
     steps: Value,
     waiting_jobs: Value,
-    held_jobs: Value,
+    admission: Value,
     total: Option<u32>,
 }
 
@@ -23,7 +23,7 @@ impl Rows {
         Self {
             steps: json!(crate::client::summary::shared_steps(&s.steps, roots)),
             waiting_jobs: json!(s.waiting_jobs),
-            held_jobs: json!(s.held_jobs),
+            admission: json!(s.admission),
             total: s.total_steps,
         }
     }
@@ -98,14 +98,15 @@ async fn keep_rows(
                     ensure!(r["status"] == "running", "ended");
                     for (field, jobs) in [
                         ("waiting_jobs", &now.waiting_jobs),
-                        ("held_jobs", &now.held_jobs),
+                        ("admission", &now.admission),
                     ] {
-                        if jobs == &json!({}) {
+                        if jobs.is_null() || jobs == &json!({}) {
                             r.as_object_mut().unwrap().remove(field);
                         } else {
                             r[field] = jobs.clone();
                         }
                     }
+                    r.as_object_mut().unwrap().remove("held_jobs");
                     r["steps"] = now.steps.clone();
                     r["total_steps"] = json!(now.total.unwrap_or_default());
                     ensure!(fit_rows(r)?, "the rows exceed the hub message limit");

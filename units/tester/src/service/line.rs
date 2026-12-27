@@ -19,6 +19,7 @@ pub(super) enum At {
 struct Entry {
     id: String,
     task: Option<String>,
+    gate: bool,
     at: At,
 }
 
@@ -64,15 +65,70 @@ impl Line {
         true
     }
 
-    fn step(&mut self, id: &str, at: At) {
-        if let Some(i) = self.entries.iter().position(|e| e.id == id) {
-            let e = self.entries.remove(i);
-            self.entries.push(Entry { at, ..e });
+    fn insert(&mut self, entry: Entry) {
+        // Stable arrival order within each class, including a task becoming eligible.
+        let at = self.entries.partition_point(|e| e.gate || !entry.gate);
+        self.entries.insert(at, entry);
+    }
+
+    // A task and a slot are claimed under one watch write. An ordinary
+    // waiter cannot hold the task ahead of a gate while slots are full.
+    fn join(&mut self, mut entry: Entry) {
+        if entry.task.is_some()
+            && let Some(owner) = self
+                .entries
+                .iter()
+                .position(|e| e.task == entry.task && e.at != At::Task)
+        {
+            if entry.gate && !self.entries[owner].gate && self.entries[owner].at == At::Place {
+                // Leaving a task moves its next owner to the tail of the place
+                // line. On demotion it still comes before all its task followers.
+                let mut old = self.entries.remove(owner);
+                old.at = At::Task;
+                let first = self
+                    .entries
+                    .iter()
+                    .position(|e| e.task == old.task)
+                    .unwrap_or(self.entries.len());
+                self.entries.insert(first, old);
+            } else {
+                entry.at = At::Task;
+            }
+        }
+        self.insert(entry);
+    }
+
+    fn promote(&mut self, id: &str) -> bool {
+        let Some(i) = self.entries.iter().position(|e| e.id == id && !e.gate) else {
+            return false;
+        };
+        let mut leader = self.entries.remove(i);
+        leader.gate = true;
+        if leader.at == At::Runs {
+            self.insert(leader);
+        } else {
+            leader.at = At::Place;
+            self.join(leader);
+        }
+        true
+    }
+
+    fn leave(&mut self, id: &str) {
+        let Some(i) = self.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let old = self.entries.remove(i);
+        if old.at != At::Task
+            && old.task.is_some()
+            && let Some(next) = self.entries.iter().position(|e| e.task == old.task)
+        {
+            let e = self.entries.remove(next);
+            self.insert(Entry { at: At::Place, ..e });
         }
     }
 
     /// The position of a run that waits, from 1, and what it waits for.
-    fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
+    pub(super) fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
         let own = self.entries.iter().find(|e| e.id == id)?;
         let ahead = |at| {
             let same = self.entries.iter().filter(move |e| e.at == at);
@@ -101,6 +157,7 @@ impl Line {
 
 /// A run in the line, until it is dropped.
 pub(super) struct Turn {
+    pool: Option<Arc<crate::driver::admission::Host>>,
     line: Arc<tokio::sync::watch::Sender<Line>>,
     id: String,
 }
@@ -121,16 +178,14 @@ impl Turn {
             }
         }
     }
-
-    pub fn step(&self, at: At) {
-        self.line.send_modify(|line| line.step(&self.id, at));
-    }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.line
-            .send_modify(|line| line.entries.retain(|e| e.id != self.id));
+        self.line.send_modify(|line| line.leave(&self.id));
+        if let Some(pool) = &self.pool {
+            pool.forget_gate(&self.id);
+        }
     }
 }
 
@@ -150,6 +205,7 @@ pub(super) fn clear(r: &mut Value) {
     if let Some(r) = r.as_object_mut() {
         r.remove("waiting_jobs");
         r.remove("held_jobs");
+        r.remove("admission");
         r.remove("queue_position");
         r.remove("reason");
     }
@@ -178,16 +234,35 @@ pub(super) async fn state(
 }
 
 impl Worker {
+    pub(super) fn promote(&self, id: &str) {
+        self.line.send_if_modified(|line| {
+            if !line.promote(id) {
+                return false;
+            }
+            if let Some(pool) = self.lane.pool() {
+                pool.promote(id);
+            }
+            true
+        });
+    }
+
+    #[cfg(test)]
     pub(super) fn enter(&self, id: &str, task: Option<String>) -> Turn {
-        let at = if task.is_some() { At::Task } else { At::Place };
+        self.enter_run(id, task, false)
+    }
+
+    pub(super) fn enter_run(&self, id: &str, task: Option<String>, gate: bool) -> Turn {
+        let at = At::Place;
         let id = id.to_owned();
         let entry = Entry {
             id: id.clone(),
             task,
+            gate,
             at,
         };
-        self.line.send_modify(|line| line.entries.push(entry));
+        self.line.send_modify(|line| line.join(entry));
         Turn {
+            pool: self.lane.pool().cloned(),
             line: self.line.clone(),
             id,
         }
@@ -195,16 +270,6 @@ impl Worker {
 
     /// `acquire`, and until then the record states what the run waits for. A
     /// hub that does not take that holds up no run.
-    pub(super) async fn wait_for<'a>(
-        &self,
-        h: &dyn Hub,
-        id: &str,
-        permits: &'a tokio::sync::Semaphore,
-        cancel: &Cancel,
-    ) -> Result<tokio::sync::SemaphorePermit<'a>> {
-        beside(acquire(permits, cancel), self.keep_stated(h, id)).await
-    }
-
     pub(super) async fn wait_for_place(
         &self,
         h: &dyn Hub,
@@ -251,6 +316,7 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
         line.entries.push(Entry {
             id: id.into(),
             task: Some(task.into()),
+            gate: false,
             at,
         })
     };
@@ -266,12 +332,74 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
     assert_eq!(of(&line, "c"), Some((1, place.into())));
     assert_eq!(of(&line, "d"), Some((2, place.into())));
     // Free of its task, a run goes behind those that waited for a place.
-    line.entries.retain(|e| e.id != "a");
-    line.step("c", At::Runs);
-    line.step("b", At::Place);
+    line.leave("a");
+    line.slots = 1;
+    assert!(line.take("c"));
     assert_eq!(of(&line, "c"), None);
     assert_eq!(of(&line, "d"), Some((1, place.into())));
     assert_eq!(of(&line, "b"), Some((2, place.into())));
     let two = line.of("d", "test-a", 2).unwrap().1;
     assert!(two.ends_with("test-a has 2 test runs at a time"), "{two}");
+}
+
+#[test]
+fn demoting_a_place_owner_keeps_the_task_fifo() {
+    let mut line = Line::new(1);
+    for id in ["a", "b", "c", "gate"] {
+        if id == "gate" {
+            line.leave("a");
+        }
+        line.join(Entry {
+            id: id.into(),
+            task: Some("same".into()),
+            gate: id == "gate",
+            at: At::Place,
+        });
+        if id == "a" {
+            assert!(line.take("a"));
+        }
+    }
+    for id in ["gate", "b", "c"] {
+        assert!(line.take(id));
+        line.leave(id);
+    }
+}
+
+#[test]
+fn a_gate_takes_the_next_place_even_after_a_task_wait() {
+    let mut line = Line::new(1);
+    for (id, task, gate) in [
+        ("used", "busy", false),
+        ("ordinary", "same", false),
+        ("gate", "busy", true),
+        ("first", "same", true),
+        ("other", "other", false),
+    ] {
+        line.join(Entry {
+            id: id.into(),
+            task: Some(task.into()),
+            gate,
+            at: At::Place,
+        });
+        if id == "used" {
+            assert!(line.take(id));
+        }
+    }
+    assert!(
+        line.of("ordinary", "test-a", 1)
+            .unwrap()
+            .1
+            .contains("first")
+    );
+    assert_eq!(line.of("other", "test-a", 1).unwrap().0, 2);
+    assert!(!line.take("first"));
+    line.leave("used");
+    for id in ["first", "gate"] {
+        assert!(!line.take("ordinary"));
+        assert!(line.take(id));
+        line.leave(id);
+    }
+    assert!(line.take("other"));
+    line.leave("other");
+    assert!(line.take("ordinary"));
 }

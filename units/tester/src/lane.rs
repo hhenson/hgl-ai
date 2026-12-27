@@ -111,6 +111,11 @@ fn place(e: &serde_json::Error) -> String {
     let kind = format!("{:?}", e.classify()).to_lowercase();
     format!("{kind} error at line {} column {}", e.line(), e.column())
 }
+/// A custom selection from a gate build is still an ordinary run.
+pub(crate) fn landing(r: &Value) -> bool {
+    r["kind"] == "release" && r["purpose"] == "gate"
+}
+
 /// Whether a run is shared work: an artifact, release or nightly run and a
 /// rehearsal are for no task, whatever their build says about its origin. A
 /// custom request for the same artifact is its asker's own.
@@ -531,7 +536,6 @@ impl Lane {
     pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.followed.changes()
     }
-    #[cfg(test)]
     pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
         self.admission.as_ref()
     }
@@ -1006,7 +1010,10 @@ impl Lane {
         let after_failure = Some(self.after_failure(r));
         let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
         let opts = driver::Options {
-            admission: self.admission.as_ref().map(|h| h.build()),
+            admission: self
+                .admission
+                .as_ref()
+                .map(|h| h.build().for_gate(landing(r))),
             serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
             release: r["kind"] == "release",
