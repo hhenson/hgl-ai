@@ -153,7 +153,7 @@ impl Told {
     /// Keep task evidence only from the events that establish this visit.
     /// A late push cannot contribute a binding even when it names the same SHA.
     pub(super) fn visit<'a>(all: impl IntoIterator<Item = &'a Self>) -> (Option<&'a str>, Pull) {
-        let mut visit = Pull::default();
+        let mut visit = Some(Pull::default());
         let (mut head, mut last) = (None::<&str>, 0_u64);
         let (mut left, mut seen) = (BTreeSet::<&str>::new(), BTreeSet::<&str>::new());
         let mut shut = false;
@@ -164,7 +164,7 @@ impl Told {
             let (to, push) = match &told.what {
                 What::Merged => return (head, Pull::default()),
                 What::Closed => {
-                    visit = Pull::default();
+                    visit = None;
                     shut = true;
                     continue;
                 }
@@ -173,7 +173,7 @@ impl Told {
                     left.extend(head);
                     left.remove(to.as_str());
                     head = Some(to);
-                    visit = told.pull.clone();
+                    visit = Some(told.pull.clone());
                     continue;
                 }
                 _ if shut => continue,
@@ -191,12 +191,15 @@ impl Told {
                 head = Some(to);
             }
             if moves || push.is_some_and(|n| n > last) {
-                visit = Pull::default();
+                visit = Some(told.pull.clone());
+            } else if let Some(proof) = &mut visit
+                && !proof.supplement(&told.pull)
+            {
+                visit = None;
             }
-            visit.add(&told.pull);
             last = push.unwrap_or(last);
         }
-        (head, visit)
+        (head, visit.unwrap_or_default())
     }
 }
 
@@ -261,7 +264,8 @@ mod tests {
             (12, "a", Some(13)),
             (13, "b", None),
             (10, "b", Some(15)),
-        ]).await?;
+        ])
+        .await?;
         assert_eq!(Told::visit(&events[..1]).1.visit_task(), Some(14));
         events.push(events[0].clone());
         let (current, visit) = Told::visit(&events);
@@ -279,7 +283,8 @@ mod tests {
             (11, "b", Some(14)),
             (12, "b", None),
             (12, "b", Some(15)),
-        ]).await?;
+        ])
+        .await?;
         let task = |n| Told::visit(&events[..n]).1.visit_task();
         assert_eq!(task(2), Some(14));
         assert_eq!(task(3), None);

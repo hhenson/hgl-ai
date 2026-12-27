@@ -1112,16 +1112,7 @@ mod train {
             assert!(run.lander.exercise_train("demo").await?);
             run
         };
-        for ask in later {
-            assert_eq!(
-                run.fleet.ask("coordinator", ask).await?.state,
-                Said::Accepted
-            );
-        }
-        caught_up(&run).await?;
-        let (last, _) = run.lander.preview_train_gate("demo").await?;
-        pass_tip(&run, &last[0]).await?;
-        assert!(run.lander.exercise_train("demo").await?);
+        dispatch_later(&run, later, 36).await?;
         let key = format!("doc.lander.overlaps.demo.{}", all[1].merge);
         let proof = run.fleet.hub("lander").doc_get(&key).await?.unwrap().value;
         assert_eq!(proof["pairs"], json!([[34, 35]]));
@@ -1130,6 +1121,21 @@ mod train {
             assert_eq!(proof["members"][i]["head"], m.head);
         }
         run.running.stop().await?;
+        Ok(())
+    }
+
+    async fn dispatch_later(run: &Run, later: Vec<Draft>, pr: u64) -> Result<()> {
+        for ask in later {
+            assert_eq!(
+                run.fleet.ask("coordinator", ask).await?.state,
+                Said::Accepted
+            );
+        }
+        caught_up(run).await?;
+        let (next, _) = run.lander.preview_train_gate("demo").await?;
+        assert_eq!(next[0].pr, pr);
+        pass_tip(run, &next[0]).await?;
+        assert!(run.lander.exercise_train("demo").await?);
         Ok(())
     }
 
@@ -2000,15 +2006,20 @@ mod train {
                 .await?;
         }
         if supplement {
-            forge.publish(Draft::new(
-                "evt.forge.pr",
-                json!({"kind":"pull-request-opened","mergeable":true}),
-            ).about(About {
-                repo: Some("demo".into()),
-                pr: Some(35),
-                head: Some(members[1].head.clone()),
-                ..Default::default()
-            })).await?;
+            forge
+                .publish(
+                    Draft::new(
+                        "evt.forge.pr",
+                        json!({"kind":"pull-request-opened","mergeable":true}),
+                    )
+                    .about(About {
+                        repo: Some("demo".into()),
+                        pr: Some(35),
+                        head: Some(members[1].head.clone()),
+                        ..Default::default()
+                    }),
+                )
+                .await?;
         }
         let mark = primary_train(&run, &members, true).await?;
         let (at, _) = edit(&run.fleet, |raw| {
@@ -2111,8 +2122,12 @@ mod train {
 
     /// Restart at a saved dispatch, including when the push reply was lost.
     async fn dispatched(pushed: bool) -> Result<(Run, Vec<Staged>)> {
-        use super::super::queue_renew::edit;
         let (run, _) = repository(&["native/a", "src/b", "docs/c"], 3).await?;
+        dispatch_three(run, pushed).await
+    }
+
+    async fn dispatch_three(run: Run, pushed: bool) -> Result<(Run, Vec<Staged>)> {
+        use super::super::queue_renew::edit;
         let (members, _) = run.lander.preview_train_gate("demo").await?;
         let previous = run.fleet.on(MARK).await?;
         let mark = primary_train(&run, &members, pushed).await?;
@@ -2342,18 +2357,48 @@ mod train {
     #[tokio::test]
     async fn stripped_aside_cannot_reconfirm_a_changed_cutoff() -> Result<()> {
         let (run, journal) = on_replacement(false).await?;
-        drop(journal);
-        run.fleet.clock.advance(TTL);
-        super::super::queue_renew::edit(&run.fleet, |raw| {
-            lower_bound(raw);
-            raw["attempt"]["train"].as_object_mut().unwrap().remove("aside");
-        }).await?;
+        journal.release().await?;
+        super::super::queue_renew::edit(&run.fleet, strip_aside).await?;
         let before = run.fleet.on(MARK).await?;
-        let receiver = run.fleet.rig.restart().await?.identity().await?;
-        if let Ok(mut again) = Journal::acquire(run.fleet.hub("lander"), "demo", "again", TTL).await {
-            let result = set_train_aside(&run, &mut again, "second", &receiver, &receiver, true).await;
-            assert!(result.is_err());
-        }
+        let err = Journal::acquire(run.fleet.hub("lander"), "demo", "again", TTL)
+            .await
+            .err()
+            .expect("missing confirmation after receiver change");
+        assert!(err.to_string().contains("invalid saved train"), "{err:#}");
+        assert_eq!(run.fleet.on(MARK).await?, before);
+        assert!(landings(&run.hub).is_empty());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    fn strip_aside(raw: &mut Value) {
+        lower_bound(raw);
+        raw["attempt"]["train"]
+            .as_object_mut()
+            .unwrap()
+            .remove("aside")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_receiver_cannot_ignore_an_archived_confirmation() -> Result<()> {
+        let (run, _) = dispatched(true).await?;
+        let receiver = &run.fleet.rig.receiver;
+        let journal = decide_train(&run, receiver.clone(), true).await?;
+        journal.release().await?;
+        let h = run.fleet.hub("lander");
+        let mut doc = h.doc_get(KEY).await?.unwrap();
+        let drop = doc.value["drops"].as_array_mut().unwrap().pop().unwrap();
+        h.doc_create("doc.lander.dropped.demo.aside", drop).await?;
+        strip_aside(&mut doc.value);
+        h.doc_update(KEY, doc.value, doc.revision).await?;
+        let before = run.fleet.on(MARK).await?;
+        let mut again = Journal::acquire(h, "demo", "again", TTL).await?;
+        let err = set_train_aside(&run, &mut again, "second", receiver, receiver, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("prior train set-aside"), "{err:#}");
+        assert!(again.finish(&run.fleet.rig.restart().await?).await.is_err());
         assert_eq!(run.fleet.on(MARK).await?, before);
         assert!(landings(&run.hub).is_empty());
         run.running.stop().await?;
@@ -2362,17 +2407,35 @@ mod train {
 
     #[tokio::test]
     async fn replacement_recognises_a_member_at_the_common_tip() -> Result<()> {
-        let (run, mut journal) = on_replacement(false).await?;
+        late_merge(false).await
+    }
+
+    #[tokio::test]
+    async fn replacement_recognises_a_member_after_a_later_dispatch() -> Result<()> {
+        late_merge(true).await
+    }
+
+    async fn late_merge(later: bool) -> Result<()> {
+        let (run, asks) = repository(&["native/a", "src/b", "docs/c", "src/d"], 3).await?;
+        let (run, _) = dispatch_three(run, true).await?;
+        let receiver = replace_primary(&run, false).await?;
+        let mut journal = decide_train(&run, receiver, true).await?;
         journal.finish(&run.fleet.rig.restart().await?).await?;
-        assert_eq!(landings(&run.hub), [34,35,36]);
-        drop(journal);
+        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        journal.release().await?;
         let run = run.restarted().await?;
+        let mut expected = vec![34, 35, 36];
+        if later {
+            dispatch_later(&run, asks, 37).await?;
+            expected.push(37);
+        }
         let first = &stated(&run.hub, LANDED)[0];
         let head = first.env.about.as_ref().unwrap().head.as_deref().unwrap();
         let tip = first.body["merge"]["resulting_main"].as_str().unwrap();
         super::super::follow::told(&run.fleet, "one-push", 34, head, tip).await?;
-        run.until(|hub| super::super::byhand::passed(hub, tip)).await?;
-        assert_eq!(landings(&run.hub), [34,35,36]);
+        run.until(|hub| super::super::byhand::passed(hub, tip))
+            .await?;
+        assert_eq!(landings(&run.hub), expected);
         run.running.stop().await?;
         Ok(())
     }
@@ -2437,8 +2500,7 @@ mod train {
         repair_aside(true, true).await
     }
 
-    async fn repair_aside(inherit: bool, lose_attempt: bool) -> Result<()> {
-        use super::super::queue_renew::{done, edit, renewal};
+    async fn aside_after_first(inherit: bool) -> Result<Run> {
         let (run, mut journal) = on_replacement(inherit).await?;
         run.hub.cut(LANDED, 1);
         assert!(
@@ -2448,9 +2510,37 @@ mod train {
                 .is_err()
         );
         assert_eq!(landings(&run.hub), [34]);
-        let first = stated(&run.hub, LANDED)[0].clone();
         drop(journal);
         run.fleet.clock.advance(TTL);
+        Ok(run)
+    }
+
+    #[tokio::test]
+    async fn a_damaged_confirmation_cannot_discard_the_suffix() -> Result<()> {
+        use super::super::queue_renew::{edit, renewal};
+        let run = aside_after_first(false).await?;
+        let (at, _) = edit(&run.fleet, |raw| {
+            lower_bound(raw);
+            raw["drops"][0]["confirmed"] = raw["attempt"].take();
+        })
+        .await?;
+        let mut run = run.restarted().await?;
+        tokio::select! {
+            reply = renewal(&run.fleet, at) => panic!("damaged confirmation accepted: {reply:?}"),
+            _ = run.running.wait(|s| s.deferred.iter().any(|id| id == "renew-1")) => {}
+        }
+        assert_eq!(landings(&run.hub), [34]);
+        let raw = run.fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        assert_eq!(raw["asks"][2]["under_way"], true);
+        assert!(raw["train_gate"].is_object());
+        run.running.stop().await?;
+        Ok(())
+    }
+
+    async fn repair_aside(inherit: bool, lose_attempt: bool) -> Result<()> {
+        use super::super::queue_renew::{done, edit, renewal};
+        let run = aside_after_first(inherit).await?;
+        let first = stated(&run.hub, LANDED)[0].clone();
         let (at, _) = edit(&run.fleet, |raw| {
             if lose_attempt {
                 raw["attempt"] = Value::Null;

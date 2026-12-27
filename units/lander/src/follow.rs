@@ -673,7 +673,11 @@ async fn record(
                 ws.commit_exists(merge).await?,
                 Unrecordable(format!("the merge commit of #{pr} is not on main: {merge}"))
             );
-            remotes.made(merge).await?
+            let made = remotes.made(merge).await?;
+            if made.is_empty() && stated_member(hub, repo, pr, head, merge).await? {
+                return Ok(Recorded::new(main, true, Versions::new()));
+            }
+            made
         }
         By::Followed => Vec::new(),
     };
@@ -961,6 +965,45 @@ async fn stated(hub: &dyn Hub, id: &str, merge: &str) -> Result<bool> {
         m.env.sender == "lander"
             && m.env.kind == LANDED
             && m.body["merge"]["merge_commit"] == merge,
+        Unrecordable(format!("conflicting event {id}"))
+    );
+    Ok(true)
+}
+
+/// Forge can name the push tip for an earlier member. A replacement
+/// primary can lack the v2 mark even after publication finished.
+async fn stated_member(hub: &dyn Hub, repo: &str, pr: u64, head: &str, tip: &str) -> Result<bool> {
+    let key = crate::journal::train_key(repo, tip)?;
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(false);
+    };
+    let saved = doc.value;
+    ensure!(
+        saved["repo"] == repo && saved["tip"] == tip,
+        "wrong train for {key}"
+    );
+    let members = saved["members"]
+        .as_array()
+        .context("missing train members")?;
+    let Some(member) = members.iter().find(|m| m["pr"] == pr && m["head"] == head) else {
+        return Ok(false);
+    };
+    let merge = member["merge"].as_str().context("missing member merge")?;
+    let id = landed_id(repo, pr, merge);
+    let event = hub.fetch(&id).await?.context("missing train landing")?;
+    ensure!(
+        event.env.sender == "lander"
+            && event.env.kind == LANDED
+            && event
+                .env
+                .about
+                .as_ref()
+                .is_some_and(|a| a.repo.as_deref() == Some(repo)
+                    && a.pr == Some(pr)
+                    && a.head.as_deref() == Some(head))
+            && event.body["mark"] == "rules"
+            && event.body["merge"]["merge_commit"] == merge
+            && event.body["merge"]["resulting_main"] == tip,
         Unrecordable(format!("conflicting event {id}"))
     );
     Ok(true)

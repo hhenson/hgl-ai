@@ -742,7 +742,10 @@ compares the accepted mark and the entire merge chain with the decision.
 An incomplete chain stays pending. Publication resumes in member order
 with each merge's original event ID and the common tip as `resulting_main`.
 For `set-aside` the outcome covers the push. After a miss only the named
-entry leaves the queue.
+entry leaves the queue. Before moving the fence, check any inherited
+acceptance or prior confirmation. A landed drop keeps a private copy of
+the decision beside its digest. Renewal checks it against the fence,
+gate, merge chain and published events if the active record is lost.
 
 Each nonfinal rules event carries `train_remaining` (#6065). It lists the
 later members in order with the saved Forge PR event bound. Renewal uses
@@ -751,9 +754,11 @@ alone the entry IDs are unknown. Omit them and verify tasks against Forge
 history through that bound. Older decisions finish in their original
 shape. Roll out Coordinator before enabling emission.
 
-Before retiring a landed decision with shared paths, save the PR pairs
-and each member's head, visit and merge in the immutable private document
-`doc.lander.overlaps.<repo>.<tip>` for the later review (#6020).
+Before retiring a landed train, save the overlapping PR pairs and each
+member's head, visit and merge in `doc.lander.overlaps.<repo>.<tip>` for
+later review (#6020). Even with no shared paths, this immutable record
+lets a replacement primary match a late Forge report at the common tip
+to the member's own landing event.
 
 ### A gate on top of those ahead
 

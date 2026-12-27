@@ -273,7 +273,7 @@ impl Remotes {
         self.advance_from(&receiver, &previous, allowed).await
     }
 
-    async fn advance_from(
+    pub(crate) async fn advance_from(
         &self,
         receiver: &str,
         previous: &str,

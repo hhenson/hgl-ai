@@ -317,6 +317,20 @@ impl Pull {
         self.task = self.task.max(other.task);
     }
 
+    /// Ordered evidence within one visit. A supplement does not start a
+    /// new visit. Two different task numbers invalidate the whole proof.
+    pub(crate) fn supplement(&mut self, other: &Self) -> bool {
+        if matches!((self.task(), other.task()), (Some(a), Some(b)) if a != b) {
+            return false;
+        }
+        if self.head.is_none() && self.read.is_none() {
+            self.head = other.head;
+            self.read = other.read;
+        }
+        self.task = self.task.max(other.task);
+        true
+    }
+
     /// The task that was named last.
     pub fn task(&self) -> Option<u64> {
         self.task.map(|(_, task)| task)

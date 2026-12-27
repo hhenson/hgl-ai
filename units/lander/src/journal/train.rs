@@ -34,7 +34,7 @@ impl SavedTrain {
             self.aside.as_ref().is_none_or(
                 |by| hub::is_id(by) && matches!(record.state, State::Landed | State::Finished)
             ) && train.nonce == record.nonce
-                && (train.receiver == record.primary || record.state != State::Dispatched)
+                && (train.receiver == record.primary || self.aside.is_some())
                 && record.over.is_none()
                 && record.unit.unit == crate::plan::REPOSITORY
                 && record.proofs.len() == record.unit.platforms.len()
@@ -85,6 +85,59 @@ impl SavedTrain {
             "unknown or out-of-order train overlap"
         );
         Ok(())
+    }
+}
+
+impl Journal {
+    /// A replacement may lack the original mark. If it inherited that
+    /// history, check the accepted push before fencing the exact ref read.
+    pub(super) async fn fence_aside(
+        &self,
+        record: &Record,
+        remote: &Remotes,
+        named: &Aside,
+        outcome: Said,
+        allowed: &Allowed<'_>,
+    ) -> Result<String> {
+        let saved = record.train.as_ref().context("missing saved train")?;
+        let current = remote.current_mark().await?.unwrap_or_default();
+        if let Some(prior) = &saved.aside {
+            record
+                .verify_aside(prior, &self.kept, self.hub.as_ref())
+                .await?;
+        } else {
+            // A second override must not become the first by losing its
+            // pointer, even when the receiver did not change.
+            let check = |aside: &Value| {
+                ensure!(
+                    aside["attempt"] != record.nonce,
+                    "missing prior train set-aside"
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            for aside in self.kept.drops.iter().filter_map(|d| d.aside.as_ref()) {
+                check(aside)?;
+            }
+            let prefix = format!("doc.lander.dropped.{}.", queue::token(&self.repo)?);
+            for key in self.hub.doc_keys(&prefix).await? {
+                if let Some(doc) = self.hub.doc_get(&key).await? {
+                    check(&doc.value["aside"])?;
+                }
+            }
+            if !current.is_empty() && remote.ws.is_ancestor(&record.mark, &current).await? {
+                let accepted = current != record.mark
+                    && remote
+                        .accepted_train(&record.mark, &current, &saved.attempt)
+                        .await?;
+                ensure!(
+                    accepted || outcome == Said::Missed,
+                    "missing accepted train mark"
+                );
+            }
+        }
+        remote
+            .advance_from(&named.receiver, &current, allowed)
+            .await
     }
 }
 
@@ -170,19 +223,21 @@ pub(super) fn check_answers(
     Ok(())
 }
 
-/// A later dispatch replaces the record. Keep the exact pairs beside
-/// the queue, keyed by the landed tip, before retiring the decision.
+pub(crate) fn train_key(repo: &str, tip: &str) -> Result<String> {
+    ensure!(crate::git::full_head(tip), "invalid landed train tip");
+    Ok(format!("doc.lander.overlaps.{}.{tip}", queue::token(repo)?))
+}
+
+/// A later dispatch replaces the record. Keep membership even without
+/// overlaps so a replacement lacking the train mark can recognise it.
 pub(super) async fn archive_overlaps(
     h: &dyn Hub,
     repo: &str,
     train: &attempt::Train,
     pairs: &[[u64; 2]],
 ) -> Result<()> {
-    if pairs.is_empty() {
-        return Ok(());
-    }
     let land = &train.land;
-    let key = format!("doc.lander.overlaps.{}.{}", queue::token(repo)?, land.tip);
+    let key = train_key(repo, &land.tip)?;
     let members: Vec<_> = land
         .members
         .iter()

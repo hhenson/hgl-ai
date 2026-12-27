@@ -339,7 +339,7 @@ pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
 pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 use train::SavedTrain;
-pub(crate) use train::{MemberCheck, TrainWork};
+pub(crate) use train::{MemberCheck, TrainWork, train_key};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";
@@ -368,6 +368,10 @@ struct Dropped {
     /// recorded that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aside: Option<Value>,
+    /// Private copy bound by the landed answer's digest. Keep it out of
+    /// the override reply and validate it only when repairing the train.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed: Option<Value>,
 }
 
 impl Dropped {
@@ -2167,6 +2171,7 @@ impl Journal {
             by: by.into(),
             ask: ask.clone(),
             aside: None,
+            confirmed: None,
         });
         kept.fence(&ask, tail, self.revision());
         self.save_if(kept, allowed).await?;
@@ -2224,15 +2229,12 @@ impl Journal {
             open || named.outcome.is_none(),
             "that attempt is over, so it takes no outcome"
         );
-        // A fresh override may replace the primary and its fence only
-        // after verifying the decision that the previous one confirmed.
-        if open && let Some(prior) = record.train.as_ref().and_then(|t| t.aside.as_deref()) {
-            record
-                .verify_aside(prior, &self.kept, self.hub.as_ref())
-                .await?;
-        }
         // Before main is read: no push of it can land after this.
         let mark = match named.outcome {
+            Some(outcome) if record.train.is_some() => Some(
+                self.fence_aside(&record, remote, named, outcome, allowed)
+                    .await?,
+            ),
             Some(_) => Some(remote.advance_mark_if(allowed).await?),
             None => None,
         };
@@ -2277,6 +2279,7 @@ impl Journal {
         if missed && !queued {
             self.end(&mut kept, &ask.request, Ended::SetAside).await?;
         }
+        let mut confirmed = None;
         match (named.outcome, mark) {
             (Some(Said::Landed), Some(mark)) => {
                 ensure!(
@@ -2296,6 +2299,7 @@ impl Journal {
                 record.state = State::Landed;
                 if record.train.is_some() {
                     set_aside["decision"] = json!(record.decision_digest()?);
+                    confirmed = Some(json!(record));
                 }
                 kept.attempt = Some(record);
             }
@@ -2323,6 +2327,7 @@ impl Journal {
             by: by.into(),
             ask: ask.clone(),
             aside: Some(set_aside.clone()),
+            confirmed,
         });
         self.save_if(kept, allowed).await?;
         Ok((ask, set_aside))
