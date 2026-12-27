@@ -169,8 +169,6 @@ impl Fixture {
         let cap = player("cap", "cmd.cap.run.v2", "passed.json");
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
         fs::create_dir(root.join("bin")).unwrap();
-        fs::create_dir(root.join("cgroup")).unwrap();
-        fs::write(root.join("cgroup/cgroup.controllers"), "").unwrap();
         std::os::unix::fs::symlink(program(), root.join("bin/roles")).unwrap();
         script(
             &root.join("bin/hgl-ai"),
@@ -233,7 +231,7 @@ cap)
     done
     shift
     code=0
-    if [ -n "$record" ]; then
+    if [ -n "$record" ] && [ -d cgroup ]; then
         # Play the slice of the run: the group of its command, which no kernel fills.
         slice=app-hgl_ai_cap_$$_0_1.slice
         group=cgroup/$slice
@@ -316,13 +314,34 @@ hgl-ai note send --kind ready --headline Sooner. --to controller --body done --j
             &format!("{text}\n{finish}"),
         );
     }
+    /// From here on cap records a slice in groups that the fixture plays. The program reads
+    /// the kernel's groups alone, so [`role_helper`] plays the role.
+    fn groups(&self) {
+        if !cfg!(target_os = "linux") || self.root.join("cgroup").exists() {
+            return;
+        }
+        fs::create_dir(self.root.join("cgroup")).unwrap();
+        fs::write(self.root.join("cgroup/cgroup.controllers"), "").unwrap();
+        // The harness writes to stdout before the test: only the role gets the real one.
+        let text = format!(
+            r#"{ROLE}="$(printf '%s\n' "$@")"
+export {ROLE}
+exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
+            std::env::current_exe().unwrap().display()
+        );
+        script(&self.root.join("bin/role-helper"), &text);
+    }
+    fn role(&self) -> PathBuf {
+        let helper = self.root.join("bin/role-helper");
+        if helper.exists() { helper } else { program() }
+    }
     fn command(&self, req: &Value) -> Command {
         fs::write(self.root.join("request"), req.to_string()).unwrap();
-        let mut cmd = Command::new(program());
+        let mut cmd = Command::new(self.role());
         cmd.args(["roles", "turn", "--request", "request", "--json"])
             .current_dir(&self.root)
             .env("XDG_STATE_HOME", self.root.join("state"))
-            .env("HGL_AI_CGROUPS", self.root.join("cgroup"))
+            .env("HGL_AI_TEST_CGROUPS", self.root.join("cgroup"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HGL_AI_HUB_CREDENTIAL", "must-not-be-inherited")
@@ -408,6 +427,35 @@ hgl-ai note send --kind ready --headline Sooner. --to controller --body done --j
                 .is_empty()
         );
     }
+}
+
+const ROLE: &str = "HGL_AI_TEST_ROLE";
+
+/// Not a test: where [`ROLE`] has arguments, one a line, the program's `main` with the groups
+/// that `HGL_AI_TEST_CGROUPS` names. Its stdout is descriptor 3.
+#[test]
+fn role_helper() {
+    use std::os::fd::AsFd as _;
+    let Ok(args) = std::env::var(ROLE) else {
+        return;
+    };
+    // SAFETY: both calls change only this process's own descriptors.
+    assert!(unsafe { libc::dup2(3, 1) == 1 && libc::close(3) == 0 });
+    let stdin = std::io::stdin();
+    let cmd = hgl_ai_roles::Roles {
+        env: std::env::vars_os().filter(|(key, _)| key != ROLE).collect(),
+        input_fd: Some(stdin.as_fd()),
+    };
+    let args: Vec<String> = args.lines().map(String::from).collect();
+    let code = hgl_ai_roles::health::run_args(
+        &cmd,
+        &args,
+        hgl_ai_kit::command::parse,
+        &mut stdin.lock(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    );
+    std::process::exit(code);
 }
 
 /// An outstanding ask whose id looks like a build's.
@@ -766,6 +814,7 @@ impl Fixture {
     }
 
     fn orphaned(&self, mut role: Command) {
+        self.groups();
         for name in ["started", "never"] {
             self.fifo(name);
         }
@@ -824,6 +873,7 @@ fn a_run_that_outlived_its_role_ends_before_its_work_is_committed() {
 #[test]
 fn a_hidden_child_of_a_run_without_supervisors_ends_before_its_work_is_committed() {
     let f = Fixture::new();
+    f.groups();
     for name in ["started", "never"] {
         f.fifo(name);
     }

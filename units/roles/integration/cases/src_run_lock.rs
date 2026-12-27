@@ -381,6 +381,14 @@ mod tests {
         runs.settle().await.unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    async fn guarded<T>(event: impl Future<Output = T>) -> T {
+        let hang = Duration::from_secs(60);
+        // test-sleeps: exception: only guards a hang around an event wait on real processes.
+        let event = tokio::time::timeout(hang, event);
+        event.await.expect("the event did not come")
+    }
+
     /// The same with the kernel's own groups, where the user's systemd can be reached.
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -408,7 +416,14 @@ mod tests {
         let app = String::from_utf8(app.stdout).unwrap();
         let slice = format!("app-hgl_ai_cap_test{}.slice", uuid::Uuid::new_v4().simple());
         let dir = tempfile::tempdir().unwrap();
-        let runs = lock(&dir);
+        // The shortest grace there is: this case waits it out.
+        let host = dir.path().join("host.toml");
+        std::fs::write(&host, "[roles]\nrun_grace = \"11s\"\n").unwrap();
+        let env = [
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+            ("HGL_AI_HOST_FILE".into(), host.into()),
+        ];
+        let runs = RunLock::new(&env.into(), "host-a=demo=12").unwrap();
         let idle = runs.settle().await.unwrap();
         // It closes the lock and ignores TERM. Its end closes the pipe.
         let fd = idle.0.as_raw_fd();
@@ -432,18 +447,65 @@ mod tests {
         let _input = holder.stdin.take();
         let mut output = BufReader::new(holder.stdout.take().unwrap());
         let mut line = String::new();
-        output.read_line(&mut line).await.unwrap();
+        guarded(output.read_line(&mut line)).await.unwrap();
         assert_eq!(line, "ready\n");
         holder.kill().await.unwrap();
         let file = crate::turn::open_lock(&runs.path).unwrap();
         let left = runs.left(&file).unwrap().expect("the slice is populated");
         assert!(left.populated().unwrap() && taken(&file).unwrap());
         drop(file);
-        left.signal(true).unwrap();
-        assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+        // It ignores TERM, so only the KILL to its group ends it.
+        let began = std::time::Instant::now();
+        let idle = guarded(runs.settle()).await.unwrap();
+        assert!(began.elapsed() >= Duration::from_secs(11));
+        assert!(!left.populated().unwrap());
+        // The pipe closed with its last holder.
+        assert_eq!(guarded(output.read(&mut [0])).await.unwrap(), 0);
+        drop(idle);
         runs.settle().await.unwrap();
-        let _ = Command::new("systemctl")
-            .args(["--user", "stop", &slice])
-            .output();
+    }
+
+    /// Its slice was never recorded, so its environment is all that tells of it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_run_of_an_earlier_version_holds_its_checkout_and_gets_no_signal() {
+        use std::process::Stdio;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        if !alone("a_run_of_an_earlier_version_holds_its_checkout_and_gets_no_signal") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        crate::turn::open_lock(&runs.path).unwrap();
+        std::fs::write(&runs.path, &run).unwrap();
+        // It does not have the lock.
+        let mut writer = tokio::process::Command::new("setsid")
+            .arg("cat")
+            .env(RUN_ENV, &run)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        let mut output = writer.stdout.take().unwrap();
+        for _ in 0..2 {
+            let held = runs.settle().await.err().unwrap();
+            assert_eq!(held.to_string(), "in-use");
+            assert!(format!("{held:#}").contains("earlier version"), "{held:#}");
+            assert_eq!(std::fs::read_to_string(&runs.path).unwrap(), run);
+            input.write_all(b"x").await.unwrap();
+            assert_eq!(output.read(&mut [0]).await.unwrap(), 1);
+        }
+        drop(input);
+        assert!(writer.wait().await.unwrap().success());
+        // This version leaves a record before the ID, so the ID alone holds nothing then.
+        let idle = runs.settle().await.unwrap();
+        idle.give(&mut tokio::process::Command::new("true"))
+            .unwrap();
+        assert!(std::fs::read(runs.record()).unwrap().is_empty());
+        assert!(!std::fs::read(&runs.path).unwrap().is_empty());
+        runs.settle().await.unwrap();
     }
 }

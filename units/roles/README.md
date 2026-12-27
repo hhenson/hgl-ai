@@ -36,12 +36,15 @@ bridge, and there the control group of the run alone decides (hgl-ai#6097).
 Cap writes its slice to `.run.slice` before it starts the command
 (`--slice-record`, units/cap/README.md). The checkout is held while a process is
 in that slice, whatever became of its lock, environment or parent, and free once
-the slice is empty or gone, or where none was recorded. No process outside it
+the slice is empty or gone, or where the record is still the empty one that roles
+leaves for cap to replace. No process outside it
 holds a checkout. The lock tells one thing more: while cap itself has it, the
 command can still start, so an empty slice is not free yet. A slice that cannot be
 read is `in-use`, with the reason. A run that outlived its role gets TERM, and
-after `run_grace` its whole slice gets KILL. `HGL_AI_CGROUPS` names another place
-than `/sys/fs/cgroup` for the control groups, which the tests use.
+after `run_grace` its whole slice gets KILL. A run ID in
+the lock without any record is of a version from before the records. Such a run
+gets no signal, and its checkout is `in-use` while a process with that ID in its
+environment can be read.
 If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout and the session directory from

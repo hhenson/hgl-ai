@@ -28,9 +28,9 @@ mod slice;
 
 /// Names the run in its environment, which bridge looks for (Linux).
 const RUN_ENV: &str = "HGL_AI_RUN";
-/// Where the control groups are mounted, if that is not `/sys/fs/cgroup`.
-#[cfg(target_os = "linux")]
-const CGROUPS_ENV: &str = "HGL_AI_CGROUPS";
+/// Where the control groups are, for the tests alone: the program has no such setting.
+#[cfg(all(target_os = "linux", feature = "integration"))]
+const CGROUPS_ENV: &str = "HGL_AI_TEST_CGROUPS";
 
 pub struct RunLock {
     path: PathBuf,
@@ -206,14 +206,30 @@ impl RunLock {
         Ok(Idle(file, self.path.clone()))
     }
 
+    fn cgroups(&self) -> PathBuf {
+        #[cfg(feature = "integration")]
+        if let Some(root) = self.env.get(std::ffi::OsStr::new(CGROUPS_ENV)) {
+            return root.into();
+        }
+        "/sys/fs/cgroup".into()
+    }
+
     /// The slice of an earlier run, while a process is in it or cap can still start one.
     fn left(&self, file: &File) -> Result<Option<slice::Slice>> {
         // Cap has the lock until it ends, and starts nothing after that. So this look comes
         // first: a slice that is empty then stays empty.
         let ended = taken(file)?;
-        let root = self.env.get(std::ffi::OsStr::new(CGROUPS_ENV));
-        let root = root.map_or_else(|| "/sys/fs/cgroup".into(), PathBuf::from);
-        let slice = slice::Slice::read(&self.record(), root)?;
+        let slice = slice::Slice::read(&self.record(), self.cgroups())?;
+        if slice.is_none() {
+            // A launch writes the record before the run ID. So an ID alone is of a program
+            // from before the records, whose run no slice names (hgl-ai#6097).
+            let mut run = [0; 64];
+            let n = std::os::unix::fs::FileExt::read_at(file, &mut run, 0)?;
+            if n > 0 && carried(&run[..n])? {
+                bail!("a run that an earlier version started has not ended");
+            }
+        }
+        let slice = slice.unwrap_or_else(|| slice::Slice::none(self.cgroups()));
         Ok((slice.populated()? || !ended).then_some(slice))
     }
 
@@ -354,11 +370,13 @@ impl Idle {
     /// Hand the lock to the command's process. Drop `cmd` once it is spawned: until then
     /// this role holds the lock too.
     pub fn give(self, cmd: &mut tokio::process::Command) -> Result<()> {
-        #[cfg_attr(target_os = "linux", allow(unused_variables))]
         let Self(mut file, path) = self;
         let run = uuid::Uuid::new_v4().simple().to_string();
         #[cfg(target_os = "macos")]
         registration::prepare(&path, cmd)?;
+        // Cap replaces it. Empty, it says that no command was started.
+        #[cfg(target_os = "linux")]
+        std::fs::write(path.with_extension("slice"), "")?;
         file.write_all(run.as_bytes())?;
         cmd.env(RUN_ENV, run);
         // SAFETY: fcntl(2) is async-signal-safe, and the closure keeps the file open.
@@ -373,6 +391,20 @@ impl Idle {
         }
         Ok(())
     }
+}
+
+/// Whether a process has the ID of `run` in its environment. One that cannot be read is no
+/// evidence.
+#[cfg(target_os = "linux")]
+fn carried(run: &[u8]) -> Result<bool> {
+    let variable = [RUN_ENV.as_bytes(), b"=", run].concat();
+    for entry in std::fs::read_dir("/proc")? {
+        let env = std::fs::read(entry?.path().join("environ")).unwrap_or_default();
+        if env.split(|byte| *byte == 0).any(|v| v == variable) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn taken(file: &File) -> Result<bool> {

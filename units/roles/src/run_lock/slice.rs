@@ -6,11 +6,17 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
     fs,
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
+    os::{
+        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        unix::fs::OpenOptionsExt as _,
+    },
     path::{Component, Path, PathBuf},
 };
 
 const RECORD: &str = "the slice record of the run";
+/// More than a record has.
+const RECORD_BYTES: u64 = 64 << 10;
 const GROUP: &str = "the control group of the run";
 
 #[derive(Deserialize)]
@@ -26,21 +32,45 @@ pub(super) struct Slice {
     dir: Option<PathBuf>,
 }
 
+/// None where there is no file.
+fn text(record: &Path) -> Result<Option<Vec<u8>>> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(record);
+    let file = match file {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    ensure!(file.metadata()?.is_file(), "it is no regular file");
+    let mut text = Vec::new();
+    file.take(RECORD_BYTES + 1).read_to_end(&mut text)?;
+    ensure!(text.len() as u64 <= RECORD_BYTES, "it is too long");
+    Ok(Some(text))
+}
+
 fn gone(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
 }
 
 impl Slice {
-    /// `root` is where the control groups are mounted.
-    pub(super) fn read(record: &Path, root: PathBuf) -> Result<Self> {
-        let text = match fs::read(record) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self { root, dir: None }),
-            Err(e) => return Err(e).context(RECORD),
+    /// Of a run that started no command.
+    pub(super) fn none(root: PathBuf) -> Self {
+        Self { root, dir: None }
+    }
+
+    /// `root` is where the control groups are mounted. None where there is no record, not even
+    /// the empty one that a launch leaves for cap to replace.
+    pub(super) fn read(record: &Path, root: PathBuf) -> Result<Option<Self>> {
+        let Some(text) = text(record).context(RECORD)? else {
+            return Ok(None);
         };
+        if text.is_empty() {
+            return Ok(Some(Self::none(root)));
+        }
         let record: Record = serde_json::from_slice(&text).context(RECORD)?;
         if record.boot_id != boot()? {
-            return Ok(Self { root, dir: None });
+            return Ok(Some(Self::none(root)));
         }
         // Everything in it can be killed, so it is the slice of one cap and nothing wider.
         let group = Path::new(&record.cgroup);
@@ -54,7 +84,7 @@ impl Slice {
         );
         let dir = root.join(group.strip_prefix("/").context(RECORD)?);
         let dir = Some(dir);
-        Ok(Self { root, dir })
+        Ok(Some(Self { root, dir }))
     }
 
     /// Whether a process is in it. An error proves nothing.
@@ -95,14 +125,33 @@ impl Slice {
     }
 }
 
+fn listed(dir: &Path) -> Vec<libc::pid_t> {
+    let procs = fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
+    let pids = procs.lines().filter_map(|pid| pid.parse().ok());
+    pids.filter(|pid| *pid > 1).collect()
+}
+
+fn bind(pid: libc::pid_t) -> Option<OwnedFd> {
+    // SAFETY: pidfd_open takes a number and flags, and returns a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    // SAFETY: nothing else has the new descriptor.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
 /// A process that this misses gets the KILL.
 fn term(dir: &Path) {
-    let procs = fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default();
-    for pid in procs.lines().filter_map(|pid| pid.parse::<i32>().ok()) {
-        if pid > 1 {
-            // SAFETY: kill(2) reads and writes no memory.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
+    let bound = listed(dir)
+        .into_iter()
+        .filter_map(|pid| Some((pid, bind(pid)?)));
+    let bound: Vec<_> = bound.collect();
+    // While a bound process is there, its number is no other's. So one that is still listed
+    // is in the group, or it has ended and the signal reaches nobody.
+    let still = listed(dir);
+    for (_, fd) in bound.iter().filter(|(pid, _)| still.contains(pid)) {
+        let none = std::ptr::null::<libc::siginfo_t>();
+        let (call, fd) = (libc::SYS_pidfd_send_signal, fd.as_raw_fd());
+        // SAFETY: without a siginfo the call reads no memory.
+        unsafe { libc::syscall(call, fd, libc::SIGTERM, none, 0) };
     }
     for below in fs::read_dir(dir).into_iter().flatten().flatten() {
         if below.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -120,7 +169,10 @@ mod tests {
     fn a_run_holds_its_checkout_unless_its_group_is_proven_empty() {
         let dir = tempfile::tempdir().unwrap();
         let (record, root) = (dir.path().join("record"), dir.path().join("cgroup"));
-        let populated = || Slice::read(&record, root.clone())?.populated();
+        let read = || Slice::read(&record, root.clone());
+        assert!(read().unwrap().is_none(), "no launch wrote a record");
+        let populated = || read()?.unwrap().populated();
+        fs::write(&record, "").unwrap();
         assert!(!populated().unwrap(), "no command was started");
         let name = "app-hgl_ai_cap_1_0_2.slice";
         let write = |slice: &str, cgroup: &str, boot_id: &str| {
@@ -159,6 +211,15 @@ mod tests {
             assert!(populated().is_err(), "{slice} {cgroup}");
         }
         fs::write(&record, "{").unwrap();
-        assert!(populated().is_err());
+        assert!(read().is_err());
+        fs::write(&record, " ".repeat(RECORD_BYTES as usize + 1)).unwrap();
+        let long = read().err().unwrap();
+        assert!(format!("{long:#}").contains("too long"), "{long:#}");
+        fs::remove_file(&record).unwrap();
+        std::os::unix::fs::symlink("none", &record).unwrap();
+        assert!(read().is_err(), "a link, also to nothing");
+        fs::remove_file(&record).unwrap();
+        fs::create_dir(&record).unwrap();
+        assert!(read().is_err(), "no regular file");
     }
 }

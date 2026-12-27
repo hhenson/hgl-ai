@@ -150,7 +150,7 @@ impl Fixture {
     /// The turn as a bridge at `listener` starts it, with the arguments `args`.
     pub fn bridged(&self, req: &Value, listener: &TcpListener, args: &[&str]) -> Command {
         let from = self.command(req);
-        let mut cmd = Command::new(program());
+        let mut cmd = Command::new(self.role());
         for (key, value) in from.get_envs() {
             if let Some(value) = value {
                 cmd.env(key, value);
