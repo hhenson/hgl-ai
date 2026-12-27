@@ -339,18 +339,34 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                 Input::Script(format!(
                     r#"#!/bin/sh
 set -eu
-json=
-if [ "${{1:-}}" = --json ]; then json=--json; shift; fi
-if [ "${{1:-}}" = help ]; then
-    shift
-    set -- "${{1:-}}" --help
+# Find the operation as the kit parser does, then pass through the original arguments.
+group_seen=
+file_value=
+operation=--help
+for word do
+    if [ -n "$file_value" ]; then
+        file_value=
+        continue
+    fi
+    case $word in
+        --json|--host-file=*|--request=*) continue ;;
+        --host-file|--request) file_value=$word; continue ;;
+    esac
+    if [ -z "$group_seen" ]; then
+        case $word in
+            {groups}) group_seen=yes; continue ;;
+        esac
+    fi
+    operation=$word
+    break
+done
+if [ -n "$file_value" ]; then
+    echo "$file_value needs a file" >&2
+    exit 2
 fi
-case ${{1:-}} in
-    {groups}) shift ;;
-esac
-case ${{1:---help}} in
-    status|log) exec {} ${{json:+"$json"}} "$@" ;;
-    -h|--help) echo 'Available on this seat: status ID, log ID [--step STEP]' ;;
+case $operation in
+    status|log) exec {} "$@" ;;
+    help|-h|--help) echo 'Available on this seat: status ID, log ID [--step STEP]' ;;
     *) echo 'Only status and log are available on this seat' >&2; exit 2 ;;
 esac
 "#,

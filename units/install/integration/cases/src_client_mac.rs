@@ -293,7 +293,7 @@ echo confined
     fn a_seat_stages_the_build_and_test_commands_without_worker_services() -> Result<()> {
         let seat = Fixture::new(SEAT_DIRS)?;
         let layout = crate::hub::workers(true)?;
-        let code = "#!/bin/sh\ncase \"$*\" in\n    'status example'|'log example') exit 0 ;;\n    *) exit 1 ;;\nesac\n";
+        let code = "#!/bin/sh\nprintf '%s\\n' \"$@\"\n";
         let tables = seat.table("builder", code, "")? + &seat.table("tester", code, "")?;
         seat.stage(&layout, &tables, false)?;
 
@@ -302,18 +302,35 @@ echo confined
         let groups = settings.command_groups(&host)?;
         for (group, unit) in [("build", "builder"), ("test", "tester")] {
             assert_eq!(groups.get(group).map(String::as_str), Some(unit));
-            let command = settings.staged_command(&host, unit).context("missing CLI")?;
+            let command = settings
+                .staged_command(&host, unit)
+                .context("missing CLI")?;
             for operation in ["status", "log"] {
-                assert!(
-                    Command::new(&command)
-                        .args([group, operation, "example"])
-                        .run()?
-                        .success()
-                );
+                for args in [
+                    vec![group, operation, "example"],
+                    vec!["--json", group, operation, "example"],
+                    vec![group, "--json", operation, "example"],
+                    vec![group, operation, "example", "--json"],
+                    vec![
+                        "--host-file",
+                        "serve",
+                        group,
+                        "--request=-",
+                        operation,
+                        "example",
+                    ],
+                ] {
+                    let out = Command::new(&command).args(&args).output()?;
+                    assert!(out.status.success(), "{args:?}");
+                    assert_eq!(String::from_utf8(out.stdout)?, args.join("\n") + "\n");
+                }
             }
             for operation in ["serve", "run", "again", "override", "list"] {
                 assert_eq!(
-                    Command::new(&command).args([group, operation]).run()?.code(),
+                    Command::new(&command)
+                        .args([group, "--json", "--host-file", "status", operation])
+                        .run()?
+                        .code(),
                     Some(2),
                     "{group} {operation}"
                 );
