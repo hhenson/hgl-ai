@@ -518,11 +518,53 @@ pub fn import(
     // Check the serialized tag size before mutating the binding.
     let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
     checked_dir(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
+    private_dir(&login.join("sessions")).map_err(|e| Refusal::io("the sessions directory", e))?;
+    let sessions = open_dir(CWD, login)
+        .and_then(|login| open_dir(login, "sessions"))
+        .map_err(|e| Refusal::io("the sessions directory", e))?;
+    // Use the same lock as forget through installation and any mark restoration.
+    let _ending = lock_ending(&sessions).map_err(|e| Refusal::io("the sessions lock", e))?;
     check_dir(&login.join("sessions/.forgotten"))
         .map_err(|e| Refusal::io("the forgotten mark", e))?;
-    // A mark that cannot be cleared below refuses the import before it changes anything.
     let mark = forgotten_mark(login, b);
-    read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let backup = clear_import_mark(&mark, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let installed = install_import(login, b, &tag, &text, &encoded, time);
+    if let Some(backup) = backup
+        && installed.is_err()
+        && let Err(e) = fs::rename(backup.path().join("mark"), &mark)
+    {
+        // Keep the original available if the filesystem also refuses restoration.
+        let _ = backup.keep();
+        return Err(Refusal::io("putting the forgotten mark back", e));
+    }
+    installed.map(|()| tag)
+}
+
+fn clear_import_mark(mark: &Path, tag: &Tag) -> io::Result<Option<tempfile::TempDir>> {
+    let matches = |line: &str| line == tag.name || line == tag.id;
+    let Some(text) = read_mark(mark)?.filter(|text| text.lines().any(matches)) else {
+        return Ok(None);
+    };
+    let mut kept = String::new();
+    for line in text.lines().filter(|line| !matches(line)) {
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    // Keep the original inode so restoration only needs a rename.
+    let backup = tempfile::tempdir_in(mark.parent().expect("mark has a parent"))?;
+    fs::hard_link(mark, backup.path().join("mark"))?;
+    save(mark, kept.as_bytes())?;
+    Ok(Some(backup))
+}
+
+fn install_import(
+    login: &Path,
+    b: &Binding,
+    tag: &Tag,
+    text: &str,
+    encoded: &[u8],
+    time: DateTime<chrono::FixedOffset>,
+) -> Result<(), Refusal> {
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
 
     let mut day = dir.clone();
@@ -548,17 +590,7 @@ pub fn import(
         }
     }
     .map_err(|e| Refusal::io("writing the session", e))?;
-    save(&dir.join(TAG), &encoded).map_err(|e| Refusal::io("writing the session's tag", e))?;
-    // A new copy is not a forgotten one.
-    if let Some(text) = read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))? {
-        let kept: String = text
-            .lines()
-            .filter(|l| *l != tag.name && *l != tag.id)
-            .map(|l| format!("{l}\n"))
-            .collect();
-        save(&mark, kept.as_bytes()).map_err(|e| Refusal::io("the forgotten mark", e))?;
-    }
-    Ok(tag)
+    save(&dir.join(TAG), encoded).map_err(|e| Refusal::io("writing the session's tag", e))
 }
 
 fn save_new(day: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -731,6 +763,12 @@ fn own_dir(at: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
         Ok(()) | Err(Errno::EXIST) => Ok(open_dir(at, name)?),
         Err(e) => Err(e.into()),
     }
+}
+
+fn lock_ending(sessions: &OwnedFd) -> io::Result<OwnedFd> {
+    let ending = own_dir(sessions, ENDING)?;
+    retry_on_intr(|| flock(&ending, FlockOperation::LockExclusive))?;
+    Ok(ending)
 }
 
 /// Call `day` with each directory `YYYY/MM/DD` under `at`, and its path.
@@ -934,8 +972,7 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
     let sessions = open_dir(open_dir(CWD, login)?, "sessions")?;
     let key = b.key();
     // Held to the end. After a wait, another `forget` can have done the work.
-    let ending = own_dir(&sessions, ENDING)?;
-    retry_on_intr(|| flock(&ending, FlockOperation::LockExclusive))?;
+    let ending = lock_ending(&sessions)?;
     // Usable again, before the tag in it is read.
     let Some(home) = turns_dir(&sessions, key.as_str())? else {
         return Ok(false);
@@ -1603,6 +1640,59 @@ mod tests {
         fs::write(&mark, format!("first\n{}\n{}\nlast\n", tag.name, tag.id)).unwrap();
         assert_eq!(load().unwrap(), tag);
         assert_eq!(fs::read_to_string(&mark).unwrap(), "first\nlast\n");
+    }
+
+    #[test]
+    fn import_keeps_the_old_session_when_the_mark_cannot_be_cleared() {
+        // SAFETY: geteuid takes no arguments and has no memory preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
+        let dir = binding_dir(login, &b);
+        let rollout = find(&dir, &tag.id).unwrap();
+        let mut old = BUNDLE.to_vec();
+        old.push(b'\n');
+        fs::write(&rollout, &old).unwrap();
+        let mark = forgotten_mark(login, &b);
+        let marks = mark.parent().unwrap();
+        private_dir(marks).unwrap();
+        let marked = format!("{}\n{}\n", tag.name, tag.id);
+        fs::write(&mark, &marked).unwrap();
+        fs::set_permissions(marks, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = import(login, &b, BUNDLE, Level::Full, "m", "2", "m");
+
+        fs::set_permissions(marks, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.unwrap_err().error.starts_with("the forgotten mark:"));
+        assert_eq!(fs::read(&rollout).unwrap(), old);
+        assert_eq!(read_tag(&dir), Some(tag));
+        assert_eq!(fs::read_to_string(&mark).unwrap(), marked);
+    }
+
+    #[test]
+    fn import_restores_the_mark_when_installation_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
+        let dir = binding_dir(login, &b);
+        fs::remove_file(dir.join(TAG)).unwrap();
+        fs::create_dir(dir.join(TAG)).unwrap();
+        let mark = forgotten_mark(login, &b);
+        let marks = mark.parent().unwrap();
+        private_dir(marks).unwrap();
+        let marked = format!("{}\r\nother\n{}", tag.name, tag.id);
+        fs::write(&mark, &marked).unwrap();
+
+        let err = import(login, &b, BUNDLE, Level::Full, "m", "2", "m").unwrap_err();
+
+        assert!(err.error.starts_with("writing the session's tag:"));
+        assert_eq!(fs::read_to_string(&mark).unwrap(), marked);
+        assert_eq!(fs::read_dir(marks).unwrap().count(), 1);
     }
 
     /// Search-only (`0100`) `sessions` or `sessions/.forgotten` never turns a `forgotten`
