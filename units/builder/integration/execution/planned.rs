@@ -1,13 +1,17 @@
 //! hgl-ai#3595: a gate or Ready build of a whole repository chooses its steps by one plan.
 use super::*;
-use crate::exec::{ArtifactTarget, CargoPaths, Checkout, Collected, Executor, HostError};
-use crate::exec::{Out, Prep, Probe, StepRun, StepSpec, Workspace};
+use crate::exec::{
+    ArtifactTarget, BuildRoots, CargoPaths, Checkout, Collected, Executor, HostError,
+};
+use crate::exec::{Out, Prep, Probe, StepRun, StepSpec, Workspace, launch::Launcher};
 
 const FOURTH: &str = "20261218-163500-4c2a22";
 const FIFTH: &str = "20261218-163500-4c2a23";
 const RAN: &str = "run='echo $0 >> $HGL_AI_BUILD_DIR/ran'";
 
-/// Wraps an executor so a named Git subcommand returns a scripted error.
+/// Wraps an executor so a named Git subcommand returns a scripted error. How it launches
+/// and settles commands stays the inner one's: the trait's defaults are a proxy's, with
+/// which no local build gets a checkout (hgl-ai#6098).
 struct FailGit {
     inner: Arc<dyn Executor>,
     on: &'static str,
@@ -17,6 +21,27 @@ struct FailGit {
 impl Executor for FailGit {
     fn kind(&self) -> &'static str {
         self.inner.kind()
+    }
+    fn build_roots(&self) -> Option<BuildRoots> {
+        self.inner.build_roots()
+    }
+    fn unit_launcher(&self) -> Option<&Launcher> {
+        self.inner.unit_launcher()
+    }
+    fn settle_tree(&self) -> Result<(), HostError> {
+        self.inner.settle_tree()
+    }
+    fn unsettled(&self) -> bool {
+        self.inner.unsettled()
+    }
+    fn kept_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.inner.kept_changes()
+    }
+    fn keeps(&self, nonce: &str) -> Result<bool, HostError> {
+        self.inner.keeps(nonce)
+    }
+    fn set_aside(&self, nonce: &str) -> Result<(), HostError> {
+        self.inner.set_aside(nonce)
     }
     fn platform(&self) -> Platform {
         self.inner.platform()
@@ -665,6 +690,13 @@ async fn a_failed_merge_base_ends_ready_as_not_run_instead_of_skipping_strict() 
             let ask = repo.ready_ask(unit, &next(), &head);
             let row = repo.site.build(json!({"request": ask.to_json()})).await;
             assert_eq!(row["status"], "not-run", "{unit} {outcome:?}: {row}");
+            // It is this failure that ended it, and none before it.
+            let why = match outcome {
+                Some(_) => "cannot verify checkout (merge-base)",
+                None => "git failed",
+            };
+            let reason = row["reason"].as_str().unwrap();
+            assert!(reason.contains(why), "{unit} {outcome:?}: {row}");
         }
     }
 
