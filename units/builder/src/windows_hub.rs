@@ -467,6 +467,40 @@ fn bound_inventory(h: &dyn Hub, row: &mut Value) -> Result<()> {
 }
 
 impl Worker {
+    /// A stop wins a simultaneous lock grant. Once active, hold builder.lock
+    /// through the last publication and shutdown of the hub readers.
+    pub(crate) async fn serve<L>(
+        self,
+        mut service: hgl_ai_kit::Running,
+        lock: impl Future<Output = Result<L>>,
+        stop: impl Future<Output = ()>,
+        progress: impl Fn(),
+    ) -> Result<()> {
+        tokio::pin!(stop);
+        let _lead = tokio::select! {
+            biased;
+            () = &mut stop => return Ok(service.stop().await?),
+            _ = service.wait(|_| false) => return Ok(service.join().await?),
+            held = lock => held?,
+        };
+        let drain = self.handover();
+        let mut jobs = tokio::spawn(self.run());
+        tokio::select! {
+            () = &mut stop => (),
+            _ = service.wait(|_| false) => (),
+            result = &mut jobs => {
+                service.stop().await?;
+                return result?;
+            }
+        }
+        drain();
+        progress();
+        let result = jobs.await?;
+        progress();
+        service.stop().await?;
+        result
+    }
+
     pub fn handover(&self) -> impl FnOnce() + use<> {
         let site = self.site.clone();
         move || {
@@ -766,6 +800,74 @@ mod tests {
         last.into_iter()
             .filter_map(|(id, reply)| reply.value?.get("size").is_some().then_some(id))
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standby_stop_precedes_takeover() {
+        let (bus, _, h) = hub();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Fixture(dir.path().into(), Default::default());
+        let (service, worker) = backend.open(&h).await;
+        let stop = tokio::sync::Notify::new();
+        let grant = tokio::sync::Notify::new();
+        let lock = async {
+            grant.notified().await;
+            anyhow::bail!("stopped standby tried to take the lock")
+        };
+        let serving = worker.serve::<()>(service, lock, stop.notified(), || {});
+        tokio::pin!(serving);
+        assert!(futures::poll!(&mut serving).is_pending());
+        let operator = bus.connect("operator");
+        let health = ask(&operator, "health", json!({})).await;
+        assert!(health.value.unwrap().to_string().contains("standby"));
+        stop.notify_one();
+        grant.notify_one();
+        serving.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_holds_leadership_until_the_last_result() {
+        let (bus, _, h) = hub();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Fixture(dir.path().into(), Default::default());
+        let (service, worker) = backend.open(&h).await;
+        let mut phase = worker.site.phase.subscribe();
+        let stop = tokio::sync::Notify::new();
+        let lock = tokio::sync::Mutex::new(());
+        let checkpoints = std::cell::Cell::new(0);
+        let serving = worker.serve(
+            service,
+            async { Ok(lock.lock().await) },
+            stop.notified(),
+            || {
+                checkpoints.set(checkpoints.get() + 1);
+            },
+        );
+        let blocked = bus.gate("publish:evt.builder.built");
+        let (result, ()) = tokio::join!(serving, async {
+            phase.wait_for(|p| *p == Phase::Active).await.unwrap();
+            let operator = bus.connect("operator");
+            assert_eq!(
+                ask(&operator, "run", request(ID)).await.state,
+                State::Accepted
+            );
+            blocked.reached().await;
+            stop.notify_one();
+            phase.wait_for(|p| *p == Phase::Stopping).await.unwrap();
+            assert!(lock.try_lock().is_err());
+            assert_eq!(checkpoints.get(), 1);
+            blocked.open();
+        });
+        result.unwrap();
+        assert_eq!(checkpoints.get(), 2);
+        assert!(lock.try_lock().is_ok());
+        assert_eq!(
+            bus.stored()
+                .iter()
+                .filter(|s| s.subject == "evt.builder.built")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test(start_paused = true)]
