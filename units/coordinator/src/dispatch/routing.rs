@@ -1299,6 +1299,12 @@ impl Handling<'_> {
                     &tuning,
                 )
                 .await?;
+                // An objection that the author cannot answer, sent alone, would
+                // keep the reviewer from the answer to a dispute. It waits.
+                let alone = objections.len() == 1 && j.row.faults(entry).is_empty();
+                if dispute.is_some() && alone {
+                    sendback = sendback.filter(|back| !back.untold);
+                }
                 let at = rules_doc.revision;
                 sendback = j.row.or_told(sendback, c, &rules, at, &tuning);
             }

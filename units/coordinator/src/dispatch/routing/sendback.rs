@@ -209,8 +209,10 @@ async fn text(
         };
         let signs = o.role == ARCHITECT;
         let said = field(if signs { "text" } else { "evidence" });
-        // Blanks before the text would use up its bound.
-        let evidence = shown(said.unwrap_or(&o.summary).trim_start());
+        let said = said.unwrap_or(&o.summary);
+        // Blanks before an objection would use up its bound, and a Ready can
+        // dispute only what is shown of it. A finding keeps its layout.
+        let evidence = shown(if signs { said.trim_start() } else { said });
         let opening = opening(&evidence);
         let mut parts = vec![if signs && opening.is_none() {
             "\nIt has no text to show, so a Ready at this head does not dispute it.\n".to_owned()

@@ -441,3 +441,54 @@ async fn an_objection_with_no_text_is_not_disputed_and_waits_for_a_new_head_or_a
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }
+
+#[tokio::test]
+async fn an_objection_with_no_text_leaves_the_reviewer_its_answer_to_a_dispute() {
+    let none = "It has no text to show";
+    // Both in one send-back, or the objection after the findings went back.
+    for together in [true, false] {
+        let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
+        upgrade(&p, 20);
+        let _a = p.answer_requests(&unit).await;
+        play(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+        let mut finding = receipt(&asks(&p)[0], 0, NEON, "findings");
+        finding.env.id = "finding-1".into();
+        finding.body["evidence"] = json!("    let a = 1;\n    let b = 2;\nis wrong.");
+        inject(&p, &mut finding);
+        if together {
+            stopped(&p, &ctx, &finding, "doc.coordinator.pool", 1).await;
+        } else {
+            play(&ctx, &finding).await;
+        }
+        let mut objection = against("objection-1");
+        objection.body["text"] = json!(" \n ");
+        inject(&p, &mut objection);
+        play(&ctx, &objection).await;
+        play(&ctx, &finding).await;
+        let (_, note) = sent_back(&p, ["note", "decision"]);
+        assert_eq!(text(&note).contains(none), together);
+        // The first line of a finding keeps its indentation.
+        assert!(text(&note).contains("\n>     let a = 1;\n>     let b = 2;\n"));
+
+        // The Ready disputes the finding, and its reviewer is asked at once.
+        play(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+        let notes = asks(&p);
+        assert_eq!((notes.len(), waits(&p)), (2, 0), "{together}");
+        assert_eq!(all(&p, "note.sendback").len(), 1, "{together}");
+        give(&ctx, &answer(&p, &notes[1], "review-2", NEON, "clean")).await;
+
+        // The objection still stands, and is now all that holds the change.
+        let backs = all(&p, "note.sendback");
+        assert_eq!(backs.len(), 2, "{together}");
+        assert!(text(&backs[1]).contains(none), "{together}");
+        assert!(!text(&backs[1]).contains("review findings"), "{together}");
+        give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+        assert_eq!((asks(&p).len(), waits(&p)), (2, 1), "{together}");
+        assert_eq!((requests(&p).len(), asked(&p).len()), (1, 0), "{together}");
+        give(&ctx, &signs(&p, "signed")).await;
+        give(&ctx, &said(&p, "ready-4", HEAD, WORDS)).await;
+        assert_eq!((requests(&p).len(), asked(&p).len()), (1, 1), "{together}");
+        assert_eq!(all(&p, "note.sendback").len(), 2, "{together}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
