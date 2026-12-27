@@ -134,6 +134,12 @@ impl Drop for Lane {
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
 
+struct ListedCheckout {
+    key: String,
+    dir: Result<String>,
+    user: Value,
+}
+
 pub struct Lane {
     pub cfg: Settings,
     pub exec: Arc<dyn Executor>,
@@ -245,11 +251,20 @@ pub fn digest(input: &[u8]) -> u64 {
     crate::digest(input)
 }
 
+/// A landed build has no task of its own. Borrow a detached task checkout
+/// exactly as Ready does. Tree accepts 19 decimal digits, while forge issue
+/// numbers are signed 64-bit. Reuse the lowest free number on each host.
+pub(crate) const FIRST_POOL_TREE: u64 = 9_300_000_000_000_000_000;
+
+pub(crate) fn pooled(r: &Value) -> bool {
+    matches!(r["purpose"].as_str(), Some("artifact" | "release"))
+}
+
 pub(crate) fn task_issue(r: &Value) -> Option<u64> {
     let about = &r["asked"]["request"]["env"]["about"];
     if r["purpose"] == "gate" {
         about["issue"].as_u64().or_else(|| about["pr"].as_u64())
-    } else if matches!(r["purpose"].as_str(), Some("artifact" | "release")) {
+    } else if pooled(r) {
         None
     } else {
         about["issue"].as_u64().or_else(|| r["issue"].as_u64())
@@ -760,16 +775,21 @@ impl Lane {
         Ok(outcome)
     }
 
-    /// Have tree move the checkout `key`, unless a former command may still write there.
-    fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
+    /// Settle any former writer before asking tree to move checkout `key`.
+    fn before_change(&self, key: &str, borrower: Option<&Value>) -> Result<bool> {
         if self.exec.unsettled() {
             let mut others = Vec::new();
             let mut listed = false;
-            for (row, dir) in self.checkouts()? {
-                if row == key {
-                    self.settle(&dir?)?;
+            for row in self.checkouts()? {
+                if row.key == key {
+                    // A kept writer on another user's claimed checkout
+                    // cannot prevent a borrower from trying the next one.
+                    if !row.user.is_null() && borrower.is_some_and(|user| *user != row.user) {
+                        return Ok(false);
+                    }
+                    self.settle(&row.dir?)?;
                     listed = true;
-                } else if let Ok(dir) = dir {
+                } else if let Ok(dir) = row.dir {
                     others.push(dir);
                 }
             }
@@ -777,7 +797,39 @@ impl Lane {
                 self.settle_new(others)?;
             }
         }
+        Ok(true)
+    }
+
+    fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
+        self.before_change(key, None)?;
         self.tree(cmd, &[], Some(request))
+    }
+
+    fn take_pooled(
+        &self,
+        repo: &str,
+        head: &str,
+        user: &Value,
+        cancel: &Cancel,
+    ) -> Result<(String, Value)> {
+        // Tree arbitrates even across builder handover. Only a definite refusal
+        // of this place lets us try another checkout. On a lost reply recovery must
+        // find and free this user's claim before any further make.
+        for issue in FIRST_POOL_TREE..=9_999_999_999_999_999_999 {
+            ensure!(!cancel.is_cancelled(), "ended");
+            let key = format!("{}={repo}={issue}", self.cfg.host);
+            if !self.before_change(&key, Some(user))? {
+                continue;
+            }
+            let request = json!({"task":{"repo":repo,"issue":issue},"user":user,"at":head});
+            let (exit, result) = self.tree_command("make", &[], Some(request))?;
+            if exit == Some(1) && matches!(result["code"].as_str(), Some("in-use" | "removed")) {
+                continue;
+            }
+            ensure!(exit == Some(0), "tree make: {}", field(&result, "error")?);
+            return Ok((key, result));
+        }
+        bail!("no free artifact checkout")
     }
 
     /// Before tree makes a new checkout, beside the listed ones `others`. Only tree knows
@@ -802,7 +854,7 @@ impl Lane {
         let _one = self.looking.lock().unwrap_or_else(|e| e.into_inner());
         let free = || {
             let listed = self.checkouts()?.into_iter();
-            self.settle_new(listed.filter_map(|(_, dir)| dir.ok()).collect())
+            self.settle_new(listed.filter_map(|row| row.dir.ok()).collect())
         };
         let refuses = self.ssh.is_none() && self.exec.unsettled() && free().is_err();
         self.refuses
@@ -841,13 +893,17 @@ impl Lane {
     }
 
     /// The key and directory of each checkout that tree lists for this host.
-    fn checkouts(&self) -> Result<Vec<(String, Result<String>)>> {
+    fn checkouts(&self) -> Result<Vec<ListedCheckout>> {
         let rows = self.tree("list", &[], None)?;
         let mut found = Vec::new();
         for row in rows.as_array().context("invalid tree list")? {
             if row["host"] == self.cfg.host {
                 let dir = self.checkout_dir(&json!({"dir":row["path"]}));
-                found.push((field(row, "key")?.to_owned(), dir));
+                found.push(ListedCheckout {
+                    key: field(row, "key")?.to_owned(),
+                    dir,
+                    user: row["user"].clone(),
+                });
             }
         }
         Ok(found)
@@ -856,7 +912,7 @@ impl Lane {
     /// Before tree removes the checkouts of `place`.
     pub(crate) fn settle_place(&self, place: &str) -> Result<()> {
         if self.exec.unsettled() {
-            for (key, dir) in self.checkouts()? {
+            for ListedCheckout { key, dir, .. } in self.checkouts()? {
                 if key
                     .strip_prefix(place)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
@@ -886,16 +942,15 @@ impl Lane {
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
         let user = json!({"kind":"build","build":id});
-        let main = matches!(field(record, "purpose")?, "artifact" | "release");
+        let purpose = field(record, "purpose")?;
+        let main = pooled(record);
         let mut expected = format!("{}={repo}", self.cfg.host);
         let mut base_sha = None;
         self.taking.lock().unwrap().insert(id.into());
         let result = if main {
-            self.change_tree(
-                "make",
-                &expected,
-                json!({"user":user,"kind":"main","repo":repo,"at":head}),
-            )?
+            let (key, checkout) = self.take_pooled(repo, head, &user, cancel)?;
+            expected = key;
+            checkout
         } else {
             let issue = task_issue(record).context("no task")?;
             expected.push_str(&format!("={issue}"));
@@ -919,7 +974,7 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
                 )?
-            } else if record["purpose"] == "custom"
+            } else if purpose == "custom"
                 && record["asked"]["request"]["env"]["about"]["head"]
                     .as_str()
                     .is_some_and(|p| p != head)
@@ -930,7 +985,7 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":"test","at":head})),
                 )?
-            } else if record["purpose"] != "ready"
+            } else if purpose != "ready"
                 && let Some(base) = record["base"].as_str()
             {
                 crate::check_head(base)?;

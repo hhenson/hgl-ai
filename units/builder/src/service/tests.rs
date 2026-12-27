@@ -807,15 +807,12 @@ async fn an_activation_during_a_main_build_leaves_its_end_answerable() {
     build["purpose"] = "artifact".into();
     build["head"] = "1".repeat(40).into();
     h.doc_create(&key(FIRST), build).await.unwrap();
-    // The build is held just after it took the main tree.
+    // The build is held just after it took its turn.
     let gate = memory.gate(&format!("wrote:{}", key(FIRST)));
     worker.dispatch(h.clone(), FIRST.into());
     gate.reached().await;
-    let error = way(activate.clone())
-        .now_or_never()
-        .expect("the activation waits for the build")
-        .unwrap_err();
-    assert!(error.to_string().contains("main tree"), "{error}");
+    let done = way(activate.clone()).await.unwrap();
+    assert_eq!(done.after, Some(json!({"repo":"hgl-ai","unit":"demo"})));
     let end = way(json!({"way":"end","item":{"id":FIRST},"reason":"stop"}));
     let (ended, ()) = tokio::join!(end, async { gate.open() });
     let ended = ended.unwrap().after.unwrap();
@@ -1286,11 +1283,12 @@ async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
     let mut running = Vec::new();
-    for (asked, tree) in [(1, task(1)), (2, None), (3, task(2))] {
+    let unit = queue::tree(&json!({"purpose":"artifact","repo":"demo","unit":"demo"}));
+    for (asked, tree) in [(1, task(1)), (2, unit), (3, task(2))] {
         let build = worker.slots.both(asked, Turn::Asked, tree, &end);
         running.push(build.await.unwrap());
     }
-    // An artifact build takes the checkout of main.
+    // The artifact waits for the earlier build of its unit.
     let asked = [
         (FIRST, "iterate", 1),
         (SECOND, "artifact", 9),
@@ -1329,15 +1327,16 @@ async fn a_gate_that_waits_for_a_checkout_is_shown_before_the_builds_of_its_task
 }
 
 #[tokio::test(start_paused = true)]
-async fn mains_checkout_is_lent_only_while_no_build_has_it_or_waits_for_it() {
+async fn a_second_activation_does_not_overtake_a_build_waiting_on_the_first() {
     let places = queue::Places::new(1);
     let end = Cancel::default();
-    let lent = places.try_main().unwrap();
-    assert!(places.try_main().is_none());
-    let mut waits = Box::pin(places.both(4, Turn::Asked, None, &end));
+    let lent = places.try_activation().unwrap();
+    assert!(places.try_activation().is_none());
+    let row = json!({"id":FIRST,"purpose":"ready","issue":12,"repo":"demo"});
+    let mut waits = Box::pin(places.for_build(&row, &end));
     assert!(waits.as_mut().now_or_never().is_none());
     drop(lent);
-    assert!(places.try_main().is_none());
+    let _second = places.try_activation().unwrap();
     assert!(waits.await.is_ok());
 }
 
@@ -1558,6 +1557,17 @@ async fn only_the_local_tester_can_opt_in_to_a_file() {
         );
     }
     ask.env.sender = "tester.host-a".into();
+    std::fs::write(&file, b"").unwrap();
+    ask.body["bytes"] = "0-65536".into();
+    let first = read(&ask).await;
+    assert_eq!(first["path"], json!(file));
+    assert_eq!(first["size"], 0);
+    ask.body["bytes"] = "65536-131072".into();
+    let later = read(&ask).await;
+    assert!(later.get("path").is_none());
+    assert_eq!(later["data"], "");
+    assert_eq!(later["size"], 0);
+    ask.body["bytes"] = "0-65536".into();
     std::fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink(root.path().join("logs").join(FIRST).join("check.log"), file)
         .unwrap();

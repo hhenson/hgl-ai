@@ -187,7 +187,8 @@ impl Site {
         let support = Path::new("tests/support").canonicalize().unwrap();
         std::os::unix::fs::symlink(support.join("tree"), root.join("tree")).unwrap();
         fs::write(root.join("list.json"), "[]").unwrap();
-        let mut checkouts = vec![(String::new(), "host-a=demo".to_owned(), root.clone())];
+        let main_key = "host-a=demo=9300000000000000000".to_owned();
+        let mut checkouts = vec![(String::new(), main_key, root.clone())];
         for task in TASKS {
             let own = root.join(format!("task-{task}"));
             let task_src = own.join("src");

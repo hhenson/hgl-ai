@@ -307,3 +307,121 @@ async fn replay_checks_the_submission_and_dispatches_a_lost_create_reply_once() 
     site.worker.quiesce();
     site.worker.drained().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_committed_landing_supersedes_even_when_its_projection_failed() {
+    let (memory, _) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let h = a.h.as_ref();
+    let mut old = record(FIRST, "queued");
+    old["purpose"] = "artifact".into();
+    old["landing"] = 12.into();
+    old["landing_seq"] = 1.into();
+    h.doc_create(&key(FIRST), old).await.unwrap();
+
+    let (mut event, id, claim) = away::landing();
+    event.place.seq = 2;
+    memory.cut(&key(&id), 0);
+    assert!(a.worker.handle(a.h.clone(), &event).await.is_err());
+    assert_eq!(away::doc(h, &claim).await["submission"]["status"], "queued");
+    assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+
+    let mut d = get(h, FIRST).await.unwrap();
+    let cancel = Cancel::default();
+    assert!(a.worker.claim(h, &mut d, &cancel).await.unwrap().is_none());
+    let saved = get(h, FIRST).await.unwrap().value;
+    assert_eq!(saved["status"], "not-run");
+    assert_eq!(saved["superseded_by"], id);
+    assert!(saved["taking_tree"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_landing_on_the_host_with_more_packages_waits_for_the_other_host() {
+    let (memory, _) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let first = linux_worker(&a, "one", "two").await;
+    let second = linux_worker(&b, "two", "one").await;
+    let h = a.h.as_ref();
+    let cancel = Cancel::default();
+    let mut old = record(FIRST, "queued");
+    old["purpose"] = "artifact".into();
+    old["head"] = "b".repeat(40).into();
+    old["landing"] = 12.into();
+    old["landing_seq"] = 1.into();
+    h.doc_create(&key(FIRST), old).await.unwrap();
+    let mut old = get(h, FIRST).await.unwrap();
+    // Pause A after it decided to start but before its running write.
+    let announced = memory.gate(&format!("wrote:{}", key(FIRST)));
+    let mut start = Box::pin(first.claim(h, &mut old, &cancel));
+    assert!(start.as_mut().now_or_never().is_none());
+    announced.reached().await;
+    let running_write = memory.gate(&format!("put:{}", key(FIRST)));
+    announced.open();
+    assert!(start.as_mut().now_or_never().is_none());
+    running_write.reached().await;
+
+    // A sibling of the new version is on B, so placement prefers B.
+    let head = "a".repeat(40);
+    let mut sibling = record(SECOND, "queued");
+    sibling["host"] = MAC.into();
+    sibling["purpose"] = "artifact".into();
+    sibling["unit"] = "extra".into();
+    sibling["head"] = head.clone().into();
+    h.doc_create(&key(SECOND), sibling).await.unwrap();
+    let body = json!({"id":THIRD,"repo":"demo","unit":"demo","purpose":"artifact",
+        "platform":"linux","arch":"x86_64","head":head});
+    let host = first.select(h, &body, None, None).await.unwrap();
+    assert_eq!(host.as_deref(), Some(MAC));
+    let peer = b.h.as_ref();
+    let mut next = second.initial(peer, THIRD, json!({"event":{"body":body}}));
+    next["landing"] = 13.into();
+    next["landing_seq"] = 2.into();
+    peer.doc_create(&key(THIRD), next).await.unwrap();
+    let mut next = get(peer, THIRD).await.unwrap();
+    let free = second.slots.available_permits();
+    let mut claim = Box::pin(second.claim(peer, &mut next, &cancel));
+    assert!(claim.as_mut().now_or_never().is_none());
+    let waiting = get(peer, THIRD).await.unwrap().value;
+    assert_eq!(waiting["status"], "queued");
+    assert_eq!(
+        waiting["reason"],
+        format!("waits for build {FIRST} of the same unit")
+    );
+    assert_eq!(second.slots.available_permits(), free);
+
+    // A retry does not supersede the waiting landing. It queues behind
+    // that landing even though the host has a free execution slot.
+    const FOURTH: &str = "20261218-163500-4c2a22";
+    let mut body = body;
+    body["id"] = FOURTH.into();
+    let mut retry = second.initial(peer, FOURTH, json!({"event":{"body":body}}));
+    retry["landing"] = 13.into();
+    retry["retry_of"] = FIRST.into();
+    peer.doc_create(&key(FOURTH), retry).await.unwrap();
+    let mut retry = get(peer, FOURTH).await.unwrap();
+    let mut later = Box::pin(second.claim(peer, &mut retry, &cancel));
+    assert!(later.as_mut().now_or_never().is_none());
+    assert_eq!(
+        get(peer, FOURTH).await.unwrap().value["reason"],
+        format!("waits for build {THIRD} of the same unit")
+    );
+    assert_eq!(second.slots.available_permits(), free);
+
+    running_write.open();
+    let running = start.await.unwrap().unwrap();
+    assert!(claim.as_mut().now_or_never().is_none());
+    drop(running);
+    old.value["status"] = "pass".into();
+    first.save(h, &mut old).await.unwrap();
+    // Poll the later waiter first when the peer ends.
+    assert!(later.as_mut().now_or_never().is_none());
+    let held = claim.await.unwrap().unwrap();
+    assert_eq!(next.value["status"], "running");
+    assert!(later.as_mut().now_or_never().is_none());
+    next.value["status"] = "pass".into();
+    second.save(peer, &mut next).await.unwrap();
+    drop(held);
+    assert!(later.await.unwrap().is_some());
+    assert_eq!(retry.value["status"], "running");
+}
