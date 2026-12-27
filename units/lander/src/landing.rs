@@ -70,7 +70,7 @@ pub(crate) fn ahead_ref(base: &str) -> String {
 }
 
 /// The merge commit's author and committer.
-pub(crate) fn lander_identity() -> CommitIdentity {
+pub fn lander_identity() -> CommitIdentity {
     CommitIdentity {
         name: "hgl-ai lander".into(),
         email: "lander@hgl-ai.invalid".into(),

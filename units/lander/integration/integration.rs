@@ -2,6 +2,8 @@
 
 #[path = "live/adaptor.rs"]
 mod adaptor;
+#[path = "live/dates.rs"]
+mod dates;
 #[path = "live/jetstream.rs"]
 mod jetstream;
 #[path = "live/pending.rs"]
