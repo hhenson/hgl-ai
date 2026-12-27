@@ -597,6 +597,20 @@ rustup's `cargo` looks in the new `HOME` and finds no toolchain, so a host whose
 does not have it set needs `rustup_home`. The service that `hgl-ai install pair` writes
 does not set it. The check `steps' rustup home` of `health` warns if a step gets none, or
 one without toolchains, and the log says the same at the start.
+On macOS a step's `PATH` has the real compiler of Xcode or the
+Command Line Tools, whichever `xcode-select -p` names, right before `/usr/bin`, and it gets
+`SDKROOT`; a recipe's own value of either wins. The step may read that developer directory.
+Apple's `/usr/bin/cc` looks for the compiler again at each start in a step, for more than
+a second, and so does a recipe that names it by its path (hgl-ai#6124). The tester looks
+once at its start, and again if the compiler is gone: restart it after another choice, and
+after the first installation. Without a compiler the check `steps' compiler` of `health`
+warns. A step that needs `cc`, `c++`, `clang`, `clang++`, `gcc` or `g++` is then not run
+and says why, unless its `PATH` has another one, and the others run. A step needs what its
+`needs` has as `tool:NAME`, and what its own `env` has as `CC` or `CXX`. What is
+relative counts once the pack is unpacked, from the directory where a program of `run`
+starts. Of several programs one that finds the compiler is enough, as nothing says which of
+them needs it. If none does, the step ends before the first of them, or, where `run` unpacks
+more between them, before the last that could have had it.
 No step has the host's Cargo home either, so a packed test brings its own crates and
 index. The builder's `a_real_cargo_fetch_repairs_corrupt_locked_archive` still reads the
 host's. It is to change in hgl-ai#4317, as a change here may not touch that unit (`one-area`).

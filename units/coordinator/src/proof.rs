@@ -108,9 +108,21 @@ impl Withheld {
     /// Find its EVT if an earlier version saved it without.
     pub async fn date(&mut self, hub: &dyn Hub, id: &str) -> anyhow::Result<()> {
         if self.origin.is_none() {
-            self.origin = Some(Origin::of_event(hub, self.seq, id).await?);
+            let same = |m: &Message| {
+                let there = Self::read(m).map(|(_, said)| said);
+                m.env.kind == "evt.roles.blocked" && there.is_some_and(|said| self.says(said))
+            };
+            let found = Origin::of_event(hub, self.seq, id, same).await?;
+            self.origin = Some(found);
         }
         Ok(())
+    }
+
+    /// Whether this one says the same. The text here can be cut.
+    fn says(&self, said: Self) -> bool {
+        let said = said.bound(self.text.len());
+        (&self.seat, &self.repo, self.pr) == (&said.seat, &said.repo, said.pr)
+            && (&self.head, &self.text) == (&said.head, &said.text)
     }
 
     /// Keep `max_bytes` of its text.
@@ -343,6 +355,13 @@ impl Seen {
             .flatten()
     }
 
+    /// Whether the other one says the same. A very old row has no `original`.
+    fn says(&self, other: &Self) -> bool {
+        (self.original.is_empty() || self.original == other.original)
+            && (&self.sender, self.target()) == (&other.sender, other.target())
+            && (&self.verdict, &self.reviewer) == (&other.verdict, &other.reviewer)
+    }
+
     fn same_original(&self, other: &Seen) -> bool {
         !self.original.is_empty() && self.original == other.original && self.seq < other.seq
     }
@@ -497,7 +516,12 @@ impl Proofs {
     pub async fn date(&mut self, hub: &dyn Hub) -> anyhow::Result<()> {
         for (id, s) in &mut self.seen {
             if s.origin.is_none() {
-                s.origin = Some(Origin::of_event(hub, s.seq, id).await?);
+                let same = |m: &Message| match crate::events::fact(m) {
+                    Ok(crate::events::Fact::Receipt(_, there)) => s.says(&there),
+                    _ => false,
+                };
+                let found = Origin::of_event(hub, s.seq, id, same).await?;
+                s.origin = Some(found);
             }
         }
         for (id, o) in &mut self.withheld {
@@ -547,7 +571,7 @@ impl Proofs {
             (old.seq, old.origin) = (first.seq, first.origin);
         } else {
             // Two EVTs can each give the same place.
-            let same = |s: &Seen| s.seq == seen.seq && s.at().origins(&seen.at()).is_eq();
+            let same = |s: &Seen| s.at().same_place(&seen.at());
             self.conflict |= self.seen.values().any(same);
             self.seen.insert(id.into(), seen);
         }

@@ -241,6 +241,16 @@ impl Land {
         }
     }
 
+    /// Whether a word of the lander at this place is news to the step.
+    fn news(&self, at: At) -> bool {
+        // A status that nothing dates can still be the newest. What is older
+        // than a denial, or than a word against the signoff, takes that back in
+        // no case. The word at that very place can have yet to come.
+        let undated = self.origins.status == Some(Origin::GONE);
+        let cutoff = self.denied_through().or_newer(self.unsigned_through());
+        at.newer(&self.status_at()) && !(undated && cutoff.newer(&at))
+    }
+
     fn deny(&mut self, at: At) {
         if at.newer(&self.denied_through()) {
             (self.denied_at, self.origins.denied) = (at.seq, at.origin);
@@ -292,13 +302,6 @@ impl Land {
                 self.knows(w.request()) && w.unsigned()
             })
             .await?;
-        // A status that nothing proves can still be the newest. What is older
-        // than a proven denial, or than a proven word against the signoff,
-        // takes that back in no case.
-        let proven = self.denied_through().or_newer(self.unsigned_through());
-        if self.origins.status == Some(Origin::GONE) && proven.newer(&self.status_at()) {
-            (self.status.0, self.origins.status) = (proven.seq, proven.origin);
-        }
         Ok(())
     }
 
@@ -379,7 +382,7 @@ impl Land {
                 // The entry is ours: an older one's answer says nothing of it.
                 self.entry.clone_from(&a.request);
                 // Only the newest one counts, in whatever order they come.
-                if !a.at().newer(&self.status_at()) {
+                if !self.news(a.at()) {
                     return;
                 }
                 self.status = (a.seq, None);
@@ -404,12 +407,16 @@ impl Land {
                 match signoff {
                     Signoff::Holds => (self.signoff_after, self.origins.signoff) = (0, None),
                     Signoff::Unjudged => (),
-                    // Ask for one fresh signoff. If the lander does not count
-                    // that either, no other will help.
+                    // Ask for one fresh signoff in each EVT. If the lander does
+                    // not count that either, no other will help.
                     Signoff::Missing => {
                         self.unsigned = Some(a.seq);
                         self.origins.unsigned = a.origin;
-                        if self.signoff_after == 0 {
+                        let remade = match (a.origin, self.origins.signoff) {
+                            (Some(now), Some(old)) => now.remade_since(&old),
+                            _ => false,
+                        };
+                        if self.signoff_after == 0 || remade {
                             self.signoff_after = a.seq;
                             self.origins.signoff = a.origin;
                         }
@@ -442,7 +449,7 @@ impl Land {
         }
         self.state = Standing::Queued;
         // An older one says nothing against the newest status.
-        if r.failure == "review" && r.at().newer(&self.status_at()) {
+        if r.failure == "review" && self.news(r.at()) {
             self.deny(r.at());
             self.status.0 = r.seq;
             self.origins.status = r.origin;

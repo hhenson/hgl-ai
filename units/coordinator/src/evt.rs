@@ -65,10 +65,16 @@ impl Origin {
         })
     }
 
-    /// The same for the event with this ID, which no other event has.
-    pub async fn of_event(hub: &dyn Hub, seq: u64, id: &str) -> Result<Self> {
+    /// The same for the event with this ID. A remade EVT can hold another event
+    /// under the ID of an old one, so `is` tells here too.
+    pub async fn of_event(
+        hub: &dyn Hub,
+        seq: u64,
+        id: &str,
+        is: impl Fn(&Message) -> bool,
+    ) -> Result<Self> {
         match hub.fetch(id).await? {
-            Some(m) if m.place == Place::new(EVENTS, seq) => Self::read(hub, &m).await,
+            Some(m) if m.place == Place::new(EVENTS, seq) && is(&m) => Self::read(hub, &m).await,
             _ => Ok(Self::GONE),
         }
     }
@@ -85,6 +91,15 @@ impl Origin {
     /// at `created`.
     fn before(&self, created: Time) -> bool {
         self.taken.is_none_or(|at| at < created)
+    }
+
+    /// Whether this one is of an EVT that is known to be made after the other's.
+    pub fn remade_since(&self, other: &Self) -> bool {
+        match (self.created, other.created) {
+            (Some(a), Some(b)) => a > b,
+            (Some(a), None) => other.before(a),
+            _ => false,
+        }
     }
 
     fn order(&self, other: &Self) -> Ordering {
@@ -115,6 +130,13 @@ impl At {
             (Some(a), Some(b)) => a.order(b),
             _ => Ordering::Equal,
         }
+    }
+
+    /// Whether both are known to be one place of one EVT. Two of EVTs that
+    /// have gone, with nothing to tell when, are not.
+    pub fn same_place(&self, other: &Self) -> bool {
+        let known = self.origin != Some(Origin::GONE);
+        self.seq == other.seq && known && self.origins(other).is_eq()
     }
 
     pub fn newer(&self, other: &Self) -> bool {
@@ -221,6 +243,28 @@ mod tests {
         ];
         let found: Vec<_> = in_order(given, |a| *a).iter().map(|a| a.seq).collect();
         assert_eq!(found, [90, 7, 81, 52, 54]);
+    }
+
+    #[test]
+    fn only_a_known_evt_makes_two_places_one() {
+        let (old, gone) = (at(81, Some(0), Some(50)), at(81, None, None));
+        assert!(old.same_place(&at(81, Some(0), None)));
+        assert!(old.same_place(&at(81, None, Some(50))));
+        for other in [gone, at(81, Some(100), Some(110)), at(80, Some(0), None)] {
+            assert!(!old.same_place(&other) && !other.same_place(&old));
+        }
+        assert!(!gone.same_place(&gone));
+    }
+
+    #[test]
+    fn an_evt_is_later_only_if_it_is_known_to_be() {
+        let of = |created, taken| at(1, created, taken).origin.unwrap();
+        let fresh = of(Some(100), Some(110));
+        for old in [of(Some(0), Some(50)), of(None, Some(50)), Origin::GONE] {
+            assert!(fresh.remade_since(&old) && !old.remade_since(&fresh));
+        }
+        assert!(!fresh.remade_since(&of(Some(100), Some(105))));
+        assert!(!of(None, Some(60)).remade_since(&of(None, Some(50))));
     }
 
     #[test]

@@ -640,9 +640,10 @@ async fn an_unmarked_denial_stands_in_its_own_evt_if_the_rest_was_not_judged() {
         give(&ctx, &late).await;
         let step = land(&ctx).await;
         let denied = missing.place.seq;
+        let newest = if later { last.place.seq } else { denied };
         assert_eq!(
             (&step["status"], &step["denied_at"]),
-            (&json!([denied, null]), &json!(denied)),
+            (&json!([newest, null]), &json!(denied)),
             "{later}"
         );
         if !later {
@@ -683,10 +684,105 @@ async fn an_unmarked_word_against_the_signoff_stands_in_its_own_evt() {
     let (step, after) = (&row["routing"]["land"], unsigned.place.seq);
     assert_eq!(
         (&step["status"], &step["signoff_after"]),
-        (&json!([after, null]), &json!(after))
+        (&json!([last.place.seq, null]), &json!(after))
     );
     // The old signoff does not count again, and the fresh request stands.
     assert!(!row["routing"]["signoff"].is_null());
     assert_eq!((notes(&p), told(&p).len()), (2, 0));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_signoff_of_an_earlier_evt_is_asked_for_again_once_the_lander_misses_it() {
+    let notes = |p: &Player| all(p, "note.signoff").len();
+    let missing = |seq| names(entries::signs(seq, "missing"), "console-ask");
+    let again = |seq| {
+        let mut m = arch(seq, HEAD);
+        m.env.id = format!("signed-{seq}");
+        m.body["evidence"] = json!(format!("Read again at {seq}."));
+        m
+    };
+    let (mut p, unit, ctx, _a) = console_asked().await;
+    for m in [arch(45, HEAD), missing(47), again(81)] {
+        give(&ctx, &m).await;
+    }
+    assert!(standing(&ctx).await["routing"]["signoff"].is_null());
+    assert_eq!((notes(&p), told(&p).len()), (2, 0));
+    remake(&p);
+    give(&ctx, &missing(52)).await;
+    let row = standing(&ctx).await;
+    assert_eq!(row["routing"]["land"]["signoff_after"], 52);
+    assert!(!row["routing"]["signoff"].is_null());
+    assert_eq!((notes(&p), told(&p).len()), (3, 0));
+    give(&ctx, &again(54)).await;
+    assert!(standing(&ctx).await["routing"]["signoff"].is_null());
+    // Within this EVT no other is asked for.
+    give(&ctx, &missing(56)).await;
+    assert_eq!(land(&ctx).await["signoff_after"], 52);
+    assert_eq!((notes(&p), told(&p).len()), (3, 1));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_status_at_the_place_of_an_unmarked_denial_still_counts_when_it_comes() {
+    for (whole, broken) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (mut p, unit, ctx, _a) = queued(carries).await;
+        give(&ctx, &re(&p, stands(60, LATER, "missing"))).await;
+        if broken {
+            let mut breaks = re(&p, stands(91, LATER, "missing"));
+            breaks.body["review"] = json!({"breaks_at":NEXT});
+            give(&ctx, &breaks).await;
+            assert_eq!(land(&ctx).await["status"], json!([91, NEXT]));
+        }
+        unmark(&ctx).await;
+        if !whole {
+            unheard(&p).await;
+        }
+        remake(&p);
+        upgrade(&p, 58);
+        let mut wrote = re(&p, stands(60, LATER, "missing"));
+        wrote.env.id = "fresh-wrote".into();
+        wrote.body["review"] = json!({"wrote":["independent"]});
+        inject(&p, &mut wrote);
+        assert_eq!(wrote.place.seq, 60);
+        give(&ctx, &wrote).await;
+        let step = land(&ctx).await;
+        assert_eq!(
+            (&step["status"], &step["denied_at"], &step["missing"]),
+            (&json!([60, null]), &json!(60), &json!(60)),
+            "{whole} {broken}"
+        );
+        assert_eq!(step["wrote"], json!(["independent"]), "{whole} {broken}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn two_proofs_at_one_place_of_evts_that_have_gone_are_no_conflict() {
+    let (mut p, unit, ctx, _a) = queued_at(carries, 81).await;
+    let mut other = arch(81, HEAD);
+    other.env.id = "other-evt".into();
+    unmark(&ctx).await;
+    remake(&p);
+    give(&ctx, &train::legacy_aside(&ctx, &other).await).await;
+    let proofs = standing(&ctx).await["proofs"].clone();
+    assert_eq!(proofs["seen"].as_object().unwrap().len(), 2);
+    assert_eq!(proofs["conflict"], false);
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn another_review_under_an_old_id_does_not_date_the_unmarked_one() {
+    let (mut p, unit, ctx, _a) = queued_at(carries, 81).await;
+    let mut other = receipt(&asks(&p)[0], 81, NEON, "clean");
+    other.body["evidence"] = json!("Another reading");
+    unmark(&ctx).await;
+    remake(&p);
+    upgrade(&p, 79);
+    inject(&p, &mut other);
+    assert_eq!(other.place.seq, 81);
+    // The old review is older than this word, so a new one is asked for.
+    give(&ctx, &re(&p, stands(53, LATER, "missing"))).await;
+    assert_eq!(asks(&p).len(), 2);
     keeps_contracts(&mut p, &unit);
 }
