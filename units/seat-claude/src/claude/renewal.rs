@@ -47,6 +47,7 @@ use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 use super::Config;
 use super::auth::{self, FILE};
+use super::session::open_regular;
 use super::usage::{Skipped, Sources, USAGE, home, run_claude};
 
 /// How long before its end the CLI of a worker renews a sign-in by itself (2.1.354).
@@ -724,14 +725,15 @@ fn put(dir: &Path, new: &SignIn) -> io::Result<()> {
     }
 }
 
-/// Open a file to lock it.
+/// Open a file to lock it: a regular one alone, and with no wait on a FIFO in its place.
 fn lock_file(path: &Path, create: bool) -> io::Result<File> {
-    OpenOptions::new()
+    let mut options = OpenOptions::new();
+    options
         .create(create)
         .truncate(false)
         .write(true)
-        .mode(0o600)
-        .open(path)
+        .mode(0o600);
+    open_regular(path, &mut options)
 }
 
 /// A file that was not there, for this user alone, and on the disk before it is used.

@@ -115,7 +115,10 @@ fn prepare_by(
 
 /// Open a regular file as `options` say, without following a link in its place or
 /// blocking on a FIFO.
-fn open_regular(path: &Path, options: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+pub(super) fn open_regular(
+    path: &Path,
+    options: &mut std::fs::OpenOptions,
+) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let file = options
@@ -976,6 +979,36 @@ mod tests {
             .open(&marks[0])
             .unwrap();
         refused("a FIFO with a reader");
+    }
+
+    /// Review of hgl-ai#6115: what is no regular file in place of the login's lock refuses an
+    /// import at once, and a link there makes no file.
+    #[test]
+    fn a_substituted_login_lock_refuses_an_import() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let lock = login.join(".renewal.lock");
+        let bundle = br#"{"sessionId":"id-1"}"#;
+        let load = || import(login, &one, bundle, Level::Full, "m", "1", "m");
+        let refused = |what: &str| {
+            let e = load().unwrap_err();
+            assert!(e.error.starts_with("the login's lock:"), "{what}: {e:?}");
+            assert!(!binding_dir(login, &one).exists(), "{what}");
+            std::fs::remove_file(&lock).unwrap();
+        };
+
+        let raw = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
+        // SAFETY: `raw` is a live NUL-terminated path in the test's temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        refused("a FIFO");
+        let other = login.join("other");
+        std::os::unix::fs::symlink(&other, &lock).unwrap();
+        refused("a link");
+        assert!(!other.exists());
+
+        load().unwrap();
+        assert!(lock.is_file());
     }
 
     /// Review of hgl-ai#6115: a mark that can be read and not replaced refuses the import
