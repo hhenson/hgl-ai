@@ -565,8 +565,9 @@ pub struct Worker {
     // including any interval where the write's outcome is unknown.
     // Startup restores these reservations from the leaders before serving.
     intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
-    // Held by blocking startup work, which can outlive the start future.
-    startup: Arc<tokio::sync::Mutex<()>>,
+    // Serialize closure and watch cleanup. A blocking removal or startup
+    // takeover can outlive its caller, so shutdown also waits on this lock.
+    root_cleanup: Arc<tokio::sync::Mutex<()>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     binding_reads: Arc<tokio::sync::Semaphore>,
     binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
@@ -617,7 +618,7 @@ impl Worker {
             queues: Default::default(),
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
-            startup: Default::default(),
+            root_cleanup: Default::default(),
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             binding_retries: Default::default(),
@@ -630,7 +631,7 @@ impl Worker {
     pub async fn start(&self, h: Bus) -> Result<()> {
         self.check_identity(h.as_ref())?;
         let lane = self.lane.clone();
-        let held = self.startup.clone().lock_owned().await;
+        let held = self.root_cleanup.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _held = held;
             let survey = lane.launcher.take_over()?;
@@ -653,15 +654,7 @@ impl Worker {
         let rows = records(h.as_ref()).await?;
         for r in &rows {
             let Ok(id) = field(r, "id") else { continue };
-            // A closure may have finished on the new owner during our absence.
-            if self.former(r)
-                && let Some(t) = task(r)
-                && (r["gone"] == true
-                    || r["closed"] == true
-                    || closing::is_closed(h.as_ref(), &t).await?)
-            {
-                self.remove_local(t, vec![id.into()]).await?;
-            }
+            self.clean_former(h.as_ref(), r).await?;
             if self.owns(r)
                 && r["status"] != "queued"
                 && let Err(e) = self.for_run(r).recover(h.as_ref(), id).await
@@ -840,9 +833,9 @@ impl Worker {
         if let Some(following) = self.figures.lock().unwrap().take() {
             following.abort();
         }
-        if self.startup.try_lock().is_err() {
-            tracing::info!("the exit waits for startup takeover and scratch cleanup");
-            drop(self.startup.lock().await);
+        if self.root_cleanup.try_lock().is_err() {
+            tracing::info!("the exit waits for takeover or output cleanup");
+            drop(self.root_cleanup.lock().await);
         }
     }
     /// The error in full goes to this host's log. Others get it without paths.
@@ -1322,10 +1315,29 @@ impl Worker {
                 .is_some_and(|rows| rows.iter().any(|row| self.owns(row)))
     }
 
+    // A closed run stays closed even after another assignment of its task.
+    // Only its own directory and index belong to the former attempt.
+    async fn clean_former(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        if self.former(r)
+            && let Some(t) = task(r)
+            && (r["gone"] == true || r["closed"] == true || closing::is_closed(h, &t).await?)
+        {
+            let id = field(r, "id")?;
+            self.stop_local(id).await;
+            self.remove_local(t, vec![id.into()]).await?;
+        }
+        Ok(())
+    }
+
     async fn remove_local(&self, task: Value, ids: Vec<String>) -> Result<()> {
+        let held = self.root_cleanup.clone().lock_owned().await;
         ensure!(!self.lane.launcher.fenced(), RECOVERY);
         let lane = self.lane.clone();
-        tokio::task::spawn_blocking(move || lane.remove(&task, &ids)).await?
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            lane.remove(&task, &ids)
+        })
+        .await?
     }
 
     async fn stop_local(&self, id: &str) {

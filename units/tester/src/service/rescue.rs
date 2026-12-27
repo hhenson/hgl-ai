@@ -83,7 +83,15 @@ impl Worker {
             let own = self.owns(&d.value);
             // A watch reopening after takeover may see only the final row.
             // Confirm ownership against a fresh read before stopping local work.
-            if !own {
+            if d.name.starts_with(PREFIX)
+                && self.former(&d.value)
+                && (d.value["closed"] == true || d.value["gone"] == true)
+            {
+                let id = field(&d.value, "id")?;
+                ensure!(d.name == key(id), "run key mismatch");
+                let current = get(h, id).await?;
+                self.clean_former(h, &current.value).await?;
+            } else if !own {
                 self.stop_displaced(h, &d.name).await?;
             }
             let resumed = Self::resumable(&d.value);

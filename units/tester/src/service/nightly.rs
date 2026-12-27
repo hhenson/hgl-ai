@@ -63,6 +63,32 @@ async fn children(h: &dyn Hub, plan: &Value) -> Result<Vec<Value>> {
     Ok(serde_json::from_value(runs)?)
 }
 
+/// While a plan is queuing children, only a transfer changes its revision.
+/// Each transfer saves the outgoing owner's plan revision, so the latest
+/// revision before the child create identifies its owner even after a crash.
+async fn owner_at(h: &dyn Hub, plan: &Doc, created: Revision) -> Result<Value> {
+    if plan.revision < created {
+        return Ok(plan.value["host"].clone());
+    }
+    let mut history = plan.value["claims"].clone();
+    let mut before = plan.revision;
+    loop {
+        let rows = history.as_array().context("missing nightly claims")?;
+        for row in rows.iter().rev() {
+            let revision: Revision = serde_json::from_value(row["revision"].clone())?;
+            ensure!(revision < before, "unordered nightly claims");
+            if revision < created {
+                return Ok(row["host"].clone());
+            }
+            before = revision;
+        }
+        let first = rows.first().context("empty nightly claims")?;
+        let name = field(first, "previous")?;
+        let saved = h.doc_get(name).await?.context("missing nightly history")?;
+        history = saved.value;
+    }
+}
+
 impl Worker {
     pub(super) async fn plan_night(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let host = &self.lane.cfg.host;
@@ -204,9 +230,12 @@ impl Worker {
             }
             ensure!(child.value["night_pending"] == name, "wrong night");
             let plan = h.doc_get(name).await?.context("missing nightly plan")?;
-            if child.revision > plan.revision {
-                child.value["host"] = plan.value["host"].clone();
+            // Another writer may already have assigned this child and
+            // completed the plan between the two reads.
+            if plan.value["state"] == QUEUED {
+                return Ok(());
             }
+            child.value["host"] = owner_at(h, &plan, child.revision).await?;
             child.value.as_object_mut().unwrap().remove("night_pending");
             let write = h.doc_update(&child.name, child.value, child.revision).await;
             match write {

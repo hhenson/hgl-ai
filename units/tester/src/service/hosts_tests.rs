@@ -1263,6 +1263,58 @@ async fn closure_and_restart_remove_former_output_without_touching_the_new_verdi
 }
 
 #[tokio::test(start_paused = true)]
+async fn reconnect_drains_and_removes_only_the_closed_attempt_after_reopening() {
+    for flag in ["closed", "gone"] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        let worker = &tester.jobs;
+        two.row(OLD, "test-b", &linux(), |r| {
+            r["about"]["issue"] = 12.into();
+            r["claims"] = json!([{"host":"test-a"}]);
+            r[flag] = true.into();
+        })
+        .await;
+        let saved = get(h.as_ref(), OLD).await.unwrap();
+        let t = task(&saved.value).unwrap();
+        let mut local = saved.value.clone();
+        local.as_object_mut().unwrap().remove("claims");
+        local["host"] = "test-a".into();
+        let old = worker.lane.take(&local).unwrap();
+        let cancel = Cancel::default();
+        let (ended, done) = tokio::sync::watch::channel(false);
+        let job = (cancel.clone(), done);
+        worker.active.lock().unwrap().insert(OLD.into(), job);
+
+        closing::close(h.as_ref(), &t, 5).await.unwrap();
+        closing::open_again(h.as_ref(), &t, 8).await.unwrap();
+        let later = "20261219-090000-00000b";
+        local["id"] = later.into();
+        let new = worker.lane.take(&local).unwrap();
+
+        // The next row in the watch proves reconciliation finished.
+        let next = "20261219-090000-00000c";
+        two.row(next, "test-b", &linux(), |r| r["status"] = "queued".into())
+            .await;
+        let seen = two.p.hub.gate(&format!("get:{}", key(next)));
+        let drain = async {
+            cancelled(&cancel).await;
+            assert!(old.exists());
+            ended.send_replace(true);
+            seen.reached().await;
+            seen.open();
+        };
+        tokio::select! {
+            _ = worker.watch_claims(h.as_ref()) => panic!("watch ended"),
+            _ = drain => {}
+        }
+        assert!(!old.exists() && new.exists());
+        assert!(!worker.lane.cfg.root.join("index").join(OLD).exists());
+        assert!(worker.lane.has_output(later).unwrap());
+        assert_eq!(get(h.as_ref(), OLD).await.unwrap().revision, saved.revision);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn old_progress_cannot_flush_or_deduplicate_progress_after_transfer() {
     let mut two = Two::new();
     let (h, tester) = two.tester("test-b", linux(), &[]);
@@ -1289,32 +1341,50 @@ async fn old_progress_cannot_flush_or_deduplicate_progress_after_transfer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_child_created_across_transfer_belongs_to_the_owner_at_creation() {
+async fn pending_children_keep_the_owner_at_creation_across_two_transfers() {
     let mut two = Two::new();
     let (a, old) = two.tester("test-a", linux(), &[]);
-    let (b, new) = two.tester("test-b", linux(), &[("test-a", linux())]);
+    let (b, middle) = two.tester("test-b", linux(), &[("test-a", linux())]);
+    let (c, new) = two.tester("test-c", linux(), &[("test-b", linux())]);
     let name = format!("doc.tester.nightly.tick.{}", linux());
     let tick = message(&two.example("evt.scheduler.tick.v1", "slot.json"));
     let build = two.example("doc.builder.build.v2", "artifact-files.json");
     let child = |id| plan::event(a.as_ref(), "test-a", id, &tick, &build).unwrap();
     let next = "20261219-090000-00000b";
-    let plan = json!({"host":"test-a","state":"queuing","runs":[child(OLD),child(next)]});
+    let last = "20261219-090000-00000c";
+    let runs = [child(next), child(OLD), child(last)];
+    let plan = json!({"host":"test-a","state":"queuing","runs":runs});
     a.doc_create(&name, plan).await.unwrap();
+    // A pending create from the first owner will need the archived revision.
+    let run = child(OLD);
+    let first = old.jobs.queue_for(a.as_ref(), run, false, Some(&name));
+    first.await.unwrap();
     two.p.clock.advance(chrono::Duration::seconds(300));
     let create = two.p.hub.gate(&format!("create:{}", key(next)));
     let cancel = Cancel::default();
-    let finish = old.jobs.finish_night(a.as_ref(), &name, &cancel);
-    let (result, ()) = tokio::join!(finish, async {
+    let assigning = two.p.hub.gate(&format!("get:{}", key(next)));
+    let transfer = async {
         create.reached().await;
-        new.jobs.rescue_one(b.as_ref(), &name).await.unwrap();
+        middle.jobs.rescue_one(b.as_ref(), &name).await.unwrap();
         create.open();
-    });
-    result.unwrap();
-    let resumed = new.jobs.finish_night(b.as_ref(), &name, &cancel);
+        assigning.reached().await;
+    };
+    // Drop A after its stale create succeeds but before it can assign the child.
+    tokio::select! {
+        result = old.jobs.finish_night(a.as_ref(), &name, &cancel) => panic!("{result:?}"),
+        _ = transfer => {}
+    }
+    assigning.open();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    new.jobs.rescue_one(c.as_ref(), &name).await.unwrap();
+    let resumed = new.jobs.finish_night(c.as_ref(), &name, &cancel);
     resumed.await.unwrap();
     let earlier = get(a.as_ref(), OLD).await.unwrap();
     let later = get(a.as_ref(), next).await.unwrap();
+    let newest = get(c.as_ref(), last).await.unwrap();
     assert_eq!(earlier.value["host"], "test-a");
+    assert!(earlier.value["night_pending"].is_null());
+    assert_eq!(newest.value["host"], "test-c");
     assert_eq!(later.value["host"], "test-b");
     assert!(later.value["night_pending"].is_null());
     let done = a.doc_get(&name).await.unwrap().unwrap();

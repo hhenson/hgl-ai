@@ -402,15 +402,15 @@ The run keeps its ID, original ask, retry links and start notification. Its
 `claims` list records previous owners, revisions, states and transfer times.
 The new owner runs interrupted tests from the beginning. A former owner's late
 result cannot replace the current attempt. Each attempt has its own progress IDs
-and logs. On task closure each former owner removes its local output, including
-on restart if it missed the closure.
+and logs. A former owner that missed task closure drains its old job and removes
+that run's output on reconnect or restart, even if the task has reopened.
 
 A nightly plan keeps its saved selection. Older claims and selections too large
 to fit beside a transfer are linked from the plan to immutable
-`doc.tester.night-data` documents. A child waits for assignment until the hub
-revision of its creation can be compared with the transfer. Children created
-before the transfer keep their own claims. A request already passed to a stopped
-host still waits for it.
+`doc.tester.night-data` documents. The hub revision of a child's creation
+determines which host owned the plan at that point. Assignment follows the
+saved revisions back across transfers if needed. Already assigned children keep
+their own claims. A request already passed to a stopped host still waits for it.
 
 ## Past a stall
 
