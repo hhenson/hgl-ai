@@ -185,6 +185,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         log_dir: log_dir.display().to_string(),
         waiting_jobs: Default::default(),
         held_jobs: Default::default(),
+        admission: None,
         steps: Vec::new(),
         total_steps: None,
         errors: Vec::new(),

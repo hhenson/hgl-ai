@@ -22,7 +22,40 @@ fn same_version(leader: &Value, r: &Value) -> bool {
     leader["version"].is_null() || r["version"].is_null() || leader["version"] == r["version"]
 }
 
+/// Follow a gate attaching on another tester or before this leader joined
+/// the line. The claim's first revision on the watch covers both races.
+pub(super) async fn follow_gate(worker: &Worker, h: &dyn Hub, id: &str, r: &Value) {
+    let Some(name) = r["fingerprint"]
+        .as_str()
+        .filter(|_| !crate::lane::landing(r))
+    else {
+        return;
+    };
+    let follow = || async {
+        let mut watch = h.doc_watch(name).await?;
+        while let Some(doc) = watch.next().await {
+            if doc?.value["gate_for"] == id {
+                worker.promote(id);
+                return Ok(());
+            }
+        }
+        bail!("admission watch ended")
+    };
+    if let Err(e) = follow().await {
+        tracing::warn!(%id, %e, "recovering admission watch");
+        retry_on_clock(
+            h.clock(),
+            h.clock().now(),
+            id,
+            std::future::pending(),
+            || async { follow().await.map(Some) },
+        )
+        .await;
+    }
+}
+
 pub(super) async fn admit(
+    worker: &Worker,
     h: &dyn Hub,
     r: &Value,
     name: &str,
@@ -58,8 +91,21 @@ pub(super) async fn admit(
             if pending(&d.value)
                 && (d.value["fingerprint"].is_null() || d.value["fingerprint"] == name)
             {
+                let target = field(&d.value, "id")?;
+                if crate::lane::landing(r) && !crate::lane::landing(&d.value) {
+                    worker.promote(target);
+                    if current.value["gate_for"] != target {
+                        let mut claim = current.value.clone();
+                        claim["gate_for"] = target.into();
+                        match h.doc_update(name, claim, current.revision).await {
+                            Ok(_) => {}
+                            Err(HubError::Conflict { .. }) => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
                 attached = Some(d.name.clone());
-                wait_on(h, id, field(&d.value, "id")?).await;
+                wait_on(h, id, target).await;
                 let mut watch = h.doc_watch(&d.name).await?;
                 while pending(&d.value) {
                     tokio::select! {
