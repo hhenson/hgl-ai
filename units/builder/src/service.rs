@@ -22,6 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
+mod absent;
 mod admin;
 mod alive;
 pub use admin::Admin;
@@ -114,9 +115,18 @@ struct IdTaken;
 #[derive(Debug, thiserror::Error)]
 #[error("the build is queued again")]
 struct QueuedAgain;
-/// Whether `old` on `host` is the build that `r` asks for.
+/// The builders that had the build `r` before a peer took it over, the first one first.
+fn former_hosts(r: &Value) -> impl Iterator<Item = &str> {
+    let moves = r["moved"].as_array().into_iter().flatten();
+    moves.filter_map(|m| m["from"].as_str())
+}
+/// Whether the builder of `host` had the build `r` before.
+fn had(r: &Value, host: &str) -> bool {
+    former_hosts(r).any(|from| from == host)
+}
+/// Whether `old` is the build that `r` asks for, on `host` or moved from there.
 fn same_build(old: &Value, r: &Value, host: &str) -> bool {
-    old["host"] == host
+    (old["host"] == host || had(old, host))
         && request::same_ask(&old["asked"], &r["asked"])
         && old["without"] == r["without"]
         && old["replaces"] == r["replaces"]
@@ -514,7 +524,9 @@ impl Worker {
                 if !same_build(&old.value, &r, &self.lane.cfg.host) {
                     return Err(IdTaken.into());
                 }
-                if old.value["status"] == "queued" {
+                if old.value["host"] != self.lane.cfg.host {
+                    // A peer has it since. It was accepted all the same.
+                } else if old.value["status"] == "queued" {
                     self.start_queued(h, id).await?;
                 } else if old.value["status"] == "not-run" {
                     publish(h.as_ref(), &old.value).await?;
@@ -583,6 +595,7 @@ impl Worker {
             if lost {
                 tracing::warn!(%id, "build left to the successor");
                 worker.leave(h.as_ref(), &id).await;
+                worker.forget_moved(h.as_ref(), &id).await;
             }
         });
     }
@@ -1640,7 +1653,9 @@ async fn admit_while(
                     }
                 }
             }
-            if pending(&d.value)
+            // One that moved to another host does other work: the host is one of its inputs.
+            if d.value["host"] == r["host"]
+                && pending(&d.value)
                 && (d.value["fingerprint"].is_null() || d.value["fingerprint"] == name)
             {
                 if let Some(free) = release.take() {
@@ -1651,7 +1666,10 @@ async fn admit_while(
                 // With other inputs than before, as a release that is queued again, it may
                 // lead this work no more: read the claim again.
                 let inputs = d.value["fingerprint"].clone();
-                while pending(&d.value) && d.value["fingerprint"] == inputs {
+                while pending(&d.value)
+                    && d.value["fingerprint"] == inputs
+                    && d.value["host"] == r["host"]
+                {
                     // A running leader ends by itself. A queued one starts only
                     // under the successor, which waits for this build to let go.
                     // One read decides both: a stop after it still wakes the wait.
@@ -1751,6 +1769,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "planned",
         "retry_of",
         "automatic_retry",
+        "moved",
         "asked",
         "published",
         "artifact_source",

@@ -395,11 +395,12 @@ impl Worker {
                 {
                     continue;
                 }
+                // The claim keeps the builder that submitted it. Its build can move later.
                 ensure!(
-                    d.value["host"] == claim.value["host"],
+                    d.value["host"] == claim.value["host"] || had(&d.value, owner),
                     "wrong artifact owner"
                 );
-                if owner == here && d.value["status"] == "queued" {
+                if d.value["host"] == *here && d.value["status"] == "queued" {
                     // The create may have succeeded just before a lost reply.
                     self.start_claimed(h, id, name).await?;
                 } else if unplaced(&d.value) && d.value["published"] != true {
@@ -566,6 +567,20 @@ impl Worker {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// Whether the task of the build `r` has ended, so that this builder's own cleanup would
+    /// have ended the build. A landed artifact outlasts its task, and an ask that names a
+    /// life is of a task that was opened again.
+    pub(super) async fn task_over(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        let Some(issue) = task_issue(r).filter(|_| r["landing"].is_null()) else {
+            return Ok(false);
+        };
+        if !asked_body(&r["asked"])["life"].is_null() {
+            return Ok(false);
+        }
+        let row = h.doc_get(&landing(h, field(r, "repo")?, issue)).await?;
+        Ok(row.is_some_and(|d| d.value["ended"] == true))
     }
 
     /// Resume the saved landings. A listing that fails is tried again, also at the start.

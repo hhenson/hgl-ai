@@ -77,6 +77,8 @@ pub(super) async fn drop_old(h: &dyn Hub, host: &str) -> Result<()> {
 pub(super) struct Signs {
     /// The epoch of this start. An earlier start writes no sign over a later one's.
     pub owner: i64,
+    /// The last sign was withdrawn. What still runs here goes on.
+    withdrawn: bool,
 }
 
 /// `runs`: whether it can run a build now. One that cannot still answers for its own.
@@ -133,6 +135,12 @@ pub(super) struct Seen {
 }
 
 impl Seen {
+    /// Whether at `now` its last sign had ended for `grace` or longer. One that never gave a
+    /// sign may be older than the signs, so nothing says that it is away.
+    fn absent(&self, now: Time, grace: Duration) -> bool {
+        self.until.is_some_and(|until| now >= until + grace)
+    }
+
     /// Why the builder of `host` takes no work.
     pub(super) fn reason(&self, host: &str) -> String {
         match self.last {
@@ -168,6 +176,48 @@ pub(super) async fn seen(h: &dyn Hub, host: &str, now: Time) -> Result<Seen> {
     })
 }
 
+/// The other builders that have been away for `grace`, each with the time of its last sign.
+/// This writes nothing: the newest sign gives the least that the hub's time can be.
+pub(super) async fn absent(
+    h: &dyn Hub,
+    here: &str,
+    grace: Duration,
+) -> Result<BTreeMap<String, Time>> {
+    let mut signs = Vec::new();
+    for name in h.doc_keys(SIGNS).await? {
+        if let Some(host) = name.strip_prefix(SIGNS)
+            && let Some(sign) = h.doc_get(&name).await?
+        {
+            signs.push((host.to_owned(), sign.created));
+        }
+    }
+    let Some(now) = signs.iter().map(|(_, at)| *at).max() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut absent = BTreeMap::new();
+    for (host, _) in signs {
+        let its = seen(h, &host, now).await?;
+        if host != here
+            && its.absent(now, grace)
+            && let Some(last) = its.last
+        {
+            absent.insert(host, last);
+        }
+    }
+    Ok(absent)
+}
+
+/// Whether the builder of `host` is still away for `grace`, by the hub's time now.
+pub(super) async fn is_absent(
+    h: &dyn Hub,
+    here: &str,
+    host: &str,
+    grace: Duration,
+) -> Result<bool> {
+    let now = hub_now(h, here).await?;
+    Ok(seen(h, host, now).await?.absent(now, grace))
+}
+
 impl Worker {
     /// The consumer of this builder's requests has started: give signs of life.
     pub fn admit(&self) {
@@ -177,11 +227,32 @@ impl Worker {
     /// Before that consumer stops: no more signs of life, and the last one holds no longer.
     pub async fn withdraw(&self, h: &dyn Hub) -> Result<()> {
         self.admits.send_replace(false);
-        let signs = self.signs.lock().await;
+        let mut signs = self.signs.lock().await;
+        signs.withdrawn = true;
         if h.host().is_some() {
             beat(h, &self.lane.cfg.host, signs.owner, Duration::ZERO, false).await?;
         }
         Ok(())
+    }
+
+    /// After the withdrawal, while builds still run here: withdraw the sign anew each time.
+    /// It holds no longer for that, but it is not old, so no peer takes over these builds.
+    /// Never returns.
+    async fn beats_while_ending(&self, h: &dyn Hub) {
+        let clock = h.clock();
+        loop {
+            let waits = &self.lane.cfg.waits;
+            waits.pause(clock.as_ref(), |w| w.alive_every).await;
+            let signs = self.signs.lock().await;
+            let runs = !self.active.lock().unwrap().is_empty();
+            if !(signs.withdrawn && runs && h.host().is_some()) {
+                continue;
+            }
+            let host = &self.lane.cfg.host;
+            if let Err(error) = beat(h, host, signs.owner, Duration::ZERO, false).await {
+                tracing::warn!(%error, "cannot say that builds still run here");
+            }
+        }
     }
 
     pub(super) async fn beat(&self, h: &dyn Hub) -> Result<()> {
@@ -203,7 +274,14 @@ impl Worker {
         let mut executor = self.lane.connection_changes();
         let mut refuses = self.lane.refusal_changes();
         loop {
-            let _ = open.wait_for(|open| *open).await;
+            let opened = async {
+                let _ = open.wait_for(|open| *open).await;
+            };
+            tokio::select! {
+                biased;
+                () = opened => {}
+                () = self.beats_while_ending(h) => unreachable!("goes on for ever"),
+            }
             if let Err(error) = self.beat(h).await {
                 tracing::warn!(%error, "cannot give a sign of life");
             }

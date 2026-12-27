@@ -203,6 +203,51 @@ impl Worker {
         )
     }
 
+    /// The builder beside the worker that asked for `b`, where the ask names no platform.
+    fn own_builder<'a>(&self, b: &Value, sender: Option<&'a str>) -> Option<&'a str> {
+        let own = sender?.strip_prefix("bridge.")?;
+        let cfg = &self.lane.cfg;
+        (b["platform"].is_null()
+            && b["arch"].is_null()
+            && (own == cfg.host || cfg.peers.contains_key(own)))
+        .then_some(own)
+    }
+
+    /// The builder to take over the build `r`, whose own is away: the best one, or `here` if
+    /// that is fit for it. `None`: none is, or what was asked ties the build to its host.
+    /// The new one has the platform and CPU of the old one, also where the ask left them open.
+    pub(super) async fn takeover(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        here: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut b = asked_body(&r["asked"]).clone();
+        let sender = r["asked"]["request"]["env"]["sender"].as_str();
+        if self.own_builder(&b, sender).is_none() {
+            for k in ["platform", "arch"] {
+                b[k] = r[k].clone();
+            }
+        }
+        if let Some(here) = here {
+            // Without a TEST slot here it would never start.
+            if let Some(repo) = queue::test_repo(r) {
+                let rules = h.doc_get("doc.rules.rules").await?;
+                let slots = rules.map(|d| d.value["builder"]["test_slots"][here][repo].clone());
+                if slots.and_then(|n| n.as_u64()).unwrap_or(0) == 0 {
+                    return Ok(None);
+                }
+            }
+            self.refresh_inputs(h, &b).await?;
+        }
+        let (target, without) = (Target::Request(here), r["without"].as_str());
+        let plan = self.select_plan(h, &b, sender, target, without, task_issue(r));
+        Ok(match plan.await? {
+            Placement::Run(host) => Some(host),
+            _ => None,
+        })
+    }
+
     pub(super) async fn recheck_claim(
         &self,
         h: &dyn Hub,
@@ -248,13 +293,8 @@ impl Worker {
             );
             require(field(&source.value, "host")?)?;
         }
-        if pin.is_none()
-            && b["platform"].is_null()
-            && b["arch"].is_null()
-            && let Some(own) = sender.and_then(|s| s.strip_prefix("bridge."))
-            && (own == self.lane.cfg.host || self.lane.cfg.peers.contains_key(own))
-        {
-            pin = Some(own.into());
+        if pin.is_none() {
+            pin = self.own_builder(b, sender).map(String::from);
         }
         let (mut rows, why, refusing) = self.inventory(h, &target).await?;
         rows.retain(|r| {

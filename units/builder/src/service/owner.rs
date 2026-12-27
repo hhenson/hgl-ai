@@ -198,6 +198,10 @@ impl Worker {
 
     /// A pending record that a later owner took is no longer this worker's to end.
     pub(super) fn check_owner(&self, r: &Value) -> Result<()> {
+        ensure!(
+            r["host"] == self.lane.cfg.host,
+            "another builder has this build now"
+        );
         let later = r["owner"].as_u64().is_some_and(|n| n > self.generation());
         ensure!(self.generation() == 0 || !later, "successor took over");
         Ok(())
@@ -418,6 +422,10 @@ impl Worker {
     /// The last reader may already have returned the tree while the owner
     /// was still publishing its result. Only change an ended record.
     pub(super) async fn keep(&self, h: &dyn Hub, r: &Value) {
+        // The checkout that a moved build names is on its new host.
+        if r["host"] != self.lane.cfg.host {
+            return;
+        }
         self.kept.add(r);
         if r["taking_tree"] == true
             && let Some(id) = r["id"].as_str()
@@ -470,6 +478,10 @@ impl Worker {
     async fn clear_claim(&self, h: &dyn Hub, id: &str) -> Result<()> {
         loop {
             let mut d = get(h, id).await?;
+            // What it says of a checkout is of the one on its new host.
+            if d.value["host"] != self.lane.cfg.host {
+                return Ok(());
+            }
             ensure!(
                 !pending(&d.value),
                 "cannot clear an active build's checkout"
@@ -504,12 +516,17 @@ impl Worker {
                 handled.push(id.clone());
                 continue;
             };
-            if d.value["host"] == self.lane.cfg.host
-                && !pending(&d.value)
+            // A peer has a build that moved, but not the checkout that it had here.
+            let here = d.value["host"] == self.lane.cfg.host;
+            let moved = !here && had(&d.value, &self.lane.cfg.host);
+            if (moved || here && !pending(&d.value))
                 && !self.held_beside(id)
                 && !self.active.lock().unwrap().contains_key(id)
             {
                 self.kept.hold(&d.value);
+                if moved {
+                    self.forget_moved(h, id).await;
+                }
                 handled.push(id.clone());
                 held = true;
             }
@@ -692,7 +709,9 @@ impl Worker {
                         worker.resume_artifacts(h.clone(), false).await?;
                     }
                     if look.queue {
-                        look.queue = worker.looked("queue", worker.adopt(&h).await);
+                        let moved = worker.stop_moved(h.as_ref()).await;
+                        let adopted = worker.adopt(&h).await;
+                        look.queue = worker.looked("queue", moved.and(adopted));
                     }
                     if look.checkouts {
                         look.checkouts =
@@ -721,6 +740,7 @@ impl Worker {
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
                 () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),
                 () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
+                () = worker.follow_absent(&h) => unreachable!("the others are watched for ever"),
             }
         }))
     }

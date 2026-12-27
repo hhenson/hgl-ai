@@ -122,6 +122,11 @@ impl Worker {
         deadline::usual(usual);
         let writing = self.writing(r)?;
         let id = field(r, "id")?.to_owned();
+        // The hub drops a message with an ID that a former host of the build has used.
+        let progress_id = match former_hosts(r).count() {
+            0 => format!("progress-{id}"),
+            n => format!("progress-{id}-moved-{n}"),
+        };
         let runtime = tokio::runtime::Handle::current();
         let task = task_issue(r)
             .filter(|&issue| issue > 0)
@@ -193,8 +198,20 @@ impl Worker {
                         // Its own write may have failed.
                         expect(r);
                     });
-                    if report(&runtime, stated).is_err() {
+                    let Ok(stated) = report(&runtime, stated) else {
                         return;
+                    };
+                    // A peer can have the build since this host was away. Then nothing more
+                    // of it is told here, and it need not run on.
+                    if !stated {
+                        match report(&runtime, worker.lost(h.as_ref(), &id)) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                cancel.cancel();
+                                return;
+                            }
+                            Err(_) => return,
+                        }
                     }
                 }
                 for step in changes {
@@ -210,8 +227,8 @@ impl Worker {
                     if let Some(t) = &task {
                         body["task"] = t.clone();
                     }
-                    let p =
-                        Draft::new("evt.builder.progress", body).id(format!("progress-{id}-{seq}"));
+                    let p = Draft::new("evt.builder.progress", body);
+                    let p = p.id(format!("{progress_id}-{seq}"));
                     let p = p.about(about.clone());
                     seq += 1;
                     // Nothing acts on progress. A lost owner is stopped by its fence.
