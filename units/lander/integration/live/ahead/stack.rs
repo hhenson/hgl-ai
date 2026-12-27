@@ -41,7 +41,7 @@ async fn replace(run: &Run, pr: u64) -> Result<()> {
     Ok(())
 }
 
-async fn leaves(run: &Run, pr: u64) -> Result<()> {
+pub(super) async fn leaves(run: &Run, pr: u64) -> Result<()> {
     let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
     let item = json!({"repo":"demo","pr":pr,"head":head,"at":1,"id":format!("land-{pr}")});
     let body = json!({"way":"drop","item":item,"reason":"gone"});

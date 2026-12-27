@@ -465,6 +465,8 @@ impl<'a> Checked<'a> {
                 },
                 main: if old_main || r.main == MainFact::Current {
                     MainFact::Current
+                } else if matches!(r.main, MainFact::Published { .. }) {
+                    MainFact::Disjoint.published()
                 } else {
                     MainFact::Disjoint
                 },
@@ -516,7 +518,7 @@ impl<'a> Checked<'a> {
         let judged = judged.filter(|j| j.rule().is_some());
         let eligible = |r: &Receipt| match judged {
             Some(j) => j.takes(policy, &self.change, r),
-            None => !self.by_writer_family(r) && !matches!(r.main, MainFact::NotCarried(_)),
+            None => !self.by_writer_family(r) && r.main.carries(),
         };
         let mut old_main = false;
         for r in &self.receipts {
