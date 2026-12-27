@@ -311,6 +311,13 @@ impl TriggerRequest {
     }
 }
 
+/// Operator attribution travels with the pending tick through crash recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attribution {
+    pub by: String,
+    pub reason: String,
+}
+
 /// Body of `evt.scheduler.tick.v1` (moved from v2 `crates/proto/src/events.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickEvent {
@@ -320,6 +327,8 @@ pub struct TickEvent {
     pub not_after: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manual: bool,
+    #[serde(flatten)]
+    pub operator: Option<Attribution>,
 }
 
 /// `doc.scheduler.heartbeat.v1`: the scheduler's heartbeat, written every 30 s while
@@ -391,6 +400,7 @@ mod tests {
             due: "20261206T120000Z".into(),
             not_after: "20261206T120500Z".into(),
             manual: false,
+            operator: None,
         })
         .unwrap();
         assert!(schema::accepts("evt.scheduler.tick.v1", &body));

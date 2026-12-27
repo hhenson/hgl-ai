@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::schedule::{Schedule, Secs};
 use crate::wire::{
-    Created, Hb, ScheduleSource, ScheduleSpec, TICK_KIND, TickEvent, TimerName, TriggerRequest,
-    normalize_instance, secs_to_stamp, tick_event_id,
+    Attribution, Created, Hb, ScheduleSource, ScheduleSpec, TICK_KIND, TickEvent, TimerName,
+    TriggerRequest, normalize_instance, secs_to_stamp, tick_event_id,
 };
 
 /// Upper bound on slots counted in a single catch-up step.
@@ -38,6 +38,8 @@ pub struct PendingTick {
     pub not_after: Secs,
     #[serde(default)]
     pub manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<Attribution>,
 }
 
 impl PendingTick {
@@ -49,6 +51,7 @@ impl PendingTick {
             due: secs_to_stamp(self.due),
             not_after: secs_to_stamp(self.not_after),
             manual: self.manual,
+            operator: self.operator.clone(),
         }
     }
 
@@ -305,6 +308,7 @@ fn allocate_tick(
         fired_at,
         not_after: fired_at.saturating_add(st.spec.not_after),
         manual,
+        operator: None,
     };
     st.pending_tick = Some(tick.clone());
     tick

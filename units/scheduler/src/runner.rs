@@ -22,7 +22,9 @@ use crate::store::{
     QueuedTrigger, Result, StoreError, TimerStore, delete_trigger_if_same, list_triggers,
     read_rules_schedules, record_trigger_group, trigger_group_taken,
 };
-use crate::wire::{Created, HB_EVERY, Hb, LEASE_REFRESH_EVERY, TimerName, TriggerRequest};
+use crate::wire::{
+    Attribution, Created, HB_EVERY, Hb, LEASE_REFRESH_EVERY, TimerName, TriggerRequest,
+};
 
 /// Summary of one deterministic [`SchedulerEngine::step`] invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -90,6 +92,91 @@ impl HubSchedulerBackend {
     pub fn hub(&self) -> &Arc<dyn Hub> {
         &self.hub
     }
+
+    /// Only the named registration. Leave other timers, requests and the service
+    /// heartbeat alone, even when they are overdue.
+    async fn tick_named(
+        &mut self,
+        name: &TimerName,
+        audit: Attribution,
+    ) -> Result<Option<PendingTick>> {
+        let def = self
+            .list_schedules()
+            .await?
+            .valid
+            .into_iter()
+            .find(|def| def.name == *name)
+            .ok_or_else(|| StoreError::Invalid(format!("no such schedule `{name}`")))?;
+        let mut existing = self.store.state(name);
+        if let Some(st) = &mut existing
+            && let Some(tick) = st.pending_tick.take()
+        {
+            // Finish the original commit with its own attribution and id.
+            self.publish_tick(name, &tick).await?;
+            self.put_state(st).await?;
+            return Ok(Some(tick));
+        }
+        let now = self.hub.clock().now().timestamp();
+        let want = desired_from_def(&def);
+        let (mut st, _) = reconcile_schedule(existing, &want, self.next_generation(), now);
+        // A service that has never run would arm the *next* slot. The operator
+        // can also give the current one, within grace and since registration.
+        let Some(slot) = st.spec.schedule.slot_at_or_before(now).or(st.next) else {
+            return Ok(None);
+        };
+        if slot > now
+            || slot < st.created_at
+            || want.registered_at.is_some_and(|at| slot < at)
+            || st.last_due.is_some_and(|due| due >= slot)
+        {
+            return Ok(None);
+        }
+        if !st.is_overdue(now) {
+            st.next = Some(slot);
+        }
+        let DueOutcome::TickAllocated { mut tick, .. } =
+            step_due(&mut st, self.timers_identity(), now)
+        else {
+            return Ok(None);
+        };
+        tick.operator = Some(audit);
+        st.pending_tick = Some(tick.clone());
+        publish_allocated(self, &mut st, &tick).await?;
+        Ok(Some(tick))
+    }
+}
+
+/// Take one turn as generator. A live service or another operator keeps its lease.
+pub(crate) async fn tick_once(
+    hub: Arc<dyn Hub>,
+    name: &TimerName,
+    audit: Attribution,
+) -> Result<Option<PendingTick>> {
+    let store = TimerStore::try_acquire(hub.clone(), &crate::default_instance()).await?;
+    let mut backend = HubSchedulerBackend::new(hub, store);
+    let result = backend.tick_named(name, audit).await;
+    let release = backend.into_store().release().await;
+    let tick = result?;
+    release?;
+    Ok(tick)
+}
+
+/// Commit before publishing so recovery reuses the same id and body.
+async fn publish_allocated<B: SchedulerBackend>(
+    backend: &mut B,
+    st: &mut ScheduleState,
+    tick: &PendingTick,
+) -> Result<()> {
+    backend.put_state(st).await?;
+    let receipt = backend.publish_tick(&st.name, tick).await?;
+    if receipt.duplicate {
+        return Err(StoreError::Invalid(format!(
+            "fresh tick {} unexpectedly deduplicated by broker",
+            tick.id
+        )));
+    }
+    st.pending_tick = None;
+    backend.put_state(st).await
 }
 
 impl SchedulerBackend for HubSchedulerBackend {
@@ -285,18 +372,7 @@ impl SchedulerEngine {
                     summary.missed_slots += missed;
                 }
                 DueOutcome::TickAllocated { tick, missed } => {
-                    // Durable commit BEFORE publish so a crash never loses the tick and
-                    // uses the exact same `tick.id` on restart (deduped by JetStream).
-                    backend.put_state(st).await?;
-                    let receipt = backend.publish_tick(&st.name, &tick).await?;
-                    if receipt.duplicate {
-                        return Err(StoreError::Invalid(format!(
-                            "fresh tick {} unexpectedly deduplicated by broker",
-                            tick.id
-                        )));
-                    }
-                    st.pending_tick = None;
-                    backend.put_state(st).await?;
+                    publish_allocated(backend, st, &tick).await?;
                     summary.ticks_published += 1;
                     summary.missed_slots += missed;
                 }

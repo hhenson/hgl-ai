@@ -81,6 +81,7 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
     let mut rules_doc: Value =
         serde_json::from_str(&CONTRACTS["rules/doc.rules.v2.examples/ok/fleet.json"]).unwrap();
     rules_doc["schedules"]["watch"]["spec"]["schedule"]["every"]["period"] = json!(10);
+    rules_doc["schedules"]["watch"]["at"] = json!("19700101T000000Z");
     rules.doc_create(RULES_DOC, rules_doc).await.unwrap();
 
     let mut hb_watch = watcher.doc_watch(HB_DOC).await.unwrap();
@@ -88,6 +89,30 @@ async fn live_scheduler_ticks_cli_relay_and_restart() {
         .consume("watcher", &[TICK_KIND.to_string()])
         .await
         .unwrap();
+
+    // No daemon yet. Authenticate both keys and publish under the scheduler lease.
+    let offline = Command::new(program())
+        .env("HGL_AI_HOST_FILE", &settings)
+        .args([
+            "schedule",
+            "tick",
+            "watch",
+            "--reason",
+            "before start",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(offline.status.success(), "{offline:?}");
+    let result: Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(result["published"], true);
+    let delivery = ticks.next().await.unwrap().unwrap();
+    let msg = delivery.message.as_ref().unwrap();
+    assert_eq!(msg.env.sender, "scheduler");
+    assert_eq!(msg.env.id, result["id"]);
+    assert_eq!(msg.body["by"], "operator");
+    assert_eq!(msg.body["reason"], "before start");
+    delivery.ack().await.unwrap();
 
     // Start the real scheduler daemon.
     let daemon = Daemon(

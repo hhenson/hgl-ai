@@ -201,6 +201,10 @@ impl TimerStore {
         self.vault.states.values().cloned().collect()
     }
 
+    pub(crate) fn state(&self, name: &TimerName) -> Option<ScheduleState> {
+        self.vault.states.get(name).cloned()
+    }
+
     /// Refresh the underlying `doc.scheduler.lease`.
     pub async fn refresh(&mut self) -> Result<()> {
         if self.stopped {
