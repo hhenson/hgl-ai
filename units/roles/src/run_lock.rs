@@ -26,6 +26,8 @@ mod mark;
 mod registration;
 #[cfg(target_os = "linux")]
 mod snapshot;
+#[cfg(target_os = "linux")]
+mod ties;
 
 /// Names the run in its environment, for a child that closed the lock (Linux).
 const RUN_ENV: &str = "HGL_AI_RUN";
@@ -37,6 +39,12 @@ pub struct RunLock {
 
 /// The lock, held by this role: no process of an earlier run is left.
 pub struct Idle(File, PathBuf);
+
+/// The lock of a run that goes on.
+pub struct Given {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    path: PathBuf,
+}
 
 /// One process. Its number alone can be another one's by the time it is signalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -123,6 +131,15 @@ struct Kept {
     groups: Groups,
 }
 
+/// The file has all of `text` or stays as it was.
+fn replace(file: &std::path::Path, text: &[u8]) -> Result<()> {
+    let dir = file.parent().context("no state directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(text)?;
+    tmp.persist(file)?;
+    Ok(())
+}
+
 fn boot() -> Result<String> {
     hgl_ai_kit::way::boot_id().context("no boot id")
 }
@@ -167,11 +184,7 @@ impl RunLock {
             boot: boot()?,
             groups: groups.clone(),
         };
-        let dir = file.parent().context("no state directory")?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&serde_json::to_vec(&kept)?)?;
-        tmp.persist(file)?;
-        Ok(())
+        replace(&file, &serde_json::to_vec(&kept)?)
     }
 
     /// Take the lock, ending what is left of an earlier run. `in-use` where a process
@@ -276,7 +289,7 @@ impl RunLock {
 impl Idle {
     /// Hand the lock to the command's process. Drop `cmd` once it is spawned: until then
     /// this role holds the lock too.
-    pub fn give(self, cmd: &mut tokio::process::Command) -> Result<()> {
+    pub fn give(self, cmd: &mut tokio::process::Command) -> Result<Given> {
         let Self(mut file, path) = self;
         let run = uuid::Uuid::new_v4().simple().to_string();
         #[cfg(target_os = "linux")]
@@ -302,8 +315,32 @@ impl Idle {
                 Ok(())
             });
         }
-        Ok(())
+        Ok(Given { path })
     }
+}
+
+impl Given {
+    /// Record which processes the run has now, for a recovery after the role and cap are
+    /// gone. The caller does this once the adaptor runs. A failure is only logged: then
+    /// the recovery has less to go by, as before this.
+    #[cfg(target_os = "linux")]
+    pub fn look(&self) {
+        let look = || -> Result<()> {
+            let file = crate::turn::open_lock(&self.path)?;
+            let mut run = String::new();
+            (&file).take(64).read_to_string(&mut run)?;
+            let run = snapshot::read(&self.path, &run)?;
+            imp::members(&self.path, &file, Some(&run), &mut Groups::default())?;
+            Ok(())
+        };
+        if let Err(e) = look() {
+            tracing::warn!("the processes of the run are not recorded: {e:#}");
+        }
+    }
+
+    /// Cap records its groups itself (`registration.rs`).
+    #[cfg(not(target_os = "linux"))]
+    pub fn look(&self) {}
 }
 
 fn taken(file: &File) -> Result<bool> {
@@ -317,7 +354,7 @@ fn taken(file: &File) -> Result<bool> {
 #[cfg(target_os = "linux")]
 mod imp {
     //! `/proc` and pidfds.
-    use super::{Found, Groups, Proc, RUN_ENV, mark, snapshot};
+    use super::{Found, Groups, Proc, RUN_ENV, mark, snapshot, ties};
     use anyhow::Result;
     use hgl_ai_kit::adaptor::proc::started;
     use std::{
@@ -398,17 +435,18 @@ mod imp {
     }
 
     /// The live processes of the run, never this one: those that hold the lock's file, those
-    /// that have the run's mark, and those that carry its name.
+    /// that carry the run's name or mark, and those that are tied to a known one.
     pub fn members(
-        _path: &Path,
+        path: &Path,
         file: &File,
         run: Option<&str>,
         _groups: &mut Groups,
     ) -> Result<Found> {
-        scan(file, run, started, |path| std::fs::read(path))
+        scan(path, file, run, started, |path| std::fs::read(path))
     }
 
     pub(super) fn scan(
+        path: &Path,
         file: &File,
         run: Option<&str>,
         started: impl Fn(i32) -> Option<u64>,
@@ -424,12 +462,14 @@ mod imp {
             }
             None => (None, None),
         };
+        let known = run_id.map(|id| ties::Known::load(path, id)).transpose()?;
         let mark = run_id.and_then(mark::of);
         let name = run_id.map(|id| format!("{RUN_ENV}={id}").into_bytes());
         let me = std::process::id() as i32;
         // SAFETY: geteuid only returns the effective user ID.
         let uid = unsafe { libc::geteuid() };
         let mut found = Found::new();
+        let mut rest = Vec::new();
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
             let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
@@ -455,7 +495,7 @@ mod imp {
                 fds.flatten()
                     .any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| id(m) == lock))
             });
-            if !holds {
+            if !holds && !known.as_ref().is_some_and(|known| known.has(&proc)) {
                 let Some(name) = &name else { continue };
                 let refused = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
                 let older = || {
@@ -475,20 +515,42 @@ mod imp {
                     }
                 };
                 if !marked {
-                    match read(&entry.path().join("environ")) {
-                        Ok(env) if env.split(|b| *b == 0).any(|v| v == name) => {}
-                        Ok(_) => continue,
-                        // A refusal is about that process, and routine: no evidence.
-                        Err(e) if refused(&e) || older() || bound.exited() => continue,
-                        Err(e) => return Err(anyhow::Error::new(e).context("in-use")),
+                    // A refusal is about that process, and routine. It is no evidence, and
+                    // neither is an environment without the name: only a tie tells then.
+                    let failed = match read(&entry.path().join("environ")) {
+                        Ok(env) if env.split(|b| *b == 0).any(|v| v == name) => {
+                            if !bound.gone() {
+                                found.insert(proc, bound);
+                            }
+                            continue;
+                        }
+                        Ok(_) => None,
+                        Err(e) => Some(e).filter(|e| !refused(e)),
+                    };
+                    if older() || bound.exited() || (failed.is_none() && foreign()) {
+                        continue;
                     }
+                    if let Some(e) = failed {
+                        return Err(anyhow::Error::new(e).context("in-use"));
+                    }
+                    rest.push((proc, bound));
+                    continue;
                 }
             }
             // Still there after the reads, so they were of the process that is bound. One that
-            // no signal can reach counts too: the run is not gone then.
-            if !bound.gone() {
+            // no signal can reach counts too: the run is not gone then. One that has ended
+            // and is not collected yet can be a known one, and writes no more.
+            if !bound.gone() && !bound.exited() {
                 found.insert(proc, bound);
             }
+        }
+        if let Some(known) = known {
+            let members: Vec<Proc> = found.keys().copied().collect();
+            let tied = known.extend(path, members.into_iter(), rest, &read)?;
+            found.extend(
+                tied.into_iter()
+                    .filter(|(_, bound)| !bound.gone() && !bound.exited()),
+            );
         }
         Ok(found)
     }

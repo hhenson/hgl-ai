@@ -63,6 +63,7 @@ mod tests {
     use tokio::process::{Child, ChildStdin, ChildStdout};
 
     struct Writer {
+        given: Given,
         holder: Child,
         input: ChildStdin,
         output: BufReader<ChildStdout>,
@@ -88,7 +89,7 @@ mod tests {
                 .stdout(std::process::Stdio::piped())
                 .process_group(0)
                 .kill_on_drop(true);
-            idle.give(&mut cmd).unwrap();
+            let given = idle.give(&mut cmd).unwrap();
             let mut holder = cmd.spawn().unwrap();
             drop(cmd);
             let input = holder.stdin.take().unwrap();
@@ -97,6 +98,7 @@ mod tests {
             output.read_line(&mut line).await.unwrap();
             let pid = line.trim().parse().unwrap();
             let mut writer = Self {
+                given,
                 holder,
                 input,
                 output,
@@ -296,8 +298,8 @@ mod tests {
                 std::fs::read(path)
             }
         };
-        runs.settle_with(|_, file, run, _| {
-            imp::scan(file, run, hgl_ai_kit::adaptor::proc::started, environ)
+        runs.settle_with(|path, file, run, _| {
+            imp::scan(path, file, run, hgl_ai_kit::adaptor::proc::started, environ)
         })
         .await
         .unwrap();
@@ -322,7 +324,7 @@ mod tests {
         };
         let started = hgl_ai_kit::adaptor::proc::started;
         let idle = runs
-            .settle_with(|_, file, run, _| imp::scan(file, run, started, environ))
+            .settle_with(|path, file, run, _| imp::scan(path, file, run, started, environ))
             .await;
         (idle, denied.get())
     }
@@ -386,6 +388,38 @@ mod tests {
         }
     }
 
+    /// It has no lock, no name, no mark, and a group and session of its own. It is known
+    /// from a look while the supervisor was its parent: the role's during the run, or the
+    /// first one of the recovery, whose TERM ends that parent and which the writer ignores.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_lost_its_mark_is_still_known() {
+        if !alone("a_writer_that_lost_its_mark_is_still_known") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runs = lock(&dir);
+        let known = runs.path.with_extension("known");
+        for during in [true, false] {
+            let cat = r#"setsid prlimit --rttime=5000000:5000000 env -i "$(command -v cat)""#;
+            let mut writer = Writer::start_as(&runs, cat).await;
+            let limits = std::fs::read(format!("/proc/{}/limits", writer.pid)).unwrap();
+            assert!(!mark::has(
+                &limits,
+                mark::of(&std::fs::read_to_string(&runs.path).unwrap()).unwrap()
+            ));
+            assert!(!known.exists());
+            if during {
+                writer.given.look();
+                assert!(known.exists());
+                writer.orphan().await;
+            }
+            drop(settle_refused(&runs, writer.pid).await.0.unwrap());
+            writer.eof().await;
+            assert!(!known.exists());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn an_unreadable_live_writer_keeps_the_run_id() {
@@ -427,7 +461,7 @@ mod tests {
                 }
             };
             let result = runs
-                .settle_with(|_, file, run, _| imp::scan(file, run, started, read))
+                .settle_with(|path, file, run, _| imp::scan(path, file, run, started, read))
                 .await;
             assert!(failed.get());
             assert_eq!(std::fs::read(&since).unwrap(), before);
@@ -470,8 +504,8 @@ mod tests {
                 hgl_ai_kit::adaptor::proc::started(p)
             }
         };
-        runs.settle_with(|_, file, run, _| {
-            imp::scan(file, run, started, |path| std::fs::read(path))
+        runs.settle_with(|path, file, run, _| {
+            imp::scan(path, file, run, started, |path| std::fs::read(path))
         })
         .await
         .unwrap();

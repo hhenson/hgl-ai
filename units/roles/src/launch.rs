@@ -631,7 +631,7 @@ pub async fn launch(
     // Nothing waits from here to the spawn. A later end stops the run.
     control.heard().await;
     unless_ended(control, run)?;
-    idle.give(&mut cmd)?;
+    let given = idle.give(&mut cmd)?;
     let child = cmd.spawn();
     // From here only the run holds its lock.
     drop(cmd);
@@ -666,7 +666,14 @@ pub async fn launch(
             drop(stdin);
             anyhow::Ok(())
         };
-        let seat = lines(stdout, |line| run.seat_line(line));
+        let mut looked = false;
+        let seat = lines(stdout, |line| {
+            // The adaptor runs, in the session and slice that cap gave it.
+            if !std::mem::replace(&mut looked, true) {
+                given.look();
+            }
+            run.seat_line(line)
+        });
         let cap = lines(stderr, |line| {
             let Some(bytes) = line else { return Ok(()) };
             let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
