@@ -89,6 +89,35 @@ while that owner finishes. Killing the service stops its unfinished jobs.
 An admitted ID left without a final result or a live owner reads as
 `stopped`. Completed steps report `pass` or `fail` and their exit code.
 
+### Fetch and publish on Windows
+
+`hgl-ai-builder builder serve --fetch ROOT SOURCE` uses the same local
+service controls. Supply a local Git repository or a credential-free
+HTTPS URL at startup. Use a private root and only trusted commits. The
+recipe runs as the caller, without sandboxing or fleet enrollment.
+
+Send `{"cmd":"run","id":"20261227-110000-123456","head":"<commit>"}`
+with the full lowercase Git commit ID. The owner fetches into a new
+`ROOT/jobs/ID/src`, checks the fetched and detached commit IDs and the
+clean tree, then runs the root `recipe.toml` in order for Windows x64.
+An unavailable revision ends as `not-run` without running a recipe. A
+failing step ends the build with its exit code. Tools must be on PATH.
+SDK, archive and additional Git dependency staging are unavailable here.
+
+Steps receive `HGL_AI_BUILD_ID`, `HGL_AI_SRC` and `HGL_AI_BUILD_DIR`.
+Declare artifacts relative to the step directory or under
+`$HGL_AI_SRC/` or `$HGL_AI_BUILD_DIR/`. The last component accepts
+`*` and `?`. Each pattern must match. Each step may keep 100 regular
+files totaling 256 MiB. Reparse points, multiply linked files and
+colliding output names are refused.
+
+`wait` and `status` return the published result, including the requested
+head and whether it was verified. A single rename exposes
+`ROOT/results/ID/result.json`, `build.log` and `artifacts/STEP/` while
+the owner holds both locks. The combined log is redacted. Logs over
+16 MiB are withheld to avoid redacting partial input. Workspaces remain
+under `ROOT/jobs` after completion.
+
 ## Running
 
 `hgl-ai-builder builder serve` reads the kit's hub settings and
