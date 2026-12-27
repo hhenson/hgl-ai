@@ -324,6 +324,28 @@ fn a_kept_caller_prevents_removing_its_unlisted_payload() {
 }
 
 #[test]
+fn a_changed_alias_spelling_uses_the_platforms_traversal_rules() {
+    let repo = Fixture::new();
+    repo.init();
+    let alias = "contracts/demo/alias";
+    let payload = "contracts/demo/payload";
+    write_reference(&repo, "alias");
+    repo.write(alias, r#"{"$ref":"payload"}"#);
+    repo.write(payload, r#"{"type":"string"}"#);
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    repo.write(alias, r#"{"$ref":"sub/../payload"}"#);
+    run(&repo, 0, &["contracts: pass"]);
+    repo.git(&["rm", "-q", payload]);
+    if cfg!(windows) {
+        run(&repo, 3, &[alias, "version-in-use", payload]);
+    } else {
+        // The new spelling on Unix needs a real subdirectory.
+        run(&repo, 0, &["contracts: pass"]);
+    }
+}
+
+#[test]
 fn an_already_broken_reference_does_not_prevent_removing_an_unused_file() {
     use hgl_ai_kit::testing::schema::Schemas;
     use serde_json::json;
@@ -448,7 +470,6 @@ fn a_kept_symlink_does_not_hide_a_removed_payload() {
 }
 
 /// A caller of the contract file `reference`, with its examples.
-#[cfg(unix)]
 fn write_reference(repo: &Fixture, reference: &str) {
     let caller = "contracts/demo/caller.v1";
     repo.write(
@@ -584,22 +605,18 @@ fn a_symlink_that_leads_to_no_contract_file_is_no_reference_to_a_removed_one() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn an_unrelated_symlink_does_not_hide_a_state_alias() {
+fn state_alias(reference: &str, setup: impl FnOnce(&Fixture)) -> (Fixture, &'static str) {
     let repo = Fixture::new();
     repo.init();
     repo.write(
         "contracts/demo/state",
         r#"{"type":"object","description":"Level: the task's."}"#,
     );
-    repo.write("contracts/demo/plain", "{}");
-    std::os::unix::fs::symlink("plain", repo.root().join("contracts/demo/link")).unwrap();
+    setup(&repo);
     repo.commit();
     repo.git(&["checkout", "-q", "-b", "change"]);
-
     let event = "contracts/demo/evt.demo.snapshot.v1.schema.json";
-    repo.write(event, r#"{"$ref":"state"}"#);
+    repo.write(event, &serde_json::json!({"$ref": reference}).to_string());
     repo.write(
         "contracts/demo/evt.demo.snapshot.v1.examples/ok/one.json",
         "{}",
@@ -609,6 +626,35 @@ fn an_unrelated_symlink_does_not_hide_a_state_alias() {
         "1",
     );
     run(&repo, 3, &[event, "must declare"]);
+    (repo, event)
+}
+
+#[cfg(windows)]
+#[test]
+fn a_canceled_junction_does_not_hide_a_state_alias() {
+    let (repo, event) = state_alias("sub/../state", |_| {});
+    // Leave the index unchanged. Only the canceled component differs on disk.
+    repo.write("contracts/demo/store/handoff.v1.schema.json", "{}");
+    let junction = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", "sub", "store"])
+        .current_dir(repo.root().join("contracts/demo"))
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let check = || repo.check("contracts", &["--base", "main"]);
+    assert_output(check(), 3, &[event, "must declare"]);
+    // A surviving junction must still be refused before even a known state name.
+    repo.write(event, r#"{"$ref":"sub/handoff.v1.schema.json"}"#);
+    assert_output(check(), 0, &["contracts: pass"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrelated_symlink_does_not_hide_a_state_alias() {
+    let (repo, event) = state_alias("state", |repo| {
+        repo.write("contracts/demo/plain", "{}");
+        std::os::unix::fs::symlink("plain", repo.root().join("contracts/demo/link")).unwrap();
+    });
     repo.write(
         event,
         r#"{"$ref":"state","description":"Level: the task's."}"#,

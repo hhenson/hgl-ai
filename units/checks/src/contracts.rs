@@ -91,6 +91,8 @@ fn directory_paths(paths: &[String]) -> BTreeSet<&str> {
 }
 
 struct ReferencePaths<'a> {
+    windows: bool,
+    files: &'a BTreeSet<&'a str>,
     links: BTreeSet<String>,
     directories: BTreeSet<&'a str>,
     checkout: Option<&'a Path>,
@@ -101,16 +103,12 @@ struct ReferenceTarget {
     traversable: bool,
 }
 
-impl ReferenceTarget {
-    fn reachable(&self, paths: &BTreeSet<&str>) -> bool {
-        // The kit joins references to a canonical parent. On Windows, that
-        // folds sub/.. before opening a present file, even if sub is absent.
-        // For a missing file we still require evidence from the base.
-        self.traversable || (cfg!(windows) && paths.contains(self.path.as_str()))
-    }
-}
-
 impl ReferencePaths<'_> {
+    fn reachable(&self, target: &ReferenceTarget) -> bool {
+        // A missing file behind an absent component still needs base evidence.
+        target.traversable || (self.windows && self.files.contains(target.path.as_str()))
+    }
+
     fn is_link(&self, path: &str) -> bool {
         self.links.contains(path)
             || self.checkout.is_some_and(|root| {
@@ -129,16 +127,18 @@ impl ReferencePaths<'_> {
         ancestors.into_iter().rev().any(|path| self.is_link(path))
     }
 
+    // For a canceled Windows component only the snapshot matters. Never
+    // probe an untracked junction or anything underneath it.
     fn is_directory(&self, path: &str) -> bool {
         match self.checkout {
-            Some(root) => checkout_path(path) && root.join(path).is_dir(),
-            None => self.directories.contains(path),
+            Some(root) if !self.windows => checkout_path(path) && root.join(path).is_dir(),
+            _ => self.directories.contains(path),
         }
     }
 
-    /// Reject links before normalization. A canceled component must have been
-    /// a directory, even when its name does not occur in the normalized path.
-    fn target(&self, caller: &str, file: &str) -> Option<ReferenceTarget> {
+    /// The kit joins a reference to a canonical parent. Windows folds away
+    /// canceled components before any lookup. Unix traverses them in order.
+    fn resolve(&self, caller: &str, file: &str) -> Option<ReferenceTarget> {
         if file.is_empty() {
             return Some(ReferenceTarget {
                 path: caller.to_owned(),
@@ -147,7 +147,7 @@ impl ReferencePaths<'_> {
         }
         if file.starts_with('/')
             || matches!(file.rsplit('/').next()?, "" | "." | "..")
-            || (cfg!(windows) && (file.contains('\\') || file.contains(':')))
+            || (self.windows && (file.contains('\\') || file.contains(':')))
         {
             return None;
         }
@@ -163,7 +163,8 @@ impl ReferencePaths<'_> {
                 }
                 _ => {
                     parts.push(part);
-                    if parts[0] != "contracts" || self.is_link(&parts.join("/")) {
+                    if parts[0] != "contracts" || (!self.windows && self.is_link(&parts.join("/")))
+                    {
                         return None;
                     }
                 }
@@ -172,6 +173,11 @@ impl ReferencePaths<'_> {
         let path = parts.join("/");
         path.starts_with(DIR)
             .then_some(ReferenceTarget { path, traversable })
+    }
+
+    fn target(&self, caller: &str, file: &str) -> Option<ReferenceTarget> {
+        let target = self.resolve(caller, file)?;
+        (!self.windows || !self.contains_link(&target.path)).then_some(target)
     }
 
     /// Where a reference leads through links, component by component as the file system
@@ -186,15 +192,25 @@ impl ReferencePaths<'_> {
         let Some((parent, _)) = caller.rsplit_once('/') else {
             return Ok(None);
         };
-        let mut parts: Vec<String> = parent.split('/').map(str::to_owned).collect();
+        // Expand tracked links only along the path Windows would actually open.
+        let (mut parts, mut next, mut traversable) = if self.windows {
+            let Some(target) = self.resolve(caller, file) else {
+                return Ok(None);
+            };
+            (Vec::new(), Some(target.path), target.traversable)
+        } else {
+            (
+                parent.split('/').map(str::to_owned).collect(),
+                Some(file.to_owned()),
+                true,
+            )
+        };
         let mut pending: Vec<String> = Vec::new();
-        let mut next = Some(file.to_owned());
         let mut links = 0;
-        let mut traversable = true;
         loop {
             if let Some(text) = next.take() {
                 if text.starts_with('/')
-                    || (cfg!(windows) && (text.contains('\\') || text.contains(':')))
+                    || (self.windows && (text.contains('\\') || text.contains(':')))
                 {
                     return Ok(None);
                 }
@@ -263,7 +279,6 @@ struct Aliases {
 /// walk still counts as incomplete.
 fn aliases(
     tree: &dyn Source,
-    paths: &BTreeSet<&str>,
     schemas: &BTreeMap<&str, &Value>,
     references: &ReferencePaths<'_>,
 ) -> Result<Aliases> {
@@ -294,13 +309,20 @@ fn aliases(
         let Some(target) = target else {
             continue;
         };
-        if !target.reachable(paths) {
+        // On Windows the same caller can spell one target as both "payload"
+        // and "sub/../payload". Unix needs the original traversal as evidence.
+        let key = if references.windows {
+            target.path.clone()
+        } else {
+            file
+        };
+        if !references.reachable(&target) {
             result.incomplete = true;
-            result.blocked.insert((caller, file));
+            result.blocked.insert((caller, key));
             continue;
         }
         let path = target.path;
-        if !paths.contains(path.as_str()) {
+        if !references.files.contains(path.as_str()) {
             result.incomplete = true;
             result.missing.insert((caller, path));
             continue;
@@ -310,7 +332,7 @@ fn aliases(
             result.incomplete = true;
             continue;
         }
-        result.targets.insert((caller, file), path.clone());
+        result.targets.insert((caller, key), path.clone());
         if schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
             continue;
         }
@@ -391,11 +413,11 @@ pub fn check(input: &Input) -> Result<Report> {
     } else {
         Diff::default()
     };
-    check_with(input, &diff)
+    check_with(input, &diff, cfg!(windows))
 }
 
 /// `check`, against the change `diff` that the base and the head make.
-fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
+fn check_with(input: &Input, diff: &Diff, windows: bool) -> Result<Report> {
     let mut report = Report::new("contracts");
     let head = input.head.as_ref();
     let head_paths = contract_paths(head)?;
@@ -520,21 +542,25 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         (BTreeSet::new(), BTreeSet::new(), None)
     };
     let base_refs = ReferencePaths {
+        windows,
+        files: &was,
         links: base_links,
         directories: directory_paths(&base_paths),
         checkout: None,
     };
     let head_refs = ReferencePaths {
+        windows,
+        files: &present,
         links: head_links,
         directories: directory_paths(&head_paths),
         checkout,
     };
-    let base_aliases = aliases(base.as_ref(), &was, &old_schemas, &base_refs)?;
+    let base_aliases = aliases(base.as_ref(), &old_schemas, &base_refs)?;
     let mut new_schemas: BTreeMap<&str, &Value> = head_schemas
         .iter()
         .map(|(&path, schema)| (path, schema))
         .collect();
-    let head_aliases = aliases(head, &present, &new_schemas, &head_refs)?;
+    let head_aliases = aliases(head, &new_schemas, &head_refs)?;
     let unresolved = base_aliases.incomplete
         || head_aliases.incomplete
         || head_paths.iter().any(|path| head_refs.contains_link(path));
@@ -581,7 +607,7 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
             && schema::requires_level_with(path, schema, &new_schemas, &|caller, file| {
                 head_refs
                     .target(caller, file)
-                    .filter(|target| target.reachable(&present))
+                    .filter(|target| head_refs.reachable(target))
                     .map(|target| target.path)
             });
         if carries_state || prior_major_has_level(base.as_ref(), &base_paths, path)? {
@@ -775,7 +801,7 @@ mod tests {
             format!("{ID}.examples/ok/one.json"),
             "contracts/demo/gone2".into(),
         );
-        let report = check_with(&input(head, Some(base)), &both).unwrap();
+        let report = check_with(&input(head, Some(base)), &both, cfg!(windows)).unwrap();
         let rules: Vec<&str> = report.findings().iter().map(|f| f.rule).collect();
         assert!(rules.contains(&"field-removed"), "{rules:?}");
         assert!(rules.contains(&"example-changed"), "{rules:?}");
@@ -1329,6 +1355,54 @@ mod tests {
         old["oneOf"].as_array_mut().unwrap().push(says);
         let rules = refused(tree(&old), tree(&grow(&old)), example);
         assert_eq!(rules, ["stricter"]);
+    }
+
+    #[test]
+    fn windows_removal_compares_loaded_alias_targets_by_folded_path() {
+        let alias = "contracts/demo/alias";
+        let payload = "contracts/demo/payload";
+        let caller = contract(r#"{"$ref":"alias"}"#);
+        let reference = |name: &str| with(caller.clone(), alias, &json!({"$ref":name}).to_string());
+        for (before, after, contents, rejected) in [
+            ("payload", "sub/../payload", "{}", true),
+            ("sub/../payload", "payload", "{}", true),
+            ("sub/../payload", "other/../payload", "{}", true),
+            ("payload", "sub/../payload", "legacy notes", false),
+            ("payload", "sub/../other", "{}", false),
+        ] {
+            let base = with(reference(before), payload, contents);
+            let tree = input(reference(after), Some(base));
+            let diff = tree.diff().unwrap();
+            let report = check_with(&tree, &diff, true).unwrap();
+            let findings = report.findings();
+            if rejected {
+                assert_eq!(findings.len(), 1, "{before} -> {after}");
+                assert_eq!(findings[0].rule, "version-in-use");
+                assert_eq!(findings[0].file, alias);
+            } else {
+                assert!(findings.is_empty(), "{before} -> {after}: {findings:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_windows_folds_links_before_traversal() {
+        let state = "contracts/demo/state";
+        let caller = "contracts/demo/evt.demo.snapshot.v1.schema.json";
+        let mut refs = ReferencePaths {
+            windows: true,
+            files: &BTreeSet::from([state]),
+            links: BTreeSet::from(["contracts/demo/sub".into()]),
+            directories: BTreeSet::new(),
+            checkout: None,
+        };
+        let target = refs.target(caller, "sub/../state").unwrap();
+        assert_eq!(target.path, state);
+        assert!(refs.reachable(&target));
+        assert!(refs.target(caller, "sub/state").is_none());
+        assert!(refs.target(caller, "x/../sub/state").is_none());
+        refs.windows = false;
+        assert!(refs.target(caller, "sub/../state").is_none());
     }
 
     #[test]
