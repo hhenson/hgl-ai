@@ -123,15 +123,62 @@ test("a reported block is shown as that alone, and is not counted for a person",
   assert.deepEqual(model.waits(rows.filter((r) => !r.person)), [["reported as blocked", 2]]);
   // Its story says the same of the wait that goes on.
   const wait = [{ kind: "evt.roles.blocked", at: "20261223T100000Z", change: { from: "CODING", to: "WAITING", for: "owner" } }];
-  assert.equal(model.story(wait, [], NOW, true).rounds[0].steps[0].says, "Reported as blocked");
+  assert.equal(model.story(wait, [], NOW, model.task(all, "demo.1", STATUS)).rounds[0].steps[0].says, "Reported as blocked");
 });
 
 test("a blocked task with an open question waits for the answer, also without a worker", () => {
   const all = { ...docs(task(1, stopped("blocked"))), ...asks("q-1", "demo#1") };
   const { active, queue } = model.tasks(all, STATUS, NOW);
-  assert.deepEqual([active.map((r) => [r.name, r.step, r.act]), queue], [[["demo#1", "Waits for a person", "Answer its question"]], []]);
+  assert.deepEqual([active.map((r) => [r.name, r.step, r.act]), queue], [[["demo#1", "Waits for the owner’s answer", "Answer its question"]], []]);
   assert.equal(model.questions(all, STATUS).open[0].holds, true);
   assert.equal(model.calls(forPerson(all)), "1 question waits for you.");
+});
+
+test("dispatch pauses, free places, owner questions and withdrawn issues stay distinct", () => {
+  const queue = { priority: false, created_at: "2026-12-20T00:00:00Z" };
+  const waiting = (reason) => ({ name: "WAITING", since: "20261223T100000Z", for: reason });
+  const all = { ...docs(
+    task(1, { ...waiting("hold"), paused: true }, { queue }),
+    task(2, waiting("room"), { queue }),
+    task(3, waiting("owner")),
+    task(4, { name: "QUEUED" }),
+    task(5, waiting("hold")),
+    task(6, { name: "QUEUED" }, { queue }),
+  ), ...asks("q-1", "demo#3") };
+  const view = model.tasks(all, STATUS, NOW);
+  assert.deepEqual(view.queue.map((r) => [r.step, r.person]), [["Dispatch paused", false], ["Waits for a free place", false], ["In the queue", false]]);
+  assert.deepEqual(view.active.map((r) => [r.step, r.person]), [["Waits for the owner’s answer", true], ["Held back by a hold", false]]);
+  assert.deepEqual(model.statusWaits(view), {
+    total: 3, reasons: [["held back by a hold", 1], ["Dispatch paused", 1], ["for a free place", 1]],
+  });
+  assert.equal(view.unready, 1);
+  assert.equal(model.task(all, "demo.4", STATUS).step, "Not ready");
+  assert.equal(model.task(all, "demo.1", STATUS).step, "Dispatch paused");
+  assert.equal(model.calls(forPerson(all)), "1 question waits for you.");
+});
+
+test("a task without state needs a queue entry to be ready", () => {
+  // doc.state.task.v1 examples new.json and ready.json.
+  const fresh = task(1);
+  const ready = task(2, null, { queue: { priority: false, created_at: "2026-12-15T08:40:02Z" } });
+  const all = docs(fresh, ready);
+  const { unready, queue } = model.tasks(all, STATUS, NOW);
+  assert.equal(unready, 1);
+  assert.equal(model.task(all, "demo.1", STATUS).step, "Not ready");
+  assert.deepEqual(queue.map((r) => [r.name, r.step]), [["demo#2", "In the queue"]]);
+});
+
+test("the timeline and story keep a dispatch pause separate from the hold before it", () => {
+  const hold = { kind: "evt.coordinator.decision", state: "WAITING", change: { from: "WAITING", to: "WAITING", for: "hold" } };
+  const rows = [
+    { ...hold, at: "20261223T100000Z" },
+    { ...hold, at: "20261223T101000Z", paused: true },
+    { ...hold, at: "20261223T102000Z" },
+  ];
+  assert.deepEqual(model.timeline(rows).map((r) => r.change.to), ["Held back by a hold", "Dispatch paused", "Held back by a hold"]);
+  const [last] = model.story(rows, [], NOW).rounds[0].steps;
+  assert.deepEqual(last.waits.map((w) => w.for), ["Held back by a hold", "Dispatch paused"]);
+  assert.equal(last.says, "Held back by a hold");
 });
 
 test("where nothing waits for a person, the top line says so, and what it does not know", () => {
@@ -272,13 +319,20 @@ test("a timeline is newest first, and says each change in words", () => {
   const [thing, note, seat] = model.timeline(rows);
   assert.equal(thing.event, "evt.new.thing");
   assert.equal(note.says, "assign from coordinator to impl-demo#7: taken");
-  assert.deepEqual(seat.change, { from: "In the queue", to: "Waits for its next turn to start" });
+  assert.deepEqual(seat.change, { from: "Idle", to: "Waits for its next turn to start" });
 });
 
 const at = "20261223T110000Z";
 const build = (id, more = {}) => ({
   id, repo: "demo", unit: "kit", purpose: "gate", host: "build-a", platform: "linux", arch: "x86_64",
   status: "running", started_at: at, steps: [], ...more,
+});
+
+test("iterate builds and their runs say TEST", () => {
+  for (const name of ["doc.builder.build.b-1", "doc.tester.run.r-1"]) {
+    const [row] = model.runs({ [name]: build("one", { purpose: "iterate" }) }, STATUS);
+    assert.equal(row.why, "TEST");
+  }
 });
 
 test("a build says what runs, how far it is and what the change does not need", () => {
@@ -419,6 +473,85 @@ const event = (clock, kind, to, reason, summary) => ({
 });
 const told = (steps) => steps.map((s) => [s.says, s.outcome, s.took === null ? null : model.length(s.took),
   s.waits.map((w) => `${model.length(w.ms)} ${w.for}`).join(", ")]);
+
+test("a saved link shows completed history outside the feed until the task returns", () => {
+  const key = "demo.1";
+  const landing = { ...event("09:00", "bridge.turn", "LANDING"), place: 1, state: "LANDING" };
+  const done = { ...event("10:00", "lander.landed", "DONE"), place: 2, state: "DONE" };
+  const history = { rows: [landing, done], reviews: [] };
+  const saved = { key, place: model.folded({}, key), told: history, again: NOW };
+  const read = (all, held) => model.taskTimeline(all, key, held);
+  const past = read({}, saved);
+  assert.equal(past.told, history);
+  assert.equal(model.story(past.told.rows, [], NOW).rounds[0].steps.at(-1).says, "Landed");
+
+  const wait = { ...event("11:00", "coordinator.decision", "WAITING", "room"), place: 3, state: "WAITING" };
+  const latest = { rows: [...history.rows, wait], reviews: [] };
+  assert.ok(read({}, { ...saved, told: latest }).why);
+  const live = docs(task(1, { name: "WAITING", for: "room" }, { folded: { place: 3 } }));
+  assert.equal(read(live, saved), null);
+  const refresh = { ...saved, place: 3 };
+  assert.ok(read(live, refresh).why);
+  assert.equal(read(live, { ...refresh, told: latest }).told, latest);
+});
+
+test("a refresh cannot lend a pause's start to a new wait or keep it live after withdrawal", () => {
+  const key = "demo.1";
+  const pause = { ...event("10:00", "coordinator.decision", "WAITING", "hold"), paused: true, place: 1 };
+  const cached = { key, place: 1, told: { rows: [pause], reviews: [] } };
+  for (const owner of [true, false]) {
+    const state = owner ? { name: "WAITING", for: "owner" } : { name: "QUEUED" };
+    const all = docs(task(1, state, { folded: { place: 2 } }));
+    if (owner) Object.assign(all, asks("q-1", "demo#1"));
+    const read = (held) => model.taskTimeline(all, key, held);
+    assert.equal(read(cached), null);
+    const pending = { key, place: 2 };
+    assert.equal(read(pending).told, undefined);
+    const stale = { ...pending, told: cached.told, again: NOW };
+    assert.deepEqual(read({ ...stale, why: "offline" }), { why: "offline", again: NOW });
+    for (const place of [1, 3]) {
+      const mismatch = read({ ...stale, told: { rows: [{ ...pause, place }] } });
+      assert.equal(mismatch.told, undefined);
+      assert.ok(mismatch.why);
+      assert.equal(mismatch.again, NOW);
+    }
+    const next = event("11:00", owner ? "coordinator.decision" : "forge.issue", state.name, state.for);
+    const fresh = { rows: [pause, { ...next, place: 2 }], reviews: [] };
+    const { rows, reviews } = read({ ...pending, told: fresh }).told;
+    const { rounds, spent } = model.story(rows, reviews, NOW, model.task(all, key, STATUS));
+    assert.deepEqual(told(rounds[0].steps), [
+      [owner ? "Waits for the owner’s answer" : "Not ready", "", owner ? "1 h" : null, "1 h Dispatch paused"],
+    ]);
+    assert.deepEqual(spent, [{ what: "Waiting", ms: (owner ? 2 : 1) * 3_600_000 }]);
+  }
+});
+
+test("withdrawal ends a pause or room wait even when re-entry has no state change", () => {
+  const state = { name: "QUEUED", since: stamp("10:10") };
+  const queue = { priority: false, created_at: "2026-12-20T00:00:00Z" };
+  const withdrawn = model.task(docs(task(1, state)), "demo.1", STATUS);
+  const ready = model.task(docs(task(1, state, { queue })), "demo.1", STATUS);
+  assert.deepEqual([withdrawn.since, ready.since], [null, null]);
+  for (const [reason, words] of [["hold", "Dispatch paused"], ["room", "for a free place"]]) {
+    const rows = [
+      { ...event("10:00", "coordinator.decision", "WAITING", reason), ...(reason === "hold" && { paused: true }) },
+      { ...event("10:10", "forge.issue"), change: { from: "WAITING", to: "QUEUED" } },
+    ];
+    const story = (row) => {
+      const { rounds, spent } = model.story(rows, [], NOW, row);
+      assert.deepEqual(spent, [{ what: "Waiting", ms: 10 * 60_000 }]);
+      if (row) assert.equal(rounds[0].steps[0].from, null);
+      return told(rounds[0].steps);
+    };
+    const wait = `10 min ${words}`;
+    assert.deepEqual(story(withdrawn), [["Not ready", "", null, wait]]);
+    rows.push(event("11:00", "forge.issue"));
+    assert.deepEqual(story(ready), [["In the queue", "", null, wait]]);
+    assert.equal(model.timeline(rows)[1].change.to, "Idle");
+    rows.push(event("11:30", "forge.issue", "DONE"));
+    assert.deepEqual(story(null), [["Idle", "", null, wait], ["Closed", "", null, ""]]);
+  }
+});
 
 test("a timeline is told in rounds, each step with its time, its waits and its result", () => {
   const rows = [
@@ -817,9 +950,36 @@ test("each way of working has whom it is for, its thread and its earlier version
   // The archive can be one change behind the rules.
   const behind = model.ways({ "doc.rules.rules": { ways: {} } }, { short: past.short });
   assert.deepEqual(behind.gone.map((g) => [g.out, g.earlier.map((v) => v.text)]), [[null, ["Short: the decision first.", "Short."]]]);
+  // A removed line with an open draft or notice stays under Taken out without archive history.
+  const kept = model.ways({ "doc.rules.rules": { ways: { plain: line("Plain words.") } } }, undefined, ["short", "plain", "short"]);
+  assert.deepEqual(kept.gone, [{ id: "short", masked: false, out: null, earlier: [] }]);
   const most = Object.fromEntries(Array.from({ length: model.MOST_WAYS }, (_, i) => [`w${i}`, first]));
   assert.equal(model.ways({ "doc.rules.rules": { ways: most } }).full, true);
   assert.deepEqual(model.ways({}), { lines: [], gone: [], full: false });
+  // Masked way ids stay aligned between live and archive regardless of which id is removed.
+  const [idA, idB] = ["[redacted]#111111111111", "[redacted]#222222222222"];
+  const [firstA, firstB] = [line("A."), line("Other.")];
+  for (const keepFirst of [true, false]) {
+    const [keptId, keptInit, goneId, goneInit] = keepFirst
+      ? [idA, firstA, idB, firstB]
+      : [idB, firstB, idA, firstA];
+    const joined = model.ways(
+      { "doc.rules.rules": { ways: { [keptId]: second, short: first } } },
+      {
+        [keptId]: [{ at: "20261221T100000Z", line: keptInit }, { at: "20261222T100000Z", line: second }],
+        [goneId]: [{ at: "20261221T100000Z", line: goneInit }, { at: "20261222T100000Z", line: null }],
+        old: past.old,
+      },
+    );
+    assert.deepEqual(
+      joined.lines.map((l) => [l.id, l.masked, l.earlier.map((v) => v.text)]),
+      [[keptId, true, [keptInit.text]], ["short", false, []]],
+    );
+    assert.deepEqual(
+      joined.gone.map((g) => [g.id, g.masked, g.earlier.map((v) => v.text)]),
+      [[goneId, true, [goneInit.text]], ["old", false, ["No tables."]]],
+    );
+  }
 });
 
 test("a line is one line, for somebody, and keeps the thread where it began", () => {
@@ -1135,6 +1295,351 @@ test("without a count there is no day", () => {
   assert.deepEqual([model.counts({}), countsOf({}), countsOf({ 20261224: [] })], [[], [], []]);
 });
 
+test("an active task matches its usual step duration by unit, falling back to the repository row", () => {
+  const usual = {
+    "doc.state.usual.demo": {
+      rows: [
+        { state: "CODING", usual_s: 2400, count: 5, recent_s: [1800, 2100, 2400, 3000, 5400] },
+        { state: "CODING", unit: "console", usual_s: 1800, count: 3, recent_s: [1200, 1800, 2400] },
+        { state: "WAITING", for: "review", usual_s: 900, count: 2, recent_s: [600, 1200] },
+        { state: "WAITING", for: "review", unit: "console", usual_s: 1200, count: 2, recent_s: [1000, 1400] },
+        { state: "WAITING", for: "room", usual_s: 600, count: 1, recent_s: [600] },
+        { state: "WAITING", for: "hold", usual_s: 600, count: 1, recent_s: [600] },
+        { state: "WAITING", for: "owner", usual_s: 1800, count: 2, recent_s: [1800, 1800] },
+        { state: "BUILDING", unit: "console", usual_s: 0, count: 1, recent_s: [0] },
+        { state: "BUILDING", usual_s: 600, count: 2, recent_s: [600, 600] },
+      ],
+    },
+  };
+  const all = {
+    ...usual,
+    ...docs(
+      // 35 min in CODING: late against console's 30 min, though within demo's 40 min.
+      task(1, { name: "CODING", since: "20261223T112500Z" }),
+      // Exactly 30 min in CODING: on time against console's 30 min (strictly longer is late).
+      task(2, { name: "CODING", since: "20261223T113000Z" }),
+      // Builder has no unit row: falls back to demo's 40 min -> 35 min is on time.
+      task(3, { name: "CODING", since: "20261223T112500Z" }),
+      // Multi-unit title has no single unit match: falls back to demo's 40 min -> 45 min is late.
+      task(4, { name: "CODING", since: "20261223T111500Z" }),
+      // WAITING matches by (state, for, unit): console review usual is 20 min -> 15 min is on time.
+      task(5, { name: "WAITING", for: "review", since: "20261223T114500Z" }),
+      // WAITING fallback: builder review usual is 15 min -> 20 min is late.
+      task(6, { name: "WAITING", for: "review", since: "20261223T114000Z" }),
+      // Reported block uses raw state (WAITING, owner): 40 min > 30 min -> late.
+      task(7, { name: "WAITING", for: "owner", detail: "blocked", since: "20261223T112000Z" }),
+      // Unit row with usual_s 0 is preserved (does not fall back); hour-old task is late, 0s is on time.
+      task(8, { name: "BUILDING", since: "20261223T110000Z" }),
+      task(11, { name: "BUILDING", since: "20261223T120000Z" }),
+      // Non-active tasks (queue, landed) get no usual duration and are never late.
+      task(9, { name: "WAITING", for: "room", since: "20261223T100000Z" }),
+      task(12, { name: "WAITING", for: "hold", paused: true, since: "20261223T100000Z" }),
+      task(10, { name: "DONE", since: "20261223T100000Z" }, { landed: { place: 10 } }),
+    ),
+    "doc.state.thread.demo.1": { issue_text: { title: "v3 console: mark late tasks" } },
+    "doc.state.thread.demo.2": { issue_text: { title: "v3 console: show usual time" } },
+    "doc.state.thread.demo.3": { issue_text: { title: "v3 builder: keep logs" } },
+    "doc.state.thread.demo.4": { issue_text: { title: "v3 kit, forge: share clock" } },
+    "doc.state.thread.demo.5": { issue_text: { title: "v3 console: review wait" } },
+    "doc.state.thread.demo.6": { issue_text: { title: "v3 builder: review wait" } },
+    "doc.state.thread.demo.8": { issue_text: { title: "v3 console: build fast" } },
+    "doc.state.thread.demo.11": { issue_text: { title: "v3 console: build just started" } },
+  };
+  const { active, queue, landed } = model.tasks(all, STATUS, NOW);
+  const by = (rows) => Object.fromEntries(rows.map((r) => [r.name, [r.usual, r.usualMs, r.late]]));
+  assert.deepEqual(by(active), {
+    "demo#1": ["30 min", 1_800_000, true],
+    "demo#2": ["30 min", 1_800_000, false],
+    "demo#3": ["40 min", 2_400_000, false],
+    "demo#4": ["40 min", 2_400_000, true],
+    "demo#5": ["20 min", 1_200_000, false],
+    "demo#6": ["15 min", 900_000, true],
+    "demo#7": ["30 min", 1_800_000, true],
+    "demo#8": ["less than a minute", 0, true],
+    "demo#11": ["less than a minute", 0, false],
+  });
+  assert.deepEqual(by(queue), { "demo#9": ["", null, false], "demo#12": ["", null, false] });
+  assert.deepEqual(by(landed), { "demo#10": ["", null, false] });
+
+  // Single-task lookup returns usual duration, and marks late when given `now`.
+  const single = model.task(all, "demo.1", STATUS, [], NOW);
+  assert.deepEqual([single.usual, single.usualMs, single.late], ["30 min", 1_800_000, true]);
+  const withoutNow = model.task(all, "demo.1", STATUS);
+  assert.deepEqual([withoutNow.usual, withoutNow.usualMs, withoutNow.late], ["30 min", 1_800_000, false]);
+});
+
+test("missing or empty doc.state.usual leaves active tasks unmarked, and repo names are tokenised", () => {
+  const coding = { name: "CODING", since: "20261223T100000Z" };
+  const absent = docs(task(1, coding));
+  assert.deepEqual(model.tasks(absent, STATUS, NOW).active.map((r) => [r.usual, r.usualMs, r.late]), [["", null, false]]);
+
+  const empty = { ...absent, "doc.state.usual.demo": { rows: [] } };
+  assert.deepEqual(model.tasks(empty, STATUS, NOW).active.map((r) => [r.usual, r.usualMs, r.late]), [["", null, false]]);
+
+  const encoded = {
+    "doc.state.task.my_5frepo_2e1.7": { repo: "my_repo.1", issue: 7, state: coding },
+    "doc.state.usual.my_5frepo_2e1": { rows: [{ state: "CODING", usual_s: 3600, count: 4, recent_s: [3600] }] },
+  };
+  const [row] = model.tasks(encoded, STATUS, NOW).active;
+  assert.deepEqual([row.usual, row.usualMs, row.late], ["1 h", 3_600_000, true]);
+});
+
+test("rules extracts populated schedules in all forms", () => {
+  const oneShot = Math.floor(Date.UTC(2026, 11, 25, 14, 30, 0) / 1000);
+  const all = {
+    "doc.rules.rules": {
+      schedules: {
+        watch: { name: "watch", spec: { schedule: { every: { period: 300, offset: 0 } }, not_after: 300, grace: 0 }, by: "seat-ctl", at: "20261206T120000Z" },
+        shifted: { name: "shifted", spec: { schedule: { every: { period: 3600, offset: 90 } }, not_after: 600, grace: 120 }, by: "owner", at: "20261206T120000Z" },
+        nightly: { name: "nightly", spec: { schedule: { cron: { expr: "0 2 * * *", tz: "UTC" } }, not_after: 3600, grace: 7200 }, by: "owner", at: "20261206T120000Z" },
+        once: { name: "once", spec: { schedule: { at: { at: oneShot } }, not_after: 60, grace: 30 }, by: "owner", at: "20261206T120000Z" },
+        peak: {
+          name: "peak",
+          spec: {
+            schedule: {
+              window: {
+                tz: "UTC",
+                spans: [
+                  { days: 0x1f, start: 60, end: 240 },
+                  { days: 0x60, start: 540, end: 1020 },
+                ],
+                except: ["2026-12-25"],
+              },
+            },
+            not_after: 86400,
+            grace: 300,
+          },
+          by: "owner",
+          at: "20261206T120000Z",
+        },
+        alldays: {
+          spec: {
+            schedule: {
+              window: {
+                tz: "Asia/Dubai",
+                spans: [{ days: 0x7f, start: 0, end: 1440 }],
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  const { schedules } = model.rules(all, NOW);
+  assert.deepEqual(schedules.map((s) => [s.name, s.kind, s.schedule, s.notAfter, s.grace, s.by]), [
+    ["alldays", "window", "window daily 00:00-24:00 (Asia/Dubai)", "", "", ""],
+    ["nightly", "cron", "cron 0 2 * * * UTC", "1h", "2h", "owner"],
+    ["once", "at", "at 2026-12-25T14:30:00Z", "1m", "30s", "owner"],
+    ["peak", "window", "window Mon-Fri 01:00-04:00; Sat-Sun 09:00-17:00 (UTC), except 2026-12-25", "1d", "5m", "owner"],
+    ["shifted", "every", "every 1h +90s", "10m", "2m", "owner"],
+    ["watch", "every", "every 5m", "5m", "0s", "seat-ctl"],
+  ]);
+});
+
+test("rules formats out-of-range one-shot schedules as raw seconds without throwing", () => {
+  const all = {
+    "doc.rules.rules": {
+      schedules: {
+        boundary: { name: "boundary", spec: { schedule: { at: { at: 8640000000000 } }, not_after: 60, grace: 0 }, by: "owner", at: "20261206T120000Z" },
+        far_future: { name: "far_future", spec: { schedule: { at: { at: 8640000000001 } }, not_after: 60, grace: 0 }, by: "owner", at: "20261206T120000Z" },
+        far_past: { name: "far_past", spec: { schedule: { at: { at: -8640000000001 } }, not_after: 60, grace: 0 }, by: "owner", at: "20261206T120000Z" },
+        missing: { name: "missing", spec: { schedule: { at: {} }, not_after: 60, grace: 0 }, by: "owner", at: "20261206T120000Z" },
+      },
+    },
+  };
+  const { schedules } = model.rules(all, NOW);
+  assert.deepEqual(schedules.map((s) => [s.name, s.kind, s.schedule]), [
+    ["boundary", "at", "at +275760-09-13T00:00:00Z"],
+    ["far_future", "at", "at 8640000000001s"],
+    ["far_past", "at", "at -8640000000001s"],
+    ["missing", "at", "at"],
+  ]);
+});
+
+test("rules extracts screen rules across active, shadow, expired and retired states", () => {
+  const base = {
+    kinds: ["ready"],
+    roles: ["implementor"],
+    when: "A Ready arrives.",
+    action: "review",
+    cites: "hgl-ai#1751",
+    expires: "20270630T000000Z",
+  };
+  const all = {
+    "doc.rules.rules": {
+      screen_rules: {
+        r6: { ...base, id: "r6", mode: "act", act_thread: "q-00000006", expires: "20261201T000000Z", retired_at: "20261220T000000Z" },
+        r5: { ...base, id: "r5", mode: "act", act_thread: "q-00000005", retired_at: "20261220T000000Z" },
+        r4: { ...base, id: "r4", mode: "act", act_thread: "q-00000004", expires: "20261223T120000Z" },
+        r3: { ...base, id: "r3", mode: "shadow", shadow_reason: "false positive", checks: "open PR", does: "routes review", escalate: "round 3" },
+        r2: { ...base, id: "r2", action: "answer", reply: "Name the PR." },
+        r1: { ...base, id: "r1", mode: "act", act_thread: "q-48e3329e" },
+      },
+    },
+  };
+  const { screen, counts } = model.rules(all, NOW);
+  assert.deepEqual(counts, { active: 1, shadow: 2, expired: 1, retired: 2 });
+  assert.deepEqual(screen.map((r) => [r.id, r.status, r.says, r.mark, r.mode]), [
+    ["r1", "active", "Active", "good", "act"],
+    ["r2", "shadow", "Shadow", "work", "shadow"],
+    ["r3", "shadow", "Shadow", "work", "shadow"],
+    ["r4", "expired", "Expired", "warn", "act"],
+    ["r5", "retired", "Retired", "", "act"],
+    ["r6", "retired", "Retired", "", "act"],
+  ]);
+  assert.equal(screen[0].actThread, "q-48e3329e");
+  assert.equal(screen[1].reply, "Name the PR.");
+  assert.deepEqual([screen[2].shadowReason, screen[2].checks, screen[2].does, screen[2].escalate], ["false positive", "open PR", "routes review", "round 3"]);
+});
+
+test("rules extracts repository and fleet limits cleanly", () => {
+  const all = {
+    "doc.rules.rules": {
+      repos: ["hgl_spec", "hgl-ai"],
+      queue_priority: ["hgl-ai", "extra-repo"],
+      start_labels: { "hgl-ai": ["unit:console"] },
+      freezes: {
+        hgl_spec: { reason: "release freeze", by: "owner", at: "20261223T100000Z", until: "20261224T000000Z" },
+        alpha: { reason: "old freeze", by: "owner", at: "20261220T100000Z", until: "20261222T000000Z" },
+      },
+      tasks_in_hand: 6,
+      fleet: {
+        open_prs: { "hgl-ai": 4, hgl_spec: 0, alpha: 2 },
+        nightly_repos: ["hgl-ai"],
+        feature_intake: false,
+        idle_intake_minutes: 30,
+        priority_idle_minutes: 15,
+        status_post_every: "3h",
+        builder_drains: { "build-1": "disk maintenance" },
+      },
+      triage: { repos: ["hgl-ai"], new_issues: 10, schedule: "watch" },
+      stall_limits: { turn_timeout: "2h", min_free_gb: 200, not_run_tries: 3, custom_limit: "45m" },
+    },
+  };
+  const { repos, limits } = model.rules(all, NOW);
+  assert.deepEqual(repos.map((r) => [r.name, r.priority, r.openPrs, r.nightly, r.triage, r.startLabels, r.freeze?.active ?? null]), [
+    ["hgl_spec", null, 0, false, false, [], true],
+    ["hgl-ai", 1, 4, true, true, ["unit:console"], null],
+    ["alpha", null, 2, false, false, [], false],
+    ["extra-repo", 2, null, false, false, [], null],
+  ]);
+  assert.deepEqual(limits.map((l) => [l.key, l.name, l.value]), [
+    ["tasks_in_hand", "Tasks in hand", "6"],
+    ["fleet.feature_intake", "Feature intake", "off"],
+    ["fleet.idle_intake_minutes", "Idle intake", "30 min"],
+    ["fleet.priority_idle_minutes", "Priority idle intake", "15 min"],
+    ["fleet.status_post_every", "Status post every", "3h"],
+    ["triage.new_issues", "Triage after new issues", "10"],
+    ["triage.schedule", "Triage schedule", "watch"],
+    ["fleet.builder_drains.build-1", "Builder drain: build-1", "disk maintenance"],
+    ["stall_limits.custom_limit", "custom_limit", "45m"],
+    ["stall_limits.min_free_gb", "Minimum free disk", "200 GB"],
+    ["stall_limits.not_run_tries", "Not-run retries", "3"],
+    ["stall_limits.turn_timeout", "Turn timeout", "2h"],
+  ]);
+});
+
+test("rules joins a masked repository across lists and maps into one row", () => {
+  const maskedRepo = "[redacted]#abcdef012345";
+  const otherMasked = "[redacted]#fedcba987654";
+  const queued = (repo, issue) => ({
+    repo,
+    issue,
+    state: { name: "QUEUED", since: "20261223T100000Z" },
+    queue: { priority: false, created_at: "2026-12-23T10:00:00Z" },
+  });
+  const all = {
+    "doc.state.task.masked.1": queued(maskedRepo, 1),
+    "doc.state.task.demo.2": queued("demo", 2),
+    "doc.state.task.other.3": queued(otherMasked, 3),
+    "doc.rules.rules": {
+      repos: ["demo", maskedRepo],
+      queue_priority: [maskedRepo, "demo"],
+      start_labels: { [maskedRepo]: ["unit:rules"] },
+      freezes: {
+        [maskedRepo]: { reason: "hold", by: "owner", at: "20261223T100000Z" },
+      },
+      fleet: {
+        open_prs: { demo: 4, [maskedRepo]: 2 },
+        nightly_repos: [maskedRepo],
+      },
+      triage: { repos: [maskedRepo] },
+    },
+  };
+  const { repos } = model.rules(all, NOW);
+  assert.deepEqual(
+    repos.map((r) => [r.name, r.priority, r.openPrs, r.nightly, r.triage, r.startLabels, r.freeze?.reason ?? null]),
+    [
+      ["demo", 2, 4, false, false, [], null],
+      [maskedRepo, 1, 2, true, true, ["unit:rules"], "hold"],
+    ],
+  );
+  const { queue } = model.tasks(all, STATUS, NOW);
+  assert.deepEqual(queue.map((r) => r.name), [`${maskedRepo}#1`, "demo#2", `${otherMasked}#3`]);
+});
+
+test("rules handles missing, empty and partial sections without errors", () => {
+  const empty = { schedules: [], screen: [], repos: [], limits: [], counts: { active: 0, shadow: 0, expired: 0, retired: 0 } };
+  assert.deepEqual(model.rules({}, NOW), empty);
+  assert.deepEqual(model.rules({ "doc.rules.rules": {} }, NOW), empty);
+  assert.deepEqual(model.rules({ "doc.rules.rules": { schedules: {}, screen_rules: {}, repos: [], fleet: {}, stall_limits: {}, triage: {} } }, NOW), empty);
+  const partial = model.rules({
+    "doc.rules.rules": {
+      schedules: { bare: {} },
+      screen_rules: { s1: {} },
+    },
+  }, NOW);
+  assert.deepEqual(partial.schedules, [{ name: "bare", kind: "", schedule: "", notAfter: "", grace: "", by: "", at: null }]);
+  assert.deepEqual(partial.screen[0], {
+    id: "s1", mode: "shadow", status: "shadow", says: "Shadow", mark: "work",
+    kinds: [], roles: [], when: "", action: "", does: "", checks: "", reply: "", escalate: "", cites: "",
+    expires: null, retiredAt: null, actThread: null, shadowReason: "",
+  });
+});
+
+test("rules redacts secrets and home paths while preserving ordinary prose", () => {
+  const linuxHome = ["", "ho" + "me", "alice", ".ssh", "id_rsa"].join("/");
+  const macHome = ["", "Us" + "ers", "bob", "secrets.txt"].join("/");
+  const winHome = ["C:", "Us" + "ers", "carol", "token.json"].join("\\");
+  const all = {
+    "doc.rules.rules": {
+      schedules: {
+        watch: { name: "watch", spec: { schedule: { every: { period: 300, offset: 0 } }, not_after: 300, grace: 300 }, by: "token=hunter22", at: "20261206T120000Z" },
+      },
+      screen_rules: {
+        r1: {
+          id: "r1",
+          kinds: ["note"],
+          roles: ["implementor"],
+          when: `Uses ghp_abcdefghijklmnop at ${linuxHome}`,
+          action: "answer",
+          reply: "Authorization: Bearer secret123456",
+          shadow_reason: `Check ${macHome} and nats://admin:pass@hub.example`,
+          cites: "hgl-ai#1",
+          expires: "20270630T000000Z",
+        },
+      },
+      freezes: {
+        demo: { reason: `Key at ${winHome} with sk-ant-1234567890abcdef`, by: "owner", at: "20261223T100000Z" },
+      },
+      fleet: {
+        builder_drains: {
+          "build-1": "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----",
+        },
+      },
+    },
+  };
+  const out = model.rules(all, NOW);
+  assert.equal(out.schedules[0].by, "[redacted]");
+  assert.equal(out.screen[0].when, "Uses [redacted] at [redacted]");
+  assert.equal(out.screen[0].reply, "[redacted]");
+  assert.equal(out.screen[0].shadowReason, "Check [redacted] and [redacted]hub.example");
+  assert.equal(out.repos[0].freeze.reason, "Key at [redacted] with [redacted]");
+  assert.equal(out.limits[0].value, "[redacted]");
+  const prose = "Basic checks pass with random_seed=42 and ghs_foo.";
+  assert.equal(model.redact(prose), prose);
+});
+
 test("a task and its workers have their formatted cost and token totals where recorded", () => {
   assert.deepEqual(
     [model.figure(undefined), model.figure(null), model.figure({})],
@@ -1232,4 +1737,11 @@ test("landed rows carry their formatted cost or token totals where recorded", ()
     if (zone === undefined) delete process.env.TZ;
     else process.env.TZ = zone;
   }
+});
+
+test("machines show both queues during a slot decrease, even without load", () => {
+  const row = {host:"a", used:3, waiting:1, in_force:{figures:{slots:2, step_jobs:8}}};
+  const [m] = model.machines({"doc.builder.resources.a":row, "doc.tester.resources.a":row}, NOW);
+  assert.deepEqual(m.resources, ["builder","tester"].map(unit => ({unit, slots:2, used:3, waiting:1, jobs:8})));
+  assert.equal(m.loads, "");
 });

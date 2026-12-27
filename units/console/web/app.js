@@ -158,13 +158,15 @@ const asksFor = (row) => [
 ];
 
 const taskRow = (row) =>
-  h("li", { class: row.person ? "person" : null, "data-row": row.key },
+  h("li", { class: [row.person && "person", row.late && "overdue"].filter(Boolean).join(" ") || null, "data-row": row.key },
     h("div", null, h("a", { href: `#task/${row.key}` }, prose(row.title)), " ", h("small", null, row.area || row.repo)),
     h("div", null, way(row),
       figure("b", row.person ? "● " : "", row.step, row.says),
       asksFor(row),
       row.detail ? h("small", { title: row.detail }, row.detail) : null),
-    h("span", { title: clock(row.since) }, model.ago(row.since, now(), LEAST)));
+    h("span", { title: clock(row.since) },
+      row.late ? "▲ " : "", model.ago(row.since, now(), LEAST),
+      row.usual ? h("small", null, row.late ? `late, usually ${row.usual}` : `usually ${row.usual}`) : null));
 
 const activeList = (rows, kind) =>
   rows.length
@@ -198,10 +200,11 @@ function landedSays(day, most = 5) {
 }
 
 /** The status, from the documents alone: what moves, what waits, what is next, and you. */
-function statusView({ active, queue }, day, open, proposed) {
+function statusView(tasks, day, open, proposed) {
+  const { active, queue } = tasks;
   const calls = model.forPerson(state.docs, active, open, proposed);
   const { signIns, tasks: persons } = calls;
-  const waiting = active.filter((r) => !r.person && r.waits);
+  const { total, reasons } = model.statusWaits(tasks);
   const working = active.filter((r) => !r.person && !r.waits).length;
   const runs = model.runs(state.docs, state.status).filter((r) => r.live).length;
   const silent = model.services(state.docs, now()).filter((s) => s.silent);
@@ -211,7 +214,7 @@ function statusView({ active, queue }, day, open, proposed) {
       model.calls(calls)),
     h("dl", null,
       fact("Moving", `${some(working, "task")} in work, ${some(runs, "build or test run", "builds and test runs")} going. `, day ? landedSays(day) : "Nothing has landed lately."),
-      waiting.length ? fact("Waiting", `${some(waiting.length, "task")}: ${list(model.waits(waiting).map(([what, n]) => `${n} ${what}`))}.`) : null,
+      total ? fact("Waiting", `${some(total, "task")}: ${list(reasons.map(([what, n]) => `${n} ${what}`))}.`) : null,
       fact("Next", queue.length ? [links(queue.slice(0, 1)), queue.length > 1 ? `Then ${queue.length - 1} more in the queue.` : ""] : "The queue is empty."),
       open.length ? fact("You", `${some(open.length, "question")}. `,
         open.some((q) => q.holds) ? `${some(open.filter((q) => q.holds).length, "of them holds", "of them hold")} up a task. ` : "",
@@ -420,12 +423,12 @@ async function changeWay(id, shown, line, key = draftOf(id)) {
   }
 }
 
-/** Send what is written, or say why not. `shown`: the line as its card has it; null for none. */
-function sendWay(id, shown) {
+/** Send what is written, or say why not, against the line that stands in the rules now. */
+function sendWay(id) {
   const key = draftOf(id);
   const now = state.docs[RULES]?.ways ?? {};
-  // A line that is added has no card yet. A try whose reply was lost can have made it.
-  const stands = id ? shown : now[drafts[key].id] ?? null;
+  // A line's card can be held while the reader writes, and a new line has no card yet.
+  const stands = now[id || drafts[key].id] ?? null;
   const { line, taken, keep, why } = model.sending(drafts[key], stands, Object.keys(now).length >= model.MOST_WAYS);
   if (line) return changeWay(id || drafts[key].id, stands, line, key);
   if (taken) drafted(key);
@@ -442,7 +445,7 @@ function wayTap(button) {
   const shown = JSON.parse(card.dataset.shown);
   const key = draftOf(id);
   if (tries.get(key)?.busy) return;
-  if (what === "send") return sendWay(id, shown);
+  if (what === "send") return sendWay(id);
   if (what === "out") return changeWay(id, shown, null);
   if (what === "back") return changeWay(id, shown, JSON.parse(line));
   tries.delete(key);
@@ -486,26 +489,31 @@ const wayFacts = ({ roles, thread, at }) => h("p", { class: "quiet" }, `For ${li
 /** A line, on its own card and on the card of a proposal to change it. */
 const lineView = ({ text, ...facts }) => [h("h3", null, prose(text)), wayFacts(facts)];
 
-/** The earlier versions of a line. Each can be put back with a tap, unless `off`. */
-const versions = (id, all, busy, off = false) => h("ol", { class: "versions" }, all.map((v, i) =>
+const MASKED_WAY = "This line's id is masked on this page, so it cannot be changed here. Give any change to the operator.";
+
+/** The earlier versions of a line. Each can be put back with a tap, unless `off` or `masked`. */
+const versions = (id, all, busy, off = false, masked = false) => h("ol", { class: "versions" }, all.map((v, i) =>
   h("li", null, h("b", null, prose(v.text)), wayFacts(v), v.from === null ? null : h("small", null, `Held from ${clock(v.from)}`),
-    signedIn() && !v.same ? h("div", { class: "answer" }, wayButton(id, "back", "Put it back", { busy, off, line: v.line, of: i })) : null)));
+    signedIn() && !v.same && !masked ? h("div", { class: "answer" }, wayButton(id, "back", "Put it back", { busy, off, line: v.line, of: i })) : null)));
 
 const shownAs = (id, line) => ({ "data-id": id, "data-shown": JSON.stringify(line) });
 
-function wayCard({ id, line, earlier, ...says }) {
+function wayCard({ id, masked, line, earlier, ...says }) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, line) },
     lineView(says),
-    wayEnd(id, wayButton(id, "edit", "Correct it", { busy }), " ", wayButton(id, "out", "Take it out", { busy })),
-    earlier.length ? fold(`way ${id}`, some(earlier.length, "earlier version"), versions(id, earlier, busy)) : null);
+    masked
+      ? (signedIn() ? h("p", { class: "quiet" }, MASKED_WAY) : null)
+      : wayEnd(id, wayButton(id, "edit", "Correct it", { busy }), " ", wayButton(id, "out", "Take it out", { busy })),
+    earlier.length ? fold(`way ${id}`, some(earlier.length, "earlier version"), versions(id, earlier, busy, false, masked)) : null);
 }
 
-function goneCard({ id, out, earlier }, full) {
+function goneCard({ id, masked, out, earlier }, full) {
   const { busy } = tries.get(draftOf(id)) ?? {};
   return h("li", { class: "card ask", "data-row": id, ...shownAs(id, null) },
     h("p", null, h("small", null, out === null ? "Taken out" : `Taken out ${clock(out)}`)),
-    versions(id, earlier, busy, full), wayEnd(id));
+    earlier.length ? versions(id, earlier, busy, full, masked) : null,
+    masked ? (signedIn() ? h("p", { class: "quiet" }, MASKED_WAY) : null) : wayEnd(id));
 }
 
 function waysView() {
@@ -513,18 +521,22 @@ function waysView() {
   const { status, past } = state;
   const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
   if (wrong) return [h("section", { class: "cards" }, h("h2", null, "How you work"), h("p", { class: "empty card" }, `The lines cannot be shown: ${wrong}`))];
-  const { lines, gone, full } = model.ways(state.docs, past?.lines);
+  const keep = [...(signedIn() ? Object.keys(drafts) : []), ...tries.keys()]
+    .filter((k) => k.startsWith("way-") && k.length > 4).map((k) => k.slice(4));
+  const { lines, gone, full } = model.ways(state.docs, past?.lines, keep);
   const cap = full ? `All ${model.MOST_WAYS} lines are in use. Take one out before you add another or put one back.` : `${lines.length} of at most ${model.MOST_WAYS} lines are in use.`;
+  // A line moves between the two lists with its form, so neither changes while a row is held.
   return [
-    h("section", { class: "cards", "data-part": "lines" }, h("h2", null, "How you work ", h("small", null, String(lines.length))),
-      h("p", { class: "quiet" }, "Each line goes whole into every turn of the roles that it is for. A change is one tap. It holds from each role's next turn, and you can take it back here."),
-      signedIn() ? null : h("p", { class: "quiet" }, canSignIn() ? [h("a", { href: "signin" }, "Sign in"), " to change a line."] : "This page cannot take a change: no sign-in is set up."),
-      lines.length ? h("ul", { class: "ways" }, lines.map(wayCard)) : h("p", { class: "empty card" }, "There is no line yet.")),
-    h("section", { class: "cards", "data-part": "new", ...shownAs("", null) }, h("h2", null, "Add a line"), h("p", { class: full ? null : "quiet" }, full ? "▲ " : "", cap),
-      wayEnd("", wayButton("", "new", "Add a line", { off: full, main: true }))),
-    gone.length ? h("section", { class: "cards", "data-part": "gone" }, h("h2", null, "Taken out ", h("small", null, String(gone.length))),
-      h("ul", { class: "ways" }, gone.map((g) => goneCard(g, full)))) : null,
-    past?.why ? h("p", { class: "empty card" }, `The earlier versions cannot be read: ${past.why}`) : past?.lines ? null : h("p", { class: "quiet" }, "Reading the earlier versions…"),
+    h("div", { "data-still": "" },
+      h("section", { class: "cards", "data-part": "lines" }, h("h2", null, "How you work ", h("small", null, String(lines.length))),
+        h("p", { class: "quiet" }, "Each line goes whole into every turn of the roles that it is for. A change is one tap. It holds from each role's next turn, and you can take it back here."),
+        signedIn() ? null : h("p", { class: "quiet" }, canSignIn() ? [h("a", { href: "signin" }, "Sign in"), " to change a line."] : "This page cannot take a change: no sign-in is set up."),
+        lines.length ? h("ul", { class: "ways" }, lines.map(wayCard)) : h("p", { class: "empty card" }, "There is no line yet.")),
+      h("section", { class: "cards", "data-part": "new", ...shownAs("", null) }, h("h2", null, "Add a line"), h("p", { class: full ? null : "quiet" }, full ? "▲ " : "", cap),
+        wayEnd("", wayButton("", "new", "Add a line", { off: full, main: true }))),
+      gone.length ? h("section", { class: "cards", "data-part": "gone" }, h("h2", null, "Taken out ", h("small", null, String(gone.length))),
+        h("ul", { class: "ways" }, gone.map((g) => goneCard(g, full)))) : null,
+      past?.why ? h("p", { class: "empty card" }, `The earlier versions cannot be read: ${past.why}`) : past?.lines ? null : h("p", { class: "quiet" }, "Reading the earlier versions…")),
   ];
 }
 
@@ -595,9 +607,9 @@ function countsPart() {
         days.length > DAYS ? fold("deputy counts", some(days.length - DAYS, "older day"), countTable(days.slice(DAYS))) : null]);
 }
 
-/** It has no button. To let an act through at once is a change of `powers`, and the plain act of
- *  `req.owner.answer.v2` has no field for the value that the page showed, so unit owner refuses it
- *  for a rule. A card of the deputy's does the same, with the touch of the passkey (tap.js). */
+/** It has no button yet. Unit owner takes a plain `act` for a `rule` (reading what the page showed
+ *  from `if_revision`, with `touched_at` for `powers`), but this page stays read-only: a card of
+ *  the deputy's changes `powers`, with the touch of the passkey (tap.js). */
 function deputyView() {
   const { status } = state;
   const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
@@ -619,6 +631,90 @@ function deputyView() {
         h("ul", { class: "card list wakes" }, wakes.map((w) =>
           h("li", { "data-row": w.key }, h("code", null, w.event), w.when ? ` where ${w.when}` : "", h("small", null, w.does))))]),
     countsPart(),
+  ];
+}
+
+// ---- Rules
+
+const stampText = (stamp) => (stamp ? clock(stamp) || stamp : "—");
+
+const scheduleRow = (s) =>
+  h("tr", { "data-row": s.name },
+    cell("", null, h("code", null, s.name)),
+    cell("spec", null, s.schedule ? h("code", null, s.schedule) : h("span", { class: "quiet" }, "not stated")),
+    cell("fresh for", { class: "nowrap" }, s.notAfter || "—"),
+    cell("grace", { class: "nowrap" }, s.grace || "—"),
+    cell("set by", null, s.by || "—", s.at ? h("small", { title: stampText(s.at) }, stampText(s.at)) : null));
+
+const screenRow = (r) => {
+  const thread = r.actThread && /^[qc]-[0-9a-f]{8}$/.test(r.actThread)
+    ? h("small", null, "Thread ", threadLink(r.actThread, null, r.actThread))
+    : r.actThread ? h("small", null, `Thread ${r.actThread}`) : null;
+  return h("tr", { "data-row": r.id },
+    cell("", null, h("code", null, r.id), r.cites ? h("small", null, `Cites ${r.cites}`) : null),
+    cell("state", null, badge(r.mark, r.says), thread,
+      r.shadowReason ? h("small", null, r.shadowReason) : null,
+      r.retiredAt ? h("small", { title: stampText(r.retiredAt) }, `Retired ${stampText(r.retiredAt)}`) : null),
+    cell("applies to", null, r.kinds.join(", ") || "—", r.roles.length ? h("small", null, `from ${r.roles.join(", ")}`) : null),
+    cell("when and does", null,
+      r.when ? h("div", null, prose(r.when)) : null,
+      r.action ? h("small", null, h("b", null, r.action), r.does ? `: ${r.does}` : "") : null,
+      r.reply ? h("small", null, `Reply: ${r.reply}`) : null,
+      r.checks ? h("small", null, `Checks: ${r.checks}`) : null,
+      r.escalate ? h("small", null, `Escalate: ${r.escalate}`) : null),
+    cell("expires", { class: "nowrap", title: r.expires ? stampText(r.expires) : null }, stampText(r.expires)));
+};
+
+const repoRow = (r) => {
+  const flags = [r.nightly && "nightly", r.triage && "triage"].filter(Boolean).join(", ");
+  return h("tr", { "data-row": r.name },
+    cell("", null, h("code", null, r.name)),
+    cell("queue priority", { class: "nowrap" }, r.priority !== null ? `#${r.priority}` : "—"),
+    cell("open PR cap", { class: "nowrap" }, r.openPrs !== null ? String(r.openPrs) : "—"),
+    cell("flags", null, flags || "—"),
+    cell("start labels", null, r.startLabels.length ? r.startLabels.map((l, i) => [i ? ", " : "", h("code", null, l)]) : "—"),
+    cell("freeze", null, r.freeze ? [
+      badge(r.freeze.active ? "warn" : "", r.freeze.active ? "Frozen" : "Freeze ended"),
+      r.freeze.reason ? h("small", null, r.freeze.reason) : null,
+      r.freeze.until ? h("small", { title: stampText(r.freeze.until) }, `until ${stampText(r.freeze.until)}`) : null,
+      r.freeze.by ? h("small", null, `by ${r.freeze.by}`) : null,
+    ] : "—"));
+};
+
+const limitRow = (l) =>
+  h("tr", { "data-row": l.key },
+    cell("", null, l.name),
+    cell("value", { class: "nowrap" }, h("code", null, l.value)),
+    cell("key", null, h("code", { class: "quiet" }, l.key)));
+
+function rulesView() {
+  const { status } = state;
+  const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
+  const unread = () => h("p", { class: "empty card" }, `The rules cannot be shown: ${wrong}`);
+  const { schedules, screen, repos, limits, counts } = model.rules(state.docs, now());
+  const screenSummary = [
+    counts.active && `${counts.active} active`,
+    counts.shadow && `${counts.shadow} shadow`,
+    counts.expired && `${counts.expired} expired`,
+    counts.retired && `${counts.retired} retired`,
+  ].filter(Boolean).join(", ");
+  return [
+    h("section", { "data-part": "schedules" }, h("h2", null, "Schedules ", h("small", null, schedules.length ? String(schedules.length) : "")),
+      wrong ? unread() : schedules.length
+        ? table(["Schedule", "Spec", "Fresh for", "Grace", "Set by"], schedules.map(scheduleRow), "schedules")
+        : h("p", { class: "empty card" }, "No schedule is configured.")),
+    h("section", { "data-part": "screen" }, h("h2", null, "Screen rules ", h("small", null, screenSummary)),
+      wrong ? unread() : screen.length
+        ? table(["Rule", "State", "Applies to", "When and does", "Expires"], screen.map(screenRow), "screen-rules")
+        : h("p", { class: "empty card" }, "No screen rule is configured.")),
+    h("section", { "data-part": "repos" }, h("h2", null, "Repository limits ", h("small", null, repos.length ? String(repos.length) : "")),
+      wrong ? unread() : repos.length
+        ? table(["Repository", "Queue priority", "Open PR cap", "Flags", "Start labels", "Freeze"], repos.map(repoRow), "repos")
+        : h("p", { class: "empty card" }, "No repository limit is configured.")),
+    h("section", { "data-part": "limits" }, h("h2", null, "Fleet limits ", h("small", null, limits.length ? String(limits.length) : "")),
+      wrong ? unread() : limits.length
+        ? table(["Limit", "Value", "Key"], limits.map(limitRow), "limits")
+        : h("p", { class: "empty card" }, "No fleet limit is configured.")),
   ];
 }
 
@@ -687,15 +783,19 @@ function read({ x, y } = { x: -1, y: -1 }) {
   on.parentElement.querySelector("[data-says]").textContent = at(model.nearest(found.points, (x - left) / width));
 }
 
-const silence = (m) => h("small", { class: "warn" }, `▲ Silent since ${clock(m.at)}`);
+const silence = (m) => h("small", { class: "warn" }, m.at ? `▲ Silent since ${clock(m.at)}` : "No load reading");
 
 /** Below the figure of the hub's store: its level, and its time where it is old. */
 const storeSays = (s) => [h("small", { class: s.mark || null }, s.level), s.old ? h("small", { class: "warn" }, `▲ Old, read ${clock(s.old)}`) : null];
+
+const slots = (m) => m.resources.map((r) =>
+  h("div", null, `${r.unit} ${r.used ?? "–"}/${r.slots ?? "–"} slots in use · ${r.waiting ?? "–"} waiting · ${r.jobs ?? "–"} CPUs/step`));
 
 const machine = (m) => {
   const used = (name, x) => x ? h("div", null, h("div", { class: "ends" }, h("small", null, name, x.says ? ` ${x.says}` : ""), figure("span", share(x.share))), bar(x.share, null, false)) : null;
   const figures = [used("CPU", m.cpu), used("Memory", m.memory), ...m.disks.map((d) => used(d.name, d.used))].filter(Boolean);
   return h("li", { class: "card", "data-row": m.host }, h("b", null, m.host),
+    slots(m), m.loads ? h("small", null, "Load (1, 5, 15 min) ", m.loads) : null,
     m.silent ? silence(m) : figures.length || m.store ? figures : h("small", null, "It states no figure."),
     m.store ? [h("div", { class: "ends" }, h("small", null, `Hub's store ${m.store.says}`), figure("span", share(m.store.share))),
       bar(m.store.share, null, m.store.mark === "bad"), storeSays(m.store)] : null);
@@ -719,8 +819,9 @@ const machineRow = (m, stores) => {
     each("disk", (d) => d.used ? [says(d.used), m.named ? bar(d.used.share, null, false) : null] : quiet()),
     each("disk busy", (d) => [d.busy === null ? "" : share(d.busy), d.rate ? h("small", null, d.rate) : null]),
     stores ? cell("hub's store", null, m.store ? [share(m.store.share), h("small", null, m.store.says), storeSays(m.store)] : "") : null,
+    cell("slots", null, slots(m)),
     cell("load of 1, 5, 15 min", null, m.loads),
-    cell("read", { class: "nowrap" }, clock(m.at)));
+    cell("read", { class: "nowrap" }, m.at ? clock(m.at) : "–"));
 };
 
 function loadView() {
@@ -728,7 +829,7 @@ function loadView() {
   // Only the hub's machine has it: no column where none states it.
   const stores = all.some((m) => m.store);
   return h("section", null, h("h2", null, "Machines"),
-    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", ...(stores ? ["Hub's store"] : []), "Load of 1, 5, 15 min", "Read"], all.map((m) => machineRow(m, stores)), "machines")
+    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", ...(stores ? ["Hub's store"] : []), "Slots", "Load of 1, 5, 15 min", "Read"], all.map((m) => machineRow(m, stores)), "machines")
       : h("p", { class: "empty card" }, "No machine has stated its load."),
     all.filter((m) => m.past.length).map((m) => h("div", { class: "pasts", "data-part": m.host }, h("h3", null, m.host, " ", h("small", null, "each line from 0 to 100%")),
       h("div", { class: "strip" }, m.past.map((x) => line(m.host, x))))));
@@ -820,20 +921,19 @@ function landedView() {
 
 /** The timeline is read again when the task's document changes: state writes both. */
 async function readTimeline(key) {
-  const place = model.folded(state.docs, key);
-  const held = state.timeline;
-  if (held?.key === key && held.place === place && !(held.why && Date.now() > held.again)) return;
-  const before = state.timeline?.key === key ? state.timeline : { told: null };
-  state.timeline = { ...before, key, place };
-  const wanted = state.timeline;
+  const held = model.taskTimeline(state.docs, key, state.timeline);
+  if (held && !(held.why && Date.now() > held.again)) return;
+  const wanted = { key, place: model.folded(state.docs, key) };
+  state.timeline = wanted;
   try {
     const answer = await fetch(`api/timeline/${encodeURIComponent(key)}`);
     const body = await answer.json();
     if (!answer.ok) throw new Error(body.why);
-    Object.assign(wanted, { told: body, why: null });
+    wanted.told = body;
   } catch (e) {
-    Object.assign(wanted, { why: String(e.message ?? e), again: Date.now() + 5_000 });
+    wanted.why = String(e.message ?? e);
   }
+  wanted.again = Date.now() + 5_000;
   draw();
 }
 
@@ -864,8 +964,8 @@ const eventsTable = (rows) =>
       cell("", { class: "step" }, r.change ? r.change.to : ""),
       cell("from", { class: "quiet" }, r.sender))));
 
-function storyView(key, { rows, reviews, no_reviews: without }, blocked) {
-  const { rounds, spent } = model.story(rows, reviews, now(), blocked);
+function storyView(key, { rows, reviews, no_reviews: without }, row) {
+  const { rounds, spent } = model.story(rows, reviews, now(), row);
   const most = Math.max(1, ...spent.map((s) => s.ms));
   return [
     without ? h("p", { class: "empty card" }, `What the reviews found cannot be shown: ${without}`) : null,
@@ -882,8 +982,8 @@ function storyView(key, { rows, reviews, no_reviews: without }, blocked) {
 }
 
 function taskView(key) {
-  const row = model.task(state.docs, key, state.status);
-  const { told, why } = state.timeline?.key === key ? state.timeline : {};
+  const row = model.task(state.docs, key, state.status, [], now());
+  const { told, why } = model.taskTimeline(state.docs, key, state.timeline) ?? {};
   const fact = (name, ...value) => h("div", null, h("dt", null, name), h("dd", null, ...value));
   return [
     back(),
@@ -891,14 +991,15 @@ function taskView(key) {
       h("h2", { class: "title" }, a(row.issue, prose(row.title)), " ", h("small", null, row.title === row.name ? "" : row.name)),
       h("dl", { class: "facts" },
         fact("Step", way(row), h("b", null, row.step), asksFor(row), row.detail ? h("small", null, row.detail) : null),
-        fact("Since", clock(row.since)),
+        row.since ? fact("Since", clock(row.since),
+          row.usual ? h("small", { class: row.late ? "warn" : null }, row.late ? `▲ late, usually ${row.usual}` : `usually ${row.usual}`) : null) : null,
         row.workers.length ? fact("Who", workers(row)) : null,
         row.cost ? fact("Cost", row.cost.says, row.cost.money && row.cost.tokens ? h("small", null, row.cost.tokens) : null) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
     ] : h("h2", null, key),
     why ? h("p", { class: "empty card" }, `The timeline cannot be shown: ${why}`) : null,
-    told ? storyView(key, told, row?.blocked) : null,
+    told ? storyView(key, told, row) : null,
     !told && !why ? h("p", { class: "quiet" }, "Reading the timeline…") : null,
   ];
 }
@@ -1417,7 +1518,7 @@ function threadView({ thread: id, message: goal }) {
 
 const VIEWS = {
   "#threads": threadsView,
-  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#ways": waysView, "#deputy": deputyView,
+  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView, "#rules": rulesView, "#ways": waysView, "#deputy": deputyView,
 };
 
 /** The view that the address names. */
@@ -1479,7 +1580,7 @@ function draw(own = false, ms = glide()) {
   const warned = above.textContent === wrong.join("");
   const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
   const page = threads.addressed(location.hash) ? "#threads"
-    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
+    : ["#questions", "#threads", "#landed", "#health", "#accounts", "#rules", "#ways", "#deputy"].includes(location.hash) ? location.hash : "#";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");

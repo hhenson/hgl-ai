@@ -16,6 +16,8 @@
       "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
       "description": "The builder's host, as in the key."
     },
+    "used": {"type": "integer", "minimum": 0},
+    "waiting": {"type": "integer", "minimum": 0},
     "owner": {
       "type": "integer",
       "description": "The epoch of the builder's start that wrote it. A former start writes it no more."
@@ -38,7 +40,7 @@
           "properties": {
             "figures": {
               "type": "object",
-              "description": "Each figure by its name, with its value in force, from the host's own file, the rules or the default. On a lane without a step pool only `step_artifacts_mib`."
+              "description": "Each figure by its name, with its value in force, from the host's own file, the rules or the default. A lane without a step pool reports its artifact limit and job settings."
             },
             "pool_bytes": {
               "type": [

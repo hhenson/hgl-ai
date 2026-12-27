@@ -1083,9 +1083,19 @@
             "maximum": 65536
           }
         },
+        "step_idle_min_percent": {
+          "type": "object",
+          "description": "Percentage that must be free for an exclusive whole-pool job estimate.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 100}
+        },
+        "step_idle_wait_seconds": {
+          "type": "object",
+          "description": "Seconds a fixed request can wait solely for available memory while the builder pool is idle.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+        },
         "step_backfill_seconds": {
           "type": "object",
-          "description": "How long smaller requests may pass a waiting one. 0: always.",
+          "description": "Backfill window for legacy requests. Fixed job requests always wait in arrival order.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1094,7 +1104,7 @@
         },
         "step_small_mib": {
           "type": "object",
-          "description": "A step that asks at most this many MiB may pass a waiting request after that too, while it does not fit.",
+          "description": "Size limit in MiB for passing a protected legacy request.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1103,7 +1113,7 @@
         },
         "step_small_total_mib": {
           "type": "object",
-          "description": "What the steps that passed one this way hold together, in MiB. 0: none passes.",
+          "description": "Combined limit in MiB for passing protected legacy requests. Zero disables this.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1173,9 +1183,36 @@
             "maximum": 1000
           }
         },
+        "slots": {
+          "type": "object",
+          "description": "Live run limit by host. Falls back to concurrency. Running work finishes after a decrease.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+        },
+        "test_slots": {
+          "type": "object",
+          "description": "Concurrent iterate builds within the host's slots, by host then repository. Set builder.test_slots.HOST.REPO. Missing or zero holds new starts. Running builds finish.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+          }
+        },
+        "step_jobs": {
+          "type": "object",
+          "description": "Default CPU ceiling per step by host. Defaults to 8 and is clamped to the execution host.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
+        },
+        "jobs_by_step": {
+          "type": "object",
+          "description": "CPU ceilings by host, then step name. Overrides the recipe.",
+          "additionalProperties": {
+            "type": "object",
+            "description": "Keys must be valid step names matching ^[a-z0-9][a-z0-9_.-]{0,39}$.",
+            "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
+          }
+        },
         "step_min_jobs": {
           "type": "object",
-          "description": "The least jobs of a step whose recipe sets no min_jobs. Where the recipe has `memory_per_job_mib`, free memory can still give fewer, at least one.",
+          "description": "Retired host setting accepted for older documents. Ignored by fixed-job readers. Use step_jobs or jobs_by_step.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1184,7 +1221,7 @@
         },
         "step_sdk_jobs": {
           "type": "object",
-          "description": "The most jobs of an SDK installation. 0: no limit.",
+          "description": "Retired. Accepted for older documents.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1202,7 +1239,7 @@
         },
         "step_cpu_sample_ms": {
           "type": "object",
-          "description": "The shortest interval of the average reading of idle cores, in milliseconds. Never off.",
+          "description": "Retired. Accepted for older documents.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 100,
@@ -1211,7 +1248,7 @@
         },
         "step_cpu_burst_ms": {
           "type": "object",
-          "description": "The same for the recent reading, which dispatches this close together share. Never off.",
+          "description": "Retired. Accepted for older documents.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 10,
@@ -1256,7 +1293,7 @@
         },
         "step_wait_report_cores": {
           "type": "object",
-          "description": "Added (hgl-ai#3249): the same for the idle cores. Default 16. 0: each figure that moved counts; a look at which none moved still writes nothing.",
+          "description": "Retired. Accepted for older documents.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1289,16 +1326,35 @@
         },
         "step_backfill_seconds": {
           "type": "object",
-          "description": "How long smaller requests may pass a waiting one. 0: always.",
+          "description": "Backfill window for legacy requests. Fixed job requests always wait in arrival order.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
             "maximum": 4294967295
           }
         },
+        "slots": {
+          "type": "object",
+          "description": "Live run limit by host. Falls back to concurrency. Running work finishes after a decrease.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+        },
+        "step_jobs": {
+          "type": "object",
+          "description": "Default CPU ceiling per step by host. Defaults to 8 and is clamped to the execution host.",
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
+        },
+        "jobs_by_step": {
+          "type": "object",
+          "description": "CPU ceilings by host, then step name. Overrides the recipe.",
+          "additionalProperties": {
+            "type": "object",
+            "description": "Keys must be valid step names matching ^[a-z0-9][a-z0-9_.-]{0,39}$.",
+            "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 1024}
+          }
+        },
         "step_min_jobs": {
           "type": "object",
-          "description": "The least jobs of a step whose recipe sets no min_jobs.",
+          "description": "Retired host setting accepted for older documents. Ignored by fixed-job readers. Use step_jobs or jobs_by_step.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -2544,9 +2600,17 @@
       "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
       "description": "Added (rules and state cards): how long a task's timeline (doc.state.timeline) is kept after the task is over, in v2's parse_duration form; then state removes it. Absent: it is removed when the task is over."
     },
+    "review_trigger": {
+      "description": "Added (hgl-ai#2624). When to ask for review. Absent or `ready` waits for Ready. With `first_push` the coordinator can ask alongside builds as soon as the forge verifies the task, pull request and current head on its assigned branch, including a draft. A raw push alone is insufficient. Ready at the same head does not repeat the request. The trigger changes neither receipt policy nor landing evidence. Before activation require owner authorization on set and revert, verify the revision and ensure all readers support the trigger. Set `first_push` explicitly via req.rules.set.",
+      "type": "string",
+      "enum": [
+        "first_push",
+        "ready"
+      ]
+    },
     "review": {
       "type": "object",
-      "description": "Added (#2607). The lander judges receipts by v2's Policy (crates/proto/src/review_policy.rs) as JSON. The rules unit keeps revision and authorship with the reason for each write, so the PolicyDoc wrapper is omitted. On set and revert, rules decodes strictly and runs Policy::validate (#2900) to check list sizes, byte limits, group names, unique ids and references to groups and earlier stages in the same path.",
+      "description": "Added (#2607). The lander judges receipts by v2's Policy (crates/proto/src/review_policy.rs) as JSON, extended here. The rules unit keeps revision and authorship with the reason for each write, so the PolicyDoc wrapper is omitted. On set and revert, rules decodes strictly and runs Policy::validate (#2900) to check list sizes, byte limits, group names, unique ids and references to groups and earlier stages in the same path. Deploy readers for train_main in Rules, Coordinator and Lander before any write or revert containing it.",
       "properties": {
         "reviewers": {
           "type": "object",
@@ -2753,6 +2817,16 @@
                             ],
                             "description": "MainNeed for the reviewed main. `disjoint` accepts current main or an earlier main proved disjoint."
                           },
+                          "train_main": {
+                            "type": "string",
+                            "enum": [
+                              "stacked",
+                              "disjoint",
+                              "current",
+                              "any"
+                            ],
+                            "description": "Added (#6020). Singles and the first train member use `main` against published main M. Above a predecessor use this stage's `train_main` if present, otherwise `main`. Judge `current` and `disjoint` against the selected predecessor's merge P. The former requires P itself, the latter P or Git proof of disjointness from the reviewed main to P. `any` accepts any reviewed main. `stacked` requires a receipt for the current visit at the exact member head reviewed on M and a proved clean Git merge of that head onto P. A shared file is allowed. Record each such pair with member identities and merges for review after landing. This changes only this stage's base comparison, grants no carry or disjointness credit and preserves proof, findings, writer, reviewer and ordering checks. Risk defaults come from `when.risk` rows. Never infer permission from unknown risk or unreadable rules."
+                          },
                           "carry": {
                             "type": "array",
                             "description": "Carry kinds allowed in addition to exact. Defaults to [].",
@@ -2842,7 +2916,7 @@
         },
         "models": {
           "type": "object",
-          "description": "The menu, by the name that the owner picks a row by, for a message or for a thread.",
+          "description": "The menu, by the name that the owner picks a row by, for a message or for a thread. A new or edited deputy section must be valid, with a nonempty menu, a `default` that names a row and row names matching its pattern. Other edits may preserve existing deputy faults but must introduce none (reader check).",
           "additionalProperties": {
             "type": "object",
             "description": "One row of the menu: a model, with the accounts that run it.",
@@ -2957,7 +3031,7 @@
     },
     "ways": {
       "type": "object",
-      "description": "Added (hgl-ai#3983; page 9, what it remembers): the owner's ways of working, by an id. A turn of a role loads the lines that are for it whole, after the base layers and before the topic. At most 60, which rules checks. Only the owner, after a tap, and the operator set them.",
+      "description": "Added (hgl-ai#3983; page 9, what it remembers): the owner's ways of working, by an id. Require `^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$` for new or changed rows (reader check). Unchanged legacy rows do not block other edits. For turn lines the bridge maps legacy invalid ids and ids matching `^way-[0-9a-f]{16}$` to `way-` followed by the first 16 lowercase hex digits of SHA-256 of the UTF-8 id. A turn of a role loads the lines that are for it whole, after the base layers and before the topic. Rules limits new rows by its `max_ways` setting (default 60 rows). An existing section above that limit can shrink or stay the same size. Only the owner, after a tap, and the operator set them.",
       "additionalProperties": {
         "type": "object",
         "properties": {
@@ -3038,7 +3112,7 @@
                     "type": "string"
                   }
                 },
-                "description": "As in `urgent`: body fields and the values that match; every field must match one of its values. Absent: every such event."
+                "description": "Every named body field must match one of its listed values. Require a nonempty map and nonempty lists for new or changed rows (reader check). Keep unchanged legacy rows on unrelated edits. Omit to match every such event."
               },
               "stage": {
                 "description": "count: the event is counted and starts nothing. beside: it wakes the deputy, and goes to the owner as without this row. instead: it waits `minutes` for the deputy's message, and then goes out under it; without one it goes out as it is. An event that is a p1 question never waits.",
@@ -3050,12 +3124,12 @@
                 ]
               },
               "minutes": {
-                "description": "instead: how long the event waits for the deputy.",
+                "description": "At `instead`, wait this many minutes for the deputy, capped by the notifier setting `wake_most_minutes` (default 1440).",
                 "type": "integer",
                 "minimum": 1
               },
               "per_day": {
-                "description": "beside, instead: how many wakes a day this row may start, by the day in UTC. Past it, the events go out as without this row.",
+                "description": "Omit at `count` on new or changed rows (reader check). Preserve unchanged legacy rows. At `beside` or `instead`, how many wakes a day this row may start, by the day in UTC. Past it, the events go out as without this row.",
                 "type": "integer",
                 "minimum": 0
               }
@@ -3105,7 +3179,7 @@
           }
         },
         "gather_minutes": {
-          "description": "Events of one subject within so many minutes of the first are one wake; more than 1440 (a day) count as 1440. A full record of the notifier can end one early (`doc.notifier.wakes`). Absent: 5.",
+          "description": "Gather events of one subject for this many minutes from the first. If absent, use the notifier setting `wake_gather_minutes` (default 5). Cap the chosen interval at `wake_most_minutes` (default 1440), as for `rows[].minutes`. Readers take these settings from `default_gather_minutes` and `most_minutes` in doc.notifier.wakes.v1, using each fallback only when missing. Preserve zero in either the explicit interval or the default. A full record can end a gathering early.",
           "type": "integer",
           "minimum": 0
         }
@@ -3113,6 +3187,67 @@
       "required": [
         "rows"
       ]
+    },
+    "expected_work": {
+      "type": "object",
+      "description": "The coordinator checks these expectations on its own clock (#5874). Changes apply while running. This section neither schedules nor enables work. In particular, a repository may be missing from repos, triage or schedules and still have work due. No rows means no expectations.",
+      "properties": {
+        "check_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Time between checks, independent of ticks. Default 60 seconds."
+        },
+        "progress_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Recheck eligible work through normal admission after this long without progress. Default 300 seconds. No question, binding or outstanding request expires by this setting."
+        },
+        "jobs": {
+          "type": "array",
+          "description": "One row per repository and schedule. Report conflicting rows as a configuration error. Never silently pick one.",
+          "items": {
+            "type": "object",
+            "required": ["repo", "schedule", "source", "enabled", "first_due", "every_seconds", "grace_seconds"],
+            "properties": {
+              "repo": {"type": "string", "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"},
+              "schedule": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$",
+                "description": "The expected automatic tick. Manual ticks and work started by other triggers cannot satisfy it."
+              },
+              "source": {
+                "type": "string",
+                "enum": ["triage", "daily"],
+                "description": "Triage uses the coordinator's daily pass. A daily job uses work-pass.v1 from unit for the originating automatic tick."
+              },
+              "unit": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,31}$",
+                "description": "The unit that reports a daily job."
+              },
+              "enabled": {
+                "type": "boolean",
+                "description": "False explicitly suspends the expectation. Missing execution settings never suspend it."
+              },
+              "first_due": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "First expected slot in UTC. Later slots are measured from here even across restarts, rule edits and missing ticks."
+              },
+              "every_seconds": {"type": "integer", "minimum": 1},
+              "grace_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "How long after a slot to allow for its tick and completion before raising the alarm."
+              }
+            },
+            "oneOf": [
+              {"properties": {"source": {"const": "daily"}}, "required": ["unit"]},
+              {"properties": {"source": {"const": "triage"}, "unit": {"enum": []}}}
+            ]
+          }
+        }
+      }
     },
     "triage": {
       "type": "object",

@@ -68,9 +68,13 @@ pub struct Local {
     pub launcher: Launcher,
     pub input_root: PathBuf,
     pub inputs: BTreeMap<PathBuf, Input>,
+    /// Where the scratch of this run is, if that is outside the tester's root.
+    pub place: Option<crate::lane::scratch::Place>,
     pub sdk: BTreeMap<String, String>,
     /// The host's rustup home, which each step may read. Never one that a recipe names.
     pub rustup_home: Option<PathBuf>,
+    /// Apple's compiler, which each step of a Mac may read.
+    pub apple: std::sync::Arc<super::apple::Host>,
     pub states: state::States,
 }
 
@@ -115,9 +119,10 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
     }
     Ok(commands)
 }
-/// The directory of an SDK that a step may read whole. One that holds `work`, a run's
-/// directory below the tester's root, would show the step what other runs keep there.
-fn sdk_directory(configured: Option<&String>, work: &Path) -> std::io::Result<PathBuf> {
+/// The directory of an SDK that a step may read whole. One that holds one of
+/// `kept`, a run's directory or the tester's root, would show the step what other runs keep
+/// there.
+fn sdk_directory(configured: Option<&String>, kept: &[&Path]) -> std::io::Result<PathBuf> {
     let refused = |why: &str| Err(std::io::Error::other(why));
     let Some(dir) = configured.map(Path::new) else {
         return refused("not configured");
@@ -127,7 +132,7 @@ fn sdk_directory(configured: Option<&String>, work: &Path) -> std::io::Result<Pa
     }
     // cap takes no link, and a host may configure one.
     let dir = dir.canonicalize()?;
-    if work.starts_with(&dir) {
+    if kept.iter().any(|kept| kept.starts_with(&dir)) {
         return refused("its path in [tester.sdk] holds the tester's root");
     }
     Ok(dir)
@@ -156,8 +161,10 @@ impl Local {
         launch.registration = step.slice.clone();
         launch.log_budget = step.log_budget;
         launch.packed = true;
+        let mut kept = vec![self.input_root.as_path()];
+        kept.extend(self.place.as_ref().map(|place| place.root.as_path()));
         for name in &step.sdks {
-            let dir = sdk_directory(self.sdk.get(name), &self.input_root)
+            let dir = sdk_directory(self.sdk.get(name), &kept)
                 .map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
             launch.readable.push(dir);
         }
@@ -212,6 +219,30 @@ fn has_program(tool: &str, path: &std::ffi::OsStr, tar: &Path) -> bool {
     }
 }
 
+/// The variables of a step. The step's own, a recipe's among them, win.
+fn step_env(
+    own: &[(String, String)],
+    path: Option<String>,
+    apple: Option<&super::apple::Tools>,
+) -> std::io::Result<BTreeMap<String, String>> {
+    let text = |value: std::ffi::OsString| {
+        let invalid = |_| std::io::Error::other("the compiler's path is not UTF-8");
+        value.into_string().map_err(invalid)
+    };
+    let mut env = BTreeMap::new();
+    let mut path = path.unwrap_or_default();
+    if let Some(tools) = apple {
+        if !path.is_empty() {
+            let joined = tools.path(path.as_ref()).map_err(std::io::Error::other)?;
+            path = text(joined)?;
+        }
+        env.insert("SDKROOT".to_owned(), text(tools.sdk.clone().into())?);
+    }
+    env.insert("PATH".to_owned(), path);
+    env.extend(own.iter().cloned());
+    Ok(env)
+}
+
 impl Executor for Local {
     fn kind(&self) -> &'static str {
         "local"
@@ -226,12 +257,38 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut path = std::env::var_os("PATH").unwrap_or_default();
+        match self.apple.tools() {
+            Some(Ok(tools)) => path = tools.path(&path).unwrap_or(path),
+            // `tool_blocked` looks where the step does, and stops no other step.
+            Some(Err(_)) if super::apple::is_compiler(tool) => return Ok(true),
+            _ => {}
+        }
         Ok(has_program(
             tool,
             &path,
             Path::new(super::launch::packed::TAR),
         ))
+    }
+    /// `/usr/bin/cc` is there without a compiler, and then only says so.
+    fn tool_blocked(
+        &self,
+        tool: &str,
+        env: &[(String, String)],
+        _: &Path,
+        _: &Cancel,
+    ) -> Option<String> {
+        let why = self.apple.tools()?.err()?;
+        let own = env.iter().rev().find(|(key, _)| key == "PATH");
+        let path: std::ffi::OsString = match own {
+            Some((_, path)) => path.into(),
+            None => std::env::var_os("PATH").unwrap_or_default(),
+        };
+        super::apple::lacks(tool, &path, None)
+            .then(|| format!("{why}. Repair: {}", super::apple::REPAIR))
+    }
+    fn no_room(&self, log: &[u8]) -> Option<String> {
+        self.place.as_ref()?.spoiled(log)
     }
     fn verify_retry(&self) -> bool {
         self.inputs
@@ -275,30 +332,44 @@ impl Executor for Local {
             .with_time(step.time)
             .with_address_limit(step.address_limit)
             .with_pooled(step.pooled);
-        self.run_step_cmd(
+        // Without a compiler a step that needs none still runs. The launcher looks for one
+        // of the step's own once the pack is there.
+        let (apple, none) = match self.apple.tools() {
+            Some(Ok(tools)) => (Some(tools), None),
+            Some(Err(why)) => (None, Some(why)),
+            None => (None, None),
+        };
+        let mut needs = step.tools.clone();
+        needs.retain(|(_, tool)| none.is_some() && super::apple::is_compiler(tool));
+        let run = self.run_step_cmd(
             ws,
             step,
-            |_| {
+            |launch| {
                 let root = Path::new(&ws.src).canonicalize()?;
                 let cwd = root.join(&step.cwd).canonicalize()?;
                 if !cwd.starts_with(&root) {
                     return Err(std::io::Error::other("invalid working directory"));
                 }
-                let mut env = BTreeMap::from([(
-                    "PATH".to_owned(),
-                    std::env::var("PATH").unwrap_or_default(),
-                )]);
-                env.extend(step.env.iter().cloned());
-                super::launch::packed::command_in(&root, &cwd, &step.script, &env)
+                let env = step_env(&step.env, std::env::var("PATH").ok(), apple.as_ref())?;
+                launch.readable.extend(apple.map(|tools| tools.root));
+                super::launch::packed::command_in(&root, &cwd, &step.script, &env, &needs)
             },
             spec,
             log,
             cancel,
-        )
-        .unwrap_or_else(|e| StepRun {
+        );
+        let mut run = run.unwrap_or_else(|e| StepRun {
             error: Some(e.to_string()),
             ..Default::default()
-        })
+        });
+        if run.blocked
+            && let Some(why) = none
+            && let Some(need) = run.error.take()
+        {
+            let repair = super::apple::REPAIR;
+            run.error = Some(format!("needs {need}: {why}. Repair: {repair}"));
+        }
+        run
     }
     fn collect(
         &self,
@@ -706,7 +777,7 @@ fn an_sdk_is_an_absolute_directory_that_does_not_hold_the_testers_root() {
         std::os::unix::fs::symlink(to, &link).unwrap();
         link
     };
-    let of = |path: &Path| sdk_directory(Some(&path.display().to_string()), &work);
+    let of = |path: &Path| sdk_directory(Some(&path.display().to_string()), &[&work]);
     assert_eq!(of(&sdk).unwrap(), sdk);
     assert_eq!(of(&link("to-sdk", &sdk)).unwrap(), sdk);
     // This one exists, wherever the test runs.
@@ -722,7 +793,7 @@ fn an_sdk_is_an_absolute_directory_that_does_not_hold_the_testers_root() {
         assert!(e.contains("holds the tester's root"), "{e}");
     }
     assert!(of(&at.join("absent")).is_err());
-    assert!(sdk_directory(None, &work).is_err());
+    assert!(sdk_directory(None, &[&work]).is_err());
 }
 
 #[test]
@@ -788,4 +859,76 @@ fn the_tar_tool_is_the_one_that_a_packed_step_unpacks_with() {
     assert!(!has_program("tar", &path, &packed));
     program(&packed, 0o755);
     assert!(has_program("tar", std::ffi::OsStr::new(""), &packed));
+}
+
+/// hgl-ai#6124: a step finds Apple's real compiler before `/usr/bin/cc`, and a recipe can
+/// still name another SDK.
+#[test]
+fn a_step_has_the_real_compiler_and_its_sdk() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let bin = root.join("usr/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(root.join("SDKs/MacOSX.sdk")).unwrap();
+    for name in ["cc", "clang"] {
+        std::fs::write(bin.join(name), "").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join(name), mode).unwrap();
+    }
+    let tools = super::apple::at(&root).unwrap();
+    let host = || Some("/opt/bin:/usr/bin:/bin".to_owned());
+    let own = |name: &str| vec![(name.to_owned(), "recipe".to_owned())];
+
+    let env = step_env(&own("OTHER"), host(), Some(&tools)).unwrap();
+    let path = format!("/opt/bin:{}:/usr/bin:/bin", bin.display());
+    assert_eq!(env["PATH"], path);
+    assert_eq!(env["SDKROOT"], tools.sdk.display().to_string());
+    assert_eq!(env["OTHER"], "recipe");
+    for name in ["PATH", "SDKROOT"] {
+        let env = step_env(&own(name), host(), Some(&tools)).unwrap();
+        assert_eq!(env[name], "recipe");
+    }
+    // As on Linux, and on a Mac without a compiler.
+    let env = step_env(&[], host(), None).unwrap();
+    assert_eq!(env, BTreeMap::from([("PATH".to_owned(), host().unwrap())]));
+}
+
+/// hgl-ai#6124: the compiler is looked for where the step looks, and one that is missing
+/// stops only its own step.
+#[test]
+fn a_step_without_a_compiler_is_blocked_unless_its_own_path_has_one() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let found = Err("no C compiler".to_owned());
+    let local = Local {
+        launcher: Launcher::unrecorded(),
+        input_root: dir.path().into(),
+        inputs: Default::default(),
+        place: None,
+        sdk: Default::default(),
+        rustup_home: None,
+        apple: std::sync::Arc::new(super::apple::Host::with(found)),
+        states: Default::default(),
+    };
+    let blocked = |tool: &str| {
+        let env = [("PATH".to_owned(), dir.path().display().to_string())];
+        local.tool_blocked(tool, &env, dir.path(), &Cancel::default())
+    };
+    let cc = dir.path().join("cc");
+    std::fs::write(&cc, "").unwrap();
+    let mode = |mode| std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(mode));
+    mode(0o644).unwrap();
+    let why = blocked("cc").unwrap();
+    assert!(why.starts_with("no C compiler. Repair: "), "{why}");
+    assert!(!why.contains('\n'), "{why}");
+    assert!(blocked("git").is_none());
+    // One that others can run, and this account only if it is root.
+    mode(0o655).unwrap();
+    let root = cc.metadata().unwrap().uid() == 0;
+    assert_eq!(blocked("cc").is_none(), root);
+    mode(0o755).unwrap();
+    assert!(blocked("cc").is_none());
+    // Never the missing need that stops the other steps.
+    assert!(matches!(local.has_tool("cc"), Ok(true)));
 }

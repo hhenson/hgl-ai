@@ -34,6 +34,8 @@ use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 /// The adaptor's tag of the session a binding's directory keeps.
 pub const TAG: &str = "hgl-session.json";
+/// The most of a session tag read or written.
+pub const MAX_TAG: u64 = 256 * 1024;
 /// The most of a bundle read: a session file is text.
 pub const MAX_BUNDLE: u64 = 256 << 20;
 /// The project directory an import puts a session in, until a run moves it to its cwd's.
@@ -94,23 +96,105 @@ pub fn project_name(cwd: &Path) -> String {
 /// The binding's directory, made ready for a run: private, and with a copy of
 /// the login's saved credentials.
 pub fn prepare(login: &Path, b: &Binding) -> std::io::Result<PathBuf> {
+    prepare_by(login, b, || renewal::give(login))
+}
+
+/// [`prepare`], with `give` for the copy: who holds the login's lock cannot take it again.
+fn prepare_by(
+    login: &Path,
+    b: &Binding,
+    give: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
     let dir = binding_dir(login, b);
     private_dir(&dir)?;
     if std::fs::symlink_metadata(dir.join(auth::FILE)).is_err() {
-        renewal::give(login)?;
+        give()?;
     }
     Ok(dir)
 }
 
+/// Open a regular file as `options` say, without following a link in its place or
+/// blocking on a FIFO.
+pub(super) fn open_regular(
+    path: &Path,
+    options: &mut std::fs::OpenOptions,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = options
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
+/// Read a regular file ([`open_regular`]), bounded to at most `limit` bytes.
+pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let file = open_regular(path, std::fs::OpenOptions::new().read(true))?;
+    if file.metadata()?.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("over {limit} bytes"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("over {limit} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let tmp = path.with_file_name(format!(".hgl-tmp-{}", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn encode_tag(tag: &Tag) -> std::io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(tag)?;
+    if bytes.len() as u64 > MAX_TAG {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "session tag is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
 pub fn read_tag(dir: &Path) -> Option<Tag> {
-    let bytes = std::fs::read(dir.join(TAG)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let bytes = read_regular(&dir.join(TAG), MAX_TAG).ok()?;
+    let tag: Tag = serde_json::from_slice(&bytes).ok()?;
+    (id_ok(&tag.id) && !tag.name.contains(['\r', '\n'])).then_some(tag)
 }
 
 pub fn write_tag(dir: &Path, tag: &Tag) -> std::io::Result<()> {
-    let tmp = dir.join(format!("{TAG}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec(tag)?)?;
-    std::fs::rename(tmp, dir.join(TAG))
+    let bytes = encode_tag(tag)?;
+    save(&dir.join(TAG), &bytes)
 }
 
 /// The binding's current session, where `session` is its name or id. It comes before the
@@ -119,9 +203,24 @@ fn current(dir: &Path, session: &str) -> Option<Tag> {
     read_tag(dir).filter(|t| t.name == session || t.id == session)
 }
 
-/// Whether `session` (a name or an id) was forgotten under this binding.
-pub fn forgotten(login: &Path, b: &Binding, session: &str) -> bool {
-    std::fs::read_to_string(forgotten_mark(login, b)).is_ok_and(|t| t.lines().any(|l| l == session))
+/// The text of a forgotten mark, from a regular file alone. `None`: there is no mark.
+fn read_mark(mark: &Path) -> std::io::Result<Option<String>> {
+    let file = match open_regular(mark, std::fs::OpenOptions::new().read(true)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    std::io::read_to_string(file).map(Some)
+}
+
+/// Whether `session` (a name or an id) was forgotten under this binding. A mark that is no
+/// regular file is an error. One that may not be read says nothing: a run's sandbox can
+/// deny it.
+fn forgotten(login: &Path, b: &Binding, session: &str) -> Result<bool, Refusal> {
+    match read_mark(&forgotten_mark(login, b)) {
+        Ok(text) => Ok(text.is_some_and(|t| t.lines().any(|l| l == session))),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+        Err(e) => Err(Refusal::io("the forgotten mark", e)),
+    }
 }
 
 /// The session file of `id` in the binding's directory, in any project directory; an
@@ -158,7 +257,7 @@ pub fn resume(
     cwd: &Path,
 ) -> Result<String, Refusal> {
     let tag = current(dir, resume);
-    if tag.is_none() && forgotten(login, b, resume) {
+    if tag.is_none() && forgotten(login, b, resume)? {
         return Err(Refusal::new("forgotten", "the session was forgotten"));
     }
     let id = tag.map_or_else(|| resume.to_string(), |t| t.id);
@@ -190,13 +289,13 @@ pub struct Exported {
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let dir = binding_dir(login, b);
     let none = || Refusal::new("no-session", "no such session in this binding");
-    let tag = current(&dir, session).ok_or_else(|| {
-        if forgotten(login, b, session) {
-            Refusal::new("forgotten", "the session was forgotten")
-        } else {
-            none()
+    let tag = match current(&dir, session) {
+        Some(tag) => tag,
+        None if forgotten(login, b, session)? => {
+            return Err(Refusal::new("forgotten", "the session was forgotten"));
         }
-    })?;
+        None => return Err(none()),
+    };
     let file = find(&dir, &tag.id).ok_or_else(none)?;
     let bytes = read_bounded(&file).map_err(|e| Refusal::io("reading the session", e))?;
     let mut f =
@@ -218,16 +317,7 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
 }
 
 fn read_bounded(p: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let mut buf = Vec::new();
-    f.take(MAX_BUNDLE + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
-    if buf.len() as u64 > MAX_BUNDLE {
-        return Err(format!("{} is over {MAX_BUNDLE} bytes", p.display()));
-    }
-    Ok(buf)
+    read_regular(p, MAX_BUNDLE).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// The CLI's version that a session file names (`version` of its entries).
@@ -323,27 +413,69 @@ pub fn import(
             (tag, text)
         }
     };
-    let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
+    let encoded_tag = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
+    // Held to the end, as the `forget` command does: no other command writes the mark between
+    // its clearing and its putting back.
+    let held = renewal::Held::lock(login).map_err(|e| Refusal::io("the login's lock", e))?;
+    // A new copy is not a forgotten one. This comes first: a mark that cannot be cleared
+    // refuses the import with no session changed.
+    let mark = forgotten_mark(login, b);
+    let old = clear_mark(&mark, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let done = install(login, &held, b, &tag, &text, &encoded_tag);
+    if let Some(old) = old {
+        if done.is_ok() {
+            let _ = std::fs::remove_file(&old);
+        } else {
+            std::fs::rename(&old, &mark)
+                .map_err(|e| Refusal::io("putting the forgotten mark back", e))?;
+        }
+    }
+    done.map(|()| tag)
+}
+
+/// Take the lines of `tag`'s session out of the forgotten mark. The result is the mark as
+/// it was, under another name beside it, so that putting it back needs no space on the
+/// disk. `None`: the mark has no such line and is as it was.
+fn clear_mark(mark: &Path, tag: &Tag) -> std::io::Result<Option<PathBuf>> {
+    let of_tag = |l: &str| l == tag.name || l == tag.id;
+    let Some(text) = read_mark(mark)?.filter(|t| t.lines().any(of_tag)) else {
+        return Ok(None);
+    };
+    let kept: String = text
+        .lines()
+        .filter(|l| !of_tag(l))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let old = mark.with_file_name(format!(".hgl-tmp-{}", uuid::Uuid::new_v4()));
+    std::fs::hard_link(mark, &old)?;
+    if let Err(e) = save(mark, kept.as_bytes()) {
+        let _ = std::fs::remove_file(&old);
+        return Err(e);
+    }
+    Ok(Some(old))
+}
+
+/// Write an imported session and its tag into the binding's directory, under the login's
+/// lock.
+fn install(
+    login: &Path,
+    held: &renewal::Held,
+    b: &Binding,
+    tag: &Tag,
+    text: &str,
+    encoded_tag: &[u8],
+) -> Result<(), Refusal> {
+    let dir = prepare_by(login, b, || held.give().map(drop))
+        .map_err(|e| Refusal::io("the binding's directory", e))?;
     // One copy of a session in a binding: an older one, in any project, is replaced.
     for old in copies(&dir, &tag.id) {
         std::fs::remove_file(&old).map_err(|e| Refusal::io("the older copy", e))?;
     }
     let project = dir.join("projects").join(IMPORTED);
     private_dir(&project).map_err(|e| Refusal::io("the session's project", e))?;
-    std::fs::write(project.join(format!("{}.jsonl", tag.id)), text)
+    save(&project.join(format!("{}.jsonl", tag.id)), text.as_bytes())
         .map_err(|e| Refusal::io("writing the session", e))?;
-    write_tag(&dir, &tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
-    // A new copy is not a forgotten one.
-    let mark = forgotten_mark(login, b);
-    if let Ok(text) = std::fs::read_to_string(&mark) {
-        let kept: String = text
-            .lines()
-            .filter(|l| *l != tag.name && *l != tag.id)
-            .map(|l| format!("{l}\n"))
-            .collect();
-        std::fs::write(&mark, kept).map_err(|e| Refusal::io("the forgotten mark", e))?;
-    }
-    Ok(tag)
+    save(&dir.join(TAG), encoded_tag).map_err(|e| Refusal::io("writing the session's tag", e))
 }
 
 /// A new session whose history is the text of the first: each user and assistant entry
@@ -464,7 +596,8 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> std::io::Resu
 
 /// Remove the binding's copy: its directory, and nothing of another binding. The names
 /// it held are noted, so that a forgotten session is not continued, and its transcripts
-/// are kept until [`expire`] deletes them. `false`: there was nothing to forget.
+/// are kept until [`expire`] deletes them. `false`: there was nothing to forget. The caller
+/// holds the login's lock ([`renewal::settle`]), as an [`import`] does.
 pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<bool> {
     let dir = binding_dir(login, b);
     if std::fs::symlink_metadata(&dir).is_err() {
@@ -476,10 +609,7 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<
         private_dir(parent)?;
     }
     if let Some(tag) = &tag {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&mark)?;
+        let mut f = open_regular(&mark, std::fs::OpenOptions::new().create(true).append(true))?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
     keep(login, b, &dir, now)?;
@@ -788,7 +918,7 @@ mod tests {
         import(login, &one, &bundle, Level::Full, m, "2.1.0", m).unwrap();
         assert_eq!(copies(&dir, "id-1").len(), 1, "{:?}", copies(&dir, "id-1"));
         // The import cleared the name it holds again; forgetting it again marks it.
-        assert!(!forgotten(login, &one, &session_name(m, "impl-demo#12")));
+        assert!(!forgotten(login, &one, &session_name(m, "impl-demo#12")).unwrap());
         assert!(forget(login, &one, at(1)).unwrap());
         let mark = std::fs::read_to_string(forgotten_mark(login, &one)).unwrap();
         assert!(mark.ends_with('\n'));
@@ -796,8 +926,160 @@ mod tests {
             mark.lines().collect::<Vec<_>>(),
             [session_name(m, "impl-demo#12").as_str(), "id-1"]
         );
-        assert!(forgotten(login, &one, "id-1"));
-        assert!(forgotten(login, &one, &session_name(m, "impl-demo#12")));
+        assert!(forgotten(login, &one, "id-1").unwrap());
+        assert!(forgotten(login, &one, &session_name(m, "impl-demo#12")).unwrap());
+    }
+
+    /// hgl-ai#6108: what is no regular file in place of the forgotten mark is refused by
+    /// every command that uses the mark, at once and with nothing changed.
+    #[test]
+    fn a_substituted_forgotten_mark_is_refused_and_changes_nothing() {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let (one, new) = (binding(1), binding(2));
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-1", "m");
+        let bundle = std::fs::read(find(&dir, "id-1").unwrap()).unwrap();
+        let refused = |what: &str| {
+            let no_code = |e: Refusal| {
+                assert_eq!(e.code, None, "{what}");
+                assert!(e.error.starts_with("the forgotten mark:"), "{what}: {e:?}");
+            };
+            no_code(resume(login, &one, &dir, "old", Path::new("/w/src")).unwrap_err());
+            no_code(export(login, &one, "old", &login.join("bundle")).unwrap_err());
+            no_code(import(login, &new, &bundle, Level::Full, "m", "1", "m").unwrap_err());
+            assert!(!binding_dir(login, &new).exists(), "{what}");
+            assert!(forget(login, &one, at(0)).is_err(), "{what}");
+            assert!(find(&dir, "id-1").is_some(), "{what}");
+        };
+        let marks = [forgotten_mark(login, &one), forgotten_mark(login, &new)];
+        private_dir(marks[0].parent().unwrap()).unwrap();
+        let clear = || marks.iter().for_each(|m| std::fs::remove_file(m).unwrap());
+
+        let other = login.join("other");
+        for m in &marks {
+            std::os::unix::fs::symlink(&other, m).unwrap();
+        }
+        refused("a link");
+        assert!(!other.exists(), "the append made the link's target");
+        clear();
+
+        for m in &marks {
+            let raw = std::ffi::CString::new(m.to_str().unwrap()).unwrap();
+            // SAFETY: `raw` is a live NUL-terminated path in the test's temporary directory.
+            assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        }
+        refused("a FIFO");
+        // With a reader the append's open succeeds: the kind of file alone refuses it.
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&marks[0])
+            .unwrap();
+        refused("a FIFO with a reader");
+    }
+
+    /// Review of hgl-ai#6115: what is no regular file in place of the login's lock refuses an
+    /// import at once, and a link there makes no file.
+    #[test]
+    fn a_substituted_login_lock_refuses_an_import() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let lock = login.join(".renewal.lock");
+        let bundle = br#"{"sessionId":"id-1"}"#;
+        let load = || import(login, &one, bundle, Level::Full, "m", "1", "m");
+        let refused = |what: &str| {
+            let e = load().unwrap_err();
+            assert!(e.error.starts_with("the login's lock:"), "{what}: {e:?}");
+            assert!(!binding_dir(login, &one).exists(), "{what}");
+            std::fs::remove_file(&lock).unwrap();
+        };
+
+        let raw = std::ffi::CString::new(lock.to_str().unwrap()).unwrap();
+        // SAFETY: `raw` is a live NUL-terminated path in the test's temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        refused("a FIFO");
+        let other = login.join("other");
+        std::os::unix::fs::symlink(&other, &lock).unwrap();
+        refused("a link");
+        assert!(!other.exists());
+
+        load().unwrap();
+        assert!(lock.is_file());
+    }
+
+    /// Review of hgl-ai#6115: a mark that can be read and not replaced refuses the import
+    /// before the older copy of the session goes.
+    #[test]
+    fn an_import_that_cannot_clear_the_mark_changes_no_session() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // The mode below does not hold root back.
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-1", "m");
+        let (tag, file) = (read_tag(&dir), find(&dir, "id-1").unwrap());
+        let bundle = std::fs::read(&file).unwrap();
+        let mark = forgotten_mark(login, &one);
+        let marks = mark.parent().unwrap();
+        private_dir(marks).unwrap();
+        std::fs::write(&mark, "first\nid-1\n").unwrap();
+        let load = || import(login, &one, &bundle, Level::Full, "m", "2", "m");
+        let mode = |m| std::fs::set_permissions(marks, std::fs::Permissions::from_mode(m)).unwrap();
+
+        mode(0o500);
+        let refused = load();
+        mode(0o700);
+        let e = refused.unwrap_err();
+        assert!(e.error.starts_with("the forgotten mark:"), "{e:?}");
+        assert_eq!(read_tag(&dir), tag);
+        assert_eq!(copies(&dir, "id-1"), [file]);
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "first\nid-1\n");
+    }
+
+    /// Review of hgl-ai#6115: an import that fails at its first or its last write leaves the
+    /// session forgotten. Only one that is done clears the mark.
+    #[test]
+    fn a_failed_import_keeps_the_forgotten_mark() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let dir = binding_dir(login, &one);
+        let mark = forgotten_mark(login, &one);
+        let marks = mark.parent().unwrap();
+        private_dir(marks).unwrap();
+        std::fs::write(&mark, "first\nid-1\n").unwrap();
+        let bundle = br#"{"sessionId":"id-1"}"#;
+        let load = || import(login, &one, bundle, Level::Full, "m", "1", "m");
+        let holds = |text: &str| {
+            assert_eq!(std::fs::read_to_string(&mark).unwrap(), text);
+            assert_eq!(std::fs::read_dir(marks).unwrap().count(), 1);
+        };
+
+        std::fs::write(&dir, "no directory").unwrap();
+        let e = load().unwrap_err();
+        assert!(e.error.starts_with("the binding's directory:"), "{e:?}");
+        holds("first\nid-1\n");
+        std::fs::remove_file(&dir).unwrap();
+
+        std::fs::create_dir_all(dir.join(TAG)).unwrap();
+        let e = load().unwrap_err();
+        assert!(e.error.starts_with("writing the session's tag:"), "{e:?}");
+        holds("first\nid-1\n");
+        assert!(forgotten(login, &one, "id-1").unwrap());
+        std::fs::remove_dir(dir.join(TAG)).unwrap();
+
+        load().unwrap();
+        holds("first\n");
     }
 
     /// Review r26 6 and 7: a refused import leaves no binding directory, and a replay
@@ -814,5 +1096,116 @@ mod tests {
         let e = import(login, &one, bundle, Level::Replay, "m-a", "1", "m-b").unwrap_err();
         assert_eq!(e.code, Some("bad-bundle"));
         assert!(!binding_dir(login, &one).exists());
+    }
+
+    #[test]
+    fn write_tag_and_read_tag_are_atomic_private_and_bounded() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        // A pre-existing symlink at the old fixed `.tmp` name is ignored.
+        symlink(&outside, dir.join(format!("{TAG}.tmp"))).unwrap();
+
+        let tag = Tag {
+            name: session_name("claude-opus-5-5", "impl-demo#12"),
+            id: "id-1".into(),
+            model: "claude-opus-5-5".into(),
+            runtime_version: Some("2.1.0".into()),
+        };
+        write_tag(dir, &tag).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        let meta = std::fs::symlink_metadata(dir.join(TAG)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(read_tag(dir), Some(tag.clone()));
+
+        // Oversized writes fail and leave the existing tag intact.
+        let huge = Tag {
+            runtime_version: Some("v".repeat(MAX_TAG as usize)),
+            ..tag.clone()
+        };
+        assert!(write_tag(dir, &huge).is_err());
+        assert_eq!(read_tag(dir), Some(tag.clone()));
+
+        // `read_tag` refuses oversized files, symlinks, FIFOs, and malformed tags.
+        let valid_json = serde_json::to_vec(&tag).unwrap();
+        let target = dir.join("target.json");
+        std::fs::write(&target, &valid_json).unwrap();
+        std::fs::remove_file(dir.join(TAG)).unwrap();
+        symlink(&target, dir.join(TAG)).unwrap();
+        assert_eq!(read_tag(dir), None);
+
+        std::fs::remove_file(dir.join(TAG)).unwrap();
+        let fifo = dir.join(TAG);
+        let raw = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `raw` is a live NUL-terminated path in the test's temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_tag(dir), None);
+
+        std::fs::remove_file(dir.join(TAG)).unwrap();
+        let f = std::fs::File::create(dir.join(TAG)).unwrap();
+        f.set_len(MAX_TAG + 1).unwrap();
+        assert_eq!(read_tag(dir), None);
+
+        for bad in [
+            Tag {
+                id: "../escape".into(),
+                ..tag.clone()
+            },
+            Tag {
+                name: "m-[impl]\nextra".into(),
+                ..tag
+            },
+        ] {
+            std::fs::write(dir.join(TAG), serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert_eq!(read_tag(dir), None);
+        }
+    }
+
+    #[test]
+    fn an_oversized_import_tag_preserves_the_prior_binding() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-1", "claude-opus-5-5");
+        let original_tag = read_tag(&dir).unwrap();
+        let original_bytes = std::fs::read(find(&dir, "id-1").unwrap()).unwrap();
+
+        let huge_version = "v".repeat(MAX_TAG as usize);
+        for level in [Level::Full, Level::Replay] {
+            let err = import(
+                login,
+                &one,
+                &original_bytes,
+                level,
+                "claude-opus-5-5",
+                &huge_version,
+                "claude-opus-5-5",
+            )
+            .unwrap_err();
+            assert_eq!(err.code, Some("not-accepted"));
+            assert_eq!(read_tag(&dir), Some(original_tag.clone()));
+            let kept = find(&dir, "id-1").unwrap();
+            assert_eq!(std::fs::read(kept).unwrap(), original_bytes);
+        }
+
+        // A fresh binding is not even created when the tag is oversized.
+        let two = binding(2);
+        let err = import(
+            login,
+            &two,
+            &original_bytes,
+            Level::Full,
+            "claude-opus-5-5",
+            &huge_version,
+            "claude-opus-5-5",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Some("not-accepted"));
+        assert!(!binding_dir(login, &two).exists());
     }
 }

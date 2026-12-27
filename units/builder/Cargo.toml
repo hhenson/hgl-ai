@@ -8,6 +8,9 @@ rust-version = "1.89"
 license = "MIT"
 publish = false
 
+[lib]
+path = "src/root.rs"
+
 [features]
 integration = []
 # Shell fixture for the SSH master, outside the v3 gate (#2720).
@@ -47,3 +50,38 @@ tracing-subscriber = "0.3"
 name = "hgl-ai-builder"
 path = "src/main.rs"
 test = false
+
+[[test]]
+name = "integration_selection_env"
+path = "integration/selection_env.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_serve"
+path = "integration/serve.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_stamp"
+path = "integration/stamp.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_ssh_commands"
+path = "integration/ssh_commands.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_installed"
+path = "integration/installed.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_engine"
+path = "integration/engine.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_recipes"
+path = "integration/recipes.rs"
+required-features = ["integration"]

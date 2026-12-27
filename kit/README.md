@@ -134,7 +134,18 @@ a per-host identity. A single identity takes every request. For a shared request
 a per-host service can implement `Unit::request_host` to read who owns the work
 before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to name
 the owner. Only that instance checks the deadline and answers. A named request,
-`health` or `override` skips this step. The player runs a named or passed example
+`health` or `override` skips this step.
+
+A passed request stays with its host, with one exception: that host is away and has not
+taken its copy (hgl-ai#3122). The original stays at the hub and is looked at again each
+`Service::retry` until the copy is taken, so nobody has to ask again: an ask under the same
+id stores nothing new. A host is away once its `alive.v1` is older than three of its beats,
+by the hub's times. `request_host` is then asked again. Another host gets the request; the
+same one, or one that is away too, refuses it with the reason, as does one that is late by
+then. A copy that finds its request moved is dropped, and so is one of an earlier record
+under the id, refused before a later one was passed to the same host. One that was taken stays with its host,
+also where that is down. A service whose identity's host is not the name in its `up.v1` moves
+nothing, and neither is a request moved that only reads. The player runs a named or passed example
 under the destination identity and checks its reply.
 
 ## A request that only reads
@@ -144,8 +155,8 @@ A unit names its requests that change nothing: `Service::read_only(&["artifact"]
 neither `request-claim` nor `request-host`.
 
 - In time, each delivery goes to the unit and is answered again.
-- Late, it is refused, also where an earlier delivery was in time. That refusal does not
-  replace a reply that is there.
+- A late delivery goes to `Unit::late_request`, including after an earlier in-time
+  delivery. Its default refusal preserves any reply already stored for the request.
 - With no `request-claim`, another body under a used id is not refused for the id.
 - With no host named, `Unit::request_host` is read at each delivery. The pass to another host
   stays single by the hub: it stores a pass once for its kind and id within the duplicate
@@ -154,6 +165,9 @@ neither `request-claim` nor `request-host`.
   beside its pass, and a pass repeated after the window is one more read.
 
 Every other request keeps its documents, so name only one that writes nothing.
+For either kind of request, returning `Ok(false)` from `Unit::answer_or_later` gives
+back that delivery for retry after `Service::retry`. The service continues handling
+other requests.
 
 ## A command in a turn
 
@@ -171,6 +185,10 @@ never calls this.
 | No answer to a request | `NoAnswer` with the bridge's id. Where the relay closes or the wait ends with no line, it is an error: the request may have been sent and its id is not known, so look before it is repeated. |
 | A request to one host, and any other call | Refused, with nothing sent. |
 | No endpoint | `Unreachable`, exit code 10. |
+
+The command checks the request deadline before connecting and again before sending.
+It reads at most 7 MiB plus 64 KiB per reply line, the bridge's request limit. An
+oversized reply leaves the outcome of a send unknown.
 
 `testing::relay::PlayedRelay` is that endpoint in front of a hub in memory. Give a command
 its `env()` as `ctx.env`; `exchanges()` has the lines, in the contract's form.
@@ -197,11 +215,11 @@ note. So a unit that writes notes and asks for an event that may not be out yet,
 note that it sent, needs the read of the notes. If it consumes none, a row gives it:
 `target = { kind = "stream", stream = "NOTE" }`, `access = "r"`.
 
-The hub in memory holds a unit to the same reads once `Player::limit_reads` gives it a
-`unit.toml`. Of the rows that `MemoryHub::rights` took it counts those that give each read of
-what they name: a `stream` of `EVT` or `NOTE`, and `keys` with `>`. Any other read row, as
-`by-sequence`, gives some reads on NATS and none in memory. One of `stream-info` or `canary`
-gives the hub's right, but no mark: the kit's client still refuses it.
+Once `Player::limit_reads` gives a unit a `unit.toml`, the hub in memory adds the
+reads from `MemoryHub::rights`. A `stream` of `EVT` or `NOTE` and `keys` with `>`
+give all reads of those names. Narrower rows count by operation. On both hubs
+`stream-info` gives the stream's state alone. A `canary` gives the bucket's state,
+the current value of a key and its value at a revision, without a reader.
 
 ## The contracts in the program
 
@@ -264,8 +282,8 @@ ready_every = "5s"   # the default; from 1s to 60s
   until someone mends it does not stay up under `Type=notify`, and its own way out is not
   served for longer than that.
 - `command::main` takes `NOTIFY_SOCKET` out of the environment, so no program that the
-  service starts has it. A program with a `main` of its own passes it on; systemd drops what
-  such a child sends (`NotifyAccess=main`, the default of `Type=notify`).
+  service starts has it. A custom `main` can call `unsafe { service::take_socket() }`
+  before starting any other thread.
 - `Service::notify_socket` gives a test its own socket.
 - A program that runs without a `Service`, such as deploy's agent, awaits
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
@@ -312,7 +330,9 @@ stop_for = "60s"   # the default; from 1s to 3600s
 - What the program runs beside `join` goes on until `join` returns.
 - A program that listens for SIGTERM itself, since it also stops for another reason, calls
   `stop_in_time` at the signal: the same stop, with `stop_for` (hgl-ai#5062). `stop` has no
-  limit, and `stop_unless` has the program's own. None of the three listens. One that only
+  limit, and `stop_unless` has the program's own. To begin a stop without a limit and
+  start `stop_for` if SIGTERM arrives during it, pass the signal future to
+  `stop_in_time_on`. Only `join` installs a listener. One that only
   awaits `Running::wait` is ended by the signal at once.
 - Where a former process still holds a message, as where it was killed, or the hub gave one
   to its last pull after its end, the check `messages` of health warns: `waits for a message
@@ -327,9 +347,9 @@ The kit's test programs run from a pack with no checkout, which may be read-only
 
 | In the pack | |
 | --- | --- |
-| `tests/<program>` | `hgl_ai_kit`, `contracts`, `harness`, `sample_unit`; with the feature `integration` also `nats` and `proc`, and more tests in `hgl_ai_kit`. The contracts alone need `contracts`. |
+| `tests/<program>` | `hgl_ai_kit`, `contracts`, `harness`, `sample_unit`. The `integration` feature adds `command_main`, `nats`, `proc` and more tests in `hgl_ai_kit`. The contracts alone need `contracts`. |
 | `contracts/` | The tree's, whole. |
-| `kit/tests/fixtures/`, `kit/tests/sample_unit/unit.toml` | At those paths, for each program but `proc`, which reads none of the data. |
+| `kit/tests/fixtures/`, `kit/tests/sample_unit/unit.toml` | At those paths for each program except `command_main` and `proc`, which read none of the data. |
 
 A program in a directory `tests` reads the pack around it, and never the checkout that
 built it. It refuses a pack in which a JSON or TOML file of these is missing, changed since
@@ -379,7 +399,7 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
-| `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. None for a request that only reads. |
+| `doc.<unit>.request-host.<kind>.<id>` | The choice of host for a shared request, whether it was passed and whether that host has `taken` its copy, so a redelivery follows the same decision. A host writes `taken` before it acts; until then another instance may write another choice (`moves` counts them, `from` is the original that it was made for) or `refused` over it, where the host is away. Each is put-if-revision, so never both. None for a request that only reads. |
 | `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. A request over a bound of `override.v2` is refused before the way runs, and its record has `cut`. A `set_aside` over the contract's bounds is cut, and its last entry says so. |
@@ -447,7 +467,8 @@ For a command that supplies its own streams or maps parse errors by verb, call
 `command::parse_process(args, stdin)`, map the result and pass it along with
 the arguments and streams to `command::run_parsed`. Wrapping a parse error in
 `WithValue` gives exit 1 and a result, even for a missing flag value.
-`parse_process` fills `ctx.env` as `command::main` does. For tests,
+`parse_process` omits `NOTIFY_SOCKET` from `ctx.env` and leaves the process environment
+unchanged. Give a child `env_clear().envs(&ctx.env)`. For tests,
 `command::parse` leaves `ctx.env` empty.
 
 Give `parse_process` the full request stream. It checks `--request -` against

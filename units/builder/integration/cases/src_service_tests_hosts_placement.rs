@@ -1,0 +1,777 @@
+#[cfg(feature = "integration")]
+mod git_cases {
+    use super::*;
+    use crate::integration::git;
+
+    #[tokio::test]
+    async fn checkout_can_be_the_first_to_find_an_invalid_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = execution::origin(dir.path());
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.checkout(dir.path(), true);
+        let mut ask = gate();
+        ask.body = ready(FIRST).body;
+        ask.body["purpose"] = "iterate".into();
+        site.worker
+            .slots
+            .resize(1, BTreeMap::from([("demo".into(), 1)]));
+        ask.body["steps"] = json!(["unknown"]);
+        ask.body["head"] = head.clone().into();
+        ask.env.about.as_mut().unwrap().head = Some(head);
+        site.worker.request(site.h.clone(), &ask).await.unwrap();
+        site.worker.drained().await;
+        let row = get(site.h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+        assert_eq!(row["status"], "not-run");
+        assert_eq!(row["published"], true);
+    }
+
+    /// Its event would open a wait for tests that no tester runs.
+    #[tokio::test]
+    async fn an_accepted_build_with_a_test_named_twice_hands_nothing_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = execution::origin(dir.path());
+        for (id, tests, built) in [
+            (FIRST, json!(["unit"]), true),
+            (SECOND, json!(["unit", "unit"]), false),
+        ] {
+            let (memory, _) = fleet();
+            let site = Site::new(&memory, LINUX).await;
+            site.checkout(dir.path(), true);
+            let mut ask = gate();
+            ask.body = ready(id).body;
+            ask.body["purpose"] = "iterate".into();
+            site.worker
+                .slots
+                .resize(1, BTreeMap::from([("demo".into(), 1)]));
+            ask.body["test"] = json!({"steps":tests});
+            ask.body["head"] = head.clone().into();
+            ask.env.about.as_mut().unwrap().head = Some(head.clone());
+            // The worker's own entry, past the check of a new request.
+            site.worker.request(site.h.clone(), &ask).await.unwrap();
+            site.worker.drained().await;
+            let row = get(site.h.as_ref(), id).await.unwrap().value;
+            assert_eq!(row["published"], true, "{row}");
+            let kinds: Vec<_> = memory
+                .stored()
+                .iter()
+                .filter_map(|s| s.decode().ok())
+                .map(|m| m.env.kind)
+                .filter(|k| k == "evt.builder.built" || k == "evt.builder.not_run")
+                .collect();
+            if built {
+                assert_eq!(row["status"], "pass", "{row}");
+                assert_eq!(kinds, ["evt.builder.built"]);
+            } else {
+                assert_eq!(row["status"], "not-run");
+                assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+                assert_eq!(kinds, ["evt.builder.not_run"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_checks_the_pending_omission_against_the_actual_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        let (needs, approved) = target_recipes();
+        let recipe = repo.join("units/demo/recipe.toml");
+        fs::write(&recipe, &approved).unwrap();
+        git(repo, &["commit", "-am", "approve the omission"]);
+        git(repo, &["checkout", "-b", "topic"]);
+        for confirmed in [true, false] {
+            if !confirmed {
+                fs::write(&recipe, &needs).unwrap();
+            }
+            git(repo, &["commit", "--allow-empty", "-am", "candidate"]);
+            let head = git(repo, &["rev-parse", "HEAD"]);
+            let (memory, _) = fleet();
+            let site = Site::new(&memory, LINUX).await;
+            site.checkout(repo, true);
+            let worker = &site.worker;
+            fs::write(
+                worker.lane.cfg.installed_recipes("demo").join("demo"),
+                &approved,
+            )
+            .unwrap();
+            let h = site.h.as_ref();
+            let mut ask = gate();
+            ask.body = ready(FIRST).body;
+            ask.body["head"] = head.clone().into();
+            ask.env.about.as_mut().unwrap().head = Some(head);
+            assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+            let row = worker.initial(h, FIRST, json!({"request":ask.to_json()}));
+            let job = worker
+                .prepare(h, &row, &[], &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(job.opts.left_out.contains("lint"), confirmed);
+            worker.free(h, &job.tree_key, &row).await.unwrap();
+        }
+    }
+
+    fn release(repo: &Path, units: &str) {
+        let dir = repo.join("units/release");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("recipe.toml"),
+            RECIPE.replace("unit='demo'", "unit='release'"),
+        )
+        .unwrap();
+        fs::write(dir.join("unit.toml"), "name='release'\n").unwrap();
+        fs::write(dir.join("tests.toml"), "").unwrap();
+        fs::write(
+            dir.join("release.toml"),
+            format!("[[release]]\n[[release.platform]]\nname='linux-x86_64'\nunits=[{units}]\n"),
+        )
+        .unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "release list"]);
+    }
+
+    async fn with_source(site: &Site, repo: &Path) -> Worker {
+        let mut cfg = site.worker.lane.cfg.clone();
+        cfg.placement_sources
+            .insert("demo".into(), repo.to_str().unwrap().into());
+        let peer = cfg.peers.values_mut().next().unwrap();
+        peer.platform = Platform::Linux;
+        peer.arch = "x86_64".into();
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.arch = "x86_64".into();
+        lane.exec = Arc::new(
+            Local::new(
+                lane.cfg.root.clone(),
+                Default::default(),
+                Default::default(),
+            )
+            .on_platform(Platform::Linux),
+        );
+        Worker::new(lane)
+    }
+
+    async fn mac_with_source(site: &Site, repo: &Path) -> Worker {
+        let mut cfg = site.worker.lane.cfg.clone();
+        cfg.placement_sources
+            .insert("demo".into(), repo.to_str().unwrap().into());
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.exec = site.worker.lane.exec.clone();
+        lane.arch = "aarch64".into();
+        Worker::new(lane)
+    }
+
+    #[tokio::test]
+    async fn an_unfetched_head_or_bad_manifest_cannot_stick_the_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        release(repo, "'demo','release'");
+        fs::write(repo.join("units/release/release.toml"), "bad manifest").unwrap();
+        git(repo, &["commit", "-am", "invalid release list"]);
+        for head in ["f".repeat(40), git(repo, &["rev-parse", "HEAD"])] {
+            let (memory, _) = fleet();
+            let mac = Site::new(&memory, MAC).await;
+            let linux = Site::new(&memory, LINUX).await;
+            linux.checkout(repo, false);
+            let passer = mac_with_source(&mac, repo).await;
+            let worker = with_source(&linux, repo).await;
+            let h = mac.h.as_ref();
+            for purpose in ["release", "artifact", "gate"] {
+                let mut ask = gate();
+                if purpose == "gate" {
+                    ask.env.about.as_mut().unwrap().head = Some(head.clone());
+                    ask.body["unit"] = "release".into();
+                    ask.body["head"] = head.clone().into();
+                    ask.body["base"] = head.clone().into();
+                } else {
+                    ask.env.sender = if purpose == "release" {
+                        "release"
+                    } else {
+                        "operator"
+                    }
+                    .into();
+                    ask.env.about = None;
+                    ask.body = json!({"id":FIRST,"purpose":purpose,"head":head,"repo":"demo",
+                        "unit":"release","platform":"linux","arch":"x86_64"});
+                }
+                assert_eq!(passer.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+            }
+            let mut evt = landed(&head);
+            evt.body["units"] = json!([{"unit":"release","platforms":["linux-x86_64"]}]);
+            let id = next_id(&evt, "release-linux-x86_64");
+            passer.handle(mac.h.clone(), &evt).await.unwrap();
+            worker.handle(linux.h.clone(), &evt).await.unwrap();
+            worker.drained().await;
+            let row = get(h, &id).await.unwrap().value;
+            assert_eq!(row["host"], LINUX);
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert!(row["not_run_cause"].is_null());
+            assert_eq!(row["published"], true);
+            assert_eq!(
+                h.doc_get("doc.builder.retire.host-b.demo.1007")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value["builds"],
+                json!([id])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_candidate_recipes_are_rejected_at_checkout_on_the_requested_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        fs::write(repo.join("units/demo/recipe.toml"), target_recipes().1).unwrap();
+        git(repo, &["commit", "-am", "approved omission on main"]);
+        git(repo, &["checkout", "-b", "topic"]);
+        for recipe in [
+            "invalid".into(),
+            RECIPE.replace("unit='demo'", "unit='other'"),
+            RECIPE.replace("repo='demo'", "repo='other'"),
+        ] {
+            fs::write(repo.join("units/demo/recipe.toml"), recipe).unwrap();
+            git(repo, &["commit", "-am", "invalid candidate"]);
+            let head = git(repo, &["rev-parse", "HEAD"]);
+            let (memory, _) = fleet();
+            let mac = Site::new(&memory, MAC).await;
+            let linux = Site::new(&memory, LINUX).await;
+            linux.checkout(repo, true);
+            let passer = mac_with_source(&mac, repo).await;
+            let worker = with_source(&linux, repo).await;
+            let source = "20261218-163500-4c2a22";
+            linux
+                .h
+                .doc_create(&key(source), record(source, "pass"))
+                .await
+                .unwrap();
+            for site in [&mac, &linux] {
+                fs::write(
+                    site.worker.lane.cfg.installed_recipes("demo").join("demo"),
+                    target_recipes().1,
+                )
+                .unwrap();
+            }
+            worker.slots.resize(1, BTreeMap::from([("demo".into(), 1)]));
+            for (purpose, id) in [("ready", FIRST), ("iterate", SECOND), ("custom", THIRD)] {
+                let mut ask = role_request(id);
+                ask.body["purpose"] = purpose.into();
+                ask.body["head"] = head.clone().into();
+                ask.env.about.as_mut().unwrap().head = Some(head.clone());
+                if purpose == "custom" {
+                    ask.body["for"] = source.into();
+                    ask.body["test"] = json!({"steps":["smoke"]});
+                }
+                assert_eq!(
+                    passer.route(mac.h.as_ref(), &ask).await.unwrap().as_deref(),
+                    Some(LINUX)
+                );
+                ask.env.host = Some(LINUX.into());
+                worker.request(linux.h.clone(), &ask).await.unwrap();
+                worker.drained().await;
+                let row = get(linux.h.as_ref(), id).await.unwrap().value;
+                assert_eq!(row["status"], "not-run", "{row}");
+                assert!(row["not_run_cause"].is_null());
+                assert_eq!(row["published"], true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn release_retry_follows_a_successful_producer_retry_and_keeps_the_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        release(repo, "'demo','release'");
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        a.checkout(repo, false);
+        b.checkout(repo, false);
+        let first = with_source(&a, repo).await;
+        let producer = with_source(&b, repo).await;
+        let h = a.h.as_ref();
+        b.control("draining").await;
+        let mut ask = gate();
+        ask.env.sender = "operator".into();
+        ask.env.about = None;
+        ask.body = json!({"id":FIRST,"purpose":"artifact","head":head,"repo":"demo",
+            "unit":"demo","platform":"linux","arch":"x86_64"});
+        ask.env.host = Some(MAC.into());
+        producer.request(b.h.clone(), &ask).await.unwrap();
+        let mut evt = landed(&head);
+        evt.body["units"] = json!([{"unit":"release","platforms":["linux-x86_64"]}]);
+        let id = next_id(&evt, "release-linux-x86_64");
+        first.handle(a.h.clone(), &evt).await.unwrap();
+        assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+        producer.end(b.h.as_ref(), FIRST).await.unwrap();
+        producer.drained().await;
+        first.resume_artifacts(a.h.clone(), false).await.unwrap();
+        first.drained().await;
+        let old = get(h, &id).await.unwrap().value;
+        assert_eq!(old["host"], LINUX);
+        assert_eq!(old["reason"], "release input unavailable", "{old}");
+        assert!(old["not_run_cause"].is_null());
+        b.control("active").await;
+        ask.env.kind = "req.builder.again".into();
+        ask.body = json!({"id":FIRST});
+        producer.request(b.h.clone(), &ask).await.unwrap();
+        producer.drained().await;
+        let input = next_id(&ask, "again");
+        let row = get(h, &input).await.unwrap().value;
+        assert_eq!(row["status"], "pass", "{row}");
+        ask.env.id = "retry-release".into();
+        ask.env.host = None;
+        ask.body = json!({"id":id});
+        assert_eq!(first.route(h, &ask).await.unwrap().as_deref(), Some(MAC));
+        ask.env.host = Some(MAC.into());
+        producer.request(b.h.clone(), &ask).await.unwrap();
+        producer.drained().await;
+        let result = get(h, &next_id(&ask, "again")).await.unwrap().value;
+        assert_eq!(result["status"], "pass", "{result}");
+        assert_eq!(result["packed"][0]["build"], input);
+        assert_eq!(result["retry_of"], id);
+        assert_eq!(result["landing"], old["landing"]);
+        assert_eq!(result["asked"], old["asked"]);
+        assert_eq!(result["host"], MAC);
+    }
+
+    #[tokio::test]
+    async fn unavailable_gate_comparison_keeps_the_platform_and_reports_checkout_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        release(repo, "'demo','release'");
+        let path = repo.join("units/demo/recipe.toml");
+        let (_, approved) = target_recipes();
+        fs::write(&path, &approved).unwrap();
+        git(repo, &["commit", "-am", "approval"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "-b", "topic"]);
+        fs::write(&path, "invalid").unwrap();
+        git(repo, &["commit", "-am", "bad recipe"]);
+        let bad = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "main"]);
+        fs::write(&path, approved.replace("unavailable", "updated")).unwrap();
+        git(repo, &["commit", "-am", "conflicting approval"]);
+        let conflict = git(repo, &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let mac = Site::new(&memory, MAC).await;
+        let linux = Site::new(&memory, LINUX).await;
+        linux.checkout(repo, true);
+        let passer = mac_with_source(&mac, repo).await;
+        let worker = with_source(&linux, repo).await;
+        let missing = "f".repeat(40);
+        for (unit, main, head, id) in [
+            ("demo", &base, &bad, FIRST),
+            ("demo", &conflict, &bad, SECOND),
+            ("release", &base, &missing, THIRD),
+        ] {
+            let mut ask = gate();
+            ask.body["id"] = id.into();
+            ask.body["unit"] = unit.into();
+            ask.body["base"] = main.clone().into();
+            ask.body["head"] = head.clone().into();
+            ask.env.about.as_mut().unwrap().head = Some(head.clone());
+            assert_eq!(
+                passer.route(mac.h.as_ref(), &ask).await.unwrap().as_deref(),
+                Some(LINUX)
+            );
+            ask.env.host = Some(LINUX.into());
+            worker.request(linux.h.clone(), &ask).await.unwrap();
+            worker.drained().await;
+            let row = get(linux.h.as_ref(), id).await.unwrap().value;
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert_eq!(row["host"], LINUX);
+            assert!(row["not_run_cause"].is_null());
+            assert_eq!(row["published"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn release_listed_first_waits_for_its_sibling_and_packs_it_before_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        release(repo, "'demo','release'");
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.checkout(repo, false);
+        let worker = &site.worker;
+        worker.lane.refresh_recipe("demo", "release").unwrap();
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let mut evt = landed(&head);
+        evt.body["units"] = json!([
+            {"unit":"release","platforms":["linux-x86_64"]},
+            {"unit":"demo","platforms":["linux-x86_64"]}
+        ]);
+        let producer = next_id(&evt, "demo-linux-x86_64");
+        let pack = next_id(&evt, "release-linux-x86_64");
+        worker.handle(site.h.clone(), &evt).await.unwrap();
+        worker
+            .record_landing(h, "demo", 1007, json!({"ended":true}))
+            .await
+            .unwrap();
+        assert_eq!(get(h, &producer).await.unwrap().value["status"], "queued");
+        assert!(h.doc_get(&key(&pack)).await.unwrap().is_none());
+        assert!(!site.root.path().join("removed").exists());
+        site.control("active").await;
+        worker.drained().await;
+        let input = get(h, &producer).await.unwrap().value;
+        assert_eq!(input["status"], "pass", "{input}");
+        assert!(!site.root.path().join("removed").exists());
+        worker
+            .resume_artifacts(site.h.clone(), false)
+            .await
+            .unwrap();
+        worker.drained().await;
+        let result = get(h, &pack).await.unwrap().value;
+        assert_eq!(result["status"], "pass", "{result}");
+        assert_eq!(result["packed"][0]["build"], producer);
+        assert!(site.root.path().join("removed").exists());
+    }
+
+    #[tokio::test]
+    async fn gate_uses_the_merged_release_list_and_first_parent_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        release(repo, "'release'");
+        git(repo, &["checkout", "-b", "topic"]);
+        release(repo, "'release','demo'");
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "main"]);
+        fs::write(repo.join("units/demo/changed"), "new on main").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "new package"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.checkout(repo, true);
+        let worker = with_source(&site, repo).await;
+        let h = site.h.as_ref();
+        let mut ask = gate();
+        ask.body["unit"] = "release".into();
+        ask.body["head"] = head.clone().into();
+        ask.env.about.as_mut().unwrap().head = Some(head.clone());
+        ask.body["base"] = base.clone().into();
+        // Disk allocation can change while the object set stays fixed.
+        let objects = || {
+            git(
+                repo,
+                &[
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--batch-check=%(objectname)",
+                ],
+            )
+        };
+        let before = objects();
+        assert!(
+            worker
+                .validate_local(h, &json!({"request":ask.to_json()}), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+        let mut input = record(FIRST, "pass");
+        input["purpose"] = "artifact".into();
+        input["version"] = base.into();
+        h.doc_create(&key(FIRST), input).await.unwrap();
+        fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
+        assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+        assert_eq!(objects(), before);
+        assert!(!site.root.path().join("make.json").exists());
+        git(
+            &site.root.path().join("src"),
+            &["merge", "--no-edit", &head],
+        );
+        let id = field(&ask.body, "id").unwrap();
+        let row = worker.initial(h, id, json!({"request":ask.to_json()}));
+        let job = worker
+            .prepare(h, &row, &[], &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(job.packed[0]["build"], FIRST);
+        worker.free(h, &job.tree_key, &row).await.unwrap();
+    }
+
+    fn new_package(repo: &Path) -> (String, String) {
+        let version = execution::origin(repo);
+        fs::create_dir_all(repo.join("units/next")).unwrap();
+        fs::write(
+            repo.join("units/next/recipe.toml"),
+            RECIPE.replace("unit='demo'", "unit='next'"),
+        )
+        .unwrap();
+        release(repo, "'demo','next','release'");
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        (version, head)
+    }
+
+    #[tokio::test]
+    async fn pre_activation_placement_keeps_the_new_package_with_its_unchanged_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let (version, head) = new_package(repo);
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let worker = with_source(&a, repo).await;
+        let peer = second_linux(&b, &a).await;
+        b.control("draining").await;
+        let h = a.h.as_ref();
+        for (id, unit, v) in [(FIRST, "demo", &version), (SECOND, "next", &head)] {
+            let mut input = record(id, "pass");
+            input["purpose"] = "artifact".into();
+            input["unit"] = unit.into();
+            input["version"] = v.clone().into();
+            input["host"] = MAC.into();
+            fs::create_dir_all(peer.lane.cfg.root.join("artifacts").join(id)).unwrap();
+            h.doc_create(&key(id), input).await.unwrap();
+            peer.refresh_presence(b.h.as_ref(), id).await.unwrap();
+            let (requested, purpose) = if unit == "demo" {
+                ("next", "artifact")
+            } else {
+                ("release", "release")
+            };
+            let body = json!({"id":THIRD,"unit":requested,"purpose":purpose,"repo":"demo","head":head,"platform":"linux","arch":"x86_64"});
+            assert_eq!(
+                worker
+                    .select(h, &body, None, None)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(MAC)
+            );
+        }
+    }
+
+    /// Two builders with the package `demo`, whose files the first has lost since. The
+    /// second is busy. Gives them and the commit that adds the package `next`.
+    async fn lost_input(memory: &MemoryHub, repo: &Path) -> (Site, Site, String) {
+        let (version, head) = new_package(repo);
+        let mut a = Site::new(memory, LINUX).await;
+        let mut b = Site::new(memory, MAC).await;
+        let owner = with_source(&a, repo).await;
+        let peer = with_source(&b, repo).await;
+        for (worker, site, id) in [(&owner, &a, FIRST), (&peer, &b, SECOND)] {
+            let mut input = record(id, "pass");
+            input["purpose"] = "artifact".into();
+            input["version"] = version.clone().into();
+            input["host"] = worker.lane.cfg.host.clone().into();
+            fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(id)).unwrap();
+            site.h.doc_create(&key(id), input).await.unwrap();
+            worker.refresh_presence(site.h.as_ref(), id).await.unwrap();
+        }
+        fs::remove_dir(owner.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
+        let mut busy = record(THIRD, "running");
+        busy["host"] = MAC.into();
+        b.h.doc_create(&key(THIRD), busy).await.unwrap();
+        a.worker = owner;
+        b.worker = peer;
+        (a, b, head)
+    }
+
+    #[tokio::test]
+    async fn peer_first_landing_moves_before_submission_when_the_owner_lost_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, _) = fleet();
+        let (a, b, head) = lost_input(&memory, dir.path()).await;
+        let (owner, peer, h) = (&a.worker, &b.worker, a.h.as_ref());
+        let mut event = landed(&head);
+        event.body["units"] = json!([{"unit":"next","platforms":["linux-x86_64"]}]);
+        let id = next_id(&event, "next-linux-x86_64");
+        let name = format!("doc.builder.artifact-owner.{id}");
+        peer.handle(b.h.clone(), &event).await.unwrap();
+        assert_eq!(
+            h.doc_get(&name).await.unwrap().unwrap().value["host"],
+            LINUX
+        );
+        assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], true);
+        owner.handle(a.h.clone(), &event).await.unwrap();
+        assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], false);
+        let claim = h.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(claim["host"], MAC);
+        assert!(claim["submission"].is_null());
+        assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+        b.control("draining").await;
+        peer.resume_artifacts(b.h.clone(), false).await.unwrap();
+        owner.handle(a.h.clone(), &event).await.unwrap();
+        assert_eq!(get(h, &id).await.unwrap().value["host"], MAC);
+        assert_eq!(
+            memory
+                .writes()
+                .iter()
+                .filter(|w| w.name == key(&id))
+                .count(),
+            1
+        );
+        peer.quiesce();
+        peer.drained().await;
+    }
+
+    #[tokio::test]
+    async fn a_passed_artifact_request_leaves_a_builder_that_lost_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, _) = fleet();
+        let (a, b, head) = lost_input(&memory, dir.path()).await;
+        // Accepted builds stay queued.
+        a.control("draining").await;
+        b.control("draining").await;
+        let h = a.h.as_ref();
+        let op = memory.connect("operator");
+        let until = op.clock().now() + chrono::Duration::seconds(30);
+        let body = |id: &str| {
+            json!({"id":id,"repo":"demo","unit":"next","head":head,"purpose":"artifact",
+                "platform":"linux","arch":"x86_64"})
+        };
+        let draft = |ask: &str, body: Value| Draft::new("req.builder.run", body).v(2).id(ask);
+        let id = "20261218-163500-4c2a22";
+
+        // The peer trusts the record of the lost files, and passes the request on.
+        let mut peer = b.serve().await;
+        let ask = op.request(draft("passed", body(id)), until);
+        let receive = async {
+            peer.wait(|s| !s.passed.is_empty()).await;
+            a.serve().await
+        };
+        let (answer, owner) = tokio::join!(ask, receive);
+        let answer = reply(answer);
+        assert_eq!(answer.env.sender, "builder.host-a");
+        assert_eq!(answer.body["state"], "refused");
+        let reason = answer.body["reason"].as_str().unwrap();
+        assert!(reason.contains("`--host host-b`"), "{reason}");
+        assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], false);
+        assert!(h.doc_get(&key(id)).await.unwrap().is_none());
+
+        // Asked again, it goes by what each builder has now.
+        let answer = reply(op.request(draft("anew", body(id)), until).await);
+        assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+        assert_eq!(get(h, id).await.unwrap().value["host"], MAC);
+
+        // One that names the builder stays there, in its body or by its address.
+        let pinned = "20261218-163500-4c2a24";
+        let route = "doc.builder.request-host.req.builder.run.pinned";
+        let passed = json!({"host":LINUX,"passed":true});
+        h.doc_create(route, passed).await.unwrap();
+        let mut ask = gate();
+        ask.env.id = "pinned".into();
+        ask.env.sender = "operator".into();
+        ask.env.host = Some(LINUX.into());
+        ask.body = body(pinned);
+        assert!(a.worker.request(a.h.clone(), &ask).await.is_err());
+        ask.body["host"] = LINUX.into();
+        a.worker.request(a.h.clone(), &ask).await.unwrap();
+        assert_eq!(get(h, pinned).await.unwrap().value["host"], LINUX);
+        let addressed = "20261218-163500-4c2a23";
+        let ask = draft("addressed", body(addressed)).host(LINUX);
+        let answer = reply(op.request(ask, until).await);
+        assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+        assert_eq!(get(h, addressed).await.unwrap().value["host"], LINUX);
+
+        // A retry follows its saved work, though the peer has more of the packages.
+        let ended = "20261218-163500-4c2a25";
+        let mut saved = record(ended, "not-run");
+        saved["purpose"] = "artifact".into();
+        saved["unit"] = "next".into();
+        saved["head"] = head.clone().into();
+        saved["asked"] = json!({"event":{"body":body(ended)}});
+        h.doc_create(&key(ended), saved).await.unwrap();
+        let again = Draft::new("req.builder.again", json!({"id":ended}));
+        let answer = reply(op.request(again.v(2).id("retry"), until).await);
+        assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+        assert_eq!(answer.env.sender, "builder.host-a");
+        let retry = answer.body["value"]["id"].as_str().unwrap();
+        assert_eq!(get(h, retry).await.unwrap().value["host"], LINUX);
+        owner.stop().await.unwrap();
+        peer.stop().await.unwrap();
+        for worker in [&a.worker, &b.worker] {
+            worker.quiesce();
+            worker.drained().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_landings_meet_at_the_running_producer_for_the_release() {
+        // Whether the running build has recorded its version yet.
+        for recorded in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path();
+            let (_, one) = new_package(repo);
+            let change = |unit: &str| {
+                fs::write(repo.join("units").join(unit).join("changed"), unit).unwrap();
+                git(repo, &["add", "."]);
+                git(repo, &["commit", "-m", unit]);
+                git(repo, &["rev-parse", "HEAD"])
+            };
+            let two = change("demo");
+            let three = change("next");
+            let (memory, _) = fleet();
+            let a = Site::new(&memory, LINUX).await;
+            let b = Site::new(&memory, MAC).await;
+            let owner = with_source(&a, repo).await;
+            let peer = with_source(&b, repo).await;
+            let h = a.h.as_ref();
+            // Accepted builds stay queued, and only the first host can take the first one.
+            a.control("draining").await;
+            b.control("retired").await;
+            let mut first = landed(&one);
+            first.body["units"] = json!([{"unit":"next","platforms":["linux-x86_64"]}]);
+            let next = next_id(&first, "next-linux-x86_64");
+            owner.handle(a.h.clone(), &first).await.unwrap();
+            let mut running = get(h, &next).await.unwrap().value;
+            assert_eq!(running["host"], LINUX);
+            running["status"] = "running".into();
+            if recorded {
+                running["version"] = one.clone().into();
+            }
+            owner::replace(h, &key(&next), running).await.unwrap();
+            b.control("draining").await;
+
+            // A pending build of another version draws nothing: the load decides.
+            let body = json!({"id":THIRD,"unit":"demo","purpose":"artifact","repo":"demo",
+                "head":three,"platform":"linux","arch":"x86_64"});
+            let other = peer.select(b.h.as_ref(), &body, None, None).await;
+            assert_eq!(other.unwrap().as_deref(), Some(MAC));
+
+            let mut second = landed(&two);
+            second.env.id = "second-landing".into();
+            second.env.about.as_mut().unwrap().issue = Some(1008);
+            second.body["units"] = json!([
+                {"unit":"demo","platforms":["linux-x86_64"]},
+                {"unit":"release","platforms":["linux-x86_64"]}
+            ]);
+            let demo = next_id(&second, "demo-linux-x86_64");
+            let release = next_id(&second, "release-linux-x86_64");
+            peer.handle(b.h.clone(), &second).await.unwrap();
+            let claim = h.doc_get(&claim_doc(&demo)).await.unwrap().unwrap().value;
+            assert_eq!(claim["host"], LINUX, "recorded={recorded}");
+            owner.handle(a.h.clone(), &second).await.unwrap();
+            assert_eq!(get(h, &demo).await.unwrap().value["host"], LINUX);
+            assert!(h.doc_get(&key(&release)).await.unwrap().is_none());
+
+            for (id, version) in [(&next, &one), (&demo, &two)] {
+                fs::create_dir_all(owner.lane.cfg.root.join("artifacts").join(id)).unwrap();
+                let mut row = get(h, id).await.unwrap().value;
+                row["status"] = "pass".into();
+                row["version"] = version.clone().into();
+                row["package_present"] = true.into();
+                owner::replace(h, &key(id), row).await.unwrap();
+            }
+            owner.resume_artifacts(a.h.clone(), false).await.unwrap();
+            let pack = get(h, &release).await.unwrap().value;
+            assert_eq!(pack["host"], LINUX);
+            assert_eq!(pack["status"], "queued");
+            for worker in [&owner, &peer] {
+                worker.quiesce();
+                worker.drained().await;
+            }
+        }
+    }
+}

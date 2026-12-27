@@ -30,7 +30,8 @@ pub struct Tuning {
     pub changes_kept: u32,
     /// The proposals that a thread's record keeps, and the most that can be open in it.
     pub proposals_kept: u32,
-    /// KiB of one text in a record: a message, the context, the question.
+    /// KiB of one text in a record: a message, the context, the question. A release question's
+    /// context uses `record_kib` instead.
     pub text_kib: u32,
     /// KiB of a whole record.
     pub record_kib: u32,

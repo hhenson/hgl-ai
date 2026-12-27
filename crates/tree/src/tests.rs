@@ -2415,6 +2415,41 @@ fn salvage_patches(e: &Env, who: &str, n: u64) -> Vec<PathBuf> {
 
 #[cfg(feature = "integration-tests")]
 #[test]
+fn branch_merged_uses_fresh_origin_tips_even_after_deletion() {
+    let e = env();
+    e.trees.ensure_clone("demo").unwrap();
+    let merged = |base| {
+        e.trees
+            .branch_merged("demo", base, "task/one", || panic!("unexpected PR read"))
+            .unwrap()
+    };
+    push(&e, &e.seed, "task/one");
+    assert!(merged("main")); // No commits of its own.
+    e.git.run(&e.seed, ["checkout", "-b", "task/one"]).unwrap();
+    commit(&e.git, &e.seed, "one", "one", "one");
+    push(&e, &e.seed, "task/one");
+    e.git.run(&e.seed, ["checkout", "main"]).unwrap();
+    let mut args = testing::IDENTITY.to_vec();
+    args.extend(["merge", "--no-ff", "--no-edit", "task/one"]);
+    e.git.run(&e.seed, args).unwrap();
+    push(&e, &e.seed, "release/next");
+    assert!(merged("release/next"));
+    assert!(
+        !e.trees
+            .branch_merged("demo", "main", "task/one", || Ok(false))
+            .unwrap()
+    );
+    push(&e, &e.seed, "main");
+    assert!(merged("main"));
+    e.trees.ensure_clone("demo").unwrap();
+    e.git
+        .run(&e.seed, ["push", "origin", "--delete", "task/one"])
+        .unwrap();
+    assert!(!merged("main")); // Tracking ref remains in the shared clone.
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
 fn a_failed_branch_listing_or_fetch_fails_the_check_before_a_turn() {
     let e = env();
     let (w1, src1, src2, branch) = two_trees(&e, 89);

@@ -246,11 +246,17 @@ fn gated(dir: &str) -> String {
     [
         "cargo fmt --check",
         "cargo clippy --all-targets --locked -- -D warnings",
-        "cargo clippy --all-targets --all-features --locked -- -D warnings",
+        // The kit lints its integration cases, a unit only compiles them (#6083).
+        if dir == "kit" {
+            "cargo clippy --all-targets --all-features --locked -- -D warnings"
+        } else {
+            "cargo check --all-targets --all-features --locked"
+        },
         "cargo test --locked",
     ]
+    .into_iter()
     .map(|command| format!("{dir}: {command}\n"))
-    .concat()
+    .collect()
 }
 
 #[test]
@@ -566,7 +572,7 @@ fn a_pass_of_the_unit_tier_is_no_pass_of_the_integration_tier() {
 #[test]
 fn the_landing_test_is_linted_by_the_hub_run_and_has_its_own_integration_run() {
     let gate = Gate::new();
-    let lint = "integration/landing: cargo fmt --check\nintegration/landing: cargo clippy --all-targets --locked -- -D warnings\n";
+    let lint = "integration/landing: cargo fmt --check\n";
     assert_output(
         gate.run(&["--hub", "landing"]),
         2,
@@ -599,6 +605,28 @@ fn the_landing_test_is_linted_by_the_hub_run_and_has_its_own_integration_run() {
     gate.change(&[("kit/src/lib.rs", "// change\n")]);
     assert_output(gate.run(&["--hub"]), 0, &[]);
     assert_eq!(gate.log(), [&gated("units/rules"), lint].concat());
+}
+
+#[test]
+fn landing_requires_the_recipe_runner_before_it_can_run_the_launcher() {
+    let gate = Gate::new();
+    gate.stub("sqlite3", "");
+    gate.change(&[
+        ("Cargo.toml", "[workspace]\n"),
+        ("integration.toml", "invalid recipe\n"),
+        ("integration/landing/Cargo.toml", "[package]\n[workspace]\n"),
+        ("integration/landing/run.sh", "echo launched >>\"$LOG\"\n"),
+    ]);
+    let args = ["--integration", "--hub", "landing"];
+    // Even a caller with HGL_AI_CI set must use the root recipe.
+    for env in [&[("HGL_AI_CI", "")][..], &[]] {
+        assert_output(
+            gate.run_env(&args, env),
+            1,
+            &["FAIL missing integration recipe runner"],
+        );
+        assert_eq!(gate.log(), "");
+    }
 }
 
 #[test]

@@ -119,6 +119,9 @@ struct Sent {
     /// The request that it was sent for. None: the document is from before #5280.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<String>,
+    /// The account that sent the write. Older records have no saved account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer: Option<u64>,
     /// The last record of the issue's timeline before it, or 0 where none was recent.
     after: u64,
     /// The label that it renames.
@@ -453,7 +456,7 @@ async fn attempt(
     if let Some(settled) = &saved.record.settled {
         return repeat(&target, settled).await;
     }
-    // A write is found again by its account, so none is made as another one.
+    // New writes must use the account named in the current configuration.
     target.writer = provider::writer(repo).await?;
     let row = ingress.rows.listed(&asked.repo);
     if row.is_some_and(|row| row.writer_id != target.writer) {
@@ -463,6 +466,7 @@ async fn attempt(
     }
     let clock = hub.clock();
     loop {
+        let read_at = clock.now();
         let plan = match target.look(&saved.record).await? {
             Look::There(value) => {
                 copy(ingress, asked, value["number"].as_u64());
@@ -519,7 +523,9 @@ async fn attempt(
                     now
                 }
             };
-            if clock.now() < since + chrono::Duration::seconds(settle.into()) {
+            // Measure settlement at the start of the absence read so a slow read that
+            // began before the deadline cannot permit a duplicate send.
+            if read_at < since + chrono::Duration::seconds(settle.into()) {
                 return Err(again(
                     "the forge gave no answer to the write and does not show it",
                 ));
@@ -543,6 +549,7 @@ async fn attempt(
             at: clock.now(),
             dispatched_at: None,
             request: Some(asked.request.clone()),
+            writer: Some(target.writer),
             after: plan.after,
             label: plan.label,
             answered: false,

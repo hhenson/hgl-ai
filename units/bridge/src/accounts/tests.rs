@@ -200,6 +200,56 @@ async fn a_login_is_reported_with_its_own_times_before_any_rules() {
     t.shows("main", "ok", "signed in as 0123456789ab").await;
 }
 
+#[test]
+fn health_names_unregistered_logins_of_this_host() {
+    let mut t = T::new();
+    let opts: Options = serde_json::from_value(json!({
+        "host": PLAYED_HOST,
+        "roles": "roles",
+        "data_dir": "data",
+    }))
+    .unwrap();
+    let rules = json!({"accounts": {
+        "missing": {"host": PLAYED_HOST, "runtime": "codex", "user": "hgl"},
+        "remote": {"host": "second", "runtime": "agy", "user": "hgl"},
+    }});
+    t.accounts.set(&t.bus, &opts, &opts.tuning, &rules);
+    let checks = t.accounts.shown.checks();
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].line().contains("login missing:"));
+    assert!(checks[0].line().contains("not registered on this host"));
+
+    t.accounts.set(&t.bus, &opts, &opts.tuning, &Value::Null);
+    assert!(t.accounts.shown.checks().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_shows_a_missing_login_directory_before_the_hub_confirms_it() {
+    let mut t = T::new();
+    t.follow(&logins(&[("main", "hgl")]), &Value::Null);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+    t.shows("main", "ok", "signed in").await;
+
+    t.p.hub.cut("evt.bridge.account", 0);
+    t.advance(900);
+    t.describe(true).await;
+    let asked = t.next("usage").await;
+    let result = json!({"error":"private words","code":"no-login"});
+    let _ = asked.answer.send(Ok(Said { exit: 1, result }));
+    t.shows("main", "warn", "not confirmed").await;
+    t.shows("main", "warn", "login directory missing").await;
+    t.reported(1).await;
+
+    t.advance(60);
+    assert_eq!(t.reported(2).await[1].body["signed_in"], false);
+    t.shows("main", "warn", "login directory missing").await;
+
+    t.quiet().await;
+    t.advance(60);
+    t.reading(0, figures(FIRST, OLD), 3).await;
+    t.shows("main", "ok", "signed in").await;
+}
+
 /// #3803: a login that is signed in again is not held for the rest of `usage_every_s`.
 #[tokio::test(start_paused = true)]
 async fn a_signed_out_login_is_read_again_after_the_least_time() {
@@ -458,7 +508,7 @@ fn another_users_adaptor_runs_through_installs_helper() {
     let of = |opts: &Options, own| Program::of(opts, &login("hgl"), own);
     assert_eq!(
         of(&opts, Some("hgl")),
-        Program("seat-claude".into(), vec![])
+        Program::new("seat-claude".into(), vec![])
     );
     let helper = [
         "-n",
@@ -469,12 +519,34 @@ fn another_users_adaptor_runs_through_installs_helper() {
         "/usr/local/libexec/hgl-v3-seat",
         "claude",
     ];
-    let helped = Program("/usr/bin/sudo".into(), helper.map(str::to_owned).into());
+    let helped = Program::new("/usr/bin/sudo".into(), helper.map(str::to_owned).into());
     assert_eq!(of(&opts, Some("bridge")), helped);
     opts.adaptors.insert("claude".into(), "/opt/seat".into());
-    assert_eq!(of(&opts, Some("hgl")), Program("/opt/seat".into(), vec![]));
+    assert_eq!(
+        of(&opts, Some("hgl")),
+        Program::new("/opt/seat".into(), vec![])
+    );
     // A row that names an own program says nothing of another user's.
     assert_eq!(of(&opts, None), helped);
+
+    let file = PathBuf::from("selected-host.toml");
+    opts.file = Some(file.clone());
+    for words in [
+        &["describe", "--json"][..],
+        &["usage", "--account", "main", "--json"][..],
+    ] {
+        let direct = of(&opts, Some("hgl")).command(words);
+        assert!(direct.as_std().get_envs().any(|(key, value)| {
+            key == kit::settings::HOST_FILE_ENV && value == Some(file.as_os_str())
+        }));
+        let other = of(&opts, Some("bridge")).command(words);
+        assert!(
+            !other
+                .as_std()
+                .get_envs()
+                .any(|(key, _)| key == kit::settings::HOST_FILE_ENV)
+        );
+    }
 }
 
 /// A name that sudo or an adaptor could take for an option runs nothing.
@@ -784,4 +856,177 @@ async fn last_turns_of_another_shape_stop_neither_bridge() {
         let at = utc_stamp(at);
         assert_eq!(told, json!({"main":{"ended_at":at,"ran_out_at":at}}));
     }
+}
+
+/// Replacing a login's file (a renewal) wakes a fresh reading at once, even
+/// while the reader is waiting out `usage_every_s` or `usage_min_s`.
+#[tokio::test(start_paused = true)]
+async fn renewing_a_login_file_triggers_an_immediate_reading() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |text: &str| {
+        let stage = dir.join(".tmp-main");
+        std::fs::write(&stage, text).unwrap();
+        std::fs::rename(&stage, dir.join("main.toml")).unwrap();
+    };
+    let text = "[login]\nruntime = 'claude'\nuser = 'hgl'\nlogin_dir = true\n";
+    put(text);
+
+    let mut t = T::new();
+    let first = logins::load(tmp.path());
+    let empty = BTreeMap::new();
+    let (merged, stamps) = first.apply(&empty, &empty, &BTreeMap::new(), &empty);
+    t.accounts.set_stamps(stamps.clone());
+    t.follow(&merged, &Value::Null);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+
+    // A reload with the same stamp wakes nothing.
+    t.accounts.set_stamps(stamps.clone());
+    t.follow(&merged, &Value::Null);
+    t.quiet().await;
+
+    // Atomic replace (renewal) with identical fields produces a new stamp and wakes at once.
+    put(text);
+    let renewed = logins::load(tmp.path());
+    let (merged2, stamps2) = renewed.apply(&BTreeMap::new(), &merged, &stamps, &merged);
+    assert_ne!(stamps2, stamps);
+    t.accounts.set_stamps(stamps2);
+    t.follow(&merged2, &Value::Null);
+    t.asks_now().await;
+    t.reading(0, figures("8b4d0f2c3e55", OLD), 2).await;
+    let events = t.reported(2).await;
+    assert_eq!(events[1].body["account"], "8b4d0f2c3e55");
+}
+
+/// Renewing a login's file immediately clears standing figures for new
+/// admissions and fences out any in-flight reading started before the renewal
+/// so a stale fingerprint can neither admit a new turn nor overwrite the
+/// renewed state (hgl-ai#5684).
+#[tokio::test(start_paused = true)]
+async fn an_in_flight_reading_from_before_a_renewal_is_discarded_and_blocks_admissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let user = own_user().unwrap();
+    let text = format!("[login]\nruntime = 'claude'\nuser = '{user}'\nlogin_dir = true\n");
+    let put = || {
+        let stage = dir.join(".tmp-main");
+        std::fs::write(&stage, &text).unwrap();
+        std::fs::rename(&stage, dir.join("main.toml")).unwrap();
+    };
+    put();
+
+    let mut t = T::new();
+    let empty = BTreeMap::new();
+    let no_stamps = BTreeMap::new();
+    let (merged, stamps) = logins::load(tmp.path()).apply(&empty, &empty, &no_stamps, &empty);
+    t.accounts.set_stamps(stamps.clone());
+    t.follow(&merged, &Value::Null);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+
+    let state = RunState {
+        rules: json!({"accounts":{"main":{"host":PLAYED_HOST,"user":user,"runtime":"claude"}}}),
+        ..Default::default()
+    };
+    let binding = json!({"number":1,"host":PLAYED_HOST,"account":"main","runtime":"claude",
+        "family":"claude","model":"opus"});
+    let cfg = SeatConfig {
+        name: "worker.impl.demo.12".into(),
+        role: "implementor".into(),
+        binding,
+        text: String::new(),
+    };
+    let task = json!({"repo":"demo","issue":12});
+    let now = parse_stamp(NOW).unwrap();
+    assert_eq!(
+        t.accounts.shown.admit(&cfg, &task, &state, now),
+        Ok(Some(FIRST.into()))
+    );
+
+    // Start a scheduled reading and hold its `usage` answer in flight.
+    t.advance(900);
+    t.describe(true).await;
+    let in_flight = t.next("usage").await;
+
+    // Renew while that older reading is still in flight.
+    put();
+    let (merged2, stamps2) = logins::load(tmp.path()).apply(&empty, &merged, &stamps, &merged);
+    assert_ne!(stamps2, stamps);
+    t.accounts.set_stamps(stamps2);
+    t.follow(&merged2, &Value::Null);
+
+    // Standing figures are cleared immediately: no new admission on the old fingerprint.
+    assert_eq!(
+        t.accounts.shown.admit(&cfg, &task, &state, now),
+        Err(Bar::Unread)
+    );
+    assert_eq!(t.accounts.shown.account(&cfg), None);
+
+    // While the pre-renewal reading is still withheld, the reader cancels it
+    // and starts a fresh reading at the new generation immediately.
+    t.asks_now().await;
+    assert!(in_flight.answer.is_closed());
+    assert_eq!(
+        t.accounts.shown.admit(&cfg, &task, &state, now),
+        Err(Bar::Unread)
+    );
+    assert_eq!(t.reported(1).await.len(), 1);
+
+    // Only the post-renewal reading publishes and re-opens admissions.
+    t.reading(0, figures("8b4d0f2c3e55", OLD), 2).await;
+    assert!(
+        in_flight
+            .answer
+            .send(Ok(Said {
+                exit: 0,
+                result: figures(FIRST, OLD),
+            }))
+            .is_err()
+    );
+    assert_eq!(
+        t.accounts.shown.admit(&cfg, &task, &state, now),
+        Ok(Some("8b4d0f2c3e55".into()))
+    );
+}
+
+/// Renewing a login's file while a failed publication is sleeping for its retry
+/// wakes a fresh reading at once instead of waiting out `usage_min_s` (hgl-ai#5684).
+#[tokio::test(start_paused = true)]
+async fn renewing_during_a_publish_retry_sleep_wakes_a_fresh_reading_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "[login]\nruntime = 'claude'\nuser = 'hgl'\nlogin_dir = true\n";
+    let put = || {
+        let stage = dir.join(".tmp-main");
+        std::fs::write(&stage, text).unwrap();
+        std::fs::rename(&stage, dir.join("main.toml")).unwrap();
+    };
+    put();
+
+    let mut t = T::new();
+    t.p.hub.cut("evt.bridge.account", 0);
+    let empty = BTreeMap::new();
+    let no_stamps = BTreeMap::new();
+    let (merged, stamps) = logins::load(tmp.path()).apply(&empty, &empty, &no_stamps, &empty);
+    t.accounts.set_stamps(stamps.clone());
+    t.follow(&merged, &Value::Null);
+    t.describe(true).await;
+    let asked = t.next("usage").await;
+    let result = figures(FIRST, OLD);
+    let _ = asked.answer.send(Ok(Said { exit: 0, result }));
+    t.shows("main", "warn", "not confirmed").await;
+    t.reported(0).await;
+
+    // Renew without advancing the clock: retry sleep is cancelled and a fresh reading starts now.
+    put();
+    let (merged2, stamps2) = logins::load(tmp.path()).apply(&empty, &merged, &stamps, &merged);
+    assert_ne!(stamps2, stamps);
+    t.accounts.set_stamps(stamps2);
+    t.follow(&merged2, &Value::Null);
+    t.asks_now().await;
+    t.reading(0, figures("8b4d0f2c3e55", OLD), 1).await;
+    let events = t.reported(1).await;
+    assert_eq!(events[0].body["account"], "8b4d0f2c3e55");
 }

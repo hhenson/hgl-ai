@@ -58,7 +58,8 @@ pub const MAX_PAYLOAD: &str = "4MB";
 /// How long an event and a note are kept (v2's `NOTES_MAX_AGE`). A request has no age:
 /// it is kept until its unit has taken it (hgl-ai#2384).
 pub const MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
-/// A message published again with its id in this time is stored once (PROTO-9).
+/// A message published again with its id in this time is stored once (PROTO-9). Set here for
+/// both hubs: the hub in memory keeps to it by its clock.
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(86_400);
 /// The readers of replies, created only with a filter, which each identity's own
 /// permission narrows to its replies ([`Layout::publish_allow`]).
@@ -529,8 +530,9 @@ impl Layout {
         Ok(self)
     }
 
-    /// What `account` reads, as filters of `evt.`, `note.` and `doc.`: its own names, what
-    /// it consumes, and what its `access` rows add. `None`: every read is open to it.
+    /// What `account` reads: its own names, what it consumes, and what its `access`
+    /// rows add. Keep metadata and canary marks separate from subject filters.
+    /// `None`: every read is open to it.
     pub fn reads_of(&self, account: &str) -> Option<Vec<String>> {
         let consumed = self.consumed.as_ref()?;
         let unit = self.units.iter().find(|u| u.unit == account)?;
@@ -552,10 +554,12 @@ impl Layout {
                     out.extend(of.flat_map(|s| s.subjects.iter().cloned()));
                 }
                 Target::LastForSubject { subject, .. } => out.push(subject.clone()),
-                Target::AccountInfo {}
-                | Target::StreamInfo { .. }
-                | Target::Subjects { .. }
-                | Target::Canary { .. } => {}
+                Target::StreamInfo { stream } => out.push(format!("info.{stream}")),
+                Target::Canary { bucket } => {
+                    out.push(format!("info.KV_{bucket}"));
+                    out.push(format!("canary.{bucket}"));
+                }
+                Target::AccountInfo {} | Target::Subjects { .. } => {}
             }
         }
         out.sort();

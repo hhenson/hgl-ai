@@ -517,11 +517,15 @@ fn a_stage_needs_the_current_main_when_the_document_says_so() {
         main: MainFact::Disjoint,
         ..neon(5, "r7")
     };
-    assert_eq!(
-        line(text, 1, &gpt_change(), &[disjoint]),
-        "missing (policy r1, rule r, path p: s missing; r7 seq 5: main: reviewed an earlier main, needs current)"
-    );
-    assert!(judge(Ok(&doc(text, 1)), &gpt_change(), &[neon(5, "r7")]).holds());
+    // Even a possible carry cannot use the train's base comparison here.
+    for extra in ["", "train_main = \"stacked\"", "train_main = \"any\""] {
+        let text = format!("{text}{extra}");
+        assert_eq!(
+            line(&text, 1, &gpt_change(), std::slice::from_ref(&disjoint)),
+            "missing (policy r1, rule r, path p: s missing; r7 seq 5: main: reviewed an earlier main, needs current)"
+        );
+        assert!(judge(Ok(&doc(&text, 1)), &gpt_change(), &[neon(5, "r7")]).holds());
+    }
 }
 
 #[test]

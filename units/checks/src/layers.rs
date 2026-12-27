@@ -5,7 +5,7 @@
 //! Rules: `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`,
 //! `layer-cap` and `layer-near-cap` (advisory).
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use hgl_ai_kit::command::{Ctx, Done};
@@ -61,13 +61,15 @@ pub fn run(ctx: &Ctx) -> Result<Done> {
         bail!("{}: not a directory", root.display());
     }
     let input = Input::read(ctx, &options, false)?;
-    check(input.head.as_ref(), &files)?.finish()
+    check(input.head.as_ref(), &files)?
+        .only(&options.rules)
+        .finish()
 }
 
 fn parse_args(ctx: &Ctx) -> Result<(Options, Vec<String>)> {
     let mut options = Options::default();
     let mut files = Vec::new();
-    let mut it = options::command_args(ctx).iter().skip(1);
+    let mut it = options::command_args(ctx).iter().skip(1).peekable();
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
@@ -75,21 +77,19 @@ fn parse_args(ctx: &Ctx) -> Result<(Options, Vec<String>)> {
         };
         match flag {
             "--root" => {
-                let value = match inline {
-                    Some(v) => v,
-                    None => it
-                        .next()
-                        .cloned()
-                        .ok_or_else(|| anyhow::anyhow!("--root needs a value"))?,
-                };
-                options.root = Some(PathBuf::from(value));
+                let value = inline.or_else(|| it.next().cloned());
+                options.root = Some(options::root(value)?);
+            }
+            "--rule" => {
+                let value = options::option_value(inline, &mut it);
+                options.rules.push(options::rule(value)?);
             }
             _ if arg.starts_with('-') => bail!("unknown option {arg}"),
             _ => files.push(arg.clone()),
         }
     }
-    if ctx.request.is_some() && options.root.is_some() {
-        bail!("a request gives the tree: --root is not taken with it");
+    if ctx.request.is_some() && (options.root.is_some() || !options.rules.is_empty()) {
+        bail!("a request gives the tree: --root and --rule are not taken with it");
     }
     if files.is_empty() {
         bail!("layers needs at least one file");
@@ -108,7 +108,8 @@ pub fn check(source: &dyn Source, files: &[String]) -> Result<Report> {
     let mut rows: Vec<LayerRow> = Vec::new();
     let mut seen_layers: BTreeMap<String, String> = BTreeMap::new();
 
-    for file in files {
+    let mut seen_files = BTreeSet::new();
+    for file in files.iter().filter(|file| seen_files.insert(*file)) {
         let Some(bytes) = source.read_bytes(file)? else {
             report.push(Finding::new("layer-head", file, "file not found"));
             continue;
@@ -547,7 +548,7 @@ fn check_glossary_item(
 mod tests {
     use super::*;
     use crate::source::Mem;
-    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_NOT_READY, WithValue, exit_code_for};
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_NOT_READY, EXIT_USAGE, WithValue, exit_code_for};
 
     const SPEC_EXAMPLE: &str = "\
 <!-- hgl-ai:layer core; cap 6000; keeper architect -->
@@ -927,6 +928,11 @@ mod tests {
             "a request gives the tree",
         );
         bad(
+            &["layers", "--rule=layer-cap", "a.md"],
+            true,
+            "a request gives the tree",
+        );
+        bad(
             &["layers", "--base", "main", "a.md"],
             false,
             "unknown option --base",
@@ -938,5 +944,32 @@ mod tests {
             "not a plain repository path",
         );
         bad(&["layers", ""], true, "not a plain repository path");
+    }
+
+    #[test]
+    fn rule_options_stand_beside_the_files() {
+        let ctx = |args: &[&str]| Ctx {
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+            ..Ctx::default()
+        };
+        let (options, files) = parse_args(&ctx(&[
+            "layers",
+            "--rule",
+            "layer-cap",
+            "a.md",
+            "--rule=layer-line",
+            "b.md",
+        ]))
+        .unwrap();
+        assert_eq!(options.rules, ["layer-cap", "layer-line"]);
+        assert_eq!(files, ["a.md", "b.md"]);
+
+        for args in [
+            &["layers", "a.md", "--rule"][..],
+            &["layers", "--rule=", "a.md"][..],
+        ] {
+            let err = parse_args(&ctx(args)).unwrap_err();
+            assert_eq!(exit_code_for(&err), EXIT_USAGE, "{args:?}: {err:#}");
+        }
     }
 }

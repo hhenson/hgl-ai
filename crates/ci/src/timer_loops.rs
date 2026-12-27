@@ -155,6 +155,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "running turn's soft deadline and its event's hub retry backoff",
     ),
     (
+        "crates/roles/src/silence.rs",
+        "observe",
+        "agent inactivity deadline and operator alert retry backoff (#5672)",
+    ),
+    (
         "crates/bridge/src/inbox_record.rs",
         "sync_release_tries",
         "durable release nak retry backoff",
@@ -173,6 +178,11 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "crates/bridge/src/seat_lease.rs",
         "take_seat",
         "seat lease acquisition retry backoff",
+    ),
+    (
+        "crates/bridge/src/seat_lease.rs",
+        "read_lease_timing",
+        "hub retry backoff until the seat lease lifetime is known (#5857)",
     ),
     (
         "crates/bus/src/decision.rs",

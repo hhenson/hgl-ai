@@ -3,6 +3,7 @@
 use crate::{
     Assessment, LandingSettings, Requirement, Rules, Task,
     events::Landing,
+    evt::{At, Origin},
     pull::{Current, Observation, Pull},
     writers::Writers,
 };
@@ -98,6 +99,8 @@ pub(crate) struct Visit {
     pub from: u64,
     /// The EVT place after which evidence can belong to it.
     pub after: u64,
+    /// A reopening needs a new Ready even when it keeps the same head.
+    pub ready_after: u64,
 }
 
 impl Visit {
@@ -109,9 +112,20 @@ impl Visit {
     }
 }
 
+/// The topic seat and the role that a Ready came from.
+fn topic(m: &Message) -> Option<(String, String)> {
+    match m.env.seat_parts.as_ref().map(|p| &p.seat) {
+        Some(hgl_ai_kit::Seat::Topic { name, .. }) => Some((name.clone(), m.env.role.clone()?)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Ready {
     at: u64,
+    /// The EVT that `at` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     pr: Option<u64>,
     topic: Option<(String, String)>,
 }
@@ -226,7 +240,21 @@ impl History {
             head: current.head?.clone(),
             from: current.returned,
             after: current.evidence_after,
+            ready_after: current.ready_after,
         })
+    }
+
+    /// A conflicting head read retains the prior visit until a distinct push.
+    pub fn awaits_push(&self) -> bool {
+        self.pull
+            .as_ref()
+            .filter(|p| !p.closed)
+            .is_some_and(|p| p.current().awaiting_push)
+    }
+
+    pub fn open_at(&self, head: &str, at: u64) -> Option<Current<'_>> {
+        let then = self.pull.as_ref()?.open_at(at)?;
+        (!then.awaiting_push && then.head.is_some_and(|h| h == head)).then_some(then)
     }
 
     /// The open PR's visit, if the forge says that its head does not merge with
@@ -495,28 +523,76 @@ impl History {
         Ok(Ok(first || changed || moved))
     }
 
-    pub fn ready(&mut self, m: &Message) -> Result<bool, &'static str> {
+    /// Find the EVT of each Ready that an earlier version saved without it.
+    pub async fn date(&mut self, hub: &dyn Hub) -> anyhow::Result<()> {
+        let seen = &self.seen;
+        for (head, claims) in &mut self.ready {
+            for r in claims.iter_mut().filter(|r| r.origin.is_none()) {
+                // Another Ready there, also of another task, was not seen.
+                let same = |m: &Message| {
+                    let about = m.env.about.as_ref();
+                    seen.contains(&m.env.id)
+                        && about.is_some_and(|a| a.head.as_ref() == Some(head) && a.pr == r.pr)
+                        && topic(m) == r.topic
+                };
+                let found = Origin::of_place(hub, &["evt.roles.ready"], r.at, same).await?;
+                r.origin = Some(found);
+            }
+        }
+        Ok(())
+    }
+
+    /// The place of the Ready that this candidate was selected by, with its
+    /// EVT. If that Ready is not known any more, its EVT is taken as gone.
+    pub fn ready_place(&self, task: &Task, rules: &Rules, c: &Candidate) -> At {
+        let gone = At {
+            seq: c.ready_at,
+            origin: Some(Origin::GONE),
+        };
+        match self.claimed(task, rules) {
+            Ok((pull, now, ready))
+                if pull.number == c.pr && now.head == Some(&c.head) && ready.at == c.ready_at =>
+            {
+                At {
+                    seq: ready.at,
+                    origin: ready.origin,
+                }
+            }
+            _ => gone,
+        }
+    }
+
+    pub fn ready(&mut self, m: &Message, origin: Origin) -> Result<bool, &'static str> {
         let about = m.env.about.as_ref().unwrap();
         let head = about.head.as_ref().unwrap();
         if !self.seen.insert(m.env.id.clone()) {
             return Ok(false);
         }
-        let topic = match m.env.seat_parts.as_ref().map(|p| &p.seat) {
-            Some(hgl_ai_kit::Seat::Topic { name, .. }) => {
-                Some((name.clone(), m.env.role.clone().unwrap()))
-            }
-            _ => None,
-        };
+        let topic = topic(m);
         let claims = self.ready.entry(head.clone()).or_default();
         if let Some(claim) = claims
             .iter_mut()
             .find(|r| r.pr == about.pr && r.topic == topic)
         {
-            claim.at = claim.at.max(m.place.seq);
+            let (old, new) = (
+                At {
+                    seq: claim.at,
+                    origin: claim.origin,
+                },
+                At {
+                    seq: m.place.seq,
+                    origin: Some(origin),
+                },
+            );
+            // The visit goes by the places alone. The EVT is of the one kept.
+            if new.seq > old.seq || (new.seq == old.seq && new.newer(&old)) {
+                (claim.at, claim.origin) = (new.seq, new.origin);
+            }
         } else {
             claims.push(Ready {
                 pr: about.pr,
                 at: m.place.seq,
+                origin: Some(origin),
                 topic,
             });
         }

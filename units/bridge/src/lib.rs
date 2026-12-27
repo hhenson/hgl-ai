@@ -1,12 +1,11 @@
-//! A bridge serves the control seats assigned to one host and the workers bound
-//! to it. The host loop owns admission, binding and drain decisions. Only the
-//! roles and adaptor commands run concurrently.
 mod accounts;
 mod activity;
 mod aside;
 mod bindings;
 mod bound;
+mod cadence;
 mod chores;
+mod claims;
 mod command;
 mod completion;
 mod deputy;
@@ -15,11 +14,13 @@ mod dispatch_hold;
 mod ending;
 mod events;
 mod feed;
+mod gather;
 mod held;
 mod host;
 mod leaving;
 mod load;
 mod lock;
+mod logins;
 mod note_send;
 mod outage;
 mod owner_ways;
@@ -132,10 +133,27 @@ impl Options {
     }
 
     pub fn load_from(file: &std::path::Path) -> kit::settings::Result<Self> {
+        let (opts, _) = Self::load_from_with_warnings(file)?;
+        Ok(opts)
+    }
+
+    pub(crate) fn load_host(file: &std::path::Path) -> kit::settings::Result<Self> {
         let mut opts: Self = kit::settings::load_from(file, "bridge")?;
         opts.tuning = opts.tuning.valid()?;
         opts.file = Some(file.into());
         Ok(opts)
+    }
+
+    pub(crate) fn load_from_with_warnings(
+        file: &std::path::Path,
+    ) -> kit::settings::Result<(Self, Vec<String>)> {
+        let mut opts = Self::load_host(file)?;
+        let loaded = logins::load(&opts.data_dir);
+        let empty = BTreeMap::new();
+        let no_stamps = BTreeMap::new();
+        let (merged, _) = loaded.apply(&opts.logins, &empty, &no_stamps, &empty);
+        opts.logins = merged;
+        Ok((opts, loaded.errors))
     }
 }
 
@@ -169,36 +187,79 @@ impl Bus {
         self.publish_about(kind, v, id, body, None).await
     }
 
-    /// The same for an event of an admitted reply, whose envelope keeps the ask.
+    /// The same for an event whose envelope carries `about` (an admitted
+    /// reply's ask on `evt.bridge.note`, or the admitted note's `repo`,
+    /// `issue` and `pr` on `evt.bridge.turn`).
     async fn publish_about(
         &self,
         kind: &str,
         v: u32,
         id: &str,
         body: &Value,
-        ask: Option<&str>,
+        about: Option<&kit::About>,
+    ) -> Result<()> {
+        self.publish_checked(kind, v, id, body, about, None).await
+    }
+
+    async fn publish_checked(
+        &self,
+        kind: &str,
+        v: u32,
+        id: &str,
+        body: &Value,
+        about: Option<&kit::About>,
+        seat: Option<&Record>,
     ) -> Result<()> {
         self.check(&format!("{kind}.v{v}"), body)?;
-        if let Some(stored) = self.hub.fetch(id).await? {
-            let about = stored.env.about.as_ref().and_then(|a| a.ask.as_deref());
-            ensure!(
-                stored.env.kind == kind
-                    && same_version(kind, stored.env.v, v)
-                    && stored.body == *body
-                    && about == ask,
-                "event id already used"
-            );
-        } else {
-            let mut draft = Draft::new(kind, body.clone()).v(v).id(id);
-            if let Some(ask) = ask {
-                draft = draft.about(kit::About {
-                    ask: Some(ask.into()),
-                    ..Default::default()
-                });
-            }
-            self.hub.publish(draft).await?;
+        let empty = kit::About::default();
+        let about = about.filter(|a| **a != empty);
+        if let Some(about) = about {
+            about.check().map_err(anyhow::Error::msg)?;
         }
-        Ok(())
+        // Capture the stream position before checking absence. A send
+        // paused past the duplicate window must still lose to a takeover.
+        loop {
+            let tail = if seat.is_some() {
+                Some(self.hub.events_tail().await?.seq)
+            } else {
+                None
+            };
+            let checking = self.hub.clock().now();
+            if let Some(stored) = self.hub.fetch(id).await? {
+                let kept = stored.env.about.as_ref().filter(|a| **a != empty);
+                ensure!(
+                    stored.env.kind == kind
+                        && same_version(kind, stored.env.v, v)
+                        && stored.body == *body
+                        && kept == about,
+                    "event id already used"
+                );
+                return Ok(());
+            }
+            if let Some(seat) = seat {
+                // Startup has no beat deadline. An absent event can be a day
+                // out of date by the time this host resumes after takeover.
+                let live = self.hub.doc_get(&seat.name).await?;
+                ensure!(
+                    live.is_some_and(|d| Some(d.revision) == seat.revision)
+                        && self.hub.clock().now() - checking < chrono::Duration::minutes(1),
+                    "stale seat publication"
+                );
+            }
+            let mut draft = Draft::new(kind, body.clone()).v(v).id(id);
+            if let Some(about) = about {
+                draft = draft.about(about.clone());
+            }
+            if let Some(seq) = tail {
+                draft = draft.expected_events_tail(seq);
+            }
+            match self.hub.publish(draft).await {
+                // Another event advanced the stream. Recheck both the
+                // retained end and the seat before trying a fresh sequence.
+                Err(kit::HubError::Conflict { .. }) if tail.is_some() => continue,
+                result => return result.map(drop).map_err(Into::into),
+            }
+        }
     }
     // The kit's schema reader also checks referenced parts. Keep errors
     // independent of the contents of a role's message or a rules document.
@@ -407,6 +468,8 @@ struct RunningTurn {
     job: String,
     /// None for an owed round end that runs alone.
     delivery: Option<Delivery>,
+    /// The other notes of a turn on workers' lines ([`gather`]).
+    more: Vec<Delivery>,
     /// The topic whose session runs, for a control seat's turn on a task.
     topic: Option<Document>,
     /// The task tree that a topic's turn has to itself, as a worker's has.
@@ -416,6 +479,16 @@ struct RunningTurn {
     decision: mpsc::Sender<Value>,
     warning: Arc<Mutex<Option<String>>>,
     ending: bool,
+}
+
+impl RunningTurn {
+    fn deliveries(&self) -> impl Iterator<Item = &Delivery> {
+        self.delivery.iter().chain(&self.more)
+    }
+
+    fn deliveries_mut(&mut self) -> impl Iterator<Item = &mut Delivery> {
+        self.delivery.iter_mut().chain(&mut self.more)
+    }
 }
 
 struct SeatRt {
@@ -435,6 +508,7 @@ struct SeatRt {
     inbox: kit::Deliveries,
     replays: requests::Replays,
     owed: held::Owed,
+    gather: gather::Gather,
     pending: VecDeque<Delivery>,
     known: passed::Known,
     /// The deputy's alone ([`deputy`]).
@@ -488,6 +562,8 @@ pub struct Bridge {
     shown: tuning::Shown,
     waiting: passed::Waiting,
     accounts: accounts::Accounts,
+    /// The claims on trees that turns cut short left here.
+    claims: claims::Claims,
 }
 
 impl Bridge {
@@ -636,24 +712,19 @@ impl Bridge {
                     }
                     () = clock.until(beat) => {
                         beat = clock.now() + chrono::Duration::seconds(30);
-                        self.retune();
-                        self.accounts.set(
-                            &self.bus,
-                            &self.opts,
-                            &self.state.tuning,
-                            &self.state.rules,
-                        );
+                        self.refresh_logins();
                         self.beat_seats(&bus).await?;
                         self.beat_bound().await;
                         self.discover(&mut workers).await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
+                        self.claims.again(&self.bus);
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
                             self.take_seats(waiting).await?;
                         }
                         self.recover_retired().await?;
-                        self.list_waiting();
+                        self.list_waiting().await;
                     }
                     // Before anything that lets a note start.
                     next = last_turns.next() => {
@@ -662,7 +733,7 @@ impl Bridge {
                     next = rules.next() => {
                         self.reload(next.context("rules watch ended")??).await?;
                         self.recover_retired().await?;
-                        self.list_waiting();
+                        self.list_waiting().await;
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         self.turn_over(&bus, completed?).await?;
@@ -675,6 +746,7 @@ impl Bridge {
                         let (name, done) = done?;
                         self.finish_chore(&name, done).await;
                     }
+                    step = self.claims.next() => self.claim_step(step?),
                     Some(retired) = self.state.retirements.join_next() => {
                         let (key, result) = retired?;
                         if let Err(error) = result {
@@ -843,6 +915,7 @@ async fn next_delivery(seats: &mut BTreeMap<String, SeatRt>) -> (String, Result<
                 done = s.replays.join_next(), if !s.replays.is_empty() => {
                     done.context("replay ended").and_then(|result| result?).map(|()| None)
                 }
+                tick = s.gather.next() => tick,
             };
             (name.clone(), event)
         })
@@ -852,3 +925,5 @@ async fn next_delivery(seats: &mut BTreeMap<String, SeatRt>) -> (String, Result<
         None => futures::future::pending().await,
     }
 }
+
+include!("../../../ci/v3-unit.rs");

@@ -132,7 +132,7 @@
             ]
           },
           "note": {
-            "description": "Added (hgl-ai#4343): the file of the release note in the repository, with `{version}` for the version. It lands with the version. Absent: the unit writes the note from the headlines of the landings.",
+            "description": "Added (hgl-ai#4343): the file of the release note in the repository, with `{version}` for the version. It lands with the version. Absent: the unit writes the note from the headlines of the landings. Require exactly one `{version}`. Replacing it with `1` must give a relative path as for `needs[].path` (reader check).",
             "type": "string",
             "pattern": "^[A-Za-z0-9_.{}/-]+$"
           },
@@ -153,7 +153,7 @@
                   "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
                 },
                 "path": {
-                  "description": "The file at the cut that names what is needed.",
+                  "description": "The file at the cut that names what is needed. Require a repository-relative path of at most 240 bytes, unchanged by redaction. Each slash-separated part must match `^[A-Za-z0-9_.-]+$` and cannot be `.` or `..` (reader check).",
                   "type": "string",
                   "minLength": 1
                 },

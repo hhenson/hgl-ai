@@ -17,6 +17,9 @@ use kit::{
 };
 use sha2::{Digest, Sha256};
 
+mod renew;
+pub(super) use renew::every_part;
+
 pub(super) const DELIVER: &str = "deliver";
 pub(super) const READY: &str = "ready";
 pub(super) const DROP: &str = "drop";
@@ -24,12 +27,14 @@ pub(super) const MOVE: &str = "move";
 pub(super) const TREE_REMOVE: &str = "tree-remove";
 pub(super) const TREE_SET_BRANCH: &str = "tree-set-branch";
 pub(super) const TURNS: &str = "turns";
+pub(super) const SEAT_RENEW: &str = "seat-renew";
 /// What the turn of a `ready` makes.
 pub(super) const MADE: &str = "evt.roles.ready";
 const ASIDE: &str = "doc.bridge.aside.";
-/// A note's document as it was before the write of an override, by its request.
+const MOVE_REPLY: &str = "doc.bridge.move-reply.";
+/// A note's or a seat's document as it was before the write of an override, by its request.
 const BEFORE: &str = "doc.bridge.before.";
-pub(super) const WAYS: [&str; 7] = [
+pub(super) const WAYS: [&str; 8] = [
     DELIVER,
     READY,
     DROP,
@@ -37,6 +42,7 @@ pub(super) const WAYS: [&str; 7] = [
     TREE_REMOVE,
     TREE_SET_BRANCH,
     TURNS,
+    SEAT_RENEW,
 ];
 
 /// The note that a `move` sends. It has no body: the first note's document says all.
@@ -452,34 +458,51 @@ fn closes(found: &Found) -> Option<String> {
     ))
 }
 
+pub(super) fn played(tree: PlayedTree) -> Arc<dyn Adaptor> {
+    Arc::new(ScriptedTree(tree))
+}
+
+/// `hgl-ai tree`, or what a test plays for it.
+pub(super) fn tree(opts: &Options) -> Arc<dyn Adaptor> {
+    match &opts.played_tree {
+        Some(tree) => played(tree.clone()),
+        None => Arc::new(Program::new("hgl-ai".into(), vec!["tree".into()])),
+    }
+}
+
 pub(super) struct Ways {
     bus: Bus,
     /// Has the seats' lock files.
     data: std::path::PathBuf,
-    tree: Box<dyn Adaptor>,
+    tree: Arc<dyn Adaptor>,
     shown: tuning::Shown,
+    /// What the seat loop last said of the turns that run.
+    waiting: passed::Waiting,
 }
 
 impl Ways {
-    pub fn new(bus: &Bus, opts: &Options, shown: &tuning::Shown) -> Self {
-        let tree: Box<dyn Adaptor> = match &opts.played_tree {
-            Some(played) => Box::new(ScriptedTree(played.clone())),
-            None => Box::new(Program("hgl-ai".into(), vec!["tree".into()])),
-        };
+    pub fn new(
+        bus: &Bus,
+        opts: &Options,
+        shown: &tuning::Shown,
+        waiting: &passed::Waiting,
+    ) -> Self {
         Self {
             bus: bus.clone(),
             data: opts.data_dir.clone(),
-            tree,
+            tree: tree(opts),
             shown: shown.clone(),
+            waiting: waiting.clone(),
         }
     }
 
     /// None: not yet, or its outcome is not known. It is asked again.
     pub async fn go(&self, req: &Message, ov: &Override) -> Option<WayOutcome> {
-        // The contract says what each way names.
-        if self.bus.check("override.bridge.v1", &req.body).is_err() {
+        // The contract of the request's version says what each way names.
+        let contract = format!("override.bridge.v{}", req.env.v);
+        if self.bus.check(&contract, &req.body).is_err() {
             return Some(WayOutcome::Refused(format!(
-                "not a {} of override.bridge.v1: `hgl-ai bridge override` states it",
+                "not a {} of {contract}: `hgl-ai bridge override` states it",
                 ov.way
             )));
         }
@@ -487,6 +510,7 @@ impl Ways {
             DELIVER | DROP | MOVE => self.note(req, ov).await,
             TREE_REMOVE | TREE_SET_BRANCH => self.tree(req, ov).await,
             TURNS => self.turns(ov).await,
+            SEAT_RENEW => Box::pin(self.renew(req, ov)).await,
             _ => self.ready(req, ov).await,
         };
         went.unwrap_or_else(|error| {
@@ -515,10 +539,31 @@ impl Ways {
         let id = ov.item.id.as_deref().context("no note")?;
         let request = req.env.id.as_str();
         loop {
-            let found = self.find(id).await?;
+            let mut found = self.find(id).await?;
             if let Some(doc) = found.read()
                 && row(&doc.value, request).is_some()
             {
+                if ov.way == MOVE
+                    && found.msg.is_none()
+                    && list(&doc.value, "moves")
+                        .iter()
+                        .any(|m| m["request"] == request && m["reply"] == true)
+                {
+                    let key = format!("{MOVE_REPLY}{request}");
+                    let kept = self
+                        .bus
+                        .hub
+                        .doc_get(&key)
+                        .await?
+                        .context("missing moved reply")?;
+                    let aside: Aside = serde_json::from_value(kept.value)?;
+                    let msg = aside.message().map_err(anyhow::Error::msg)?;
+                    ensure!(
+                        msg.env.id == id && msg.env.about.as_ref().is_some_and(|a| a.ask.is_some()),
+                        "wrong moved reply"
+                    );
+                    found.msg = Some(msg);
+                }
                 return self.written(req, ov, &found).await;
             }
             if ov.way == DROP
@@ -757,6 +802,24 @@ impl Ways {
                 "the request's id {request} is another message's: ask with a new --id"
             )));
         }
+        // Preserve a reply before committing the move. A live source can
+        // lose its lease before it clears the wait, even before the mark.
+        let reply = msg.env.about.as_ref().is_some_and(|a| a.ask.is_some());
+        if reply {
+            let kept = Aside {
+                message: msg.to_json(),
+                place: msg.place.clone(),
+                accepted_at: msg.accepted_at(),
+                skip: None,
+                unskip: None,
+                extra: Default::default(),
+            };
+            self.keep(
+                &format!("{MOVE_REPLY}{request}"),
+                serde_json::to_value(kept)?,
+            )
+            .await?;
+        }
         let mut next = found.value()?;
         settle(&mut next, "refused");
         next["seat"] = json!(to);
@@ -764,7 +827,7 @@ impl Ways {
         push(
             &mut next,
             "moves",
-            json!({"from":from,"to":to,"request":request,"at":at}),
+            json!({"from":from,"to":to,"request":request,"at":at,"reply":reply}),
         )?;
         push(
             &mut next,
@@ -829,7 +892,26 @@ impl Ways {
             }
             DROP => {
                 let seat = &doc.value["seat"];
-                let msg = found.msg.as_ref();
+                // The aside predates the decision and preserves the exact
+                // event facts even when NOTE expires before the kit receipt.
+                let kept;
+                let msg = if let Some(msg) = &found.msg {
+                    Some(msg)
+                } else if doc.value["end"]["aside"] == found.id {
+                    let name = format!("{ASIDE}{}", found.id);
+                    let aside = self
+                        .bus
+                        .hub
+                        .doc_get(&name)
+                        .await?
+                        .context("missing aside")?;
+                    let aside: Aside = serde_json::from_value(aside.value)?;
+                    kept = aside.message().map_err(anyhow::Error::msg)?;
+                    ensure!(kept.env.id == found.id, "wrong aside");
+                    Some(&kept)
+                } else {
+                    None
+                };
                 completion::given_up(&self.bus, (&found.id, msg), seat, request, &ov.reason)
                     .await?;
                 changed.aside = doc.value["end"]["aside"].as_str().map(str::to_owned);
@@ -840,9 +922,34 @@ impl Ways {
                     .iter()
                     .find(|m| m["request"] == request)
                     .context("no move")?;
-                let msg = found.msg.as_ref().context("the moved note is gone")?;
-                completion::moved(&self.bus, request, msg, &row["from"], &row["to"]).await?;
-                self.tell(request, msg, &row["to"]).await?;
+                if let Some(msg) = &found.msg {
+                    completion::moved(&self.bus, request, msg, &row["from"], &row["to"]).await?;
+                    self.tell(request, msg, &row["to"]).await?;
+                } else {
+                    // The destination can already have ended the note. Verify
+                    // both publications without repeating either side effect.
+                    let to: Seat = serde_json::from_value(row["to"].clone())?;
+                    let sent = self
+                        .bus
+                        .hub
+                        .fetch(request)
+                        .await?
+                        .context("missing forwarding note")?;
+                    ensure!(tells(&sent, &found.id, &to), "wrong forwarding note");
+                    let id = completion::move_id(request);
+                    let event = self.bus.hub.fetch(&id).await?.context("missing move")?;
+                    ensure!(
+                        event.env.kind == "evt.bridge.note"
+                            && event.env.v == 1
+                            && event.body["state"] == "ended"
+                            && event.body["end"] == "move"
+                            && event.body["note"] == found.id
+                            && event.body["seat"] == row["from"]
+                            && event.body["moved_to"] == row["to"]
+                            && event.body["task"] == dispatch::task(&sent),
+                        "wrong move"
+                    );
+                }
                 let Some(ended) = self.release(request, found, row).await? else {
                     return Ok(None);
                 };
@@ -886,11 +993,18 @@ impl Ways {
         found: &Found,
         row: &Value,
     ) -> Result<Option<Option<String>>> {
-        let msg = found.msg.as_ref().context("the moved note is gone")?;
+        let mark = format!("doc.bridge.move-way.{request}");
+        let Some(msg) = &found.msg else {
+            // A legacy move with neither proof nor an explicit no-ask
+            // decision cannot establish that a release finished.
+            if row["reply"] == false {
+                return Ok(Some(None));
+            }
+            return Ok(self.released_wait(&mark).await?.filter(Option::is_some));
+        };
         if msg.env.about.as_ref().is_none_or(|a| a.ask.is_none()) {
             return Ok(Some(None));
         }
-        let mark = format!("doc.bridge.move-way.{request}");
         let from: Seat = serde_json::from_value(row["from"].clone())?;
         let mut names = vec![seat::key(&from)?];
         if let Seat::Control { name } | Seat::Topic { name, .. } = &from {
@@ -907,7 +1021,11 @@ impl Ways {
         if later {
             return Ok(None);
         }
-        let Some(mark) = self.bus.hub.doc_get(&mark).await? else {
+        self.released_wait(&mark).await
+    }
+
+    async fn released_wait(&self, mark: &str) -> Result<Option<Option<String>>> {
+        let Some(mark) = self.bus.hub.doc_get(mark).await? else {
             return Ok(Some(None));
         };
         // Its work was replaced since the mark: the wait goes on after all.
@@ -1226,7 +1344,7 @@ impl Ways {
     /// that is not an end of its seat and task is left out, and the record says so.
     async fn turns(&self, ov: &Override) -> Result<Option<WayOutcome>> {
         let task = json!({"repo":ov.item.repo,"issue":ov.item.extra["issue"]});
-        let mut found: Vec<(String, String, Value)> = Vec::new();
+        let mut found: Vec<(String, String, Value, Option<About>)> = Vec::new();
         let mut left_out = Vec::new();
         for name in self.bus.hub.doc_keys(seat::SEATS).await? {
             let Some(seat) = seat::parts(seat::name_of(&name))
@@ -1252,8 +1370,10 @@ impl Ways {
                 for (part, done) in [(Some(turn), false), (turn["owed"].get("done"), true)] {
                     let Some(part) = part else { continue };
                     let id = part["id"].as_str().context("no end id")?;
-                    if is_end(&seat, turn, &part["body"], done) {
-                        found.push((at.into(), id.into(), part["body"].clone()));
+                    if is_end(&seat, turn, &part["body"], done)
+                        && let Ok(about) = completion::stored_about(part)
+                    {
+                        found.push((at.into(), id.into(), part["body"].clone(), about));
                     } else {
                         left_out.push(format!("{id} of {name}"));
                     }
@@ -1280,8 +1400,11 @@ impl Ways {
         // Stable: a round end that was paid follows the end that owed it.
         found.sort_by(|a, b| a.0.cmp(&b.0));
         let mut ids = Vec::new();
-        for (_, id, body) in found {
-            let draft = Draft::new("evt.bridge.turn", body).v(3).id(&id);
+        for (_, id, body, about) in found {
+            let mut draft = Draft::new("evt.bridge.turn", body).v(3).id(&id);
+            if let Some(about) = about {
+                draft = draft.about(about);
+            }
             self.bus.hub.publish(draft).await?;
             ids.push(id);
         }
@@ -1558,8 +1681,9 @@ mod tests {
                         },
                         // No way of these takes a seat's lock.
                         data: Default::default(),
-                        tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+                        tree: Arc::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
                         shown: Default::default(),
+                        waiting: Default::default(),
                     })
                 })
                 .collect();
@@ -1667,6 +1791,58 @@ mod tests {
             assert_eq!(doc["asks"], json!([]));
             assert_eq!(doc["handoff"], *handoff);
             assert_eq!(self.since().await, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_reply_resumes_release_before_or_after_the_mark() {
+        for cut in [true, false] {
+            let m = Moves::of(TOPIC, 0, 1).await;
+            let ways = &m.ways[0];
+            let key = seat::document("desk");
+            let mut desk = m.bridge.doc_get(&key).await.unwrap().unwrap();
+            desk.value["serving"] = json!("first");
+            let at = m
+                .bridge
+                .doc_update(&key, desk.value.clone(), desk.revision)
+                .await
+                .unwrap();
+            let body = json!({"way":"move","reason":"stuck","item":{"id":"built-0","at":"none"},
+                "value":{"kind":"worker","role":"impl","repo":"demo","issue":12}});
+            let ov: Override = serde_json::from_value(body.clone()).unwrap();
+            let (env, body) = Draft::new("req.bridge.override", body)
+                .id("r1")
+                .stamp("operator", m.bridge.clock().as_ref());
+            let req = Message {
+                env,
+                body,
+                place: kit::Place::new("requests", 1),
+            };
+            let mark = "doc.bridge.move-way.r1";
+            if cut {
+                m.hub.cut(mark, 0);
+            }
+            assert!(ways.go(&req, &ov).await.is_none());
+            assert_eq!(m.bridge.doc_get(mark).await.unwrap().is_none(), cut);
+            m.hub.remove(&m.replies[0].place);
+            assert!(ways.go(&req, &ov).await.is_none());
+            assert_eq!(
+                m.bridge.doc_get(mark).await.unwrap().unwrap().value["ask"],
+                "ask-0"
+            );
+            assert_eq!(m.bridge.doc_get(&key).await.unwrap().unwrap().revision, at);
+            desk.value.as_object_mut().unwrap().remove("serving");
+            m.bridge.doc_update(&key, desk.value, at).await.unwrap();
+            for _ in 0..2 {
+                let Some(WayOutcome::Done(change)) = ways.go(&req, &ov).await else {
+                    panic!("unfinished move");
+                };
+                assert_eq!(change.set_aside, ["the wait of desk for ask-0"]);
+                assert_eq!(
+                    m.bridge.doc_get(&key).await.unwrap().unwrap().value["asks"],
+                    json!([])
+                );
+            }
         }
     }
 
@@ -2133,8 +2309,70 @@ mod tests {
                 link: None,
             },
             data: data.into(),
-            tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+            tree: Arc::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
             shown: Default::default(),
+            waiting: Default::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_after_note_expiry_uses_the_completed_override() {
+        for way in [DROP, MOVE] {
+            let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let ways = ways_in(p.connect("bridge.first"), dir.path());
+            let hub = &ways.bus.hub;
+            let sender = p.connect(&p.identity("builder"));
+            let draft = Draft::new("note.assign", json!({"text":"work"}))
+                .id("one")
+                .about(About {
+                    repo: Some("demo".into()),
+                    issue: Some(12),
+                    ..Default::default()
+                });
+            let sent = sender.send_note("desk", draft).await.unwrap();
+            let mut body = json!({"way":way,"reason":"stuck","item":{"id":"one","at":"none"}});
+            if way == MOVE {
+                p.connect("rules")
+                    .doc_create(RULES, json!({"seat":[{"name":"other"}]}))
+                    .await
+                    .unwrap();
+                body["value"] = json!({"kind":"control","name":"other"});
+            }
+            let ov: Override = serde_json::from_value(body.clone()).unwrap();
+            let (env, body) = Draft::new("req.bridge.override", body)
+                .id("r1")
+                .stamp("operator", hub.clock().as_ref());
+            let req = Message {
+                env,
+                body,
+                place: kit::Place::new("requests", 1),
+            };
+            // Call the way directly, so there is no kit receipt to shortcut replay.
+            assert!(matches!(
+                ways.go(&req, &ov).await,
+                Some(WayOutcome::Done(_))
+            ));
+            let key = dispatch::note_key("one");
+            if way == MOVE {
+                let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+                doc.value["end"] = json!({"kind":"turn","turn":"20261219T120000Z-other"});
+                hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+            }
+            let saved = hub.doc_get(&key).await.unwrap().unwrap();
+            p.hub.remove(&sent.place);
+            let count = p.hub.stored().len();
+            for _ in 0..2 {
+                assert!(matches!(
+                    ways.go(&req, &ov).await,
+                    Some(WayOutcome::Done(_))
+                ));
+                assert_eq!(
+                    hub.doc_get(&key).await.unwrap().unwrap().revision,
+                    saved.revision
+                );
+                assert_eq!(p.hub.stored().len(), count);
+            }
         }
     }
 

@@ -328,10 +328,18 @@ async fn head_has_gone(cut: bool) {
 async fn a_cut_step_whose_request_is_answered_meanwhile_sends_nothing() {
     let once = HostFile::new("ask-again-answered");
     once.set("step_tries = 1");
-    for verdict in ["clean", "findings"] {
+    for (verdict, expired) in [
+        ("clean", false),
+        ("findings", false),
+        ("clean", true),
+        ("findings", true),
+    ] {
         let (p, unit, ctx, first) = under_review().await;
         let answering = p.answer_requests(&unit).await;
         over(&p, &first).await;
+        if expired {
+            p.hub.remove(&first.place);
+        }
         let d = Dispatch {
             notes: Arc::new(CutNote(false)),
             ..once.start(lands())
@@ -345,7 +353,7 @@ async fn a_cut_step_whose_request_is_answered_meanwhile_sends_nothing() {
         for _ in 0..2 {
             give(&ctx, &late).await;
         }
-        assert_eq!(asks(&p).len(), 1, "{verdict}");
+        assert_eq!(asks(&p).len(), usize::from(!expired), "{verdict} {expired}");
         assert_eq!(decisions(&p, "review").len(), 1, "{verdict}");
         let lands_now = usize::from(verdict == "clean");
         assert_eq!(asked(&p).len(), lands_now, "{verdict}");
@@ -357,7 +365,7 @@ async fn a_cut_step_whose_request_is_answered_meanwhile_sends_nothing() {
         assert!(why.contains("has answered"), "{why}");
         let why = refusal(take(&lands(), &ctx, &ask).await);
         assert!(why.contains("no review request stands"), "{why}");
-        assert_eq!(asks(&p).len(), 1, "{verdict}");
+        assert_eq!(asks(&p).len(), usize::from(!expired), "{verdict} {expired}");
         assert!(answering.findings().is_empty());
     }
 }

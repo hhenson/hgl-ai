@@ -30,6 +30,7 @@ struct Inbox {
     load: load::Load,
     room: host::Room,
     waiting: passed::Waiting,
+    claims: claims::Shown,
     ways: ways::Ways,
     /// What the start did to a drain record that could not be read.
     rebuilt: Option<String>,
@@ -56,6 +57,7 @@ impl Unit for Inbox {
             self.load.check(),
             self.room.check(),
             self.waiting.check(),
+            self.claims.check(),
             self.waiting
                 .check_seats(self.bus.host().unwrap_or_default()),
         ];
@@ -272,11 +274,21 @@ pub(super) struct Started {
 
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
-    opts: Options,
+    mut opts: Options,
     boot: Boot,
 ) -> kit::hub::Result<Started> {
     let host = opts.host.clone();
     check_identity(&*hub, &host)?;
+    let base_logins = opts
+        .file
+        .as_deref()
+        .and_then(|file| Options::load_host(file).ok().map(|h| h.logins))
+        .unwrap_or_else(|| opts.logins.clone());
+    let loaded = logins::load(&opts.data_dir);
+    let empty = BTreeMap::new();
+    let no_stamps = BTreeMap::new();
+    let (merged, stamps) = loaded.apply(&base_logins, &empty, &no_stamps, &empty);
+    opts.logins = merged;
     let (contracts, senders) = match &opts.tree {
         Some(dir) => (
             Contracts::open(std::slice::from_ref(dir)),
@@ -286,7 +298,10 @@ pub(super) async fn start(
     };
     let contracts = contracts.map_err(kit::HubError::Invalid)?;
     let shown = tuning::Shown::default();
-    shown.set(opts.tuning, None);
+    if !loaded.errors.is_empty() {
+        tracing::warn!("login files: {}", loaded.errors.join("; "));
+    }
+    shown.set(opts.tuning, logins::format_errors(&loaded.errors));
     let link = outage::Link::new(hub.clone(), shown.clone());
     let bus = Bus {
         hub: hub.clone(),
@@ -306,12 +321,18 @@ pub(super) async fn start(
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
-    let ways = ways::Ways::new(&bus, &opts, &shown);
     let waiting = passed::Waiting::default();
+    let ways = ways::Ways::new(&bus, &opts, &shown, &waiting);
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
-    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
+    let (first, listed) = oneshot::channel();
+    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown, first);
+    let claims = claims::Claims::new(&opts, &shown, listed);
+    let held = claims.shown();
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::of(link.logins().clone());
+    reports.set_base_logins(base_logins);
+    reports.set_stamps(stamps);
+    reports.set_programs(programs.clone());
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
     let accounts = reports.shown();
     state.logins = accounts.clone();
@@ -330,6 +351,7 @@ pub(super) async fn start(
         shown: shown.clone(),
         waiting: waiting.clone(),
         accounts: reports,
+        claims,
     };
     let rebuilt = bridge.drain.rebuilt.clone();
     let replay_bus = bus.clone();
@@ -365,6 +387,7 @@ pub(super) async fn start(
     // The service ends with the seat loop, in its error: joining it joins both.
     let running = of_kit(Arc::new(link.beside()), &boot, &host)
         .ways(&ways::WAYS)
+        .override_versions(&[1, 2])
         .start(Inbox {
             requests,
             task: task.clone(),
@@ -375,6 +398,7 @@ pub(super) async fn start(
             load,
             room,
             waiting,
+            claims: held,
             ways,
             rebuilt,
         })
@@ -577,7 +601,7 @@ impl Drain {
 }
 
 impl Bridge {
-    async fn remember_holds(&mut self) -> Result<()> {
+    pub(super) async fn remember_holds(&mut self) -> Result<()> {
         let bus = self.bus.waiting();
         let host = &self.opts.host;
         loop {
@@ -706,8 +730,9 @@ impl Bridge {
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
+        let _pass = self.waiting.pass().await;
         let bus = self.bus.waiting();
-        self.remember_holds().await?;
+        self.free_left();
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
         if !bus.stopping() {
             self.forget_sessions().await;
@@ -748,7 +773,7 @@ impl Bridge {
         let names: Vec<_> = self.seats.keys().cloned().collect();
         for name in names {
             // Read for each seat: one before it can have taken a tree.
-            let trees = self.trees();
+            let trees = self.trees().await;
             let seat = self.seats.get_mut(&name).unwrap();
             if seat.held.is_some() {
                 continue;
@@ -892,8 +917,9 @@ impl Bridge {
             if let Some(reply) = replay_wait(&doc.value, msg) {
                 return Ok(reply);
             }
-            let mut next = doc.value.clone();
-            let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
+            let mut scoped = doc.value.clone();
+            replies::scope_waits(&self.bus, &mut scoped).await?;
+            let Some(asks) = scoped.get("asks").and_then(Value::as_array) else {
                 return Ok(Reply::refused("seat is not waiting"));
             };
             let Some(i) = asks.iter().position(|a| {
@@ -912,21 +938,35 @@ impl Bridge {
                     format!("seat is waiting on {}", ids.join(", "))
                 }));
             };
-            asks.remove(i);
+            // Keep every other wait as originally asked, including omitted selectors.
+            let mut next = doc.value.clone();
+            next["asks"].as_array_mut().unwrap().remove(i);
             let most = self.state.tuning.wait_receipts;
             keep_receipt(&mut next, msg, self.bus.hub.clock().now(), most)?;
             doc.save(&self.bus, next).await?;
             return Ok(Reply::done());
         }
-        let workers = self.bound.values_mut().filter_map(|b| b.running.as_mut());
-        if let Some(run) = self
-            .seats
-            .values_mut()
-            .filter_map(|s| s.running.as_mut())
-            .chain(workers)
-            .find(|r| r.id == body["turn"] || r.job == body["turn"])
-        {
-            return Ok(run.answer(body, &msg.env.sender));
+        let by = msg.env.sender.as_str();
+        let named = |run: &RunningTurn| run.id == body["turn"] || run.job == body["turn"];
+        for seat in self.seats.values_mut() {
+            let Some(run) = seat.running.as_mut().filter(|run| named(run)) else {
+                continue;
+            };
+            let of_lines = |d: &Delivery| d.message.as_ref().is_ok_and(gather::is);
+            let kept =
+                run.topic.is_none() && (deputy::is(&seat.cfg) || run.deliveries().any(of_lines));
+            let decided = match run.decide(body, by) {
+                Ok(decided) => decided,
+                Err(reply) => return Ok(reply),
+            };
+            if !(kept && decided.ends) {
+                return Ok(run.send(decided));
+            }
+            return seat.keep_end(&self.bus.waiting(), decided, by).await;
+        }
+        let mut workers = self.bound.values_mut().filter_map(|b| b.running.as_mut());
+        if let Some(run) = workers.find(|run| named(run)) {
+            return Ok(run.answer(body, by));
         }
         Ok(Reply::value(json!({"running":false})))
     }
@@ -1036,29 +1076,66 @@ pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
     }
 }
 
+/// A decision that the turn's command gets, whatever comes between.
+pub(super) struct Decided {
+    place: mpsc::OwnedPermit<Value>,
+    line: Value,
+    ends: bool,
+    /// The warning that there was as it was judged.
+    warning: Option<String>,
+}
+
 impl RunningTurn {
-    pub(super) fn answer(&mut self, body: &Value, by: &str) -> Reply {
+    /// Judge a decision for the turn, once, and reserve its place on the way to the command.
+    /// The error is the reply where there is nothing to send.
+    pub(super) fn decide(&self, body: &Value, by: &str) -> std::result::Result<Decided, Reply> {
+        let ends = body["decision"]["action"] == "end";
         if self.ending {
-            return if body["decision"]["action"] == "end" {
+            return Err(if ends {
                 Reply::done()
             } else {
                 Reply::refused("turn is ending")
-            };
+            });
         }
-        let mut warning = self.warning.lock().unwrap();
         let mut line = json!({"v":1,"by":by,"turn":self.job,"decision":body["decision"],"reason":body["reason"]});
+        let warning = self.warning.lock().unwrap().clone();
         if let Some(id) = body["warning"].as_str() {
             if warning.as_deref() != Some(id) {
-                return Reply::refused("warning is no longer current");
+                return Err(Reply::refused("warning is no longer current"));
             }
-            line["warning"] = json!(id);
+            // An end is sent without it: roles leaves out a line of an older warning, and a
+            // new one can come before the line does. The end was judged, and holds.
+            if !ends {
+                line["warning"] = json!(id);
+            }
         }
-        if self.decision.try_send(line).is_err() {
-            return Reply::refused("turn no longer listening");
+        match self.decision.clone().try_reserve_owned() {
+            Ok(place) => Ok(Decided {
+                place,
+                line,
+                ends,
+                warning,
+            }),
+            Err(_) => Err(Reply::refused("turn no longer listening")),
         }
-        self.ending = body["decision"]["action"] == "end";
-        *warning = None;
+    }
+
+    pub(super) fn send(&mut self, decided: Decided) -> Reply {
+        decided.place.send(decided.line);
+        self.ending = decided.ends;
+        let mut warning = self.warning.lock().unwrap();
+        // One that came since has no answer yet.
+        if *warning == decided.warning {
+            *warning = None;
+        }
         Reply::accepted()
+    }
+
+    pub(super) fn answer(&mut self, body: &Value, by: &str) -> Reply {
+        match self.decide(body, by) {
+            Ok(decided) => self.send(decided),
+            Err(reply) => reply,
+        }
     }
 }
 
@@ -1231,6 +1308,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1340,6 +1418,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1535,6 +1614,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, host, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1792,6 +1872,7 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
+            claims: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
@@ -1920,6 +2001,7 @@ mod tests {
             job: "turn".into(),
             decision,
             delivery: Some(delivery),
+            more: Vec::new(),
             topic: None,
             claims: None,
             login: Value::Null,
@@ -1940,11 +2022,39 @@ mod tests {
             run.answer(&answer, "coordinator").state,
             kit::State::Refused
         );
+        // An end whose command is gone meanwhile is refused before anything is kept of it. One
+        // that was judged in time is sent, whatever became of the warning since.
+        let end = json!({"decision":{"action":"end"},"reason":"finished"});
+        let (gone, _) = mpsc::channel(1);
+        let live = std::mem::replace(&mut run.decision, gone);
+        let refused = run.decide(&end, "operator").err().unwrap();
+        assert_eq!(refused.state, kit::State::Refused);
+        assert!(!run.ending);
+        run.decision = live;
+        assert!(
+            run.decide(&end, "operator")
+                .is_ok_and(|decided| decided.ends)
+        );
         let reply = answers.recv().await.unwrap();
         assert_eq!(reply["turn"], "turn");
         assert_eq!(reply["decision"]["after_secs"], 30);
-        let end = json!({"decision":{"action":"end"},"reason":"finished"});
-        assert_eq!(run.answer(&end, "operator").state, kit::State::Accepted);
+        // A newer warning comes between the judgement of an answer and its line.
+        let warn = |run: &RunningTurn, id: &str| *run.warning.lock().unwrap() = Some(id.into());
+        warn(&run, "soft-limit-current");
+        let decided = run.decide(&answer, "operator").ok().unwrap();
+        warn(&run, "soft-limit-newer");
+        assert_eq!(run.send(decided).state, kit::State::Accepted);
+        let shown = run.warning.lock().unwrap().clone();
+        assert_eq!(shown.as_deref(), Some("soft-limit-newer"));
+        assert_eq!(
+            answers.recv().await.unwrap()["warning"],
+            "soft-limit-current"
+        );
+        let mut end = end;
+        end["warning"] = json!("soft-limit-newer");
+        let decided = run.decide(&end, "operator").ok().unwrap();
+        warn(&run, "soft-limit-newest");
+        assert_eq!(run.send(decided).state, kit::State::Accepted);
         assert_eq!(run.answer(&end, "operator").state, kit::State::Done);
         assert_eq!(run.answer(&answer, "operator").state, kit::State::Refused);
         let reply = answers.recv().await.unwrap();

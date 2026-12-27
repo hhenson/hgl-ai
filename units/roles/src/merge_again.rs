@@ -69,7 +69,7 @@ impl TurnHandler<'_> {
         again: Again,
         gone: impl Future<Output = ()>,
     ) -> Result<Value, String> {
-        if !self.job.writes() {
+        if !self.job.writes() || self.job.test_writer() {
             return Err("only an implementor's turn has a merge to settle".into());
         }
         let wanted = Wanted(Arc::new(AtomicBool::new(true)));

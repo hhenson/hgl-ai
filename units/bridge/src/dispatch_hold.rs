@@ -79,6 +79,11 @@ impl SeatConfig {
         let mut binding = json!({"index":0,"host":host,"runtime":runtime,"family":family,"model":model,"account":account});
         for key in ["effort", "profile"] {
             if let Some(v) = row.get(key) {
+                // Account rows use the runtime default for an empty optional
+                // effort. Legacy profile bindings still require a value if set.
+                if key == "effort" && v == "" && row["account"].is_string() && runtime != "kimi" {
+                    continue;
+                }
                 ensure!(v != "", "empty {key}");
                 binding[key] = v.clone();
             }
@@ -139,7 +144,8 @@ impl Hold {
                 Some("task") => {
                     scope["task"]["repo"] == task["repo"] && scope["task"]["issue"] == task["issue"]
                 }
-                Some("seat") => scope["seat"] == seat.seat(),
+                Some("seat") => serde_json::from_value::<kit::hub::Seat>(scope["seat"].clone())
+                    .is_ok_and(|target| seat::parts(&seat.name).is_ok_and(|own| own == target)),
                 _ => true,
             };
         }
@@ -222,7 +228,10 @@ impl Bridge {
         };
         self.state.invalid = false;
         self.state.rules = doc.value;
+        self.refresh_logins();
         self.state.holds = holds;
+        // A restart can be cleared while even the first seat read is pending.
+        self.remember_holds().await?;
         for seat in self.seats.values_mut() {
             seat.retiring = true;
         }

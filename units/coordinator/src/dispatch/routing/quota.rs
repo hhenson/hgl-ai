@@ -42,8 +42,16 @@ pub(in crate::dispatch) struct Spent {
     pub(super) pause: Option<failed::Pause>,
 }
 
-fn listed(trigger: u64, spent: BTreeSet<Offered>) -> Option<Short> {
-    (!spent.is_empty()).then_some(Short { at: trigger, spent })
+fn listed(
+    trigger: u64,
+    spent: BTreeSet<Offered>,
+    waiting: BTreeMap<String, BTreeSet<Offered>>,
+) -> Option<Short> {
+    (!spent.is_empty()).then_some(Short {
+        at: trigger,
+        spent,
+        waiting,
+    })
 }
 
 impl Routing {
@@ -63,6 +71,18 @@ impl Routing {
         unread.is_some_and(|(q, o)| q.order == o.id)
     }
 
+    /// Delivery settles the predecessor, while this order can already owe a retry.
+    pub(super) fn retire_review_retry(&mut self) -> bool {
+        let Some(sent) = self
+            .review
+            .as_ref()
+            .filter(|o| o.sent && o.intent.action == "review")
+        else {
+            return false;
+        };
+        self.quota.take_if(|q| q.order != sent.id).is_some()
+    }
+
     /// Whether a review request is kept that an allowance can be short for.
     pub(super) fn waits_for_account(&self) -> bool {
         self.quota.is_some() || self.review_short.is_some()
@@ -70,8 +90,13 @@ impl Routing {
 
     /// Keep what the request waits for: one that ran out, or one that is not
     /// out yet. Whether that is new.
-    pub(super) fn await_usage(&mut self, trigger: u64, spent: BTreeSet<Offered>) -> bool {
-        let short = listed(trigger, spent);
+    pub(super) fn await_usage(
+        &mut self,
+        trigger: u64,
+        spent: BTreeSet<Offered>,
+        waiting: BTreeMap<String, BTreeSet<Offered>>,
+    ) -> bool {
+        let short = listed(trigger, spent, waiting);
         let (kept, other) = match &mut self.quota {
             Some(unread) => (&mut unread.short, self.review_short.take()),
             None => (&mut self.review_short, None),
@@ -99,7 +124,16 @@ fn went_on(doc: &Value, turn: &Value) -> bool {
     if now["id"].is_string() && now["id"] != *turn && !round_end_alone(now) {
         return true;
     }
-    took_notes_after(doc, turn)
+    if took_notes_after(doc, turn) {
+        return true;
+    }
+    doc["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .skip_while(|t| t["body"]["id"] != *turn)
+        .skip(1)
+        .any(|t| !t["body"]["override"].is_null())
 }
 
 /// Whether a later turn that is over took up notes.
@@ -291,6 +325,11 @@ impl Handling<'_> {
         let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
             return Ok(());
         };
+        if spent.request.kind == "note.sendback" && j.row.review.awaits_record() {
+            j.row.spent = None;
+            *rev = j.save(hub, Some(*rev)).await?;
+            return Ok(());
+        }
         let task = j.row.task.clone();
         let worker = task.worker("impl");
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {
@@ -329,14 +368,26 @@ impl Handling<'_> {
         self.reading.restore(hub, &task, &mut s).await?;
         let rules = rules(hub).await?;
         let usage = self.reading.usage(hub).await?;
-        let signed_out = allowance::signed_out(hub).await?;
+        let (signed_out, waiting) = allowance::state(hub).await?;
+        s.waiting_offers = waiting;
         let now = hub.clock().now();
         let own = current.account.clone().zip(current.model.clone());
+        // A reading for a login that moved cannot revive the old binding.
+        let own = own.filter(|(login, _)| {
+            rules
+                .accounts
+                .get(login)
+                .is_some_and(|a| a.host == current.host)
+        });
         let own = own.map(|(account, model)| Offered { account, model });
         // Its session is there, so the account it has goes first. A failed
         // turn or commit was not the account's fault, and binds no other.
         let direct = spent.request.again.is_some() || spent.request.refused;
-        if direct || own.is_some_and(|o| rules.usable(&o, &usage, &signed_out, now)) {
+        if direct
+            || own
+                .as_ref()
+                .is_some_and(|o| rules.usable(o, &usage, &signed_out, now))
+        {
             if !j.fresh() {
                 return self.fail_over_anew(hub, j, rev, trigger).await;
             }
@@ -359,7 +410,9 @@ impl Handling<'_> {
         let first = spent.tried == 0;
         spent.tried = trigger;
         // Also for a pick: the bridge can refuse its bind.
-        spent.short = listed(trigger, rules.spent(&usage, &signed_out, now));
+        let mut stopped = rules.spent(&usage, &signed_out, now);
+        stopped.extend(own);
+        spent.short = listed(trigger, stopped, BTreeMap::new());
         match pool.recommend(&worker, class, Request::Failover, None) {
             Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {

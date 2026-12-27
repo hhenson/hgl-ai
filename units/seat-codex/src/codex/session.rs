@@ -9,15 +9,15 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::io::{Read as _, Seek as _, Write as _};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, flock, mkdirat, openat,
-    renameat, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, flock, fstat, mkdirat,
+    openat, renameat, statat, unlinkat,
 };
 use rustix::io::{Errno, retry_on_intr};
 use rustix::path::Arg;
@@ -30,6 +30,8 @@ use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 /// The adaptor's tag of the session a binding's directory keeps.
 pub const TAG: &str = "hgl-session.json";
+/// The most of a tag file: matches `read_tag`'s reader limit.
+pub const MAX_TAG: u64 = super::auth::LIMIT;
 /// The most of a bundle read: a session file is text.
 pub const MAX_BUNDLE: u64 = 256 << 20;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,23 +78,31 @@ pub fn id_ok(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn check_dir(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::other("invalid session directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 // Never let a substituted binding or sessions directory redirect an operation.
+// Checks only what a sandboxed turn uses; `forget` checks its own directories outside.
 fn checked_dir(login: &Path, b: &Binding) -> io::Result<PathBuf> {
     let dir = binding_dir(login, b);
-    for path in [
-        login.join("sessions"),
-        dir.clone(),
-        login.join("sessions/.forgotten"),
-        ended_dir(login),
-    ] {
-        match path.symlink_metadata() {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Err(io::Error::other("invalid session directory")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+    for path in [login.join("sessions"), dir.clone()] {
+        check_dir(&path)?;
     }
     Ok(dir)
+}
+
+// Checked where `forget` runs, outside the turn's sandbox.
+fn check_forget_dirs(login: &Path) -> io::Result<()> {
+    for path in [login.join("sessions/.forgotten"), ended_dir(login)] {
+        check_dir(&path)?;
+    }
+    Ok(())
 }
 
 pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
@@ -134,12 +144,89 @@ pub fn read_tag(dir: &Path) -> Option<Tag> {
     (id_ok(&tag.id) && !tag.name.contains(['\r', '\n'])).then_some(tag)
 }
 
-pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
-    save(&dir.join(TAG), &serde_json::to_vec(tag)?)
+fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(tag)?;
+    if bytes.len() as u64 > MAX_TAG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session tag too large",
+        ));
+    }
+    Ok(bytes)
 }
 
-fn forgotten(login: &Path, b: &Binding, session: &str) -> bool {
-    fs::read_to_string(forgotten_mark(login, b)).is_ok_and(|t| t.lines().any(|l| l == session))
+pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
+    save(&dir.join(TAG), &encode_tag(tag)?)
+}
+
+/// Open a directory for traversal without following links; Linux `O_PATH` needs only search
+/// permission.
+#[cfg(target_os = "linux")]
+const TRAVERSE: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+#[cfg(not(target_os = "linux"))]
+const TRAVERSE: OFlags = DIR;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forgotten {
+    Yes,
+    No,
+    /// macOS Seatbelt denied reading the forgotten mark (`EPERM`).
+    #[cfg(target_os = "macos")]
+    Denied,
+}
+
+enum Step {
+    Dir(OwnedFd),
+    Stop(Forgotten),
+}
+
+fn open_traverse(at: impl AsFd, name: impl Arg) -> io::Result<Step> {
+    match openat(at, name, TRAVERSE, Mode::empty()) {
+        Ok(fd) => Ok(Step::Dir(fd)),
+        Err(Errno::NOENT) => Ok(Step::Stop(Forgotten::No)),
+        #[cfg(target_os = "macos")]
+        Err(Errno::PERM) => Ok(Step::Stop(Forgotten::Denied)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<Forgotten> {
+    let login = match open_traverse(CWD, login)? {
+        Step::Dir(fd) => fd,
+        Step::Stop(outcome) => return Ok(outcome),
+    };
+    let sessions = match open_traverse(&login, "sessions")? {
+        Step::Dir(fd) => fd,
+        Step::Stop(outcome) => return Ok(outcome),
+    };
+    let dir = match open_traverse(&sessions, ".forgotten")? {
+        Step::Dir(fd) => fd,
+        Step::Stop(outcome) => return Ok(outcome),
+    };
+    let key = b.key();
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match openat(&dir, key.as_str(), flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Forgotten::No),
+        #[cfg(target_os = "macos")]
+        Err(Errno::PERM) => return Ok(Forgotten::Denied),
+        Err(e) => return Err(e.into()),
+    };
+    let mut file = fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("invalid forgotten mark"));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(if text.lines().any(|l| l == session) {
+        Forgotten::Yes
+    } else {
+        Forgotten::No
+    })
 }
 
 /// The time and the session id in a rollout's file name.
@@ -193,6 +280,19 @@ pub(super) fn open_regular(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// The text of a forgotten mark, never through a link or from anything but a regular file.
+/// `None`: there is no mark.
+fn read_mark(mark: &Path) -> io::Result<Option<String>> {
+    let mut file = match open_regular(mark) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
 /// Read the complete session header or fail closed, even when the tail is readable.
 pub(super) fn header(file: &mut fs::File, limit: u64) -> io::Result<Value> {
     use std::io::{BufRead as _, BufReader};
@@ -231,7 +331,7 @@ pub fn resume(
     {
         return Ok(tag.id);
     }
-    if forgotten(login, b, session) {
+    if forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))? == Forgotten::Yes {
         return Err(Refusal::new("forgotten", "the session was forgotten"));
     }
     Err(Refusal::new(
@@ -253,10 +353,19 @@ pub struct Exported {
 /// form: its session file. Nothing of the session changes.
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let dir = checked_dir(login, b).map_err(|e| Refusal::io("binding", e))?;
-    if forgotten(login, b, session)
-        && read_tag(&dir).is_none_or(|t| t.name != session && t.id != session)
-    {
-        return Err(Refusal::new("forgotten", "the session was forgotten"));
+    check_dir(&login.join("sessions/.forgotten")).map_err(|e| Refusal::io("binding", e))?;
+    if read_tag(&dir).is_none_or(|t| t.name != session && t.id != session) {
+        let state = forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))?;
+        if state == Forgotten::Yes {
+            return Err(Refusal::new("forgotten", "the session was forgotten"));
+        }
+        #[cfg(target_os = "macos")]
+        if state == Forgotten::Denied {
+            return Err(Refusal::io(
+                "binding",
+                io::Error::from(io::ErrorKind::PermissionDenied),
+            ));
+        }
     }
     let none = || Refusal::new("no-session", "no such session in this binding");
     let tag = read_tag(&dir)
@@ -398,6 +507,14 @@ pub fn import(
             (tag, text)
         }
     };
+    // Check the serialized tag size before mutating the binding.
+    let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
+    checked_dir(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
+    check_dir(&login.join("sessions/.forgotten"))
+        .map_err(|e| Refusal::io("the forgotten mark", e))?;
+    // A mark that cannot be cleared below refuses the import before it changes anything.
+    let mark = forgotten_mark(login, b);
+    read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))?;
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
 
     let mut day = dir.clone();
@@ -423,10 +540,9 @@ pub fn import(
         }
     }
     .map_err(|e| Refusal::io("writing the session", e))?;
-    write_tag(&dir, &tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
+    save(&dir.join(TAG), &encoded).map_err(|e| Refusal::io("writing the session's tag", e))?;
     // A new copy is not a forgotten one.
-    let mark = forgotten_mark(login, b);
-    if let Ok(text) = std::fs::read_to_string(&mark) {
+    if let Some(text) = read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))? {
         let kept: String = text
             .lines()
             .filter(|l| *l != tag.name && *l != tag.id)
@@ -703,6 +819,53 @@ fn clear_cut_off(ending: &OwnedFd, b: &Binding) -> io::Result<()> {
     Ok(())
 }
 
+/// State of `<login>/sessions/.ending/` for read-only `health` inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// Absent or empty.
+    Clean,
+    /// A live `forget` holds the exclusive lock on `sessions/.ending/`.
+    Busy,
+    /// Leftover entries from an interrupted `forget` (no `forget` holds the lock).
+    Leftover(usize),
+}
+
+/// Inspect `<login>/sessions/.ending/` relative to an already-verified login directory
+/// descriptor. Read-only and never follows symlinks.
+pub fn ending_at(login: BorrowedFd<'_>, uid: u32) -> io::Result<Ending> {
+    let sessions = match open_dir(login, "sessions") {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Ending::Clean),
+        Err(e) => return Err(e.into()),
+    };
+    if fstat(&sessions)?.st_uid != uid {
+        return Err(io::Error::other(
+            "sessions directory is not owned by this user",
+        ));
+    }
+    let ending = match open_dir(&sessions, ENDING) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Ending::Clean),
+        Err(e) => return Err(e.into()),
+    };
+    if fstat(&ending)?.st_uid != uid {
+        return Err(io::Error::other(
+            "sessions/.ending is not owned by this user",
+        ));
+    }
+    match retry_on_intr(|| flock(&ending, FlockOperation::NonBlockingLockShared)) {
+        Ok(()) => {}
+        Err(Errno::WOULDBLOCK) => return Ok(Ending::Busy),
+        Err(e) => return Err(e.into()),
+    }
+    let count = names(&ending)?.len();
+    Ok(if count == 0 {
+        Ending::Clean
+    } else {
+        Ending::Leftover(count)
+    })
+}
+
 /// Delete the transcripts of the tasks that ended `keep` or longer before `now`. One that
 /// cannot be deleted holds up no other.
 pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()> {
@@ -756,6 +919,7 @@ fn remove(at: &OwnedFd, name: impl Arg + Copy) -> io::Result<()> {
 /// stay until [`expire`] deletes them. `false`: there was nothing to forget.
 pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::Result<bool> {
     let dir = checked_dir(login, b)?;
+    check_forget_dirs(login)?;
     if std::fs::symlink_metadata(&dir).is_err() {
         return Ok(false);
     }
@@ -1120,7 +1284,8 @@ mod tests {
                     fs::set_permissions(dir.join(inner), fs::Permissions::from_mode(mode)).unwrap();
                     assert!(forget(login, &b, kept, at(0)).expect(&case), "{case}");
                     assert!(!dir.exists(), "{case}");
-                    assert!(forgotten(login, &b, "one"), "{case}");
+                    let marked = forgotten(login, &b, "one").unwrap();
+                    assert_eq!(marked, Forgotten::Yes, "{case}");
                     let ended = ended_dir(login).read_dir().map_or(0, |d| d.count());
                     assert_eq!(ended, usize::from(kept), "{case}");
                 }
@@ -1308,5 +1473,230 @@ mod tests {
         assert!(prepare(login, &b).is_err());
         assert!(forget(login, &b, true, at(0)).is_err());
         assert_eq!(other.read_dir().unwrap().count(), 0);
+    }
+
+    /// hgl-ai#6055: a start checks only `sessions` and its own binding directory, while
+    /// `forget` checks `sessions/.forgotten` and `sessions/.ended` outside the sandbox,
+    /// a failed `resume` refuses a substituted `.forgotten`, and `import` checks `sessions`
+    /// before `.forgotten` and before mutating the binding.
+    #[test]
+    fn forget_checks_forgotten_and_ended_dirs_while_prepare_and_resume_leave_them_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let other = root.path().join("other");
+        private_dir(&other).unwrap();
+        let b = binding();
+        let b2 = Binding::from_value(
+            &json!({"seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},"number":2}),
+        )
+        .unwrap();
+        fs::write(other.join(b.key()), "missing\n").unwrap();
+        let tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
+        let dir = binding_dir(login, &b);
+
+        for name in [".forgotten", ".ended"] {
+            let path = login.join("sessions").join(name);
+            symlink(&other, &path).unwrap();
+            assert_eq!(prepare(login, &b).unwrap(), dir);
+            assert_eq!(resume(login, &b, &dir, &tag.name, "m").unwrap(), tag.id);
+            let missed = resume(login, &b, &dir, "missing", "m").unwrap_err();
+            if name == ".forgotten" {
+                assert_eq!(missed.code, None, "must not follow substituted .forgotten");
+                let imp = import(login, &b2, BUNDLE, Level::Full, "m", "1", "m").unwrap_err();
+                assert_eq!(imp.code, None);
+                assert!(!binding_dir(login, &b2).exists());
+            } else {
+                assert_eq!(missed.code, Some("no-session"));
+            }
+            assert!(forget(login, &b, true, at(0)).is_err(), "{name}");
+            assert!(dir.exists(), "{name}");
+            fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(other.read_dir().unwrap().count(), 1);
+        assert!(forget(login, &b, true, at(0)).unwrap());
+
+        // A symlink at `sessions` is rejected before probing `sessions/.forgotten`.
+        let redirected = tempfile::tempdir().unwrap();
+        fs::write(other.join(".forgotten"), "not a dir").unwrap();
+        symlink(&other, redirected.path().join("sessions")).unwrap();
+        let err = import(redirected.path(), &b2, BUNDLE, Level::Full, "m", "1", "m").unwrap_err();
+        assert_eq!(err.code, None);
+        let why = err.error;
+        assert!(why.starts_with("the binding's directory:"), "{why}");
+    }
+
+    /// hgl-ai#6066: `import` reads the forgotten mark only from a regular file, and refuses
+    /// anything else before it changes the binding. A FIFO does not hold it up.
+    #[test]
+    fn import_refuses_a_substituted_forgotten_mark_and_keeps_the_other_records() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let mark = forgotten_mark(login, &b);
+        private_dir(mark.parent().unwrap()).unwrap();
+        let load = || import(login, &b, BUNDLE, Level::Full, "m", "1", "m");
+        let refused = |what: &str| {
+            let err = load().unwrap_err();
+            assert_eq!(err.code, None, "{what}");
+            let why = err.error;
+            assert!(why.starts_with("the forgotten mark:"), "{what}: {why}");
+            assert!(!binding_dir(login, &b).exists(), "{what}");
+        };
+
+        let other = login.join("other");
+        symlink(&other, &mark).unwrap();
+        refused("a link to nothing");
+        let name = b.session_name("m");
+        fs::write(&other, format!("{name}\n")).unwrap();
+        refused("a link to a file");
+        assert!(mark.is_symlink());
+        assert_eq!(fs::read_to_string(&other).unwrap(), format!("{name}\n"));
+        fs::remove_file(&mark).unwrap();
+
+        let fifo = CString::new(mark.to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        refused("a FIFO");
+        fs::remove_file(&mark).unwrap();
+
+        fs::create_dir(&mark).unwrap();
+        refused("a directory");
+        fs::remove_dir(&mark).unwrap();
+
+        // No mark: the import makes none.
+        let tag = load().unwrap();
+        assert!(!mark.exists());
+        // A regular one loses the lines of the imported session alone.
+        fs::write(&mark, format!("first\n{}\n{}\nlast\n", tag.name, tag.id)).unwrap();
+        assert_eq!(load().unwrap(), tag);
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "first\nlast\n");
+    }
+
+    /// Search-only (`0100`) `sessions` or `sessions/.forgotten` never turns a `forgotten`
+    /// refusal into `no-session`: Linux traverses via `O_PATH`, and macOS surfaces the
+    /// directory-read error rather than hiding the mark.
+    #[test]
+    fn search_only_forgotten_dirs_never_hide_a_forgotten_mark() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
+        assert!(forget(login, &b, true, at(0)).unwrap());
+        let dir = binding_dir(login, &b);
+        let out = root.path().join("export");
+
+        for target in [login.join("sessions/.forgotten"), login.join("sessions")] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o100)).unwrap();
+            let res = resume(login, &b, &dir, &tag.name, "m").unwrap_err();
+            let exp = export(login, &b, &tag.name, &out).unwrap_err();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(res.code, Some("forgotten"), "{}", target.display());
+                assert_eq!(exp.code, Some("forgotten"), "{}", target.display());
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                assert_eq!(res.code, None, "{}", target.display());
+                assert_eq!(exp.code, None, "{}", target.display());
+            }
+        }
+
+        // An unreadable (`0000`) mark file is an ordinary access error in both `resume`
+        // and `export`, never silently downgraded to `no-session`.
+        let mark = forgotten_mark(login, &b);
+        fs::set_permissions(&mark, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = resume(login, &b, &dir, &tag.name, "m").unwrap_err();
+        let exp = export(login, &b, &tag.name, &out).unwrap_err();
+        fs::set_permissions(&mark, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(res.code, None);
+        assert_eq!(exp.code, None);
+    }
+
+    #[test]
+    fn oversized_imported_tags_are_refused_without_changing_the_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path().join("logins/login");
+        private_dir(&login).unwrap();
+        let login = login.canonicalize().unwrap();
+        let b = binding();
+        let max = MAX_TAG as usize;
+        let huge = "v".repeat(max);
+        let escaped = "\"".repeat(max / 2);
+        let load = |bytes: &[u8], level: Level, version: &str, model: &str| {
+            import(&login, &b, bytes, level, "gpt-5", version, model)
+        };
+
+        // No prior binding: neither level creates the directory.
+        for (level, model) in [(Level::Full, "gpt-5"), (Level::Replay, "gpt-5-mini")] {
+            let err = load(BUNDLE, level, &huge, model).unwrap_err();
+            assert_eq!(err.code, Some("not-accepted"));
+        }
+        assert!(!binding_dir(&login, &b).exists());
+
+        // With an existing binding, oversized full and replay imports leave it intact.
+        let prior_text = bundle("prior");
+        let prior_bytes = prior_text.as_bytes();
+        let prior = load(prior_bytes, Level::Full, "0.172.0", "gpt-5").unwrap();
+        let dir = binding_dir(&login, &b);
+        let tag_bytes = fs::read(dir.join(TAG)).unwrap();
+        let prior_file = find(&dir, "prior").unwrap();
+        let day = prior_file.parent().unwrap().to_path_buf();
+        let out = root.path().join("export");
+
+        let overhead = |id: &str, model: &str| {
+            let tag = Tag {
+                name: b.session_name(model),
+                id: id.into(),
+                model: model.into(),
+                runtime_version: Some(String::new()),
+            };
+            serde_json::to_vec(&tag).unwrap().len()
+        };
+        let full_overhead = overhead("new", "gpt-5");
+        let replay_id = uuid::Uuid::new_v4().to_string();
+        let replay_overhead = overhead(&replay_id, "gpt-5-mini");
+        let full_over = "v".repeat(max - full_overhead + 1);
+        let replay_over = "v".repeat(max - replay_overhead + 1);
+
+        let new_text = bundle("new");
+        let new_bytes = new_text.as_bytes();
+        let alt_text = format!("{prior_text}\n");
+        let alt_bytes = alt_text.as_bytes();
+        let cases: [(Level, &str, &[u8], &str); 5] = [
+            (Level::Full, "gpt-5", new_bytes, &full_over),
+            (Level::Full, "gpt-5", new_bytes, &escaped),
+            (Level::Full, "gpt-5", alt_bytes, &huge),
+            (Level::Replay, "gpt-5-mini", prior_bytes, &replay_over),
+            (Level::Replay, "gpt-5-mini", prior_bytes, &escaped),
+        ];
+        for (level, model, bytes, version) in cases {
+            let err = load(bytes, level, version, model).unwrap_err();
+            assert_eq!(err.code, Some("not-accepted"));
+            assert_eq!(read_tag(&dir), Some(prior.clone()));
+            assert_eq!(fs::read(dir.join(TAG)).unwrap(), tag_bytes);
+            assert_eq!(fs::read_to_string(&prior_file).unwrap(), prior_text);
+            assert!(find(&dir, "new").is_none());
+            assert_eq!(day.read_dir().unwrap().count(), 1);
+            let id = resume(&login, &b, &dir, &prior.name, "gpt-5").unwrap();
+            assert_eq!(id, "prior");
+            let exported = export(&login, &b, &prior.name, &out).unwrap();
+            assert_eq!(exported.tag, prior);
+        }
+
+        // Exact 256 KiB tags succeed and remain readable by read_tag for both levels.
+        let full_exact = "v".repeat(max - full_overhead);
+        let full = load(new_bytes, Level::Full, &full_exact, "gpt-5").unwrap();
+        assert_eq!(fs::metadata(dir.join(TAG)).unwrap().len(), MAX_TAG);
+        assert_eq!(read_tag(&dir), Some(full.clone()));
+        let id = resume(&login, &b, &dir, &full.name, "gpt-5").unwrap();
+        assert_eq!(id, "new");
+
+        let replay_exact = "v".repeat(max - replay_overhead);
+        let replayed = load(new_bytes, Level::Replay, &replay_exact, "gpt-5-mini").unwrap();
+        assert_eq!(fs::metadata(dir.join(TAG)).unwrap().len(), MAX_TAG);
+        assert_eq!(read_tag(&dir), Some(replayed.clone()));
+        let id = resume(&login, &b, &dir, &replayed.name, "gpt-5-mini").unwrap();
+        assert_eq!(id, replayed.id);
     }
 }

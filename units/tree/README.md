@@ -8,8 +8,27 @@ checkout and clonefile copy, and the local tree commands. Only the kit is linked
 The binary takes the words after `hgl-ai`, including `tree`. Its host file's
 `[tree]` table supplies `host`, absolute `work_root` and `clone_url` with a
 `{repo}` placeholder. Optional `branch_prefix` defaults to empty and
-`stale_after` to `3d`. Listing is local. Staleness uses age only.
-Each row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
+`stale_after` to `3d`. `health [--json]` is local and read-only; it reports
+`health.v1` JSON under `--json` and concise check lines in plain text for
+`settings` (`[tree]` table fields), `work-root` (existence, directory type,
+and write access), `git` (`git --version`), and `locks` (warns on stale/orphan
+lock files, locks with unknown status, or leftover temporary directories under
+`work_root` without modifying trees or removing locks; active Git locks held by
+a running process are not flagged as stale), rejecting extra arguments or
+`--request` before reading any request payload with usage exit 2.
+`list [--local] [--stale] [--repo REPO] [--seat SEAT]
+[--kind task|review|test|debug|gate|main] [--limit N] [--json]` is local;
+staleness uses age only. `--repo` matches the repository of task, review and
+main trees; `--seat` matches a legacy tree's seat or the seat of the turn
+holding a v3 tree (written name or seat key); `--kind` selects primary task
+trees (`task`), review checkouts (`review`, v3 or legacy), sibling copies
+(`test`, `debug`, `gate`), or main trees (`main`); `--limit N` (a positive
+integer) caps the key-sorted output to at most `N` matching trees after
+filtering. Filtered-out rows and rows past `--limit` are skipped before
+disk-size measurement. Without `--json`, `list` prints a concise, redacted and
+escaped table (`KEY`, `KIND`, `REPO`, `BRANCH`, `USER`, `SIZE`, `PATH`) or
+`no trees` when none match; with `--json`, it prints the full JSON array. Each
+JSON row has `size_bytes` and `build_bytes`, the size of the tree's own `build`
 directory (`null` if absent or a link), and for a task's trees `life`, the
 place's current life (absent where unknown, or for a main or legacy tree). Both
 sizes are measured after the place lock is released.
@@ -40,8 +59,14 @@ commits against Git and requires the replay base to be on the forge's
 The `base` of a build's merge can be a commit that no branch holds, such as a staged
 merge that the lander keeps under a ref of its own (#4867). It counts if the forge hands
 it over by its id to an empty repository. One that only the clone has is refused as
-`not-clean`. `head` still needs its branch, and a replay a base on `main`. A checkout
-that stopped before its record was written also passes at a commit that the forge serves.
+`not-clean`. A checkout that stopped before its record was written also passes at a
+commit that the forge serves.
+
+Only a builder's gate merge (task `make` or `copy` with purpose `gate`) can use a
+head T outside the pushed branches (#6021). The forge must advertise
+`refs/landing/ahead/<T>` at T. The base must be on `main` and ancestral to T.
+Tree fetches the commits and fast-forwards to T. A replay still needs a pushed
+head and a base on `main`.
 
 Git keeps one stash for all worktrees of a clone, so one task could take the
 entry of another. Before a user has a tree, `make` and `copy` see to it that
@@ -101,6 +126,9 @@ of a legacy tree keep the place whole ([ways out](#ways-out)).
 `free` keeps a clean task, test or debug tree's verified head in
 `pushed-head.json` beside `user.json`. A gate merge or replay qualifies
 when its recorded head is pushed and its base is pushed or served by its id.
+For a staged gate in the task tree, Tree keeps T before the fast-forward. Even
+if creation stops before `task.json`, that proof covers cleanup of the exact
+checkout after the ref goes. Every new request checks the forge again.
 An unchanged clean head needs no forge lookup unless the local branch points elsewhere. Edits or a failed
 proof clear the record and still free the tree. `make` and `copy` at a named
 commit keep that proved head too, so a tree whose pull request closes and
@@ -246,14 +274,8 @@ short goes on to the same directory.
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.
 
-`tests.toml` runs `tests/hgl_ai_tree`, `tests/contracts` and `tests/integration`
-from an extracted pack, with `bin/tree` beside `tests/`. The test programs embed
-the contracts (`build.rs`), `unit.toml` and the Git wrapper, so they need no
-checkout or compiler. Library cases that start a process belong in a module named
-`integration`, and those that need podman in `integration::podman`: the steps
-select them by these names.
-
-`tests.toml` leaves out `integration::podman`. Rootless Podman cannot start in
+`tests.toml` runs `tests/hgl_ai_tree` and `tests/contracts` from the normal pack.
+`integration.toml` builds the command tests and Git and Podman cases. Rootless Podman cannot start in
 the profile that the tester gives each step (hgl-ai#3921). These cases run from
 a checkout on Linux, by `sh ci/v3-gate.sh --integration tree`, or for one head
 by `hgl-ai build run --platform linux --steps v3-integration --head SHA`. A pull

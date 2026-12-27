@@ -1137,9 +1137,11 @@ pub(crate) async fn replaceable(hub: &dyn Hub, older: &DecisionRef) -> Result<()
     }
 }
 
-/// Fix what the event of `request` says, before the record's revision `of` is written over.
+/// Fix what the event of `request` says, and the last event's place before it, before the
+/// record's revision `of` is written over.
 async fn plan(hub: &dyn Hub, request: &str, event: &Value, of: Revision) -> Result<()> {
     let name = pending_name(request);
+    let mut after = None;
     // Without the document the input is finished, and the record's write finds that.
     while let Some(doc) = hub.doc_get(&name).await? {
         let mut value = doc.value;
@@ -1148,6 +1150,13 @@ async fn plan(hub: &dyn Hub, request: &str, event: &Value, of: Revision) -> Resu
         }
         value["event"] = event.clone();
         value["of"] = json!(of.0);
+        if value["after"].as_u64().is_none() {
+            let tail = match after {
+                Some(seq) => seq,
+                None => *after.insert(hub.events_tail().await?.seq),
+            };
+            value["after"] = json!(tail);
+        }
         if written(hub.doc_update(&name, value, doc.revision).await)? {
             break;
         }
@@ -1182,13 +1191,21 @@ pub(crate) async fn replace(
 }
 
 /// The steps of a decision after its record: the mark on the one that it replaces, and the
-/// event as it was planned.
-async fn announce(hub: &dyn Hub, ev: &Event, id: String, limits: &Limits) -> Result<()> {
+/// event as it was planned. `repeated`: the record already had the request, so an earlier run
+/// may have published the event, longer ago than the hub knows an id again.
+async fn announce(
+    hub: &dyn Hub,
+    ev: &Event,
+    id: String,
+    repeated: bool,
+    limits: &Limits,
+) -> Result<()> {
     let doc = hub.doc_get(&pending_name(&ev.id)).await?;
     // Recorded and with no plan: it was finished before, and is asked again.
-    let Some(event) = doc.and_then(|d| d.value.get("event").cloned()) else {
+    let Some(doc) = doc.filter(|d| d.value.get("event").is_some()) else {
         return Ok(());
     };
+    let event = doc.value["event"].clone();
     if let Body::Decide {
         replaces: Some(older),
         ..
@@ -1200,8 +1217,13 @@ async fn announce(hub: &dyn Hub, ev: &Event, id: String, limits: &Limits) -> Res
         };
         replace(hub, older, &newer, limits).await?;
     }
+    let event_id = derived("event", &ev.id);
+    let after = doc.value["after"].as_u64().unwrap_or_default();
+    if repeated && let Some(seq) = published(hub, DECIDED, &event_id, after).await? {
+        return placed(hub, &ev.thread, seq).await;
+    }
     let about = event["issue"].as_str().and_then(parse_issue);
-    let mut draft = Draft::new(DECIDED, event).id(derived("event", &ev.id));
+    let mut draft = Draft::new(DECIDED, event).id(event_id);
     if let Some((repo, issue)) = about {
         draft = draft.about(About {
             repo: Some(repo),
@@ -1965,7 +1987,7 @@ async fn steps(
     if let (Body::Decide { .. } | Body::Correct { .. } | Body::Strike { .. }, Some(id)) =
         (&i.ev.body, &taken.decision)
     {
-        announce(hub, &i.ev, id.clone(), limits).await?;
+        announce(hub, &i.ev, id.clone(), taken.repeated, limits).await?;
         return Ok(taken);
     }
     let how = opened(hub, &taken.thread).await?;
@@ -2012,7 +2034,12 @@ async fn steps(
 
 /// The place of the event `id` of `kind` among those after the place `after`. `None`: the hub
 /// holds none, so it was not published, or is past the age of the events.
-async fn published(hub: &dyn Hub, kind: &str, id: &str, after: u64) -> Result<Option<u64>> {
+pub(crate) async fn published(
+    hub: &dyn Hub,
+    kind: &str,
+    id: &str,
+    after: u64,
+) -> Result<Option<u64>> {
     let through = hub.events_tail().await?;
     let filters = [kind.to_owned()];
     let mut at = Place::new(EVENTS, after);

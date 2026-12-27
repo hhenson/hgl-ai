@@ -1,9 +1,11 @@
 //! The v3 usage unit (hgl-ai#2398): account availability (#2636), what each task has
-//! cost so far (#2979), the turns of each control seat by day (#3991), and quota
-//! refusals (`evt.usage.spent.v1`).
+//! cost so far (#2979), the turns of each control seat by day (#3991), what each pull
+//! request cost (#2398, #2449), and quota refusals (`evt.usage.spent.v1`).
 pub mod command;
+pub mod cost;
 pub mod display;
 pub mod fold;
+pub mod program;
 pub mod record;
 pub mod run;
 pub mod schema;

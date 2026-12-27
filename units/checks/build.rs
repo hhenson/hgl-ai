@@ -1,7 +1,7 @@
 //! A tester runs the test programs from an extracted pack, with no checkout. Embed
 //! what they read from the repository: the contract examples the player reads as a
-//! directory, the repository's recipes, which `tests/git_units.rs` validates, and the
-//! list of integration test sources, which `tests/contracts.rs` holds the release
+//! directory, the repository's recipes, which `integration/git_units.rs` validates, and the
+//! list of default test sources, which `tests/contracts.rs` holds the release
 //! tests to. `src/embed.rs` finds them and refuses a link.
 use std::{
     env, fs,
@@ -35,7 +35,11 @@ fn main() -> io::Result<()> {
     for owner in ["common", "checks"] {
         let dir = root.join(owner);
         println!("cargo:rerun-if-changed={}", dir.display());
-        examples.extend(embed::data_files(&dir, &["json", "toml"], true)?);
+        examples.extend(embed::data_files(
+            &dir,
+            &["json", "toml"],
+            owner == "checks",
+        )?);
     }
     list(out, "examples.rs", root, &examples)?;
 

@@ -91,9 +91,23 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
     page.beside(async {
         reader.until(followed).await;
         let whole = page.reader().until(|u| u["all"] == true).await;
-        // Of the rules the page is given the queue's order, and the ways where there are any.
-        let order = json!({ "queue_priority": all["queue_priority"] });
-        assert_eq!(whole["docs"], json!({ TASK: building(), RULES: order }));
+        // Of the rules the page is given the queue's order, schedules, screen rules,
+        // repository/fleet limits, and the ways where there are any.
+        let shown = json!({
+            "queue_priority": all["queue_priority"],
+            "freezes": all["freezes"],
+            "schedules": all["schedules"],
+            "screen_rules": all["screen_rules"],
+            "stall_limits": all["stall_limits"],
+            "fleet": {
+                "status_post_every": all["fleet"]["status_post_every"],
+                "nightly_repos": all["fleet"]["nightly_repos"],
+                "open_prs": all["fleet"]["open_prs"],
+                "idle_intake_minutes": all["fleet"]["idle_intake_minutes"],
+                "priority_idle_minutes": all["fleet"]["priority_idle_minutes"],
+            },
+        });
+        assert_eq!(whole["docs"], json!({ TASK: building(), RULES: shown }));
         assert_eq!(whole["status"]["landed_hours"], 168);
         assert_eq!(whole["status"]["draw_ms"], 1000);
         assert_eq!(whole["status"]["glide_ms"], 300);
@@ -130,6 +144,147 @@ async fn the_page_has_the_ways_of_working() {
     page.beside(async {
         let update = reader.until(|u| u["docs"].get(RULES).is_some()).await;
         assert_eq!(update["docs"][RULES], json!({ "ways": all["ways"] }));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_schedules_screen_rules_and_limits_masked() {
+    let page = Page::new();
+    let rules = page.hub.connect("rules");
+    let fleet = example("rules/doc.rules.v2.examples/ok/fleet.json");
+    let mut screen = example("rules/doc.rules.v2.examples/ok/screen-rule-in-act.json");
+    let path = ["/", "ho", "me", "/alice/key.pem"].concat();
+    let ghp_val = ["gh", "p_", "abcdefghijklmnop"].concat();
+    let sched_secret = ["token", "=", "hunter22"].concat();
+    let sched_secret_2 = ["token", "=", "s3cr3t99"].concat();
+    let rule_secret = ["gh", "p_", "0123456789ab"].concat();
+    let repo_secret = ["sk-", "ant-", "0123456789ab"].concat();
+    let does = format!("Uses {ghp_val} and {path} now");
+    screen["screen_rules"]["r1"]["does"] = json!(does);
+    let mut secret_rule = screen["screen_rules"]["r1"].clone();
+    secret_rule["id"] = json!(rule_secret);
+    secret_rule["does"] = json!("routes review");
+    screen["screen_rules"][&rule_secret] = secret_rule;
+    let mut schedules = fleet["schedules"].clone();
+    for secret in [&sched_secret, &sched_secret_2] {
+        let mut entry = fleet["schedules"]["watch"].clone();
+        entry["name"] = json!(secret);
+        schedules[secret] = entry;
+    }
+    let mut start_labels = serde_json::Map::new();
+    start_labels.insert("demo".into(), json!(["unit:console"]));
+    start_labels.insert(repo_secret.clone(), json!(["unit:rules"]));
+    let mut freezes = serde_json::Map::new();
+    freezes.insert(
+        "demo".into(),
+        json!({
+            "reason": format!("check {sched_secret} in {path}"),
+            "by": "owner",
+            "at": "20261218T090000Z",
+        }),
+    );
+    freezes.insert(
+        repo_secret.clone(),
+        json!({
+            "reason": "hold",
+            "by": "owner",
+            "at": "20261218T090000Z",
+        }),
+    );
+    let mut open_prs = serde_json::Map::new();
+    open_prs.insert("demo".into(), json!(4));
+    open_prs.insert(repo_secret.clone(), json!(2));
+    let doc = json!({
+        "repos": ["demo", &repo_secret],
+        "queue_priority": [&repo_secret, "demo"],
+        "start_labels": start_labels,
+        "freezes": freezes,
+        "tasks_in_hand": 6,
+        "schedules": schedules,
+        "screen_rules": screen["screen_rules"],
+        "stall_limits": { "turn_timeout": "2h", "min_free_gb": 200 },
+        "triage": { "repos": ["demo", &repo_secret], "new_issues": 5, "schedule": "watch" },
+        "fleet": {
+            "open_prs": open_prs,
+            "nightly_repos": ["demo", &repo_secret],
+            "feature_intake": true,
+            "idle_intake_minutes": 30,
+            "priority_idle_minutes": 15,
+            "status_post_every": "3h",
+            "builder_drains": { "build-1": "maintenance" },
+            "owner_only": ["not sent to the page"],
+        },
+    });
+    let state = page.hub.connect("state");
+    let mut task = building();
+    task["repo"] = json!(&repo_secret);
+    let task_doc = "doc.state.task.masked.2448";
+    state.doc_create(task_doc, task).await.unwrap();
+    rules.doc_create(RULES, doc).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        let wire = whole.to_string();
+        for secret in [
+            sched_secret.as_str(),
+            sched_secret_2.as_str(),
+            rule_secret.as_str(),
+            repo_secret.as_str(),
+            ghp_val.as_str(),
+            path.as_str(),
+            "hunter22",
+            "s3cr3t99",
+            "0123456789ab",
+            "abcdefghijklmnop",
+        ] {
+            assert!(!wire.contains(secret), "feed leaked {secret}: {wire}");
+        }
+        let shown = &whole["docs"][RULES];
+        let shown_task = &whole["docs"][task_doc];
+        let sched_a = feed::mask_key(&sched_secret);
+        let sched_b = feed::mask_key(&sched_secret_2);
+        let rule_key = feed::mask_key(&rule_secret);
+        let repo_key = feed::mask_key(&repo_secret);
+        assert_ne!(sched_a, sched_b);
+        for key in [&sched_a, &sched_b, &rule_key, &repo_key] {
+            assert!(key.starts_with("[redacted]#"), "{key}");
+        }
+        let expected_repos = json!(["demo", &repo_key]);
+        assert_eq!(shown["repos"], expected_repos);
+        assert_eq!(shown["queue_priority"], json!([&repo_key, "demo"]));
+        assert_eq!(shown_task["repo"], json!(&repo_key));
+        assert_eq!(shown["fleet"]["nightly_repos"], expected_repos);
+        assert_eq!(shown["triage"]["repos"], expected_repos);
+        assert_eq!(shown["tasks_in_hand"], json!(6));
+        assert_eq!(shown["start_labels"]["demo"], json!(["unit:console"]));
+        assert_eq!(shown["start_labels"][&repo_key], json!(["unit:rules"]));
+        assert_eq!(shown["triage"]["new_issues"], json!(5));
+        assert_eq!(shown["stall_limits"]["min_free_gb"], json!(200));
+        let scheds = &shown["schedules"];
+        assert_eq!(scheds["watch"], fleet["schedules"]["watch"]);
+        assert_eq!(scheds["nightly"], fleet["schedules"]["nightly"]);
+        assert_eq!(scheds[&sched_a]["name"], json!("[redacted]"));
+        assert_eq!(scheds[&sched_b]["name"], json!("[redacted]"));
+        assert_eq!(scheds.as_object().unwrap().len(), 4);
+        let rules_map = &shown["screen_rules"];
+        assert_eq!(
+            rules_map["r1"]["does"],
+            json!("Uses [redacted] and [redacted] now")
+        );
+        assert_eq!(rules_map[&rule_key]["id"], json!("[redacted]"));
+        assert_eq!(rules_map.as_object().unwrap().len(), 2);
+        assert_eq!(
+            shown["freezes"]["demo"]["reason"],
+            json!("check [redacted] in [redacted]")
+        );
+        assert_eq!(shown["freezes"][&repo_key]["reason"], json!("hold"));
+        let prs = &shown["fleet"]["open_prs"];
+        assert_eq!(prs["demo"], json!(4));
+        assert_eq!(prs[&repo_key], json!(2));
+        assert_eq!(prs.as_object().unwrap().len(), 2);
+        assert!(shown["fleet"].get("owner_only").is_none());
     })
     .await;
 }
@@ -455,6 +610,102 @@ async fn the_page_is_not_given_who_answered() {
         let answer = thread["answer"].as_object_mut().unwrap();
         assert!(named > 0 && answer.remove("user").is_some() && answer.remove("handle").is_some());
         assert_eq!(all["docs"][name], thread);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_usual_step_durations() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let name = "doc.state.usual.demo";
+    let mut usual = example("state/doc.state.usual.v1.examples/ok/steps.json");
+    let at = state.doc_create(name, usual.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let whole = page.reader().until(|u| u["all"] == true).await;
+        assert_eq!(whole["docs"], json!({ name: { "rows": usual["rows"] } }));
+
+        // Only `folded` changed: nothing that the page has changed.
+        usual["folded"]["place"] = json!(130413);
+        let at = state.doc_update(name, usual.clone(), at).await.unwrap();
+        // A change to `rows` reaches the page.
+        usual["rows"][0]["usual_s"] = json!(3000);
+        let at = state.doc_update(name, usual.clone(), at).await.unwrap();
+        let update = reader.until(|u| u["docs"].is_object()).await;
+        assert_eq!(update["docs"], json!({ name: { "rows": usual["rows"] } }));
+
+        // A document that breaks its contract is refused and removed from the page.
+        let bad = example("state/doc.state.usual.v1.examples/bad/waiting-without-for.json");
+        let at = state.doc_update(name, bad, at).await.unwrap();
+        let update = reader
+            .until(|u| u["status"]["refused"] == json!([name]))
+            .await;
+        assert_eq!(update["docs"], json!({ name: null }));
+
+        state.doc_update(name, usual, at).await.unwrap();
+        let update = reader.until(|u| u["docs"].get(name).is_some()).await;
+        assert!(update["docs"][name]["rows"].is_array());
+        assert_eq!(update["status"]["refused"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn usual_step_durations_enforce_reader_checks() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let name = "doc.state.usual.demo";
+    let valid = example("state/doc.state.usual.v1.examples/ok/steps.json");
+    let at = state.doc_create(name, valid.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+
+        // Duplicate (state, for, unit) keys are refused.
+        let mut dup = valid.clone();
+        let extra = json!({
+            "state": "CODING",
+            "unit": "console",
+            "usual_s": 900,
+            "count": 1,
+            "recent_s": [900],
+        });
+        dup["rows"].as_array_mut().unwrap().push(extra);
+        let at = state.doc_update(name, dup, at).await.unwrap();
+        let update = reader
+            .until(|u| u["status"]["refused"] == json!([name]))
+            .await;
+        assert_eq!(update["docs"], json!({ name: null }));
+
+        // Exactly 50 recent durations is accepted.
+        let mut fifty = valid.clone();
+        fifty["rows"][0]["recent_s"] = json!(vec![600; 50]);
+        let at = state.doc_update(name, fifty, at).await.unwrap();
+        let update = reader.until(|u| u["docs"].get(name).is_some()).await;
+        assert!(update["docs"][name]["rows"].is_array());
+        assert_eq!(update["status"]["refused"], json!([]));
+
+        // More than 50 recent durations is refused.
+        let mut fifty_one = valid.clone();
+        fifty_one["rows"][0]["recent_s"] = json!(vec![600; 51]);
+        state.doc_update(name, fifty_one, at).await.unwrap();
+        let update = reader
+            .until(|u| u["status"]["refused"] == json!([name]))
+            .await;
+        assert_eq!(update["docs"], json!({ name: null }));
+
+        // Duplicate repo-wide rows (without unit) are refused too, also via feed::read.
+        let mut dup_repo = valid;
+        let extra = json!({
+            "state": "CODING",
+            "usual_s": 900,
+            "count": 1,
+            "recent_s": [900],
+        });
+        dup_repo["rows"].as_array_mut().unwrap().push(extra);
+        assert!(feed::read("doc.state.usual.v1", dup_repo).is_err());
     })
     .await;
 }

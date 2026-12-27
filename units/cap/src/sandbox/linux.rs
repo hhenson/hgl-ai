@@ -4,14 +4,15 @@
 //! applies the policy to itself and becomes the command, so the command needs no bus.
 use super::{LaunchOptions, Role, Root, broker, broker::Served, filter, filter::Sockets};
 use linux_raw_sys::landlock::*;
+use rustix::fs::{Mode, OFlags};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -19,11 +20,20 @@ const READ: u32 =
     LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_DIR;
 // The filesystem rights of ABI 3 occupy consecutive bits through TRUNCATE.
 const ALL: u32 = (LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1;
+// Upper bound on a snapshotted host file so a misconfigured path cannot fill temp storage.
+const HOST_FILE_MAX: u64 = 4 << 20;
 
 struct GitView {
     _dir: tempfile::TempDir,
-    direct: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    direct: Option<(PathBuf, PathBuf)>,
     path: Option<OsString>,
+}
+
+struct HostSnapshot {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    // The caller passed `--host-file`, so the winning flag must also name the snapshot.
+    rewrite_flag: bool,
 }
 
 pub(super) struct Rules {
@@ -31,12 +41,30 @@ pub(super) struct Rules {
     scratch: tempfile::TempDir,
     // Projected read-only Git views kept alive until the run ends.
     git_view: Option<GitView>,
-    // The granted file the flag named. The child's environment names the same one.
-    host_file: Option<std::path::PathBuf>,
+    // Private read-only snapshot of the seat's host file kept alive until the run ends.
+    host_snapshot: Option<HostSnapshot>,
     // What the supervisor does for the run while it runs.
     served: Option<Arc<Served>>,
     // Whether the run may make the network's sockets.
     network: bool,
+}
+
+/// Query the kernel's Landlock ABI version without creating a ruleset.
+pub(crate) fn landlock_abi() -> io::Result<u32> {
+    // SAFETY: NULL attr with size 0 and LANDLOCK_CREATE_RULESET_VERSION queries
+    // the highest supported ABI version without modifying process state.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<landlock_ruleset_attr>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION as libc::c_uint,
+        )
+    };
+    if abi < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    u32::try_from(abi).map_err(|_| io::Error::other("invalid Landlock ABI version"))
 }
 
 // Pin the regular file itself. A replacement link must not redirect the grant.
@@ -49,6 +77,61 @@ pub(super) fn open_login_file(path: &Path) -> io::Result<File> {
         return Err(io::Error::other("expected a regular login file"));
     }
     Ok(file)
+}
+
+// Copy the seat's host file into a private per-run read-only file so atomic
+// replacement of the live host.toml never breaks a running turn.
+fn snapshot_host_file(
+    source: &Path,
+    temp_root: &Path,
+    rewrite_flag: bool,
+    max_bytes: u64,
+    check_dir: impl FnOnce(&Root) -> io::Result<()>,
+) -> io::Result<(HostSnapshot, File)> {
+    let dir = tempfile::Builder::new()
+        .prefix("cap-host-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(temp_root)?;
+    let snap_root = Root::open(dir.path())?;
+    check_dir(&snap_root)?;
+    let src_fd = rustix::fs::open(
+        source,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let src = File::from(src_fd);
+    if !src.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular host file"));
+    }
+    let dst_fd = rustix::fs::openat(
+        &snap_root.dir,
+        "host.toml",
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR,
+    )?;
+    let mut dst = File::from(dst_fd);
+    let copied = io::copy(&mut src.take(max_bytes.saturating_add(1)), &mut dst)?;
+    if copied > max_bytes {
+        return Err(io::Error::other("host file exceeds maximum snapshot size"));
+    }
+    dst.flush()?;
+    dst.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+    drop(dst);
+    let pinned_fd = rustix::fs::openat(
+        &snap_root.dir,
+        "host.toml",
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let path = snap_root.path.join("host.toml");
+    Ok((
+        HostSnapshot {
+            _dir: dir,
+            path,
+            rewrite_flag,
+        },
+        File::from(pinned_fd),
+    ))
 }
 
 impl Rules {
@@ -83,12 +166,12 @@ impl Rules {
         }
         // SAFETY: create_ruleset returned a new descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let temp_root = std::env::temp_dir().canonicalize()?;
         let scratch = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+            .tempdir_in(&temp_root)?;
         let private = Root::open(scratch.path())?;
         opts.check_readable(&private)?;
-        let host_file = opts.host.clone().filter(|_| opts.host_flag);
         // Landlock does not restrict a change of mode or times (hgl-ai#3573).
         let served = if opts.role == Role::Source {
             let mut roots = vec![private.again()?];
@@ -103,7 +186,7 @@ impl Rules {
             fd,
             scratch,
             git_view: None,
-            host_file,
+            host_snapshot: None,
             served: served.map(Arc::new),
             network: opts.role != Role::Source,
         };
@@ -161,11 +244,21 @@ impl Rules {
                 }
             }
         }
-        for path in opts.read.iter().chain(&opts.host) {
+        for path in &opts.read {
             if opts.pinned_cwds.iter().any(|root| root.path == *path) {
                 continue;
             }
             rules.grant(path, READ)?;
+        }
+        if let Some(host) = &opts.host {
+            if temp_root.parent().is_some() {
+                opts.check_scratch_parent(Some(&Root::open(&temp_root)?))?;
+            }
+            let check = |dir: &Root| opts.check_host_snapshot(dir, &private);
+            let (snapshot, pinned) =
+                snapshot_host_file(host, &temp_root, opts.host_flag, HOST_FILE_MAX, check)?;
+            rules.grant_fd(&pinned, LANDLOCK_ACCESS_FS_READ_FILE)?;
+            rules.host_snapshot = Some(snapshot);
         }
         for root in &opts.pinned_cwds {
             rules.grant_fd(&root.dir, READ)?;
@@ -177,7 +270,7 @@ impl Rules {
                 let exe = std::env::current_exe()?;
                 let view_tmp = tempfile::Builder::new()
                     .permissions(std::fs::Permissions::from_mode(0o700))
-                    .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+                    .tempdir_in(&temp_root)?;
                 let view = super::git::materialize_all(
                     view_tmp.path(),
                     &grants,
@@ -286,29 +379,32 @@ impl Rules {
         let served = match &self.served {
             Some(served) => {
                 let (ours, its) = UnixStream::pair()?;
-                Some((above_shell(&its.into())?, ours, served.clone()))
+                Some((step_fd(&its.into())?, ours, served.clone()))
             }
             None => None,
         };
+        let host_file = self.host_snapshot.as_ref().map(|s| s.path.clone());
+        let rewrite_host_flag = self.host_snapshot.as_ref().is_some_and(|s| s.rewrite_flag);
         Ok(Step {
             program: std::env::current_exe()?,
-            ruleset: above_shell(&self.fd)?,
-            refused: above_shell(&write)?,
+            ruleset: step_fd(&self.fd)?,
+            refused: step_fd(&write)?,
             refusal: Refusal {
                 pipe: read.into(),
                 calls: Arc::default(),
             },
             scratch: self.scratch.path().into(),
             git_path: self.git_view.as_ref().and_then(|view| view.path.clone()),
-            host_file: self.host_file.clone(),
+            host_file,
+            rewrite_host_flag,
             served,
             network: self.network,
         })
     }
 }
 
-// The scope's shell uses descriptors 3 and 9. Keep clear of any it could pick.
-fn above_shell(fd: &OwnedFd) -> io::Result<OwnedFd> {
+// Keep the step's inherited descriptors clear of low numbers used during launch.
+fn step_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
     // SAFETY: duplicates a live descriptor.
     let new = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
     if new < 0 {
@@ -319,13 +415,14 @@ fn above_shell(fd: &OwnedFd) -> io::Result<OwnedFd> {
 }
 
 pub(crate) struct Step {
-    program: std::path::PathBuf,
+    program: PathBuf,
     ruleset: OwnedFd,
     refused: OwnedFd,
     refusal: Refusal,
-    scratch: std::path::PathBuf,
+    scratch: PathBuf,
     git_path: Option<OsString>,
-    host_file: Option<std::path::PathBuf>,
+    host_file: Option<PathBuf>,
+    rewrite_host_flag: bool,
     // The step's end of the line, the supervisor's, and what it serves.
     served: Option<(OwnedFd, UnixStream, Arc<Served>)>,
     network: bool,
@@ -333,7 +430,16 @@ pub(crate) struct Step {
 
 impl Step {
     /// The step's command line, with the command after it.
-    pub(crate) fn wrap(&self, program: OsString, args: Vec<OsString>) -> (OsString, Vec<OsString>) {
+    pub(crate) fn wrap(
+        &self,
+        program: OsString,
+        mut args: Vec<OsString>,
+    ) -> (OsString, Vec<OsString>) {
+        if self.rewrite_host_flag
+            && let Some(host) = &self.host_file
+        {
+            super::rewrite_host_file_arg(&mut args, host);
+        }
         let mut line: Vec<OsString> = vec![
             STEP.into(),
             "--ruleset".into(),
@@ -360,8 +466,8 @@ impl Step {
         if let Some(path) = &self.git_path {
             cmd.env("PATH", path);
         }
-        // The seat reads this file; any hgl-ai command it runs must too, not the
-        // default the grant leaves denied.
+        // Point the seat and any command it runs at the private read-only snapshot,
+        // never at the live host.toml inode.
         if let Some(host) = &self.host_file {
             cmd.env(hgl_ai_kit::settings::HOST_FILE_ENV, host);
         }
@@ -519,44 +625,100 @@ fn restrict(
     filter::install(filter)
 }
 
-#[cfg(all(test, feature = "integration"))]
-#[test]
-fn a_parent_changed_after_the_check_does_not_redirect_a_grant() {
-    use super::Profile;
+crate::integration_items!("src_sandbox_linux.rs");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
     use std::fs;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    for tree in ["checked", "other"] {
-        for name in ["read", "write"] {
-            fs::create_dir_all(root.join(tree).join(name)).unwrap();
-            fs::write(root.join(tree).join(name).join("file"), tree).unwrap();
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn snapshot_host_file_is_private_read_only_and_survives_atomic_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let live = root.join("host.toml");
+        fs::write(&live, "v1\n").unwrap();
+
+        let ok = |_: &Root| Ok(());
+        let res = snapshot_host_file(&live, &root, true, HOST_FILE_MAX, ok);
+        let (snapshot, pinned) = res.unwrap();
+        assert!(snapshot.rewrite_flag);
+        let dir_mode = snapshot.path.parent().unwrap().metadata().unwrap().mode() & 0o777;
+        let file_mode = snapshot.path.metadata().unwrap().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o400);
+        let snap_ino = snapshot.path.metadata().unwrap().ino();
+        assert_eq!(pinned.metadata().unwrap().ino(), snap_ino);
+        assert_ne!(snap_ino, live.metadata().unwrap().ino());
+
+        let next = root.join("host.toml.next");
+        fs::write(&next, "v2\n").unwrap();
+        fs::rename(&next, &live).unwrap();
+        assert_eq!(fs::read_to_string(&snapshot.path).unwrap(), "v1\n");
+
+        let path = snapshot.path.clone();
+        let dir = path.parent().unwrap().to_path_buf();
+        drop(snapshot);
+        assert!(!path.exists());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn snapshot_host_file_rejects_symlinks_directories_and_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let live = root.join("host.toml");
+        fs::write(&live, "0123456789abcdefX").unwrap();
+        let ok = |_: &Root| Ok(());
+
+        let link = root.join("link.toml");
+        symlink(&live, &link).unwrap();
+        assert!(snapshot_host_file(&link, &root, false, HOST_FILE_MAX, ok).is_err());
+
+        let sub = root.join("dir");
+        fs::create_dir(&sub).unwrap();
+        assert!(snapshot_host_file(&sub, &root, false, HOST_FILE_MAX, ok).is_err());
+
+        assert!(snapshot_host_file(&live, &root, false, 16, ok).is_err());
+        assert!(snapshot_host_file(&live, &root, false, 17, ok).is_ok());
+    }
+
+    #[test]
+    fn snapshot_host_file_rejects_directory_overlapping_a_writable_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let writable = root.join("writable");
+        let sub = writable.join("sub");
+        let scratch = root.join("scratch");
+        for dir in [&sub, &scratch] {
+            fs::create_dir_all(dir).unwrap();
         }
-    }
-    let program = Path::new("/bin/sh");
-    let writable = [root.join("checked/write")];
-    let opts = LaunchOptions::new(Profile::Build, &writable, program, &[])
-        .unwrap()
-        .readable(&[root.join("checked/read")])
+        let live = root.join("host.toml");
+        fs::write(&live, "v1\n").unwrap();
+        let program = root.join("seat-agy");
+        fs::write(&program, []).unwrap();
+
+        let opts = LaunchOptions::with_home(
+            crate::sandbox::Profile::Reviewer,
+            std::slice::from_ref(&writable),
+            &program,
+            &["--host-file".into(), live.clone().into(), "run".into()],
+            Some(root.clone()),
+        )
         .unwrap();
-    fs::rename(root.join("checked"), root.join("moved")).unwrap();
-    fs::rename(root.join("other"), root.join("checked")).unwrap();
-    let rules = Rules::new(&opts, program).unwrap();
-    let mut cmd = Command::new(program);
-    cmd.current_dir("/").arg("-ec").arg(
-        r#"cd "$1"
-        cat moved/read/file moved/write/file
-        echo ok > moved/write/new
-        if cat checked/read/file 2>/dev/null; then exit 11; fi
-        if (echo no > checked/write/new) 2>/dev/null; then exit 12; fi"#,
-    );
-    cmd.arg("sh").arg(&root);
-    let filter = filter::sockets(Sockets::Network).unwrap();
-    let fd = rules.fd.as_raw_fd();
-    // SAFETY: only raw system calls in the child. `rules` outlives it.
-    unsafe {
-        cmd.pre_exec(move || restrict(fd, None, &filter));
+        let scratch_root = Root::open(&scratch).unwrap();
+        let check = |dir: &Root| opts.check_host_snapshot(dir, &scratch_root);
+
+        for parent in [&writable, &sub, &scratch] {
+            let res = snapshot_host_file(&live, parent, true, HOST_FILE_MAX, check);
+            let err = res.err().unwrap().to_string();
+            assert_eq!(
+                err,
+                "host file snapshot directory overlaps a writable directory"
+            );
+        }
+        assert!(fs::read_dir(&sub).unwrap().next().is_none());
+        assert!(fs::read_dir(&scratch).unwrap().next().is_none());
     }
-    let out = cmd.output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, b"checkedchecked");
 }

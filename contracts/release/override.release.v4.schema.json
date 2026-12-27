@@ -1,0 +1,205 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.release, v4 (hgl-ai#5244). The body of `req.release.override` extends `override.v2` with the release unit's closed list of ways. It keeps the ways of `override.release.v3` and adds `hgl-ai release override review-renew REPO ROW --at REVISION --reason TEXT` (hgl-ai#5029). v3 stays while a unit reads it. `base REPO COMMIT TAG` (state a fact that the unit cannot read). It says which landing of the forge's `main` GitHub's last tag stands for, as the operator read it, where the unit does not guess: no landing has the tag's commit or its tree, or several have its tree and its second parent does not say which. No run can start until then, so there is none to `abandon`. The unit checks that COMMIT is on the forge's `main` and that TAG is GitHub's last tag, and refuses the request where either is not so. It holds for that tag and no other: the next release's tag is read as before. What is taken for released is never reviewed, so a commit that is too late leaves landings out of the review; where the operator is in doubt, the earlier landing is the safe one. It moves no tag, and stands for no proof, no review and no yes. The record (`override-record.v1`) names the tag and the commit in its `item`. `publish REPO COMMIT` (override a constraint): the question to the owner goes out though a proof, a review or a rehearsal is missing or failed, or a blocker stays, and it names each one. The owner's yes is still needed, and no way out stands in for it. `settle REPO STEP` (bypass a control): sets aside one check after publication that cannot be done, such as PyPI that does not answer, and the record names it (`evt.release.published`, `set_aside`). It names a `check-` step only: never the tag, never the yes. `skip MESSAGE` and `unskip MESSAGE` are the kit's and name the message by its envelope id. Commands: `hgl-ai release override base REPO COMMIT TAG`, `publish REPO COMMIT`, `settle REPO STEP`, `skip MESSAGE`, `unskip MESSAGE`, each with `--reason R [--thread ID] [--id ID]`.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "type": "string",
+      "enum": [
+        "base",
+        "publish",
+        "settle",
+        "review-renew",
+        "skip",
+        "unskip"
+      ]
+    },
+    "item": {
+      "description": "base: `repo`, `head`, the commit of `main` that the tag stands for, and `tag`. publish: `repo` and `head`, the commit of `main`. settle: `repo` and `step`, and `id` where the sender names the run that it read. review-renew takes `repo`, `row` and `at`. skip, unskip: `id`, the message's envelope id.",
+      "type": "object"
+    },
+    "value": {
+      "description": "No release override takes a caller-supplied value, including a replacement landing row.",
+      "enum": []
+    },
+    "thread": {
+      "description": "The thread of the owner's direction, where there is one.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    }
+  },
+  "oneOf": [
+    {
+      "description": "`base REPO COMMIT TAG`.",
+      "properties": {
+        "way": {
+          "const": "base"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "head",
+            "tag"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "head": {
+              "description": "The landing that the tag stands for: its full commit on the forge's `main`, not the tag's commit on GitHub where that is another.",
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "tag": {
+              "description": "GitHub's last tag, whole, as the operator read it. Where GitHub's last tag is another by now, the request is refused.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_@][A-Za-z0-9._+/@-]{0,254}$"
+            },
+            "id": { "enum": [] },
+            "pr": { "enum": [] },
+            "at": { "enum": [] },
+            "step": { "enum": [] },
+            "row": { "enum": [] }
+          }
+        }
+      }
+    },
+    {
+      "description": "`publish REPO COMMIT`.",
+      "properties": {
+        "way": {
+          "const": "publish"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "head"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "id": { "enum": [] },
+            "pr": { "enum": [] },
+            "at": { "enum": [] },
+            "tag": { "enum": [] },
+            "step": { "enum": [] },
+            "row": { "enum": [] }
+          }
+        }
+      }
+    },
+    {
+      "description": "`settle REPO STEP`.",
+      "properties": {
+        "way": {
+          "const": "settle"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "step"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "step": {
+              "description": "The check, by its name in the `steps` of `doc.release.run`, as `hgl-ai release status` shows it.",
+              "type": "string",
+              "pattern": "^check-[A-Za-z0-9][A-Za-z0-9._-]{0,93}$"
+            },
+            "id": {
+              "description": "The `id` of the run that the sender read. Where the repository has another run by now, the request is refused.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            },
+            "pr": { "enum": [] },
+            "head": { "enum": [] },
+            "at": { "enum": [] },
+            "tag": { "enum": [] },
+            "row": { "enum": [] }
+          }
+        }
+      }
+    },
+    {
+      "description": "`review-renew REPO ROW --at REVISION` replaces an unreadable landing row. Refuse a new request if the repository has an open run, the row is missing or readable, or its revision differs from `at`. Preserve the original for the operator, remove the old issue mappings and replace the row at that revision with only `renewed`, the request's envelope id. Return the old issue numbers. A retry of the same request under the same id after replacement returns the recorded outcome without another renewal. A different id with the stale revision is refused.\n\nThe next `prepare` files a new issue with `renewed` in the filing key. It requests review on that issue only with both a pull request number and a recoverable head (the merge's second parent after renewal). Only a receipt for the new request on that issue and head can count. Old receipts and `landed.reviewed` never pass a renewed row, even on replay. If either identifier is missing, the new issue records the blocker. No review is requested and `reviews` stays blocked. Only a separate `override publish` with the owner's yes can release it.",
+      "properties": {
+        "way": {
+          "const": "review-renew"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "row",
+            "at"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "row": {
+              "description": "Last part of `doc.release.landing.REPO.ROW`, as text. Use the decimal pull request number (positive `u64`, at most 18446744073709551615, reader check), or the full commit for a landing without a pull request.",
+              "type": "string",
+              "pattern": "^([1-9][0-9]{0,19}|[0-9a-f]{40})$"
+            },
+            "at": {
+              "description": "Revision of the existing row.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "head": { "enum": [] },
+            "pr": { "enum": [] },
+            "id": { "enum": [] },
+            "tag": { "enum": [] },
+            "step": { "enum": [] }
+          }
+        }
+      }
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: the kit's.",
+      "properties": {
+        "way": {
+          "enum": [
+            "skip",
+            "unskip"
+          ]
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            },
+            "repo": { "enum": [] },
+            "pr": { "enum": [] },
+            "head": { "enum": [] },
+            "at": { "enum": [] },
+            "tag": { "enum": [] },
+            "step": { "enum": [] },
+            "row": { "enum": [] }
+          }
+        }
+      }
+    }
+  ]
+}

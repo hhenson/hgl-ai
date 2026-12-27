@@ -6,7 +6,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 type Samples = BTreeMap<String, Sample>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sample {
@@ -20,7 +20,7 @@ struct Sample {
 }
 
 impl Sample {
-    fn of(s: &Summary) -> Option<Self> {
+    fn ended(s: &Summary) -> Option<i64> {
         if !s.status.is_final()
             || s.reused.is_some()
             || check_build_id(&s.id).is_err()
@@ -28,7 +28,10 @@ impl Sample {
         {
             return None;
         }
-        let ended = parse_stamp(s.ended_at.as_deref()?)?.timestamp();
+        Some(parse_stamp(s.ended_at.as_deref()?)?.timestamp())
+    }
+
+    fn of(s: &Summary, ended: i64) -> Option<Self> {
         let steps: BTreeMap<_, _> = s
             .steps
             .iter()
@@ -74,38 +77,90 @@ impl Window {
         (self.0.timestamp() - 7 * 86400 + 1..=self.0.timestamp()).contains(&ended)
     }
 }
+/// The rates by `<repo>/<unit>`, those of each in the order of [`by_rate`].
+pub type Groups = BTreeMap<String, Vec<Rate>>;
+
+/// The rates of the runs that `counts` takes. A unit's policy is that of its newest run,
+/// also where `counts` leaves that run out.
 pub fn rates(
     rows: Vec<serde_json::Value>,
     now: DateTime<Utc>,
-) -> anyhow::Result<serde_json::Value> {
-    let mut units = BTreeMap::<String, (Samples, FlakePolicy)>::new();
+    counts: impl Fn(&serde_json::Value) -> bool,
+) -> anyhow::Result<Groups> {
+    let mut units = BTreeMap::<String, Samples>::new();
     let mut latest = BTreeMap::new();
     for r in rows {
         let s: Summary = serde_json::from_value(r.clone())?;
-        if let Some(sample) = Sample::of(&s)
-            && Window(now).contains(sample.ended)
+        if let Some(ended) = Sample::ended(&s)
+            && Window(now).contains(ended)
         {
             let key = format!("{}/{}", s.repo, r["unit"].as_str().unwrap_or_default());
-            let stamp = (sample.ended, s.id.clone());
-            let (samples, policy) = units.entry(key.clone()).or_default();
+            let stamp = (ended, s.id.clone());
             if let Some(p) = r.get("flakes")
-                && latest.get(&key).is_none_or(|prev| prev < &stamp)
+                && latest.get(&key).is_none_or(|(prev, _)| prev < &stamp)
             {
-                latest.insert(key, stamp);
-                *policy = serde_json::from_value(p.clone())?;
+                let policy: FlakePolicy = serde_json::from_value(p.clone())?;
+                latest.insert(key.clone(), (stamp, policy));
             }
-            samples.insert(s.id, sample);
+            if let Some(sample) = Sample::of(&s, ended) {
+                let samples = units.entry(key).or_default();
+                if counts(&r) {
+                    samples.insert(s.id, sample);
+                }
+            }
         }
     }
-    let mut groups = BTreeMap::new();
-    for (unit, (samples, policy)) in units {
+    let mut groups = Groups::new();
+    for (unit, samples) in units {
+        let policy = latest
+            .remove(&unit)
+            .map(|(_, policy)| policy)
+            .unwrap_or_default();
         let mut rows = aggregate(samples, Window(now), |_| true);
         for rate in &mut rows {
             rate.move_to_integration = exceeds(rate, policy)
         }
+        rows.sort_by(|a, b| by_rate((&unit, a), (&unit, b)));
         groups.insert(unit, rows);
     }
-    Ok(serde_json::to_value(groups)?)
+    Ok(groups)
+}
+
+/// The highest rate first, then by unit, step and platform. Each rate has a run.
+fn by_rate((unit_a, a): (&str, &Rate), (unit_b, b): (&str, &Rate)) -> Ordering {
+    (b.flakes * a.runs)
+        .cmp(&(a.flakes * b.runs))
+        .then_with(|| unit_a.cmp(unit_b))
+        .then_with(|| a.step.cmp(&b.step))
+        .then_with(|| a.platform.cmp(&b.platform))
+}
+
+/// The rates of all groups in one line, in the order of [`by_rate`].
+pub fn ranked(groups: &Groups) -> Vec<(&str, &Rate)> {
+    let mut all: Vec<_> = groups
+        .iter()
+        .flat_map(|(unit, rates)| rates.iter().map(move |rate| (unit.as_str(), rate)))
+        .collect();
+    all.sort_by(|a, b| by_rate(*a, *b));
+    all
+}
+
+/// The first `limit` rates of all groups together, of `step` alone where one is named.
+/// A group without a rate is left out.
+pub fn narrow(mut groups: Groups, step: Option<&str>, limit: Option<usize>) -> Groups {
+    if let Some(step) = step {
+        for rates in groups.values_mut() {
+            rates.retain(|rate| rate.step == step);
+        }
+    }
+    let mut kept = Groups::new();
+    for (unit, rate) in ranked(&groups)
+        .into_iter()
+        .take(limit.unwrap_or(usize::MAX))
+    {
+        kept.entry(unit.to_owned()).or_default().push(rate.clone());
+    }
+    kept
 }
 fn aggregate(samples: Samples, window: Window, include: impl Fn(&str) -> bool) -> Vec<Rate> {
     let mut rates = BTreeMap::new();
@@ -163,13 +218,13 @@ mod tests {
             StepSummary::new("stop", StepStatus::Stopped),
             StepSummary::new("blocked", StepStatus::NotRun),
         ];
-        let sample = Sample::of(&run).unwrap();
+        let sample = Sample::of(&run, Sample::ended(&run).unwrap()).unwrap();
         run.reused = Some(Reused {
             from: run.id.clone(),
             host: run.host.clone(),
             how: ReuseKind::Pass,
         });
-        assert!(Sample::of(&run).is_none());
+        assert!(Sample::ended(&run).is_none());
         let mut samples = Samples::new();
         samples.insert("a".into(), sample.clone());
         samples.insert(
@@ -224,10 +279,50 @@ mod tests {
             row("20261218-000000-001102", "20261218T000000Z", 2),
         ];
         let now = parse_stamp("20261218T000000Z").unwrap();
-        let first = rates(rows.clone(), now).unwrap();
+        let first = rates(rows.clone(), now, |_| true).unwrap();
         rows.reverse();
-        assert_eq!(first, rates(rows, now).unwrap());
-        assert_eq!(first["demo/demo"][0]["move_to_integration"], true);
+        assert_eq!(first, rates(rows.clone(), now, |_| true).unwrap());
+        assert!(first["demo/demo"][0].move_to_integration);
+        // The policy is the newest run's also where that run does not count.
+        rows.push(row("20261216-000000-001103", "20261216T000000Z", 40));
+        let older = |r: &serde_json::Value| r["id"] != "20261218-000000-001102";
+        let groups = rates(rows, now, older).unwrap();
+        let rate = &groups["demo/demo"][0];
+        assert_eq!((rate.runs, rate.move_to_integration), (2, true));
+    }
+
+    #[test]
+    fn an_entirely_skipped_run_updates_the_policy_without_adding_a_sample() {
+        let row = |id: &str, ended: &str, min_runs: u32, steps| {
+            serde_json::json!({
+                "v":1,"id":id,"repo":"demo","unit":"demo","host":"lab1","platform":"linux",
+                "executor":"local","status":"pass","started_at":ended,"ended_at":ended,"log_dir":"",
+                "steps":steps,"flakes":{"percent":5,"min_runs":min_runs}
+            })
+        };
+        let older = row(
+            "20261217-000000-001101",
+            "20261217T000000Z",
+            1,
+            serde_json::json!([{"name":"suite","status":"pass","flaky":true}]),
+        );
+        let newer = row(
+            "20261218-000000-001102",
+            "20261218T000000Z",
+            20,
+            serde_json::json!([{"name":"suite","status":"skipped","selection":"unrelated"}]),
+        );
+        let now = parse_stamp("20261218T000000Z").unwrap();
+        let groups = rates(vec![older.clone()], now, |_| true).unwrap();
+        assert!(groups["demo/demo"][0].move_to_integration);
+        for rows in [vec![older.clone(), newer.clone()], vec![newer, older]] {
+            let groups = rates(rows, now, |_| true).unwrap();
+            let rate = &groups["demo/demo"][0];
+            assert_eq!(
+                (rate.flakes, rate.runs, rate.move_to_integration),
+                (1, 1, false)
+            );
+        }
     }
 
     #[test]

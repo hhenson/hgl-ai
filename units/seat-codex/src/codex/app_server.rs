@@ -17,12 +17,11 @@ use hgl_ai_kit::adaptor::unattended;
 const LIMIT: Duration = Duration::from_secs(30);
 /// The most of the server's output read.
 const MAX_OUTPUT: u64 = 1 << 20;
-/// How long output may stay open once the server has ended.
-const DRAIN: Duration = Duration::from_secs(2);
 
 /// The result of `account/rateLimits/read` under the login at `home`. A reason never
 /// holds the CLI's own text, which can name addresses and accounts.
 pub(super) async fn rate_limits(cfg: &Config, home: &Path) -> Result<Value, String> {
+    let cleanup = cfg.cleanup();
     let mut cmd = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
         .map_err(|e| format!("cannot prepare the CLI: {e}"))?;
     // It refuses a run's third flag, `--ignore-user-config` (codex-cli 0.177.4).
@@ -34,12 +33,12 @@ pub(super) async fn rate_limits(cfg: &Config, home: &Path) -> Result<Value, Stri
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut cli = Cli::spawn(cmd).map_err(|e| format!("could not start the CLI: {e}"))?;
+    let mut cli = Cli::spawn(cmd, cleanup).map_err(|e| format!("could not start the CLI: {e}"))?;
     let stdin = cli.child.stdin.take().expect("piped");
     let stdout = cli.child.stdout.take().expect("piped");
     // Boxed, so that a call given up closes the server's input with it.
     let mut asked = Box::pin(ask(stdin, stdout));
-    let answer = tokio::time::timeout(cfg.usage_timeout.min(LIMIT), async {
+    let answer = tokio::time::timeout(cfg.usage_timeout().min(LIMIT), async {
         tokio::select! {
             biased;
             answer = &mut asked => Some(answer),
@@ -52,9 +51,7 @@ pub(super) async fn rate_limits(cfg: &Config, home: &Path) -> Result<Value, Stri
         // It ended first: what it wrote is still in the pipe.
         Ok(None) => {
             let _ = cli.wait().await;
-            tokio::time::timeout(DRAIN, &mut asked)
-                .await
-                .unwrap_or_else(|_| Err("the CLI ended without an answer".into()))
+            drain_answer(cleanup.drain, &mut asked).await
         }
         Err(_) => Err("the CLI gave no limits in time".into()),
     };
@@ -116,4 +113,33 @@ async fn reply(
         };
     }
     Err("the CLI ended without an answer".into())
+}
+
+async fn drain_answer<F>(wait: Duration, asked: F) -> Result<Value, String>
+where
+    F: std::future::Future<Output = Result<Value, String>>,
+{
+    tokio::time::timeout(wait, asked)
+        .await
+        .unwrap_or_else(|_| Err("the CLI ended without an answer".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_answer_waits_for_the_configured_drain_timeout() {
+        let before = tokio::time::Instant::now();
+        let res = drain_answer(Duration::from_secs(4), std::future::pending()).await;
+        let after = tokio::time::Instant::now();
+        assert_eq!(res.unwrap_err(), "the CLI ended without an answer");
+        assert_eq!(after.duration_since(before), Duration::from_secs(4));
+
+        let before = tokio::time::Instant::now();
+        let res = drain_answer(Duration::from_secs(4), async { Ok(json!({"ok": true})) }).await;
+        let after = tokio::time::Instant::now();
+        assert_eq!(res.unwrap(), json!({"ok": true}));
+        assert_eq!(after.duration_since(before), Duration::ZERO);
+    }
 }

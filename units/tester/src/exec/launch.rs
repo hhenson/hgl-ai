@@ -136,17 +136,38 @@ struct Recorder {
 
 type SignalTarget = Arc<std::sync::Mutex<Option<u32>>>;
 
-struct StepLog {
-    file: std::fs::File,
+struct StepLog<W = std::fs::File> {
+    file: W,
     remaining: u64,
+    written: u64,
     incomplete: bool,
+    last_byte: Option<u8>,
 }
 
-impl io::Write for StepLog {
+impl<W: io::Write> io::Write for StepLog<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let kept = buf.len().min(self.remaining as usize);
-        self.incomplete |= self.file.write_all(&buf[..kept]).is_err() || kept < buf.len();
+        let mut rest = &buf[..kept];
+        while !rest.is_empty() {
+            match self.file.write(rest) {
+                Ok(0) => {
+                    self.incomplete = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.written += n as u64;
+                    self.last_byte = Some(rest[n - 1]);
+                    rest = &rest[n..];
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.incomplete = true;
+                    break;
+                }
+            }
+        }
         self.remaining -= kept as u64;
+        self.incomplete |= kept < buf.len();
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -154,7 +175,23 @@ impl io::Write for StepLog {
     }
 }
 
-impl StepLog {
+impl<W: io::Write> StepLog<W> {
+    /// Append a supervisor diagnostic line directly to the log file, starting on
+    /// a fresh line when child output did not end with one. Bypasses `remaining`
+    /// so a full log budget does not hide why a step was stopped.
+    fn append_line(&mut self, line: &str) {
+        let prefix = match self.last_byte {
+            Some(b) if b != b'\n' => "\n",
+            _ => "",
+        };
+        let text = format!("{prefix}{line}\n");
+        if self.file.write_all(text.as_bytes()).is_err() {
+            self.incomplete = true;
+        } else {
+            self.last_byte = Some(b'\n');
+        }
+    }
+
     fn drain(
         &mut self,
         mut reader: std::process::ChildStdout,
@@ -506,9 +543,12 @@ impl Launch {
         let mut output = StepLog {
             file,
             remaining: self.log_budget,
+            written: 0,
             incomplete: false,
+            last_byte: None,
         };
         let mut r = self.capped(cmd, spec, &mut output, cancel, r);
+        record_stop_reason(&mut r, &spec, &mut output);
         r.output_incomplete = output.incomplete;
         r
     }
@@ -714,10 +754,14 @@ impl Launch {
                 r.launched = None;
                 r.exit = None;
                 r.error = Some(match refused {
-                    Some(Refused { why, absent }) => {
-                        r.absent = absent;
+                    Some(Refused { why, mark }) => {
+                        r.absent = mark == packed::ABSENT;
+                        r.blocked = mark == packed::BLOCKED;
                         let why = crate::redact::single_line(&why, 240);
-                        format!("test command could not start: {why}")
+                        match r.blocked {
+                            true => why,
+                            false => format!("test command could not start: {why}"),
+                        }
                     }
                     None => "test command could not start or report its exit".into(),
                 });
@@ -872,8 +916,8 @@ fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
 #[derive(Clone)]
 struct Refused {
     why: String,
-    /// `run` names what the pack does not have.
-    absent: bool,
+    /// What kind of reason it is, as the launcher marks its line.
+    mark: &'static str,
 }
 #[derive(serde::Deserialize)]
 struct Outcome {
@@ -939,6 +983,74 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
     Ok(())
 }
 
+/// Diagnostic line appended to a step's log when the tester stops it or cap
+/// cuts it short on a resource limit.
+fn stop_diagnostic(r: &StepRun, spec: &CapSpec) -> Option<String> {
+    let reason = match r.limit {
+        Some("memory") => {
+            let cap = crate::cap::format_size(spec.mem_bytes);
+            format!("reached its {cap} memory cap")
+        }
+        Some("time") => match spec.time {
+            Some(time) => {
+                let limit = crate::cap::format_duration(time);
+                format!("reached its {limit} time limit")
+            }
+            None => "reached its time limit".into(),
+        },
+        Some(other) => format!("reached its {other} limit"),
+        None if r.stopped => "cancelled".into(),
+        None => return None,
+    };
+    let mut details = Vec::new();
+    if r.limit == Some("memory")
+        && let Some(peak) = r.peak
+    {
+        details.push(format!("peak {}", crate::cap::format_size(peak)));
+    }
+    if let Some(exit) = r.exit {
+        details.push(format!("exit {exit}"));
+    }
+    if details.is_empty() {
+        Some(format!("hgl-ai tester: step stopped: {reason}"))
+    } else {
+        let details = details.join(", ");
+        Some(format!("hgl-ai tester: step stopped: {reason} ({details})"))
+    }
+}
+
+fn record_stop_reason<W: io::Write>(r: &mut StepRun, spec: &CapSpec, output: &mut StepLog<W>) {
+    if let Some(line) = stop_diagnostic(r, spec) {
+        r.parsed_bytes = Some(output.written);
+        output.append_line(&line);
+    }
+}
+
+/// Append the stop or resource-limit diagnostic to an existing step log file
+/// (creating it if absent) without disturbing earlier byte ranges.
+pub(crate) fn append_stop_reason(path: &Path, r: &StepRun, spec: &CapSpec) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let Some(line) = stop_diagnostic(r, spec) else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    let needs_newline = if len > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)?;
+        last[0] != b'\n'
+    } else {
+        false
+    };
+    let prefix = if needs_newline { "\n" } else { "" };
+    file.write_all(format!("{prefix}{line}\n").as_bytes())
+}
+
 fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result<CapReply> {
     let mut bytes = [0; 8192];
     let mut line = Vec::new();
@@ -961,14 +1073,12 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                 if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes()) {
                     packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
                 } else if !long_line
-                    && let Some((why, absent)) = [(packed::REFUSED, false), (packed::ABSENT, true)]
+                    && let Some((why, mark)) = [packed::REFUSED, packed::ABSENT, packed::BLOCKED]
                         .into_iter()
-                        .find_map(|(mark, absent)| {
-                            Some((line.strip_prefix(mark.as_bytes())?, absent))
-                        })
+                        .find_map(|mark| Some((line.strip_prefix(mark.as_bytes())?, mark)))
                 {
                     let why = String::from_utf8_lossy(why).into_owned();
-                    packed_refused = Some(Refused { why, absent });
+                    packed_refused = Some(Refused { why, mark });
                 } else if !long_line
                     && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
                     && value["cap"] == "result"
@@ -1111,281 +1221,7 @@ fn reap(child: &std::process::Child) -> io::Result<(std::process::ExitStatus, Du
 mod tests {
     use super::*;
 
-    #[cfg(feature = "integration")]
-    #[test]
-    fn cancellation_after_gate_permit_waits_for_cap_before_releasing_the_lane() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let program = root.join("probe");
-        std::fs::write(&program, b"#!/bin/sh\ntouch ran\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cmd = packed::command(root, "./probe", &Default::default()).unwrap();
-        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
-        let mut launch = launcher.start("step", &[root]).unwrap();
-        launch.packed = true;
-        let cancel = Cancel::default();
-        let stop = cancel.clone();
-        launch.before_permit = Some(Box::new(|child| {
-            // SAFETY: this is the unreaped gate, blocked before its first read.
-            let pid = child.id() as i32;
-            let mut status = 0;
-            unsafe {
-                assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
-                assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
-            }
-            assert!(libc::WIFSTOPPED(status));
-        }));
-        launch.after_permit = Some(Box::new(move |child| {
-            stop.cancel();
-            // SAFETY: the same stopped gate is still our child.
-            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGCONT) }, 0);
-        }));
-        let log = root.join("log");
-        let result = launch.run_piped(&cmd, CapSpec::new(1 << 30), &log, &cancel);
-        assert!(result.stopped && result.launched.is_none(), "{result:?}");
-        assert!(!root.join("ran").exists());
-        assert!(!launcher.fenced());
-        assert_eq!(launcher.take_over().unwrap(), Survey::default());
-        let mut next = launcher.start("step", &[root]).unwrap();
-        next.packed = true;
-        let result = next.run_piped(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
-        assert_eq!(result.exit, Some(0), "{result:?}");
-        assert!(root.join("ran").exists());
-        assert!(std::fs::read(log).unwrap().is_empty());
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn a_step_counts_no_cpu_time_of_a_step_beside_it() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        use std::io::{Read, Write};
-        // The idle step holds a pipe open from before the busy one starts
-        // until after it has ended. The test holds both pipes at both ends,
-        // so no open waits, and a line on drop frees whoever still reads.
-        struct Line(std::fs::File);
-        impl Drop for Line {
-            fn drop(&mut self) {
-                let _ = self.0.write_all(b"\n");
-            }
-        }
-        let pipe = |name: &str| {
-            let path = root.join(name);
-            let raw = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-            // SAFETY: a NUL-terminated path in this test's directory.
-            assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
-            let mut both = std::fs::OpenOptions::new();
-            both.read(true).write(true).open(path).unwrap()
-        };
-        let (mut begun, end) = (pipe("begun"), pipe("end"));
-        let program = |name: &str, body: &str| {
-            let path = root.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            packed::command(root, &format!("./{name}"), &Default::default()).unwrap()
-        };
-        let idle = program("idle", "echo >begun; read -r line <end");
-        let busy = program("busy", "i=0; while [ $i -lt 800000 ]; do i=$((i+1)); done");
-        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
-        let run = |name: &str, cmd: &Command| {
-            let mut launch = launcher.start(name, &[root]).unwrap();
-            launch.packed = true;
-            let log = root.join(format!("{name}.log"));
-            let r = launch.run_piped(cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
-            assert_eq!(r.exit, Some(0), "{r:?}");
-            r.cpu.unwrap()
-        };
-        let (idle, busy) = std::thread::scope(|s| {
-            // One that never began wakes this test when it ends.
-            let ended = Line(begun.try_clone().unwrap());
-            let idle = s.spawn(|| {
-                let _ended = ended;
-                run("idle", &idle)
-            });
-            // `end` itself stays open until both are over: the line waits in
-            // it for an idle step that has not opened it yet.
-            let end = Line(end.try_clone().unwrap());
-            begun.read_exact(&mut [0]).unwrap();
-            let busy = run("busy", &busy);
-            drop(end);
-            (idle.join().unwrap(), busy)
-        });
-        assert!(idle < busy / 2, "idle {idle:?}, busy {busy:?}");
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn cancelled_or_broken_gate_is_reaped_without_fencing_the_lane() {
-        for broken in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-            let mut launch = launcher.start("step", &[dir.path()]).unwrap();
-            let cancel = Cancel::default();
-            let stop = cancel.clone();
-            launch.before_permit = Some(Box::new(move |child| {
-                if broken {
-                    // SAFETY: the gate is our own unreaped child.
-                    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-                    wait_for_exit(child).unwrap();
-                } else {
-                    stop.cancel();
-                }
-            }));
-            let result = launch.run_piped(
-                &Command::new("/bin/false"),
-                CapSpec::new(1 << 30),
-                &dir.path().join("log"),
-                &cancel,
-            );
-            assert!(result.launched.is_none(), "{result:?}");
-            assert_eq!(result.stopped, !broken);
-            assert_eq!(result.error.is_some(), broken);
-            assert!(!launcher.fenced());
-            assert_eq!(launcher.take_over().unwrap(), Survey::default());
-            assert!(launcher.start("step", &[]).is_ok());
-        }
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn cancellation_after_forwarding_preserves_the_result_for_takeover() {
-        use std::io::{Read, Write};
-        let dir = tempfile::tempdir().unwrap();
-        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
-        let cancel = Cancel::default();
-        let proof =
-            std::fs::File::create_new(launch.recorded.as_ref().unwrap().0.evidence()).unwrap();
-        proof.lock().unwrap();
-        // Model cap after it has restored the disposition inherited across
-        // exec. Hold publication until the real cancellation hook has fired.
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", r#"
-            printf R
-            IFS= read -r run && test "$run" = run || exit 1
-            printf D
-            IFS= read -r publish || exit 1
-            echo '{"cap":"result","status":0,"command_status":0,"memory_limit":false,"time_limit":false,"stopped":false}' >&2
-        "#]);
-        let mut child = start_child(
-            gate(&cmd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(proof),
-        )
-        .unwrap();
-        let leader = launch.permit_gate(&mut child, &cancel).unwrap().unwrap();
-        let mut input = child.stdin.take().unwrap();
-        let mut output = child.stdout.take().unwrap();
-        let mut ack = [0];
-        output.read_exact(&mut ack).unwrap();
-        assert_eq!(ack, *b"R");
-        let (pid, _hook) = launch
-            .start_command(child.id(), leader, &mut input, &cancel)
-            .unwrap()
-            .unwrap();
-        output.read_exact(&mut ack).unwrap();
-        assert_eq!(ack, *b"D");
-        cancel.cancel();
-        input.write_all(b"publish\n").unwrap();
-        wait_for_exit(&child).unwrap();
-        *pid.lock().unwrap() = None;
-        assert!(child.wait().unwrap().success());
-        drop(launch.recorded.take());
-        let survey = launcher.take_over().unwrap();
-        assert_eq!(survey.proven, 1, "{survey:?}");
-        assert!(!launcher.fenced());
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn cap_setup_refusal_does_not_fence_the_next_launch() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
-        // A regular file is an invalid writable grant. Cap exits 1 before
-        // the inner helper can acknowledge readiness.
-        let invalid = root.join("file");
-        std::fs::write(&invalid, []).unwrap();
-        let run = |grant: &Path| {
-            launcher.start("step", &[grant]).unwrap().run_piped(
-                Command::new("/bin/sh").args(["-c", "exit 0"]),
-                CapSpec::new(1 << 30),
-                &root.join("log"),
-                &Cancel::default(),
-            )
-        };
-        let result = run(&invalid);
-        assert!(
-            result.launched.is_none() && result.exit.is_none(),
-            "{result:?}"
-        );
-        assert!(
-            result
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("directory")),
-            "{result:?}"
-        );
-        assert!(!launcher.fenced());
-        assert_eq!(launcher.take_over().unwrap(), Survey::default());
-        let next = run(&root);
-        assert_eq!(next.exit, Some(0), "{next:?}");
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn takeover_recognizes_a_refusal_before_the_run_permit() {
-        let dir = tempfile::tempdir().unwrap();
-        let records = dir.path().join("records");
-        let launcher = Launcher::recorded(records.clone(), Method::Rlimit);
-        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
-        let path = launch.recorded.as_ref().unwrap().0.evidence();
-        let proof = std::fs::File::create_new(&path).unwrap();
-        proof.lock().unwrap();
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "echo 'cap: setup refused' >&2; exit 1"]);
-        let mut child = start_child(gate(&cmd).stdin(Stdio::piped()).stderr(proof)).unwrap();
-        launch
-            .permit_gate(&mut child, &Cancel::default())
-            .unwrap()
-            .unwrap();
-        drop(launch.recorded.take()); // owner lost before reading the refusal
-        drop(child.stdin.take());
-        let restart = Launcher::recorded(records, Method::Rlimit);
-        let survey = restart.take_over().unwrap();
-        assert_eq!(child.wait().unwrap().code(), Some(1));
-        assert_eq!(survey.proven, 1, "{survey:?}");
-        assert!(!path.exists());
-        assert!(!restart.fenced());
-        assert!(restart.start("step", &[]).is_ok());
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn gate_proves_owner_loss_before_permit() {
-        let dir = tempfile::tempdir().unwrap();
-        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
-        let (mut held, _) = launch.recorded.take().unwrap();
-        let proof = std::fs::File::create_new(held.evidence()).unwrap();
-        proof.lock().unwrap();
-        let mut child = start_child(
-            gate(&Command::new("/bin/false"))
-                .stdin(Stdio::piped())
-                .stderr(proof),
-        )
-        .unwrap();
-        held.set_container(Container::Gate).unwrap();
-        drop(held);
-        drop(child.stdin.take());
-        let survey = launcher.take_over().unwrap();
-        assert_eq!(child.wait().unwrap().code(), Some(125));
-        assert_eq!(survey.proven, 1, "{survey:?}");
-        assert!(!launcher.fenced());
-    }
+    crate::integration_items!("src_exec_launch_tests.rs");
 
     #[test]
     fn unproven_takeover_keeps_the_record_and_blocks_new_launches() {
@@ -1428,175 +1264,6 @@ mod tests {
     }
 
     // Installed boundary probe. The ordinary gate plays cap from the unit fixture.
-    #[cfg(feature = "integration")]
-    #[test]
-    fn installed_cap_drains_the_inner_command_after_owner_loss() {
-        use std::io::BufRead;
-        let Some(program) = std::env::var_os("HGL_AI_TEST_CAP") else {
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
-        let path = launch.recorded.as_ref().unwrap().0.evidence();
-        let proof = std::fs::File::create_new(&path).unwrap();
-        proof.lock().unwrap();
-        let mut command = cap_command(program);
-        // The read holds the inner session until takeover. With no
-        // nonce on the command, sweeping carriers cannot pass this.
-        command
-            .args(["1G", "--profile", PROFILE, "--writable"])
-            .arg(dir.path())
-            .args([
-                "--",
-                "/bin/sh",
-                "-c",
-                r#"exec 2>&1; echo "$$"; read -r line"#,
-            ]);
-        // Verify that cap still forwards TERM while supervising a live child
-        // when the production gate supplied SIG_IGN on entry.
-        let mut child = start_child(
-            gate(&command)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(proof),
-        )
-        .unwrap();
-        let leader = launch
-            .permit_gate(&mut child, &Cancel::default())
-            .unwrap()
-            .unwrap();
-        let (mut held, _) = launch.recorded.take().unwrap();
-        let mut ready = std::io::BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        ready.read_line(&mut line).unwrap();
-        let pid = line.trim().parse::<u32>().unwrap();
-        assert_ne!(pid, child.id());
-        held.set_container(Container::Cap {
-            pid: child.id(),
-            leader,
-        })
-        .unwrap();
-        drop(held); // owner lost without normal cleanup
-        let survey = launcher.take_over().unwrap();
-        let status = child.wait().unwrap();
-        assert!(!status.success());
-        assert_eq!(survey.proven, 1, "{survey:?}");
-        assert!(!path.exists());
-        assert!(
-            !crate::procs::list()
-                .iter()
-                .any(|p| p.pid == pid && !p.zombie)
-        );
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn packed_entry_points_distinguish_spawn_errors_after_unpack_from_child_exits() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
-        std::fs::create_dir_all(root.join("units/demo/tests")).unwrap();
-        std::fs::create_dir(root.join("artifacts")).unwrap();
-        for (name, text) in [
-            ("broken", "#!/no/such/interpreter\n"),
-            ("exit", "#!/bin/sh\nexit \"$1\"\n"),
-        ] {
-            let path = root.join("units/demo/tests").join(name);
-            std::fs::write(&path, text).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let run = |script: &str| {
-            let cmd = packed::command(root, script, &Default::default()).unwrap();
-            let mut launch = launcher.start("step", &[root]).unwrap();
-            launch.packed = true;
-            launch.run_piped(
-                &cmd,
-                CapSpec::new(1 << 30),
-                &root.join("log"),
-                &Cancel::default(),
-            )
-        };
-        for code in [125, 126, 127] {
-            let result = run(&format!("units/demo/tests/exit {code}"));
-            assert_eq!(result.exit, Some(code), "{result:?}");
-            assert!(result.launched.is_some());
-        }
-        let result = run("cd units && cd demo && tests/exit 3");
-        assert_eq!(result.exit, Some(3), "{result:?}");
-        // One name can still be a link that leads out of the workspace.
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::create_dir(outside.path().join("tests")).unwrap();
-        std::fs::copy(
-            root.join("units/demo/tests/exit"),
-            outside.path().join("tests/exit"),
-        )
-        .unwrap();
-        let link = root.join("out");
-        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-        let result = run("cd out && tests/exit 0");
-        assert!(
-            result.exit.is_none() && result.error.is_some(),
-            "{result:?}"
-        );
-        std::fs::remove_file(link).unwrap();
-        let broken = run("units/demo/tests/broken");
-        assert!(
-            broken.launched.is_none() && broken.error.is_some(),
-            "{broken:?}"
-        );
-        assert!(
-            Command::new("/usr/bin/tar")
-                .current_dir(root)
-                .args(["-cf", "artifacts/tests.tar", "units"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        std::fs::rename(root.join("units"), root.join("original")).unwrap();
-        let result =
-            run("tar -xf artifacts/tests.tar && cd units/demo && tests/exit 0 && tests/broken");
-        assert!(root.join("units/demo/tests/broken").is_file());
-        assert!(
-            result.launched.is_none() && result.exit.is_none() && result.error.is_some(),
-            "{result:?}"
-        );
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn test_output_is_a_bounded_pipe_even_for_stderr() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        use std::os::unix::fs::PermissionsExt;
-        let program = dir.path().join("verbose");
-        std::fs::write(
-            &program,
-            r#"#!/bin/sh
-test -p /dev/fd/1 && test -p /dev/fd/2 || exit 12
-dd if=/dev/zero bs=1048576 count="$1" >&2
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for (remaining, count) in [(PIPED_LOG_BYTES, 65), (12345, 1), (0, 1)] {
-            let mut launch = launcher.start("step", &[dir.path()]).unwrap();
-            launch.packed = true;
-            launch.log_budget = remaining;
-            let cmd = packed::command(
-                dir.path(),
-                &format!("./verbose {count}"),
-                &Default::default(),
-            )
-            .unwrap();
-            let run = launch.run_piped(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
-            assert_eq!(run.exit, Some(0), "{run:?}");
-            assert!(run.output_incomplete, "{run:?}");
-            assert_eq!(log.metadata().unwrap().len(), remaining);
-        }
-    }
 
     #[test]
     fn launch_failures_and_host_oom_are_not_build_failures() {
@@ -1672,35 +1339,6 @@ dd if=/dev/zero bs=1048576 count="$1" >&2
         let pooled = probe.get_envs().find(|(k, _)| *k == POOLED_ENV).unwrap();
         assert_eq!(pooled.1.and_then(|v| v.to_str()), Some("1"));
         assert!(probe.get_args().any(|a| a == "/usr/bin/true"));
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn child_diagnostics_are_separate_from_the_cap_protocol() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        let mut cmd = Command::new("/usr/bin/env");
-        cmd.args([
-            "-i",
-            "/bin/sh",
-            "-c",
-            r#"test -n "$HGL_AI_RECORD" || exit 5
-printf '%s\n' '{"cap":"result"}' >&2
-printf unfinished >&2"#,
-        ]);
-        let run = launcher.start("step", &[dir.path()]).unwrap().run_piped(
-            &cmd,
-            CapSpec::new(1 << 30),
-            &log,
-            &Cancel::default(),
-        );
-        assert_eq!(run.exit, Some(0), "{run:?}");
-        assert!(
-            std::fs::read_to_string(log)
-                .unwrap()
-                .ends_with("unfinished")
-        );
     }
 
     /// The modules of the local executor and of the lane that drives it, each read for
@@ -1845,38 +1483,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "integration")]
-    #[test]
-    fn dropping_a_launch_sweeps_its_recorded_session() {
-        use std::os::unix::process::{CommandExt, ExitStatusExt};
-        let dir = tempfile::tempdir().unwrap();
-        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
-        let mut command = launch.tag(&Command::new("/bin/cat"));
-        command.stdin(Stdio::piped());
-        // SAFETY: setsid is async signal safe and has no arguments.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-        let mut child = start_child(&mut command).unwrap();
-        let held = &mut launch.recorded.as_mut().unwrap().0;
-        held.set_container(Container::Session {
-            sid: Some(child.id()),
-            leader: Some(leader_token(child.id()).unwrap()),
-        })
-        .unwrap();
-        drop(launch);
-        drop(child.stdin.take());
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
-        assert_eq!(launcher.records().unwrap().live().unwrap(), 0);
-    }
-
     #[test]
     fn a_tagged_command_carries_the_nonce_through_env_i() {
         let dir = tempfile::tempdir().unwrap();
@@ -1918,5 +1524,354 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn stop_and_limit_reasons_are_appended_to_the_step_log() {
+        use std::io::{Read, Seek, Write};
+        fn run_case(
+            child_out: &[u8],
+            budget: u64,
+            spec: CapSpec,
+            status: i32,
+            cap_json: &str,
+        ) -> (StepRun, String) {
+            let mut output = StepLog {
+                file: tempfile::tempfile().unwrap(),
+                remaining: budget,
+                written: 0,
+                incomplete: false,
+                last_byte: None,
+            };
+            output.write_all(child_out).unwrap();
+            let mut run = StepRun {
+                cap: Some(spec.mem_bytes),
+                ..StepRun::default()
+            };
+            let reply = cap_output(cap_json.as_bytes(), &mut output).unwrap();
+            apply_reply(&mut run, status, reply).unwrap();
+            record_stop_reason(&mut run, &spec, &mut output);
+            run.output_incomplete = output.incomplete;
+            output.file.rewind().unwrap();
+            let mut text = String::new();
+            output.file.read_to_string(&mut text).unwrap();
+            (run, text)
+        }
+
+        // Time limit reached after partial output without a trailing newline.
+        let time_spec = CapSpec::new(2 << 30).with_time(Duration::from_secs(1200));
+        let time_json = "{\"cap\":\"result\",\"status\":143,\"command_status\":143,\
+            \"memory_limit\":false,\"time_limit\":true,\"stopped\":false,\"peak_bytes\":67108864}\n";
+        let (run, log) = run_case(
+            b"test suite::slow ... ",
+            PIPED_LOG_BYTES,
+            time_spec,
+            143,
+            time_json,
+        );
+        assert_eq!(run.limit, Some("time"));
+        assert!(!run.stopped);
+        assert_eq!(run.exit, Some(143));
+        assert_eq!(run.parsed_bytes, Some(21));
+        assert_eq!(
+            log,
+            "test suite::slow ... \n\
+             hgl-ai tester: step stopped: reached its 20m time limit (exit 143)\n"
+        );
+
+        // Memory limit reached with peak usage recorded.
+        let mem_spec = CapSpec::new(1 << 30);
+        let mem_json = "{\"cap\":\"result\",\"status\":137,\"command_status\":137,\
+            \"memory_limit\":true,\"time_limit\":false,\"stopped\":false,\
+            \"peak_bytes\":1073741824}\n";
+        let (run, log) = run_case(
+            b"running memory test\n",
+            PIPED_LOG_BYTES,
+            mem_spec,
+            137,
+            mem_json,
+        );
+        assert_eq!(run.limit, Some("memory"));
+        assert!(!run.stopped);
+        assert_eq!(run.exit, Some(137));
+        assert_eq!(run.parsed_bytes, Some(20));
+        assert_eq!(
+            log,
+            "running memory test\n\
+             hgl-ai tester: step stopped: reached its 1G memory cap (peak 1G, exit 137)\n"
+        );
+
+        // Cancelled while running (cap reports stopped).
+        let stop_json = "{\"cap\":\"result\",\"status\":143,\"command_status\":143,\
+            \"memory_limit\":false,\"time_limit\":false,\"stopped\":true}\n";
+        let (run, log) = run_case(b"running test\n", PIPED_LOG_BYTES, mem_spec, 143, stop_json);
+        assert!(run.stopped);
+        assert_eq!(run.limit, None);
+        assert_eq!(run.exit, Some(143));
+        assert_eq!(run.parsed_bytes, Some(13));
+        assert_eq!(
+            log,
+            "running test\n\
+             hgl-ai tester: step stopped: cancelled (exit 143)\n"
+        );
+
+        // Cancelled before launch leaves no leading blank line.
+        let mut output = StepLog {
+            file: tempfile::tempfile().unwrap(),
+            remaining: PIPED_LOG_BYTES,
+            written: 0,
+            incomplete: false,
+            last_byte: None,
+        };
+        let mut pre_cancel = StepRun {
+            stopped: true,
+            ..StepRun::default()
+        };
+        record_stop_reason(&mut pre_cancel, &mem_spec, &mut output);
+        assert_eq!(pre_cancel.parsed_bytes, Some(0));
+        output.file.rewind().unwrap();
+        let mut text = String::new();
+        output.file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hgl-ai tester: step stopped: cancelled\n");
+
+        // Normal exits append nothing and leave parsed_bytes unset.
+        for status in [0, 1] {
+            let ok_json = format!(
+                "{{\"cap\":\"result\",\"status\":{status},\"command_status\":{status},\
+                 \"memory_limit\":false,\"time_limit\":false,\"stopped\":false}}\n"
+            );
+            let (run, log) = run_case(b"done\n", PIPED_LOG_BYTES, mem_spec, status, &ok_json);
+            assert_eq!(run.exit, Some(status));
+            assert_eq!(run.parsed_bytes, None);
+            assert_eq!(log, "done\n");
+        }
+
+        // Exhausted log budget still retains the stop diagnostic.
+        let short_spec = CapSpec::new(1 << 30).with_time(Duration::from_secs(10));
+        let (run, log) = run_case(b"abcdef", 4, short_spec, 143, time_json);
+        assert!(run.output_incomplete);
+        assert_eq!(run.parsed_bytes, Some(4));
+        assert_eq!(
+            log,
+            "abcd\n\
+             hgl-ai tester: step stopped: reached its 10s time limit (exit 143)\n"
+        );
+
+        // A failed diagnostic write propagates through the incomplete flag.
+        let dir = tempfile::tempdir().unwrap();
+        let ro_path = dir.path().join("readonly.log");
+        std::fs::write(&ro_path, b"").unwrap();
+        let mut ro_output = StepLog {
+            file: std::fs::File::open(&ro_path).unwrap(),
+            remaining: PIPED_LOG_BYTES,
+            written: 0,
+            incomplete: false,
+            last_byte: None,
+        };
+        let mut timed_out = StepRun {
+            limit: Some("time"),
+            exit: Some(143),
+            ..StepRun::default()
+        };
+        record_stop_reason(&mut timed_out, &time_spec, &mut ro_output);
+        assert!(ro_output.incomplete);
+        assert_eq!(timed_out.parsed_bytes, Some(0));
+
+        // append_stop_reason adds a leading newline only when the file lacks one.
+        let retained = dir.path().join("retained.log");
+        std::fs::write(&retained, b"error: first").unwrap();
+        append_stop_reason(&retained, &timed_out, &short_spec).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&retained).unwrap(),
+            "error: first\n\
+             hgl-ai tester: step stopped: reached its 10s time limit (exit 143)\n"
+        );
+    }
+
+    #[test]
+    fn partial_child_write_before_error_keeps_written_bytes_in_parsed_bytes() {
+        use crate::parse::{Outcome, Reports, parse};
+        use crate::recipe::ParserKind;
+        use std::io::Write;
+
+        struct PartialWriter {
+            buf: Vec<u8>,
+            limit: usize,
+        }
+        impl io::Write for PartialWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let room = self.limit.saturating_sub(self.buf.len());
+                if room == 0 {
+                    return Err(io::Error::from(io::ErrorKind::StorageFull));
+                }
+                let take = data.len().min(room);
+                self.buf.extend_from_slice(&data[..take]);
+                Ok(take)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let failure_line = b"test a ... FAILED\n";
+        let mut output = StepLog {
+            file: PartialWriter {
+                buf: Vec::new(),
+                limit: failure_line.len(),
+            },
+            remaining: PIPED_LOG_BYTES,
+            written: 0,
+            incomplete: false,
+            last_byte: None,
+        };
+        output
+            .write_all(b"test a ... FAILED\nmore output that fails")
+            .unwrap();
+        assert!(output.incomplete);
+        assert_eq!(output.written, failure_line.len() as u64);
+        assert_eq!(output.last_byte, Some(b'\n'));
+
+        let spec = CapSpec::new(1 << 30).with_time(Duration::from_secs(60));
+        let mut run = StepRun {
+            limit: Some("time"),
+            exit: Some(143),
+            ..StepRun::default()
+        };
+        record_stop_reason(&mut run, &spec, &mut output);
+        assert_eq!(run.parsed_bytes, Some(failure_line.len() as u64));
+        let parsed = parse(
+            ParserKind::Cargo,
+            &output.file.buf[..run.parsed_bytes.unwrap() as usize],
+            None,
+            &Reports { files: vec![] },
+        );
+        assert_eq!(parsed.tests.len(), 1);
+        assert_eq!(
+            (parsed.tests[0].name.as_str(), parsed.tests[0].outcome),
+            ("a", Outcome::Fail)
+        );
+    }
+
+    #[test]
+    fn stop_diagnostic_preserves_output_parser_compatibility() {
+        use crate::parse::{Reports, parse};
+        use crate::recipe::{ParserKind, Patterns};
+        use std::io::{Read, Seek, Write};
+
+        let spec = CapSpec::new(2 << 30).with_time(Duration::from_secs(300));
+        let stopped_runs = [
+            StepRun {
+                limit: Some("time"),
+                exit: Some(143),
+                ..StepRun::default()
+            },
+            StepRun {
+                limit: Some("memory"),
+                peak: Some(2 << 30),
+                exit: Some(137),
+                ..StepRun::default()
+            },
+            StepRun {
+                stopped: true,
+                exit: Some(143),
+                ..StepRun::default()
+            },
+        ];
+        let append = |base: &[u8], run: &StepRun| -> (Vec<u8>, usize) {
+            let mut output = StepLog {
+                file: tempfile::tempfile().unwrap(),
+                remaining: PIPED_LOG_BYTES,
+                written: 0,
+                incomplete: false,
+                last_byte: None,
+            };
+            output.write_all(base).unwrap();
+            let mut run = run.clone();
+            record_stop_reason(&mut run, &spec, &mut output);
+            output.file.rewind().unwrap();
+            let mut bytes = Vec::new();
+            output.file.read_to_end(&mut bytes).unwrap();
+            let parsed_end = run.parsed_bytes.unwrap() as usize;
+            (bytes, parsed_end)
+        };
+        let empty = Reports { files: vec![] };
+
+        for run in &stopped_runs {
+            // Cargo (including an open panic section cut off mid-output).
+            for base in [
+                &b"test a::passes ... ok\ntest a::fails ... FAILED\n"[..],
+                &b"test a::passes ... ok\ntest a::fails ... FAILED"[..],
+                &b"test a ... FAILED\n---- a stdout ----\n\
+                   thread 'a' panicked at src/lib.rs:3:5:\nboom\n"[..],
+            ] {
+                let (with_diag, end) = append(base, run);
+                assert!(with_diag.len() > end);
+                let before = parse(ParserKind::Cargo, base, None, &empty);
+                let after = parse(ParserKind::Cargo, &with_diag[..end], None, &empty);
+                assert_eq!(after, before);
+                assert!(after.errors.is_empty() && after.warnings.is_empty());
+            }
+
+            // CTest preserves exact byte ranges as well as names, outcomes, and messages.
+            let ctest = b"\
+1/2 Test #1: alpha ....................   Passed    0.01 sec
+2/2 Test #2: beta .....................***Failed    0.02 sec
+";
+            let (with_diag, end) = append(ctest, run);
+            let before = parse(ParserKind::Ctest, ctest, None, &empty);
+            let after = parse(ParserKind::Ctest, &with_diag[..end], None, &empty);
+            assert_eq!(after, before);
+            assert!(after.errors.is_empty() && after.warnings.is_empty());
+
+            // JUnit and Catch2 (complete inline XML and truncated inline XML).
+            for kind in [ParserKind::Junit, ParserKind::Catch2] {
+                let complete = b"<testsuite><testcase name=\"ok\"/>\
+                    <testcase name=\"bad\"><failure message=\"boom\"/></testcase></testsuite>\n";
+                let (with_diag, end) = append(complete, run);
+                let before = parse(kind, complete, None, &empty);
+                let after = parse(kind, &with_diag[..end], None, &empty);
+                assert!(!after.incomplete_xml);
+                assert_eq!(after, before);
+
+                let cut = b"<testsuite><testcase name=\"ok\"/><testcase name=\"cut\"";
+                let (with_diag, end) = append(cut, run);
+                let before = parse(kind, cut, None, &empty);
+                let after = parse(kind, &with_diag[..end], None, &empty);
+                assert!(after.incomplete_xml);
+                assert_eq!(after, before);
+            }
+
+            // HglTest, open pytest failure sections, and Lines with custom error patterns.
+            let hgl = b"passed executable a\nFAILED rejection b\n    detail\n";
+            let (with_diag, end) = append(hgl, run);
+            assert_eq!(
+                parse(ParserKind::HglTest, &with_diag[..end], None, &empty),
+                parse(ParserKind::HglTest, hgl, None, &empty)
+            );
+            let pytest = b"=== FAILURES ===\n___ test_x ___\nassert 1 == 2\n";
+            let (with_diag, end) = append(pytest, run);
+            assert_eq!(
+                crate::parse::failed_tests(&with_diag[..end], 1),
+                crate::parse::failed_tests(pytest, 1)
+            );
+            let custom = Patterns {
+                error: vec!["time limit|memory cap|cancelled".into()],
+                warning: vec![],
+            };
+            let (with_diag, end) = append(b"", run);
+            let parsed = parse(ParserKind::Lines, &with_diag[..end], Some(&custom), &empty);
+            assert!(parsed.errors.is_empty(), "{parsed:?}");
+            for kind in [
+                ParserKind::Lines,
+                ParserKind::Gcc,
+                ParserKind::Clang,
+                ParserKind::Msvc,
+            ] {
+                let (with_diag, end) = append(b"step output\n", run);
+                let parsed = parse(kind, &with_diag[..end], None, &empty);
+                assert!(parsed.errors.is_empty(), "{kind:?}: {parsed:?}");
+                assert!(parsed.warnings.is_empty(), "{kind:?}: {parsed:?}");
+            }
+        }
     }
 }

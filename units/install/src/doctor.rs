@@ -1,7 +1,7 @@
 //! v2 Check, Level, line and any_fail moved to the kit. Unit-specific
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
-    client::{Host, Limits, Policy, Role, Settings, build_home, digest, mac},
+    client::{Host, Limits, Policy, Role, Settings, build_home, digest, mac, single_user},
     components::{self, Local, Units},
     hub, plan, requests,
     sys::{Cmd, System},
@@ -643,7 +643,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         _ => Check::fail("disk", "missing or exhausted", "check free space"),
     });
     if host.role == Role::Hub {
-        checks.push(crate::store::check(&system, host, &s.limits));
+        checks.extend(crate::store::checks(&system, host, &s.limits));
     }
     if let Ok(limits) = fs::read_to_string("/proc/self/limits")
         && let Some((soft, hard)) = parse_nofile_limits(&limits)
@@ -678,6 +678,13 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         if host.role == Role::Build {
             checks.extend(build_home::rows(&system, host, &s));
             checks.extend(mac::rows(&system, host, &s));
+        }
+        if host.role == Role::Single {
+            let workers = requests::WORKERS;
+            if workers.iter().any(|app| s.program.contains_key(*app)) {
+                checks.extend(build_home::rows(&system, host, &s));
+            }
+            checks.extend(single_user::rows(&system, host, &s));
         }
         checks.push(Check::warn(
             "services",
@@ -778,6 +785,11 @@ fn limits(role: Role, limits: &Limits, expired: &[String]) -> Vec<Check> {
             limits.health_seconds,
             "s (limits.health_seconds)",
         ));
+        out.push(shown(
+            "start health limit",
+            limits.start_health_seconds,
+            "s (limits.start_health_seconds)",
+        ));
         out.push(Check::ok("pair limits", limits.pair.shown()));
     }
     out
@@ -862,6 +874,7 @@ mod tests {
         let own = Limits {
             command_seconds: 90,
             health_seconds: 30,
+            start_health_seconds: 120,
             ..Limits::default()
         };
         let lines = |role, expired: &[String]| -> Vec<String> {
@@ -871,6 +884,8 @@ mod tests {
         let hub = lines(Role::Hub, &[]);
         assert!(hub.contains(&"ok   command limit: 90 s (limits.command_seconds)".into()));
         assert!(hub.contains(&"ok   health limit: 30 s (limits.health_seconds)".into()));
+        let start = "ok   start health limit: 120 s (limits.start_health_seconds)";
+        assert!(hub.contains(&start.into()));
         assert!(hub.contains(&"ok   program limit: 512 MiB (limits.program_mib)".into()));
         let seat = lines(Role::Seat, &["df ran out of time after 90 s".into()]);
         assert!(!seat.iter().any(|l| l.contains("health limit")));

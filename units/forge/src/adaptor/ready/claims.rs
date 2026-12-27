@@ -17,10 +17,15 @@ pub(in crate::adaptor) struct Claim {
     repository: String,
     issue: u64,
     branch: String,
+    /// The pull requests of the task's ended lives.
+    past: Vec<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
+    /// Saved with nothing sent, so its branch is free. Only the pull requests of the
+    /// task's ended lives are followed.
+    Ended,
     /// Confirmed saved on the hub with `unsent == false`.
     Confirmed,
     /// A claim write (`doc_create` / `doc_update`) is running for this task.
@@ -28,6 +33,16 @@ enum State {
     /// A claim write failed and the hub could not be read back to prove whether
     /// it committed. Re-checked against the hub on any later conflict.
     Uncertain,
+}
+
+impl State {
+    /// Of a saved claim. None: nothing of it is followed.
+    fn of(intent: &Intent) -> Option<Self> {
+        if !intent.unsent {
+            return Some(Self::Confirmed);
+        }
+        (!intent.past.is_empty()).then_some(Self::Ended)
+    }
 }
 
 #[derive(Clone)]
@@ -56,6 +71,7 @@ fn conflict(rows: &BTreeMap<String, Entry>, claim: &Claim) -> Option<Conflict> {
             && entry.claim.branch == claim.branch
         {
             match entry.state {
+                State::Ended => (),
                 State::Confirmed | State::InFlight => {
                     return Some(Conflict::Active(entry.claim.issue));
                 }
@@ -90,14 +106,16 @@ fn finish_from_doc(
             inner.rows.remove(key);
         }
         Ok(Some(doc)) => match serde_json::from_value::<Intent>(doc.value) {
-            Ok(intent) if intent.unsent => {
-                inner.rows.remove(key);
-            }
-            Ok(intent) => {
-                let entry = inner.rows.get_mut(key).expect("checked");
-                entry.claim = Claim::new(key, &intent);
-                entry.state = State::Confirmed;
-            }
+            Ok(intent) => match State::of(&intent) {
+                None => {
+                    inner.rows.remove(key);
+                }
+                Some(state) => {
+                    let entry = inner.rows.get_mut(key).expect("checked");
+                    entry.claim = Claim::new(key, &intent);
+                    entry.state = state;
+                }
+            },
             Err(_) => {
                 let entry = inner.rows.get_mut(key).expect("checked");
                 entry.state = State::Confirmed;
@@ -117,6 +135,8 @@ pub(super) struct Reservation<'a> {
     claims: &'a Claims,
     key: String,
     seq: u64,
+    /// What the task had: its claim of the life before.
+    before: Option<Entry>,
     settled: bool,
 }
 
@@ -135,9 +155,13 @@ impl Reservation<'_> {
         if matches!(err, HubError::Denied { .. } | HubError::Invalid(_)) {
             self.settled = true;
             let mut inner = self.claims.inner();
-            let same = |entry: &Entry| entry.seq == self.seq;
+            let seq = self.seq;
+            let same = |entry: &Entry| entry.seq == seq;
             if inner.rows.get(&self.key).is_some_and(same) {
-                inner.rows.remove(&self.key);
+                match self.before.take() {
+                    Some(before) => inner.rows.insert(self.key.clone(), before),
+                    None => inner.rows.remove(&self.key),
+                };
             }
             return;
         }
@@ -166,7 +190,11 @@ impl Claims {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn add(&self, key: &str, intent: &Intent) {
+    /// As it is saved.
+    pub(super) fn keep(&self, key: &str, intent: &Intent) {
+        let Some(state) = State::of(intent) else {
+            return self.remove(key);
+        };
         let mut inner = self.inner();
         inner.next_seq += 1;
         let seq = inner.next_seq;
@@ -174,7 +202,7 @@ impl Claims {
             key.to_owned(),
             Entry {
                 claim: Claim::new(key, intent),
-                state: State::Confirmed,
+                state,
                 seq,
             },
         );
@@ -224,7 +252,7 @@ impl Claims {
                     None => {
                         inner.next_seq += 1;
                         let seq = inner.next_seq;
-                        inner.rows.insert(
+                        let before = inner.rows.insert(
                             key.to_owned(),
                             Entry {
                                 claim,
@@ -236,6 +264,7 @@ impl Claims {
                             claims: self,
                             key: key.to_owned(),
                             seq,
+                            before,
                             settled: false,
                         });
                     }
@@ -250,12 +279,17 @@ impl Claims {
     }
 
     pub(in crate::adaptor) fn of(&self, repo: &ForgejoForge) -> Vec<Claim> {
+        self.those(repo, |_| true)
+    }
+
+    fn those(&self, repo: &ForgejoForge, wanted: impl Fn(&Entry) -> bool) -> Vec<Claim> {
         let full = repo.full(&repo.repo);
         let inner = self.inner();
         let own = inner
             .rows
             .values()
             .filter(|entry| entry.state != State::InFlight && entry.claim.repository == full)
+            .filter(|entry| wanted(entry))
             .map(|entry| entry.claim.clone());
         own.collect()
     }
@@ -264,13 +298,32 @@ impl Claims {
     // The branch alone never authorizes a Ready publication. Two tasks can
     // have claimed one branch, and only the PR's marker tells whose it is.
     pub(in crate::adaptor) fn tracking(&self, repo: &ForgejoForge, pull: &Value) -> Vec<Claim> {
-        let full = repo.full(&repo.repo);
-        let local = pull["head"]["repo"]["full_name"]
-            .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&full));
-        let mut claims = self.of(repo);
-        claims.retain(|claim| local && pull["head"]["ref"] == claim.branch);
-        claims
+        self.those(repo, |entry| is_local(repo, pull) && entry.is_at(pull))
+    }
+
+    /// As [`Self::tracking`], of a closed one, which can also be of an ended life.
+    pub(in crate::adaptor) fn tracking_closed(
+        &self,
+        repo: &ForgejoForge,
+        pull: &Value,
+    ) -> Vec<Claim> {
+        let number = pull["number"].as_u64();
+        self.those(repo, |entry| {
+            let past = number.is_some_and(|number| entry.claim.past.contains(&number));
+            is_local(repo, pull) && (past || entry.is_at(pull))
+        })
+    }
+}
+
+fn is_local(repo: &ForgejoForge, pull: &Value) -> bool {
+    pull["head"]["repo"]["full_name"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(&repo.full(&repo.repo)))
+}
+
+impl Entry {
+    fn is_at(&self, pull: &Value) -> bool {
+        self.state != State::Ended && pull["head"]["ref"] == self.claim.branch
     }
 }
 
@@ -281,6 +334,7 @@ impl Claim {
             repository: intent.repository.clone(),
             issue: intent.issue,
             branch: intent.branch.clone(),
+            past: intent.past.iter().map(|past| past.pr).collect(),
         }
     }
 
@@ -294,10 +348,16 @@ impl Claim {
             .transpose()
     }
 
-    /// The PR of this claim, verified or only reported.
-    pub(in crate::adaptor) async fn bound(&self, hub: &dyn Hub) -> Result<Option<u64>> {
-        let intent = self.read(hub).await?;
-        Ok(intent.and_then(|intent| intent.pr.or(intent.created)))
+    /// The PR of this claim, verified or only reported, after those of the task's
+    /// ended lives.
+    pub(in crate::adaptor) async fn bound(&self, hub: &dyn Hub) -> Result<Vec<u64>> {
+        let Some(intent) = self.read(hub).await? else {
+            return Ok(Vec::new());
+        };
+        let past = intent.past.iter().map(|past| past.pr);
+        let mut prs = past.collect::<Vec<_>>();
+        prs.extend(intent.pr.or(intent.created));
+        Ok(prs)
     }
 
     /// The PR of a create whose answer was lost, among `pulls`. It can have closed
@@ -335,6 +395,11 @@ impl Claim {
         let Some(intent) = self.read(hub).await.map_err(unavailable)? else {
             return Ok(None);
         };
+        // Verified when its life ended. Its own claim is no more.
+        if let Some(past) = intent.past.iter().find(|past| past.pr == number) {
+            let closed = pull["state"] == "closed";
+            return Ok(past.empty_opening.clone().filter(|_| closed));
+        }
         if !intent.unsent
             && intent.pr.is_none()
             && intent.created.is_none_or(|pr| pr == number)
@@ -367,9 +432,7 @@ pub(super) async fn saved(hub: &dyn Hub) -> crate::Result<Vec<(String, Intent)>>
 
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     for (key, intent) in saved(ingress.hub.as_ref()).await? {
-        if !intent.unsent {
-            ingress.claims.add(&key, &intent);
-        }
+        ingress.claims.keep(&key, &intent);
     }
     Ok(())
 }

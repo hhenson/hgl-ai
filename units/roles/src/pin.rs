@@ -46,7 +46,7 @@ pub struct Pin {
 }
 
 /// The commit of each submodule path, as the head commit has it.
-type Held = BTreeMap<String, String>;
+pub(crate) type Held = BTreeMap<String, String>;
 
 impl Pin {
     pub fn parse(body: &Value) -> Result<Self> {
@@ -185,7 +185,7 @@ impl Trees {
 }
 
 /// `git ls-tree -z`: `<mode> commit <commit>\t<path>` of each submodule.
-fn submodules(listed: &str) -> Held {
+pub(crate) fn submodules(listed: &str) -> Held {
     let of = |row: &str| {
         let (meta, path) = row.split_once('\t')?;
         let sha = meta.strip_prefix("160000 commit ")?;

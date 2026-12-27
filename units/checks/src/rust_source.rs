@@ -116,6 +116,12 @@ fn comments_and_literals(text: &str) -> Vec<(usize, usize, bool)> {
                         .next_back()
                         .is_some_and(|c| c.is_alphanumeric() || c == '_') =>
             {
+                if let Some(identifier) =
+                    re!(r"^r#(?:_|\p{XID_Start})\p{XID_Continue}*").find(&text[i..])
+                {
+                    i += identifier.end();
+                    continue;
+                }
                 if let Some(raw) = re!(r#"^(?:[bc]?r)(#*)""#).captures(&text[i..]) {
                     let opening = i + raw[0].len();
                     let delimiter = format!("\"{}", &raw[1]);
@@ -155,8 +161,33 @@ pub fn strip_comments(text: &str) -> (String, String) {
     (masked_string(no_comments), masked_string(code))
 }
 
+/// Each line comment (`//...`) as its byte offset and full text, excluding block comments
+/// and string literals.
+pub fn line_comments(text: &str) -> Vec<(usize, &str)> {
+    comments_and_literals(text)
+        .into_iter()
+        .filter(|&(start, _, comment)| comment && text.as_bytes()[start..].starts_with(b"//"))
+        .map(|(start, end, _)| (start, &text[start..end]))
+        .collect()
+}
+
 /// Each string literal as its offset and the text it denotes.
 pub fn string_literals(text: &str) -> Vec<(usize, String)> {
+    string_spans(text)
+        .map(|((start, _), body, raw)| {
+            (
+                start,
+                if raw {
+                    body.to_owned()
+                } else {
+                    unescape(body, |_, _| {})
+                },
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn string_spans(text: &str) -> impl Iterator<Item = (Span, &str, bool)> {
     comments_and_literals(text)
         .into_iter()
         .filter(|&(_, _, comment)| !comment)
@@ -173,39 +204,50 @@ pub fn string_literals(text: &str) -> Vec<(usize, String)> {
             let body = body
                 .get(..body.len().checked_sub(hashes + 1)?)
                 .unwrap_or(body);
-            Some((
-                start,
-                if prefix.contains('r') {
-                    body.to_owned()
-                } else {
-                    unescape(body)
-                },
-            ))
+            Some(((start, end), body, prefix.contains('r')))
         })
-        .collect()
 }
 
-fn unescape(body: &str) -> String {
+pub(crate) fn unescape(body: &str, mut new_line: impl FnMut(usize, usize)) -> String {
     let mut text = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
             text.push(c);
+            if c == '\n' {
+                new_line(text.len(), 1);
+            }
             continue;
         }
         match chars.next() {
-            Some('n' | 'r') => text.push('\n'),
+            Some('n') => text.push('\n'),
+            Some('r') => text.push('\r'),
             Some('t') => text.push('\t'),
             // A continued line drops the break and the next line's indentation.
-            Some('\n') => while chars.next_if(|c| c.is_whitespace()).is_some() {},
+            Some(c) if c == '\n' || (c == '\r' && chars.next_if_eq(&'\n').is_some()) => {
+                let mut lines = 1;
+                while let Some(space) = chars.next_if(|&c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+                    lines += usize::from(space == '\n');
+                }
+                new_line(text.len(), lines);
+            }
             Some(other @ ('"' | '\'' | '\\')) => text.push(other),
             Some('x') => {
                 let hex: String = chars.by_ref().take(2).collect();
                 text.push(u8::from_str_radix(&hex, 16).map_or('\0', char::from));
             }
-            Some('u') => {
-                chars.by_ref().take_while(|&c| c != '}').for_each(drop);
-                text.push('\0');
+            Some('u') if chars.peek() == Some(&'{') => {
+                chars.next();
+                let hex: String = chars
+                    .by_ref()
+                    .take_while(|&c| c != '}')
+                    .filter(|&c| c != '_')
+                    .collect();
+                let ch = u32::from_str_radix(&hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or('\0');
+                text.push(ch);
             }
             _ => text.push('\0'),
         }
@@ -335,7 +377,7 @@ pub fn cfg_spans(code: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
 /// Finds attributes and their items in `code` and reads each predicate from `text`,
 /// which has the same offsets.
 pub fn cfg_spans_in(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> Vec<Span> {
-    re!(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(")
+    re!(r"#\s*\[\s*cfg\s*\(")
         .find_iter(code)
         .filter_map(|attr| {
             let opening = attr.end() - 1;
@@ -345,9 +387,7 @@ pub fn cfg_spans_in(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> Vec<
             }
             let bracket = attr.start() + attr.as_str().find('[')?;
             let end = matching_delimiter(code, bracket, b'[', b']')? + 1;
-            // From the `#`: blanked text before it may close a comment in the source.
-            let hash = attr.start() + attr.as_str().find('#')?;
-            Some((hash, rust_construct_end(code, end)?))
+            Some((attr.start(), rust_construct_end(code, end)?))
         })
         .collect()
 }
@@ -365,6 +405,9 @@ mod tests {
     fn masks_nested_comments_raw_literals_and_chars_at_the_same_byte_offsets() {
         let source = r###"// comment "... é
 /* outside /* nested */ tail */
+const RAW: &str = r#"interior " quote"#;
+tokens!(r#r"\"");
+// retained comment
 fn sample<'a>(x: &'a str) {
     let _ = br#"💡 // not a comment }"#;
     let _ = '\u{00a9}';
@@ -372,6 +415,21 @@ fn sample<'a>(x: &'a str) {
 }
 "###;
         let (no_comments, code) = strip_comments(source);
+        let invocation = source.find(r#""\"""#).unwrap();
+        assert_eq!(source.find("fn sample"), code.find("fn sample"));
+        assert_eq!(
+            line_comments(source),
+            [
+                (0, "// comment \"... é"),
+                (
+                    source.find("// retained comment").unwrap(),
+                    "// retained comment"
+                ),
+            ],
+        );
+        let strings = string_literals(source);
+        assert_eq!(strings[0].1, "interior \" quote");
+        assert_eq!(strings[1], (invocation, "\"".to_owned()));
         assert_eq!(source.len(), no_comments.len());
         assert_eq!(source.len(), code.len());
         assert!(no_comments.contains("// not a comment }"));
@@ -429,5 +487,30 @@ fn run() {
             source.find("consume(result)"),
             masked.find("consume(result)")
         );
+    }
+
+    #[test]
+    fn finds_same_line_cfg_attributes_and_only_line_comments() {
+        let source = r#"
+#[cfg(test)] #[cfg(feature = "integration")] mod live { fn f() {} }
+/* // not a line comment */
+let _ = "// also not a line comment";
+// real line comment
+"#;
+        let (text, code) = strip_comments(source);
+        let spans = cfg_spans_in(&code, &text, |p| p.contains("integration"));
+        assert_eq!(spans.len(), 1);
+        assert!(source[spans[0].0..spans[0].1].starts_with("#[cfg(feature = \"integration\")]"));
+        let found = line_comments(source);
+        let comments: Vec<&str> = found.iter().map(|&(_, s)| s).collect();
+        assert_eq!(comments, ["// real line comment"]);
+    }
+
+    #[test]
+    fn decodes_unicode_escapes_in_string_literals() {
+        let source = r#"let p = "../../c\u{61}p/\u{00_75}nit.toml";"#;
+        let lits = string_literals(source);
+        assert_eq!(lits.len(), 1);
+        assert_eq!(lits[0].1, "../../cap/unit.toml");
     }
 }

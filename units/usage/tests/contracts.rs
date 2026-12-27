@@ -1,7 +1,7 @@
 //! Contract tests for `units/usage/` against `contracts/`.
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -9,18 +9,18 @@ use std::{
 use futures::StreamExt;
 use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Reply, Unit,
-    command::{WithValue, exit_code_for},
+    command::{self as kit_cmd, EXIT_FAIL, WithValue, exit_code_for},
     hub::memory::MemoryHub,
     testing::{contract, hub_process::OwnedDir, schema::Schemas},
 };
-use hgl_ai_usage::{QuotaRefusal, UsageRecord, UsageService, command, schema, spent};
+use hgl_ai_usage::{QuotaRefusal, UsageRecord, UsageService, command, program, schema, spent};
 use serde_json::{Value, json};
 
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 4] = ["common", "bridge", "roles", "usage"];
+const UNITS: [&str; 6] = ["common", "bridge", "forge", "lander", "roles", "usage"];
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest in one.
 fn staged() -> OwnedDir {
@@ -118,6 +118,18 @@ fn doc_usage_seat_examples_are_judged_as_marked() {
 }
 
 #[test]
+fn doc_usage_cost_examples_are_judged_as_marked() {
+    for (dir, fits) in [("ok", true), ("bad", false)] {
+        let mut count = 0;
+        for (name, val) in examples(&format!("usage/doc.usage.cost.v1.examples/{dir}/")) {
+            assert_eq!(schema::accepts("doc.usage.cost.v1", &val), fits, "{name}");
+            count += 1;
+        }
+        assert!(count > 0);
+    }
+}
+
+#[test]
 fn evt_usage_spent_examples_round_trip_and_match_schema() {
     let dir = staged();
     let mut schemas = Schemas::new(&roots(dir.path()));
@@ -198,7 +210,6 @@ async fn published_evt_usage_spent_matches_contract_schema() {
     let body_errors = schemas.validate(&body_schema, &wire["body"]);
     assert!(body_errors.is_empty(), "{body_errors:?}");
 }
-
 /// hgl-ai#2986: what `hgl-ai usage override` sends for each way matches the contract that
 /// names it, with the reason, the thread and the id as typed.
 #[tokio::test]
@@ -248,5 +259,65 @@ async fn override_requests_match_their_contracts() {
         assert!(format!("{refused:#}").contains("refused: not now"));
         let value = &refused.downcast_ref::<WithValue>().unwrap().value;
         assert_eq!(value["state"], "refused");
+    }
+}
+
+#[test]
+fn usage_health_json_matches_health_v1_schema() {
+    let dir = staged();
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let health_schema = dir.path().join("contracts/common/health.v1.schema.json");
+
+    let cred = dir.path().join("usage.nk");
+    fs::write(&cred, "SUAA-placeholder").unwrap();
+    let host = dir.path().join("host.toml");
+    fs::write(
+        &host,
+        format!(
+            "[usage]\nseat_days = 92\n[usage.hub]\nurl = \"nats://127.0.0.1:1\"\n\
+             credential = {cred:?}\n"
+        ),
+    )
+    .unwrap();
+
+    let call = |args: &[&str]| {
+        let host_str = host.to_str().unwrap().to_owned();
+        let mut argv = vec!["--host-file".to_owned(), host_str];
+        argv.extend(args.iter().map(|s| (*s).to_owned()));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = kit_cmd::run(&program::Usage, &argv, &mut io::empty(), &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap())
+    };
+
+    for args in [
+        &["health", "--json"][..],
+        &["usage", "health", "--json"][..],
+    ] {
+        let (code, out) = call(args);
+        assert_eq!(code, 0, "{args:?}: {out}");
+        let val: Value = serde_json::from_str(&out).unwrap();
+        let errors = schemas.validate(&health_schema, &val);
+        assert!(errors.is_empty(), "{args:?}: {errors:?}");
+    }
+
+    // Failing health output also conforms to health.v1.
+    let missing_cred = dir.path().join("missing.nk");
+    fs::write(
+        &host,
+        format!(
+            "[usage]\nseat_days = 367\n[usage.hub]\nurl = \"nats://127.0.0.1:1\"\n\
+             credential = {missing_cred:?}\n"
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["health", "--json"][..],
+        &["usage", "health", "--json"][..],
+    ] {
+        let (code, out) = call(args);
+        assert_eq!(code, EXIT_FAIL, "{args:?}: {out}");
+        let val: Value = serde_json::from_str(&out).unwrap();
+        let errors = schemas.validate(&health_schema, &val);
+        assert!(errors.is_empty(), "{args:?}: {errors:?}");
     }
 }

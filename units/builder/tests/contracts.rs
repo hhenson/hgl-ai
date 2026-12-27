@@ -61,6 +61,8 @@ fn reviewed_plans() {
         include_str!("../plans/hgl-ai/slack/tests.toml"),
         include_str!("../plans/hgl-ai/seat-kimi/recipe.toml"),
         include_str!("../plans/hgl-ai/seat-kimi/tests.toml"),
+        include_str!("../plans/hgl-ai/watcher/recipe.toml"),
+        include_str!("../plans/hgl-ai/watcher/tests.toml"),
     ] {
         let plan: serde_json::Value = toml::from_str(text).unwrap();
         let errors = c.check_value("file.builder.recipe.v1", &plan);
@@ -77,6 +79,7 @@ fn reviewed_manifests() {
         include_str!("../plans/hgl-ai/scheduler/unit.toml"),
         include_str!("../plans/hgl-ai/slack/unit.toml"),
         include_str!("../plans/hgl-ai/seat-kimi/unit.toml"),
+        include_str!("../plans/hgl-ai/watcher/unit.toml"),
     ] {
         let unit: serde_json::Value = toml::from_str(text).unwrap();
         let errors = c.check_value("file.unit.v1", &unit);
@@ -132,30 +135,6 @@ fn commands() {
     let e = examples::Examples::new();
     let manifest = e.manifest();
     contract::command(&e.roots(), &manifest, &hgl_ai_builder::cli::Build).assert_clean();
-}
-
-#[cfg(feature = "integration")]
-#[test]
-fn installed_program_reads_a_unit_recipe() {
-    let exe = std::path::Path::new("bin/hgl-ai-builder");
-    let exe = if exe.is_file() {
-        exe
-    } else {
-        std::path::Path::new(env!("CARGO_BIN_EXE_hgl-ai-builder"))
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("recipe.toml");
-    std::fs::write(&file, include_str!("../recipe.toml")).unwrap();
-    let out = std::process::Command::new(exe)
-        .args(["build", "recipe"])
-        .arg(file)
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let recipe: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(recipe["unit"], "builder");
-    assert_eq!(recipe["step"][2]["name"], "compile");
 }
 
 // The service player checks the reply. Check the evidence each of

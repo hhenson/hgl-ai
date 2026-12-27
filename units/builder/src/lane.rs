@@ -4,16 +4,20 @@ mod checks;
 pub(crate) mod compare;
 mod faults;
 mod files;
+pub(crate) mod gates;
 pub(crate) mod pins;
 mod placement;
 mod releases;
 mod reviewed;
+#[cfg(test)]
+pub(crate) mod scripted;
 mod site;
+mod stamp;
 mod whole;
 use crate::{
     Recipe,
     admit::{Identity, LaneFacts},
-    build::{BuildStatus, Platform, Summary},
+    build::{BuildStatus, Platform, SlotUse, Summary},
     driver::{self, Meta, Options},
     exec::{
         Cancel, CargoPaths, Executor, Workspace,
@@ -26,6 +30,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
 pub(crate) use faults::Met;
+use gates::Outcome;
 pub use reviewed::Reviewed;
 pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
@@ -44,6 +49,9 @@ const READY_POLICY: &str = "ready.v4";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) script: Option<Arc<scripted::Script>>,
     pub host: String,
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
@@ -138,7 +146,14 @@ pub struct Lane {
     taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// See [`Lane::free_at`].
     releases: releases::Releases,
+    gates: gates::Gates,
+    /// Original owner to last reader, until the worker retires the owner's claim.
+    /// The release can finish after its async waiter has expired.
+    returned: std::sync::Mutex<BTreeMap<String, String>>,
     admission: Option<Arc<driver::admission::Host>>,
+    // Set only after the execution site has answered its startup probes.
+    pub(crate) site_processors: Option<usize>,
+    pub(crate) serial_jobs: std::sync::RwLock<driver::figures::Rules>,
     /// At the last look a former command kept this host from making a new checkout.
     refuses: tokio::sync::watch::Sender<bool>,
     /// Held during a look, so that an older one does not have the last word.
@@ -288,6 +303,46 @@ impl Lane {
     pub async fn for_shell(cfg: Settings) -> Result<Self> {
         Self::open(cfg, true).await
     }
+    fn local(
+        cfg: &Settings,
+        shell: bool,
+        admission: &mut Option<Arc<driver::admission::Host>>,
+    ) -> Result<Arc<dyn Executor>> {
+        #[cfg(test)]
+        if let Some(script) = &cfg.script {
+            if cfg.resources.concurrency > 0 {
+                *admission = Some(driver::admission::Host::scripted(
+                    &cfg.resources,
+                    &cfg.root.join("ledger"),
+                )?);
+            }
+            return Ok(script.clone());
+        }
+        let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
+            .cxx_cache_gib(8)
+            .with_waits(cfg.waits.clone())
+            .on_host(&cfg.host)
+            .rust_default(cfg.rust_default.clone())
+            .programs([cfg.checks.clone()])
+            .require_seatbelt(cfg!(target_os = "macos"));
+        let local = if shell {
+            local.beside_service()
+        } else {
+            local.recorded()?
+        };
+        if cfg.resources.concurrency > 0 {
+            let pool = driver::admission::Host::native(
+                cfg!(target_os = "macos"),
+                #[cfg(target_os = "macos")]
+                crate::exec::record::Records::new(cfg.root.join("records")),
+                &cfg.resources,
+                &cfg.root.join("ledger"),
+            )?;
+            tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
+            *admission = Some(pool);
+        }
+        Ok(Arc::new(local))
+    }
     async fn open(cfg: Settings, shell: bool) -> Result<Self> {
         let mut ssh = None;
         let mut connection = None;
@@ -378,37 +433,18 @@ impl Lane {
             ssh = Some(lane.clone());
             lane
         } else {
-            let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
-                .cxx_cache_gib(8)
-                .with_waits(cfg.waits.clone())
-                .on_host(&cfg.host)
-                .rust_default(cfg.rust_default.clone())
-                .programs([cfg.checks.clone()])
-                .require_seatbelt(cfg!(target_os = "macos"));
-            let local = if shell {
-                local.beside_service()
-            } else {
-                local.recorded()?
-            };
-            if cfg.resources.concurrency > 0 {
-                let pool = driver::admission::Host::native(
-                    cfg!(target_os = "macos"),
-                    #[cfg(target_os = "macos")]
-                    crate::exec::record::Records::new(cfg.root.join("records")),
-                    &cfg.resources,
-                    &cfg.root.join("ledger"),
-                )?;
-                tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
-                admission = Some(pool);
-            }
-            Arc::new(local)
+            Self::local(&cfg, shell, &mut admission)?
         };
-        let lane = Self {
+        let mut lane = Self {
             workspaces: Default::default(),
             taking: Default::default(),
             releases: Default::default(),
+            gates: Default::default(),
+            returned: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
+            site_processors: None,
+            serial_jobs: std::sync::RwLock::new(driver::figures::Rules::unpooled(&cfg.resources)),
             cfg,
             exec,
             arch,
@@ -555,9 +591,12 @@ impl Lane {
         ensure!(!cancel.is_cancelled(), "ended");
         fetched
     }
-    /// Give the tree back. `false`: a command of this build may still write in it, so it
-    /// stays the build's. The caller tries again later.
+    /// Give the tree back. Retry while a writer or another reader still needs it.
     pub fn free(&self, key: &str, id: &str) -> Result<bool> {
+        Ok(self.release(key, id)? == Outcome::Freed)
+    }
+
+    pub(crate) fn release(&self, key: &str, id: &str) -> Result<Outcome> {
         self.free_at(key, id, None, || ())
     }
 
@@ -565,7 +604,16 @@ impl Lane {
     /// (tests).
     #[doc(hidden)]
     pub fn free_told(&self, key: &str, id: &str, waits: impl FnOnce()) -> Result<bool> {
-        self.free_at(key, id, None, waits)
+        Ok(self.free_at(key, id, None, waits)? == Outcome::Freed)
+    }
+
+    // Called under the release lock. On either side of cleanup and before
+    // joining, a failed proof invalidates every outstanding reader grant.
+    fn settled_for_use(&self, key: &str, id: &str, dir: Option<&str>) -> bool {
+        self.exec.settle(dir).inspect_err(|error| {
+            self.gates.withdraw(key);
+            tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
+        }).is_ok()
     }
 
     // Without a workspace the build failed while it took the tree, or before a restart.
@@ -576,23 +624,24 @@ impl Lane {
         id: &str,
         dir: Option<String>,
         waits: impl FnOnce(),
-    ) -> Result<bool> {
+    ) -> Result<Outcome> {
         // One at a time from the cleanup to the release. Else a second call for the same
         // build could still clean when the next build has the checkout.
         let turn = self.releases.turn(key);
         let _one = turn.wait(waits);
+        // A sweep of the owner can have queued behind its last reader.
+        if self.returned.lock().unwrap().contains_key(id) {
+            return Ok(Outcome::Freed);
+        }
+        // Only tree's user can return a shared checkout, once the last reader leaves.
+        if self.lent(id) {
+            return Ok(Outcome::Lent);
+        }
         let workspace = self.workspaces.lock().unwrap().get(id).cloned();
         let dir = workspace.as_ref().and_then(|ws| ws.job.clone()).or(dir);
-        let settled = || {
-            self.exec
-                .settle(dir.as_deref())
-                .inspect_err(|error| {
-                    tracing::warn!(%id, %key, ?error, "keeping a checkout that a command may still write");
-                })
-                .is_ok()
-        };
+        let settled = || self.settled_for_use(key, id, dir.as_deref());
         if !settled() {
-            return Ok(false);
+            return Ok(Outcome::Kept);
         }
         let cleanup = workspace
             .as_ref()
@@ -600,29 +649,58 @@ impl Lane {
             .transpose();
         // The cleanup's own commands count too.
         if !settled() {
-            return Ok(false);
+            return Ok(Outcome::Kept);
+        }
+        if workspace
+            .as_ref()
+            .is_some_and(|ws| Path::new(&ws.build).starts_with(&ws.tmp))
+        {
+            cleanup
+                .as_ref()
+                .map_err(|e| anyhow::anyhow!("cleaning gate reader: {e:?}"))?;
+            self.forget_reader(id)?;
         }
         self.workspaces.lock().unwrap().remove(id);
+        let owner = match self.gates.leave(key, id) {
+            gates::Release::Done(freed) => {
+                if freed == Outcome::Freed {
+                    self.taking.lock().unwrap().remove(id);
+                }
+                cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
+                return Ok(freed);
+            }
+            gates::Release::Last(owner) => owner,
+        };
+        if self.has_readers(key)? {
+            return Ok(Outcome::Lent);
+        }
         let (exit, result) = self.tree_command(
             "free",
             &[],
-            Some(json!({"key":key,"user":{"kind":"build","build":id}})),
+            Some(json!({"key":key,"user":{"kind":"build","build":owner}})),
         )?;
         // On replay another user may have taken the tree already.
         // Our build owes no further release in that case.
-        if exit == Some(1) && result["code"] == "in-use" {
-            return Ok(true);
+        if exit != Some(1) || result["code"] != "in-use" {
+            if exit != Some(0) {
+                bail!("{}", field(&result, "error")?);
+            }
+            ensure!(
+                result["key"] == key && result["freed"].is_boolean(),
+                "invalid tree free result"
+            );
         }
-        if exit != Some(0) {
-            bail!("{}", field(&result, "error")?);
+        self.gates.released(key, &owner);
+        if owner != id {
+            self.returned
+                .lock()
+                .unwrap()
+                .insert(owner.clone(), id.into());
         }
-        ensure!(
-            result["key"] == key && result["freed"].is_boolean(),
-            "invalid tree free result"
-        );
+        self.taking.lock().unwrap().remove(&owner);
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
         self.taking.lock().unwrap().remove(id);
-        Ok(true)
+        Ok(Outcome::Freed)
     }
 
     /// Whether build `id` asked for a checkout here and may still have it.
@@ -645,26 +723,41 @@ impl Lane {
     // Recovery also covers a lost make/copy reply. Never give back a
     // different user's tree (including a later user of this same key).
     pub fn free_owned(&self, id: &str) -> Result<bool> {
+        Ok(self.release_owned(id)? == Outcome::Freed)
+    }
+
+    pub(crate) fn release_owned(&self, id: &str) -> Result<Outcome> {
+        if self.returned.lock().unwrap().contains_key(id) {
+            return Ok(Outcome::Freed);
+        }
+        // Tree only lists the first build. A reader can also fail during preparation.
+        if let Some(key) = self.gates.key(id) {
+            return self.release(&key, id);
+        }
         // A make or copy whose reply was lost may write its row after this list.
         if let Err(error) = self.exec.settle_tree() {
             tracing::warn!(%id, ?error, "a lost command of tree may still take a checkout");
-            return Ok(false);
+            return Ok(Outcome::Kept);
         }
-        let mut freed = true;
         let rows = self.tree("list", &[], None)?;
-        for row in rows.as_array().context("invalid tree list")? {
+        let rows = rows.as_array().context("invalid tree list")?;
+        let mut outcome = self.recover_reader(id, rows)?;
+        for row in rows {
             if row["host"] == self.cfg.host
                 && row["user"]["kind"] == "build"
                 && row["user"]["build"] == id
             {
                 let dir = self.checkout_dir(&json!({"dir":row["path"]})).ok();
-                freed &= self.free_at(field(row, "key")?, id, dir, || ())?;
+                let result = self.free_at(field(row, "key")?, id, dir, || ())?;
+                if result != Outcome::Freed {
+                    outcome = result;
+                }
             }
         }
-        if freed {
+        if outcome == Outcome::Freed {
             self.taking.lock().unwrap().remove(id);
         }
-        Ok(freed)
+        Ok(outcome)
     }
 
     /// Have tree move the checkout `key`, unless a former command may still write there.
@@ -780,6 +873,15 @@ impl Lane {
     }
 
     pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
+        let (ws, key, _, _) = self.take_slot(record, cancel)?;
+        Ok((ws, key))
+    }
+
+    fn take_slot(
+        &self,
+        record: &Value,
+        cancel: &Cancel,
+    ) -> Result<(Workspace, String, SlotUse, Option<String>)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -828,7 +930,9 @@ impl Lane {
                     &expected,
                     of_life(json!({"task":task,"user":user,"purpose":"test","at":head})),
                 )?
-            } else if let Some(base) = record["base"].as_str() {
+            } else if record["purpose"] != "ready"
+                && let Some(base) = record["base"].as_str()
+            {
                 crate::check_head(base)?;
                 base_sha = Some(base.to_owned());
                 let merge = json!({"head":head,"base":base});
@@ -884,20 +988,23 @@ impl Lane {
         {
             self.git(&src, &["merge-base", "--is-ancestor", parent, head])?;
         }
-        let cold = request::asked_body(&record["asked"])["cold"] == true
-            || request::asked_body(&record["asked"])["measurement"] == true
-            || record["replaces"].is_string();
-        let build = if cold {
-            format!("{dir}/build/{id}")
-        } else {
-            format!("{dir}/build")
-        };
-        let tmp = format!("{dir}/tmp/{id}");
-        self.prepare_tree(&build, &tmp)?;
+        let cold = gates::cold(record);
+        let (build, slot, slot_reason) = self.select_build_slot(&dir, id, cold)?;
+        let ws = self.tree_workspace(&dir, id, build, base_sha)?;
+        Ok((ws, expected, slot, slot_reason))
+    }
+
+    fn tree_workspace(
+        &self,
+        dir: &str,
+        id: &str,
+        build: String,
+        base_sha: Option<String>,
+    ) -> Result<Workspace> {
         let ws = Workspace {
-            src,
+            src: format!("{dir}/src"),
             build,
-            tmp,
+            tmp: format!("{dir}/tmp/{id}"),
             job: Some(dir.to_owned()),
             clone: None,
             slot: true,
@@ -907,7 +1014,8 @@ impl Lane {
             .lock()
             .unwrap()
             .insert(id.into(), ws.clone());
-        Ok((ws, expected))
+        self.prepare_tree(&ws.build, &ws.tmp)?;
+        Ok(ws)
     }
 
     pub(crate) fn version(&self, src: &str, dir: &str) -> Result<String> {
@@ -957,6 +1065,13 @@ impl Lane {
                 .unwrap()
                 .push(json!({"plan":1,"full":full}));
         }
+        // Older checks passes did not run compile with the trusted proof input.
+        if driver::checks_unit(b["repo"].as_str().unwrap_or_default(), b["unit"].as_str()) {
+            input
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"checks_proof":1}));
+        }
         Some(hex::encode(Sha256::digest(input.to_string())))
     }
 
@@ -985,6 +1100,25 @@ impl Lane {
         ]))
     }
 
+    pub(crate) fn processors(&self) -> usize {
+        self.site_processors.unwrap_or(usize::MAX)
+    }
+
+    fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
+        if let Some(host) = &self.admission {
+            host.check_jobs(recipe, self.exec.platform())
+        } else {
+            let processors = self.processors();
+            self.serial_jobs.read().unwrap().check_recipe(
+                recipe,
+                self.exec.platform(),
+                &self.arch,
+                processors,
+            )
+        }
+        .map_err(anyhow::Error::msg)
+    }
+
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
         let text = self.git(
             &ws.src,
@@ -1007,6 +1141,16 @@ impl Lane {
         programs: &[Landed],
         cancel: &Cancel,
     ) -> Result<Prepared> {
+        self.prepare_as(record, programs, cancel, false)
+    }
+
+    pub(crate) fn prepare_as(
+        &self,
+        record: &Value,
+        programs: &[Landed],
+        cancel: &Cancel,
+        reader: bool,
+    ) -> Result<Prepared> {
         let packed = Value::Null;
         let b = request::asked_body(&record["asked"]);
         let head = field(record, "head")?;
@@ -1017,19 +1161,22 @@ impl Lane {
         // An older builder accepted what a request is refused for now.
         request::check_tests(b)
             .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
-        let (ws, tree_key) = self.take(record, cancel)?;
-        let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
+        let (mut ws, tree_key, slot, slot_reason) = if reader {
+            self.read_gate(record)?
+        } else {
+            self.take_slot(record, cancel)?
+        };
         let mut meta = Meta {
-            slot: Some(if cold {
-                crate::build::SlotUse::Cold
-            } else {
-                crate::build::SlotUse::Warm
-            }),
+            slot: Some(slot),
+            slot_reason,
             builder_job: true,
             id: id.into(),
             repo: repo.into(),
             head: Some(head.into()),
-            base: record["base"].as_str().map(String::from),
+            base: record["base"]
+                .as_str()
+                .filter(|_| purpose != "ready")
+                .map(String::from),
             base_sha: ws.base_sha.clone(),
             host: self.cfg.host.clone(),
             issue: b["issue"].as_u64().filter(|&i| i > 0),
@@ -1048,12 +1195,13 @@ impl Lane {
         }
         let fetched_main = self.git(&ws.src, &["rev-parse", "origin/main"])?;
         let main = if let Some(base) = &ws.base_sha {
-            base.as_str()
+            base.clone()
         } else if matches!(purpose, "artifact" | "release") {
-            head
+            head.to_owned()
         } else {
-            &fetched_main
+            fetched_main.clone()
         };
+        let main = main.as_str();
         let proof = matches!(purpose, "gate" | "ready");
         let judge = (repo == crate::unit::HOME)
             .then(|| self.judge(&ws, main, programs))
@@ -1067,7 +1215,7 @@ impl Lane {
             .transpose()?;
         let package = crate::unit::package(unit);
         let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
-            let plan = self.reviewed(&ws.src, repo, unit, main)?;
+            let plan = self.reviewed(&ws.src, repo, unit, main, true)?;
             ensure!(
                 !matches!(purpose, "artifact" | "release"),
                 "{unit} has no artifact on main"
@@ -1089,11 +1237,24 @@ impl Lane {
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
+        self.check_jobs(&candidate)?;
         // A proof reads the change's, so that none lands which no artifact could be built by.
         if stamped(repo, purpose) || proof && repo == crate::unit::HOME {
-            self.keeps_stamp(&ws.src, unit, &candidate)?;
+            self.keeps_stamp(&ws.src, unit, [&candidate, &landed])?;
         }
         let omissions = candidate.left_out.clone();
+        // Ready prepares the merge base of its head and `main` as its comparison base,
+        // independent of whether whole-repository path selection later succeeds (a failed
+        // diff drops `compared` and runs all steps, which must still receive the resolved
+        // base so strict guards run). Record it in `base`, leaving `base_sha` absent
+        // because Ready does not merge onto `main` (hgl-ai#5687).
+        if purpose == "ready"
+            && ws.base_sha.is_none()
+            && let Some(base) = self.merge_base(&ws, main)?
+        {
+            ws.base_sha = Some(base.clone());
+            meta.base = Some(base);
+        }
         let whole = whole::planned(unit, purpose)
             .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
             .transpose()?;
@@ -1107,6 +1268,9 @@ impl Lane {
             recipe
         };
         ensure!(recipe.repo == repo, "wrong recipe repository");
+        if !matches!(purpose, "iterate" | "custom") {
+            self.check_jobs(&recipe)?;
+        }
         let recipe_rev = digest(&serde_json::to_vec(&recipe)?);
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
@@ -1115,6 +1279,13 @@ impl Lane {
         if proof {
             self.pins_landed(&ws, &pins, cancel)?;
         }
+        let eligible = matches!(purpose, "artifact" | "release" | "gate" | "ready");
+        let current_recipe = eligible
+            && pins.is_empty()
+            && (main == fetched_main || {
+                let latest = self.landed_recipe(&ws.src, repo, unit, &fetched_main, false);
+                latest.is_ok_and(|active| active == recipe)
+            });
         let platform = self.exec.platform();
         let decisions: Vec<_> = recipe
             .left_out
@@ -1164,7 +1335,12 @@ impl Lane {
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
         let planning = compare::planning(b, purpose)?;
-        if let Some(c) = compare::comparison(&recipe, &ws, &planning, id) {
+        if let Some(base) = driver::checks_proof_base(&recipe, &ws, &planning, meta.builder_job)
+            .map_err(anyhow::Error::msg)?
+        {
+            inputs["checks_proof_base"] = base.into();
+        }
+        if let Some(c) = compare::comparison(&recipe, &ws, id) {
             inputs["compare"] = c;
         }
         if let Some(input) = whole.as_ref().and_then(|w| w.input.as_ref()) {
@@ -1187,6 +1363,7 @@ impl Lane {
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
         let ready_key = if purpose == "ready"
             && compare::ready_reusable(&recipe, &ws)
+            && whole.as_ref().is_none_or(|w| w.compared.is_some())
             && self
                 .exec
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
@@ -1206,7 +1383,8 @@ impl Lane {
         if let Some(commit) = &stamp {
             env.push((driver::STAMP_ENV.into(), commit.clone()));
         }
-        if cold {
+        // An explicitly isolated run also bypasses shared build caches.
+        if slot == SlotUse::Cold && meta.slot_reason.is_none() {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
         if custom {
@@ -1244,16 +1422,34 @@ impl Lane {
             without.is_none_or(|n| n == "pack" || recipe.steps.iter().any(|s| s.name == n)),
             "unknown omitted step"
         );
+        let serial_sdk_jobs = if self.admission.is_none() {
+            let processors = self.processors();
+            let rules = self.serial_jobs.read().unwrap();
+            rules
+                .set_jobs(&mut recipe, platform, &self.arch, processors)
+                .map_err(anyhow::Error::msg)?;
+            Some(rules.jobs.min(processors))
+        } else {
+            None
+        };
+        let cxx_active = cxx_active(
+            purpose,
+            !pins.is_empty(),
+            current_recipe,
+            without,
+            only.as_deref(),
+        );
         let opts = Options {
+            serial_sdk_jobs,
             left_out,
             without: without.map(str::to_owned),
-            // Explicit steps are no implicit iteration: a guard among them runs.
+            // Explicit steps are no implicit iteration; strict guards still need a base.
             only,
             plan: whole.as_ref().map(|w| w.steps.clone()),
             main: known,
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),
-                active: matches!(purpose, "artifact" | "release"),
+                active: cxx_active,
             }),
             env,
             cargo: self.cargo_home(&ws)?,
@@ -1288,32 +1484,6 @@ impl Lane {
         })
     }
 
-    /// Refuse a unit whose recipe or shell scripts name the stamp: one that sets it would
-    /// compile another commit into a program than the record has (hgl-ai#3522).
-    fn keeps_stamp(&self, src: &str, unit: &str, recipe: &Recipe) -> Result<()> {
-        let name = driver::STAMP_ENV;
-        let refuse = |by: &str| -> Result<()> {
-            let why = format!("{by} names {name}, which only the builder sets");
-            Err(InvalidSteps(crate::recipe::RecipeError::Invalid(why)).into())
-        };
-        for step in &recipe.steps {
-            if step.scripts().any(|script| script.contains(name)) {
-                return refuse(&format!("the script of step {}", step.name));
-            }
-        }
-        let scripts = format!(":(glob){}", crate::unit::path(unit, "**/*.sh"));
-        let mut args = vec!["--no-literal-pathspecs", "grep", "-l", "-F", "-e", name];
-        args.extend(["HEAD", "--", &scripts]);
-        let out = self.exec.git(src, &args);
-        let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        // Git ends with 1 where no file has it.
-        ensure!(out.ok || out.code == Some(1), "cannot read the scripts");
-        match out.stdout.lines().next() {
-            Some(file) => refuse(file.trim_start_matches("HEAD:")),
-            None => Ok(()),
-        }
-    }
-
     /// Whose installer pins may write the SDK cache (hgl-ai#3811). A build of main has its
     /// own. A proof of a whole repository has those of the recipe that `recipe activate`
     /// installed from main, never the change's.
@@ -1338,6 +1508,16 @@ impl Lane {
         cancel: &Cancel,
         progress: &mut dyn FnMut(&Summary),
     ) -> Result<Summary> {
+        self.execute_with_progress(job, cancel, &mut |s, _| progress(s))
+    }
+
+    /// The builder packs even when a recipe step already used the name `pack`.
+    pub(crate) fn execute_with_progress(
+        &self,
+        job: &Prepared,
+        cancel: &Cancel,
+        progress: &mut dyn FnMut(&Summary, bool),
+    ) -> Result<Summary> {
         let mut start = driver::start(
             &job.meta,
             self.exec.as_ref(),
@@ -1347,7 +1527,7 @@ impl Lane {
         let synthetic = !job.recipe.steps.iter().any(|s| s.name == "pack");
         let total = (job.recipe.steps.len() + usize::from(synthetic)) as u32;
         start.total_steps = None;
-        progress(&start);
+        progress(&start, false);
         // The packing below is a step that runs, also where the plan left out the
         // recipe's own `pack`.
         let without = job.opts.without.as_deref() == Some("pack");
@@ -1361,21 +1541,21 @@ impl Lane {
             total_steps: s.total_steps.map(|n| n + packs),
             ..s.clone()
         };
-        let driven = driver::drive(
+        let (driven, cxx_candidate) = driver::drive_for_pack(
             self.exec.as_ref(),
             &job.ws,
             &job.recipe,
             &job.meta,
             &job.opts,
             cancel,
-            &mut |s| progress(&counted(s)),
+            &mut |s| progress(&counted(s), false),
         );
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
             let last = counted(&summary);
             // For the readers of its logs. The record can miss this one: the error has it too.
-            progress(&last);
+            progress(&last, false);
             return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
@@ -1403,7 +1583,7 @@ impl Lane {
                 .into(),
             );
             summary.steps.push(row);
-            progress(&running(&summary));
+            progress(&running(&summary), false);
         } else if summary.status == BuildStatus::Pass
             && !without
             && !summary
@@ -1412,14 +1592,14 @@ impl Lane {
                 .any(|s| s.name == "pack" && s.status == crate::build::StepStatus::Skipped)
         {
             let adds = !summary.steps.iter().any(|s| s.name == "pack");
+            let mut start = running(&summary);
             if adds {
-                let mut start = running(&summary);
                 start.steps.push(crate::build::StepSummary::new(
                     "pack",
                     crate::build::StepStatus::Running,
                 ));
-                progress(&start);
             }
+            progress(&start, true);
             if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel) {
                 // Its own files and copies are the builder's, not the change's.
                 let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
@@ -1440,8 +1620,11 @@ impl Lane {
                 summary.total_steps = Some(summary.steps.len() as u32);
             }
             if adds {
-                progress(&running(&summary));
+                progress(&running(&summary), false);
             }
+        }
+        if let Some(candidate) = cxx_candidate {
+            candidate.finish(&job.ws, summary.status, cancel);
         }
         self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
@@ -1508,7 +1691,7 @@ impl Lane {
     ) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
         let file = if self.planned_by_main(src, repo, unit, rev)? {
-            self.reviewed(src, repo, unit, rev)?;
+            self.reviewed(src, repo, unit, rev, !refresh)?;
             format!("{}/recipe.toml", crate::unit::plan(repo, unit))
         } else {
             crate::unit::path(unit, "recipe.toml")
@@ -1524,7 +1707,21 @@ impl Lane {
             self.install(&dir, &object, text.as_bytes())?;
             text
         };
-        let r = Recipe::parse(&text).map_err(crate::recipe::RecipeError::told)?;
+        self.placement_recipe(src, repo, unit, rev, refresh, &text)
+    }
+
+    /// Install metadata for every routing peer. Only the execution host
+    /// checks the processor count when it prepares the selected recipe.
+    fn placement_recipe(
+        &self,
+        src: &str,
+        repo: &str,
+        unit: &str,
+        rev: &str,
+        refresh: bool,
+        text: &str,
+    ) -> Result<Recipe> {
+        let r = Recipe::parse(text).map_err(crate::recipe::RecipeError::told)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
         // Its approvals to leave a step out count for the repository that it names.
         ensure!(r.repo == repo, "recipe names another repository");
@@ -1539,5 +1736,47 @@ impl Lane {
             self.install(&self.cfg.installed_recipes(repo), unit, text.as_bytes())?;
         }
         Ok(r)
+    }
+}
+
+/// Whether a build runs the unmodified active recipe of current `main` and may
+/// contribute a C++ cache candidate (hgl-ai#5707). Proofs (`gate`, `ready`) and
+/// main builds (`artifact`, `release`) run main's landed recipe; `iterate` and
+/// `custom` run the checkout's own recipe. Moved `[[git]]` pins, a recipe that
+/// differs from fetched `origin/main`, omitted steps (`without`), or explicit
+/// step subsets (`only`) disqualify publication.
+pub(crate) fn cxx_active(
+    purpose: &str,
+    pins_moved: bool,
+    current_recipe: bool,
+    without: Option<&str>,
+    only: Option<&[String]>,
+) -> bool {
+    matches!(purpose, "artifact" | "release" | "gate" | "ready")
+        && !pins_moved
+        && current_recipe
+        && without.is_none()
+        && only.is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cxx_active;
+
+    #[test]
+    fn only_unmodified_active_recipe_builds_can_publish_cxx_candidates() {
+        let omitted = Some("runtime-plain");
+        let one = [String::from("runtime-plain")];
+        let subset = Some(&one[..]);
+        for p in ["artifact", "release", "gate", "ready"] {
+            assert!(cxx_active(p, false, true, None, None), "{p}");
+            assert!(!cxx_active(p, true, true, None, None), "{p}");
+            assert!(!cxx_active(p, false, false, None, None), "{p}");
+            assert!(!cxx_active(p, false, true, omitted, None), "{p}");
+            assert!(!cxx_active(p, false, true, None, subset), "{p}");
+        }
+        for p in ["iterate", "custom"] {
+            assert!(!cxx_active(p, false, true, None, None), "{p}");
+        }
     }
 }

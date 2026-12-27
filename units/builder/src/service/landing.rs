@@ -594,7 +594,10 @@ impl Worker {
                 tracing::warn!(%error, "completion wake failed, pending joins will retry");
             }
             let _lock = self.cleanup.lock().await;
-            self.attempt_remove(h, &landing(h, repo, issue)).await;
+            // The next builder looks at the landing once it finds the build let go.
+            if !self.handed_over() {
+                self.attempt_remove(h, &landing(h, repo, issue)).await;
+            }
         }
         Ok(())
     }

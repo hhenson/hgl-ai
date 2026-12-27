@@ -1,3 +1,4 @@
+pub mod apple;
 pub mod launch;
 pub mod local;
 pub mod record;
@@ -178,6 +179,8 @@ pub struct StepSpec {
     /// Relative to the checkout.
     pub cwd: String,
     pub env: Vec<(String, String)>,
+    /// The programs that the step needs: how its reason names the need, and the program.
+    pub tools: Vec<(String, String)>,
     pub mem_bytes: u64,
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
@@ -209,6 +212,9 @@ pub struct StepRun {
     pub stopped: bool,
     /// The supervisor could not retain the complete parser input.
     pub output_incomplete: bool,
+    /// Bytes of child output written to the step log before any supervisor
+    /// stop/limit diagnostic was appended; `None` when the whole log is child output.
+    pub parsed_bytes: Option<u64>,
     /// The connection dropped or step supervision failed. The lane must recover.
     pub unreachable: bool,
     /// It could not start.
@@ -216,6 +222,9 @@ pub struct StepRun {
     /// It could not start because `run` names what the pack does not have. That is the
     /// change's own fault, and the same on every host and at every try.
     pub absent: bool,
+    /// It did not start because this host lacks a program that it needs, which `error`
+    /// names. As with a blocked tool, that stops no other step.
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,11 +315,22 @@ pub trait Executor: Send + Sync {
     /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
     /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.
     /// A probe writes to `log`, is bounded in time and ends when `cancel` fires.
-    fn tool_blocked(&self, _tool: &str, _log: &Path, _cancel: &Cancel) -> Option<String> {
+    /// `env` is the step's own, whose `PATH` it searches.
+    fn tool_blocked(
+        &self,
+        _tool: &str,
+        _env: &[(String, String)],
+        _log: &Path,
+        _cancel: &Cancel,
+    ) -> Option<String> {
         None
     }
     fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
         Ok(ws.tmp.clone())
+    }
+    /// Why a failure of a step with the output `log` is the host's: its scratch had no room.
+    fn no_room(&self, _log: &[u8]) -> Option<String> {
+        None
     }
     /// Give an attempt of `step` its workspace: the checkout with the changes of
     /// the steps it is declared to build on, and of no other step or attempt.

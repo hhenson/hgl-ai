@@ -30,10 +30,67 @@ pub enum Role {
     Source,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     MultiUser,
     SingleUser,
+}
+
+/// The directory of the service's HOME that only a single-user install makes.
+pub const SINGLE_USER_DIR: &str = "single-user";
+/// Set by roles in every turn: the loopback address of the turn's bridge.
+pub const ENDPOINT_ENV: &str = "HGL_AI_NOTE_ENDPOINT";
+
+/// What the rules of a run depend on beside its profile (hgl-ai#5423).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stack {
+    pub mode: Mode,
+    /// The hub port of a seat's rules. Under [`Mode::SingleUser`] it is the only
+    /// loopback port that a seat can connect to.
+    pub seat_port: u16,
+}
+
+impl Stack {
+    pub const MULTI_USER: Self = Self {
+        mode: Mode::MultiUser,
+        seat_port: 443,
+    };
+
+    /// The stack whose service has `home`. Only a home that is there and has no
+    /// [`SINGLE_USER_DIR`] is multi-user: whatever leaves that open is an error, never
+    /// the weaker rules. `endpoint` is the value of [`ENDPOINT_ENV`].
+    pub fn detect(home: &Path, endpoint: Option<&OsStr>) -> io::Result<Self> {
+        let unclear = |why: &str| {
+            io::Error::other(format!(
+                "cannot tell whether this is a single-user stack: {why}"
+            ))
+        };
+        let home_dir = fs::metadata(home).map_err(|e| unclear(&format!("service HOME: {e}")))?;
+        if !home_dir.is_dir() {
+            return Err(unclear("service HOME is no directory"));
+        }
+        match fs::symlink_metadata(home.join(SINGLE_USER_DIR)) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(unclear("single-user in the service HOME is no directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::MULTI_USER),
+            Err(e) => {
+                return Err(unclear(&format!("single-user in the service HOME: {e}")));
+            }
+        }
+        let seat_port = match endpoint {
+            None => Self::MULTI_USER.seat_port,
+            Some(address) => address
+                .to_str()
+                .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+                .filter(|a| a.ip().is_loopback())
+                .ok_or_else(|| io::Error::other(format!("{ENDPOINT_ENV} is no loopback address")))?
+                .port(),
+        };
+        Ok(Self {
+            mode: Mode::SingleUser,
+            seat_port,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1127,6 +1184,42 @@ mod tests {
     }
 
     #[test]
+    fn only_a_home_without_the_directory_is_multi_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let detect = |endpoint: Option<&str>| Stack::detect(&home, endpoint.map(OsStr::new));
+        // No answer is an error, not the weaker rules.
+        assert!(detect(None).is_err());
+        fs::write(&home, []).unwrap();
+        assert!(detect(None).is_err());
+        fs::remove_file(&home).unwrap();
+        fs::create_dir(&home).unwrap();
+        assert_eq!(detect(None).unwrap(), Stack::MULTI_USER);
+        // A multi-user seat has all of loopback: the endpoint changes nothing.
+        assert_eq!(detect(Some("127.0.0.1:4711")).unwrap(), Stack::MULTI_USER);
+
+        let dir = home.join(SINGLE_USER_DIR);
+        fs::write(&dir, []).unwrap();
+        assert!(detect(None).is_err());
+        fs::remove_file(&dir).unwrap();
+        symlink(tmp.path(), &dir).unwrap();
+        assert!(detect(None).is_err());
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        for (endpoint, port) in [
+            (None, 443),
+            (Some("127.0.0.1:4711"), 4711),
+            (Some("[::1]:4712"), 4712),
+        ] {
+            let stack = detect(endpoint).unwrap();
+            assert_eq!((stack.mode, stack.seat_port), (Mode::SingleUser, port));
+        }
+        for bad in ["", "127.0.0.1", "localhost:9", "10.0.0.1:9", "0.0.0.0:9"] {
+            assert!(detect(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn doctor_rejects_every_missing_or_permitted_observation() {
         for role in [Role::Seat, Role::BuilderStep, Role::Fetch] {
             let names = probe::observations(role, true);
@@ -1260,37 +1353,5 @@ mod tests {
         assert!(text.trim_end().ends_with(part!("deny-last").trim_end()));
     }
 
-    /// The cases behind the integration feature: the release build's integration step.
-    #[cfg(feature = "integration")]
-    mod integration {
-        use super::*;
-
-        #[test]
-        fn fake_launcher_refusal_never_executes_payload() {
-            let tmp = tempfile::tempdir().unwrap();
-            let run = fixture(tmp.path(), Role::BuilderStep, Mode::MultiUser);
-            let launcher = tmp.path().join("launcher");
-            let marker = tmp.path().join("ran");
-            // A child writes it, since a fork by another test can inherit this process's
-            // writable descriptor and make exec fail with ETXTBSY on Linux.
-            let made = std::process::Command::new("/bin/sh")
-                .args(["-c", r#"printf %s "$1" >"$2" && chmod 700 "$2""#, "sh"])
-                .arg("#!/bin/sh\nwhile [ \"$1\" = -D ]; do shift 2; done\n[ \"$1\" = -p ] || exit 2\nshift 2\n[ \"$REFUSE\" != yes ] || exit 71\nexec \"$@\"\n")
-                .arg(&launcher)
-                .status()
-                .unwrap();
-            assert!(made.success());
-            for refuse in [true, false] {
-                let status = run
-                    .with_launcher(&launcher, OsStr::new("/usr/bin/touch"))
-                    .unwrap()
-                    .arg(&marker)
-                    .env("REFUSE", if refuse { "yes" } else { "no" })
-                    .status()
-                    .unwrap();
-                assert_eq!(status.success(), !refuse);
-                assert_eq!(marker.exists(), !refuse);
-            }
-        }
-    }
+    crate::integration_items!("src_seatbelt_mod_tests.rs");
 }

@@ -24,21 +24,58 @@ struct Entry {
 
 /// Those that wait for a place are in the order in which they get one.
 #[derive(Default)]
-pub(super) struct Line(Vec<Entry>);
+pub(super) struct Line {
+    entries: Vec<Entry>,
+    slots: u32,
+}
 
 impl Line {
+    pub(super) fn new(slots: u32) -> Self {
+        Self {
+            entries: Vec::new(),
+            slots,
+        }
+    }
+
+    pub(super) fn limit(&self) -> u64 {
+        self.slots.into()
+    }
+
+    pub(super) fn resize(&mut self, slots: u32) -> bool {
+        std::mem::replace(&mut self.slots, slots) != slots
+    }
+
+    pub(super) fn counts(&self) -> (usize, usize) {
+        let used = self.entries.iter().filter(|e| e.at == At::Runs).count();
+        (used, self.entries.len() - used)
+    }
+
+    fn take(&mut self, id: &str) -> bool {
+        if self.counts().0 >= self.slots as usize {
+            return false;
+        }
+        let Some(next) = self.entries.iter_mut().find(|e| e.at == At::Place) else {
+            return false;
+        };
+        if next.id != id {
+            return false;
+        }
+        next.at = At::Runs;
+        true
+    }
+
     fn step(&mut self, id: &str, at: At) {
-        if let Some(i) = self.0.iter().position(|e| e.id == id) {
-            let e = self.0.remove(i);
-            self.0.push(Entry { at, ..e });
+        if let Some(i) = self.entries.iter().position(|e| e.id == id) {
+            let e = self.entries.remove(i);
+            self.entries.push(Entry { at, ..e });
         }
     }
 
     /// The position of a run that waits, from 1, and what it waits for.
     fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
-        let own = self.0.iter().find(|e| e.id == id)?;
+        let own = self.entries.iter().find(|e| e.id == id)?;
         let ahead = |at| {
-            let same = self.0.iter().filter(move |e| e.at == at);
+            let same = self.entries.iter().filter(move |e| e.at == at);
             same.take_while(|e| e.id != id).count()
         };
         match own.at {
@@ -51,7 +88,7 @@ impl Line {
             }
             // It joins the others only once its task is free.
             At::Task => {
-                let mut others = self.0.iter().filter(|e| e.task == own.task);
+                let mut others = self.entries.iter().filter(|e| e.task == own.task);
                 let why = match others.find(|e| e.at != At::Task) {
                     Some(first) => format!("{WAITS_FOR_RUN}{} of the same task", first.id),
                     None => "waits for another test run of the same task".into(),
@@ -69,6 +106,22 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    // The entry holds its place until Drop, even if the live limit falls below usage.
+    pub(super) async fn acquire(&self, cancel: &Cancel) -> Result<()> {
+        let mut changes = self.line.subscribe();
+        loop {
+            ensure!(!cancel.is_cancelled(), "ended");
+            changes.mark_unchanged();
+            if self.line.send_if_modified(|line| line.take(&self.id)) {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = cancelled(cancel) => bail!("ended"),
+                changed = changes.changed() => changed?,
+            }
+        }
+    }
+
     pub fn step(&self, at: At) {
         self.line.send_modify(|line| line.step(&self.id, at));
     }
@@ -77,7 +130,7 @@ impl Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         self.line
-            .send_modify(|line| line.0.retain(|e| e.id != self.id));
+            .send_modify(|line| line.entries.retain(|e| e.id != self.id));
     }
 }
 
@@ -95,6 +148,8 @@ pub(super) async fn beside<T>(work: impl Future<Output = T>, aside: impl Future<
 /// A run that starts or ends waits for nothing.
 pub(super) fn clear(r: &mut Value) {
     if let Some(r) = r.as_object_mut() {
+        r.remove("waiting_jobs");
+        r.remove("held_jobs");
         r.remove("queue_position");
         r.remove("reason");
     }
@@ -124,7 +179,7 @@ impl Worker {
             task,
             at,
         };
-        self.line.send_modify(|line| line.0.push(entry));
+        self.line.send_modify(|line| line.entries.push(entry));
         Turn {
             line: self.line.clone(),
             id,
@@ -143,12 +198,21 @@ impl Worker {
         beside(acquire(permits, cancel), self.keep_stated(h, id)).await
     }
 
+    pub(super) async fn wait_for_place(
+        &self,
+        h: &dyn Hub,
+        turn: &Turn,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        beside(turn.acquire(cancel), self.keep_stated(h, &turn.id)).await
+    }
+
     async fn keep_stated(&self, h: &dyn Hub, id: &str) {
         let mut line = self.line.subscribe();
         let mut stated = None;
         let now = |line: &tokio::sync::watch::Receiver<Line>| {
-            let places = self.lane.cfg.resources.concurrency.max(1) as usize;
-            line.borrow().of(id, &self.lane.cfg.host, places)
+            let current = line.borrow();
+            current.of(id, &self.lane.cfg.host, current.slots as usize)
         };
         loop {
             line.mark_unchanged();
@@ -177,7 +241,7 @@ impl Worker {
 fn each_run_that_waits_has_its_own_position_and_reason() {
     let mut line = Line::default();
     let mut add = |id: &str, task: &str, at| {
-        line.0.push(Entry {
+        line.entries.push(Entry {
             id: id.into(),
             task: Some(task.into()),
             at,
@@ -195,7 +259,7 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
     assert_eq!(of(&line, "c"), Some((1, place.into())));
     assert_eq!(of(&line, "d"), Some((2, place.into())));
     // Free of its task, a run goes behind those that waited for a place.
-    line.0.retain(|e| e.id != "a");
+    line.entries.retain(|e| e.id != "a");
     line.step("c", At::Runs);
     line.step("b", At::Place);
     assert_eq!(of(&line, "c"), None);

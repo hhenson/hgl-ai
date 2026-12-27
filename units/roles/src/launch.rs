@@ -70,6 +70,14 @@ pub struct Refusal {
     why: String,
 }
 
+/// Tree's `in-use`. Without a `holder` tree does not say who has the tree, and that is no
+/// word that nobody has it: another command can hold the place's lock for a moment.
+#[derive(Debug, thiserror::Error)]
+#[error("in-use")]
+pub struct InUse {
+    pub holder: Option<Value>,
+}
+
 /// One command of another unit. It has no limit, and `stop` ends it.
 pub async fn request(
     env: &Env,
@@ -84,6 +92,18 @@ pub async fn request(
         .arg("--request")
         .arg(req.path())
         .arg("--json");
+    answered(cmd, program, words, stop).await
+}
+
+/// `hgl-ai tree list --json`: the row of each tree of this host.
+pub async fn trees(env: &Env, stop: &Stop) -> Result<Value> {
+    let words = ["tree", "list"];
+    let mut cmd = command(env, "hgl-ai")?;
+    cmd.args(words).arg("--json");
+    answered(cmd, "hgl-ai", &words, stop).await
+}
+
+async fn answered(mut cmd: Command, program: &str, words: &[&str], stop: &Stop) -> Result<Value> {
     let out = crate::child::output(&mut cmd, stop, None)
         .await
         .with_context(|| format!("running {program}"))?
@@ -91,7 +111,8 @@ pub async fn request(
     let value: Value = serde_json::from_slice(&out.stdout).context("bad command response")?;
     if !out.status.success() {
         if value["code"] == "in-use" {
-            bail!("in-use");
+            let holder = value.get("holder").filter(|h| h.is_object()).cloned();
+            return Err(InUse { holder }.into());
         }
         let why = value["error"].as_str().unwrap_or("command failed");
         if let Some(code) = value["code"].as_str() {
@@ -128,7 +149,16 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result<Command> {
+/// `reads` is a directory beside the checkout that the run may read, and `record` the file
+/// for the slice of the run.
+fn cap(
+    env: &Env,
+    j: &Job,
+    (cwd, reads): (&Path, Option<&Path>),
+    session: &Path,
+    binding: &Path,
+    record: Option<&Path>,
+) -> Result<Command> {
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
     let profile = if j.control() { "seat" } else { &j.role };
@@ -140,17 +170,24 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
         "--time",
         &soft_limit::HARD_SECS.to_string(),
         "--soft-time",
-        "90m",
+        &format!("{}m", soft_limit::SOFT_MINS),
         "--profile",
         profile,
     ]);
-    if j.writes() {
+    if let Some(file) = record {
+        cmd.arg("--slice-record").arg(file);
+    }
+    if j.edits() {
         cmd.arg("--writable").arg(cwd);
     }
     cmd.arg("--writable").arg(session);
+    if let Some(dir) = reads {
+        cmd.arg("--readable").arg(dir);
+    }
     // Agy opens a pseudo-terminal for each command of its agent. Without this the
     // sandbox on Linux refuses it, and the agent can read but not run anything.
-    if b.runtime == "agy" {
+    // A debugger opens one for the program that it starts.
+    if b.runtime == "agy" || j.debugs() {
         cmd.arg("--terminal");
     }
     cmd.args([
@@ -356,6 +393,32 @@ impl Run {
         self.ending = Some(json!({"kind":"start-failed","why":why}));
         bail!("{why}");
     }
+    /// The run is reported as one that did not start.
+    fn not_started(&self) -> bool {
+        let ending = self.ending.as_ref();
+        ending.is_some_and(|ending| ending["kind"] == "start-failed")
+    }
+    /// Cap says that it ran no adaptor, or the adaptor that it ran no model, whatever else
+    /// ended the run, and nothing contradicts it: no model read the prompt. `code` is cap's
+    /// own exit.
+    fn unread(&self, code: Option<i32>, cap: &Value) -> bool {
+        let agrees = code.is_some_and(|code| {
+            code != 0
+                && cap["status"] == code
+                && cap["command_status"] == code
+                && cap["stopped"] == false
+                && cap["memory_limit"].is_boolean()
+                && cap["time_limit"].is_boolean()
+        });
+        if !agrees || self.launched {
+            return false;
+        }
+        if cap["started"] == false {
+            return !self.adaptor_output;
+        }
+        let ended = self.result["ended"]["kind"].as_str();
+        matches!(ended, Some("cannot-start" | "spawn-failed"))
+    }
     fn validate_adaptor(&mut self, code: i32) -> Result<()> {
         let r = &self.result;
         ensure!(r["line"] == "result", "missing adaptor result");
@@ -498,7 +561,7 @@ pub async fn launch(
     let mut session = path(&where_?)?;
     let binding = file(&copy)?;
     let cwd = &handler.trees.checkout;
-    if !j.writes() {
+    if !j.edits() {
         session = session
             .canonicalize()
             .context("missing binding directory")?;
@@ -531,7 +594,19 @@ pub async fn launch(
             "reviewer session overlaps the task tree"
         );
     }
-    let mut cmd = cap(env, j, cwd, &session, binding.path())?;
+    let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    #[cfg(target_os = "linux")]
+    let record = Some(idle.slice_record()?);
+    #[cfg(not(target_os = "linux"))]
+    let record: Option<PathBuf> = None;
+    let mut cmd = cap(
+        env,
+        j,
+        (cwd.as_path(), output.as_deref()),
+        &session,
+        binding.path(),
+        record.as_deref(),
+    )?;
     let endpoint = Endpoint::bind().await?;
     cmd.env("HGL_AI_SEAT", j.serves())
         .env("HGL_AI_ROLE", &j.role)
@@ -579,8 +654,28 @@ pub async fn launch(
     let mut cap_result = Value::Null;
     let mut diagnostic = None;
     let (tx, limits) = mpsc::channel(8);
+    let stop = || {
+        // Cap and the command are a new process group. Cap owns reaping
+        // and escalation. Do not return and start git until the run exits.
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+    };
+    let marked = std::cell::Cell::new(None);
+    let marks = &marked;
     let turn = async {
-        let write = async move { stdin.write_all(prompt.as_bytes()).await };
+        let write = async move {
+            stdin.write_all(prompt.as_bytes()).await?;
+            stdin.flush().await?;
+            // The adaptor has all of the prompt, and starts no model before its end, which is
+            // when `stdin` closes. Only now can a model be shown the merge.
+            if j.writes() {
+                let mark = handler.trees.mark_merge(dir, (true, false));
+                marks.set(Some(mark.inspect_err(|_| stop())?));
+            }
+            drop(stdin);
+            anyhow::Ok(())
+        };
         let seat = lines(stdout, |line| run.seat_line(line));
         let cap = lines(stderr, |line| {
             let Some(bytes) = line else { return Ok(()) };
@@ -591,8 +686,8 @@ pub async fn launch(
                 }
                 return Ok(());
             };
-            if v["cap"] == "soft" {
-                let _ = tx.try_send(format!("soft {} limit {} passed", v["limit"], v["soft"]));
+            if let Some(passed) = soft_limit::Passed::read(&v) {
+                let _ = tx.try_send(passed);
             } else if v["cap"] == "result" {
                 ensure!(cap_result.is_null(), "duplicate cap result");
                 cap_result = v;
@@ -601,27 +696,33 @@ pub async fn launch(
         });
         tokio::join!(child.wait(), write, seat, cap)
     };
-    let stop = || {
-        // Cap and the command are a new process group. Cap owns reaping
-        // and escalation. Do not return and start git until the run exits.
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-        }
-    };
     let ((status, written, seat, cap), end) = tokio::select! {
         done=control.beside(turn,limits,out,stop)=>done,
         err=endpoint.serve(handler,bridge.as_ref())=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
-    if let Some(reason) = end {
-        run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
-        bail!("controller ended: {reason}");
+    // Of two cap results neither is proof.
+    let end = control.settle(end, cap.is_ok() && cap_result["time_limit"] == true);
+    let exit = status.as_ref().ok().and_then(|status| status.code());
+    let unread = cap.is_ok() && seat.is_ok() && run.unread(exit, &cap_result);
+    let ended = (|| -> Result<i32> {
+        if let Some(reason) = end {
+            run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
+            bail!("controller ended: {reason}");
+        }
+        // Reject duplicate cap results before interpreting a single one.
+        cap?;
+        // A hard limit can truncate the adaptor stream.
+        let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
+        seat?;
+        run.validate_adaptor(code)?;
+        Ok(code)
+    })();
+    // A start that failed with usage can have shown it: the mark stays.
+    let unread = unread || (run.not_started() && !run.launched);
+    if let (true, Some(before)) = (unread, marked.get()) {
+        handler.trees.mark_merge(dir, before)?;
     }
-    // Reject duplicate cap results before interpreting a single one.
-    cap?;
-    // A hard limit can truncate the adaptor stream.
-    let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
-    seat?;
-    run.validate_adaptor(code)?;
+    let code = ended?;
     // A model can give a result and then exit unsuccessfully.
     if run.result["result_ok"] == true {
         written?;
@@ -630,7 +731,7 @@ pub async fn launch(
     // Only result_ok=true can prove a task-only binding.
     run.proof = run.session.as_ref().map(|id| {
         // The adaptor tags its vendor id under this binding's session name.
-        let session = if j.writes() {
+        let session = if j.edits() {
             id.clone()
         } else {
             j.session_name()
@@ -683,6 +784,7 @@ mod tests {
             let mut run = Run::default();
             let cap = json!({"started":false,"status":code,"command_status":code,
                 "memory_limit":limit=="memory","time_limit":limit=="time","stopped":false});
+            assert!(run.unread(Some(code), &cap));
             run.complete_cap(Some(code), cap, None).unwrap_err();
             assert_eq!(run.ending.unwrap(), json!({"kind":"limit","limit":limit}));
         }
@@ -696,9 +798,36 @@ mod tests {
             };
             let cap = json!({"started":false,"status":code,"command_status":command,
                 "memory_limit":false,"time_limit":false,"stopped":stopped});
+            assert!(!run.unread(Some(code), &cap));
             let err = run.complete_cap(Some(code), cap, None).unwrap_err();
             run.failed(err);
             assert_eq!(run.ending.unwrap()["kind"], "crashed");
+        }
+    }
+    #[test]
+    fn a_non_start_beside_usage_or_another_exit_is_no_proof() {
+        for (started, tokens, exit, command, unread) in [
+            (true, 0, 1, 1, true),
+            (true, 8, 1, 1, false),
+            (true, 0, 2, 1, false),
+            (true, 0, 1, 2, false),
+            (false, 0, 1, 1, false),
+            (false, 8, 1, 1, false),
+        ] {
+            let mut run = Run {
+                adaptor_output: true,
+                ..Run::default()
+            };
+            let line = json!({"line":"result","result_ok":false,"input_tokens":tokens,
+                "ended":{"kind":"spawn-failed","why":"waiting failed"}});
+            run.observe(line).unwrap();
+            let cap = json!({"started":started,"status":1,"command_status":command,
+                "memory_limit":false,"time_limit":false,"stopped":false});
+            assert_eq!(
+                run.unread(Some(exit), &cap),
+                unread,
+                "{started} {tokens} {exit} {command}"
+            );
         }
     }
     #[test]

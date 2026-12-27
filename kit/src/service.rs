@@ -26,21 +26,21 @@ use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
 use crate::hub::predecessor::Former;
 use crate::hub::returns::Returns;
 use crate::hub::{
-    self, Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result,
-    Revision, Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
+    self, Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, ReplyTarget,
+    Result, Revision, Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
 };
 use crate::settings;
 use crate::way::{
-    self, Aside, Changed, Check, Claim, InParts, LATE, NO_REASON, Outcome, Override, Part, Record,
-    Reply, SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
+    self, Alive, Aside, Changed, Check, Claim, InParts, LATE, NO_REASON, Outcome, Override, Part,
+    Record, Reply, SKIP, Side, Taken, UNSKIP, Up, WayOutcome, short_refusal, short_way,
 };
 
 mod alive;
 mod ready;
 mod stopping;
 
-pub(crate) use ready::take_socket;
-pub use ready::tell_ready;
+pub(crate) use ready::omit_socket;
+pub use ready::{take_socket, tell_ready};
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
 pub const BUILD_COMMIT: Option<&str> = {
@@ -150,7 +150,9 @@ pub trait Unit: Send + Sync + 'static {
     }
 
     /// Read only. For a shared request on a per-host unit, return the host
-    /// that should act, or None to act here. Runs before the deadline check.
+    /// that should act, or None to act here. Runs before the deadline check, and again
+    /// where the host first chosen is away and has not taken the request: that one again
+    /// refuses it.
     /// The kit never asks this of a named request, health or override.
     async fn request_host(&self, _ctx: &Ctx, _msg: &Message) -> Result<Option<String>> {
         Ok(None)
@@ -163,6 +165,22 @@ pub trait Unit: Send + Sync + 'static {
     /// Order requests by `msg.place.seq`, even when times tie or go backwards.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
         Reply::refused(format!("{} is not a request of this unit", msg.env.kind))
+    }
+
+    /// Publish a reply. Units that reclaim reply data can track the write through completion.
+    async fn answer(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> Result<()> {
+        ctx.hub.answer(msg, reply.body(&msg.env.id)).await
+    }
+
+    /// Publish a reply, or return false to give back just this delivery for retry.
+    async fn answer_or_later(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> Result<bool> {
+        self.answer(ctx, msg, reply).await.map(|()| true)
+    }
+
+    /// Choose the reply to a read-only request after its deadline. `None` uses the kit's
+    /// late refusal.
+    fn late_request(&self, _msg: &Message) -> Option<Reply> {
+        None
     }
 
     /// One of the unit's own ways out, as its card lists them, for the override request
@@ -197,12 +215,14 @@ pub struct Status {
     pub answered: Vec<String>,
     /// The places of the requests that the kit cannot read: acknowledged, unanswered.
     pub unread: Vec<Place>,
-    /// Original and destination places of requests passed to another instance.
+    /// Original and destination places of requests passed to another instance, once for each
+    /// destination. An original stays at the hub until that instance has taken its copy.
     pub passed: Vec<(Place, Place)>,
-    /// The place of each request settled: answered, passed on or unread.
+    /// The place of each request settled: answered, passed on, moved to another instance
+    /// before this one took it, or unread.
     pub settled: Vec<Place>,
-    /// The ids of the overrides asked again later: another instance or request took
-    /// them, or what they act on, first; or the unit's own way answered not yet.
+    /// The ids of deliveries returned for retry. A reply can be deferred by
+    /// [`Unit::answer_or_later`], and an override can wait for its claim or way.
     pub deferred: Vec<String>,
 }
 
@@ -276,8 +296,9 @@ impl Service {
 
     /// The unit's own requests that only read, by the name after `req.<unit>.` (none by
     /// default): one changes nothing, however often it is asked. The kit keeps no document
-    /// of it. Taken in time it goes to the unit at each delivery; late, it is refused, also
-    /// where an earlier delivery was in time.
+    /// of it. Taken in time, each delivery goes to [`Unit::request`]. A late delivery goes
+    /// to [`Unit::late_request`], including after an earlier in-time delivery. The default
+    /// late refusal preserves a reply already stored for the request.
     pub fn read_only(mut self, requests: &[&str]) -> Self {
         self.read_only = requests.iter().map(|r| (*r).to_owned()).collect();
         self
@@ -311,8 +332,8 @@ impl Service {
         self
     }
 
-    /// How long a stuck message waits before it is tried again, on the hub's clock; and
-    /// an override left for another instance, or whose way answered not yet.
+    /// How long a stuck message, a deferred reply, or an override left waiting takes
+    /// before it is tried again, on the hub's clock.
     pub fn retry(mut self, every: chrono::Duration) -> Self {
         self.retry = every;
         self
@@ -413,7 +434,7 @@ impl Service {
             gate: gate.clone(),
             alive: trouble,
             not_ready,
-            former,
+            former: former.clone(),
             stop_for: stop_for.clone(),
         };
         let task = tokio::spawn(async move {
@@ -455,7 +476,8 @@ impl Service {
                     ended = until_stopped(&gate, work, sent(stopped)) => ended,
                 }
             };
-            let ended = returns.of(work).await;
+            // A standby may open its consumer on the first pull, after start returns.
+            let ended = returns.of(former.of(work)).await;
             // The readers are dropped, and the process may end once this task has. Each
             // return bounds its own waits.
             returns.done().await;
@@ -537,25 +559,39 @@ impl Running {
     /// Stop as [`stop`](Self::stop) does, but the running unit of work has only
     /// `[kit] stop_for` to finish: then it is ended where it is, and the hub has its message
     /// back at once. For a program that listens for SIGTERM itself (hgl-ai#5062).
-    pub async fn stop_in_time(mut self) -> Result<()> {
+    pub async fn stop_in_time(self) -> Result<()> {
+        self.stop_in_time_on(std::future::ready(())).await
+    }
+
+    /// Stop now as [`stop`](Self::stop) does, with no limit until `signal` arrives.
+    /// From that signal the running work has `[kit] stop_for` to finish. A program
+    /// replacing its binary can keep listening for SIGTERM during the stop.
+    pub async fn stop_in_time_on(mut self, signal: impl Future<Output = ()>) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        let mut cut = self.cut.take().expect("one stop");
+        tokio::select! {
+            biased;
+            () = cut.closed() => return self.ended().await,
+            () = signal => {}
+        }
+        let asked = self.clock.now();
         let (secs, refused) = self.stop_for.now();
         if let Some(why) = refused {
             tracing::warn!(%why, "stopping");
         }
         tracing::info!("asked to stop: [kit] stop_for gives the running work {secs}s");
-        let end = self.clock.now() + std::time::Duration::from_secs(secs);
-        let clock = self.clock.clone();
+        let end = asked + std::time::Duration::from_secs(secs);
+        // The runner drops the receiver before it waits for readers and heartbeats.
         tokio::select! {
             biased;
-            ended = self.ended() => return ended,
-            () = clock.until(end) => {}
-        }
-        tracing::warn!("the running work is not done in {secs}s: its message is given back");
-        if let Some(cut) = self.cut.take() {
-            let _ = cut.send(());
+            () = cut.closed() => {}
+            () = self.clock.until(end) => {
+                if cut.send(()).is_ok() {
+                    tracing::warn!("the running work is not done in {secs}s: its message is given back");
+                }
+            }
         }
         self.ended().await
     }
@@ -675,6 +711,20 @@ struct At {
     revision: Revision,
 }
 
+impl Route {
+    fn to(self) -> To {
+        match self.refused {
+            Some(refused) => To::Refused(refused.why),
+            None if self.passed => To::Host {
+                host: self.host,
+                moves: self.moves,
+                held: !self.taken,
+            },
+            None => To::Here,
+        }
+    }
+}
+
 struct Runner<U> {
     ctx: Ctx,
     unit: Arc<U>,
@@ -744,12 +794,52 @@ fn messages_check(unit: &str, stuck: Option<(String, String)>) -> Check {
     }
 }
 
-/// Remember the first choice even if the shared delivery comes again to a
-/// different instance, or the unit's answer to request_host has changed.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// `doc.<unit>.request-host.<kind>.<id>`: which host has a shared request. It stays, also
+/// where the shared delivery comes again to another instance or the unit would choose
+/// another host by now, but for one case: a host that is away and has not taken its copy.
+/// Each change is put-if-revision, so a host that takes its copy and an instance that moves
+/// the request never both do. The kit's own document.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Route {
     host: String,
     passed: bool,
+    /// The host may have acted on it: no other one does. An earlier kit did not write it.
+    #[serde(default = "taken")]
+    taken: bool,
+    /// How often another choice took the place of the last one.
+    #[serde(default)]
+    moves: u32,
+    /// The original that the host was chosen for: a copy from before it is of an earlier
+    /// record under the id. An earlier kit did not write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<Place>,
+    /// No host has it: refused, as the one that it is for is away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<Unserved>,
+}
+
+fn taken() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Unserved {
+    why: String,
+    /// The record that it was decided for: a later one is decided anew.
+    place: Place,
+}
+
+/// Where a shared request goes.
+enum To {
+    Here,
+    /// Passed to this host. `held`: it has not taken its copy, so the original stays at the
+    /// hub and is looked at again.
+    Host {
+        host: String,
+        moves: u32,
+        held: bool,
+    },
+    Refused(String),
 }
 
 /// `doc.<unit>.request-claim.<kind>.<id>`: what was first decided of a request of the
@@ -1025,42 +1115,192 @@ impl<U: Unit> Runner<U> {
     /// original again after a pass. Only its addressed copy may then answer.
     /// One that only reads (`read_only`) has no claim: the hub stores its pass once for
     /// its kind and id, and an original given again may be answered too.
-    async fn route(&self, m: &Message, here: &str, read_only: bool) -> Result<Option<String>> {
-        let selected = self.unit.request_host(&self.ctx, m).await?;
-        let host = selected.unwrap_or_else(|| here.to_owned());
+    ///
+    /// A host that went down before it took its copy would leave the request unanswered,
+    /// and to ask again under the id stores nothing new at the hub. So the original is
+    /// looked at again until the copy is taken; where its host is away by then, the
+    /// request goes to the host that the unit chooses now, or is refused.
+    async fn route(&self, m: &Message, here: &str, read_only: bool) -> Result<To> {
         if read_only {
-            return Ok((host != here).then_some(host));
+            let host = self.unit.request_host(&self.ctx, m).await?;
+            return Ok(match host {
+                Some(host) if host != here => To::Host {
+                    host,
+                    moves: 0,
+                    held: false,
+                },
+                _ => To::Here,
+            });
         }
-        let route = Route {
-            passed: host != here,
-            host,
-        };
-        let key = format!(
+        let key = self.route_name(m);
+        loop {
+            let Some((mut route, revision)) = self.read_at::<Route>(&key).await? else {
+                let route = self.choose(m, here, 0).await?;
+                match self.ctx.hub.doc_create(&key, to_value(&route)).await {
+                    Ok(_) => return Ok(route.to()),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            let next = match &route.refused {
+                Some(refused) if refused.place >= m.place => return Ok(route.to()),
+                Some(_) => self.choose(m, here, route.moves + 1).await?,
+                None if route.passed => match self.moved(m, here, &route).await? {
+                    Some(next) => next,
+                    None => return Ok(route.to()),
+                },
+                None if route.host == here => return Ok(To::Here),
+                // A peer claimed this locally. Commit the switch to its addressed
+                // copy before publishing, so a stop before ack cannot leave both
+                // copies eligible to answer. A racing peer may have switched first.
+                // It may have acted, so its copy counts as taken.
+                None => {
+                    route.passed = true;
+                    route
+                }
+            };
+            if self.put_at(&key, &next, revision).await?.is_some() {
+                return Ok(next.to());
+            }
+        }
+    }
+
+    fn route_name(&self, m: &Message) -> String {
+        format!(
             "doc.{}.request-host.{}.{}",
             self.ctx.unit, m.env.kind, m.env.id
-        );
-        match self.ctx.hub.doc_create(&key, to_value(&route)).await {
-            Ok(_) => return Ok(route.passed.then_some(route.host)),
-            Err(HubError::Conflict { .. }) => {}
-            Err(e) => return Err(e),
+        )
+    }
+
+    /// The host that the unit chooses now. One that acts here has it at once.
+    async fn choose(&self, m: &Message, here: &str, moves: u32) -> Result<Route> {
+        let selected = self.unit.request_host(&self.ctx, m).await?;
+        let host = selected.unwrap_or_else(|| here.to_owned());
+        Ok(Route {
+            passed: host != here,
+            taken: host == here,
+            host,
+            moves,
+            from: Some(m.place.clone()),
+            refused: None,
+        })
+    }
+
+    /// What takes the place of the passed choice `route`: that its host has taken its copy;
+    /// or, where that host is away and has not, another choice. `None`: it stays.
+    async fn moved(&self, m: &Message, here: &str, route: &Route) -> Result<Option<Route>> {
+        if route.taken || !is_host(&route.host) {
+            return Ok(None);
         }
+        // A host with an earlier kit does not write that it took its copy, but its claim.
+        let taken = match self.read::<Intake>(&self.intake_name(m)).await {
+            Ok(claim) => claim.is_some_and(|first| !first.late || first.place >= m.place),
+            Err(HubError::Invalid(_)) => true,
+            Err(e) => return Err(e),
+        };
+        if taken {
+            return Ok(Some(Route {
+                taken,
+                ..route.clone()
+            }));
+        }
+        if route.host == here {
+            return Ok(None);
+        }
+        let Some(away) = self.away(&route.host).await? else {
+            return Ok(None);
+        };
+        let refused = |why: String| {
+            let place = m.place.clone();
+            Ok(Some(Route {
+                refused: Some(Unserved { why, place }),
+                ..route.clone()
+            }))
+        };
+        // No host would act on it by now.
+        if m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now()) {
+            return refused(format!("late: {away}"));
+        }
+        let next = self.choose(m, here, route.moves + 1).await?;
+        if next.host == route.host {
+            return refused(away);
+        }
+        if next.passed
+            && is_host(&next.host)
+            && let Some(too) = self.away(&next.host).await?
+        {
+            return refused(format!("{away}; {too}"));
+        }
+        tracing::warn!(unit = %self.ctx.unit, id = %m.env.id, to = %next.host, %away,
+            "a request is moved");
+        Ok(Some(next))
+    }
+
+    /// Why the unit's service on `host` takes no request: its sign of life (`alive.v1`)
+    /// holds no longer. Both times are the hub's, that of the sign and that of this
+    /// service's own last one, so no host's clock counts. `None`: it holds, or cannot be
+    /// told, as where this service gives none under the host of its identity.
+    async fn away(&self, host: &str) -> Result<Option<String>> {
+        let Some(here) = self.up.host.as_deref() else {
+            return Ok(None);
+        };
+        if self.ctx.hub.host() != Some(here) {
+            return Ok(None);
+        }
+        let sign = async |host: &str| match Alive::name(&self.ctx.unit, host) {
+            Ok(name) => self.ctx.hub.doc_get(&name).await,
+            Err(why) => Err(HubError::Invalid(why)),
+        };
+        let Some(now) = sign(here).await?.map(|own| own.created) else {
+            return Ok(None);
+        };
+        let away = |why: String| Ok(Some(format!("{} on {host} is away: {why}", self.ctx.unit)));
+        let Some(last) = sign(host).await? else {
+            return away("no sign of life".into());
+        };
+        // Not `alive.v1`: a document of the unit's own.
+        let Ok(alive) = serde_json::from_value::<Alive>(last.value) else {
+            return Ok(None);
+        };
+        match alive.holds_until(last.created) {
+            Some(end) if end < now => away(format!("last seen {}", utc_stamp(last.created))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether this host acts on its copy of a request passed to it: it says so before it
+    /// does, at the revision that it read. `false`: the request was moved meanwhile, or the
+    /// copy is of an earlier record under its id, which was refused before a later one was
+    /// passed here.
+    async fn take(&self, m: &Message, here: &str) -> Result<bool> {
+        let key = self.route_name(m);
         loop {
-            let (mut route, revision) = self
-                .read_at::<Route>(&key)
-                .await?
-                .ok_or_else(|| HubError::Invalid(format!("missing {key}")))?;
-            if route.passed || !is_host(&route.host) {
-                return Ok(Some(route.host));
-            }
-            if route.host == here {
-                return Ok(None);
-            }
-            // A peer claimed this locally. Commit the switch to its addressed
-            // copy before publishing, so a stop before ack cannot leave both
-            // copies eligible to answer. A racing peer may have switched first.
-            route.passed = true;
-            if self.put_at(&key, &route, revision).await?.is_some() {
-                return Ok(Some(route.host));
+            let found = self.read_at::<Route>(&key).await?;
+            let own = Route {
+                host: here.to_owned(),
+                passed: true,
+                taken: true,
+                moves: found.as_ref().map_or(0, |(route, _)| route.moves),
+                from: found.as_ref().and_then(|(route, _)| route.from.clone()),
+                refused: None,
+            };
+            let written = match found {
+                Some((route, _)) if route.host != here || route.refused.is_some() => {
+                    return Ok(false);
+                }
+                Some((route, _)) if route.from.as_ref().is_some_and(|from| m.place <= *from) => {
+                    return Ok(false);
+                }
+                Some((route, _)) if route.taken => return Ok(true),
+                Some((_, revision)) => self.put_at(&key, &own, revision).await?.is_some(),
+                None => match self.ctx.hub.doc_create(&key, to_value(&own)).await {
+                    Ok(_) => true,
+                    Err(HubError::Conflict { .. }) => false,
+                    Err(e) => return Err(e),
+                },
+            };
+            if written {
+                return Ok(true);
             }
         }
     }
@@ -1088,23 +1328,48 @@ impl<U: Unit> Runner<U> {
             && d.subject == m.env.request_subject()
             && !matches!((here, m.env.host.as_deref()), (Some(h), Some(to)) if h != to)
             && !(kit && m.env.passed);
-        let mut bad_host = false;
+        let mut unrouted = None;
         if valid
             && !kit
             && m.env.host.is_none()
             && let Some(here) = here
-            && let Some(host) = self.route(&m, here, read_only).await?
         {
-            if is_host(&host) {
-                let sent = self.ctx.hub.pass(&m, &host).await?;
-                d.ack().await?;
-                self.note(|s| {
-                    s.passed.push((m.place.clone(), sent.place));
-                    s.settled.push(m.place);
-                });
-                return Ok(());
+            match self.route(&m, here, read_only).await? {
+                To::Here => {}
+                To::Refused(why) => unrouted = Some(why),
+                To::Host { host, .. } if !is_host(&host) => {
+                    unrouted = Some("invalid request host".to_owned());
+                }
+                To::Host { host, moves, held } => {
+                    let mut copy = m.clone();
+                    copy.env.moves = moves;
+                    let sent = self.ctx.hub.pass(&copy, &host).await?;
+                    match held {
+                        true => d.nak(self.retry.to_std().unwrap_or_default()).await?,
+                        false => d.ack().await?,
+                    }
+                    // Once, however often a held one is looked at.
+                    let passed = (m.place, sent.place);
+                    self.note(|s| {
+                        if !s.passed.contains(&passed) {
+                            s.settled.push(passed.0.clone());
+                            s.passed.push(passed);
+                        }
+                    });
+                    return Ok(());
+                }
             }
-            bad_host = true;
+        }
+        if valid
+            && !read_only
+            && m.env.passed
+            && let Some(here) = here
+            && !self.take(&m, here).await?
+        {
+            tracing::info!(unit = %self.ctx.unit, %id, "a copy that is no longer this host's to act on");
+            d.ack().await?;
+            self.note(|s| s.settled.push(m.place));
+            return Ok(());
         }
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
@@ -1120,7 +1385,7 @@ impl<U: Unit> Runner<U> {
                 "{} is not read on {}: a request comes on its kind",
                 m.env.kind, d.subject
             )),
-            _ if bad_host => Reply::refused("invalid request host"),
+            _ if unrouted.is_some() => Reply::refused(unrouted.unwrap_or_default()),
             _ if kit && !reads.contains(&m.env.v) => Reply::refused(format!(
                 "{} v{} is not read here: the kit reads {}",
                 m.env.kind,
@@ -1146,7 +1411,10 @@ impl<U: Unit> Runner<U> {
                 Reply::value(self.up.health(&self.ctx.unit, &checks))
             }
             // Asked again it changes nothing, so nothing is kept of it.
-            _ if read_only && late => Reply::refused(LATE),
+            _ if read_only && late => self
+                .unit
+                .late_request(&m)
+                .unwrap_or_else(|| Reply::refused(LATE)),
             _ if read_only => self.unit.request(&self.ctx, &m).await,
             _ => match self.refusal(&m, late).await? {
                 Some(why) => Reply::refused(why),
@@ -1156,8 +1424,12 @@ impl<U: Unit> Runner<U> {
         .with_reason();
         let mut answered = true;
         if m.env.reply.is_some() {
-            match self.ctx.hub.answer(&m, reply.body(&id)).await {
-                Ok(()) => {}
+            match self.unit.answer_or_later(&self.ctx, &m, reply).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.note(|s| s.deferred.push(id));
+                    return d.nak(self.retry.to_std().unwrap_or_default()).await;
+                }
                 // One that the hub does not let this unit answer: settled, unanswered.
                 Err(
                     e @ (HubError::Denied { .. } | HubError::Invalid(_) | HubError::NoRoute(_)),
@@ -1178,6 +1450,13 @@ impl<U: Unit> Runner<U> {
         d.ack().await
     }
 
+    fn intake_name(&self, m: &Message) -> String {
+        format!(
+            "doc.{}.request-claim.{}.{}",
+            self.ctx.unit, m.env.kind, m.env.id
+        )
+    }
+
     /// Why the unit is not asked this request of its own; `None`, it is. Taken in time and
     /// refused as late are one conditional write, so of two deliveries of a request the
     /// first to write decides for both. One taken in time may have done the work and
@@ -1186,10 +1465,7 @@ impl<U: Unit> Runner<U> {
     /// refused as late was never asked of the unit: asked again, which is a later record,
     /// it is decided anew.
     async fn refusal(&self, m: &Message, late: bool) -> Result<Option<String>> {
-        let name = format!(
-            "doc.{}.request-claim.{}.{}",
-            self.ctx.unit, m.env.kind, m.env.id
-        );
+        let name = self.intake_name(m);
         let own = Intake {
             late,
             bound: binding(m),
@@ -2112,6 +2388,16 @@ impl Hub for Fence {
         self.hub.answer(request, body).await
     }
 
+    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
+        self.open(&request.env.kind)?;
+        self.hub.answer_if_empty(request, body).await
+    }
+
+    async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
+        self.open(&target.kind)?;
+        self.hub.replace_reply(target, body).await
+    }
+
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
     }
@@ -2226,6 +2512,187 @@ mod tests {
     use futures::FutureExt as _;
 
     use super::*;
+    use crate::hub::memory::{Ev, MemoryHub};
+
+    fn inject_worker_request(
+        hub: &MemoryHub,
+        clock: &dyn Clock,
+        id: &str,
+        until: crate::Time,
+    ) -> (Place, String) {
+        let (mut env, body) = Draft::new("req.worker.work", Value::Null)
+            .id(id)
+            .stamp("operator", clock);
+        let subject = format!("_INBOX.operator.{id}");
+        env.until = Some(until);
+        env.reply = Some(subject.clone());
+        let request = Message {
+            env,
+            body,
+            place: Place::new("REQ", 0),
+        };
+        (hub.inject(&request.env.kind, request.encode()), subject)
+    }
+
+    #[tokio::test]
+    async fn only_an_open_fence_allows_conditional_and_replacement_replies() {
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let fence = Fence {
+            hub: Arc::new(hub.connect("worker")),
+            until: std::sync::Mutex::new(Some(until)),
+        };
+        let mut requests = fence.requests("worker").await.unwrap();
+        let (_, subject) = inject_worker_request(&hub, &clock, "fenced", until);
+        let delivery = requests.next().await.unwrap().unwrap();
+        let request = delivery.message.as_ref().unwrap();
+        let target = request.reply_target().unwrap();
+        let body = |value: &str| Reply::value(value.into()).body(&request.env.id);
+        fence.answer_if_empty(request, body("first")).await.unwrap();
+        fence
+            .answer_if_empty(request, body("ignored"))
+            .await
+            .unwrap();
+        assert_eq!(hub.replies().len(), 1);
+        assert_eq!(hub.replies()[0].1.body, body("first"));
+        fence
+            .replace_reply(&target, body("replacement"))
+            .await
+            .unwrap();
+        assert_eq!(hub.take_reply(&subject).unwrap().body, body("replacement"));
+
+        fence.close();
+        for refused in [
+            fence.answer_if_empty(request, body("closed")).await,
+            fence.replace_reply(&target, body("closed")).await,
+        ] {
+            assert!(matches!(refused, Err(HubError::Invalid(reason)) if reason.contains("unskip")));
+        }
+        assert!(hub.take_reply(&subject).is_none());
+        delivery.ack().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_unit_answer_hook_publishes_the_reply() {
+        struct CustomAnswer;
+
+        #[async_trait]
+        impl Unit for CustomAnswer {
+            async fn request(&self, _: &Ctx, _: &Message) -> Reply {
+                Reply::value("request".into())
+            }
+
+            async fn answer(&self, ctx: &Ctx, msg: &Message, reply: Reply) -> Result<()> {
+                assert_eq!(reply, Reply::value("request".into()));
+                ctx.hub
+                    .answer(msg, Reply::value("answer".into()).body(&msg.env.id))
+                    .await
+            }
+        }
+
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let (place, subject) = inject_worker_request(&hub, &clock, "custom", until);
+        let mut running = Service::new("worker", "v1", Arc::new(hub.connect("worker")))
+            .boot(clock.now(), None)
+            .read_only(&["work"])
+            .start(CustomAnswer)
+            .await
+            .unwrap();
+        running.wait(|s| s.settled.contains(&place)).await;
+        let reply = hub.take_reply(&subject).unwrap();
+        assert_eq!(reply.body, Reply::value("answer".into()).body("custom"));
+    }
+
+    #[tokio::test]
+    async fn deferring_a_reply_returns_only_its_delivery_until_retry() {
+        #[derive(Default)]
+        struct DeferOnce(std::sync::atomic::AtomicBool);
+
+        #[async_trait]
+        impl Unit for DeferOnce {
+            async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
+                Reply::value(msg.env.id.clone().into())
+            }
+
+            async fn answer_or_later(
+                &self,
+                ctx: &Ctx,
+                msg: &Message,
+                reply: Reply,
+            ) -> Result<bool> {
+                use std::sync::atomic::Ordering;
+                if msg.env.id == "defer" && !self.0.swap(true, Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                self.answer(ctx, msg, reply).await.map(|()| true)
+            }
+        }
+
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::minutes(1);
+        let (deferred, first) = inject_worker_request(&hub, &clock, "defer", until);
+        let (fresh, second) = inject_worker_request(&hub, &clock, "fresh", until);
+        let retry = chrono::Duration::seconds(9);
+        let mut running = Service::new("worker", "v1", Arc::new(hub.connect("worker")))
+            .boot(clock.now(), None)
+            .read_only(&["work"])
+            .retry(retry)
+            .start(DeferOnce::default())
+            .await
+            .unwrap();
+        let status = running.wait(|s| s.settled.contains(&fresh)).await;
+        assert_eq!(status.deferred, ["defer"]);
+        assert_eq!(status.settled, [fresh]);
+        let nak = Ev::Nak(retry.to_std().unwrap());
+        assert_eq!(hub.events(&deferred), std::slice::from_ref(&nak));
+        assert!(hub.take_reply(&first).is_none());
+        assert_eq!(hub.take_reply(&second).unwrap().body["value"], "fresh");
+        clock.advance(retry);
+        let status = running.wait(|s| s.settled.contains(&deferred)).await;
+        assert_eq!(status.answered, ["fresh", "defer"]);
+        hub.until(|m| m.events(&deferred).contains(&Ev::Ack)).await;
+        assert_eq!(hub.events(&deferred), [nak, Ev::Ack]);
+        assert_eq!(hub.take_reply(&first).unwrap().body["value"], "defer");
+    }
+
+    #[tokio::test]
+    async fn a_late_read_only_request_can_override_the_late_refusal() {
+        struct Late;
+
+        #[async_trait]
+        impl Unit for Late {
+            async fn request(&self, _: &Ctx, _: &Message) -> Reply {
+                Reply::value("in time".into())
+            }
+
+            fn late_request(&self, msg: &Message) -> Option<Reply> {
+                (msg.env.id == "override-late").then(|| Reply::value("late hook".into()))
+            }
+        }
+
+        let (hub, clock) = MemoryHub::scripted();
+        let until = clock.now() + chrono::Duration::seconds(1);
+        let (_, custom) = inject_worker_request(&hub, &clock, "override-late", until);
+        let (_, default) = inject_worker_request(&hub, &clock, "default-late", until);
+        clock.set(until);
+        let (last, on_time) = inject_worker_request(
+            &hub,
+            &clock,
+            "on-time",
+            until + chrono::Duration::seconds(1),
+        );
+        let mut running = Service::new("worker", "v1", Arc::new(hub.connect("worker")))
+            .boot(clock.now(), None)
+            .read_only(&["work"])
+            .start(Late)
+            .await
+            .unwrap();
+        running.wait(|s| s.settled.contains(&last)).await;
+        assert_eq!(hub.take_reply(&custom).unwrap().body["value"], "late hook");
+        assert_eq!(hub.take_reply(&default).unwrap().body["reason"], LATE);
+        assert_eq!(hub.take_reply(&on_time).unwrap().body["value"], "in time");
+    }
 
     #[tokio::test]
     async fn only_an_open_fence_allows_deletion() {
@@ -2384,6 +2851,52 @@ mod tests {
 
     fn done(s: &Status) -> Vec<Place> {
         s.handled.iter().map(|h| h.0.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_stop_has_no_limit_until_the_signal_then_takes_the_current_stop_for() {
+        let bench = Bench::new();
+        let slow = Slow::default();
+        let running = bench.start(&slow).await;
+        let first = bench.publish().await;
+        slow.began.notified().await;
+        let (signal, asked) = oneshot::channel();
+        let mut stop = std::pin::pin!(running.stop_in_time_on(async { asked.await.unwrap() }));
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::hours(2));
+        assert!(futures::poll!(&mut stop).is_pending());
+        std::fs::write(
+            bench.dir.path().join("host.toml"),
+            "[kit]\nstop_for = \"2s\"\n",
+        )
+        .unwrap();
+        signal.send(()).unwrap();
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::seconds(1));
+        assert!(futures::poll!(&mut stop).is_pending());
+        bench.clock.advance(chrono::Duration::seconds(1));
+        stop.await.unwrap();
+        assert!(!bench.hub.settled("worker", "worker", &first).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_stop_waits_for_the_readers_without_timing_them() {
+        let bench = Bench::new();
+        let mut running = bench.start(&Slow::default()).await;
+        let (release, drain) = oneshot::channel();
+        let work = running.task;
+        running.task = tokio::spawn(async move {
+            let ended = work.await.unwrap();
+            drain.await.unwrap();
+            ended
+        });
+        running.stop.take().unwrap().send(()).unwrap();
+        running.cut.as_mut().unwrap().closed().await;
+        let mut stop =
+            std::pin::pin!(running.stop_in_time_on(async { panic!("work already ended") }));
+        assert!(futures::poll!(&mut stop).is_pending());
+        release.send(()).unwrap();
+        stop.await.unwrap();
     }
 
     /// A service asked to stop in the middle of a message, by what stands for SIGTERM or by

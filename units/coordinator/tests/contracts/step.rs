@@ -526,17 +526,19 @@ async fn a_bind_with_no_answer_is_finished_when_the_bridge_states_it() {
 
 /// The bridge of host-b makes the open bind void, which is the request after
 /// `n` others.
-async fn makes_void(p: &Player, open: &Value, n: usize) {
+pub(super) async fn makes_void(p: &Player, open: &Value, n: usize) {
     let bridge = p.connect("bridge.host-b");
     p.hub.until(|_| sent(p, "req.bridge.bind").len() > n).await;
     let void = sent(p, "req.bridge.bind")[n].clone();
     assert_eq!(void.body["void"], true);
     assert_eq!(void.body["host"], "host-b");
     assert_eq!(void.body["number"], open["number"]);
-    let doc = json!({"seat":open["worker"],"repo":"hgl-ai","issue":66,"bindings":[],
-        "voided":[open["number"]]});
-    let key = "doc.bridge.seat.worker.impl.hgl-ai.66";
-    bridge.doc_create(key, doc).await.unwrap();
+    let worker = &open["worker"];
+    let seat: hgl_ai_kit::Seat = serde_json::from_value(worker.clone()).unwrap();
+    let doc = json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],
+        "bindings":[],"voided":[open["number"]]});
+    let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
+    bridge.doc_create(&key, doc).await.unwrap();
     let done = Reply::done().body(&void.env.id);
     bridge.answer(&void, done).await.unwrap();
 }
@@ -583,29 +585,37 @@ async fn a_refusal_names_the_bind_that_was_made_void_before_it() {
     }
 }
 
+/// Host B makes A's open bind void and answers the replacement request.
+async fn takeover(p: &Player, ctx: &Ctx, reply: Reply) -> (Message, WayOutcome) {
+    let open = sent(p, "req.bridge.bind").pop().unwrap().body;
+    assert_eq!(open["host"], "host-a");
+    let n = sent(p, "req.bridge.bind").len();
+    let value = json!({"step":"assign","account":"codex-b","over":true});
+    let ask = request("ov-2", 66, value);
+    let bridge = p.connect("bridge.host-b");
+    let (outcome, ()) = tokio::join!(take(ctx, &ask), async {
+        makes_void(p, &open, n).await;
+        p.hub
+            .until(|_| sent(p, "req.bridge.bind").len() > n + 1)
+            .await;
+        let bind = sent(p, "req.bridge.bind")[n + 1].clone();
+        assert_eq!(bind.body["host"], "host-b");
+        assert_eq!(bind.body["number"], 2);
+        assert_eq!(bind.body["over"], true);
+        bridge
+            .answer(&bind, reply.body(&bind.env.id))
+            .await
+            .unwrap();
+    });
+    (ask, outcome)
+}
+
 /// The host of an open bind is gone for good. The bridge of another makes its
 /// number void, and the worker is bound there (#4308).
 #[tokio::test]
 async fn a_bind_with_no_answer_is_made_void_by_the_host_that_takes_over() {
     let (mut p, unit, ctx) = unanswered().await;
-    let open = sent(&p, "req.bridge.bind").pop().unwrap().body;
-    assert_eq!(open["host"], "host-a");
-    let n = sent(&p, "req.bridge.bind").len();
-    let value = json!({"step":"assign","account":"codex-b","over":true});
-    let ask = request("ov-2", 66, value);
-    let bridge = p.connect("bridge.host-b");
-    let (outcome, ()) = tokio::join!(take(&ctx, &ask), async {
-        makes_void(&p, &open, n).await;
-        p.hub
-            .until(|_| sent(&p, "req.bridge.bind").len() > n + 1)
-            .await;
-        let bind = sent(&p, "req.bridge.bind")[n + 1].clone();
-        assert_eq!(bind.body["host"], "host-b");
-        assert_eq!(bind.body["number"], 2);
-        assert_eq!(bind.body["over"], true);
-        let done = Reply::done().body(&bind.env.id);
-        bridge.answer(&bind, done).await.unwrap();
-    });
+    let (_, outcome) = takeover(&p, &ctx, Reply::done()).await;
     let aside = set_aside(outcome).join("\n");
     assert!(aside.contains("its number is void"), "{aside}");
     assert_eq!(assigned(&p), [2385, 66]);
@@ -618,11 +628,63 @@ async fn a_bind_with_no_answer_is_made_void_by_the_host_that_takes_over() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
-const RETRY: chrono::Duration = chrono::Duration::seconds(300);
+#[tokio::test]
+async fn a_refused_takeover_still_names_the_void_after_reopening() {
+    let (p, unit, ctx) = unanswered().await;
+    let (ask, outcome) = takeover(&p, &ctx, Reply::refused("tree in use")).await;
+    let why = refusal(outcome);
+    assert_eq!(
+        why,
+        "tree in use; already set aside: the open bind 1 on host-a, \
+        whose bridge does not answer: its number is void"
+    );
+    let before = bind_requests(&p).len();
+    let ready = p.answer_requests(&unit).await;
+    // The kit has not recorded ov-2 yet. Close and reopen the issue
+    // before it gives the same request to a new process.
+    let m = Message::decode(
+        &serde_json::to_vec(&*LABELLED).unwrap(),
+        Place::new("EVT", 1),
+    )
+    .unwrap();
+    let mut closed = end(&m, 20, false);
+    closed.body["number"] = json!(66);
+    let mut opened = end(&m, 21, false);
+    opened.body = json!({"kind":"issue-opened","number":66});
+    for event in [&closed, &opened] {
+        assert_eq!(dispatch().handle(&ctx, event).await, Handled::Done);
+    }
+    let pool = ctx
+        .hub
+        .doc_get("doc.coordinator.pool")
+        .await
+        .unwrap()
+        .unwrap();
+    // Offering the room to task 77 can move 66 out of the pool.
+    let saved = if pool.value["row"]["task"]["issue"] == 66 {
+        pool
+    } else {
+        ctx.hub
+            .doc_get("doc.coordinator.task.hgl-ai.66")
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let row = &saved.value["row"];
+    assert_eq!(row["task"]["issue"], 66);
+    assert_eq!(row["closing"]["started"], opened.place.seq);
+    assert!(row.get("voided").is_none());
+    assert_eq!(refusal(take(&ctx, &ask).await), why);
+    assert_eq!(bind_requests(&p).len(), before);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(ready.findings().is_empty());
+}
+
+pub(super) const RETRY: chrono::Duration = chrono::Duration::seconds(300);
 
 /// The wakes of open steps, once the coordinator's watch has published this
 /// many.
-async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
+pub(super) async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
     let again = || {
         let mut found = sent(p, "evt.coordinator.decision");
         found.retain(|m| m.body["rule"] == "step-again");
@@ -630,6 +692,7 @@ async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
     };
     let watch = tokio::spawn(hgl_ai_coordinator::watch(
         ctx.hub.clone(),
+        Default::default(),
         Default::default(),
     ));
     p.hub.until(|_| again().len() >= n).await;
@@ -714,6 +777,8 @@ async fn late_refusal(cut: bool) {
     assert_eq!(dispatch().handle(&ctx, &again).await, Handled::Done);
     let mut told = sent(&p, "evt.coordinator.decision");
     told.retain(|m| m.body["reason"] == "bind refused: tree in use");
+    assert_eq!(told[0].body["rule"], "queue-assign");
+    assert_eq!(told[1].body["rule"], "queue-bind-refused");
     let told: Vec<_> = told.iter().map(|m| m.env.about.as_ref()).collect();
     let told: Vec<_> = told.iter().map(|a| a.unwrap().issue.unwrap()).collect();
     // The step's own task, then the first of those that wait.

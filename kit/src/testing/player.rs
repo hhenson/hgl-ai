@@ -82,20 +82,10 @@ impl Contracts {
     /// Every `<id>.schema.json` under `roots`. An id is in one place only.
     pub fn open(roots: &[PathBuf]) -> Result<Self, String> {
         let mut found = Vec::new();
-        let mut dirs = roots.to_vec();
-        while let Some(dir) = dirs.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            for entry in entries {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if let Some(id) = name.strip_suffix(".schema.json") {
-                    found.push((id.to_owned(), path));
-                }
+        for path in files_under(roots)? {
+            let name = path.file_name().and_then(|n| n.to_str());
+            if let Some(id) = name.and_then(|n| n.strip_suffix(".schema.json")) {
+                found.push((id.to_owned(), path));
             }
         }
         Self::of(found, roots, Schemas::new(roots))
@@ -141,19 +131,8 @@ impl Contracts {
     ///
     /// [`Layout::built`]: crate::testing::layout::Layout::built
     pub fn hub_tomls(&self) -> Result<Vec<PathBuf>, String> {
-        let mut found = Vec::new();
-        let mut dirs = self.roots.clone();
-        while let Some(dir) = dirs.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            for entry in entries {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.file_name().is_some_and(|n| n == "hub.toml") {
-                    found.push(path);
-                }
-            }
-        }
+        let mut found = files_under(&self.roots)?;
+        found.retain(|path| path.file_name().is_some_and(|n| n == "hub.toml"));
         found.sort();
         Ok(found)
     }
@@ -268,6 +247,27 @@ impl Contracts {
     pub fn doc_contract(&self, name: &str) -> Option<String> {
         longest_stem(self.ids(), name)
     }
+}
+
+/// Every file under `roots`. A link counts as what it leads to.
+fn files_under(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    let mut dirs = roots.to_vec();
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            // The directory says what an entry is. Only a link needs a look of its own.
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
+                dirs.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The kind that a contract's messages carry.
@@ -503,6 +503,8 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
         reads.extend(match stem {
             "up" => Some("evt.*.up".to_owned()),
             _ if id == ALIVE => Some("doc.*.alive.>".to_owned()),
+            // Per-tick work records belong to the unit that ran the job.
+            _ if id == "work-pass.v1" => Some("doc.*.pass.>".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
             // The envelope alone: notes, whose bodies it leaves to another.
             _ if id == ENVELOPE => Some("note.>".to_owned()),
@@ -646,7 +648,7 @@ pub struct Player {
     /// The documents and the replies that the unit's dependencies are given.
     pub fixtures: Fixtures,
     given: u64,
-    /// The seat that a fixture named in `seat`, which the unit serves: [`Player::serves`].
+    /// The key of the seat that a fixture named in `seat`.
     served: Option<String>,
 }
 
@@ -678,10 +680,14 @@ impl Player {
     /// given to the inbox that reads them by a wildcard too, and the unit's own ending of
     /// one is a finding there.
     pub fn serves_the_seat_named(&mut self) {
-        self.served = (self.seat != PLAYED_SEAT).then(|| self.seat.clone());
+        self.served = if self.seat == PLAYED_SEAT {
+            None
+        } else {
+            seat_of(&self.seat).and_then(|seat| seat.key()).ok()
+        };
     }
 
-    /// The seat that a fixture named, which the unit serves.
+    /// The canonical key of the seat that a fixture named, which the unit serves.
     pub fn served(&self) -> Option<&str> {
         self.served.as_deref()
     }
@@ -775,7 +781,8 @@ impl Player {
     }
 
     /// Give one example of the contract `id` on that contract's subject, whatever its
-    /// kind says. An `ok` one gets a fresh id; a request, an `until` ahead of the clock
+    /// kind says. An `ok` one gets a fresh id, also as its `about.ask` where that was its own
+    /// id; a request, an `until` ahead of the clock
     /// and a reply to the player; a note, the seat; and the envelope gains a field that
     /// the reader does not know, as does the body where its schema allows it. A `bad`
     /// one keeps all it has, so the field under test stays as it is: it gains only a
@@ -799,7 +806,13 @@ impl Player {
         };
         let request = subject.starts_with("req.");
         if good {
-            env.insert("id".into(), fresh.clone().into());
+            let id = env.insert("id".into(), fresh.clone().into());
+            // An event that opens an ask names itself there: no other reference is one to it.
+            if let Some(ask) = env.get_mut("about").and_then(|about| about.get_mut("ask"))
+                && Some(&*ask) == id.as_ref()
+            {
+                *ask = fresh.clone().into();
+            }
             env.insert(UNKNOWN.into(), json!({ "later": true }));
             if subject.starts_with("note.") {
                 address(&self.seat, env)?;
@@ -1324,6 +1337,43 @@ mod tests {
         assert!(own.examples("envelope.v1").is_err());
     }
 
+    /// An event that opens an ask names itself in `about.ask`, and still does under a fresh
+    /// id, at each play. Any other reference stays, one that is absent too, and so does all
+    /// of a bad example.
+    #[test]
+    fn a_fresh_id_keeps_a_self_reference() {
+        const ID: &str = "evt.roles.asked.v1";
+        let mut player = Player::new(&[crate::testing::data::contracts()]).unwrap();
+        let (ok, _) = player.contracts.examples(ID).unwrap();
+        let mut own = ok[0].value.clone();
+        let id = own["env"]["id"].clone();
+        own["env"]["about"]["ask"] = id.clone();
+        own["env"]["about"]["repo"] = id.clone();
+        let mut other = own.clone();
+        other["env"]["about"]["ask"] = json!("another-ask");
+        let mut none = own.clone();
+        let about = none["env"]["about"].as_object_mut().unwrap();
+        about.remove("ask");
+        let mut given = |example: &Value, good: bool| {
+            let place = player.give_example(ID, example, good).unwrap().place;
+            let stored = player.hub.stored();
+            let sent = stored.iter().find(|s| s.place == place).unwrap();
+            let sent: Value = serde_json::from_slice(&sent.bytes).unwrap();
+            assert_eq!(sent["env"]["about"]["repo"], id, "the same text elsewhere");
+            (
+                sent["env"]["id"].clone(),
+                sent["env"]["about"].get("ask").cloned(),
+            )
+        };
+        let (first, second) = (given(&own, true), given(&own, true));
+        assert_eq!(first.1.as_ref(), Some(&first.0));
+        assert_eq!(second.1.as_ref(), Some(&second.0));
+        assert!(first.0 != second.0 && first.0 != id && second.0 != id);
+        assert_eq!(given(&other, true).1, Some(json!("another-ask")));
+        assert_eq!(given(&none, true).1, None);
+        assert_eq!(given(&own, false), (id.clone(), Some(id.clone())));
+    }
+
     #[test]
     fn a_documents_contract_is_found_for_the_kits_own() {
         let unit: UnitToml = toml::from_str(
@@ -1434,6 +1484,42 @@ mod tests {
         bad_id["env"]["id"] = json!("not an id");
         let given = player.give_example("override.marker.v1", &bad_id, false);
         assert_eq!(given.unwrap().id.as_deref(), Some("not an id"));
+    }
+
+    #[tokio::test]
+    async fn work_pass_reads_are_scoped_to_pass_documents_and_version_one() {
+        let player = Player::new(&crate::testing::data::sample_contracts()).unwrap();
+        let unit = UnitToml {
+            name: "reader".into(),
+            consumes: vec!["work-pass.v1".into()],
+            ..UnitToml::default()
+        };
+        assert_eq!(reads_of(&unit), ["doc.*.pass.>"]);
+        player.limit_reads(&unit);
+        let reader = player.connect("reader");
+        for producer in ["reports", "integration"] {
+            let key = format!("doc.{producer}.pass.daily.my_2erepo.tick-1");
+            let value = json!({"repo":"my.repo","tick":"tick-1","started_at":"20261226T060000Z"});
+            player
+                .connect(producer)
+                .doc_create(&key, value.clone())
+                .await
+                .unwrap();
+            assert_eq!(reader.doc_get(&key).await.unwrap().unwrap().value, value);
+            assert!(
+                reader
+                    .doc_get(&format!("doc.{producer}.private.tick-1"))
+                    .await
+                    .is_err()
+            );
+        }
+        for id in ["work-pass.v2", "other-pass.v1"] {
+            let other = UnitToml {
+                consumes: vec![id.into()],
+                ..UnitToml::default()
+            };
+            assert!(reads_of(&other).is_empty());
+        }
     }
 
     /// What a `unit.toml` consumes is what its unit may read: events by subject, documents

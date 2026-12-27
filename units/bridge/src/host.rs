@@ -39,7 +39,9 @@ struct Here;
 impl Look for Here {
     async fn list(&self) -> Result<Said, Fault> {
         let (front, group) = TREE;
-        Program(front.into(), vec![group.into()]).ask(&LIST).await
+        Program::new(front.into(), vec![group.into()])
+            .ask(&LIST)
+            .await
     }
 
     async fn free(&self, work: &Path) -> Option<u64> {
@@ -104,8 +106,15 @@ impl Drop for Room {
 }
 
 impl Room {
-    pub fn start(bus: &Bus, host: &str, file: Option<PathBuf>, tuning: &tuning::Shown) -> Self {
-        Self::of(bus, host, file, tuning, Arc::new(Here))
+    /// `first` is given the trees of the first listing.
+    pub fn start(
+        bus: &Bus,
+        host: &str,
+        file: Option<PathBuf>,
+        tuning: &tuning::Shown,
+        first: oneshot::Sender<Vec<Value>>,
+    ) -> Self {
+        Self::of(bus, host, file, tuning, Arc::new(Here), first)
     }
 
     fn of(
@@ -114,6 +123,7 @@ impl Room {
         file: Option<PathBuf>,
         tuning: &tuning::Shown,
         look: Arc<dyn Look>,
+        first: oneshot::Sender<Vec<Value>>,
     ) -> Self {
         let shown = Shown::default();
         let reporter = Reporter {
@@ -122,6 +132,7 @@ impl Room {
             file,
             look,
             shown: shown.clone(),
+            first: Mutex::new(Some(first)),
         };
         let task = tokio::spawn(reporter.run(tuning.follow()));
         Self { task, shown }
@@ -145,6 +156,8 @@ struct Reporter {
     file: Option<PathBuf>,
     look: Arc<dyn Look>,
     shown: Shown,
+    /// Given the trees of the first good listing.
+    first: Mutex<Option<oneshot::Sender<Vec<Value>>>>,
 }
 
 impl Reporter {
@@ -236,6 +249,10 @@ impl Reporter {
             return Err("tree list is of another host".into());
         }
         let trees: Vec<Value> = rows.iter().map(|row| picked(row, &ROW)).collect();
+        // Before the volume is asked, which may not answer.
+        if let Some(first) = self.first.lock().unwrap().take() {
+            let _ = first.send(trees.clone());
+        }
         let free = self.look.free(&work).await;
         Ok(
             json!({"host":self.host,"work_root_free_gb":free.unwrap_or(0) / 1_000_000_000,
@@ -257,4 +274,4 @@ impl Reporter {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

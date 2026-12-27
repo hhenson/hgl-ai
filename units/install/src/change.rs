@@ -17,6 +17,8 @@ pub struct Change {
     pub lost: Vec<String>,
     /// Each setting that a running server does not take.
     pub settings: Vec<String>,
+    /// Any setting outside the accounts differs, including one a running server takes by reload.
+    pub any_setting: bool,
     /// Among `lost` is a key or a whole account.
     pub ends: bool,
 }
@@ -112,14 +114,20 @@ const LIMITS: [&str; 2] = ["jetstream.max_memory_store", "jetstream.max_file_sto
 const CONSUMERS: &str = "jetstream.limits";
 
 fn only_consumers(limits: Option<&Value>) -> bool {
-    limits.is_none_or(|l| without(l, &["default_max_consumers"]).is_empty())
+    limits.is_none_or(|l| {
+        matches!(l, Value::Map(_)) && without(l, &["default_max_consumers"]).is_empty()
+    })
 }
 
-fn compare_settings(old: &Value, new: &Value) -> Vec<String> {
+fn compare_settings(old: &Value, new: &Value) -> (Vec<String>, bool) {
     let (old, new) = (settings(old), settings(new));
     let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
-    let changed = keys.into_iter().filter(|k| old.get(*k) != new.get(*k));
-    let named = changed.filter_map(|key| {
+    let changed: Vec<_> = keys
+        .into_iter()
+        .filter(|k| old.get(*k) != new.get(*k))
+        .collect();
+    let any = !changed.is_empty();
+    let named = changed.into_iter().filter_map(|key| {
         if key == CONSUMERS && only_consumers(old.get(key)) && only_consumers(new.get(key)) {
             return None;
         }
@@ -130,7 +138,7 @@ fn compare_settings(old: &Value, new: &Value) -> Vec<String> {
             _ => Some(format!("{key} changes")),
         }
     });
-    named.collect()
+    (named.collect(), any)
 }
 
 /// One export for one account that it is for.
@@ -197,7 +205,7 @@ pub fn ending(old: &str, new: &str, ended: &[String]) -> Result<Change> {
         Ok(conf)
     };
     let (old, new) = (read(old)?, read(new)?);
-    let mut settings = compare_settings(&old, &new);
+    let (mut settings, any_setting) = compare_settings(&old, &new);
     let (mut whole, mut lost) = (vec![], Lost::default());
     let accounts = |conf: &Value| conf.get("accounts").cloned().context("missing accounts");
     let (old, new) = (accounts(&old)?, accounts(&new)?);
@@ -288,6 +296,7 @@ pub fn ending(old: &str, new: &str, ended: &[String]) -> Result<Change> {
     whole.extend(named.map(|(subject, whose)| format!("{subject} ({})", list(whose))));
     Ok(Change {
         lost: whole,
+        any_setting: any_setting || !settings.is_empty(),
         settings,
         ends,
     })
@@ -350,6 +359,7 @@ mod tests {
 
         let change = between(&full, &less).unwrap();
         assert_eq!(change.settings, Vec::<String>::new());
+        assert!(!change.any_setting);
         let lost = format!("req.*.health ({})", senders.join(", "));
         assert!(change.lost.contains(&lost), "{:?}", change.lost);
         let health = change.lost.iter().filter(|l| l.contains(".health"));
@@ -407,15 +417,20 @@ mod tests {
             change(&mut p);
             between(&old, &render(&keys, &layout, &p)).unwrap()
         };
-        assert!(with(&|p| p.file_mib += 1).only_adds());
-        assert!(with(&|p| p.memory_mib += 1).only_adds());
-        assert!(with(&|p| p.stream_consumers += 1).only_adds());
-        assert!(with(&|p| p.stream_consumers -= 1).only_adds());
+        for change in [
+            with(&|p| p.file_mib += 1),
+            with(&|p| p.memory_mib += 1),
+            with(&|p| p.stream_consumers += 1),
+            with(&|p| p.stream_consumers -= 1),
+        ] {
+            assert!(change.only_adds() && change.any_setting);
+        }
         // A hub of before hgl-ai#5403 states no such limit.
         let line = "  limits { default_max_consumers: 10000 }\n";
         let earlier = old.replacen(line, "", 1);
         assert_ne!(earlier, old);
-        assert!(between(&earlier, &old).unwrap().only_adds());
+        let upgrade = between(&earlier, &old).unwrap();
+        assert!(upgrade.only_adds() && upgrade.any_setting);
         let named = |change: Change, what: &[&str]| {
             assert_eq!(change.lost, Vec::<String>::new());
             assert_eq!(change.settings, what);
@@ -438,6 +453,12 @@ mod tests {
             between(&other, &old).unwrap(),
             &["jetstream.limits changes"],
         );
+        for bad in ["limits: \"x\"", "limits: []"] {
+            let non_map = old.replacen("limits { default_max_consumers: 10000 }", bad, 1);
+            assert_ne!(non_map, old);
+            let change = between(&non_map, &old).unwrap();
+            named(change, &["jetstream.limits changes"]);
+        }
     }
 
     #[test]

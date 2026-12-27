@@ -3,13 +3,15 @@ job = "Moves main, one change at a time, by the landing rules."
 platforms = ["linux-x86_64", "linux-arm64"]
 commands = ["land"]
 provides = [
+  "doc.lander.cancel.v1",
   "req.lander.land.v1", "doc.lander.queue.v1", "evt.lander.status.v1",
   "evt.lander.landed.v1", "evt.lander.refused.v1", "override.lander.v1",
   "override.lander.v2", "override.lander.v3",
   "cmd.lander.pending.v1", "file.lander.landing.v1", "landing-attempt.v1",
-  "receiver-question.v1"
+  "landing-attempt.v2", "receiver-question.v1"
 ]
 consumes = [
+  "req.builder.cancel.v1", "req.tester.cancel.v1",
   "doc.rules.v2", "evt.roles.ready.v1", "evt.roles.receipt.v2", "evt.roles.signoff.v2",
   "evt.roles.done.v2", "evt.roles.blocked.v1", "evt.coordinator.decision.v2",
   "cmd.checks.change.v1",

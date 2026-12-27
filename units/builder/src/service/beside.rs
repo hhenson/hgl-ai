@@ -113,7 +113,13 @@ impl Worker {
                 .unwrap()
                 .insert(held.build.clone());
             let row = h.doc_get(&key(&held.build)).await?;
-            let place = self.slots.beside(row.map(|d| queue::tree(&d.value)));
+            let place = self.slots.beside_build(
+                row.as_ref().map(|d| queue::tree(&d.value)),
+                &held.build,
+                row.as_ref()
+                    .and_then(|d| queue::test_repo(&d.value))
+                    .map(str::to_owned),
+            );
             beside.builds.push((held, place));
         }
         Ok(beside)
@@ -211,7 +217,11 @@ impl Worker {
         let mut later = Later::default();
         self.reconcile_run(h, d, &mut later).await?;
         self.submit_later(h, later).await?;
+        // The faults of main that it met are this builder's to tell.
+        self.faults.notify_one();
         if !queued {
+            // An `end` may have come too late for it, or its builder was killed first.
+            self.forget_end(h.as_ref(), id).await?;
             self.free_kept(h.as_ref(), Some(&place)).await;
             // Its builder may have been killed before it did.
             self.artifact_ended(h.as_ref(), id).await?;

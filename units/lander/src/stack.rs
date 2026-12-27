@@ -215,6 +215,8 @@ mod tests {
         // It reads `rules`.
         assert_eq!(under(3, &ahead, "install"), [1, 4]);
         assert!(under(3, &ahead, "cap").is_empty());
+        // Its gate reads the whole tree.
+        assert_eq!(under(3, &ahead, "checks"), [1, 2, 3, 4, 5]);
         // It reads `builder`, which does not read it.
         let builder = [("builder", "units/builder/tests.toml")];
         assert_eq!(under(3, &builder, "tester"), [1]);
@@ -228,6 +230,7 @@ mod tests {
         assert_eq!(under(3, &root, "cap"), [1, 2]);
         let checks = [("tree", "units/tree/a"), ("checks", "units/checks/a")];
         assert!(under(3, &checks, "tree").is_empty());
+        assert!(under(3, &checks, "checks").is_empty());
         assert!(under(0, &ahead, "tree").is_empty());
     }
 
@@ -297,6 +300,7 @@ mod tests {
             platform: "linux-x86_64".into(),
             main: "a".repeat(40),
             on: on.iter().map(|s| s.to_string()).collect(),
+            pending: false,
         }
     }
 
@@ -317,7 +321,10 @@ mod tests {
         let read = [("a", "rules"), ("b", "cap"), ("c", "install")];
         // `a` reads `b`, which does not read it.
         let reads = [("a", "install"), ("b", "rules"), ("c", "cap")];
-        let cases: [Case; 12] = [
+        // `b` reads the whole tree.
+        let whole = [("a", "tree"), ("b", "checks"), ("c", "cap")];
+        let cases: [Case; 13] = [
+            (&whole, &[gate("b", &[])], &["b"], [1, 0, 2]),
             (&reads, &[gate("b", &[])], &["b"], [0, 1, 2]),
             // The same once `a` has its gate too.
             (

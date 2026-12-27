@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.state.day.<YYYY-MM-DD>: one line for each release, landing, deploy and changed rule of a day (hgl-ai#3948; design/v3/9-chat.md, \"What a thread records\"), so that a person finds a thread by what else happened then. The day is in UTC, by the hub's time; each line has its time, so a page can group by another zone. New: v2 has no such record. The hub keeps the events for 14 days, so a rebuild leaves an older day as it is. Reader check: at most 2,000 lines, and 512 KiB in all.",
+  "description": "doc.state.day.<YYYY-MM-DD>: one line for each release, landing, deploy and changed rule of a day (hgl-ai#3948; design/v3/9-chat.md, \"What a thread records\"), so that a person finds a thread by what else happened then. The day is in UTC, by the hub's time; each line has its time, so a page can group by another zone. New: v2 has no such record. On rebuild, leave a day unchanged if its UTC start predates the event retention window (`event_keep_days`, default 14 days). This window must never exceed the history the hub retains. State limits each document by `day_lines` (default 2,000 lines) and `day_bytes` (default 524288 bytes, 512 KiB), within the day writer's 1 MiB budget. Readers accept documents beyond the writer defaults.",
   "type": "object",
   "required": [
     "day",
@@ -34,7 +34,7 @@
       }
     },
     "lines": {
-      "description": "The lines, in the order of their events.",
+      "description": "The lines, in the order of their events. Besides `at`, `kind` and `text`, use only the fields of the event (reader check). A release gives `repo` and `version` when known. An override can omit the version and tag. A landing names `repo` and `pr`, optionally `issue`. A deploy names `unit` and `version`, optionally `hosts`. A rule names `revision`, optionally `key` and `thread`. An `issue` or `pr` always requires `repo`. Each host must match `^[a-z0-9][a-z0-9-]{0,31}$`. Each `version`, `key` and `thread` is one nonblank line.",
       "type": "array",
       "items": {
         "type": "object",

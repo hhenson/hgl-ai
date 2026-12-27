@@ -83,7 +83,7 @@ fn a_wrong_host_file_is_told_except_in_a_turn() {
     assert_eq!(read("", false).unwrap(), (30, 300));
     let own = "[forge]\nurl = \"x\"\n[forge.http]\ntimeout_s = 10\n[forge.override]\n\
                answer_wait_s = 60\n[forge.find]\nanswer_wait_s = 7\n[forge.write]\n\
-               limit_s = 8\nsettle_s = 15\n";
+               limit_s = 8\nsettle_s = 15\n[forge.comparison]\nmax_boundary = 80\n";
     for turn in [false, true] {
         assert_eq!(read(own, turn).unwrap(), (7, 8));
     }
@@ -397,4 +397,465 @@ fn an_answer_is_printed_without_what_steers_a_terminal() {
         printed(&none),
         "nothing found\nThe copy of the issues is still being filled, so some can be missing.\n"
     );
+}
+
+#[test]
+fn count_and_sort_parse_without_changing_the_request() {
+    let found = asked(&["find", "passkey", "--count"]).unwrap();
+    assert_eq!((found.kind, found.v, found.view), (FIND, 2, View::Count));
+    assert_eq!(found.body, json!({"words": "passkey"}));
+
+    let expected = json!({"repos": ["demo"], "state": "open"});
+    let check = |extra: &[&str], view: View| {
+        let parsed = asked(&[&["list", "--repo", "demo"], extra].concat()).unwrap();
+        assert_eq!((parsed.kind, parsed.v, parsed.view), (FIND, 2, view));
+        assert_eq!(parsed.body, expected, "{extra:?}");
+    };
+    let sorted = View::Sorted;
+    let num = Some(Sort::Number);
+    let upd = Some(Sort::Updated);
+    check(&[], View::Default);
+    check(&["--count"], View::Count);
+    check(&["--sort", "number"], sorted(num, false));
+    check(&["--sort", "updated"], sorted(upd, false));
+    check(&["--sort", "number", "--reverse"], sorted(num, true));
+    check(&["--sort", "updated", "--reverse"], sorted(upd, true));
+    check(&["--reverse"], sorted(None, true));
+
+    assert!(TEXT.contains("--count"));
+    assert!(TEXT.contains("--sort number|updated"));
+    assert!(TEXT.contains("--reverse"));
+}
+
+#[test]
+fn count_and_sort_reject_invalid_arguments_as_usage() {
+    for args in [
+        &["--count"][..],
+        &["x", "--count", "--count"],
+        &["x", "--sort", "number"],
+        &["x", "--reverse"],
+    ] {
+        assert!(body(args).unwrap_err().is::<Usage>(), "{args:?}");
+    }
+    let list = |extra: &[&str]| asked(&[&["list", "--repo", "demo"], extra].concat());
+    for extra in [
+        &["--sort"][..],
+        &["--sort", ""],
+        &["--sort", "created"],
+        &["--sort", "NUMBER"],
+        &["--sort", "number", "--sort", "updated"],
+        &["--reverse", "--reverse"],
+        &["--count", "--count"],
+        &["--count", "--sort", "number"],
+        &["--count", "--sort", "updated"],
+        &["--count", "--reverse"],
+        &["--count", "--sort", "updated", "--reverse"],
+    ] {
+        assert!(list(extra).err().unwrap().is::<Usage>(), "{extra:?}");
+    }
+    for args in [
+        &["list", "--sort", "number"][..],
+        &["show", "demo#1", "--count"],
+        &["show", "demo#1", "--sort", "number"],
+    ] {
+        assert!(asked(args).err().unwrap().is::<Usage>(), "{args:?}");
+    }
+}
+
+#[test]
+fn count_renders_text_and_json() {
+    let row = json!({"repo":"demo","issue":1,"title":"A","state":"open","labels":[],
+        "created_at":"20261220T090000Z","updated_at":"20261223T160500Z"});
+    let exact = json!({"issues":[row.clone(), row.clone()],"as_of":"20261223T165900Z"});
+    let done = rendered(exact, View::Count);
+    assert_eq!(
+        done.value,
+        json!({"count": 2, "more": false, "as_of": "20261223T165900Z"})
+    );
+    assert_eq!(done.text, "2\nAs of 2026-12-23 16:59 UTC\n");
+
+    let paged = json!({"issues":[row.clone(), row],"next":"n-\u{1b}[2J1",
+        "as_of":"20261223T165900Z","withheld":["other"]});
+    let done = rendered(paged, View::Count);
+    assert_eq!(
+        done.value,
+        json!({"count": 2, "more": true, "after": "n-\u{1b}[2J1",
+            "as_of": "20261223T165900Z", "withheld": ["other"]})
+    );
+    assert_eq!(
+        done.text,
+        "2+\nThere is more: the same with --after n- [2J1\nAs of 2026-12-23 16:59 UTC\n\
+         Not searched, since they are private or not known to be public: other\n"
+    );
+
+    let filling = json!({"issues":[],"as_of":"19700101T000000Z","filling":true});
+    let done = rendered(filling, View::Count);
+    assert_eq!(
+        done.value,
+        json!({"count": 0, "more": false, "as_of": "19700101T000000Z", "filling": true})
+    );
+    assert_eq!(
+        done.text,
+        "0\nThe copy of the issues is still being filled, so some can be missing.\n"
+    );
+}
+
+#[test]
+fn sort_orders_returned_list_items_deterministically() {
+    let row = |repo: &str, issue: u64, updated: &str| {
+        json!({"repo": repo, "issue": issue, "title": format!("T{issue}"), "state": "open",
+            "labels": [], "created_at": "20261220T090000Z", "updated_at": updated})
+    };
+    let value = json!({
+        "issues": [
+            row("beta", 10, "20261221T100000Z"),
+            row("alpha", 2, "20261223T100000Z"),
+            row("beta", 2, "20261223T100000Z"),
+            row("alpha", 5, "20261223T100000Z"),
+            row("alpha", 1, "20261222T100000Z"),
+        ],
+        "as_of": "20261223T165900Z",
+    });
+    let ids = |done: &Done| -> Vec<String> {
+        let rows = done.value["issues"].as_array().unwrap();
+        let id = |r: &Value| format!("{}#{}", r["repo"].as_str().unwrap(), r["issue"]);
+        rows.iter().map(id).collect()
+    };
+    let check = |view: View, expected: &[&str]| {
+        let done = rendered(value.clone(), view);
+        assert_eq!(ids(&done), expected, "{view:?}");
+        let lines: Vec<_> = done.text.lines().take(expected.len()).collect();
+        for (line, id) in lines.iter().zip(expected) {
+            assert!(line.contains(&format!("  {id}  ")), "{view:?}: {line}");
+        }
+    };
+
+    let by_default = ["beta#10", "alpha#2", "beta#2", "alpha#5", "alpha#1"];
+    let reversed = ["alpha#1", "alpha#5", "beta#2", "alpha#2", "beta#10"];
+    let by_num = ["alpha#1", "alpha#2", "beta#2", "alpha#5", "beta#10"];
+    let by_num_rev = ["beta#10", "alpha#5", "beta#2", "alpha#2", "alpha#1"];
+    let by_upd = ["alpha#5", "alpha#2", "beta#2", "alpha#1", "beta#10"];
+    let by_upd_rev = ["beta#10", "alpha#1", "beta#2", "alpha#2", "alpha#5"];
+    check(View::Default, &by_default);
+    check(View::Sorted(None, true), &reversed);
+    check(View::Sorted(Some(Sort::Number), false), &by_num);
+    check(View::Sorted(Some(Sort::Number), true), &by_num_rev);
+    check(View::Sorted(Some(Sort::Updated), false), &by_upd);
+    check(View::Sorted(Some(Sort::Updated), true), &by_upd_rev);
+}
+
+/// Ask `args` against a scripted hub that answers with `reply`, returning the request body
+/// and the command's outcome.
+async fn asked_with(args: &[&str], reply: Value) -> (Value, Result<Done>) {
+    let (bus, _) = MemoryHub::scripted();
+    bus.only(FIND, &["operator"]);
+    let forge = bus.connect("forge");
+    let mut requests = forge.requests("forge").await.unwrap();
+    let operator = bus.connect("operator");
+    let asked = asked(args).unwrap();
+    let caller = Caller::default();
+    let mut err = std::io::sink();
+    let served = async {
+        let given = requests.next().await.unwrap().unwrap();
+        let msg = given.message.clone().unwrap();
+        let body = msg.body.clone();
+        let reply = Reply::value(reply);
+        forge.answer(&msg, reply.body(&msg.env.id)).await.unwrap();
+        body
+    };
+    let (done, body) = tokio::join!(ask(&operator, asked, &caller, &mut err), served);
+    (body, done)
+}
+
+#[tokio::test(start_paused = true)]
+async fn count_and_sort_work_through_ask() {
+    let r1 = json!({"repo":"demo","issue":1,"title":"Old","state":"open","labels":["a"],
+        "created_at":"20261220T090000Z","updated_at":"20261221T100000Z"});
+    let r2 = json!({"repo":"demo","issue":2,"title":"New","state":"open","labels":["a"],
+        "created_at":"20261220T090000Z","updated_at":"20261223T100000Z"});
+    let reply = json!({"issues":[r1, r2],"next":"n-1","as_of":"20261223T165900Z"});
+
+    let (req, done) = asked_with(&["find", "x", "--count"], reply.clone()).await;
+    assert_eq!(req, json!({"words": "x"}));
+    let done = done.unwrap();
+    assert_eq!(
+        done.value,
+        json!({"count": 2, "more": true, "after": "n-1", "as_of": "20261223T165900Z"})
+    );
+    assert!(done.text.starts_with("2+\n"), "{}", done.text);
+
+    let list_args = ["list", "--repo", "demo", "--sort", "updated"];
+    let (req, done) = asked_with(&list_args, reply).await;
+    assert_eq!(req, json!({"repos": ["demo"], "state": "open"}));
+    let done = done.unwrap();
+    let issues = done.value["issues"].as_array().unwrap();
+    assert_eq!(issues[0]["issue"], 2);
+    assert_eq!(issues[1]["issue"], 1);
+    let lines: Vec<_> = done.text.lines().collect();
+    assert!(lines[0].contains("demo#2  open  New"), "{}", done.text);
+    assert!(lines[1].contains("demo#1  open  Old"), "{}", done.text);
+
+    // Unfiltered v1 replies are still refused when `--count` is used with `--label`.
+    let v1 = json!({"issues":[{"repo":"demo","issue":1,"title":"T","state":"open",
+        "updated_at":"20261223T160500Z"}],"as_of":"20261223T165900Z"});
+    let (_, err) = asked_with(&["find", "x", "--label", "a", "--count"], v1).await;
+    assert!(err.unwrap_err().to_string().contains("not filtered"));
+}
+
+#[test]
+fn show_tail_and_comments_only_parse_without_changing_the_request() {
+    let base = json!({"issue": {"repo": "demo", "number": 12}});
+    let check = |extra: &[&str], view: View, expected: &Value| {
+        let parsed = asked(&[&["show", "demo#12"], extra].concat()).unwrap();
+        assert_eq!((parsed.kind, parsed.v, parsed.view), (FIND, 2, view));
+        assert_eq!(&parsed.body, expected, "{extra:?}");
+    };
+    check(&[], View::Default, &base);
+    check(&["--tail", "3"], View::Show(Some(3), false), &base);
+    check(&["--comments-only"], View::Show(None, true), &base);
+    check(
+        &["--tail", "2", "--comments-only"],
+        View::Show(Some(2), true),
+        &base,
+    );
+    check(
+        &["--comments-only", "--tail", "2"],
+        View::Show(Some(2), true),
+        &base,
+    );
+    let paged = json!({"issue": {"repo": "demo", "number": 12}, "after": "p-1"});
+    check(
+        &["--comments-only", "--after", "p-1"],
+        View::Show(None, true),
+        &paged,
+    );
+    check(
+        &["--after", "p-1", "--comments-only"],
+        View::Show(None, true),
+        &paged,
+    );
+
+    assert!(TEXT.contains("--tail N"));
+    assert!(TEXT.contains("--comments-only"));
+}
+
+#[test]
+fn show_tail_and_comments_only_reject_invalid_arguments_as_usage() {
+    for args in [
+        &["show", "demo#1", "--tail"][..],
+        &["show", "demo#1", "--tail", ""],
+        &["show", "demo#1", "--tail", "0"],
+        &["show", "demo#1", "--tail", "-1"],
+        &["show", "demo#1", "--tail", "+2"],
+        &["show", "demo#1", "--tail", "many"],
+        &["show", "demo#1", "--tail", "1", "--tail", "2"],
+        &["show", "demo#1", "--comments-only", "--comments-only"],
+        &["show", "demo#1", "--tail", "2", "--after", "p-1"],
+        &["show", "demo#1", "--after", "p-1", "--tail", "2"],
+        &["show", "demo#1", "--after", "--comments-only"],
+        &["show", "demo#1", "--after", "--tail"],
+        &["show", "demo#1", "--after", "--tail", "2"],
+        &["show", "demo#1", "--after", "-x"],
+        &["show", "demo#1", "--tail", "--comments-only"],
+        &[
+            "show",
+            "demo#1",
+            "--tail",
+            "2",
+            "--after",
+            "p-1",
+            "--comments-only",
+        ],
+        &["show", "--tail", "2"],
+        &["show", "--comments-only"],
+        &["find", "x", "--tail", "2"],
+        &["find", "x", "--comments-only"],
+        &["list", "--repo", "demo", "--tail", "2"],
+        &["list", "--repo", "demo", "--comments-only"],
+    ] {
+        let err = asked(args).err().unwrap();
+        assert!(err.is::<Usage>(), "{args:?}");
+        let code = command::exit_code_for(&err);
+        assert_eq!(code, command::EXIT_USAGE, "{args:?}");
+    }
+    for args in [
+        &["issues", "show", "demo#1", "--tail", "0", "--json"][..],
+        &[
+            "issues", "show", "demo#1", "--tail", "1", "--after", "p-1", "--json",
+        ],
+    ] {
+        let raw: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let (mut empty, mut out, mut err) = (std::io::empty(), Vec::new(), Vec::new());
+        let code = command::run(&Issues, &raw, &mut empty, &mut out, &mut err);
+        assert_eq!(code, command::EXIT_USAGE, "{args:?}");
+        assert!(out.is_empty(), "{args:?}");
+    }
+}
+
+fn show_reply(texts: Value, next: Option<&str>) -> Value {
+    let mut value = json!({
+        "issue": {
+            "repo": "demo",
+            "issue": 12,
+            "title": "Sample",
+            "state": "open",
+            "labels": ["ready"],
+            "created_at": "20261220T090000Z",
+            "updated_at": "20261223T160500Z",
+            "texts": texts,
+        },
+        "as_of": "20261223T165900Z",
+    });
+    if let Some(cursor) = next {
+        value["next"] = json!(cursor);
+    }
+    value
+}
+
+#[test]
+fn show_tail_and_comments_only_render_text_and_json() {
+    let body = json!({"by": "ada", "at": "20261220T090000Z", "text": "Issue body."});
+    let c1 = json!({"comment": 101, "by": "bob", "at": "20261221T100000Z", "text": "First."});
+    let c2 = json!({"comment": 102, "by": "carol", "at": "20261222T110000Z", "text": "Second."});
+    let c3 = json!({"comment": 103, "by": "dave", "at": "20261223T120000Z", "text": "Third."});
+    let full = show_reply(json!([body, c1, c2, c3]), None);
+
+    let tail = rendered(full.clone(), View::Show(Some(2), false));
+    assert!(schema::accepts("forge-find-result.v2", &tail.value));
+    assert_eq!(tail.value["issue"]["texts"], json!([body, c2, c3]));
+    assert!(tail.text.contains("demo#12  open  Sample  [ready]"));
+    assert!(tail.text.contains("text by ada"));
+    assert!(!tail.text.contains("comment 101"));
+    assert!(tail.text.contains("comment 102 by carol"));
+    assert!(tail.text.contains("comment 103 by dave"));
+
+    let only = rendered(full.clone(), View::Show(None, true));
+    assert!(schema::accepts("forge-find-result.v2", &only.value));
+    assert_eq!(only.value["issue"]["texts"], json!([c1, c2, c3]));
+    assert!(only.text.contains("demo#12  open  Sample  [ready]"));
+    assert!(!only.text.contains("text by ada"));
+    assert!(!only.text.contains("Issue body."));
+    assert!(only.text.contains("comment 101 by bob"));
+    assert!(only.text.contains("comment 103 by dave"));
+
+    let both = rendered(full.clone(), View::Show(Some(2), true));
+    assert!(schema::accepts("forge-find-result.v2", &both.value));
+    assert_eq!(both.value["issue"]["texts"], json!([c2, c3]));
+    assert!(!both.text.contains("Issue body."));
+    assert!(!both.text.contains("comment 101"));
+    assert!(both.text.contains("comment 102 by carol"));
+    assert!(both.text.contains("comment 103 by dave"));
+
+    let all = rendered(full, View::Show(Some(10), false));
+    assert_eq!(all.value["issue"]["texts"], json!([body, c1, c2, c3]));
+
+    let empty = show_reply(json!([body]), None);
+    let none = rendered(empty.clone(), View::Show(None, true));
+    assert!(schema::accepts("forge-find-result.v2", &none.value));
+    assert_eq!(none.value["issue"]["texts"], json!([]));
+    assert!(none.text.contains("demo#12  open  Sample  [ready]"));
+    assert!(!none.text.contains("Issue body."));
+    assert!(!none.text.contains("nothing found"));
+
+    let tail_empty = rendered(empty.clone(), View::Show(Some(2), false));
+    assert_eq!(tail_empty.value["issue"]["texts"], json!([body]));
+    let both_empty = rendered(empty, View::Show(Some(2), true));
+    assert_eq!(both_empty.value["issue"]["texts"], json!([]));
+
+    let paged = show_reply(json!([body, c1]), Some("p-2"));
+    let paged_only = rendered(paged, View::Show(None, true));
+    assert_eq!(paged_only.value["issue"]["texts"], json!([c1]));
+    assert_eq!(paged_only.value["next"], json!("p-2"));
+    assert!(paged_only.text.contains("with --after p-2"));
+}
+
+/// Ask `args` against a scripted hub answering with `replies` in sequence, returning every
+/// request body sent and the command's outcome.
+async fn asked_pages(args: &[&str], replies: Vec<Value>) -> (Vec<Value>, Result<Done>) {
+    let (bus, _) = MemoryHub::scripted();
+    bus.only(FIND, &["operator"]);
+    let forge = bus.connect("forge");
+    let mut requests = forge.requests("forge").await.unwrap();
+    let operator = bus.connect("operator");
+    let asked = asked(args).unwrap();
+    let caller = Caller::default();
+    let mut err = std::io::sink();
+    let served = async {
+        let mut sent = Vec::new();
+        for reply in replies {
+            let given = requests.next().await.unwrap().unwrap();
+            let msg = given.message.clone().unwrap();
+            sent.push(msg.body.clone());
+            let reply = Reply::value(reply);
+            forge.answer(&msg, reply.body(&msg.env.id)).await.unwrap();
+            given.ack().await.unwrap();
+        }
+        sent
+    };
+    let (done, sent) = tokio::join!(ask(&operator, asked, &caller, &mut err), served);
+    (sent, done)
+}
+
+#[tokio::test(start_paused = true)]
+async fn show_tail_and_comments_only_work_through_ask() {
+    let body = json!({"by": "ada", "at": "20261220T090000Z", "text": "Issue body."});
+    let c1 = json!({"comment": 101, "by": "bob", "at": "20261221T100000Z", "text": "First."});
+    let c2 = json!({"comment": 102, "by": "carol", "at": "20261222T110000Z", "text": "Second."});
+    let c3 = json!({"comment": 103, "by": "dave", "at": "20261223T120000Z", "text": "Third."});
+    let single = show_reply(json!([body, c1, c2]), None);
+
+    let (req, done) = asked_with(&["show", "demo#12", "--tail", "1"], single).await;
+    assert_eq!(req, json!({"issue": {"repo": "demo", "number": 12}}));
+    let done = done.unwrap();
+    assert_eq!(done.value["issue"]["texts"], json!([body, c2]));
+
+    let page2 = show_reply(json!([body, c2]), Some("p-2"));
+    let args = ["show", "demo#12", "--comments-only", "--after", "p-1"];
+    let (req, done) = asked_with(&args, page2).await;
+    assert_eq!(
+        req,
+        json!({"issue": {"repo": "demo", "number": 12}, "after": "p-1"})
+    );
+    let done = done.unwrap();
+    assert_eq!(done.value["issue"]["texts"], json!([c2]));
+    assert_eq!(done.value["next"], json!("p-2"));
+
+    // Multi-page `--tail` follows `next`, reassembles split texts, and drops older comments.
+    let b1 = json!({"by": "ada", "at": "20261220T090000Z", "text": "Body 1 ", "goes_on": true});
+    let b2 = json!({"by": "ada", "at": "20261220T090000Z", "text": "Body 2"});
+    let c2a = json!({"comment": 102, "by": "carol", "at": "20261222T110000Z", "text": "Sec",
+        "goes_on": true});
+    let c2b = json!({"comment": 102, "by": "carol", "at": "20261222T110000Z", "text": "ond."});
+    let p1 = show_reply(json!([b1]), Some("p-1"));
+    let p2 = show_reply(json!([b2, c1, c2a]), Some("p-2"));
+    let p3 = show_reply(json!([c2b, c3]), None);
+    let pages = vec![p1.clone(), p2.clone(), p3.clone()];
+    let (sent, done) = asked_pages(&["show", "demo#12", "--tail", "2"], pages).await;
+    assert_eq!(
+        sent,
+        vec![
+            json!({"issue": {"repo": "demo", "number": 12}}),
+            json!({"issue": {"repo": "demo", "number": 12}, "after": "p-1"}),
+            json!({"issue": {"repo": "demo", "number": 12}, "after": "p-2"}),
+        ]
+    );
+    let done = done.unwrap();
+    assert!(schema::accepts("forge-find-result.v2", &done.value));
+    assert!(done.value.get("next").is_none());
+    let want_body = json!({"by": "ada", "at": "20261220T090000Z", "text": "Body 1 Body 2"});
+    assert_eq!(done.value["issue"]["texts"], json!([want_body, c2, c3]));
+
+    let args = ["show", "demo#12", "--tail", "2", "--comments-only"];
+    let (_, done) = asked_pages(&args, vec![p1, p2, p3]).await;
+    let done = done.unwrap();
+    assert!(schema::accepts("forge-find-result.v2", &done.value));
+    assert_eq!(done.value["issue"]["texts"], json!([c2, c3]));
+    assert!(!done.text.contains("Body 1"));
+
+    // A repeated pagination cursor fails instead of looping forever.
+    let loop_page = show_reply(json!([c1]), Some("p-1"));
+    let pages = vec![loop_page.clone(), loop_page];
+    let (_, err) = asked_pages(&["show", "demo#12", "--tail", "1"], pages).await;
+    let msg = err.unwrap_err().to_string();
+    assert!(msg.contains("repeated pagination"), "{msg}");
 }

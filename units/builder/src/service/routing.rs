@@ -116,7 +116,7 @@ impl Worker {
             platform: lane.exec.platform(),
             arch: lane.arch.clone(),
             sdks: lane.exec.sdk_names().into_iter().collect(),
-            slots: lane.cfg.resources.concurrency,
+            slots: self.slots.limit(),
         };
         let now = match lane.cfg.peers.is_empty() {
             true => h.clock().now(),
@@ -443,6 +443,30 @@ impl Worker {
                 }
                 return Ok(Placement::Run(owner.to_owned()));
             }
+            // Prefer a host with room for this repository. The host rechecks
+            // its live limit under the same lock that grants the checkout.
+            if rows.len() > 1
+                && b["purpose"] == "iterate"
+                && let Some(doc) = h.doc_get("doc.rules.rules").await?
+            {
+                let limits = &doc.value["builder"]["test_slots"];
+                let repo = field(b, "repo")?;
+                let rank = |row: &BuilderRecord| {
+                    let limit = limits[&row.label][repo].as_u64().unwrap_or(0);
+                    let used = saved
+                        .iter()
+                        .filter(|r| {
+                            r["host"] == row.label
+                                && queue::test_repo(r) == Some(repo)
+                                && pending(r)
+                        })
+                        .count();
+                    (limit > 0, limit > used as u64)
+                };
+                if let Some(best) = rows.iter().map(rank).max() {
+                    rows.retain(|row| rank(row) == best);
+                }
+            }
             for r in saved {
                 let Some(row) = rows.iter_mut().find(|row| r["host"] == row.label) else {
                     continue;
@@ -456,6 +480,31 @@ impl Worker {
                 {
                     row.change_slots
                         .push(ChangeSlot::of(repo, task_issue(&r).unwrap_or(0), head));
+                }
+            }
+            if rows.len() > 1 {
+                for row in &mut rows {
+                    row.load = resources::load(h, &row.label).await;
+                    if row.label == self.lane.cfg.host {
+                        let (slots, used, _) = self.slots.counts();
+                        row.slots = slots;
+                        row.busy = used as u32;
+                        continue;
+                    }
+                    let name = format!("{}{}", resources::IN_FORCE, row.label);
+                    if let Ok(Some(doc)) = h.doc_get(&name).await
+                        && let Some(epoch) = doc.value["owner"].as_i64()
+                        && let Ok(Some(owner)) = h.doc_get(&owner::owner_doc(&row.label)).await
+                        && owner.value["epoch"] == epoch
+                    {
+                        let v = doc.value;
+                        if let Some(slots) = v["in_force"]["figures"]["slots"].as_u64() {
+                            row.slots = slots.clamp(1, u32::MAX.into()) as u32;
+                        }
+                        if let Some(used) = v["used"].as_u64() {
+                            row.busy = used.min(u32::MAX.into()) as u32;
+                        }
+                    }
                 }
             }
         }

@@ -8,12 +8,14 @@ use crate::{
     http::{self, Method, Request},
     sha_at,
 };
-use hgl_ai_kit::hub::is_repo;
+use hgl_ai_kit::{Clock, hub::is_repo};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub(super) enum OpenFailure {
     NotCreated(Stop),
+    /// Nor did this create make it, but the forge says that the branch has one.
+    Exists(Stop),
     Uncertain,
 }
 
@@ -107,7 +109,7 @@ fn a_refusal_names_the_first_twenty_paths_that_are_outside() {
 }
 
 impl Ready<'_> {
-    fn api(&self) -> Result<String> {
+    pub(super) fn api(&self) -> Result<String> {
         api(self.repo)
     }
 
@@ -188,7 +190,7 @@ impl Ready<'_> {
     // but names one of several. The list has the others, also those to another
     // base. The branch had none before its task, and none beside the claim's own
     // when that was made, so the list is read only back to there (hgl-ai#4211).
-    pub(super) async fn branch_pr(&self, known: Option<u64>) -> Result<Option<u64>> {
+    pub(super) async fn branch_pr(&mut self, known: Option<u64>) -> Result<Option<u64>> {
         let pulls = format!("{}/pulls", self.api()?);
         let path = format!("{pulls}/{}/{}", self.base, self.work.branch);
         let mut found = self.own_pull(&path).await?;
@@ -203,7 +205,7 @@ impl Ready<'_> {
         // Issues and pull requests are numbered in one row.
         let after = known.unwrap_or(self.work.issue);
         for pull in &self.pulls_after(&pulls, after).await? {
-            let Some(number) = self.own(pull)? else {
+            let Some(number) = self.own(pull).await? else {
                 continue;
             };
             if let Some(first) = found.replace(number)
@@ -279,34 +281,85 @@ impl Ready<'_> {
         Err(unusable())
     }
 
-    /// The pull request of a create whose answer was lost, if it is closed. Only the
-    /// claim's marker tells whose it is. It is newer than its task.
+    /// A branch lookup can see a create before it reaches the list. Conversely,
+    /// the branch can name a different PR, so neither read replaces the other.
+    pub(super) async fn recover_creation(
+        &self,
+        recovery: &mut super::life::Recovery<'_>,
+    ) -> Result<Option<(u64, bool)>> {
+        let pulls = format!("{}/pulls", self.api()?);
+        let intent = &recovery.intent;
+        let path = format!("{pulls}/{}/{}", intent.base, intent.branch);
+        let direct = self
+            .repo
+            .get_opt("pull request of an ended life", &path, MAX_JSON)
+            .await
+            .map_err(|_| unread("the ended life's branch"))?;
+        let branch = match direct {
+            Some(pull) => Some(recovery.observe(&pull).await?),
+            None => None,
+        };
+        let mut found = branch.and_then(|(pr, state)| state.map(|open| (pr, open)));
+        for pull in self.pulls_after(&pulls, self.work.issue).await? {
+            let (number, state) = recovery.observe(&pull).await?;
+            if let Some((pr, prior)) = branch
+                && pr == number
+                && prior != state
+            {
+                return Err(retry(
+                    "the forge disagrees about the ended life's pull request",
+                ));
+            }
+            if let Some(open) = state {
+                found = Some((number, open));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether the lost create made a closed pull request in this life.
     pub(super) async fn lost_closed(&self, intent: &Intent) -> Result<Option<u64>> {
         let pulls = format!("{}/pulls", self.api()?);
-        let pulls = self.pulls_after(&pulls, self.work.issue).await?;
-        // The newest comes first, as for the start.
-        let own = pulls.iter().find_map(|pull| {
-            let number = pull["number"].as_u64()?;
-            let own = intent.matches_identity(number, pull);
-            own.then_some((number, pull))
-        });
-        Ok(own.and_then(|(number, pull)| (pull["state"] == "closed").then_some(number)))
+        for pull in self.pulls_after(&pulls, self.work.issue).await? {
+            let number = pull["number"]
+                .as_u64()
+                .ok_or_else(|| unread("the branch's pull request"))?;
+            if intent.matches_identity(number, &pull) {
+                return Ok((pull["state"] == "closed").then_some(number));
+            }
+        }
+        Ok(None)
     }
 
     /// As [`Self::own`], of the one at `path`. None also if the forge has none there.
-    async fn own_pull(&self, path: &str) -> Result<Option<u64>> {
+    async fn own_pull(&mut self, path: &str) -> Result<Option<u64>> {
         let pull = self
             .repo
             .get_opt("pull request by branch", path, MAX_JSON)
             .await
             .map_err(|_| unread("the branch's pull request"))?;
-        pull.map_or(Ok(None), |pull| self.own(&pull))
+        match pull {
+            Some(pull) => self.own(&pull).await,
+            None => Ok(None),
+        }
     }
 
-    /// Its number, if it is of the branch in this repository. A closed one is
-    /// refused: after a lost response it still spent the claim.
-    fn own(&self, pull: &Value) -> Result<Option<u64>> {
+    /// Its number, if it is of the branch in this repository and of the task's life
+    /// now. A closed one is refused: after a lost response it still spent the claim.
+    async fn own(&mut self, pull: &Value) -> Result<Option<u64>> {
         let unusable = || unread("the branch's pull request");
+        // Before filtering on the new branch, check both directions. The
+        // marker can surface late, or disappear from a PR it already proved.
+        if let Some(previous) = &mut self.previous {
+            let recovered = previous.intent.recovered;
+            let (number, state) = previous.observe(pull).await?;
+            let expected = (recovered == Some(number)).then_some(false);
+            if state != expected {
+                return Err(retry(
+                    "the ended life's pull request changed during preflight",
+                ));
+            }
+        }
         let branch = &self.work.branch;
         if pull["head"]["ref"].as_str().ok_or_else(unusable)? != branch {
             return Ok(None);
@@ -330,7 +383,11 @@ impl Ready<'_> {
             .as_u64()
             .filter(|&n| n > 0)
             .ok_or_else(unusable)?;
-        if pull["state"] != "open" {
+        let open = pull["state"] == "open";
+        if !open && self.past.contains(&number) {
+            return Ok(None);
+        }
+        if !open {
             return Err(refuse(
                 Cause::Branch,
                 format!(
@@ -381,11 +438,12 @@ impl Ready<'_> {
 
     pub(super) async fn open(
         &self,
+        clock: &dyn Clock,
         intent: &mut Intent,
         base: &str,
         files: &[String],
     ) -> std::result::Result<(), OpenFailure> {
-        use OpenFailure::{NotCreated, Uncertain};
+        use OpenFailure::{Exists, NotCreated, Uncertain};
 
         // The claim may have waited behind other hub writes. Recheck
         // live evidence with no hub round trip before the POST.
@@ -402,6 +460,7 @@ impl Ready<'_> {
             .repo
             .url(&format!("{}/pulls", self.api().map_err(NotCreated)?));
         let authorization = self.repo.read_authorization();
+        intent.dispatched_at = Some(clock.now());
         let reply = self
             .repo
             .transport
@@ -430,10 +489,12 @@ impl Ready<'_> {
             // Explicit request, permission, or protocol rejections. Avoid
             // treating arbitrary client-range proxy codes as proof.
             400..=407 | 409..=415 | 417 | 422..=424 | 426 | 428 | 431 | 451 | 501 | 505 => {
-                return Err(NotCreated(refuse(
-                    Cause::Forge,
-                    format!("forge rejected PR creation (HTTP {})", reply.status),
-                )));
+                let why = format!("forge rejected PR creation (HTTP {})", reply.status);
+                let why = refuse(Cause::Forge, why);
+                return Err(match reply.status {
+                    409 => Exists(why),
+                    _ => NotCreated(why),
+                });
             }
             // A gateway or internal failure can follow a committed write.
             _ => return Err(Uncertain),
@@ -454,6 +515,7 @@ impl Ready<'_> {
             } else {
                 // A different reported tip can be the opening or a later
                 // update. Reconcile it with the feed on the next attempt.
+                intent.told = Some(intent.tips.len());
                 intent.tips.push(head.to_owned());
             }
         }
@@ -495,6 +557,6 @@ impl Intent {
             && pull["user"]["id"] == self.writer_id
             && pull["head"]["ref"] == self.branch
             && pull["base"]["ref"] == self.base
-            && (self.pr.is_some() || self.wrote(&pull["body"]))
+            && (self.pr.is_some() || self.create_of(&pull["body"]).is_some())
     }
 }

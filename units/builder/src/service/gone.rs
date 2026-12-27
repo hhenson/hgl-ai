@@ -131,6 +131,10 @@ impl Worker {
         };
         // While another process of this host runs it, only that one may end it. If it puts
         // the build back in the queue, the reservation keeps it from starting here.
+        let beside = self.held_beside(id);
+        if beside {
+            self.insist(h, id, || self.ask_end(h, id)).await?;
+        }
         while self.held_beside(id) {
             ensure!(
                 self.follows_beside(),
@@ -147,7 +151,7 @@ impl Worker {
             ensure!(self.leads(h).await?, "successor took over");
             let mut d = get(h, id).await?;
             if !pending(&d.value) {
-                self.kept.add(&d.value);
+                self.keep(h, &d.value).await;
                 return publish(h, &d.value).await;
             }
             self.check_owner(&d.value)?;
@@ -163,6 +167,9 @@ impl Worker {
             ended => ended?,
         }
         // It has ended, so a hub that is away now must not refuse it.
+        if beside {
+            self.insist(h, id, || self.forget_end(h, id)).await?;
+        }
         let d = self.insist(h, id, || get(h, id)).await?;
         if d.value["taking_tree"] == true {
             self.free_kept(h, Some(&owner::place(&d.value))).await;

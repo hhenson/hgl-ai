@@ -101,11 +101,14 @@ td .count { text-align: left; }
 .list a, .landed a { text-decoration: none; }
 .list a:hover, .landed a:hover { text-decoration: underline; }
 .list small { color: var(--ink-2); }
-.tasks li { display: grid; grid-template-columns: minmax(0, 1fr) 15rem 4.75rem; gap: 0 1rem; align-items: center; }
+.tasks li { display: grid; grid-template-columns: minmax(0, 1fr) 15rem 7.5rem; gap: 0 1rem; align-items: center; }
 .tasks li > :last-child { font-size: .8125rem; text-align: right; }
+.tasks li > :last-child small { display: block; }
 .tasks a { color: inherit; font-weight: 600; }
 .tasks b { display: block; font-size: .8125rem; font-weight: 600; line-height: 1.35; }
 .tasks .person b { color: var(--warning-text); }
+.tasks .overdue > :last-child { color: var(--warning-text); font-weight: 600; }
+.tasks .overdue > :last-child small { color: var(--warning-text); font-weight: 400; }
 .tasks div:nth-child(2) small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tasks .heads { padding: .1rem 0; color: var(--ink-2); font-size: .75rem; }
 .way { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; margin: .2rem 0; }
@@ -199,6 +202,7 @@ td .ready { color: var(--ok-text); font-weight: 600; }
 .wakes li { overflow-wrap: anywhere; }
 .wakes small { display: block; }
 .counts td { overflow-wrap: anywhere; }
+.schedules td, .screen-rules td, .repos td, .limits td { overflow-wrap: anywhere; }
 #words { width: 100%; margin-bottom: .75rem; padding: .5rem .75rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--surface-1); color: inherit; font: inherit; }
 
 /* The threads: the box, the filters, and the days */
@@ -266,7 +270,7 @@ mark { border-radius: .2rem; background: var(--warning-soft); color: inherit; fo
 .strip small { display: block; color: var(--ink-2); line-height: 1.45; }
 .strip .good, td .good { color: var(--ok-text); }
 .strip .bad, td .bad { color: var(--critical-text); }
-.strip .warn, td .warn { color: var(--warning-text); }
+.strip .warn, td .warn, .facts .warn { color: var(--warning-text); }
 .eligibility { margin: .25rem 0 .6rem; }
 section > div.card + div.card, section > p.card + div.card { margin-top: .75rem; }
 .strip .ends strong { font-size: 1.15rem; line-height: 1.3; }

@@ -14,18 +14,18 @@
     },
     "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
     "head": {
-      "description": "The pushed commit. For a role this is the head at which its tree stands after the role's round end.",
+      "description": "The pushed commit. For a role this is the head at which its tree stands after the role's round end. For a train gate, body.head and env.about.head both name the exact staged tip T that the lander keeps at `refs/landing/ahead/<T>`. Each member keeps its own PR head for reviews, visits and landed events.",
       "type": "string",
       "pattern": "^[0-9a-f]{40}$"
     },
     "base": {
-      "description": "Only a gate names a `base`, the commit of `main`, or a staged merge that the lander keeps on the forge, onto which the builder merges `head`. A role's build runs in its tree as it stands at `head`.",
+      "description": "Only a gate names a `base`, the commit of `main`, or a staged merge that the lander keeps on the forge, onto which the builder merges `head`. For a train gate the base is published main M, an ancestor of T, so the checkout fast-forwards to T. A role's build runs in its tree as it stands at `head`.",
       "type": "string",
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]*(?:(?:\\.(?:/\\.)*/?|/(?:\\./)*\\.?)[A-Za-z0-9_-]+)*(?:\\.(?:/\\.)*/?|/(?:\\./)*\\.?)?$",
       "maxLength": 200
     },
     "issue": {
-      "description": "v2: the pull request number; 0 for none. A gate's is its pull request (`about.pr`). A role's build names the task's issue (`about.issue`), as v2's note `issue` carried it. A release or an artifact build names none.",
+      "description": "v2: the pull request number; 0 for none. A gate's is its pull request (`about.pr`). For a train gate the last PR (body.issue and env.about.pr) and its task (env.about.issue) route the job. A role's build names the task's issue (`about.issue`), as v2's note `issue` carried it. A release or an artifact build names none.",
       "type": "integer",
       "minimum": 0
     },
@@ -138,7 +138,7 @@
       },
       "oneOf": [
         {
-          "description": "A gate, as v2's verdict job (`BuildJob::check`), merges a pushed head onto a commit of `main`, or a staged merge that the lander keeps on the forge, for its pull request on one platform.",
+          "description": "A gate, as v2's verdict job (`BuildJob::check`), merges a pushed head onto a commit of `main`, or a staged merge that the lander keeps on the forge, for its pull request on one platform. For a train, resolve the plan against M from the union of all members' changes, including both sides of moves and changes undone by later members. Cover every required unit, platform, step and release trigger on T. Split the train before dispatch if the builder cannot cover the plan.",
           "properties": {
             "purpose": {"const": "gate"},
             "base": {"pattern": "^[0-9a-f]{40}$"},

@@ -186,13 +186,16 @@ impl Live {
 
     /// Hold the build `id` until [`Live::release`]. `false`: another process has it.
     pub fn take(&self, id: &str) -> io::Result<bool> {
+        self.take_locked(id, &mut self.own())
+    }
+
+    fn take_locked(&self, id: &str, own: &mut Own) -> io::Result<bool> {
         // The ID becomes a file name, and `others` sees no other names.
         crate::build::check_build_id(id).map_err(io::Error::other)?;
-        let mut own = self.own();
         if own.builds.contains_key(id) {
             return Ok(true);
         }
-        let process = self.begun(&mut own)?;
+        let process = self.begun(own)?;
         let path = self.dir.join(id);
         let lock = loop {
             match FileLock::try_lock(&path)? {
@@ -205,6 +208,25 @@ impl Live {
         lock.rewrite(process.as_bytes())?;
         own.builds.insert(id.to_owned(), lock);
         Ok(true)
+    }
+
+    /// A sweep after restart can have no original build lock. Cover its
+    /// filesystem work too, without releasing an active job's lock.
+    pub(crate) fn recovery<'a>(&'a self, id: &'a str) -> io::Result<impl Drop + 'a> {
+        struct Guard<'a>(&'a Live, Option<&'a str>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.1 {
+                    self.0.release(id);
+                }
+            }
+        }
+        let mut own = self.own();
+        let new = !own.builds.contains_key(id);
+        if !self.take_locked(id, &mut own)? {
+            return Err(io::Error::other("another builder still holds the build"));
+        }
+        Ok(Guard(self, new.then_some(id)))
     }
 
     /// Let the build `id` go: its result is stated and its checkout is free, or it is in the
@@ -221,6 +243,11 @@ impl Live {
         if let Err(error) = gone {
             tracing::warn!(%id, %error, "cannot remove the file of an ended build");
         }
+    }
+
+    /// Whether this process holds the build `id`.
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        self.own().builds.contains_key(id)
     }
 
     /// Let the file of the build `id` go as the system does for a process that is killed.

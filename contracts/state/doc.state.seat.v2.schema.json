@@ -778,7 +778,7 @@
           }
         },
         {
-          "description": "Added (hgl-ai#3953): the deputy, a control seat by its parts. It opens no topic, so `topics` is absent or empty, and it has no task or binding of its own: the bridge chooses the model and the account for each turn. A seat with `seat`, `task`, `binding` or `pending` matches two of the oneOf below, and is refused.",
+          "description": "Added (hgl-ai#3953): the deputy, a control seat by its parts. It opens no topic, so `topics` is absent or empty (reader check), and it has no task or binding of its own: the bridge chooses the model and the account for each turn. A seat with `seat`, `task`, `binding` or `pending` matches two of the oneOf below, and is refused.",
           "type": "object",
           "required": [
             "parts",

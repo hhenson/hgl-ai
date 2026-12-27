@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
 use futures::StreamExt;
@@ -12,7 +12,10 @@ use hgl_ai_kit::{
     clock::{parse_stamp, utc_stamp},
     redact::{redact, single_line},
 };
+use hmac::{Hmac, Mac};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
+use sha2::Sha256;
 use tokio::sync::watch;
 
 use crate::{
@@ -69,7 +72,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 15] = [
+const SOURCES: [Source; 18] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -82,6 +85,21 @@ const SOURCES: [Source; 15] = [
         "doc.rules.v2",
         &[
             "queue_priority",
+            "repos",
+            "start_labels",
+            "freezes",
+            "tasks_in_hand",
+            "schedules",
+            "screen_rules",
+            "stall_limits",
+            "triage",
+            "fleet.open_prs",
+            "fleet.nightly_repos",
+            "fleet.feature_intake",
+            "fleet.idle_intake_minutes",
+            "fleet.priority_idle_minutes",
+            "fleet.status_post_every",
+            "fleet.builder_drains",
             "ways",
             "powers",
             "wakes",
@@ -101,6 +119,8 @@ const SOURCES: [Source; 15] = [
         &["role", "state", "turn", "held", "activity"],
     ),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
+    // How long each step of a task usually takes, by repository.
+    all("doc.state.usual.", "doc.state.usual.v1", &["rows"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
     live(
         "doc.builder.build.",
@@ -177,6 +197,16 @@ const SOURCES: [Source; 15] = [
             "replaced_by",
         ],
     ),
+    all(
+        "doc.builder.resources.",
+        "doc.builder.resources.v1",
+        &["host", "used", "waiting", "in_force.figures"],
+    ),
+    all(
+        "doc.tester.resources.",
+        "doc.tester.resources.v1",
+        &["host", "used", "waiting", "in_force.figures"],
+    ),
     all("doc.bridge.load.", "doc.bridge.load.v1", &[]),
     // One document: whether each account gets work now, and if not why.
     all(
@@ -204,7 +234,7 @@ impl Source {
         if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
             return Ok(None);
         }
-        if !schema::accepts(self.contract, &value) {
+        if !accepts(self.contract, &value) {
             return Err(format!("not {}", self.contract));
         }
         let mut value = match self.fields {
@@ -212,17 +242,53 @@ impl Source {
             fields => pick(&value, fields),
         };
         leave_out(&mut value, self.without);
-        mask(&mut value);
+        mask_doc(self.contract, &mut value);
         Ok((value != json!({})).then_some(value))
     }
 }
 
+const USUAL_MOST_RECENT: usize = 50;
+
+/// Schema check plus contract reader checks that JSON Schema does not express.
+fn accepts(contract: &str, value: &Value) -> bool {
+    if !schema::accepts(contract, value) {
+        return false;
+    }
+    contract != "doc.state.usual.v1" || usual_ok(value)
+}
+
+/// Reader checks stated in `doc.state.usual.v1`: no duplicate `(state, for, unit)`
+/// keys, and at most `USUAL_MOST_RECENT` durations in `recent_s`.
+fn usual_ok(value: &Value) -> bool {
+    let Some(rows) = value["rows"].as_array() else {
+        return false;
+    };
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let key = (
+            row["state"].as_str(),
+            row.get("for").and_then(Value::as_str),
+            row.get("unit").and_then(Value::as_str),
+        );
+        if !seen.insert(key) {
+            return false;
+        }
+        let Some(recent) = row["recent_s"].as_array() else {
+            return false;
+        };
+        if recent.len() > USUAL_MOST_RECENT {
+            return false;
+        }
+    }
+    true
+}
+
 /// `value` as its contract has it, with known secrets masked.
 pub fn read(contract: &str, mut value: Value) -> Result<Value, String> {
-    if !schema::accepts(contract, &value) {
+    if !accepts(contract, &value) {
         return Err(format!("not {contract}"));
     }
-    mask(&mut value);
+    mask_doc(contract, &mut value);
     Ok(value)
 }
 
@@ -251,9 +317,95 @@ pub(crate) fn leave_out(v: &mut Value, names: &[&str]) {
     }
 }
 
+/// Process-local key for stable masked map keys: the same original key maps to the same
+/// `[redacted]#<tag>` across `/api/live` and `/api/ways` without exposing an offline hash oracle.
+static KEY_SALT: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0u8; 32];
+    let rng = SystemRandom::new();
+    rng.fill(&mut key).expect("system randomness");
+    key
+});
+
+/// Stable masked form of an object key. Keys untouched by `redact` stay as they are; a key that
+/// `redact` changes gets a keyed digest suffix so distinct redacted keys keep stable identities
+/// across responses regardless of which other keys are present.
+pub fn mask_key(key: &str) -> String {
+    let masked = redact(key);
+    if masked == key {
+        return masked;
+    }
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(KEY_SALT.as_slice())
+        .expect("HMAC takes any key length");
+    mac.update(key.as_bytes());
+    let tag = hex::encode(&mac.finalize().into_bytes()[..6]);
+    format!("{masked}#{tag}")
+}
+
+fn mask_doc(contract: &str, value: &mut Value) {
+    match contract {
+        "doc.rules.v2" => mask_repo_lists(value),
+        "doc.state.task.v1" | "doc.builder.build.v2" | "doc.tester.run.v2" => {
+            if let Some(Value::String(repo)) = value.get_mut("repo") {
+                *repo = mask_key(repo);
+            }
+        }
+        _ => {}
+    }
+    mask(value);
+}
+
+/// Repository lists in `doc.rules.v2` share identity with repository-keyed maps
+/// (`fleet.open_prs`, `freezes`, `start_labels`), so both use [`mask_key`].
+fn mask_repo_lists(value: &mut Value) {
+    let mask_list = |slot: Option<&mut Value>| {
+        if let Some(Value::Array(items)) = slot {
+            for item in items {
+                if let Value::String(s) = item {
+                    *s = mask_key(s);
+                }
+            }
+        }
+    };
+    mask_list(value.get_mut("repos"));
+    mask_list(value.get_mut("queue_priority"));
+    if let Some(fleet) = value.get_mut("fleet") {
+        mask_list(fleet.get_mut("nightly_repos"));
+    }
+    if let Some(triage) = value.get_mut("triage") {
+        mask_list(triage.get_mut("repos"));
+    }
+}
+
 pub(crate) fn mask(v: &mut Value) {
     match v {
-        Value::Object(m) => m.values_mut().for_each(mask),
+        Value::Object(m) => {
+            if m.keys().any(|k| redact(k) != k.as_str()) {
+                let old = std::mem::take(m);
+                let mut masked_keys = Vec::new();
+                for (k, mut v) in old {
+                    mask(&mut v);
+                    let masked = mask_key(&k);
+                    if masked == k {
+                        m.insert(k, v);
+                    } else {
+                        masked_keys.push((masked, v));
+                    }
+                }
+                for (masked, v) in masked_keys {
+                    let key = if !m.contains_key(&masked) {
+                        masked
+                    } else {
+                        (2usize..)
+                            .map(|n| format!("{masked}#{n}"))
+                            .find(|candidate| !m.contains_key(candidate))
+                            .expect("unbounded range")
+                    };
+                    m.insert(key, v);
+                }
+            } else {
+                m.values_mut().for_each(mask);
+            }
+        }
         Value::Array(a) => a.iter_mut().for_each(mask),
         Value::String(s) => *s = redact(s),
         _ => {}

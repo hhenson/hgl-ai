@@ -2,6 +2,7 @@
 // here: a row is put in a group by its state, sorted by its own fields, and put in words.
 
 const TASK = "doc.state.task.";
+const USUAL = "doc.state.usual.";
 const RULES = "doc.rules.rules";
 const THREAD = "doc.state.thread.";
 const BUILD = "doc.builder.build.";
@@ -23,7 +24,7 @@ const text = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 /** The step in words, by `state.name`. */
 const STEPS = {
-  QUEUED: "In the queue",
+  QUEUED: "Idle",
   CODING: "Writing the change",
   FIXING: "Correcting the change",
   REVIEWING: "Under review",
@@ -44,6 +45,7 @@ const WAITS = {
   owner: "Waits for a person",
   blocked: "Reported as blocked",
   hold: "Held back by a hold",
+  paused: "Dispatch paused",
   room: "Waits for a free place",
   allowance: "Waits until an account may work again",
   family: "Waits for a model family that may review it",
@@ -111,7 +113,11 @@ const reported = ({ state }) => state?.name === "WAITING" && state.for === "owne
  * The task's state, with a reported block by a word of its own. `asked`: a question about the
  * task is open, so a block waits for the answer.
  */
-const stateOf = (t, asked = false) => (reported(t) && !asked ? { ...t.state, for: "blocked" } : t.state);
+function stateOf(t, asked = false) {
+  if (reported(t) && !asked) return { ...t.state, for: "blocked" };
+  if (t.state?.paused) return { ...t.state, for: "paused" };
+  return t.state;
+}
 
 /** Whether a person has to do something before the task goes on. */
 const person = (t, asked) => stateOf(t, asked)?.for === "owner";
@@ -181,8 +187,8 @@ function group(t, now, landedHours, asked) {
     return t.landed && now - since(t) < landedHours * 3_600_000 ? "landed" : null;
   }
   if (t.closed_at) return null;
-  // A task that only waits for a free place is in the queue: it asks nobody.
-  if (state && state !== "QUEUED" && reason !== "room") return "active";
+  // A dispatch pause and a full pool both leave the task in queue order.
+  if (activeTask(state, reason)) return "active";
   if (state === "WAITING") return "queue";
   return t.queue ? "queue" : "unready";
 }
@@ -236,15 +242,40 @@ function act(state, asked) {
   return state.detail ? "Read why it stopped and decide" : "Look why it stopped";
 }
 
+/** Whether an open task is in work or waiting outside the dispatch queue. */
+function activeTask(state, reason) {
+  return Boolean(state && state !== "DONE" && state !== "QUEUED" && reason !== "room" && reason !== "paused");
+}
+
+/**
+ * The usual duration in whole seconds for an active task's current step from
+ * `doc.state.usual.<repo>`, preferring its unit's row over the repository-wide row.
+ */
+function usualFor(docs, t, unit) {
+  const rows = docs[USUAL + token(t.repo)]?.rows;
+  if (!rows?.length) return null;
+  const state = t.state;
+  const same = (r) => r.state === state.name && (r.for ?? null) === (state.for ?? null);
+  const matched = (unit ? rows.find((r) => same(r) && r.unit === unit) : null)
+    ?? rows.find((r) => same(r) && !r.unit);
+  return typeof matched?.usual_s === "number" && matched.usual_s >= 0 ? matched.usual_s : null;
+}
+
 /** `title` is the issue's, from the task's thread. `asked`: a question about it is open. */
-export function row(key, t, status, title = "", asked = false, locale = []) {
+export function row(key, t, status, title = "", asked = false, locale = [], docs = null, now = null) {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
   const state = stateOf(t, asked);
+  const stateName = state?.name ?? "QUEUED";
   const blocked = state?.for === "blocked";
-  const landed = t.landed && state?.name === "DONE";
+  const landed = t.landed && stateName === "DONE";
   // The title of a fault says what was wrong, so alone it reads as if that had landed.
   const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
+  const usualSec = docs && !t.closed_at && activeTask(stateName, state?.for) ? usualFor(docs, t, area) : null;
+  const usualMs = usualSec === null ? null : usualSec * 1000;
+  // Eligibility can change without a change of state.
+  const since = stateName === "QUEUED" ? null : state?.since ?? null;
+  const started = time(since);
   return {
     key,
     name,
@@ -252,14 +283,21 @@ export function row(key, t, status, title = "", asked = false, locale = []) {
     title: says ? fixed + says : name,
     area,
     issue: link(status.issue_url, t.repo, t.issue),
-    step: landed ? "Landed" : step(state?.name ?? "QUEUED", state?.for),
+    state: stateName,
+    step: landed ? "Landed"
+      : stateName === "QUEUED" ? (t.queue ? "In the queue" : "Not ready")
+      : asked && state?.for === "owner" ? "Waits for the owner’s answer"
+      : step(stateName, state?.for),
     part: part(state),
-    waits: state?.name === "WAITING",
+    waits: stateName === "WAITING",
     detail: blocked ? "" : detail(state),
     blocked,
     person: person(t, asked),
     act: person(t, asked) ? act(state, asked) : "",
-    since: t.state?.since ?? null,
+    since,
+    usual: usualMs === null ? "" : length(usualMs),
+    usualMs,
+    late: Boolean(usualMs !== null && started !== null && now !== null && now - started > usualMs),
     workers: workers(t, locale),
     cost: figure(t.cost, locale),
     round: t.round || null,
@@ -282,7 +320,7 @@ export function tasks(docs, status, now, locale = []) {
     const id = group(t, now, status.landed_hours, asked.has(key));
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale));
+    named.set(t, row(key, t, status, titled(docs, key), asked.has(key), locale, docs, now));
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -305,6 +343,12 @@ export const about = (rows) => count(rows.map((r) => r.area.split(",")[0] || r.r
 
 /** What the rows wait for, in the words of their steps. */
 export const waits = (rows) => count(rows.map((r) => r.step.replace(/^Waits:? /, "").replace(/^(?:Held|Reported)/, (word) => word.toLowerCase())));
+
+/** The status counts waits in both lists. A question is counted separately. */
+export function statusWaits({ active, queue }) {
+  const waiting = [...active, ...queue].filter((r) => !r.person && r.waits);
+  return { total: waiting.length, reasons: waits(waiting) };
+}
 
 /** The rows by the day on which they landed, in the reader's zone, and by project. */
 export function days(rows, now, locale = []) {
@@ -331,13 +375,27 @@ export function days(rows, now, locale = []) {
   }));
 }
 
-export const task = (docs, key, status, locale = []) => {
+export const task = (docs, key, status, locale = [], now = null) => {
   const t = docs[TASK + key];
-  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale) : null;
+  return t ? row(key, t, status, titled(docs, key), asking(docs).has(key), locale, docs, now) : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
 export const folded = (docs, key) => docs[TASK + key]?.folded?.place ?? 0;
+
+/** The task stream and the timeline request can arrive in either order. */
+export function taskTimeline(docs, key, held) {
+  const place = folded(docs, key);
+  if (held?.key !== key || held.place !== place) return null;
+  if (held.why) return { why: held.why, again: held.again };
+  const last = held.told?.rows.at(-1);
+  // The initial feed omits old DONE tasks before their timelines expire.
+  const history = !docs[TASK + key] && last?.state === "DONE";
+  if (held.told && !history && last?.place !== place) {
+    return { why: "The timeline and task are out of sync. Trying again.", again: held.again };
+  }
+  return held;
+}
 
 const EVENTS = {
   "evt.bridge.seat": "Worker",
@@ -377,6 +435,8 @@ function note(n) {
   return `${what}${from}${to}: ${n.state === "ended" ? `ended, ${n.end}` : n.state}`;
 }
 
+const changeReason = (r) => r.paused ? "paused" : r.change?.for;
+
 /** A timeline, newest first. */
 export const timeline = (rows) =>
   rows.map((r) => ({
@@ -385,7 +445,7 @@ export const timeline = (rows) =>
     event: EVENTS[r.kind] ?? r.kind,
     kind: r.kind,
     says: r.summary ?? note(r.note),
-    change: r.change ? { from: step(r.change.from), to: step(r.change.to, r.change.for) } : null,
+    change: r.change ? { from: step(r.change.from), to: step(r.change.to, changeReason(r)) } : null,
     sender: r.sender,
   })).reverse();
 
@@ -498,18 +558,30 @@ const told = (docs, line) => ({
  * The owner's ways of working, each with its earlier versions, the newest first; and the lines
  * that were taken out, the last one first. `past` has the versions of each line by its id, the
  * oldest first, as `api/ways` gives them. It can be one change behind the lines themselves.
+ * `keep` names ids whose card must stay under "Taken out" even before `past` has them.
  */
-export function ways(docs, past = {}) {
+export function ways(docs, past = {}, keep = []) {
   const now = docs[RULES]?.ways ?? {};
   const said = (line) => ({ line, ...told(docs, line) });
+  const masked = (id) => id.includes("[redacted]");
   const before = (id, line) => {
     const all = (past[id] ?? []).toReversed();
     return (line && equal(all[0]?.line, line) ? all.slice(1) : all).filter((v) => v.line).map((v) => ({ ...said(v.line), from: time(v.at), same: equal(v.line, line) }));
   };
-  const lines = Object.entries(now).map(([id, line]) => ({ id, ...said(line), earlier: before(id, line) }));
-  const gone = Object.entries(past).filter(([id, all]) => !now[id] && all.some((v) => v.line))
-    .map(([id, all]) => ({ id, out: all.at(-1).line ? null : time(all.at(-1).at), earlier: before(id, null) }))
-    .sort((a, b) => (b.out ?? Infinity) - (a.out ?? Infinity) || text(a.id, b.id));
+  const lines = Object.entries(now).map(([id, line]) => ({ id, masked: masked(id), ...said(line), earlier: before(id, line) }));
+  const seen = new Set(Object.keys(now));
+  const gone = Object.entries(past).filter(([id, all]) => !seen.has(id) && all.some((v) => v.line))
+    .map(([id, all]) => {
+      seen.add(id);
+      return { id, masked: masked(id), out: all.at(-1).line ? null : time(all.at(-1).at), earlier: before(id, null) };
+    });
+  for (const id of keep) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      gone.push({ id, masked: masked(id), out: null, earlier: [] });
+    }
+  }
+  gone.sort((a, b) => (b.out ?? Infinity) - (a.out ?? Infinity) || text(a.id, b.id));
   return { lines, gone, full: lines.length >= MOST_WAYS };
 }
 
@@ -942,9 +1014,9 @@ function whole(reviews) {
  * A task's timeline as its story: the rounds, each with its steps, how long each took, what
  * it waited for before it, and what the reviews found. A round ends where the change is
  * corrected after a review that asked for it. The lengths are between the hub's own times.
- * `blocked`: the task is reported as blocked now, which its timeline does not tell.
+ * The current task row tells whether it is ready or reported as blocked, unlike the timeline.
  */
-export function story(rows, reviews, now, blocked = false) {
+export function story(rows, reviews, now, current = null) {
   const steps = [];
   let [open, waits] = [null, []];
   const close = (at) => {
@@ -958,7 +1030,7 @@ export function story(rows, reviews, now, blocked = false) {
   let asked = false;
   for (const r of rows) {
     const at = time(r.at);
-    const reason = r.change?.for;
+    const reason = changeReason(r);
     const [name, words, fixed] = OUTCOME[r.kind] ?? [];
     if (name) {
       const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
@@ -982,10 +1054,7 @@ export function story(rows, reviews, now, blocked = false) {
     if (to !== "WAITING") [open.waits, waits] = [waits, []];
     steps.push(open);
   }
-  if (open?.name === "WAITING") {
-    open.waits = waits;
-    if (blocked) open.for = "blocked";
-  }
+  if (open?.name === "WAITING") open.waits = waits;
   const landed = rows.some((r) => r.kind === "evt.lander.landed");
 
   const rounds = [];
@@ -994,17 +1063,20 @@ export function story(rows, reviews, now, blocked = false) {
   for (const s of steps) {
     if (!rounds.length || s.next) rounds.push({ n: rounds.length + 1, begins: s.from, steps: [] });
     const done = s.name === "DONE";
-    const ms = (s.to ?? now) - s.from;
+    // QUEUED covers both eligible and withdrawn issues. Only explicit waits are timed.
+    const timed = !done && !s.beside && s.name !== "QUEUED";
+    const took = timed ? (s.to ?? now) - s.from : null;
     const [did, counts] = DID[s.name] ?? [step(s.name, s.for), "Waiting"];
-    if (!done && !s.beside) spend(counts, ms);
+    if (timed) spend(counts, took);
     for (const w of s.waits) spend("Waiting", w.ms);
+    const live = current?.state === s.name ? current.step : step(s.name, s.for);
     rounds.at(-1).steps.push({
       name: s.name,
       now: s.to === null && !done,
-      says: done ? (landed ? "Landed" : "Closed") : s.to === null ? step(s.name, s.for) : did,
+      says: done ? (landed ? "Landed" : "Closed") : s.to === null ? live : did,
       outcome: [...new Set(s.outcomes.filter(Boolean))].join(", "),
-      from: s.from,
-      took: done || s.beside ? null : ms,
+      from: s === open && s.name === "QUEUED" ? null : s.from,
+      took,
       waits: s.waits.filter((w) => w.ms >= 60_000),
       reviews: [],
     });
@@ -1022,7 +1094,7 @@ export function story(rows, reviews, now, blocked = false) {
 // ---- Health ---------------------------------------------------------------------------
 
 const PURPOSES = {
-  iterate: "to try a change",
+  iterate: "TEST",
   ready: "for a review",
   gate: "to land",
   custom: "as asked by a role",
@@ -1421,15 +1493,27 @@ function store(load, silent) {
  * refuses the record that would tell of it.
  */
 export function machines(docs, now) {
-  return under(docs, LOAD).map(([, load]) => {
+  const hosts = new Map(under(docs, LOAD).map(([, load]) => [load.host, load]));
+  const resources = new Map();
+  for (const unit of ["builder", "tester"]) {
+    for (const [, row] of under(docs, `doc.${unit}.resources.`)) {
+      const { host, used, waiting } = row;
+      const { slots, step_jobs: jobs } = row.in_force?.figures ?? {};
+      if (!hosts.has(host)) hosts.set(host, { host, history: [] });
+      if (!resources.has(host)) resources.set(host, []);
+      resources.get(host).push({ unit, slots, used, waiting, jobs });
+    }
+  }
+  return Array.from(hosts.values(), (load) => {
     const n = load.now ?? {};
-    const silent = now - time(load.at) > 3000 * load.every_s;
+    const silent = !load.at || now - time(load.at) > 3000 * load.every_s;
     const part = (used, all) => (used === undefined || !all ? null : { share: Math.min(100, (100 * used) / all), says: bytes(used, all) });
     const volumes = n.volumes?.length ? n.volumes
       : [{ name: "Disk", used_bytes: n.disk_used_bytes, total_bytes: n.disk_total_bytes, busy_pct: n.disk_busy_pct, bytes_per_s: n.disk_bytes_per_s }];
     const loads = [n.load_1, n.load_5, n.load_15];
     return {
       host: load.host,
+      resources: resources.get(load.host) ?? [],
       at: load.at,
       silent,
       cpu: silent || n.cpu_pct === undefined ? null : { share: n.cpu_pct, says: n.cores ? `of ${n.cores} cores` : "" },
@@ -1443,7 +1527,7 @@ export function machines(docs, now) {
         rate: v.bytes_per_s === undefined ? "" : `${bytes(v.bytes_per_s)}/s`,
       })),
       store: store(load, silent),
-      loads: silent || loads.includes(undefined) ? "" : loads.map((x) => x.toFixed(1)).join(", "),
+      loads: silent || n.load_1 === undefined ? "" : loads.map((x) => x?.toFixed(1) ?? "–").join(", "),
       past: lines(load).map((line) => {
         const all = pieces(load, line);
         const points = all.flat();
@@ -1477,4 +1561,288 @@ export function clock(ms, now, days, locale = []) {
   if (at.toDateString() === today.toDateString()) return time;
   if (Math.abs(ms - now) < days * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
   return `${at.toLocaleDateString(locale, { dateStyle: "medium" })}, ${time}`;
+}
+
+// ---- Rules (schedules, screen rules, repository and fleet limits) ---------------------
+
+const REDACT_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
+  /\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,}/g,
+  /\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,}/g,
+  /\b(?:(?:AKIA|ASIA)[A-Z0-9]{16}|S[UAON][A-Z2-7]{54,56})\b/g,
+  /\b(?:https?|nats|tls):\/\/[^\s/:@]+:[^\s/@]+@/gi,
+  /\b(?:(?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret(?:[_-]access[_-]key)?|authorization)|seed)["']?[ \t]*[:=]{1,2}>?[ \t]*(?:(?:Bearer|Basic|Digest|Negotiate|token)[ \t]+)*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;)\]}]+)/gi,
+  /\b(?:Bearer|Basic)[ \t]+[^\s,;)\]}]{12,}/gi,
+  new RegExp(["(?:/(?:", "ho", "me|Us", "ers)/|[A-Z]:\\\\Us", "ers\\\\)[^\\s\"'<>]+"].join(""), "gi"),
+];
+
+/** Defense-in-depth redaction of known secrets and home paths in rule text. */
+export function redact(value) {
+  if (typeof value !== "string" || !value) return "";
+  let out = value;
+  for (const pattern of REDACT_PATTERNS) out = out.replace(pattern, "[redacted]");
+  return out;
+}
+
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+function duration(secs) {
+  if (typeof secs !== "number" || !Number.isFinite(secs)) return "";
+  const sign = secs < 0 ? "-" : "";
+  const n = Math.abs(secs);
+  if (n === 0) return "0s";
+  if (n % 86_400 === 0) return `${sign}${n / 86_400}d`;
+  if (n % 3_600 === 0) return `${sign}${n / 3_600}h`;
+  if (n % 60 === 0) return `${sign}${n / 60}m`;
+  return `${sign}${n}s`;
+}
+
+function dayMask(bits) {
+  if (typeof bits !== "number" || bits <= 0) return "";
+  const active = WEEKDAYS.map((_, i) => (bits & (1 << i) ? i : -1)).filter((i) => i >= 0);
+  if (!active.length) return "";
+  if (active.length === 7) return "daily";
+  const ranges = [];
+  let [start, end] = [active[0], active[0]];
+  for (const i of active.slice(1)) {
+    if (i === end + 1) end = i;
+    else {
+      ranges.push(start === end ? WEEKDAYS[start] : `${WEEKDAYS[start]}-${WEEKDAYS[end]}`);
+      [start, end] = [i, i];
+    }
+  }
+  ranges.push(start === end ? WEEKDAYS[start] : `${WEEKDAYS[start]}-${WEEKDAYS[end]}`);
+  return ranges.join(", ");
+}
+
+const minuteOfDay = (m) =>
+  typeof m === "number" && Number.isFinite(m)
+    ? `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`
+    : "";
+
+function scheduleSpec(spec) {
+  const s = spec?.schedule;
+  if (!s || typeof s !== "object") return { kind: "", text: "" };
+  if (s.every && typeof s.every === "object") {
+    const { period, offset = 0 } = s.every;
+    const base = `every ${duration(period)}`;
+    const shift = offset > 0 ? ` +${duration(offset)}` : offset < 0 ? ` ${duration(offset)}` : "";
+    return { kind: "every", text: `${base}${shift}`.trim() };
+  }
+  if (s.cron && typeof s.cron === "object") {
+    const parts = ["cron", redact(s.cron.expr), redact(s.cron.tz)].filter(Boolean);
+    return { kind: "cron", text: parts.join(" ") };
+  }
+  if (s.at && typeof s.at === "object") {
+    const secs = s.at.at;
+    if (typeof secs !== "number" || !Number.isFinite(secs)) return { kind: "at", text: "at" };
+    const date = new Date(secs * 1000);
+    const stamp = Number.isNaN(date.getTime()) ? `${secs}s` : date.toISOString().replace(".000Z", "Z");
+    return { kind: "at", text: `at ${stamp}` };
+  }
+  if (s.window && typeof s.window === "object") {
+    const spans = (Array.isArray(s.window.spans) ? s.window.spans : []).map((sp) => {
+      const days = dayMask(sp?.days);
+      const span = [minuteOfDay(sp?.start), minuteOfDay(sp?.end)].filter(Boolean).join("-");
+      return [days, span].filter(Boolean).join(" ");
+    }).filter(Boolean);
+    const tz = redact(s.window.tz);
+    const except = (Array.isArray(s.window.except) ? s.window.except : [])
+      .map((d) => redact(String(d).trim()))
+      .filter(Boolean);
+    const body = spans.join("; ");
+    const zone = tz ? ` (${tz})` : "";
+    const skip = except.length ? `, except ${except.join(", ")}` : "";
+    return { kind: "window", text: `window ${body}${zone}${skip}`.trim() };
+  }
+  return { kind: "", text: redact(JSON.stringify(s)) };
+}
+
+const SCREEN_STATES = {
+  active: { order: 0, says: "Active", mark: "good" },
+  shadow: { order: 1, says: "Shadow", mark: "work" },
+  expired: { order: 2, says: "Expired", mark: "warn" },
+  retired: { order: 3, says: "Retired", mark: "" },
+};
+
+function screenStatus(rule, now) {
+  if (rule?.retired_at) return "retired";
+  const exp = time(rule?.expires);
+  if (exp !== null && exp <= now) return "expired";
+  return rule?.mode === "act" ? "active" : "shadow";
+}
+
+const STALL_LABELS = {
+  stale_after: "Stale task tree",
+  turn_timeout: "Turn timeout",
+  disk_alert_every: "Disk alert repeat",
+  controller_inbox_overdue: "Controller inbox overdue",
+  controller_inbox_alert_every: "Controller inbox alert repeat",
+  operator_silent: "Operator silent",
+  idle_intake_controller: "Idle intake (controller)",
+  idle_intake_owner: "Idle intake (owner)",
+  table_stale: "State table stale",
+  build_request_grace: "Build request grace",
+  backlog_max_age: "Backlog max age",
+  stale_bridge: "Bridge heartbeat stale",
+  stuck_bridge: "Bridge drain stuck",
+  queued_build: "Build queued",
+  shutdown_requeues: "Shutdown requeues window",
+  ready_stalled: "Ready stalled",
+  nightly: "Nightly overdue",
+  min_free_gb: "Minimum free disk",
+  scheduler_stale: "Scheduler heartbeat stale",
+  target_budget_gb: "Build directory budget",
+  schedule_missed: "Schedule missed",
+  restart_hold: "Restart hold",
+  reboot_pending: "Reboot pending",
+  not_run_wait: "Not-run wait",
+  not_run_tries: "Not-run retries",
+  forge_aside: "Forge record set aside",
+  handover: "Worker handover",
+  unbound_work: "Unbound ready work",
+  bound_after_task: "Worker bound after task",
+  round_end_owed: "Round end owed",
+};
+
+function limitValue(key, raw) {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "number") return key.endsWith("_gb") ? `${raw} GB` : String(raw);
+  return redact(String(raw).trim());
+}
+
+/**
+ * Schedules, screen rules, repository limits and fleet limits from `doc.rules.rules`.
+ * Absent or empty sections yield empty lists without assuming optional fields are present.
+ */
+export function rules(docs, now = Date.now()) {
+  const doc = docs?.[RULES];
+  if (!doc || typeof doc !== "object") {
+    return { schedules: [], screen: [], repos: [], limits: [], counts: { active: 0, shadow: 0, expired: 0, retired: 0 } };
+  }
+
+  const schedules = Object.entries(doc.schedules ?? {})
+    .filter(([, entry]) => entry && typeof entry === "object")
+    .map(([key, entry]) => {
+      const name = redact(entry.name || key);
+      const spec = scheduleSpec(entry.spec);
+      return {
+        name,
+        kind: spec.kind,
+        schedule: spec.text,
+        notAfter: duration(entry.spec?.not_after),
+        grace: duration(entry.spec?.grace),
+        by: redact(entry.by),
+        at: entry.at ?? null,
+      };
+    })
+    .sort((a, b) => text(a.name, b.name));
+
+  const counts = { active: 0, shadow: 0, expired: 0, retired: 0 };
+  const screen = Object.entries(doc.screen_rules ?? {})
+    .filter(([, r]) => r && typeof r === "object")
+    .map(([key, r]) => {
+      const status = screenStatus(r, now);
+      counts[status] += 1;
+      const meta = SCREEN_STATES[status];
+      return {
+        id: redact(r.id || key),
+        mode: r.mode === "act" ? "act" : "shadow",
+        status,
+        says: meta.says,
+        mark: meta.mark,
+        kinds: Array.isArray(r.kinds) ? r.kinds.map(redact).filter(Boolean) : [],
+        roles: Array.isArray(r.roles) ? r.roles.map(redact).filter(Boolean) : [],
+        when: redact(r.when),
+        action: redact(r.action),
+        does: redact(r.does),
+        checks: redact(r.checks),
+        reply: redact(r.reply),
+        escalate: redact(r.escalate),
+        cites: redact(r.cites),
+        expires: r.expires ?? null,
+        retiredAt: r.retired_at ?? null,
+        actThread: typeof r.act_thread === "string" ? redact(r.act_thread) : null,
+        shadowReason: redact(r.shadow_reason),
+      };
+    })
+    .sort((a, b) => SCREEN_STATES[a.status].order - SCREEN_STATES[b.status].order || text(a.id, b.id));
+
+  const fleet = doc.fleet && typeof doc.fleet === "object" ? doc.fleet : {};
+  const triage = doc.triage && typeof doc.triage === "object" ? doc.triage : {};
+  const openPrs = fleet.open_prs && typeof fleet.open_prs === "object" ? fleet.open_prs : {};
+  const nightly = new Set(Array.isArray(fleet.nightly_repos) ? fleet.nightly_repos : []);
+  const triageRepos = new Set(Array.isArray(triage.repos) ? triage.repos : []);
+  const startLabels = doc.start_labels && typeof doc.start_labels === "object" ? doc.start_labels : {};
+  const freezes = doc.freezes && typeof doc.freezes === "object" ? doc.freezes : {};
+  const queuePriority = Array.isArray(doc.queue_priority) ? doc.queue_priority : [];
+  const configured = Array.isArray(doc.repos) ? [...new Set(doc.repos)] : [];
+  const seen = new Set(configured);
+  const extras = [...new Set([
+    ...queuePriority,
+    ...Object.keys(openPrs),
+    ...nightly,
+    ...triageRepos,
+    ...Object.keys(startLabels),
+    ...Object.keys(freezes),
+  ])].filter((name) => !seen.has(name)).sort(text);
+  const repos = [...configured, ...extras].map((raw) => {
+    const rank = queuePriority.indexOf(raw);
+    const f = freezes[raw] && typeof freezes[raw] === "object" ? freezes[raw] : null;
+    const untilMs = f?.until ? time(f.until) : null;
+    return {
+      name: redact(raw),
+      priority: rank >= 0 ? rank + 1 : null,
+      openPrs: typeof openPrs[raw] === "number" ? openPrs[raw] : null,
+      nightly: nightly.has(raw),
+      triage: triageRepos.has(raw),
+      startLabels: Array.isArray(startLabels[raw]) ? startLabels[raw].map(redact).filter(Boolean) : [],
+      freeze: f ? {
+        reason: redact(f.reason),
+        by: redact(f.by),
+        at: f.at ?? null,
+        until: f.until ?? null,
+        active: untilMs === null || untilMs > now,
+      } : null,
+    };
+  });
+
+  const limits = [];
+  if (typeof doc.tasks_in_hand === "number") {
+    limits.push({ key: "tasks_in_hand", name: "Tasks in hand", value: String(doc.tasks_in_hand), scope: "fleet" });
+  }
+  if (typeof fleet.feature_intake === "boolean") {
+    limits.push({ key: "fleet.feature_intake", name: "Feature intake", value: fleet.feature_intake ? "on" : "off", scope: "fleet" });
+  }
+  if (typeof fleet.idle_intake_minutes === "number") {
+    limits.push({ key: "fleet.idle_intake_minutes", name: "Idle intake", value: `${fleet.idle_intake_minutes} min`, scope: "fleet" });
+  }
+  if (typeof fleet.priority_idle_minutes === "number") {
+    limits.push({ key: "fleet.priority_idle_minutes", name: "Priority idle intake", value: `${fleet.priority_idle_minutes} min`, scope: "fleet" });
+  }
+  if (typeof fleet.status_post_every === "string" && fleet.status_post_every.trim()) {
+    limits.push({ key: "fleet.status_post_every", name: "Status post every", value: redact(fleet.status_post_every.trim()), scope: "fleet" });
+  }
+  if (typeof triage.new_issues === "number") {
+    limits.push({ key: "triage.new_issues", name: "Triage after new issues", value: String(triage.new_issues), scope: "triage" });
+  }
+  if (typeof triage.schedule === "string" && triage.schedule.trim()) {
+    limits.push({ key: "triage.schedule", name: "Triage schedule", value: redact(triage.schedule.trim()), scope: "triage" });
+  }
+  const drains = fleet.builder_drains && typeof fleet.builder_drains === "object" ? fleet.builder_drains : {};
+  for (const [label, reason] of Object.entries(drains).sort(([a], [b]) => text(a, b))) {
+    limits.push({ key: `fleet.builder_drains.${redact(label)}`, name: `Builder drain: ${redact(label)}`, value: redact(String(reason ?? "")), scope: "fleet" });
+  }
+  const stalls = doc.stall_limits && typeof doc.stall_limits === "object" ? doc.stall_limits : {};
+  for (const [key, raw] of Object.entries(stalls).sort(([a], [b]) => text(a, b))) {
+    if (raw === null || raw === undefined) continue;
+    limits.push({
+      key: `stall_limits.${redact(key)}`,
+      name: STALL_LABELS[key] ?? redact(key),
+      value: limitValue(key, raw),
+      scope: "stall",
+    });
+  }
+
+  return { schedules, screen, repos, limits, counts };
 }

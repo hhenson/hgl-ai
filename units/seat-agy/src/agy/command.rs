@@ -108,7 +108,7 @@ fn command_with_policy(
     }
 }
 
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Antigravity names a model with its effort: `SLUG-EFFORT`, unless the slug has one.
 pub fn agy_model(model: &str, effort: Option<&str>) -> String {
     match effort {

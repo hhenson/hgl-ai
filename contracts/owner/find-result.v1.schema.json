@@ -86,7 +86,7 @@
                   }
                 },
                 {
-                  "description": "In a decision, or a decision that the filters alone chose.",
+                  "description": "In a decision, or a decision that the filters alone chose. Omit `at`. Include `before` or `after` only with `hit` (reader check).",
                   "required": [
                     "decision"
                   ],
@@ -131,7 +131,7 @@
       "pattern": "^[qc]-[0-9a-f]{8}$"
     },
     "messages": {
-      "description": "place: the messages around the place and the one asked for, each whole, the oldest first; also those that the thread's record leaves out.",
+      "description": "place: the messages around the place and the one asked for, each whole, the oldest first; also those that the thread's record leaves out. The list cannot be empty (reader check).",
       "type": "array",
       "items": {
         "$ref": "doc.owner.thread.v1.schema.json#/properties/messages/items",

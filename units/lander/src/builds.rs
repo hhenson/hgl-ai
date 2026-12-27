@@ -26,7 +26,7 @@ pub struct Want<'a> {
     pub change: Option<&'a Change>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DispatchPass {
     pub build: u64,
     pub verdict: u64,
@@ -64,7 +64,7 @@ fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
     repository::plan_agrees(run, build)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     let b = id.as_bytes();
     b.len() == 22
         && b.iter().enumerate().all(|(i, c)| match i {
@@ -144,19 +144,6 @@ fn steps(d: &Value) -> impl Iterator<Item = [&Value; 5]> {
 fn build_plan(job: &Value, d: &Value) -> bool {
     if job.get("steps").is_some() {
         return false;
-    }
-    if d["purpose"] == "iterate" {
-        // The request schema validates the trigger. Like builder Identity::of,
-        // compare its actual exclusions in work() via the recorded step rows.
-        // A named test handoff only selects a subsequent tester run.
-        return [job, d].iter().all(|v| {
-            v.get("test").is_none_or(|test| {
-                test.get("release").is_none()
-                    && test["steps"]
-                        .as_array()
-                        .is_some_and(|steps| !steps.is_empty())
-            })
-        });
     }
     let full = match string(&d["purpose"]) {
         // `false` lets the builder of `repository` leave out steps by path.

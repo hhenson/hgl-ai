@@ -1,4 +1,4 @@
-//! The service on the hub in memory, with scripted time.
+// The service on the hub in memory, with scripted time.
 
 use std::sync::Arc;
 
@@ -6,8 +6,7 @@ use chrono::Duration;
 use hgl_ai_kit::{
     About, Answer, Clock as _, Draft, Handled, Hub, HubError, Level, Message, Place, Reply,
     Running, ScriptedClock, Seat, State,
-    hub::{memory::MemoryHub, nats::MAX_MESSAGE_BYTES, relay::RelayHub},
-    testing::relay::PlayedRelay,
+    hub::{memory::MemoryHub, nats::MAX_MESSAGE_BYTES},
 };
 use hgl_ai_owner::{
     command, service,
@@ -1084,77 +1083,7 @@ async fn questions_are_checked() {
     assert!(fleet.pending().await.is_empty() && fleet.sent("note.").is_empty());
 }
 
-/// The record is bounded, and `show` has every word: long texts, and the messages that
-/// the record no longer holds.
-#[tokio::test]
-async fn every_word_is_kept() {
-    let fleet = Fleet::new().await;
-    let mut up = fleet.start().await;
-    fleet.question(&mut up).await;
-    let long = format!("{}END", "w".repeat(200 << 10));
-    fleet.said("r-long", say(Q, &long)).await;
-    let texts = fleet.texts(Q).await;
-    assert!(texts[0].len() <= 16 << 10 && texts[0].contains("shortened in the record"));
-    let note = fleet.notes(1).await.remove(0);
-    assert!(note.2["text"].as_str().unwrap().contains(&long));
-    let mut expected = vec![long];
-    for i in 0..60 {
-        let text = format!("message {i}");
-        fleet.said(&format!("r-{i}"), say(Q, &text)).await;
-        expected.push(text);
-    }
-    let t = fleet.thread(Q).await;
-    assert_eq!(
-        (t["messages"].as_array().unwrap().len(), &t["older"]),
-        (50, &json!(11))
-    );
-    let full = fleet.show(&["show", Q]).await.unwrap().value;
-    let all = full["messages"].as_array().unwrap();
-    let bodies: Vec<_> = all.iter().map(|m| m["body"].as_str().unwrap()).collect();
-    assert_eq!(bodies, expected);
-    assert!(full["older"].is_null() && full["cut"].is_null());
-
-    // In a control seat's turn the bridge reads the record alone, and that is said.
-    let bridge = fleet.bus.connect("bridge.host-a");
-    fleet
-        .bus
-        .reads("bridge", &["doc.owner.thread.>".to_owned()]);
-    let relay = PlayedRelay::serve(Arc::new(bridge), "seat-ctl", "controller", &[]).await;
-    let relay = relay.unwrap();
-    let hub = RelayHub::of(&relay.env(), Arc::new(fleet.clock.clone()));
-    let hub = hub.unwrap().unwrap();
-    let list = command::parse(&["list"]).unwrap();
-    let list = command::read(&hub, &list, None).await.unwrap();
-    assert!(list.text.starts_with(Q), "{}", list.text);
-    let show = command::parse(&["show", Q]).unwrap();
-    let shown = command::read(&hub, &show, None).await.unwrap();
-    assert_eq!(shown.value, t);
-    assert!(
-        shown.text.contains("11 older messages are left out"),
-        "{}",
-        shown.text
-    );
-
-    // A request that the record has dropped is known too.
-    let limits = Live::default().refresh().limits();
-    let stored = fleet.bus.stored();
-    let old = stored.iter().find_map(|m| {
-        let m = m.decode().ok()?;
-        (m.env.id == "r-3" && m.env.kind == "req.owner.answer").then_some(m)
-    });
-    let taken = store::take(fleet.owner().as_ref(), &old.unwrap(), &limits, None).await;
-    let Ok(store::Outcome::Taken(taken)) = taken else {
-        panic!("{taken:?}")
-    };
-    assert!(taken.repeated);
-    assert_eq!(fleet.thread(Q).await["older"], 11);
-
-    // More than a note holds is refused, and nothing is written.
-    let huge = "\"".repeat(MAX_MESSAGE_BYTES / 2 - 2000);
-    let refused = fleet.owner_says("console", "r-huge", say(Q, &huge)).await;
-    assert!(refusal(&refused).contains("too long to deliver"));
-    assert_eq!(fleet.thread(Q).await["older"], 11);
-}
+crate::integration_items!("tests_unit.rs");
 
 /// The note clips a long option, and the thread keeps it whole: an answer that would not fit
 /// there is refused before anything is written, and a shorter one is taken.
@@ -1736,6 +1665,78 @@ async fn a_stopped_unit_finishes_a_decision() {
     }
 }
 
+/// The process ends right before or right after `evt.owner.decided` is published, and starts
+/// again once the hub no longer knows the event's id: one that is on the hub is not published
+/// again.
+#[tokio::test]
+async fn a_decision_event_goes_out_once_also_after_a_day() {
+    let kind = "evt.owner.decided";
+    for kind_of in ["decide", "correct", "strike"] {
+        for cut in ["before publish", "before place", "before clear"] {
+            let fleet = Fleet::new().await;
+            let up = fleet.start().await;
+            let c = fleet.said("r-0", start("The wording")).await;
+            let body = match kind_of {
+                "decide" => decide(&c, "Release weekly."),
+                "correct" => {
+                    let d = fleet.decides("r-a", decide(&c, "Release weekly.")).await;
+                    correct(&c, &d, json!({ "line": "Release every two weeks." }))
+                }
+                _ => {
+                    let d = fleet.decides("r-a", decide(&c, "Release weekly.")).await;
+                    strike(&c, &d)
+                }
+            };
+            // Every event is read. The service is stopped, so nothing goes on with the input
+            // before the next start.
+            fleet.check("h-1", "inputs").await;
+            up.stop().await.unwrap();
+            let tries = || {
+                let all = fleet.bus.sent_calls();
+                all.iter().filter(|(subject, _)| subject == kind).count()
+            };
+            let before = tries();
+            let record = format!("doc.owner.thread.{c}");
+            let sent = cut != "before publish";
+            // The record, then the event's place on it, then the pending document's end.
+            match cut {
+                "before publish" => fleet.bus.cut(kind, 0),
+                "before place" => fleet.bus.cut(&record, 1),
+                _ => fleet.bus.cut("doc.owner.pending.r-1", 2),
+            }
+            let request = json!({ "env": { "id": "r-1", "kind": "req.owner.answer", "v": 1,
+                "time": "20261218T182000Z", "sender": "console" }, "body": body });
+            let place = Place::new("REQ", 1);
+            let request = Message::decode(request.to_string().as_bytes(), place).unwrap();
+            let limits = Live::default().refresh().limits();
+            let taken = store::take(fleet.owner().as_ref(), &request, &limits, None).await;
+            let stopped = matches!(taken, Ok(store::Outcome::Unfinished(_)));
+            assert!(stopped, "{kind_of} {cut}: {taken:?}");
+            assert_eq!(tries(), before + usize::from(sent), "{kind_of} {cut}");
+            assert_eq!(fleet.pending().await.len(), 1, "{kind_of} {cut}");
+
+            // Others go on meanwhile.
+            fleet
+                .seat_says(worker(), "q-4567cdef", "ask-2", ask())
+                .await;
+            fleet.clock.advance(Duration::hours(25));
+            let up = fleet.start().await;
+            assert!(fleet.pending().await.is_empty(), "{kind_of} {cut}");
+            // The hub in memory knows an id for ever, so the tries are counted.
+            assert_eq!(tries(), before + 1, "{kind_of} {cut}");
+            let own = fleet.bus.stored().into_iter().rfind(|m| m.subject == kind);
+            let place = own.unwrap().place.seq;
+            assert_eq!(fleet.thread(&c).await["seq"], place, "{kind_of} {cut}");
+
+            // Asked again after its end, it does not go out again either.
+            fleet.owner_says("console", "r-1", body).await;
+            assert_eq!(tries(), before + 1, "{kind_of} {cut}");
+            assert!(fleet.pending().await.is_empty(), "{kind_of} {cut}");
+            up.stop().await.unwrap();
+        }
+    }
+}
+
 /// A change of the rules that names a thread is on it, once; one that names none, or a
 /// thread that is not here, is on none.
 #[tokio::test]
@@ -2277,3 +2278,5 @@ async fn words_that_do_not_go_are_named() {
     let long = "\"".repeat(MAX_MESSAGE_BYTES / 2);
     assert!(keep(4, &long).unwrap_err().to_string().contains("too long"));
 }
+
+include!("../../../ci/v3-unit.rs");

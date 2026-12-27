@@ -221,6 +221,36 @@ async fn opened_before(hub: &dyn Hub, line: &Line, end: u64) -> Result<Option<u6
     Ok(None)
 }
 
+/// An issue opening alone does not prove a boundary: its PR can stay open
+/// throughout. Require the coordinator's recorded end after the older work.
+async fn ended_between(
+    hub: &dyn Hub,
+    line: &Line,
+    owner: &Task,
+    after: u64,
+    before: u64,
+    reads: usize,
+) -> Result<bool> {
+    let mut rows = line.of("evt.coordinator.decision");
+    rows.retain(|(_, at)| after < *at && *at < before);
+    let Some(events) = kept(hub, &rows, reads).await? else {
+        return Ok(false);
+    };
+    Ok(events.iter().any(|m| {
+        m.env.sender == "coordinator"
+            && m.env.v == 2
+            && m.env.about.as_ref().is_some_and(|a| {
+                a.repo.as_deref() == Some(owner.repo.as_str()) && a.issue == Some(owner.issue)
+            })
+            && m.body["rule"] == "task-end"
+            && m.body["state"] == "applied"
+            && matches!(m.body["action"].as_str(), Some("closed" | "landed"))
+            && m.body["trigger"]
+                .as_u64()
+                .is_some_and(|at| at == 0 || after < at && at < before)
+    }))
+}
+
 /// Where the pull request landed, by the timeline of its task.
 enum Landing {
     At(u64),
@@ -360,7 +390,10 @@ async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules, reads: usize) -> Result<
     {
         // The turns of an earlier life wrote another change.
         let (early, late) = turns.split_at(turns.partition_point(|m| m.place.seq < began));
-        if !early.is_empty() && !joined(early, late) {
+        if let Some(last) = early.last()
+            && !joined(early, late)
+            && ended_between(hub, &line, &owner, last.place.seq, began, reads).await?
+        {
             found = chain(late, &owner, head, rules).or(found);
         }
     }
@@ -435,6 +468,8 @@ struct Plan {
     pick: Result<(Intent, bool), Refusal>,
     /// What usage holds back, if no reviewer can be picked.
     spent: BTreeSet<Offered>,
+    /// Refused stage offers waiting on an allowance, keyed by worker role.
+    waiting: BTreeMap<String, BTreeSet<Offered>>,
 }
 
 impl Row {
@@ -706,14 +741,7 @@ impl Handling<'_> {
         let revision = rules_doc.revision;
         let rules: Rules = serde_json::from_value(rules_doc.value)?;
         let mut snapshot = j.snapshot(hub).await?;
-        j.row.proofs.restore(&mut snapshot);
-        // A retry competes for its own reservation, never against it.
-        if let Some(order) = &j.row.routing.review
-            && let Some((w, b)) = &order.intent.reviewer
-            && snapshot.pending.get(w) == Some(b)
-        {
-            snapshot.pending.remove(w);
-        }
+        j.row.restore_review_proofs(&mut snapshot);
         let mut work = j.row.work.clone();
         work.writers.extend(landed.writers.iter().cloned());
         work.class = Some(landed.class.complexity);
@@ -721,7 +749,8 @@ impl Handling<'_> {
         snapshot.tasks.insert(task.clone(), work);
         self.reading.restore(hub, &task, &mut snapshot).await?;
         let usage = self.reading.usage(hub).await?;
-        let signed_out = allowance::signed_out(hub).await?;
+        let (signed_out, waiting) = allowance::state(hub).await?;
+        snapshot.waiting_offers = waiting;
         let now = hub.clock().now();
         let doc = PolicyDoc::read(hub).await.map_err(anyhow::Error::msg)?;
         ensure!(doc.revision() == revision.0, "rules changed during review");
@@ -757,6 +786,8 @@ impl Handling<'_> {
         let held = Held::No;
         let judgement = judge_held(Ok(&doc), &facts, &[], &tuning, &held);
         let row = &j.row;
+        let mut stage_waits = BTreeMap::new();
+        let mut allowance_wait = false;
         let pick = alternatives_for(
             &doc,
             &facts,
@@ -768,31 +799,24 @@ impl Handling<'_> {
                 let w = task.worker(&stage.role(index));
                 let seat = w.seat();
                 let key = seat.key()?;
-                let b = pool.pick_reviewer(&w, landed.class.complexity, |b| {
-                    let model = b.model.as_deref().ok_or("no reviewer model")?;
-                    let family = pool.rules.family(model)?;
-                    b.account.as_ref().ok_or("no reviewer account")?;
-                    // Also where the stage would take the writer's family.
-                    if landed.writers.contains(family) {
-                        return Err(format!("{family} wrote the change"));
-                    }
-                    let prospective = Receipt {
-                        seq: u64::MAX,
-                        seat: key.clone(),
-                        family: family.into(),
-                        model: model.into(),
-                        effort: row.proofs.effort(&w, b, family, pool.snapshot),
-                        runtime: KnownFact::Unknown("not recorded by receipt".into()),
-                        proof: ProofFact::Proven {
-                            kind: Proof::Bridge,
-                            note: None,
-                        },
-                        main: MainFact::Current,
-                        carry: Carry::Exact,
-                        verdict: "clean".into(),
-                    };
-                    refuses(&prospective).map_or(Ok(()), Err)
-                })?;
+                let b = pool.pick_reviewer_waiting(
+                    &w,
+                    landed.class.complexity,
+                    &mut stage_waits,
+                    &mut allowance_wait,
+                    |b| {
+                        let model = b.model.as_deref().ok_or("no reviewer model")?;
+                        let family = pool.rules.family(model)?;
+                        b.account.as_ref().ok_or("no reviewer account")?;
+                        // Also where the stage would take the writer's family.
+                        if landed.writers.contains(family) {
+                            return Err(format!("{family} wrote the change"));
+                        }
+                        let prospective =
+                            row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
+                        refuses(&prospective).map_or(Ok(()), Err)
+                    },
+                )?;
                 let reason = format!(
                     "landed without a review: path {} stage {}",
                     path.id, stage.id
@@ -805,9 +829,16 @@ impl Handling<'_> {
                 Ok(ask)
             },
         );
-        let spent = match &pick {
-            Ok(_) => BTreeSet::new(),
-            Err(_) => rules.spent(&usage, &signed_out, now),
+        let (spent, waiting) = match &pick {
+            Ok(_) => (BTreeSet::new(), BTreeMap::new()),
+            Err(_) => (
+                rules.spent(&usage, &signed_out, now),
+                if allowance_wait {
+                    stage_waits
+                } else {
+                    BTreeMap::new()
+                },
+            ),
         };
         let pick = pick.map(|ask| {
             let bind = ask.reviewer.as_ref().is_some_and(|(w, b)| {
@@ -821,6 +852,7 @@ impl Handling<'_> {
             change,
             pick,
             spent,
+            waiting,
         })
     }
 
@@ -1038,9 +1070,14 @@ impl Handling<'_> {
                 Err(why) => {
                     let bytes = self.tuning.get().escalation_bytes;
                     let want = Intent::refused(&plan.change, &plan.rules, why, bytes);
-                    let new = j.row.routing.await_usage(at, plan.spent);
+                    let waiting = if matches!(want.waits, Some(For::Room | For::Allowance)) {
+                        plan.waiting
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let new = j.row.routing.await_usage(at, plan.spent, waiting);
                     let old = j.row.routing.review.as_ref();
-                    let old = old.filter(|o| o.matches(&want, plan.revision));
+                    let old = old.filter(|o| o.matches(&want, Some(plan.revision)));
                     let done = match old.map(|o| o.sent) {
                         // It is on record.
                         Some(true) => {
@@ -1050,7 +1087,11 @@ impl Handling<'_> {
                             Ok(())
                         }
                         Some(false) => {
-                            if let Some(old) = &mut j.row.routing.review {
+                            // A published decision includes the rules revision.
+                            if let Some(old) = &mut j.row.routing.review
+                                && old.revision != plan.revision
+                                && hub.fetch(&old.id).await?.is_none()
+                            {
                                 old.revision = plan.revision;
                             }
                             *rev = j.save(hub, Some(*rev)).await?;

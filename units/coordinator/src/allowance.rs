@@ -13,7 +13,7 @@
 //! (#4135). Until a reading from after that turn, its account counts as spent.
 use crate::{Rules, Task, UsageRecord};
 use anyhow::Result;
-use futures::{FutureExt, StreamExt, stream::SelectAll};
+use futures::{FutureExt, StreamExt};
 use hgl_ai_kit::{Hub, HubError, Revision, Time, clock::parse_stamp};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -44,7 +44,7 @@ pub(crate) struct Reading {
 
 /// A model on an account, as the mix offers it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Offered {
+pub struct Offered {
     pub account: String,
     pub model: String,
 }
@@ -55,9 +55,16 @@ pub(crate) struct Short {
     /// The event of that try. It names the one wake.
     pub at: u64,
     pub spent: BTreeSet<Offered>,
+    /// The refused stage offers that held this task back for an allowance,
+    /// keyed by worker role. Kept distinct from the fleet-wide `spent` wake
+    /// list so only this task's own refused offers retain priority across a
+    /// reset.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<String, BTreeSet<Offered>>,
 }
 
 pub(crate) type Listed = BTreeMap<Task, Short>;
+pub(crate) type Waiting = BTreeMap<Task, BTreeMap<String, BTreeSet<Offered>>>;
 
 /// The list, and the usage documents that the bridges' readings go to. A
 /// document that is not written yet is in no listing of the hub, so its name
@@ -67,8 +74,10 @@ struct Known {
     waits: Listed,
     accounts: BTreeSet<String>,
     logins: BTreeMap<Login, Signed>,
-    /// By login, when a turn last ended on its spent allowance.
+    /// Older documents named no host. Keep their cutoffs until later readings.
     ran_out: BTreeMap<String, String>,
+    /// The last quota end by the host of the turn and its login.
+    ran_out_by_host: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// Whether a login is signed in, and the event that last changed it. One that
@@ -88,6 +97,8 @@ struct Saved {
     logins: Vec<Kept>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ran_out: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ran_out_by_host: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,6 +127,7 @@ impl Known {
             accounts: saved.accounts,
             logins: logins.collect(),
             ran_out: saved.ran_out,
+            ran_out_by_host: saved.ran_out_by_host,
         })
     }
 
@@ -168,6 +180,20 @@ pub(crate) async fn signed_out(hub: &dyn Hub) -> Result<BTreeSet<Login>> {
     Ok(Known::read(hub).await?.0.signed_out())
 }
 
+/// The logins that are signed out, and the refused stage offers each task
+/// waits for an allowance on (from the same document).
+pub(crate) async fn state(hub: &dyn Hub) -> Result<(BTreeSet<Login>, Waiting)> {
+    let (known, _) = Known::read(hub).await?;
+    let out = known.signed_out();
+    let waiting = known
+        .waits
+        .into_iter()
+        .filter(|(_, short)| !short.waiting.is_empty())
+        .map(|(task, short)| (task, short.waiting))
+        .collect();
+    Ok((out, waiting))
+}
+
 /// Whether this turn is over and its allowance ran out. The bridge states it as
 /// `ended`: only an outcome `failed` has the phase of that name.
 pub(crate) fn spent_by(turn: &serde_json::Value) -> bool {
@@ -176,14 +202,19 @@ pub(crate) fn spent_by(turn: &serde_json::Value) -> bool {
 
 /// Record that this turn of any seat ended on a spent allowance, if it did.
 pub(crate) async fn ran_out(hub: &dyn Hub, turn: &serde_json::Value) -> Result<()> {
-    let (Some(login), Some(ended)) = (turn["account"].as_str(), turn["ended_at"].as_str()) else {
+    let (Some(host), Some(login), Some(ended)) = (
+        turn["host"].as_str(),
+        turn["account"].as_str(),
+        turn["ended_at"].as_str(),
+    ) else {
         return Ok(());
     };
     if !spent_by(turn) || parse_stamp(ended).is_none() {
         return Ok(());
     }
     update(hub, |known| {
-        let at = known.ran_out.entry(login.into()).or_default();
+        let logins = known.ran_out_by_host.entry(host.into()).or_default();
+        let at = logins.entry(login.into()).or_default();
         // The stamps have one width, so their text orders them.
         if at.as_str() < ended {
             *at = ended.into();
@@ -201,7 +232,12 @@ pub(crate) async fn since_turns(
 ) -> Result<Vec<UsageRecord>> {
     let (known, _) = Known::read(hub).await?;
     for r in &mut usage {
-        let ended = r.login.as_ref().and_then(|login| known.ran_out.get(login));
+        let Some(login) = &r.login else { continue };
+        let local = known
+            .ran_out_by_host
+            .get(&r.host)
+            .and_then(|m| m.get(login));
+        let ended = local.max(known.ran_out.get(login));
         if ended.is_some_and(|at| parse_stamp(&r.collected_at) <= parse_stamp(at)) {
             r.limit_reached.get_or_insert_with(|| "turn".into());
         }
@@ -247,6 +283,7 @@ async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<Known> {
                 .map(|(login, signed)| Kept { login, signed })
                 .collect(),
             ran_out: known.ran_out,
+            ran_out_by_host: known.ran_out_by_host,
         })?;
         let written = match revision {
             Some(r) => hub.doc_update(WAITS, value, r).await,
@@ -264,7 +301,7 @@ async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<Known> {
 /// Publish a wake if a listed task can use an account again. One wake offers
 /// the room to every task that waits, so give no more than one for each look.
 /// Gives the time at which the next stop ends by itself.
-async fn look(hub: &dyn Hub, known: &Known) -> Result<Option<Time>> {
+async fn look(hub: &dyn Hub, known: &Known, kept: &crate::Kept) -> Result<Option<Time>> {
     let waits = &known.waits;
     if waits.is_empty() {
         return Ok(None);
@@ -274,12 +311,8 @@ async fn look(hub: &dyn Hub, known: &Known) -> Result<Option<Time>> {
     let Some(rules) = rules.and_then(|d| serde_json::from_value::<Rules>(d.value).ok()) else {
         return Ok(None);
     };
-    let mut usage: Vec<UsageRecord> = Vec::new();
-    for key in hub.doc_keys(ACCOUNTS).await? {
-        let doc = hub.doc_get(&key).await?;
-        usage.extend(doc.and_then(|d| serde_json::from_value(d.value).ok()));
-    }
-    let usage = since_turns(hub, usage).await?;
+    let reading = crate::dispatch::Reading::new(kept, crate::Tuning::default());
+    let usage = reading.usage(hub).await?;
     let now = hub.clock().now();
     let out = known.signed_out();
     for (task, short) in waits {
@@ -302,39 +335,40 @@ async fn look(hub: &dyn Hub, known: &Known) -> Result<Option<Time>> {
 /// Look once at what is listed now.
 pub(crate) async fn wakes(hub: &dyn Hub) -> Result<()> {
     let (known, _) = Known::read(hub).await?;
-    look(hub, &known).await.map(drop)
+    look(hub, &known, &crate::Kept::default()).await.map(drop)
 }
 
 /// Follow the list and, while a task is on it, the usage documents. As in
 /// `wake`, each look follows the opened watches, and a restart resumes from the
 /// list.
-pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
+pub(crate) async fn watch(hub: Arc<dyn Hub>, kept: crate::Kept) -> Result<()> {
     let mut lists = hub.doc_watch(WAITS).await?;
     let clock = hub.clock();
     let (mut known, _) = Known::read(hub.as_ref()).await?;
-    let mut accounts = SelectAll::new();
-    let mut watched = BTreeSet::new();
+    let mut accounts = None;
     loop {
         if known.waits.is_empty() {
-            accounts = SelectAll::new();
-            watched.clear();
-        } else {
-            let written = hub.doc_keys(ACCOUNTS).await?;
-            for key in written.into_iter().chain(known.accounts.iter().cloned()) {
-                if !watched.contains(&key) {
-                    accounts.push(hub.doc_watch(&key).await?);
-                    watched.insert(key);
-                }
-            }
+            accounts = None;
+        } else if accounts.is_none() {
+            accounts = Some(hub.doc_watch_all(ACCOUNTS).await?);
         }
         // One look serves every change that is here already.
-        while let Some(Some(doc)) = accounts.next().now_or_never() {
-            doc?;
+        if let Some(docs) = &mut accounts {
+            while let Some(doc) = docs.next().now_or_never() {
+                let Some(doc) = doc else { return Ok(()) };
+                doc?;
+            }
         }
-        let next = look(hub.as_ref(), &known).await?;
+        let next = look(hub.as_ref(), &known, &kept).await?;
         let due = async {
             match next {
                 Some(at) => clock.until(at).await,
+                None => futures::future::pending().await,
+            }
+        };
+        let account = async {
+            match &mut accounts {
+                Some(docs) => docs.next().await,
                 None => futures::future::pending().await,
             }
         };
@@ -348,7 +382,8 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
                     Known::decode(doc.value)?
                 };
             }
-            Some(doc) = accounts.next(), if !accounts.is_empty() => {
+            doc = account => {
+                let Some(doc) = doc else { return Ok(()) };
                 doc?;
             }
             () = due => (),

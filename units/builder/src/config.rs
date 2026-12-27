@@ -9,8 +9,12 @@ pub mod lan;
 pub struct Builder {
     /// Builds at a time. A restart applies a change.
     pub concurrency: u32,
+    /// Live override. Without it, use at least one place even on a serial lane.
+    pub slots: Option<u32>,
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
+    pub step_idle_min_percent: Option<u32>,
+    pub step_idle_wait_seconds: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
     pub step_small_mib: Option<u32>,
     pub step_small_total_mib: Option<u32>,
@@ -21,15 +25,24 @@ pub struct Builder {
     pub step_unmeasured_gib: Option<u32>,
     pub step_peak_runs: Option<u32>,
     pub step_peaks_kept: Option<u32>,
-    pub step_min_jobs: Option<u32>,
-    pub step_sdk_jobs: Option<u32>,
+    // Accept old host files during rollout. Never publish or apply the retired floor.
+    #[serde(rename = "step_min_jobs", skip_serializing)]
+    pub _legacy_step_min_jobs: Option<u32>,
+    pub step_jobs: Option<u32>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub jobs_by_step: std::collections::BTreeMap<String, u32>,
+    #[serde(rename = "step_sdk_jobs", skip_serializing)]
+    pub _legacy_step_sdk_jobs: Option<u32>,
     pub step_max_parallel: Option<u32>,
-    pub step_cpu_sample_ms: Option<u32>,
-    pub step_cpu_burst_ms: Option<u32>,
+    #[serde(rename = "step_cpu_sample_ms", skip_serializing)]
+    pub _legacy_step_cpu_sample_ms: Option<u32>,
+    #[serde(rename = "step_cpu_burst_ms", skip_serializing)]
+    pub _legacy_step_cpu_burst_ms: Option<u32>,
     pub step_poll_ms: Option<u32>,
     pub step_artifacts_mib: Option<u32>,
     pub step_wait_report_gib: Option<u32>,
-    pub step_wait_report_cores: Option<u32>,
+    #[serde(rename = "step_wait_report_cores", skip_serializing)]
+    pub _legacy_step_wait_report_cores: Option<u32>,
 }
 pub fn expand(s: &str) -> std::io::Result<PathBuf> {
     match s.strip_prefix("~/") {

@@ -59,11 +59,11 @@ use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision,
-    Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable,
-    check_event_filters, check_inbox_filters, check_kv_key, check_message_stream, check_name,
-    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_sender,
-    is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
+    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
+    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
+    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
+    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
+    is_sender, is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -98,7 +98,8 @@ pub const IDENTITY_MARK: &str = "_identity";
 /// The layout marks per-host keys separately. A fixed identity may also contain dots.
 pub(crate) const HOST_MARK: &str = "_host";
 /// The marks of what a key reads, `_read.<filter>` for each event, note and document
-/// filter, as [`IDENTITY_MARK`] grants nothing. A key with none is of a layout that was
+/// filter or a narrow `info.<stream>` or `canary.<bucket>` grant. Like [`IDENTITY_MARK`]
+/// the marks grant nothing on the server. A key with none is of a layout that was
 /// given no `unit.toml`: it reads all that the hub lets it.
 pub(crate) const READ_MARK: &str = "_read";
 /// Where an identity asks the hub what it knows of its own key: account and rights.
@@ -185,6 +186,8 @@ struct Ids {
     from: u64,
     /// The first and the last place of each id.
     places: HashMap<String, (u64, u64)>,
+    /// Only repeated ids need links from one copy to the next.
+    next: HashMap<u64, u64>,
 }
 
 impl Ids {
@@ -194,17 +197,37 @@ impl Ids {
 
     fn add(&mut self, id: Option<&str>, seq: u64) {
         if let Some(id) = id {
-            let place = self.places.entry(id.to_owned()).or_insert((seq, seq));
-            place.1 = seq;
+            if let Some((_, last)) = self.places.get_mut(id) {
+                self.next.insert(*last, seq);
+                *last = seq;
+            } else {
+                self.places.insert(id.to_owned(), (seq, seq));
+            }
         }
         self.through = seq;
     }
 
-    /// Drop the ids whose messages are all below `from`. One with a later message stays,
-    /// and [`NatsHub::find`] reads all again when it finds the first one gone.
+    /// The first copy was deleted, possibly from the middle of the stream.
+    fn lost_first(&mut self, id: &str, seq: u64) {
+        if let Some(next) = self.next.remove(&seq) {
+            self.places.get_mut(id).unwrap().0 = next;
+        } else {
+            self.places.remove(id);
+        }
+    }
+
+    /// Advance to the first surviving copy without rereading unrelated headers.
     fn drop_below(&mut self, from: u64) {
         if self.from < from {
-            self.places.retain(|_, (_, last)| *last >= from);
+            self.places.retain(|_, (first, _)| {
+                while *first < from {
+                    let Some(next) = self.next.remove(first) else {
+                        return false;
+                    };
+                    *first = next;
+                }
+                true
+            });
             self.from = from;
         }
     }
@@ -669,7 +692,9 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
     ) -> Result<SendReceipt> {
-        let sent = self.put_where(subject, msg_id, msg, headers, false).await?;
+        let sent = self
+            .put_where(subject, msg_id, msg, headers, false, None)
+            .await?;
         Ok(sent.expect("a put on no condition is stored"))
     }
 
@@ -683,6 +708,7 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
         first: bool,
+        expected_events_tail: Option<u64>,
     ) -> Result<Option<SendReceipt>> {
         msg.env
             .check()
@@ -700,6 +726,10 @@ impl NatsHub {
             None => Publish::build(),
         };
         let publish = publish.message_id(msg_id).payload(bytes.into());
+        let publish = match expected_events_tail {
+            Some(seq) => publish.expected_last_sequence(seq),
+            None => publish,
+        };
         let publish = match first {
             true => publish.expected_last_subject_sequence(0),
             false => publish,
@@ -710,8 +740,12 @@ impl NatsHub {
             .guarded(subject, async {
                 let ack = conn.js.send_publish(subject.to_owned(), publish).await;
                 let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
+                if let Some(expected) = expected_events_tail
+                    && matches!(&ack, Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence)
+                {
+                    return self.duplicate_event_ack(subject, msg_id, expected).await;
+                }
                 ack.map_err(|e| match e.kind() {
-                    // Not a fault: the subject holds a message.
                     jetstream::context::PublishErrorKind::WrongLastSequence if first => {
                         HubError::Conflict {
                             key: subject.to_owned(),
@@ -733,13 +767,56 @@ impl NatsHub {
         }))
     }
 
-    /// [`Hub::answer`].
-    async fn answer_to(&self, request: &Message, body: Value) -> Result<()> {
-        let first = is_late(&body);
-        let (id, kind) = (&request.env.id, &request.env.kind);
-        let subject = request.env.reply.clone();
-        let subject =
-            subject.ok_or_else(|| HubError::NoRoute(format!("request {id} has no reply")))?;
+    /// Some JetStream versions check the expected sequence before looking up the id.
+    /// An invalid rollup is rejected after that lookup, so this publish can recover
+    /// a live duplicate receipt without storing an event if the id has expired.
+    async fn duplicate_event_ack(
+        &self,
+        subject: &str,
+        id: &str,
+        expected: u64,
+    ) -> Result<jetstream::publish::PublishAck> {
+        use std::error::Error as _;
+
+        let probe = Publish::build()
+            .message_id(id)
+            .header("Nats-Rollup", "invalid");
+        let conn = &self.conn;
+        let what = format!("checking the duplicate receipt for {subject}");
+        let ack = conn
+            .js
+            .send_publish(subject.to_owned(), probe)
+            .await
+            .map_err(|e| conn.failed(&what, e))?
+            .await;
+        match ack {
+            Ok(ack) if ack.duplicate => Ok(ack),
+            Err(e)
+                if e.source()
+                    .and_then(|source| source.downcast_ref::<jetstream::Error>())
+                    .is_some_and(|error| error.error_code() == ErrorCode::STREAM_ROLLUP_FAILED) =>
+            {
+                Err(HubError::Conflict {
+                    key: subject.to_owned(),
+                    expected,
+                })
+            }
+            Err(e) => Err(conn.failed(&what, e)),
+            Ok(_) => Err(HubError::Invalid(format!(
+                "{what}: the hub stored the probe"
+            ))),
+        }
+    }
+
+    async fn answer_to(&self, request: &Message, body: Value, first: bool) -> Result<()> {
+        let mut target = request.reply_target()?;
+        target.about.clone_from(&request.env.about);
+        self.answer_target(&target, body, first).await
+    }
+
+    async fn answer_target(&self, target: &ReplyTarget, body: Value, first: bool) -> Result<()> {
+        target.check()?;
+        let (id, kind, subject) = (&target.id, &target.kind, &target.subject);
         // `reply.v1`: it names the request it answers.
         if body.get("id").and_then(Value::as_str) != Some(id.as_str()) {
             let why = format!("a reply to {id} names another request");
@@ -751,9 +828,7 @@ impl NatsHub {
         let rest = subject.strip_prefix(&format!("{REPLY_PREFIX}.{unit}."));
         let tokens: Vec<&str> = rest.unwrap_or_default().split('.').collect();
         let ours = match tokens[..] {
-            [nkey, _] if kind.starts_with("req.") && is_token(nkey) => {
-                subject == reply_subject(unit, nkey, kind, id)
-            }
+            [nkey, _] if is_token(nkey) => *subject == reply_subject(unit, nkey, kind, id),
             _ => false,
         };
         if !ours {
@@ -761,11 +836,11 @@ impl NatsHub {
             return Err(HubError::Invalid(why));
         }
         let mut draft = Draft::new(reply_kind(kind), body);
-        draft.about = request.env.about.clone();
+        draft.about = target.about.clone();
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
-        headers.insert(REQUEST_HEADER, binding(request).as_str());
-        self.put_where(&subject, &reply.env.id, &reply, Some(headers), first)
+        headers.insert(REQUEST_HEADER, target.binding.as_str());
+        self.put_where(subject, &reply.env.id, &reply, Some(headers), first, None)
             .await
             .map(drop)
     }
@@ -850,26 +925,35 @@ impl NatsHub {
     /// does not read is refused.
     async fn find(&self, stream: &str, id: &str) -> Result<Option<Message>> {
         let mut ids = self.ids[usize::from(stream == NOTES)].lock().await;
-        // An id that is known has its first place, whatever came later.
-        if let Some(seq) = ids.first(id) {
-            if let Some(raw) = self.raw(stream, seq).await?
-                && msg_id(&raw.headers) == Some(id)
-            {
-                return self.found(stream, raw);
+        for _ in 0..=REOPENS {
+            // Check the stream's lifetime even for a hit: the same id may be at
+            // the same sequence in a new stream, with an earlier copy there too.
+            let info = self.conn.stream_info(stream).await?;
+            let last = info.state.last_sequence;
+            if ids.made != Some(info.created) || last < ids.through {
+                *ids = Ids {
+                    made: Some(info.created),
+                    ..Ids::default()
+                };
             }
-            // It was deleted, or the stream was made again: read all again.
-            *ids = Ids::default();
+            ids.drop_below(info.state.first_sequence);
+            if ids.first(id).is_none() {
+                self.read_ids(stream, last, &mut ids).await?;
+            }
+            let Some(seq) = ids.first(id) else {
+                return Ok(None);
+            };
+            match self.raw(stream, seq).await? {
+                Some(raw) if msg_id(&raw.headers) == Some(id) => return self.found(stream, raw),
+                // It expired between the header and body reads. Check for a
+                // later copy, including any appended since the last read.
+                None => ids.lost_first(id, seq),
+                Some(_) => *ids = Ids::default(),
+            }
         }
-        self.read_ids(stream, &mut ids).await?;
-        let Some(seq) = ids.first(id) else {
-            return Ok(None);
-        };
-        match self.raw(stream, seq).await? {
-            Some(raw) if msg_id(&raw.headers) == Some(id) => self.found(stream, raw),
-            _ => Err(HubError::Invalid(format!(
-                "reading {stream}/{seq}: it went while it was read"
-            ))),
-        }
+        Err(self
+            .conn
+            .away(format!("reading {stream}: the message kept changing")))
     }
 
     fn found(&self, stream: &str, raw: StreamMessage) -> Result<Option<Message>> {
@@ -899,16 +983,7 @@ impl NatsHub {
     /// from it. One that ends early, with a message deleted meanwhile or the last ones lost,
     /// is read on by a new reader, whose count is of what the hub still holds: only that
     /// tells the two apart.
-    async fn read_ids(&self, stream: &str, ids: &mut Ids) -> Result<()> {
-        let info = self.conn.stream_info(stream).await?;
-        let last = info.state.last_sequence;
-        if ids.made != Some(info.created) || last < ids.through {
-            *ids = Ids {
-                made: Some(info.created),
-                ..Ids::default()
-            };
-        }
-        ids.drop_below(info.state.first_sequence);
+    async fn read_ids(&self, stream: &str, last: u64, ids: &mut Ids) -> Result<()> {
         for _ in 0..=REOPENS {
             // No reader where nothing is new: the hub keeps each one a while.
             if last <= ids.through || self.read_ids_on(stream, last, ids).await? {
@@ -1839,8 +1914,15 @@ impl Hub for NatsHub {
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         check_name("evt", &event.kind)?;
         let subject = event.kind.clone();
+        let expected = event.expected_events_tail;
         let msg = self.message(event);
-        self.put_once(&subject, &msg.env.id, &msg).await
+        if expected.is_none() {
+            return self.put_once(&subject, &msg.env.id, &msg).await;
+        }
+        let sent = self
+            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
+            .await?;
+        Ok(sent.expect("an event publish returns a receipt or a conflict"))
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -1920,12 +2002,25 @@ impl Hub for NatsHub {
 
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
         let msg = request.to_host(host)?;
-        let key = format!("pass:{}:{}", msg.env.kind, msg.env.id);
+        // The first pass has the key that an earlier kit gives it.
+        let key = match msg.env.moves {
+            0 => format!("pass:{}:{}", msg.env.kind, msg.env.id),
+            n => format!("pass-{n}:{}:{}", msg.env.kind, msg.env.id),
+        };
         self.put_once(&msg.env.request_subject(), &key, &msg).await
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_to(request, body).await
+        let first = is_late(&body);
+        self.answer_to(request, body, first).await
+    }
+
+    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
+        self.answer_to(request, body, true).await
+    }
+
+    async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
+        self.answer_target(target, body, false).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
@@ -2008,7 +2103,9 @@ impl Hub for NatsHub {
 
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         let (stream, subject) = stream_and_subject(of)?;
-        self.conn.check_read(of)?;
+        if self.conn.check_read(&format!("info.{stream}")).is_err() {
+            self.conn.check_read(of)?;
+        }
         let info = self.conn.stream_info(&stream).await?;
         let created = hub_time(info.created).ok_or_else(|| {
             HubError::Invalid(format!(
@@ -2100,9 +2197,15 @@ impl Hub for NatsHub {
         }
         let (conn, stream) = (&self.conn, format!("KV_{bucket}"));
         let what = format!("reading {name} at {revision}");
+        // A canary grants STREAM.MSG.GET, not a consumer or DIRECT.GET by
+        // sequence. The sequence belongs to the bucket, so check the key too.
+        let canary = conn
+            .reads
+            .as_ref()
+            .is_some_and(|r| r.contains(&format!("canary.{bucket}")));
         // A get by sequence is of any key. An identity that reads some keys only has a
         // reader of this one, from that sequence, in its place.
-        if conn.check_read(&format!("doc.{unit}.>")).is_err() {
+        if !canary && conn.check_read(&format!("doc.{unit}.>")).is_err() {
             let config = pull::Config {
                 deliver_policy: DeliverPolicy::ByStartSequence {
                     start_sequence: revision.0,
@@ -2133,7 +2236,12 @@ impl Hub for NatsHub {
                 Err(e) => Err(conn.failed(&what, e)),
             }
         });
-        match got.await? {
+        let message = if canary {
+            self.raw(&stream, revision.0).await?
+        } else {
+            got.await?
+        };
+        match message {
             Some(m)
                 if m.subject.as_str() == format!("$KV.{bucket}.{key}")
                     && is_put(Some(&m.headers)) =>
@@ -2258,10 +2366,30 @@ mod tests {
         assert_eq!((ids.first("a"), ids.through), (Some(1), 5));
         ids.drop_below(3);
         assert_eq!(ids.first("b"), None);
-        assert_eq!((ids.first("a"), ids.first("c")), (Some(1), Some(4)));
+        assert_eq!((ids.first("a"), ids.first("c")), (Some(3), Some(4)));
+        assert!(ids.next.is_empty());
         ids.drop_below(6);
         assert!(ids.places.is_empty());
         assert_eq!(ids.through, 5);
+    }
+
+    #[test]
+    fn a_deleted_copy_exposes_the_next_even_after_more_headers_arrive() {
+        let mut ids = Ids::default();
+        ids.add(Some("other"), 1);
+        ids.add(Some("a"), 2);
+        assert_eq!(ids.first("a"), Some(2));
+        ids.add(Some("a"), 3);
+        ids.add(Some("a"), 4);
+        assert_eq!(ids.first("a"), Some(2));
+        ids.lost_first("a", 2);
+        assert_eq!(ids.first("a"), Some(3));
+        assert_eq!(ids.first("other"), Some(1));
+        ids.drop_below(4);
+        assert_eq!(ids.first("a"), Some(4));
+        ids.lost_first("a", 4);
+        assert_eq!(ids.first("a"), None);
+        assert_eq!(ids.through, 4);
     }
 
     #[cfg(feature = "integration")]

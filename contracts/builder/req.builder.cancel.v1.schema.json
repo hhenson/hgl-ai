@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Level: the task's. The lander interrupts a pending automatic build by ID after saving doc.lander.cancel for its build. Already finished or absent is a successful no-op.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "reason": {
+      "$ref": "../lander/doc.lander.cancel.v1.schema.json#/properties/reason"
+    }
+  },
+  "required": [
+    "id",
+    "reason"
+  ]
+}

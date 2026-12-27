@@ -1,11 +1,7 @@
 //! The search in the copy of the issues' text (hgl-ai#3982).
 use super::*;
-use crate::command::{self, ask, parse};
 use crate::http::Reply as Page;
-use hgl_ai_kit::{
-    Clock, Draft, Message, Place, Reply, State, Time, clock::utc_stamp, hub::relay::RelayHub,
-    testing::relay::PlayedRelay,
-};
+use hgl_ai_kit::{Clock, Draft, Message, Place, Reply, State, Time, clock::utc_stamp};
 use std::sync::Mutex as Lock;
 
 const API: &str = "https://forge.example/api/v1";
@@ -779,6 +775,36 @@ async fn a_list_does_not_undo_a_change_of_the_same_second() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_list_does_not_bring_back_what_was_deleted_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Leaping(Lock::new("2026-12-18T00:00:00Z".parse().unwrap()));
+    let copy: Arc<std::sync::OnceLock<Arc<find::Texts>>> = Arc::default();
+    let heard = copy.clone();
+    let mut forge = Forge::default();
+    forge.item(1, "Gone", "passkey", "2026-12-17T10:00:00Z");
+    forge.item(2, "Stays", "passkey", "2026-12-17T10:00:00Z");
+    let forge = Lock::new(forge);
+    // It is deleted, and the event of that comes, while the list that shows it is on its way.
+    let script = Arc::new(Scripted::handler(API, move |req| {
+        let mut forge = forge.lock().unwrap();
+        let page = forge.answer(req.url);
+        if req.url.contains("/issues?") && forge.items.remove(&1).is_some() {
+            let now = "2026-12-18T00:00:00Z".parse().unwrap();
+            heard.get().unwrap().hear("alpha", 1, now);
+        }
+        Ok(page)
+    }));
+    let texts = Arc::new(texts(&script, dir.path()));
+    assert!(copy.set(texts.clone()).is_ok());
+    texts.once(&clock).await;
+    let body = json!({"words":"passkey"});
+    let found = answered(&texts, &clock, "operator", body).await;
+    let found = found.value.unwrap();
+    assert_eq!(found["issues"].as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found["issues"][0]["issue"], 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_renamed_label_has_what_carries_it_read_again() {
     let rig = Rig::new();
     rig.forge().items.get_mut(&12).unwrap()["labels"] = json!([{"name":"Codex"}]);
@@ -898,59 +924,7 @@ async fn an_answer_is_bounded_whatever_the_text() {
     assert!(hit["before"].as_str().unwrap().starts_with('\u{2026}'));
 }
 
-/// The command in a control seat's turn: there it goes by the turn's relay.
-#[tokio::test]
-async fn the_command_searches_by_the_relay_of_a_turn() {
-    let rig = Rig::filled().await;
-    let (bus, clock) = MemoryHub::scripted();
-    bus.only("req.forge.*", &["operator", "bridge"]);
-    bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
-    let live = provider(Arc::new(Scripted::new(API)));
-    let mut ingress = fixture(Arc::new(bus.connect(ROLE)), live);
-    Arc::get_mut(&mut ingress).unwrap().find = rig.texts.public();
-    let hub = ingress.hub.clone();
-    let running = Service::new(ROLE, "test", hub.clone())
-        .boot(hub.clock().now(), None)
-        .start(read::Reader(ingress))
-        .await
-        .unwrap();
-    let bridge = Arc::new(bus.connect("bridge.host-a"));
-    let sends = [(find::REQUEST, 1)];
-    let relay = PlayedRelay::serve(bridge, "seat-ctl", "controller", &sends)
-        .await
-        .unwrap();
-    let turn = RelayHub::of(&relay.env(), Arc::new(clock))
-        .unwrap()
-        .unwrap();
-    let run = async |words: &str| {
-        let mut place = command::Place {
-            zone: &chrono::Utc,
-            now: Time::UNIX_EPOCH,
-            read: &mut |_| unreachable!("a search reads no file"),
-        };
-        let asked = parse(&["issues", "find", words, "--open"], &mut place).unwrap();
-        ask(
-            &turn,
-            asked,
-            &command::Caller::default(),
-            &mut std::io::sink(),
-        )
-        .await
-        .unwrap()
-    };
-    let done = run("passkey").await;
-    assert_eq!(done.value["issues"].as_array().unwrap().len(), 1);
-    assert!(
-        done.text.contains("alpha#12  open  Passkeys"),
-        "{}",
-        done.text
-    );
-    assert!(run("nowhere").await.text.starts_with("nothing found\n"));
-    let sent = relay.exchanges();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[0]["request"]["send"]["kind"], find::REQUEST);
-    running.stop().await.unwrap();
-}
+crate::integration_items!("src_adaptor_tests_recording_issues.rs");
 
 #[test]
 fn find_figures_reject_zero_and_oversized_answers() {

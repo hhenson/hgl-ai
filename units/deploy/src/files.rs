@@ -113,6 +113,18 @@ fn within(inner: &Path, outer: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// Check that `taken` and `archive` are separate directories, neither inside the other
+/// (by canonical path or device/inode).
+pub(crate) fn check_separate(taken: &Path, archive: &Path) -> Result<()> {
+    let ctx = "cannot compare `taken` with `manifests`";
+    let mixed = within(taken, archive).context(ctx)? || within(archive, taken).context(ctx)?;
+    ensure!(
+        !mixed,
+        "`taken` and `manifests` of [deploy] must be two directories, neither in the other"
+    );
+    Ok(())
+}
+
 fn denied(e: &anyhow::Error) -> bool {
     let mut causes = e.chain().filter_map(|e| e.downcast_ref::<std::io::Error>());
     causes.any(|e| e.kind() == ErrorKind::PermissionDenied)

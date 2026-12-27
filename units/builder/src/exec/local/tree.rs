@@ -140,10 +140,11 @@ impl Local {
         args: &[&str],
     ) -> Result<std::process::Output> {
         let mut cmd = self.git_command(src, args);
-        let Some(linked) = linked_tree(src, Some(repo))? else {
-            // write-tree locks the index in the checkout's own .git.
-            return Ok(self.launcher.start("git", &[src], &[])?.capture(&cmd)?);
-        };
+        // Concurrent gate proofs need private indexes even for standalone trees.
+        let linked = linked_tree(src, Some(repo))?.unwrap_or_else(|| LinkedTree {
+            common: src.join(".git"),
+            gitdir: src.join(".git"),
+        });
         // merge-tree starts an object transaction even for a fast-forward.
         // write-tree may recreate loose trees when the cache-tree is stale.
         let tmp = tempfile::tempdir()?;

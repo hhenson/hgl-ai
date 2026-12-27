@@ -174,6 +174,11 @@ impl Fixture for Nats {
         js.create_stream(config).await.unwrap();
     }
 
+    async fn window(&self, stream: &str) -> std::time::Duration {
+        let stream = self.hub.admin().get_stream(stream).await.unwrap();
+        stream.cached_info().config.duplicate_window
+    }
+
     async fn check_request_time(&self, message: &Message) {
         // Work-queue retention removes the record on ack. Read it directly
         // before returning it for replay through the service.
@@ -197,6 +202,11 @@ impl Fixture for Nats {
 #[tokio::test]
 async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
+}
+
+#[tokio::test]
+async fn a_malformed_binding_leaves_the_jetstream_reply_readable() {
+    hub_suite::rejects_malformed_binding_without_replacing_reply(&Nats::start().await).await;
 }
 
 /// The suite's fetches by the reads of each unit, on a layout with units (hgl-ai#5184).
@@ -310,69 +320,48 @@ async fn starts(stream: &Stream) -> Vec<DeliverPolicy> {
     all.into_iter().map(|c| c.config.deliver_policy).collect()
 }
 
-/// A later fetch reads on after the last message read. Of two messages of one id the first
-/// is found, whether they are read by one fetch or by two (hgl-ai#4308).
+/// A later fetch reads on after the last message read, even when a cached id
+/// expires. A remade stream invalidates even a hit at the same sequence.
 #[tokio::test]
 async fn a_later_fetch_reads_only_what_is_new() {
     let f = Nats::start().await;
-    let js = f.hub.admin();
-    // The hub refuses a second message of an id only for the shortest time it allows.
-    let old = js.get_stream("EVT").await.unwrap();
-    let mut config = old.cached_info().config.clone();
-    config.duplicate_window = std::time::Duration::from_millis(100);
-    js.delete_stream("EVT").await.unwrap();
-    let stream = js.create_stream(config).await.unwrap();
+    let stream = f.hub.admin().get_stream("EVT").await.unwrap();
     let hub = f.connect("fetch").await;
     let sent = async |id: &str| {
         let event = Draft::new("evt.fetch.x", json!({})).id(id);
         hub.publish(event).await.unwrap().place.seq
     };
-    let place = async |hub: &Arc<dyn Hub>, id: &str| {
-        let found = hub.fetch(id).await.unwrap();
-        found.map(|m| m.place.seq)
-    };
+    let place = async |id: &str| hub.fetch(id).await.unwrap().map(|m| m.place.seq);
     let a = sent("a").await;
     let b = sent("b").await;
-    assert_eq!(place(&hub, "b").await, Some(b));
-    let first = starts(&stream).await;
-    assert_eq!(first.last(), Some(&DeliverPolicy::All));
-    let bytes = stream.get_raw_message(a).await.unwrap().payload;
-    // test-sleeps: exception: no event of the hub tells that the window has passed, only its
-    // answer to a publish does
-    let copy = loop {
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Msg-Id", "a");
-        let copy = js.publish_with_headers("evt.fetch.x", headers, bytes.clone());
-        let ack = copy.await.unwrap().await.unwrap();
-        if !ack.duplicate {
-            break ack.sequence;
-        }
-    };
-    assert_eq!(copy, b + 1);
-    let c = sent("c").await;
-    assert_eq!(place(&hub, "c").await, Some(c));
-    let then = starts(&stream).await;
-    let start_sequence = b + 1;
-    assert_eq!(then.len(), first.len() + 1);
-    assert_eq!(
-        then.last(),
-        Some(&DeliverPolicy::ByStartSequence { start_sequence })
-    );
-    assert_eq!(place(&hub, "a").await, Some(a));
-    // One that has read nothing yet meets both in one read.
-    assert_eq!(place(&f.connect("fetch").await, "a").await, Some(a));
-    // With the first one gone from the stream's start the second is found, also after a
-    // read that dropped what is below that start.
+    assert_eq!(place("b").await, Some(b));
+    assert_eq!(starts(&stream).await, [DeliverPolicy::All]);
+
     f.remove(&Place::new("EVT", a)).await;
-    let e = sent("e").await;
-    assert_eq!(place(&hub, "e").await, Some(e));
-    assert_eq!(place(&hub, "a").await, Some(copy));
+    let c = sent("c").await;
+    assert_eq!(place("a").await, None);
+    assert_eq!(place("c").await, Some(c));
+    let next = DeliverPolicy::ByStartSequence {
+        start_sequence: b + 1,
+    };
+    assert_eq!(starts(&stream).await, [DeliverPolicy::All, next]);
+
+    f.remake("EVT").await;
+    sent("x").await;
+    assert_eq!(sent("b").await, b);
+    sent("z").await;
+    assert_eq!(place("b").await, Some(b));
+    assert_eq!(starts(&stream).await, [DeliverPolicy::All]);
+    assert_eq!(place("c").await, None);
 }
 
 /// A line to the hub at `url` that loses the first delivery with the header line `mark`, and
-/// whether it has. `goes`: the message of that stream and sequence is deleted once the hub
-/// has made a reader and counted what it is to give, before the reader is asked for any.
-async fn lossy(url: &str, mark: &str, goes: Option<(Stream, u64)>) -> (String, Arc<AtomicBool>) {
+/// whether it has. `goes`: delete the message before forwarding the frame with this text.
+async fn lossy(
+    url: &str,
+    mark: &str,
+    goes: Option<(Stream, u64, &'static str)>,
+) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = format!("{mark}\r\n").into_bytes();
     let lost = Arc::new(AtomicBool::new(false));
@@ -404,8 +393,10 @@ async fn lossy(url: &str, mark: &str, goes: Option<(Stream, u64)>) -> (String, A
                             from_hub.read_exact(&mut frame[start..]).await?;
                         }
                         let has = |text: &[u8]| frame.windows(text.len()).any(|w| w == text);
-                        if has(b"consumer_create_response")
-                            && let Some((stream, seq)) = goes.lock().await.take()
+                        if let Some((stream, seq, _)) = goes
+                            .lock()
+                            .await
+                            .take_if(|(_, _, text)| has(text.as_bytes()))
                         {
                             assert!(stream.delete_message(seq).await.unwrap());
                         }
@@ -472,7 +463,7 @@ async fn a_fetch_whose_read_ends_early_reads_on() {
         seqs.push(direct.publish(event).await.unwrap().place.seq);
     }
     let stream = f.hub.admin().get_stream("EVT").await.unwrap();
-    let goes = Some((stream.clone(), seqs[0]));
+    let goes = Some((stream.clone(), seqs[0], "consumer_create_response"));
     let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Id: c", goes).await;
     let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
     let key = f.hub.credential("fetch");
@@ -486,6 +477,28 @@ async fn a_fetch_whose_read_ends_early_reads_on() {
     let last = DeliverPolicy::ByStartSequence { start_sequence };
     let all = starts(&stream).await;
     assert_eq!((all.len(), all.last()), (2, Some(&last)));
+}
+
+#[tokio::test]
+async fn a_fetch_whose_body_expires_after_its_header_keeps_the_index() {
+    let f = Nats::start().await;
+    let direct = f.connect("fetch").await;
+    for id in ["a", "b"] {
+        direct
+            .publish(Draft::new("evt.fetch.x", json!({})).id(id))
+            .await
+            .unwrap();
+    }
+    let stream = f.hub.admin().get_stream("EVT").await.unwrap();
+    let goes = Some((stream.clone(), 1, "Nats-Msg-Id: a"));
+    let (url, _) = lossy(f.hub.url(), "unused", goes).await;
+    let key = f.hub.credential("fetch");
+    let hub = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    assert_eq!(hub.fetch("a").await.unwrap(), None);
+    assert_eq!(hub.fetch("b").await.unwrap().unwrap().place.seq, 2);
+    assert_eq!(starts(&stream).await, [DeliverPolicy::All]);
 }
 
 /// A held set whose read lost the last delivery, a deletion's marker, does not end there.

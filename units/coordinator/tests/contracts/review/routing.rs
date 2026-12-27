@@ -173,6 +173,36 @@ async fn setup_unopened(
     (p, unit, ctx)
 }
 
+/// A task whose worker is bound and has no pull request yet. The hub's own
+/// EVT places lie after those of the setup.
+async fn coding() -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx) = setup_unopened(19, true, None, Some(writer(3))).await;
+    upgrade(&p, 20);
+    (p, unit, ctx)
+}
+
+fn controller_seat(name: &str) -> Value {
+    json!({"name":name,"role":"controller","account":"claude-a","model":"claude-opus-5-5"})
+}
+
+fn set_controllers(rules: &mut Value, seats: usize) {
+    let list = rules["seat"].as_array_mut().unwrap();
+    list.retain(|s| s["role"] != "controller");
+    for n in 0..seats {
+        list.push(controller_seat(&format!("controller-{n}")));
+    }
+}
+
+fn change_controllers(rules: &mut Value, change: &str) {
+    let list = rules["seat"].as_array_mut().unwrap();
+    if change != "two" {
+        list.retain(|s| s["role"] != "controller");
+    }
+    if change != "removed" {
+        list.push(controller_seat("controller-2"));
+    }
+}
+
 /// Rules under which N alone limits the tasks in hand, and a mix that offers
 /// an implementor.
 async fn counts(p: &Player, n: u64) {
@@ -786,16 +816,7 @@ async fn a_pending_review_escalation_sends_once_unless_overtaken_or_ended() {
         let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
         revise(&p, "rules", "doc.rules.rules", |r| {
             r["mix"][0]["models"].as_array_mut().unwrap().truncate(2);
-            let list = r["seat"].as_array_mut().unwrap();
-            list.retain(|s| s["role"] != "controller");
-            for n in 0..seats {
-                list.push(json!({
-                    "name": format!("controller-{n}"),
-                    "role": "controller",
-                    "account": "claude-a",
-                    "model": "claude-opus-5-5"
-                }));
-            }
+            set_controllers(r, seats);
         })
         .await;
         play(&ctx, &m).await;
@@ -896,6 +917,7 @@ async fn a_review_goes_out_once_usage_has_the_reading_of_the_sign_in() {
 
         let watch = tokio::spawn(hgl_ai_coordinator::watch(
             ctx.hub.clone(),
+            Default::default(),
             Default::default(),
         ));
         let new = record(8, now);
@@ -1078,6 +1100,37 @@ async fn bridge_wrote(p: &Player, request: &Message) {
         .doc_create(&key, json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],"bindings":[binding]}))
         .await
         .unwrap();
+}
+
+/// Deliver the writer turn and pull-request events for a task, returning its
+/// Ready event separately so callers can advance time before delivery.
+async fn prepare_pr(p: &Player, ctx: &Ctx, issue: u64, pull: u64) -> Message {
+    let mut wrote = writer(0);
+    wrote.body["family"] = json!("gpt");
+    wrote.body["id"] = json!(format!("20261220T090000Z-w{issue}"));
+    for key in ["seat", "task"] {
+        wrote.body[key]["issue"] = json!(issue);
+    }
+    wrote.env.about = None;
+    let mut unlabelled = pr(0, "unlabelled", HEAD, None);
+    let mut opened = pr(0, "opened-with-files", HEAD, Some(issue));
+    let mut main = pr(0, "read", HEAD, Some(issue));
+    for m in [&mut unlabelled, &mut opened, &mut main] {
+        m.env.about.as_mut().unwrap().pr = Some(pull);
+    }
+    for (n, m) in [&mut wrote, &mut unlabelled, &mut opened, &mut main]
+        .into_iter()
+        .enumerate()
+    {
+        m.env.id = format!("{issue}-{n}");
+        inject(p, m);
+        landing::give(ctx, m).await;
+    }
+    let mut asks = ready(0, HEAD, Some(pull));
+    asks.env.about.as_mut().unwrap().issue = Some(issue);
+    asks.body = json!({"text": "Ready"});
+    asks.env.id = format!("{issue}-4");
+    asks
 }
 
 #[tokio::test]

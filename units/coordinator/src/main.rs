@@ -1,11 +1,14 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Kept, Live, Settings, Tuning, one_more, step, why};
+use hgl_ai_coordinator::{
+    Dispatch, Kept, Live, Settings, Tuning, accounts, blocked, health, one_more, step, triage, why,
+};
 use hgl_ai_kit::{
-    Service, UtcClock, command,
+    Check, Hub, Service, UtcClock, command,
     hub::nats::NatsHub,
     settings::{self, HubSettings},
 };
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -34,6 +37,20 @@ fn figures(ctx: &command::Ctx) -> Tuning {
     tuning
 }
 
+fn with_hub<Fut>(ctx: &command::Ctx, run: impl FnOnce(Arc<dyn Hub>) -> Fut) -> Result<command::Done>
+where
+    Fut: Future<Output = Result<command::Done>>,
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            // A turn has its relay, and may have no host file.
+            let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
+            run(hub).await
+        })
+}
+
 struct Coordinator;
 
 impl command::Command for Coordinator {
@@ -45,16 +62,33 @@ impl command::Command for Coordinator {
         env!("CARGO_PKG_VERSION")
     }
 
+    fn checks(&self, ctx: &command::Ctx) -> Vec<Check> {
+        health::checks(ctx)
+    }
+
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        if health::asked(ctx)? {
+            return health::run(self, ctx);
+        }
+        if let Some(asked) = accounts::asked(ctx)? {
+            return with_hub(ctx, |hub| async move {
+                accounts::show(hub.as_ref(), &asked).await
+            });
+        }
+        if let Some(asked) = blocked::asked(ctx)? {
+            return with_hub(ctx, |hub| async move {
+                blocked::show(hub.as_ref(), &asked).await
+            });
+        }
+        if let Some(asked) = triage::asked(ctx)? {
+            return with_hub(ctx, |hub| async move {
+                triage::show(hub.as_ref(), &asked).await
+            });
+        }
         if let Some(asked) = one_more::asked(ctx)? {
-            return tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(async {
-                    // A turn has its relay, and may have no host file.
-                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
-                    one_more::send(hub.as_ref(), asked, &figures(ctx)).await
-                });
+            return with_hub(ctx, |hub| async move {
+                one_more::send(hub.as_ref(), asked, &figures(ctx)).await
+            });
         }
         let step = step::asked(ctx)?;
         let asked = match step {
@@ -101,12 +135,14 @@ async fn serve(path: PathBuf) -> Result<()> {
         tuning: Live::at(path.clone()),
         kept: kept.clone(),
     };
+    let monitor = hgl_ai_coordinator::expected::Monitor::new(&dispatch.landing);
     let running = dispatch.start(service).await?;
     // Parked rows wake when their task timeline catches up (wake.rs).
     tokio::select! {
         done = running.join() => done?,
-        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept) => match never {},
-        watched = hgl_ai_coordinator::watch(hub, Live::at(path)) => {
+        never = hgl_ai_coordinator::expected::watch(monitor, hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone()), kept.clone()) => match never {},
+        watched = hgl_ai_coordinator::watch(hub, Live::at(path), kept) => {
             watched?;
             anyhow::bail!("the wait watch ended");
         }
@@ -115,5 +151,23 @@ async fn serve(path: PathBuf) -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let checked = accounts::check_raw(&args)
+        .and_then(|_| blocked::check_raw(&args))
+        .and_then(|_| triage::check_raw(&args))
+        .and_then(|_| health::check_raw(&args));
+    if let Err(err) = checked {
+        hgl_ai_kit::log::init("warn");
+        let mut stdin = std::io::stdin().lock();
+        let code = command::run_parsed(
+            &Coordinator,
+            &args,
+            Err(err),
+            &mut stdin,
+            &mut command::stdout(),
+            &mut std::io::stderr(),
+        );
+        return std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     command::main(&Coordinator)
 }

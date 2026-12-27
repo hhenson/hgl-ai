@@ -11,6 +11,28 @@ fn recipe() -> crate::Recipe {
 fn job(id: &str) -> Value {
     json!({"id":id,"repo":"demo","unit":"demo","purpose":"ready","issue":7})
 }
+
+#[test]
+fn an_iterate_with_only_tester_steps_cannot_supply_a_gate() {
+    let mut gate = job("gate");
+    gate["purpose"] = "gate".into();
+    let mut test = gate.clone();
+    test["purpose"] = "iterate".into();
+    test["test"] = json!({"steps":["unit"]});
+    let key = |b: &Value| {
+        Identity::of(
+            b,
+            &json!({"tree":HEAD}),
+            &recipe(),
+            &facts(),
+            None,
+            &Value::Null,
+        )
+        .key()
+    };
+    assert_ne!(key(&test), key(&gate));
+}
+
 #[test]
 fn the_identity_holds_what_the_result_depends_on() {
     let j = job("a");
@@ -19,6 +41,11 @@ fn the_identity_holds_what_the_result_depends_on() {
         Identity::of(body, input, &recipe(), l, omitted, &Value::Null).key()
     };
     let base = key(&j, &inputs, &facts(), None);
+    // Even naming every build step cannot supply the train's gate (#6137).
+    let mut test = j.clone();
+    test["purpose"] = "iterate".into();
+    test["steps"] = json!(["compile"]);
+    assert_ne!(key(&test, &inputs, &facts(), None), base);
     for purpose in ["ready", "gate", "artifact"] {
         let mut same = job("zzz");
         same["issue"] = 42.into();
@@ -84,6 +111,7 @@ pub(crate) fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime
         issue: Some(7),
         builder_job: true,
         slot: None,
+        slot_reason: None,
         worktree: false,
         reused: None,
         reoffered_from: None,

@@ -332,9 +332,14 @@ test("a reader without a sign-in sees the card and no button", options, async (t
 });
 
 test("each page takes a burst and keeps its rows", options, async (t) => {
-  for (const address of ["#questions", "#active", "#queue", "#landed", "#health", "#accounts", "#ways"]) {
+  for (const address of ["#questions", "#active", "#queue", "#landed", "#health", "#accounts", "#rules", "#ways"]) {
     const page = await shown(t, { draw_ms: 0 });
-    page.say(update(question("q-1", 9), question("q-3", 8), ways({ short: { text: "Short.", roles: ["all"] } })));
+    page.say(update(question("q-1", 9), question("q-3", 8), {
+      "doc.rules.rules": {
+        ways: { short: { text: "Short.", roles: ["all"] } },
+        tasks_in_hand: 4,
+      },
+    }));
     await page.run(async (to) => {
       location.hash = to;
       await until(() => document.querySelector('nav [href="#"]').getAttribute("aria-current") === (["#active", "#queue"].includes(to) ? "page" : null));
@@ -468,9 +473,72 @@ test("a line that was taken out while it was corrected says so, and keeps its th
   await page.run(() => { document.getElementById("text-way-short").select(); });
   await page.type("Short, and plain.");
   page.say(update(ways({})));
+  await page.run(() => until(() => /waits/.test(document.getElementById("live").textContent)));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("#text-way-short").length, document.querySelector('[data-part="gone"] #text-way-short')]), [1, null]);
+  await page.run(() => tap("send-way-short"));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("#text-way-short").length, document.querySelector('[data-part="gone"] #text-way-short')?.value]), [1, "Short, and plain."]);
+  assert.match(await page.run(() => said()), /taken out meanwhile/);
+  assert.deepEqual(page.posted, []);
+  await page.run(() => tap("send-way-short"));
+  await page.run(() => until(() => said()?.includes("next turn")));
+  assert.deepEqual(page.posted, [{ id: "short", shown: null, line: { text: "Short, and plain.", roles: ["deputy", "architect"], thread: "c-39830001" } }]);
+});
+
+test("a line that was taken out while it was corrected moves once the reader leaves it", options, async (t) => {
+  const page = await howYouWork(t, { short: SHORT, plain: PLAIN });
+  await page.run(() => tap("edit-way-short"));
+  await page.run(() => { document.getElementById("text-way-short").select(); });
+  await page.type("Short, and plain.");
+  page.say(update(ways({ plain: PLAIN })));
+  await page.run(() => until(() => /waits/.test(document.getElementById("live").textContent)));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("#text-way-short").length, document.querySelector('[data-part="gone"] #text-way-short')]), [1, null]);
+  await page.run(() => document.getElementById("text-way-short").blur());
   await page.run(() => until(() => document.querySelector('[data-part="gone"] #text-way-short')));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("#text-way-short").length, document.getElementById("text-way-short").value]), [1, "Short, and plain."]);
   await page.run(() => tap("send-way-short"));
   assert.match(await page.run(() => said()), /taken out meanwhile/);
+  assert.deepEqual(page.posted, []);
+});
+
+test("a selection holds both lists so a removed line does not duplicate its form", options, async (t) => {
+  const page = await howYouWork(t, { short: SHORT, plain: PLAIN });
+  await page.run(() => tap("edit-way-short"));
+  await page.run(() => { document.getElementById("text-way-short").select(); });
+  await page.type("Short, and plain.");
+  await page.run(() => {
+    document.getElementById("text-way-short").blur();
+    getSelection().selectAllChildren(document.querySelector('[data-row="short"] h3'));
+  });
+  page.say(update(ways({ plain: PLAIN })));
+  await page.run(() => until(() => /waits/.test(document.getElementById("live").textContent)));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("#text-way-short").length, document.querySelector('[data-part="gone"] #text-way-short')]), [1, null]);
+  await page.run(() => getSelection().removeAllRanges());
+  await page.run(() => until(() => document.querySelector('[data-part="gone"] #text-way-short')));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("#text-way-short").length, document.getElementById("text-way-short").value]), [1, "Short, and plain."]);
+  await page.run(() => tap("send-way-short"));
+  assert.match(await page.run(() => said()), /taken out meanwhile/);
+  assert.deepEqual(page.posted, []);
+});
+
+test("a line taken out before its history is read keeps its form and warning", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 }, { ...OWNER, past: () => new Promise(() => {}) });
+  page.say(update(ways({ short: SHORT })));
+  await page.run(async () => {
+    location.hash = "#ways";
+    window.tap = (id) => document.getElementById(id).click();
+    window.said = () => document.querySelector(".failed, .taken")?.textContent;
+    await until(() => document.getElementById("edit-way-short"));
+  });
+  await page.run(() => tap("edit-way-short"));
+  await page.run(() => { document.getElementById("text-way-short").select(); });
+  await page.type("Short, and plain.");
+  page.say(update(ways({})));
+  await page.run(() => until(() => /waits/.test(document.getElementById("live").textContent)));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("#text-way-short").length, document.querySelector('[data-part="gone"]')]), [1, null]);
+  await page.run(() => tap("send-way-short"));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("#text-way-short").length, document.querySelector('[data-part="gone"] #text-way-short')?.value]), [1, "Short, and plain."]);
+  assert.match(await page.run(() => said()), /taken out meanwhile/);
+  assert.deepEqual(page.posted, []);
   await page.run(() => tap("send-way-short"));
   await page.run(() => until(() => said()?.includes("next turn")));
   assert.deepEqual(page.posted, [{ id: "short", shown: null, line: { text: "Short, and plain.", roles: ["deputy", "architect"], thread: "c-39830001" } }]);
@@ -557,6 +625,32 @@ test("the page says that no wake is counted yet, or why the counts cannot be sho
   page.say({ ...update({}), status: { ...status, refused: ["doc.notifier.wakes"] } });
   await page.run(() => until(() => document.querySelector('[data-part="counts"]').textContent.includes("cannot be shown")));
   assert.match(await says(), /not what their contract says/);
+});
+
+test("an active task shows its usual step duration and marks late tasks", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 });
+  const textOf = (key) => page.run((k) => rowAt(".tasks", k).textContent, key);
+  const isOverdue = (key) => page.run((k) => rowAt(".tasks", k).classList.contains("overdue"), key);
+  // Without doc.state.usual no task has a usual duration or is marked late.
+  assert.doesNotMatch(await textOf("demo.3"), /usually|late/);
+  assert.equal(await isOverdue("demo.6"), false);
+
+  // In whole(), demo.3 and demo.6 are both `builder` in `CODING`, started 30 min and 60 min ago.
+  page.say(update({
+    "doc.state.usual.demo": {
+      rows: [
+        { state: "CODING", usual_s: 1200, count: 5, recent_s: [1200] },
+        { state: "CODING", unit: "builder", usual_s: 2400, count: 3, recent_s: [2400] },
+      ],
+    },
+  }));
+  await page.run(() => until(() => rowAt(".tasks", "demo.6").classList.contains("overdue")));
+  // demo.3 (30 min) matches the builder row (40 min) and is on time; demo.6 (60 min) is late.
+  assert.equal(await isOverdue("demo.3"), false);
+  assert.match(await textOf("demo.3"), /usually 40 min/);
+  assert.doesNotMatch(await textOf("demo.3"), /late/);
+  assert.equal(await isOverdue("demo.6"), true);
+  assert.match(await textOf("demo.6"), /▲.*late, usually 40 min/);
 });
 
 test("the page of the deputy fits in light, in dark and on a phone", options, async (t) => {

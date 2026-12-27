@@ -3,7 +3,7 @@
 //! that the next cut has to hold. The run's document says what is proven; this one keeps a
 //! restart from asking twice. No other unit reads it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use hgl_ai_kit::{Hub, hub::Revision, key_token};
@@ -13,6 +13,68 @@ use serde_json::json;
 use crate::{run::Run, sources::wrong};
 
 const PREFIX: &str = "doc.release.waits.";
+const ISSUES_PREFIX: &str = "doc.release.issues.";
+
+/// Persistent per-repository history of issues seen with `release-blocker`, `bug`, or a P1
+/// title, surviving across runs and updated even when no run is open. No other unit reads it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct IssueHistory {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub blockers: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub bugs: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub p1: BTreeSet<u64>,
+}
+
+/// The per-repository issue history as read, for its next write.
+pub struct HeldIssues {
+    pub history: IssueHistory,
+    saved: Option<(IssueHistory, Revision)>,
+    key: String,
+}
+
+impl HeldIssues {
+    /// Write if anything changed. Whether a write was made.
+    pub async fn save(&mut self, hub: &dyn Hub) -> Result<bool> {
+        let same = self
+            .saved
+            .as_ref()
+            .is_some_and(|(was, _)| *was == self.history);
+        if same || (self.saved.is_none() && self.history == IssueHistory::default()) {
+            return Ok(false);
+        }
+        let value = json!(&self.history);
+        let revision = match &self.saved {
+            Some((_, revision)) => hub.doc_update(&self.key, value, *revision).await?,
+            None => hub.doc_create(&self.key, value).await?,
+        };
+        self.saved = Some((self.history.clone(), revision));
+        Ok(true)
+    }
+}
+
+/// Read the persistent issue history of `repo`.
+pub async fn issues_of(hub: &dyn Hub, repo: &str) -> Result<HeldIssues> {
+    let key = format!(
+        "{ISSUES_PREFIX}{}",
+        key_token(repo).map_err(anyhow::Error::msg)?
+    );
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(HeldIssues {
+            history: IssueHistory::default(),
+            saved: None,
+            key,
+        });
+    };
+    let history: IssueHistory = serde_json::from_value(doc.value)
+        .map_err(|_| wrong(format!("{key}, the issue history, cannot be read")))?;
+    Ok(HeldIssues {
+        saved: Some((history.clone(), doc.revision)),
+        history,
+        key,
+    })
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Waits {
@@ -36,6 +98,35 @@ pub struct Waits {
     /// The rehearsal on GitHub, once every check held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rehearsal: Option<Rehearsal>,
+    /// The question of this run that was asked of the owner, so a restart sends it under the
+    /// same id and withdraws it once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<AskedQuestion>,
+    /// Issues that saw a potential blocker event (`issue-opened`, `issue-edited` with P1 title,
+    /// or `issue-labelled` with `bug`) whose status could not be ruled out as a non-blocker; if
+    /// one is closed before the tag, it is promoted to a closed blocker cause (#4524 point A).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unverified_blockers: BTreeSet<u64>,
+}
+
+/// The question that this run asked, written before its event goes out and after it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct AskedQuestion {
+    pub id: String,
+    pub ask_event: String,
+    pub sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdraw: Option<WithdrawEvent>,
+}
+
+/// The withdrawal of a question, written before its event goes out and after it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WithdrawEvent {
+    pub event: String,
+    pub reason: String,
+    pub sent: bool,
 }
 
 /// The rehearsal of one cut on GitHub.

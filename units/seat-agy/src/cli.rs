@@ -112,6 +112,7 @@ mod tests {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let home = tempfile::tempdir().unwrap();
+        let home_dir = home.path().canonicalize().unwrap();
         let code = dispatch(
             &args,
             Box::new(std::io::Cursor::new(input.to_vec())),
@@ -119,7 +120,7 @@ mod tests {
             &mut err,
             |args, input| {
                 let mut ctx = command::parse(args, input)?;
-                ctx.env.insert("HOME".into(), home.path().into());
+                ctx.env.insert("HOME".into(), home_dir.clone().into());
                 Ok(ctx)
             },
         );

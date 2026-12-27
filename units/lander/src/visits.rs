@@ -127,26 +127,34 @@ impl Visits {
         Some((self.name.as_str(), self.mended.as_deref()?))
     }
 
-    /// Each open pull request that EVT told of up to `through` has its visit now. One that
-    /// comes later is new. In an EVT made again since the place is another: its tail of now.
-    pub async fn sure(&mut self, through: u64) -> Result<()> {
+    /// Each open pull request that EVT told of up to `through` has its visit now,
+    /// where `through` is of an EVT with no earlier one lost and no gap up to it.
+    /// Otherwise `unsure` stays set: a pre-existing pull request can still be silent.
+    pub async fn sure(&mut self, through: Option<(Time, u64)>) -> Result<()> {
         let Some(at) = self.unsure else {
             return Ok(());
         };
-        let evt = self.evt().await?;
-        if at.made != evt.created {
-            self.unsure = Some(Unsure::at(&evt));
-        } else if at.after <= through {
-            self.unsure = None;
-        } else {
+        let Some((made, through)) = through else {
+            return Ok(());
+        };
+        if at.made != made || at.after > through {
             return Ok(());
         }
+        let evt = self.evt().await?;
+        if at.made != evt.created {
+            return Ok(());
+        }
+        self.unsure = None;
         Ok(self.save(self.seen.clone()).await?)
     }
 
     /// The EVT of now: when it was made, and its last place.
     pub async fn evt(&self) -> Result<StreamState> {
         Ok(self.hub.stream_state(PULLS).await?)
+    }
+
+    pub(crate) fn same_visit(&self, pr: u64, visit: &str) -> bool {
+        self.seen.get(&pr).is_some_and(|s| s.visit == visit)
     }
 
     /// Whether the receiver was asked since this place of `evt` told of the
@@ -197,6 +205,14 @@ impl Visits {
         seen.insert(pr, new);
         self.save(seen).await?;
         Ok(after)
+    }
+
+    /// The EVT place after which evidence counts for `pr`'s noted visit, if `made` matches.
+    pub fn after(&self, pr: u64, made: Time) -> Option<u64> {
+        self.seen
+            .get(&pr)
+            .filter(|s| s.made == made)
+            .map(|s| s.after)
     }
 
     /// The first EVT place that is proved to be of the noted visit. The lander
@@ -301,9 +317,35 @@ impl Pull {
         self.task = self.task.max(other.task);
     }
 
+    /// Ordered evidence within one visit. A supplement does not start a
+    /// new visit. Two different task numbers invalidate the whole proof.
+    pub(crate) fn supplement(&mut self, other: &Self) -> bool {
+        if matches!((self.task(), other.task()), (Some(a), Some(b)) if a != b) {
+            return false;
+        }
+        if self.head.is_none() && self.read.is_none() {
+            self.head = other.head;
+            self.read = other.read;
+        }
+        self.task = self.task.max(other.task);
+        true
+    }
+
     /// The task that was named last.
     pub fn task(&self) -> Option<u64> {
         self.task.map(|(_, task)| task)
+    }
+
+    /// A head read alone does not bind a task, and a binding from before
+    /// the most recent opening or push belongs to an earlier visit.
+    pub(crate) fn visit_task(&self) -> Option<u64> {
+        let (at, task) = self.task?;
+        let start = match self.head {
+            Some((_, false)) => return None,
+            Some((seq, true)) => seq,
+            None => self.read?,
+        };
+        (at >= start && task > 0).then_some(task)
     }
 
     /// The newest place that told of its head or its base, `Some(None)` if it is over. An

@@ -47,7 +47,7 @@ pub(crate) fn closing_kind(note: &Value) -> bool {
 /// name in `to`, or `to_parts` naming this worker by kind, role (with its
 /// stage), repository and issue. Parts that a reader does not know are
 /// ignored (V5); a name conflicts with a worker's parts.
-fn addressed(env: &Value, seat: &Value) -> bool {
+pub(crate) fn addressed(env: &Value, seat: &Value) -> bool {
     match (env.get("to"), env.get("to_parts")) {
         (Some(to), None) => text(to, r"^[a-z0-9][a-z0-9_-]{0,31}$"),
         (None, Some(p)) => {
@@ -391,7 +391,8 @@ pub async fn turn(
     match settled {
         Ok(()) => {}
         Err(e) if e.to_string() == "in-use" => {
-            return json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
+            let why = single_line(&format!("{e:#}"), 512);
+            return json!({"outcome":"busy","why":why,"place_removed":false,"messages":[]});
         }
         Err(e) => return c.early(&e.to_string(), None, bridge),
     }

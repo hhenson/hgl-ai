@@ -769,39 +769,6 @@ fn a_closed_output_ends_a_line_quietly_but_keeps_a_failed_result_failed() {
     assert_eq!(err, b"echo: nothing to say\n");
 }
 
-/// Serves as a unit does: its work, and so its log, is on other threads.
-struct Serving(std::cell::Cell<bool>);
-
-impl Command for Serving {
-    fn unit(&self) -> &str {
-        "serving"
-    }
-    fn version(&self) -> &str {
-        "v1"
-    }
-    fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
-        use std::io::Write as _;
-        let worker = std::thread::spawn(|| {
-            // One line past the filter, and one on each output itself.
-            tracing::warn!("a line of another thread");
-            drop(writeln!(std::io::stderr(), "a line of another thread"));
-            drop(writeln!(command::stdout(), "a line of another thread"));
-        });
-        worker.join().expect("the worker ends");
-        self.0.set(true);
-        Ok(Done::new(json!({}), ""))
-    }
-}
-
-/// hgl-ai#3740: `main` held standard error while the command ran, so the first warning of
-/// a runtime thread stopped a serving unit for good. A return of that hangs here.
-#[test]
-fn main_leaves_the_outputs_to_the_threads_of_a_serving_command() {
-    let serving = Serving(false.into());
-    let _ = command::main(&serving);
-    assert!(serving.0.get());
-}
-
 #[test]
 fn a_line_is_flushed_before_the_result_with_and_without_json() {
     for json in [false, true] {
@@ -2331,8 +2298,13 @@ async fn a_note_is_refused_by_the_inbox_of_its_seat_alone() {
     let mut roots = contracts();
     roots.push(data::contracts().join("roles"));
     let toml = unit_toml("name = \"rooms\"\nconsumes = [\"envelope.v1\", \"note.assign.v1\"]\n");
-    let run = async |refused: &'static str| {
-        contract::service(&roots, &toml, |hub| {
+    let run = async |refused: &'static str, fixture: bool| {
+        let prepare = |player: &mut Player| {
+            if fixture {
+                player.seat = "desk".into();
+            }
+        };
+        contract::service_with(&roots, &toml, prepare, |hub| {
             let reader = hub.clone();
             let task = tokio::spawn(async move {
                 let desk = reader.note_inbox("desk", &control("desk")).await.unwrap();
@@ -2357,22 +2329,24 @@ async fn a_note_is_refused_by_the_inbox_of_its_seat_alone() {
         })
         .await
     };
-    let report = run("").await;
+    let report = run("", false).await;
     report.assert_clean();
     let mut played = report.played.iter();
     assert!(
         played.any(|p| p == "envelope.v1 to control.played-to"),
         "{report:?}"
     );
-    let findings = run("note.x-kit-unread").await.findings;
+    let findings = run("note.x-kit-unread", false).await.findings;
     let own = "envelope.v1 to control.desk: rooms refuses a note it takes by its envelope";
     assert_eq!(findings, [own]);
-    let findings = run("note.assign").await.findings;
     let example = |f: &String| f.contains("note.assign.v1.examples/ok/") && f.contains("refuses");
-    assert!(
-        !findings.is_empty() && findings.iter().all(example),
-        "{findings:?}"
-    );
+    for fixture in [false, true] {
+        let findings = run("note.assign", fixture).await.findings;
+        assert!(
+            !findings.is_empty() && findings.iter().all(example),
+            "{findings:?}"
+        );
+    }
 }
 
 /// Durables of a unit, each of the filters it names, that `end` or acknowledge each note:
@@ -2434,6 +2408,27 @@ async fn an_exact_seat_is_played_before_the_made_up_one_of_a_wildcard() {
     }
 }
 
+#[tokio::test]
+async fn only_the_most_specific_inbox_serves_the_named_seat() {
+    for filter in ["note.control.desk", "note.control.*"] {
+        for seat in ["desk", "control.desk"] {
+            let run = async |end| {
+                durables(
+                    Some(seat),
+                    vec![("all", vec!["note.>"], true), ("desk", vec![filter], end)],
+                )
+                .await
+            };
+            let report = run(false).await;
+            assert_given(&report, &["control.desk", "played-to"]);
+            assert_eq!(
+                run(true).await.findings,
+                ["envelope.v1 to control.desk: rooms refuses a note it takes by its envelope"]
+            );
+        }
+    }
+}
+
 /// hgl-ai#3271: a fixture names a seat that the unit serves on a wildcard durable; its note
 /// is played to it, and the unit ending it is found. An observer's own durable, of other
 /// seats' notes, may end its copy.
@@ -2491,6 +2486,12 @@ async fn the_signs_of_life_of_every_unit_are_read() {
         async move {
             let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
             let value = doc.ok_or("none")?.value;
+            // Alive ignores the optional multiplier until the kit adopts it (#5229).
+            if let Some(beats) = value.get("silent_after")
+                && beats.as_u64().is_none_or(|n| n == 0)
+            {
+                return Err("silent_after must be a positive integer".into());
+            }
             let sign: hgl_ai_kit::Alive =
                 serde_json::from_value(value).map_err(|e| e.to_string())?;
             let at = hgl_ai_kit::clock::parse_stamp(&sign.at).is_some();

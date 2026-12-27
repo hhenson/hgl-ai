@@ -60,8 +60,10 @@ const FACTS: [&str; 11] = [
 ];
 const NOT_RUN: &str = "evt.tester.not_run";
 /// The designer's word on a change, and the requests for it and for the
-/// reviews. Only a change that needs the designer's read rests on them.
-const READS: [&str; 3] = ["evt.roles.done", "evt.roles.blocked", DECISION];
+/// reviews. Only a change that needs the designer's read rests on them all.
+const READS: [&str; 3] = ["evt.roles.done", OBJECTION, DECISION];
+/// The word of a designer or an architect against a change.
+const OBJECTION: &str = "evt.roles.blocked";
 const DECISION: &str = "evt.coordinator.decision";
 /// The rule of the request for the designer's read. That and each request for a
 /// review are the decisions that are facts. The others follow what the lander
@@ -69,9 +71,11 @@ const DECISION: &str = "evt.coordinator.decision";
 pub(crate) const READ_RULE: &str = "contract-read";
 
 /// The kinds that a landing rests on, each a subject of EVT. `read`: it
-/// needs the designer's read.
-pub(crate) fn kinds(read: bool) -> impl Iterator<Item = &'static str> {
-    let reads = READS.into_iter().filter(move |_| read);
+/// needs the designer's read. `bar`: it needs the architect's sign-off, which a
+/// later objection withdraws.
+pub(crate) fn kinds(read: bool, bar: bool) -> impl Iterator<Item = &'static str> {
+    let reads = READS.into_iter();
+    let reads = reads.filter(move |kind| read || (bar && *kind == OBJECTION));
     FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 
@@ -381,11 +385,25 @@ pub(crate) async fn pulls_now(
     pr: u64,
 ) -> Result<Vec<Message>> {
     let made = history.lock().await.made();
-    let read = pulls_read(hub, history, repo, pr).await;
+    let read = pulls_read(hub, history, repo, pr, None).await;
     // Asked last: then all that was read is of that EVT.
     let other = NotNow("the evidence is not known to be of this EVT");
     same_evt(hub, made).await.context(other)?;
     read
+}
+
+/// Mark-only recovery cannot fill a missing task binding from today's
+/// queue. Require a complete read through the saved pre-push cutoff.
+pub(crate) async fn train_pulls(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+    bound: &crate::attempt::Bound,
+) -> Result<Vec<Message>> {
+    let facts = pulls_read(hub, history, repo, pr, Some(bound)).await?;
+    same_evt(hub, bound.created).await?;
+    Ok(facts)
 }
 
 async fn pulls_read(
@@ -393,18 +411,40 @@ async fn pulls_read(
     history: &Mutex<History>,
     repo: &str,
     pr: u64,
+    bound: Option<&crate::attempt::Bound>,
 ) -> Result<Vec<Message>> {
     let (mut facts, through) = {
         let mut history = history.lock().await;
+        if let Some(bound) = bound {
+            ensure!(
+                history.made() == bound.created
+                    && history
+                        .missing()
+                        .iter()
+                        .all(|(first, _)| *first > bound.after),
+                "incomplete task history for train member #{pr}"
+            );
+        }
         let facts = history.of_pull(repo, pr).await;
         let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
         (facts, history.through())
     };
-    let tail = hub.events_tail().await?;
+    let mut tail = hub.events_tail().await?;
+    if let Some(bound) = bound {
+        ensure!(bound.after <= tail.seq, "missing train event bound");
+        tail.seq = bound.after;
+        facts.retain(|m| m.place.seq <= tail.seq);
+    }
     let pulls = ["evt.forge.pr".to_owned()];
     let mut at = Place::new(hub::EVENTS, through);
-    loop {
+    while at.seq < tail.seq {
         let step = hub.event_next(&pulls, &at, &tail).await?;
+        if bound.is_some() {
+            ensure!(
+                matches!(step, EventStep::Event(_) | EventStep::Passed(_)),
+                "incomplete task history for train member #{pr}"
+            );
+        }
         let Some(place) = step.place() else { break };
         at = place.clone();
         if let EventStep::Event(m) = step {
@@ -421,16 +461,26 @@ pub(crate) async fn task_now(
     repo: &str,
     pr: u64,
 ) -> Result<Option<u64>> {
-    let pulls = pulls_now(hub, history, repo, pr).await?;
+    Ok(task_through(
+        &pulls_now(hub, history, repo, pr).await?,
+        repo,
+        pr,
+        u64::MAX,
+    )
+    .task())
+}
+
+/// The task as of a confirmed push. Later edits can name a different task.
+pub(crate) fn task_through(pulls: &[Message], repo: &str, pr: u64, through: u64) -> Pull {
     let mut pull = Pull::default();
-    for m in &pulls {
+    for m in pulls.iter().filter(|m| m.place.seq <= through) {
         if let Some((name, new)) = Pull::of(m)
             && name == (repo.to_owned(), pr)
         {
             pull.add(&new);
         }
     }
-    Ok(pull.task())
+    pull
 }
 
 /// [seats] from these states of the bridge's stream and of EVT. `None`: EVT is not, or no
@@ -845,6 +895,17 @@ impl History {
 
     pub fn through(&self) -> u64 {
         self.head.through
+    }
+
+    /// The EVT and the place up to which this copy has every event from the
+    /// first, with no earlier EVT lost. `None` once an earlier EVT is gone.
+    pub fn whole_through(&self) -> Option<(Time, u64)> {
+        let head = &self.head;
+        head.before.is_none().then(|| {
+            let first = head.missing.first();
+            let through = first.map_or(head.through, |&(a, _)| a - 1);
+            (head.made, through)
+        })
     }
 
     /// The facts that name this pull request, in the order of their places.

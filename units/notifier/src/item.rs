@@ -4,19 +4,27 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use hgl_ai_kit::{About, Message, Time, adaptor::stamp::sha256_hex, redact::redact};
+use hgl_ai_kit::{
+    About, EventStep, Hub, Message, Place, Time,
+    adaptor::stamp::sha256_hex,
+    hub::{self, EVENTS},
+    redact::redact,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     notify::{Notification, Priority},
     redact::bound,
-    release,
+    release, schema,
     settings::Settings,
+    stall::{self, ActiveStall},
 };
 
 pub const PREFIX: &str = "doc.notifier.item.";
 pub(crate) const QUESTION: &str = "evt.roles.question";
+pub(crate) const ANSWER: &str = "evt.owner.answer";
+pub(crate) const THREAD_PREFIX: &str = "doc.owner.thread.";
 /// The most bytes of the deputy's message that go out. All of it is in its thread.
 const SAID_BYTES: usize = 1500;
 /// A message is not cut to fewer bytes than this: it is left out.
@@ -70,6 +78,49 @@ pub struct Said {
     pub text: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// For a stall reminder: which active stall it belongs to, its original event provenance,
+/// and the state target + reconciliation snapshot needed to reconcile or drop it
+/// independently of `doc.notifier.stalls`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StallRef {
+    pub key: String,
+    pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<u64>,
+    /// Latest observation id/seq used for rule reconciliation (kept separate from original
+    /// `event_id`/`event_seq` provenance when a suppressed report refreshes the reminder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs_event_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "stall::StateTarget::is_none")]
+    pub target: stall::StateTarget,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub state_backed: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub fields_complete: bool,
+    /// Content-addressed `doc.notifier.stall-rows.<id>` holding exact 16-hex tags of all
+    /// statically-matching rows when `fields` overflowed `MAX_FIELDS_BYTES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_ref: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
@@ -81,6 +132,9 @@ pub struct Item {
     /// Of a question: kept here, since its event can expire before a channel takes the item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Asked>,
+    /// Of a stall reminder: its stall key and originating stall event provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<StallRef>,
     pub state: ItemState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
@@ -97,6 +151,10 @@ pub struct Item {
     pub wake: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<Said>,
+    /// Window and bounded summary of a scheduled digest item (distinguishes it from an
+    /// ordinary urgent `evt.scheduler.tick` and keeps retry pruning atomic with the item).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<crate::digest::DigestItem>,
 }
 
 use hgl_ai_kit::clock::compact::option as stamp;
@@ -106,14 +164,66 @@ impl Item {
     /// not delivered until a channel took it (PROTO-26, rule 12). A release that is out is
     /// news and no alarm; every other event here is one that a row makes urgent.
     pub fn new(msg: &Message, settings: &Settings, now: Time) -> Self {
+        Self::build(msg, false, false, None, settings, now)
+    }
+
+    /// The item of a stall event; `repeat` marks a re-notification after its repeat wait.
+    pub fn new_stall(
+        msg: &Message,
+        repeat: bool,
+        state_backed: bool,
+        snap: Option<(stall::FieldSnapshot, Option<String>)>,
+        settings: &Settings,
+        now: Time,
+    ) -> Self {
+        Self::build(msg, repeat, state_backed, snap, settings, now)
+    }
+
+    fn build(
+        msg: &Message,
+        repeat: bool,
+        state_backed: bool,
+        snap: Option<(stall::FieldSnapshot, Option<String>)>,
+        settings: &Settings,
+        now: Time,
+    ) -> Self {
         let (title, priority, link) = if msg.env.kind == release::KIND {
             let (text, link) = release::message(msg, settings);
             (text, Priority::Normal, link)
+        } else if msg.env.kind == stall::KIND {
+            let target = stall::about(msg);
+            let on = about(target.as_ref());
+            let title = shown(
+                &stall::title(&on, &msg.body, repeat),
+                settings.tuning.title_chars as usize,
+            );
+            let link = settings.link(target.as_ref());
+            (title, Priority::Urgent, link)
         } else {
             let title = title(msg, settings.tuning.title_chars as usize);
             let link = settings.link(msg.env.about.as_ref());
             (title, Priority::Urgent, link)
         };
+        let ask = msg.env.kind == QUESTION && msg.body["type"] == "ask";
+        let stall = (msg.env.kind == stall::KIND && repeat).then(|| {
+            let (fields, fields_complete, rows_ref) = match snap {
+                Some((s, r)) => (s.fields, s.complete, r),
+                None => (BTreeMap::new(), true, None),
+            };
+            StallRef {
+                key: stall::key(&msg.body),
+                event_id: msg.env.id.clone(),
+                event_seq: Some(msg.place.seq),
+                obs_event_id: None,
+                obs_event_seq: None,
+                target: stall::state_target(&msg.body),
+                named_ids: stall::gate_ids(&msg.body),
+                state_backed,
+                fields,
+                fields_complete,
+                rows_ref,
+            }
+        });
         Self {
             id: msg.env.id.clone(),
             title,
@@ -124,7 +234,8 @@ impl Item {
                 id: msg.env.id.clone(),
                 seq: Some(msg.place.seq),
             }),
-            asked: Asked::of(msg).filter(|_| msg.env.kind == QUESTION),
+            asked: Asked::of(msg).filter(|_| ask),
+            stall,
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -133,6 +244,91 @@ impl Item {
             next_at: Some(now),
             wake: None,
             said: None,
+            digest: None,
+        }
+    }
+
+    /// A re-notification item for an active stall that is still open on `tick_id`.
+    /// Preserves the synthetic per-tick item id, leaves `source` absent so `source.id == id`
+    /// is never violated, and records the stall key and stall event provenance in `stall`.
+    pub fn stall_reminder(
+        tick_id: &str,
+        stall_key: &str,
+        entry: &ActiveStall,
+        refreshed_detail: Option<&str>,
+        settings: &Settings,
+        now: Time,
+    ) -> Self {
+        let id = stall::reminder_id(tick_id, stall_key);
+        let detail = refreshed_detail.unwrap_or(&entry.detail);
+        let title = shown(
+            &format!("stall still open: {detail}"),
+            settings.tuning.title_chars as usize,
+        );
+        let link = settings.link(entry.about.as_ref());
+        Self {
+            id,
+            title,
+            priority: Priority::Urgent,
+            link,
+            source: None,
+            asked: None,
+            stall: Some(StallRef {
+                key: stall_key.to_owned(),
+                event_id: entry.event_id.clone(),
+                event_seq: entry.event_seq,
+                obs_event_id: None,
+                obs_event_seq: None,
+                target: entry.target.clone(),
+                named_ids: entry.named_ids.clone(),
+                state_backed: entry.state_backed,
+                fields: entry.fields.clone(),
+                fields_complete: entry.fields_complete,
+                rows_ref: entry.rows_ref.clone(),
+            }),
+            state: ItemState::Unsent,
+            channel: None,
+            failures: Vec::new(),
+            created_at: Some(now),
+            sent_at: None,
+            next_at: Some(now),
+            wake: None,
+            said: None,
+            digest: None,
+        }
+    }
+
+    /// The item of a scheduled digest tick, to be sent now.
+    pub fn digest_at(
+        id: &str,
+        digest: crate::digest::DigestItem,
+        title: String,
+        priority: Priority,
+        link: String,
+        now: Time,
+    ) -> Self {
+        let seq = digest.through;
+        Self {
+            id: id.to_owned(),
+            title,
+            priority,
+            link,
+            source: Some(Source {
+                kind: crate::digest::TICK.into(),
+                id: id.to_owned(),
+                seq: Some(seq),
+            }),
+            asked: None,
+            stall: None,
+            state: ItemState::Unsent,
+            channel: None,
+            failures: Vec::new(),
+            created_at: Some(now),
+            sent_at: None,
+            next_at: Some(now),
+            wake: None,
+            said: None,
+            digest: Some(digest),
         }
     }
 
@@ -145,6 +341,7 @@ impl Item {
             link: settings.link(None),
             source: None,
             asked: None,
+            stall: None,
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -153,6 +350,7 @@ impl Item {
             next_at: Some(now),
             wake: None,
             said: None,
+            digest: None,
         }
     }
 
@@ -204,6 +402,17 @@ pub struct Row {
 /// The longest text, or row as JSON, that the record of wakes keeps as it is, in bytes.
 const LONG: usize = 1024;
 
+/// Canonical representation of a field name or scalar value for bounded stall matching:
+/// tokens up to 64 bytes (not starting with `sha256:`) stay verbatim; longer tokens are
+/// stored as `sha256:<hex>` so arbitrarily long names and values match exactly within budget.
+pub fn canonical_token(raw: &str) -> String {
+    if raw.len() <= 64 && !raw.starts_with("sha256:") {
+        raw.to_owned()
+    } else {
+        format!("sha256:{}", sha256_hex(raw.as_bytes()))
+    }
+}
+
 /// `text`, or its digest where it is long: the same text always gives the same.
 pub(crate) fn short(text: String) -> String {
     match text.len() <= LONG {
@@ -248,6 +457,71 @@ impl Row {
         };
         self.event == kind && self.when.iter().all(has)
     }
+
+    /// Whether the row matches `body` on all non-live fields (ignoring `free_gb` and
+    /// `min_free_gb` for `disk` stalls, which `doc.state.host` can change while active).
+    pub fn matches_static(&self, kind: &str, body: &Value) -> bool {
+        let is_disk = kind == stall::KIND && body["kind"] == "disk";
+        let has = |(field, values): (&String, &Vec<String>)| {
+            if is_disk && matches!(field.as_str(), "free_gb" | "min_free_gb") {
+                return true;
+            }
+            let given = match &body[field] {
+                Value::String(s) => s.clone(),
+                v @ (Value::Bool(_) | Value::Number(_)) => v.to_string(),
+                _ => return false,
+            };
+            values.contains(&given)
+        };
+        self.event == kind && self.when.iter().all(has)
+    }
+
+    /// Match against pre-extracted canonical scalar fields (used for tracked stalls).
+    pub fn matches_fields(&self, kind: &str, fields: &BTreeMap<String, String>) -> bool {
+        self.event == kind
+            && self.when.iter().all(|(field, values)| {
+                let key = canonical_token(field);
+                fields.get(&key).is_some_and(|stored| {
+                    values.iter().any(|want| canonical_token(want) == *stored)
+                })
+            })
+    }
+
+    /// Stable 64-hex sha256 digest of this row's static (non-live) predicates, used for
+    /// exact matching-row tags when a stall's field projection overflows `MAX_FIELDS_BYTES`.
+    /// For `disk` stalls (`is_disk`), `free_gb` and `min_free_gb` are excluded so narrowing
+    /// or widening live disk thresholds preserves proof of the unchanged static fields.
+    pub fn static_digest_hex(&self, is_disk: bool) -> String {
+        let mut static_when: BTreeMap<&str, &[String]> = BTreeMap::new();
+        for (field, values) in &self.when {
+            if is_disk && matches!(field.as_str(), "free_gb" | "min_free_gb") {
+                continue;
+            }
+            static_when.insert(field.as_str(), values.as_slice());
+        }
+        let payload = (&self.event, static_when);
+        let json = serde_json::to_vec(&payload).expect("a row is JSON");
+        sha256_hex(&json)
+    }
+
+    /// Whether `field` with optional measured value `value` satisfies this row's `when`
+    /// constraint on `field`: if the row names `field`, a matching value MUST be present
+    /// (matching `Row::matches`); if the row does not name `field`, always `true`.
+    pub fn allows_opt_field(&self, field: &str, value: Option<&str>) -> bool {
+        let Some(values) = self.when.get(field) else {
+            return true;
+        };
+        let Some(value) = value else {
+            return false;
+        };
+        let canon = canonical_token(value);
+        values.iter().any(|want| canonical_token(want) == canon)
+    }
+
+    /// The body field names this row filters on under `when`.
+    pub fn when_fields(&self) -> impl Iterator<Item = &str> {
+        self.when.keys().map(String::as_str)
+    }
 }
 
 /// `evt.x.y field=a|b`.
@@ -271,8 +545,97 @@ pub fn rows(rules: &Value) -> Result<Vec<Row>, String> {
     }
 }
 
+/// Whether `title` has the shape written by [`title`] for an `evt.roles.question` of type `ask`
+/// (distinguishes expired pre-upgrade `message` / `withdraw` items that also populated `asked`).
+fn is_ask_title(title: &str) -> bool {
+    ["p1 question:", "p2 question:", "p3 question:"]
+        .iter()
+        .any(|prefix| title.starts_with(prefix))
+}
+
+/// Whose `ask` question `item` is, distinguishing pre-upgrade `message`/`withdraw` items that
+/// also populated `asked`. Reads the event by place while it is still on the hub (a `fetch`
+/// looks among notes too, which this unit may not read), and falls back to `item.asked` plus
+/// the ask title shape once the event has expired.
+pub(crate) async fn item_asked(
+    hub: &dyn Hub,
+    item: &Item,
+    source: &Source,
+) -> hub::Result<Option<Asked>> {
+    if let Some(seq) = source.seq
+        && let Some(m) = hub.read_at(&Place::new(EVENTS, seq)).await?
+        && m.env.id == source.id
+    {
+        return Ok((m.body["type"] == "ask")
+            .then(|| item.asked.clone().or_else(|| Asked::of(&m)))
+            .flatten());
+    }
+    Ok(item.asked.clone().filter(|_| is_ask_title(&item.title)))
+}
+
+/// Whether `doc.owner.thread.<ask>` exists and is no longer open (answered, withdrawn or
+/// closed). Absent: not yet folded or no owner unit, so the question stays open here.
+pub(crate) async fn thread_closed(hub: &dyn Hub, ask: &str) -> hub::Result<bool> {
+    let Some(doc) = hub.doc_get(&format!("{THREAD_PREFIX}{ask}")).await? else {
+        return Ok(false);
+    };
+    let state = doc.value.get("state").and_then(Value::as_str);
+    Ok(state.is_some_and(|state| state != "open"))
+}
+
+/// Whether `asked` is already resolved: either `doc.owner.thread.<ask>` is non-`open`, or
+/// `EVT` already holds an `evt.owner.answer` or matching asker `withdraw` after `after_seq`.
+pub(crate) async fn question_resolved(
+    hub: &dyn Hub,
+    asked: &Asked,
+    after_seq: Option<u64>,
+) -> hub::Result<bool> {
+    if thread_closed(hub, &asked.ask).await? {
+        return Ok(true);
+    }
+    let tail = hub.events_tail().await?;
+    let mut at = Place::new(EVENTS, after_seq.unwrap_or(0));
+    if at.seq >= tail.seq {
+        return Ok(false);
+    }
+    let filters = [ANSWER.to_owned(), QUESTION.to_owned()];
+    loop {
+        match hub.event_next(&filters, &at, &tail).await? {
+            EventStep::End => return Ok(false),
+            EventStep::Passed(place) | EventStep::Gap { last: place, .. } => at = place,
+            EventStep::Unread(m) => at = m.place,
+            EventStep::Event(m) => {
+                at = m.place.clone();
+                if resolves_question(&m, asked) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+/// Whether event `m` answers `asked` or withdraws it as the seat that asked.
+pub(crate) fn resolves_question(m: &Message, asked: &Asked) -> bool {
+    if m.env.v != 1 {
+        return false;
+    }
+    match m.env.kind.as_str() {
+        ANSWER => {
+            m.env.sender == "owner"
+                && schema::accepts("evt.owner.answer.v1", &m.body)
+                && m.body["id"].as_str() == Some(asked.ask.as_str())
+        }
+        QUESTION => {
+            m.body["type"] == "withdraw"
+                && schema::accepts("evt.roles.question.v1", &m.body)
+                && Asked::of(m).as_ref() == Some(asked)
+        }
+        _ => false,
+    }
+}
+
 /// `demo#12`, with the pull request where there is one.
-fn about(about: Option<&About>) -> String {
+pub(crate) fn about(about: Option<&About>) -> String {
     let Some(a) = about else {
         return "the fleet".into();
     };
@@ -292,6 +655,9 @@ pub fn subject(msg: &Message) -> String {
     // One version put back on many hosts is one matter.
     if msg.env.kind == "evt.deploy.rolled_back" {
         return format!("unit {}", text("unit"));
+    }
+    if msg.env.kind == stall::KIND {
+        return format!("stall {}", stall::key(b));
     }
     let about = msg.env.about.as_ref();
     let repo = about.and_then(|a| a.repo.as_deref());
@@ -334,6 +700,12 @@ fn title(msg: &Message, max: usize) -> String {
         "evt.receiver.report" => format!("landing on {on}: {}", text("text")),
         "evt.builder.fault" => format!("{on} {}: {}", text("step"), text("text")),
         "evt.release.stopped" => return stopped(&on, b, max),
+        "evt.lander.landed" => match text("mark") {
+            "" | "rules" => format!("landed {on}"),
+            mark => format!("landed {on} ({mark})"),
+        },
+        "evt.owner.answer" => format!("{} answered: {}", text("id"), text("choice")),
+        "evt.scheduler.tick" => format!("tick {} #{}", text("schedule"), b["seq"]),
         // `evt.<unit>.override`.
         kind => {
             let unit = kind.split('.').nth(1).unwrap_or_default();
