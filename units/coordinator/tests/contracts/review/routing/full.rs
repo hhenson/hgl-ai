@@ -415,3 +415,248 @@ async fn a_bad_seat_document_holds_back_the_review_of_its_own_task_alone() {
     }
     assert!(answering.findings().is_empty());
 }
+
+/// Two-account asking fixture (`codex-b` with one slot and `codex-c` with
+/// `codex_c_workers` slots) shared by the waiting-account contract tests.
+async fn asking_two_codex(
+    codex_c_workers: usize,
+    edit: impl FnOnce(&mut Value),
+) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = asking(false, |_| ()).await;
+    add_account(&p, &ctx, "codex-b", "codex-c").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+        r["dispatch_hold"]["holds"] = json!([]);
+        r["accounts"]["claude-a"]
+            .as_object_mut()
+            .unwrap()
+            .remove("models");
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+        r["accounts"]["codex-c"]["workers"] = json!(codex_c_workers);
+        edit(r);
+    })
+    .await;
+    (p, unit, ctx, m)
+}
+
+async fn exhaust(p: &Player, ctx: &Ctx, login: &str, scope: &str, hours: i64) {
+    let now = ctx.hub.clock().now();
+    let (key, _) = reading(ctx, login).await;
+    revise(p, "usage", &key, |r| {
+        r["exhaustion"] = json!([{"scope":scope,"window":"week",
+            "observed_at":hgl_ai_kit::clock::utc_stamp(now),
+            "resets_at":hgl_ai_kit::clock::utc_stamp(now + chrono::Duration::hours(hours))}]);
+    })
+    .await;
+}
+
+async fn wait_entry(ctx: &Ctx, issue: u64) -> Value {
+    let doc = ctx.hub.doc_get("doc.coordinator.allowances").await.unwrap();
+    let doc = doc.unwrap();
+    let list = doc.value["waits"].as_array().unwrap();
+    list.iter().find(|w| w["issue"] == issue).unwrap().clone()
+}
+
+/// #6139: a review waiting for a spent account lets a disjoint task start, and
+/// takes first claim on its account when virtual time passes the reset.
+#[tokio::test]
+async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_reset() {
+    let (mut p, unit, ctx, m) = asking_two_codex(2, |r| {
+        let mix = r["mix"].as_array_mut().unwrap();
+        mix.retain(|row| row["role"] != "review-final");
+        mix.extend([
+            json!({"role":"impl","class":"complex","models":[{"model":"claude-opus-5-5","accounts":["claude-a"]}]}),
+            json!({"role":"impl","class":"standard","models":[{"model":"claude-opus-5-5","accounts":["claude-b"]}]}),
+            json!({"role":"review","class":"standard","models":[{"model":NEON,"accounts":["codex-c"]}]}),
+        ]);
+    })
+    .await;
+    let hour = chrono::Duration::hours(1);
+    exhaust(&p, &ctx, "codex-b", "all", 1).await;
+    let answering = p.answer_requests(&unit).await;
+
+    // demo#12 waits for codex-b (at its limit) for its review.
+    waits(&p, &ctx, &m, "allowance").await;
+
+    // demo#77 uses disjoint accounts (claude-b, codex-c) and starts at once.
+    let mut disjoint = queued(&p, 30, 77).await;
+    disjoint.body["names"] = json!(["complexity:standard", "ready", "risk:ordinary", "tooling"]);
+    give(&ctx, &disjoint).await;
+    assert_eq!(crate::room::assigned(&p), [77]);
+
+    // demo#66 needs codex-b too and parks with its own reason, not demo#12's.
+    let overlapping = queued(&p, 31, 66).await;
+    give(&ctx, &overlapping).await;
+    assert_eq!(crate::room::assigned(&p), [77]);
+    let park = parks(&p)
+        .into_iter()
+        .rfind(|d| d.env.about.as_ref().and_then(|a| a.issue) == Some(66))
+        .unwrap();
+    assert_eq!(park.body["for"], "allowance");
+    let why = park.body["reason"].as_str().unwrap();
+    assert!(why.contains("demo#66 review"), "{why}");
+    assert!(!why.contains("demo#12"), "{why}");
+
+    // Virtual time passes the reset: demo#12's waiting review gets codex-b
+    // first, while demo#66 stays parked.
+    upgrade(&p, 40);
+    assert!(resets(&p, &ctx).await.is_empty());
+    p.clock.advance(hour);
+    let wake = resets(&p, &ctx).await.remove(0);
+    give(&ctx, &wake).await;
+    let reviews = asks(&p);
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].env.about.as_ref().unwrap().issue, Some(12));
+    assert_eq!(crate::room::assigned(&p), [77]);
+    let held = parks(&p)
+        .into_iter()
+        .rfind(|d| d.env.about.as_ref().and_then(|a| a.issue) == Some(66))
+        .unwrap();
+    assert_eq!(held.body["for"], "room");
+    let why = held.body["reason"].as_str().unwrap();
+    assert!(
+        why.contains("demo#66 review") && why.contains("held for demo#12 review"),
+        "{why}"
+    );
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// #6139: dispatch records only a waiting task's own policy-eligible stage
+/// offers in `doc.coordinator.allowances`, and preserves that claim across the
+/// reset-to-bind interval without leaking unrelated exhausted models or
+/// displacing onto a policy-ineligible fallback.
+#[tokio::test]
+async fn dispatch_preserves_only_refused_review_offers_through_reset() {
+    let (mut p, unit, ctx, m) = asking_two_codex(1, |r| {
+        // demo#12's review mix offers both NEON on codex-b (policy-eligible,
+        // spent) and CARBON on claude-b (independent and usable, but rejected
+        // by the stage policy).
+        r["mix"] = json!([
+            {"role":"review","class":"complex","models":[
+                {"model":NEON,"accounts":["codex-b"]},
+                {"model":CARBON,"accounts":["claude-b"]}
+            ]},
+            {"role":"review","class":"simple","models":[{"model":CARBON,"accounts":["codex-c"]}]},
+            {"role":"impl","class":"complex","models":[{"model":"model-a","accounts":["claude-a"]}]},
+            {"role":"impl","class":"standard","models":[{"model":"model-a","accounts":["claude-b"]}]},
+            {"role":"review","class":"standard","models":[
+                {"model":NEON,"accounts":["codex-b"]},
+                {"model":NEON,"accounts":["codex-c"]}
+            ]}
+        ]);
+    })
+    .await;
+    let hour = chrono::Duration::hours(1);
+    exhaust(&p, &ctx, "codex-b", NEON, 1).await;
+    exhaust(&p, &ctx, "codex-c", CARBON, 2).await;
+    let answering = p.answer_requests(&unit).await;
+
+    // demo#12 parks waiting for (codex-b, NEON). Dispatch writes both spent
+    // offers for wakes, but records only demo#12's policy-eligible review
+    // offer in `waiting` (neither the rejected CARBON fallback nor codex-c).
+    waits(&p, &ctx, &m, "allowance").await;
+    let wait = wait_entry(&ctx, 12).await;
+    assert_eq!(
+        wait["waiting"],
+        json!({"review": [{"account": "codex-b", "model": NEON}]}),
+        "{wait}"
+    );
+    assert_eq!(wait["spent"].as_array().unwrap().len(), 2, "{wait}");
+
+    // demo#77 starts on claude-b (review fits on codex-c while codex-b is spent).
+    let mut second = queued(&p, 30, 77).await;
+    second.body["names"] = json!(["complexity:standard", "ready", "risk:sensitive", "tooling"]);
+    give(&ctx, &second).await;
+    assert_eq!(crate::room::assigned(&p), [77]);
+    let impl_bind = all(&p, "req.bridge.bind")
+        .into_iter()
+        .rfind(|b| b.body["worker"]["issue"] == 77)
+        .unwrap();
+    bridge_wrote(&p, &impl_bind).await;
+    let mut ready_77 = prepare_pr(&p, &ctx, 77, 41).await;
+
+    // Virtual time passes codex-b's reset before demo#12's wake is delivered.
+    // demo#77 prefers codex-b over codex-c, yet keeps codex-b free for demo#12
+    // (cannot displace demo#12 onto the rejected CARBON offer on claude-b) and
+    // binds on codex-c.
+    p.clock.advance(hour);
+    inject(&p, &mut ready_77);
+    give(&ctx, &ready_77).await;
+    let rev_77 = all(&p, "req.bridge.bind")
+        .into_iter()
+        .rfind(|b| b.body["worker"]["issue"] == 77 && b.body["worker"]["role"] == "review")
+        .unwrap();
+    assert_eq!(rev_77.body["account"], "codex-c");
+    bridge_wrote(&p, &rev_77).await;
+
+    // Delivering demo#12's reset wake now binds its review to codex-b.
+    let wake = resets(&p, &ctx).await.remove(0);
+    give(&ctx, &wake).await;
+    let rev_12 = all(&p, "req.bridge.bind")
+        .into_iter()
+        .rfind(|b| b.body["worker"]["issue"] == 12 && b.body["worker"]["role"] == "review")
+        .unwrap();
+    assert_eq!(rev_12.body["account"], "codex-b");
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// #6139: a policy-eligible alternative that was signed out when a task parked
+/// for allowance stays in the recorded eligible set, so signing it in before
+/// retry frees the spent account for another task's unspent model.
+#[tokio::test]
+async fn a_signed_out_alternative_stays_eligible_when_it_signs_in_before_retry() {
+    let (mut p, unit, ctx, m) = asking_two_codex(1, |r| {
+        // demo#12 accepts NEON on codex-b (spent) and SOL on codex-c (signed
+        // out). demo#77 needs codex-b's sole slot on unspent model-a with a
+        // disjoint review on claude-b.
+        r["mix"] = json!([
+            {"role":"review","class":"complex","models":[
+                {"model":NEON,"accounts":["codex-b"]},
+                {"model":SOL,"accounts":["codex-c"]}
+            ]},
+            {"role":"impl","class":"complex","models":[{"model":"model-a","accounts":["claude-a"]}]},
+            {"role":"impl","class":"standard","models":[{"model":"model-a","accounts":["codex-b"]}]},
+            {"role":"review","class":"standard","models":[{"model":NEON,"accounts":["claude-b"]}]}
+        ]);
+    })
+    .await;
+    exhaust(&p, &ctx, "codex-b", NEON, 1).await;
+    let answering = p.answer_requests(&unit).await;
+
+    let out = placed(&p, "out-c", read_login(0, "host-b", "codex-c", false));
+    give(&ctx, &out).await;
+    waits(&p, &ctx, &m, "allowance").await;
+    let wait = wait_entry(&ctx, 12).await;
+    assert_eq!(
+        wait["waiting"],
+        json!({"review": [
+            {"account": "codex-b", "model": NEON},
+            {"account": "codex-c", "model": SOL}
+        ]}),
+        "{wait}"
+    );
+
+    // codex-c signs back in before demo#12 retries, while (codex-b, NEON)
+    // remains spent. demo#12 now fits on codex-c, so demo#77 starts on codex-b.
+    revise(&p, "coordinator", "doc.coordinator.allowances", |d| {
+        for entry in d["logins"].as_array_mut().unwrap() {
+            if entry["login"] == "codex-c" {
+                entry["signed_in"] = json!(true);
+            }
+        }
+    })
+    .await;
+    let mut second = queued(&p, 30, 77).await;
+    second.body["names"] = json!(["complexity:standard", "ready", "risk:ordinary", "tooling"]);
+    give(&ctx, &second).await;
+    assert_eq!(crate::room::assigned(&p), [77]);
+    let impl_bind = all(&p, "req.bridge.bind")
+        .into_iter()
+        .rfind(|b| b.body["worker"]["issue"] == 77)
+        .unwrap();
+    assert_eq!(impl_bind.body["account"], "codex-b");
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
