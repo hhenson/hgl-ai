@@ -14,8 +14,13 @@ repositories, stricter rules, overrides and revocations in the installed files.
    before adding Core to Forge. Confirm the coordinator, lander and adaptor
    share that file. While followed, v3 records merges and declines land asks.
 3. **Operator** — Prepare [stage.toml](stage.toml) with the actual owner
-   and adaptor writer ID. Append missing list entries in the installation
-   and roll settings. Keep the new receiver and access grants for the owner.
+   and adaptor writer ID. Merge `[receiver]` and `[forge]` only into the
+   owner's `install landing FILE` input. Merge `[program.forge]` and its
+   settings into that input and the roll's `install stage` input. Append
+   only missing list entries. Set `replace = true` so staging can update
+   the existing settings. For a [deploy pair](../../units/install/README.md#a-service-and-its-pair),
+   keep `program.forge.path` and `sha256` set to the staged Forge binary
+   and its digest. Deploy manages program upgrades.
 4. **Operator** — Prepare clones with recursive access to the pinned
    `spec/hgl_spec`. Supply builder `git_urls` for `hgl-compiler`, `hgl_core`
    and `hgraph`, the pinned date source, Cargo, Git, flock, tar, Python and
@@ -33,13 +38,15 @@ Git dependencies and the candidate's root test plan.
 
 ## Review and landing
 
-The [rules](rules.json) propose an independent review for Core. The
-first matching rule wins. Preserve applicable review stages and selectors
-when merging this condition into the current policy. Check each risk class
-and use revision-checked edits. Provide a reviewer outside the author and
-signer families and exactly one noncontributing architect control seat.
-Check availability in the order given in [the review guidance](../../docs/owner.md)
-for Core, Astra high then Carbon high.
+**Operator** — Put the [`core` rule](rules.json) before any generic rule that
+could match Core, including `gpt-only`. The first match wins. Preserve
+stricter requirements for each risk class and use revision-checked edits.
+
+The two paths request one [independent review](../../docs/owner.md), first
+Astra high, then Carbon high if Astra is unavailable or ineligible. For each
+complexity, matching `review` offers in `mix` must state `effort` as `high`
+or `xhigh`. Check capacity outside the author and signer families and provide
+exactly one noncontributing architect control seat.
 
 | Change | Required evidence at the head |
 | --- | --- |
