@@ -108,7 +108,7 @@ impl Plan {
         );
         let config = match (self.v2_gib, &self.v2_config) {
             (0, None) => "/dev/null",
-            (1.., Some(path)) if self.bridge => plain(path)?,
+            (1.., Some(path)) if self.bridge && path != "/dev/null" => plain(path)?,
             _ => anyhow::bail!("only an overlapping seat host takes a v2 configuration"),
         };
         ensure!(
@@ -122,9 +122,17 @@ impl Plan {
         );
         Role::Build.inputs(build)?;
         Role::Seat.inputs(deploy)?;
+        let contracts = build
+            .contracts
+            .as_ref()
+            .context("missing build contracts")?;
+        ensure!(
+            contracts.path.is_absolute(),
+            "absolute build contracts path required"
+        );
+        sha(&contracts.sha256)?;
         ensure!(
             build.tree.is_some()
-                && build.contracts.is_some()
                 && ["cap", "tree", "checks"]
                     .iter()
                     .all(|&n| build.program.contains_key(n)),
@@ -161,6 +169,15 @@ impl Plan {
                 .with_context(|| format!("missing {name} of this host"))
         };
         let agent = program("deploy")?;
+        for name in launch::agent_units(&agent.settings, "macos-arm64")? {
+            ensure!(
+                deploy
+                    .manifests
+                    .values()
+                    .any(|files| files.contains_key(&format!("{name}/unit.toml"))),
+                "missing archived unit manifest"
+            );
+        }
         ensure!(
             !agent.settings.contains_key("signer"),
             "deploy agent cannot sign"

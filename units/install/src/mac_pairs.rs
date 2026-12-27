@@ -159,16 +159,18 @@ pub(crate) fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
 /// The lock in the settings of the agent in the seat home of `host`.
 pub fn lock(host: &Host, settings: &toml::Table) -> Result<String> {
     let units = mac::units(&host.home)?;
-    let mut expected = vec![DEPLOY];
-    for unit in [BRIDGE, "builder", "tester"] {
-        if mac::handed_over(host, unit)? {
-            expected.push(unit);
-        }
-    }
+    let workers = mac::handed_over(host, "builder")?;
     ensure!(
-        expected.len() > 1 && expected.contains(&"builder") == expected.contains(&"tester"),
+        workers == mac::handed_over(host, "tester")?,
         "incomplete Mac service set"
     );
+    if !workers {
+        return agent_lock(settings, text(&host.home)?, text(&units)?);
+    }
+    let mut expected = vec!["builder", "tester", DEPLOY];
+    if mac::handed_over(host, BRIDGE)? {
+        expected.push(BRIDGE);
+    }
     layout(settings, text(&host.home)?, text(&units)?, &expected)
 }
 

@@ -98,7 +98,8 @@ fn check_deploy(settings: &toml::Table) -> Result<()> {
 
 // Deploy's required `[deploy.agent]` fields. Its platform is what the host
 // reports and what deploy checks a manifest against.
-fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
+pub(super) fn agent_units(settings: &toml::Table, target: &str) -> Result<Vec<String>> {
+    check_deploy(settings)?;
     let agent = settings
         .get("agent")
         .and_then(|v| v.as_table())
@@ -111,9 +112,8 @@ fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
         Ok(())
     };
     ensure!(
-        setting(agent, "platform")? == platform(),
-        "agent platform is not {}",
-        platform()
+        setting(agent, "platform")? == target,
+        "agent platform is not {target}"
     );
     absolute(agent, "lock")?;
     absolute(agent, "reboot")?;
@@ -476,8 +476,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
     }
 
     fn check_agent(&self, host: &Host, settings: &Settings, table: &toml::Table) -> Result<()> {
-        check_deploy(table)?;
-        for unit in agent_units(table)? {
+        for unit in agent_units(table, platform())? {
             ensure!(
                 self.archived(host, settings, &unit)?,
                 "no archived {} manifest for {unit}",

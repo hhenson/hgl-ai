@@ -71,6 +71,32 @@ absent() {
     if launchctl print "system/$1" >/dev/null; then return 1; else code=$?; fi
     case "$code" in 3|113|125) return 0 ;; *) exit 1 ;; esac
 }
+# The file at boot and the definition already loaded can disagree. Never
+# unload or adopt a job that came from another definition, login or program.
+inspect() {
+    if info=$(launchctl print "system/$1"); then
+        case "$1" in
+            "$own.deploy-agent") user=@DEPLOY@ exe=$units/deploy/hgl-ai-deploy ;;
+            "$own.bridge-a") user=@DEPLOY@ exe=$units/bridge/bin/bridge ;;
+            "$own.builder-a") user=@BUILD@ exe=$units/builder/bin/builder ;;
+            "$own.tester-a") user=@BUILD@ exe=$units/tester/bin/tester ;;
+            *) exit 1 ;;
+        esac
+        pid=$(printf '%s\n' "$info" | awk -v path="$2" -v exe="$exe" -v user="$user" '
+            $NF=="{" {depth++; next}
+            $1=="}" {depth--; next}
+            depth!=1 || $2!="=" {next}
+            seen[$1]++ {next}
+            $1=="path" && $3==path {p=1}
+            $1=="program" && $3==exe {e=1}
+            $1=="username" && $3==user {u=1}
+            $1=="pid" && $3 ~ /^[1-9][0-9]*$/ {pid=$3}
+            END {if (!(p && e && u)) exit 1; print pid}')
+        loaded=yes
+    else
+        case "$?" in 3|113|125) loaded=no pid= ;; *) exit 1 ;; esac
+    fi
+}
 override() {
     printf '%s\n' "$overrides" | awk -v label="\"$1\"" '
         $1=="disabled" && $2=="services" && $3=="=" && $4=="{" {start=1}
@@ -158,6 +184,7 @@ for role in bridge builder tester; do
         elif exists "$boot"; then
             [ "$owned" = yes ] || exit 1
             matches "$role/a.plist" "$boot" 644
+            inspect "$label" "$boot"
         else
             absent "$label" || exit 1
         fi
@@ -169,6 +196,7 @@ setting=$(override "$own.deploy-agent")
 if exists "$guard"; then
     [ "$owned" = yes ] || exit 1
     matches guard "$guard" 644
+    inspect "$own.deploy-agent" "$guard"
 else
     absent "$own.deploy-agent" || exit 1
 fi
@@ -201,7 +229,8 @@ if [ "$mode" = --back ]; then
             *) label=$own.$item-a boot=$daemons/$label.pair.plist ;;
         esac
         if exists "$boot"; then
-            if ! absent "$label"; then launchctl bootout "system/$label" || :; fi
+            inspect "$label" "$boot"
+            if [ "$loaded" = yes ]; then launchctl bootout "system/$label" || :; fi
             absent "$label" || exit 1
             rm "$boot"
         fi
@@ -211,6 +240,13 @@ if [ "$mode" = --back ]; then
     exit 0
 fi
 step='v2 placement and builder jobs'
+set +f
+for path in "$daemons"/*.builder.plist "$daemons"/*.builder-next.plist; do
+    if exists "$path"; then
+        case "${path##*/}" in "$v2.plist"|"$v2-next.plist") ;; *) exit 1 ;; esac
+    fi
+done
+set -f
 if [ "$config" = /dev/null ]; then
     for label in "$v2" "$v2-next"; do
         absent "$label" || exit 1
@@ -229,7 +265,10 @@ free=$(printf '%s\n' "$space" | awk 'NR==2 && $4~/^[0-9]+$/ {print $4}')
 [ "$free" -ge @MINIMUM@ ] || exit 1
 limit() {
     line=$(launchctl limit "$1")
+    soft=$(printf '%s\n' "$line" | awk -v key="$1" '$1==key && NF==3 {print $2}')
     hard=$(printf '%s\n' "$line" | awk -v key="$1" '$1==key && NF==3 {print $3}')
+    echo "$1 $soft/$hard, required $2"
+    [ "$soft" = unlimited ] || [ "$soft" -ge "$2" ] || exit 1
     [ "$hard" = unlimited ] || [ "$hard" -ge "$2" ] || exit 1
     [ "$(sysctl -n "$3")" -ge "$2" ] || exit 1
 }
@@ -240,6 +279,16 @@ dev=$(xcode-select -p)
 [ -d "$dev/SDKs/MacOSX.sdk" ] || [ -d "$dev/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" ] || exit 1
 step='reviewed kit and definitions'
 @CHECKS@
+if exists "$parent/install"; then cmp -s install "$parent/install" || exit 1; fi
+for unit in $services deploy; do
+    if exists "$units/$unit"; then
+        cmp -s helper "$units/$unit/hgl-ai-deploy" || exit 1
+        if [ "$unit" = deploy ]; then
+            file "$units/deploy/hgl-ai-reboot" 755
+            cmp -s reboot "$units/deploy/hgl-ai-reboot" || exit 1
+        fi
+    fi
+done
 text rules | visudo -cf - >/dev/null
 for unit in $services; do
     for slot in a b; do text "$unit/$slot.plist" | plutil -lint - >/dev/null; done
@@ -386,8 +435,14 @@ publish() (
 )
 start() (
     publish "$1" "$2" 644
-    if absent "$3"; then launchctl bootstrap system "$2" || :; fi
-    if absent "$3"; then exit 1; fi
+    inspect "$3" "$2"
+    if [ "$loaded" = no ]; then
+        launchctl bootstrap system "$2" || :
+    elif [ -z "$pid" ]; then
+        launchctl kickstart "system/$3" || :
+    fi
+    inspect "$3" "$2"
+    [ -n "$pid" ] || exit 1
     "$units/$4/hgl-ai-deploy" verify >/dev/null
 )
 step='fixed helper grant'

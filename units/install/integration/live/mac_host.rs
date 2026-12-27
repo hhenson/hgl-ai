@@ -250,12 +250,15 @@ plutil|visudo) cat >/dev/null ;;
 launchctl)
     case "$1" in
     print-disabled) printf 'disabled services = {\n "example.builder" => disabled\n}\n' ;;
-    limit) echo "$2 256 unlimited" ;;
+    limit) echo "$2 2048 unlimited" ;;
     print) [ -e "$state/${2#system/}" ] || exit 113; cat "$state/${2#system/}" ;;
     bootstrap)
         label=$(sed -n 's|.*<key>Label</key><string>\(.*\)</string>.*|\1|p' "$3")
         if [ -f "$state/interrupt" ] && [ "$label" = org.hgl-ai.v3.tester-a ]; then exit 1; fi
-        echo 'pid = 42' > "$state/$label" ;;
+        program=$(sed -n 's|.*<array><string>\([^<]*\)</string>.*|\1|p' "$3")
+        user=$(sed -n 's|.*<key>UserName</key><string>\([^<]*\)</string>.*|\1|p' "$3")
+        printf 'system/%s = {\npath = %s\nprogram = %s\nusername = %s\npid = 42\n}\n' \
+            "$label" "$3" "$program" "$user" > "$state/$label" ;;
     bootout) rm "$state/${2#system/}" ;;
     *) exit 1 ;;
     esac ;;
@@ -327,7 +330,8 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     );
     let header = "host='demo'\nmachine='fixture'\nendpoint='nats://hub.invalid:1234'\n";
     let mut build = format!(
-        "{header}user='_v3build'\n[tree]\nclone_url='https://forge.invalid'\n[contracts]\npath='contracts'\nsha256='x'\n"
+        "{header}user='_v3build'\n[tree]\nclone_url='https://forge.invalid'\n[contracts]\npath='/fixture/contracts'\nsha256='{}'\n",
+        sha("contracts")
     );
     let mut deploy = format!("{header}user='_v3deploy'\n");
     let program = |name: &str| {
@@ -347,13 +351,24 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
         }
         build.push_str("}\n");
     }
+    deploy.push_str(&format!("[manifests.{}]\n", "a".repeat(40)));
+    for name in ["builder", "tester", "deploy", "bridge"] {
+        deploy.push_str(&format!(
+            "'{name}/unit.toml'={{path='/fixture/{name}',sha256='{}'}}\n",
+            sha(name)
+        ));
+    }
     deploy.push_str(&program("deploy-agent.demo"));
-    deploy.push_str("[program.\"deploy-agent.demo\".settings.agent]\nlock='/Library/fixture-v3/deploy/work/agent.lock'\nreboot='/Library/fixture-v3/units/deploy/hgl-ai-reboot'\n");
+    let key = nkeys::KeyPair::new_user().public_key();
+    deploy.push_str(&format!(
+        "settings.repo='demo'\nsettings.keys.install=['{key}']\n"
+    ));
+    deploy.push_str("[program.\"deploy-agent.demo\".settings.agent]\nplatform='macos-arm64'\nlock='/Library/fixture-v3/deploy/work/agent.lock'\nreboot='/Library/fixture-v3/units/deploy/hgl-ai-reboot'\n");
     let release = "0000000000000000000000000000000000000000.20260101-000000-abcdef";
     let unit = |name: &str| {
         let d = format!("/Library/fixture-v3/units/{name}");
         format!(
-            "[program.\"deploy-agent.demo\".settings.agent.units.{name}]\nhelper='{d}/hgl-ai-deploy'\nbinary='{d}/bin/{name}'\nstage='{d}/stage'\nservice={}\n",
+            "[program.\"deploy-agent.demo\".settings.agent.units.{name}]\nartifact='bin/{name}'\nhelper='{d}/hgl-ai-deploy'\nbinary='{d}/bin/{name}'\nstage='{d}/stage'\nservice={}\n",
             name != "deploy"
         )
     };
@@ -413,8 +428,8 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
     assert!(script.contains("<key>HGL_AI_CAP</key>"));
     let base = root.to_str().unwrap();
     let script = script
-        .replace("PATH=/usr/bin", &format!("PATH={base}/bin:/usr/bin"))
         .replace("/Library", &format!("{base}/Library"))
+        .replace("PATH=/usr/bin", &format!("PATH={base}/bin:/usr/bin"))
         .replace("/private/etc/sudoers.d", &format!("{base}/sudoers.d"))
         .replace(
             "while [ -n \"$path\" ]",
@@ -472,6 +487,12 @@ fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
                 .contains("hands_over yes")
         );
     }
+    let loaded = root.join("state/org.hgl-ai.v3.builder-a");
+    let saved = fs::read_to_string(&loaded).unwrap();
+    write(&loaded, &saved.replace("_v3build", "other"));
+    run("--back", "STOPPED at launchd names");
+    assert!(grant.exists() && root.join("state/org.hgl-ai.v3.deploy-agent").exists());
+    write(&loaded, &saved);
     run("--back", "DONE: initial boot jobs");
     assert!(!grant.exists());
     assert_eq!(

@@ -307,6 +307,69 @@ running v2 builder's figures separately. Check v3 overrides with
 On macOS `cap` limits each command tree. Its host-wide admission settings
 apply on Linux only (#6176).
 
+### Fresh dedicated Mac with worker pairs
+
+`install mac-host < profile > mac.sh` prints a host-specific script for
+review. Generate it in the private input directory. Keep the inputs, output
+and their digests off the forge. Use the same reviewed installer revision
+for generation and execution. Do not combine this with the four-job
+bootstrap or the bridge migration below.
+
+| Local input | Contents |
+|---|---|
+| `build.toml`, `deploy.toml` | Private 0600 `install stage` files for the same host, endpoint and `uname -n`, under different role names |
+| `build.tar` | Native toolchain, private Cargo and Git settings, read-only forge include, worker keys, contracts, tools (including nats, nats-server and node), programs and stage sources |
+| `deploy.tar` | Host deploy-agent key, contracts, archived manifests and stage sources. Only a seat host also takes the bridge key, roles, adaptors and all three Codex executables |
+| `install`, `helper`, `reboot` | Reviewed native hgl-ai-install, hgl-ai-deploy-mac and hgl-ai-reboot-mac |
+
+Use reviewed archives relative to each new home. Include only inputs,
+no queues, prior installation state, operator keys or signing keys.
+Extracted private directories need mode 0700, secrets 0600. Only the
+respective unprivileged role extracts its archive. Stage paths refer to the
+final homes `PARENT/build` and `PARENT/deploy`. Use the build stage described
+below with disk scratch. The agent settings follow “The deploy agent of a
+Mac”, with `UNITS=PARENT/units`. Use exactly builder and tester (both
+services), deploy (no service), and bridge (service) only where requested.
+Include each unit's archived manifest. A deploy-only stage has exactly
+`deploy-agent.HOST` and no seat or AI programs.
+
+The profile is TOML. Supply all fields locally.
+
+| Field | Value |
+|---|---|
+| `parent` | New direct child of /Library containing v3 |
+| `build_uid`, `deploy_uid` | Distinct free IDs in 450–499. Both stage users start with an underscore and contain v3 |
+| `bridge` | false for a worker-only host |
+| `headroom_gib`, `v2_gib`, `v3_jobs` | As in the share check above |
+| `v2_label` | Existing builder label without the standby suffix |
+| `v2_config` | Only with a positive v2 share on a seat host. Absolute path to the active builder's private config |
+| `min_free_kib`, `min_files`, `min_processes` | Positive floors for space including rollback, open files and processes. No global changes |
+| `exit_seconds` | Positive launchd allowance at least as long as the longest job |
+| `[release]` | Each agent unit by name with its staged COMMIT.BUILD |
+| `[sha256]` | Lowercase hex for install, helper, reboot, "build.tar" and "deploy.tar" |
+
+Before any switch get clearance for that host, exclude the new roles from
+placement, and keep deploy orders off it. With zero v2 share retire the
+old builder from placement and settle its work **before** unloading and
+disabling it. The script checks only local jobs. It never changes routing
+or v2. Keep an intermittent host out of landing traffic pending #6162–#6166.
+
+For an authorized run use one noninteractive root invocation in a protected
+root-owned 0700 kit directory. Use single-link root copies, 0700 for
+`mac.sh` and `install`, 0600 for the rest. Verify the reviewed script
+digest independently before execution. Run `/usr/bin/env -i /bin/sh ./mac.sh
+--apply`. It performs the same checks as `--check` before creating the
+parent. The ordinary login inventory remains `mac-host.sh --check`.
+
+On `STOPPED at`, preflight refusals leave the target alone. A failure
+during provisioning, private stage, role checks or startup can leave
+partial state. Correct the cause and repeat the identical kit. Do not
+edit a journal. `DONE:` still needs hub health, live resources, SDK and
+access checks before routing. After an external drain, `--back` unloads
+the initial jobs and removes the initial grant and boot files. It retains
+accounts, work and journals. Once deploy has rolled, use its rollback
+and handover procedures. The bootstrap refuses a changed slot or binary.
+
 ## The build home of a Mac
 
 The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them
