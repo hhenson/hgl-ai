@@ -539,9 +539,19 @@ file or a mount of a single inode can retain revoked keys. Registry writes
 invalidate the view before updating the private file. A pending install
 leaves it empty and revocations exclude affected users.
 
-Set `fleet.bridge_hosts` from the authoritative seat roster. Each host name
-must match its registered seat user. This includes the ordinary controller
-bridge. A dedicated controller user also qualifies when issued for that
+Register new reviewers with `hgl-ai seat add ... --review-config FILE`.
+Repeat the option for each trusted verifier configuration you manage in that
+command. If a registration fails, correct the reported problem and rerun the
+same command to finish. For an existing reviewer use
+`hgl-ai --config FILE seat register-review SEAT --host HOST` as the operator
+who manages that verifier. The command records the placement in
+`[fleet.bridge_hosts]` using the existing, unrevoked seat user named `HOST`.
+Use `hgl-ai server user add --role seat HOST` on the hub host when that
+bridge user has yet to be issued.
+
+Load the updated configuration in services that keep it open. `land check`
+reads it on each invocation. The ordinary controller bridge also needs its
+placement. A dedicated controller user qualifies when issued for that
 controller seat. Older entries without a recorded seat and unbound operator
 credentials supply no dedicated authority. For a distinct coordinator set
 `fleet.review_coordinator_user` to its registered coordinator user name.

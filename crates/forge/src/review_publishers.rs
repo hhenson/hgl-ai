@@ -148,8 +148,10 @@ impl ReviewPublishers {
             }
         }
         match self.bridges.values().filter(|s| s.contains(seat)).count() {
-            0 => "seat on no configured bridge and no bound registry user",
-            1 => "no unique, unrevoked registry user for its bridge",
+            0 => "no seat placement in [fleet.bridge_hosts]; run hgl-ai seat register-review",
+            1 => {
+                "no unique, unrevoked seat user for its bridge; see hgl-ai server user add --role seat"
+            }
             _ => "seat on more than one bridge",
         }
     }
@@ -276,7 +278,7 @@ mod tests {
         let stranger = Seat::new("r9").unwrap();
         assert_eq!(
             authority.absent_in(&reg, &stranger),
-            "seat on no configured bridge and no bound registry user"
+            "no seat placement in [fleet.bridge_hosts]; run hgl-ai seat register-review"
         );
         // A distinct coordinator's key comes only from its configured user.
         let assigner = |authority: &ReviewPublishers, seat: &Seat| {
