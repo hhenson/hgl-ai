@@ -825,7 +825,7 @@ of `crates/gh/src/routing.rs`, with `author_seats` and `current_seats` of
 slice 1. Bridge writers and lander events replace forge reads and comments.
 
 Work goes back for findings in a receipt that answers a request of the
-current visit, for a `BLOCKED` with failure `checks_failed` or
+current visit, for an architect's objection at the current head (below), for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
 with any other failure is refused as contradictory. It can also go
 back where the forge itself says that the head does not merge (below). Only the
@@ -923,13 +923,44 @@ saved in the task's row before the request, so a restart asks once. A final
 reviewer answers for its own findings. With `after_findings` on an earlier
 stage, as in the policy of 2026-12-19, a clean answer of the final reviewer
 still leaves that earlier review due again, and then the final one: the lander
-counts no receipt from before a finding. A signer's findings are not covered.
+counts no receipt from before a finding.
 
 The request for each round after a reviewer's first, at a new head too, ends
 with the author's text of the Ready that it is for, read from EVT at its place,
 masked, quoted and cut at `sendback_evidence_bytes`. If EVT no longer has it,
 the note says so. The text does not make a request new: a second Ready at a head
 under review asks for no second review.
+
+### An architect's objection
+
+An `evt.roles.blocked` of an architect that names the current head is an objection
+(#6103), by the lander's own rule (`Objection::read` in
+`units/lander/src/evidence.rs`): whichever seat of the role sent it, also from a
+revoked bridge, but not with `commit_refused`. It withdraws each earlier signoff of
+that head. Under the architect bar it goes to the author as findings do, with the
+same rule `receipt-findings`, and the note quotes it. Under any other bar it is
+only kept, since the lander wants no signoff there. One that names a pull request and
+no issue is of the task that is proved to own it, and is kept with the pull request
+until then.
+
+While it stands at a head, no plain signoff request goes out there, also if the
+lander finds no signoff that counts. The first Ready at the head after the send-back
+disputes it, as above. Then the architect gets one `note.signoff` that names the
+objection by its EVT place and quotes it, with the author's text of that Ready. A
+signoff moves the change on. An objection again goes back once more, and then only a
+new head enters review again.
+
+The objection comes first in the send-back's note, in up to half of
+`sendback_note_bytes`, so that long findings do not push it out. Only the objection
+that the note states can be disputed: some of its own text has to be there, and a
+heading or the notice of a cut is not enough. So one with no text waits for a new
+head, or for the architect's signoff. While a reviewer has a dispute to answer, such
+an objection does not go back alone: the reviewer is asked first, and it goes back
+once that answer is there. A later one, also after other findings were sent back,
+goes to the author at the next Ready there, and only a Ready after that disputes it.
+If the architect signs without being asked, that signoff counts, but a send-back that
+is out stays until the next Ready or head. A signoff that the lander does not count
+leaves the objection standing, so the next request names it too.
 
 ### A Ready that the forge refused
 
@@ -1325,8 +1356,8 @@ no more and slice 3 requests the review. Only the newest status of the entry
 counts, in whatever order they come, and one that did not come to judge the
 review says nothing of it. If the lander misses a review that holds here on
 older evidence, one `escalate` says so, since the two then read different
-settings. If it misses only a signoff that holds here, ask for a fresh one
-once: the earlier no longer counts for this step. If the lander misses that
+settings. If it misses only a signoff that holds here, and no architect's
+objection is known, ask for a fresh one once: the earlier no longer counts for this step. If the lander misses that
 too, one `escalate` says so. An owner's word reaches the lander alone, so
 nothing is said of that. A family that the lander names as a
 writer reviews no more at this head, unless the stage lets it. A broken chain of turns goes to the
