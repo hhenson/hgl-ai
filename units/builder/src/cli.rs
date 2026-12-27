@@ -1168,6 +1168,9 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     }
                 };
             }
+            if cmd == "artifact" && b["bytes"].is_string() {
+                b["large"] = true.into();
+            }
             if cmd == "run" && b["id"].is_null() {
                 b["id"] = new_build_id().into();
             }

@@ -2029,9 +2029,13 @@ impl Worker {
             owner.value["host"] == self.lane.cfg.host,
             "different builder"
         );
-        self.local_read(h, &m.env.kind, &m.body).await
+        let local = m.body["local"] == true
+            && h.host() == Some(self.lane.cfg.host.as_str())
+            && m.env.host.as_deref() == h.host()
+            && m.env.sender.strip_prefix("tester.") == h.host();
+        self.local_read(h, &m.env.kind, &m.body, local).await
     }
-    async fn local_read(&self, h: &dyn Hub, kind: &str, b: &Value) -> Result<Reply> {
+    async fn local_read(&self, h: &dyn Hub, kind: &str, b: &Value, local: bool) -> Result<Reply> {
         let d = get(h, field(b, "id")?).await?;
         let leader = get(h, work(&d.value)).await?;
         let id = field(&leader.value, "id")?;
@@ -2043,10 +2047,12 @@ impl Worker {
                 "no artifacts"
             );
             return Ok(Reply::value(crate::log::artifact(
-                &self.lane.cfg.root.join("artifacts").join(id),
+                &self.lane.cfg.root,
                 &serde_json::from_value(leader.value.clone())?,
                 step.context("no path")?,
                 bytes,
+                local,
+                b["large"] == true,
             )?));
         }
         let gone = || -> Result<Reply> {

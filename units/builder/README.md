@@ -182,6 +182,10 @@ it, and why its table was refused, or the full JSON document with
 | `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
 | `standby_return` | `2s` | 1 s to 5 min | after how long the hub gives a request again that a standby gave back |
 
+`build artifact --bytes FROM-TO` requests up to 512 KiB. Older builders
+return up to 64 KiB. A tester on the same host can ask for a read-only
+copy source instead. Only its first range can get a path.
+
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940).

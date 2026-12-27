@@ -320,7 +320,12 @@ impl Intake {
                 let file = backend
                     .read(&doc.value, &path)
                     .context("output unavailable")?;
-                crate::pieces::reply(file, bytes.as_deref(), artifact.then_some(0o755))
+                crate::pieces::reply(
+                    file,
+                    bytes.as_deref(),
+                    artifact.then_some(0o755),
+                    crate::pieces::MAX,
+                )
             })
             .await??;
             return Ok(Reply::value(value));

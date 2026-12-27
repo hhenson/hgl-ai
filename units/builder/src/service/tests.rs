@@ -1427,7 +1427,12 @@ async fn log_read(
         "req.builder.log"
     };
     let reply = worker
-        .local_read(h, kind, &json!({"id":FIRST,"step":step,"bytes":bytes}))
+        .local_read(
+            h,
+            kind,
+            &json!({"id":FIRST,"step":step,"bytes":bytes}),
+            false,
+        )
         .await?;
     Ok(STANDARD.decode(reply.value.unwrap()["data"].as_str().unwrap())?)
 }
@@ -1444,6 +1449,7 @@ async fn default_log_skips_pack_and_bounds_expanding_redactions() {
             h.as_ref(),
             "req.builder.log",
             &json!({"id":FIRST,"step":null}),
+            false,
         )
         .await
         .unwrap();
@@ -1472,6 +1478,87 @@ async fn log_ranges_are_bounded() {
             64 << 10
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_local_tester_can_opt_in_to_a_file() {
+    use std::os::unix::fs::MetadataExt;
+    let memory = MemoryHub::scripted().0;
+    memory.rights(&crate::rights(true));
+    let h = memory.connect("builder.host-a");
+    let root = tempfile::tempdir().unwrap();
+    let builder = root.path().canonicalize().unwrap();
+    let worker = log_fixture(&builder, &h, b"").await;
+    let file = builder.join("artifacts").join(FIRST).join("check/report");
+    let mut ask = message(&json!({"id":FIRST,"step":"artifacts/check/report","bytes":"0-999999"}));
+    ask.env.kind = "req.builder.artifact".into();
+    ask.env.host = Some("host-a".into());
+    ask.env.sender = "tester.host-a".into();
+    let read = async |m: &Message| worker.read(&h, m).await.unwrap().value.unwrap();
+    assert_eq!(read(&ask).await["data"], STANDARD.encode("report"));
+    ask.body["local"] = true.into();
+    let offer = read(&ask).await;
+    let meta = file.metadata().unwrap();
+    assert_eq!(
+        offer,
+        json!({"path":file,"size":6,
+        "mode":meta.mode() & 0o777,"dev":meta.dev(),"ino":meta.ino()})
+    );
+    for sender in ["tester.host-b", "operator", "tester", "deploy.host-a"] {
+        ask.env.sender = sender.into();
+        let v = read(&ask).await;
+        assert!(v.get("path").is_none());
+        assert_eq!(v["data"], STANDARD.encode("report"));
+    }
+    std::fs::write(&file, vec![1; 600_000]).unwrap();
+    for (large, size) in [(false, 64 << 10), (true, 512 << 10)] {
+        ask.body["large"] = large.into();
+        let data = read(&ask).await;
+        assert_eq!(
+            STANDARD
+                .decode(data["data"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            size
+        );
+    }
+    ask.env.sender = "tester.host-a".into();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(root.path().join("logs").join(FIRST).join("check.log"), file)
+        .unwrap();
+    assert!(worker.read(&h, &ask).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn artifact_reads_walk_from_the_configured_root() {
+    let (_, h) = hub();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let root = base.join("builder");
+    let worker = log_fixture(&base.join("builder/"), h.as_ref(), b"").await;
+    let ask = json!({"id":FIRST,"step":"artifacts/check/report","bytes":"0-3","local":true});
+    let read = |local| worker.local_read(h.as_ref(), "req.builder.artifact", &ask, local);
+    let artifacts = root.join("artifacts");
+    let build = artifacts.join(FIRST);
+    let check = build.join("check");
+    let moved = dir.path().join("moved");
+    for path in [&artifacts, &build, &check, &root] {
+        std::fs::rename(path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, path).unwrap();
+        for local in [true, false] {
+            assert!(read(local).await.is_err(), "{path:?}, local={local}");
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(&moved, path).unwrap();
+    }
+
+    // An alias above the configured root still permits the normal byte
+    // read, but must never turn into a canonicalized offer.
+    std::fs::rename(&base, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &base).unwrap();
+    let reply = read(true).await.unwrap().value.unwrap();
+    assert!(reply.get("path").is_none());
+    assert_eq!(reply["data"], STANDARD.encode("rep"));
 }
 
 #[tokio::test(start_paused = true)]
