@@ -208,11 +208,11 @@ fn pending_key(key: &str) -> String {
 }
 
 fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<Forgotten> {
-    let login = match open_traverse(CWD, login)? {
+    let login_fd = match open_traverse(CWD, login)? {
         Step::Dir(fd) => fd,
         Step::Stop(outcome) => return Ok(outcome),
     };
-    let sessions = match open_traverse(&login, "sessions")? {
+    let sessions = match open_traverse(&login_fd, "sessions")? {
         Step::Dir(fd) => fd,
         Step::Stop(outcome) => return Ok(outcome),
     };
