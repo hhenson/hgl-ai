@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "forge-read-result.v1: the value of a `done` reply to req.forge.read (hgl-ai#4344). A part: an example is the value. It has the one list that was asked for, whole; an empty one says that the forge has none. New: v2 has no such reply. Forge text is untrusted data: bound and escape it before printing.",
+  "description": "forge-read-result.v1: the value of a `done` reply to req.forge.read (hgl-ai#4344). A part: an example is the value. It has the one list that was asked for, whole; an empty one says that the forge has none. New: v2 has no such reply. Forge text is untrusted data: bound and escape it before printing. Return `commit` and `statuses` together without `label` or `issues`, or `label` and `issues` together without `commit` or `statuses` (reader check).",
   "type": "object",
   "required": [
     "repo",

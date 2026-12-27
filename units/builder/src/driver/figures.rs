@@ -9,7 +9,7 @@ use std::time::Duration;
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 23] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 20] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_idle_min_percent", 1, 100),
@@ -25,39 +25,14 @@ pub(crate) const FIGURES: [(&str, u32, u32); 23] = [
     ("step_unmeasured_gib", 1, LIMIT_GIB),
     ("step_peak_runs", 0, 1000),
     ("step_peaks_kept", 0, 1000),
+    ("slots", 1, u32::MAX),
     ("step_jobs", 1, 1024),
-    ("step_sdk_jobs", 0, 1024),
     ("step_max_parallel", 0, 1024),
-    // No rules but the pace of sampling and of a waiting build: never off.
-    ("step_cpu_sample_ms", 100, 60_000),
-    ("step_cpu_burst_ms", 10, 60_000),
+    // How often to check a peer for released memory.
     ("step_poll_ms", 100, 60_000),
     ("step_artifacts_mib", 0, 1 << 20),
     ("step_wait_report_gib", 0, 65_536),
-    ("step_wait_report_cores", 0, 1024),
 ];
-
-/// How idle cores are sampled, and how often a waiting build looks again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Times {
-    /// The shortest interval of the average reading.
-    pub average: Duration,
-    /// The same for the recent one: dispatches in one burst share a reading.
-    pub recent: Duration,
-    /// A build that waits on a pool shared with another builder process looks again
-    /// this often for what that process released.
-    pub poll: Duration,
-}
-
-impl Default for Times {
-    fn default() -> Self {
-        Self {
-            average: Duration::from_secs(if cfg!(target_os = "macos") { 1 } else { 2 }),
-            recent: Duration::from_millis(250),
-            poll: Duration::from_secs(1),
-        }
-    }
-}
 
 /// The figures in force, as admission uses them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,19 +71,22 @@ pub(crate) struct Rules {
     pub peaks_kept: usize,
     /// Default job count when the recipe omits it.
     pub jobs: usize,
-    pub configured_jobs: bool,
+    pub slots: u32,
     pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
-    /// The most jobs of an SDK installation, within its build's share of the cores.
-    pub sdk_jobs: usize,
     /// Steps that one build runs at a time.
     pub parallel: usize,
-    pub(super) times: Times,
+    /// Interval for checking a memory release by a peer process.
+    pub poll: Duration,
     /// See [`artifacts`]. Admission does not use it.
     pub artifacts: u64,
-    /// How far a memory figure of the pool, in bytes, and the idle cores move before a
+    /// How far a memory figure of the pool, in bytes, moves before a
     /// waiting build shows them again ([`Rules::wait_moved`]).
     pub report_bytes: u64,
-    pub report_cores: u32,
+}
+
+pub(super) fn above(peak: u64, margin: u32, least_margin: u64) -> u64 {
+    let share = peak.saturating_mul(margin.into()).div_ceil(100);
+    peak.saturating_add(share.max(least_margin))
 }
 
 impl Rules {
@@ -130,15 +108,13 @@ impl Rules {
             unmeasured: u64::from(LIMIT_GIB) << 30,
             peak_runs: 10,
             peaks_kept: 50,
-            jobs: 2,
-            configured_jobs: false,
+            jobs: 8,
+            slots: 1,
             jobs_by_step: Default::default(),
-            sdk_jobs: 4,
             parallel: 8,
-            times: Times::default(),
+            poll: Duration::from_secs(1),
             artifacts: ARTIFACT_LIMIT,
             report_bytes: 4 << 30,
-            report_cores: 16,
         }
     }
 
@@ -147,7 +123,7 @@ impl Rules {
         let defaults = Self::of(0);
         Self {
             jobs_by_step: cfg.jobs_by_step.clone().into(),
-            configured_jobs: cfg.step_jobs.is_some(),
+            slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
             jobs: cfg.step_jobs.map_or(defaults.jobs, |n| n as usize),
             ..defaults
         }
@@ -201,44 +177,14 @@ impl Rules {
             peak_runs,
             peaks_kept: runs(cfg.step_peaks_kept, was.peaks_kept).max(peak_runs),
             jobs_by_step: was.jobs_by_step,
-            configured_jobs: was.configured_jobs,
             jobs: was.jobs,
-            sdk_jobs: most(cfg.step_sdk_jobs, was.sdk_jobs),
+            slots: was.slots,
             parallel: most(cfg.step_max_parallel, was.parallel),
-            times: Times {
-                average: ms(cfg.step_cpu_sample_ms, was.times.average),
-                recent: ms(cfg.step_cpu_burst_ms, was.times.recent),
-                poll: ms(cfg.step_poll_ms, was.times.poll),
-            },
+            poll: ms(cfg.step_poll_ms, was.poll),
             artifacts: artifacts(cfg)?,
             report_bytes: (cfg.step_wait_report_gib)
                 .map_or(was.report_bytes, |n| u64::from(n) << 30),
-            report_cores: cfg.step_wait_report_cores.unwrap_or(was.report_cores),
         })
-    }
-
-    /// Reject impossible live settings before replacing the last good set.
-    pub(crate) fn check_processors(&self, processors: usize) -> Result<(), String> {
-        if self.configured_jobs && self.jobs > processors {
-            return Err(format!(
-                "step_jobs requests {} jobs, host has {processors} processors",
-                self.jobs
-            ));
-        }
-        for (name, &jobs) in self.jobs_by_step.iter() {
-            if jobs as usize > processors {
-                return Err(format!(
-                    "jobs_by_step.{name} requests {jobs} jobs, host has {processors} processors"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// A measured `peak` with its margin.
-    pub fn above(&self, peak: u64) -> u64 {
-        let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
-        peak.saturating_add(share.max(self.least_margin))
     }
 
     /// Whether a build whose record shows the wait `shown` writes `new`: what holds the
@@ -255,18 +201,15 @@ impl Rules {
             (a, b) => a.is_some() != b.is_some(),
         };
         let bytes = |a, b| far(a, b, self.report_bytes);
-        let cores = |w: &AdmissionWait| w.idle_cores.map(u64::from);
         new.jobs != old.jobs
             || new.other_jobs != old.other_jobs
             || new.held_jobs != old.held_jobs
-            || new.free_jobs != old.free_jobs
             || new.step != old.step
             || new.reason != old.reason
             || new.request_bytes != old.request_bytes
             || new.pool_bytes != old.pool_bytes
             || new.ahead_bytes != old.ahead_bytes
             || new.unread_steps != old.unread_steps
-            || far(cores(new), cores(old), self.report_cores.into())
             || bytes(new.charged_bytes, old.charged_bytes)
             || bytes(new.resident_bytes, old.resident_bytes)
             || bytes(new.available_bytes, old.available_bytes)
@@ -298,15 +241,12 @@ impl Rules {
             "step_unmeasured_gib": self.unmeasured >> 30,
             "step_peak_runs": self.peak_runs,
             "step_peaks_kept": self.peaks_kept,
+            "slots": self.slots,
             "step_jobs": self.jobs,
-            "step_sdk_jobs": off(self.sdk_jobs),
             "step_max_parallel": off(self.parallel),
-            "step_cpu_sample_ms": self.times.average.as_millis() as u64,
-            "step_cpu_burst_ms": self.times.recent.as_millis() as u64,
-            "step_poll_ms": self.times.poll.as_millis() as u64,
+            "step_poll_ms": self.poll.as_millis() as u64,
             "step_artifacts_mib": artifacts_mib(self.artifacts),
             "step_wait_report_gib": self.report_bytes >> 30,
-            "step_wait_report_cores": self.report_cores,
         });
         if !self.jobs_by_step.is_empty() {
             report["jobs_by_step"] = json!(&*self.jobs_by_step);
@@ -397,7 +337,14 @@ pub(crate) fn live(
         ));
     }
     for (name, hosts) in section.as_object().into_iter().flatten() {
-        if name == "step_min_jobs" {
+        if matches!(
+            name.as_str(),
+            "step_min_jobs"
+                | "step_cpu_sample_ms"
+                | "step_cpu_burst_ms"
+                | "step_wait_report_cores"
+                | "step_sdk_jobs"
+        ) {
             continue;
         }
         if name == "jobs_by_step" {
@@ -463,26 +410,21 @@ mod tests {
         let section = json!({"step_min_jobs":{"a":8}});
         let (cfg, unknown) = live(&file, &section, "a").unwrap();
         assert!(unknown.is_empty());
-        assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 2);
+        assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 8);
     }
 
     #[test]
-    fn job_settings_must_fit_the_host() {
+    fn default_and_named_job_counts_are_clamped_to_the_host() {
         let mut cfg = Builder {
             step_jobs: Some(9),
             ..Default::default()
         };
-        for field in ["step_jobs", "jobs_by_step.test"] {
-            let rules = Rules::new(&cfg, RAM).unwrap();
-            assert!(rules.check_processors(9).is_ok());
-            let error = rules.check_processors(8).unwrap_err();
-            assert!(
-                error.contains(field) && error.contains("8 processors"),
-                "{error}"
-            );
-            cfg.step_jobs = Some(8);
-            cfg.jobs_by_step.insert("test".into(), 9);
-        }
+        let recipe =
+            crate::Recipe::parse("repo='demo'\n[[step]]\nname='test'\nrun='true'").unwrap();
+        let jobs = |cfg: &Builder| Rules::new(cfg, RAM).unwrap().jobs_for(&recipe.steps[0], 8);
+        assert_eq!(jobs(&cfg), Ok(8));
+        cfg.jobs_by_step.insert("test".into(), 10);
+        assert_eq!(jobs(&cfg), Ok(8));
     }
 
     #[test]
@@ -522,11 +464,7 @@ mod tests {
 
         let cfg = Builder::default();
         let rules = Rules::new(&cfg, RAM).unwrap();
-        let (reserve, average) = if cfg!(target_os = "linux") {
-            (24, 2000)
-        } else {
-            (16, 1000)
-        };
+        let reserve = if cfg!(target_os = "linux") { 24 } else { 16 };
         assert_eq!(rules.total, (128 - reserve) << 30);
         assert_eq!(
             rules.report(),
@@ -534,10 +472,10 @@ mod tests {
                 "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
                 "step_growth_largest_percent":100,
                 "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,
-                "step_peak_runs":10,"step_peaks_kept":50,"step_jobs":2,
-                "step_sdk_jobs":4,"step_max_parallel":8,"step_cpu_sample_ms":average,
-                "step_cpu_burst_ms":250,"step_poll_ms":1000,"step_artifacts_mib":256,
-                "step_wait_report_gib":4,"step_wait_report_cores":16})
+                "step_peak_runs":10,"step_peaks_kept":50,"slots":1,"step_jobs":8,
+                "step_max_parallel":8,
+                "step_poll_ms":1000,"step_artifacts_mib":256,
+                "step_wait_report_gib":4})
         );
     }
 
@@ -566,13 +504,23 @@ mod tests {
         let rules = Rules::new(&cfg, RAM).unwrap();
         assert_eq!((rules.total, rules.reserve), (RAM, 0));
         assert_eq!(rules.backfill, Duration::MAX);
-        assert_eq!((rules.small, rules.passed, rules.above(5)), (0, 0, 5));
-        assert_eq!((rules.sdk_jobs, rules.parallel), (usize::MAX, usize::MAX));
+        assert_eq!(
+            (
+                rules.small,
+                rules.passed,
+                above(5, rules.margin, rules.least_margin)
+            ),
+            (0, 0, 5)
+        );
+        assert_eq!(rules.parallel, usize::MAX);
         assert_eq!(rules.artifacts, u64::MAX);
         // The share of a large peak, and at least the set amount of a small one.
         let usual = Rules::of(RAM);
-        assert_eq!(usual.above(20 << 30), 22 << 30);
-        assert_eq!(usual.above(100 << 20), 356 << 20);
+        assert_eq!(above(20 << 30, usual.margin, usual.least_margin), 22 << 30);
+        assert_eq!(
+            above(100 << 20, usual.margin, usual.least_margin),
+            356 << 20
+        );
         let more = Builder {
             step_peak_runs: Some(80),
             ..Default::default()

@@ -263,7 +263,24 @@ struct State {
     store: Option<store::Set>,
     /// The volumes that the host file names, and why some of them have no figures.
     named: Vec<volumes::Named>,
-    missing: Vec<String>,
+    missing: Vec<(volumes::Named, String)>,
+}
+
+impl State {
+    fn record_volumes(
+        &mut self,
+        named: &[volumes::Named],
+        missing: Vec<(volumes::Named, String)>,
+        mut warn: impl FnMut(&str),
+    ) {
+        for (volume, why) in &missing {
+            if !self.missing.iter().any(|(old, _)| old == volume) {
+                warn(why);
+            }
+        }
+        self.named = named.to_vec();
+        self.missing = missing;
+    }
 }
 
 /// For health.
@@ -289,13 +306,11 @@ impl Shown {
     }
 
     /// Each volume that has no figures is said once in the log, until it has some.
-    fn volumes(&self, named: &[volumes::Named], missing: Vec<String>) {
+    fn volumes(&self, named: &[volumes::Named], missing: Vec<(volumes::Named, String)>) {
         self.0.send_modify(|shown| {
-            for why in missing.iter().filter(|why| !shown.missing.contains(why)) {
+            shown.record_volumes(named, missing, |why| {
                 tracing::warn!("the load of this machine: {why}");
-            }
-            shown.named = named.to_vec();
-            shown.missing = missing;
+            });
         });
     }
 
@@ -312,7 +327,7 @@ impl Shown {
         let wrong: Vec<&str> = shown
             .wrong
             .iter()
-            .chain(&shown.missing)
+            .chain(shown.missing.iter().map(|(_, why)| why))
             .map(|w| &**w)
             .collect();
         if wrong.is_empty() {
@@ -456,7 +471,13 @@ impl Keeper {
         let (read, hub_store, seen) = tokio::join!(
             self.machine(),
             self.hub_store(tuning),
-            volumes.sample(&self.named, &self.machine, &*clock, wait)
+            volumes.sample(
+                &self.named,
+                self.work.as_deref(),
+                &self.machine,
+                &clock,
+                wait
+            )
         );
         self.volumes = volumes;
         self.shown.volumes(&self.named, seen.missing);
@@ -468,6 +489,10 @@ impl Keeper {
             wrong.insert(0, "the reading failed".into());
             return self.shown.set(None, wrong, self.store.as_ref());
         };
+        if let Some(why) = seen.work_error {
+            wrong.push(why);
+        }
+        let reading = reading.with_work(seen.work);
         let mut now = figures(self.last.as_ref(), &reading);
         if !seen.volumes.is_empty() {
             now.insert("volumes".into(), listed(seen.volumes));
@@ -494,9 +519,8 @@ impl Keeper {
 
     /// The machine's reading, and when it was taken.
     async fn machine(&self) -> Option<(Time, Reading)> {
-        // A volume that does not answer holds up this task alone.
-        let (machine, work) = (self.machine.clone(), self.work.clone());
-        let read = tokio::task::spawn_blocking(move || machine.read(work.as_deref())).await;
+        let machine = self.machine.clone();
+        let read = tokio::task::spawn_blocking(move || machine.read()).await;
         // To the second, as the stamp has it.
         let at = self.bus.hub.clock().now().timestamp();
         Some((Time::from_timestamp(at, 0).unwrap_or_default(), read.ok()?))
@@ -514,7 +538,11 @@ impl Keeper {
         let varz = self.port.varz(set.monitor, tuning.hub_store_answer_bytes);
         let varz = tokio::select! {
             biased;
-            varz = varz => varz?,
+            varz = varz => {
+                // The port future can first yield its reply after the deadline.
+                anyhow::ensure!(clock.now() < until, "no answer in {wait} s");
+                varz?
+            },
             () = clock.until(until) => anyhow::bail!("no answer in {wait} s"),
         };
         set.stated(&varz).map(Some)

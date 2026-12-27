@@ -1,44 +1,3 @@
-//! Memory and time caps for a command tree (docs/design.md §1, docs/roles.md ROLE-17).
-//!
-//! Two methods, chosen by [`Method::detect`]:
-//!
-//! - [`Method::Scope`] (Linux with a reachable user systemd): the command runs
-//!   in a transient scope, `systemd-run --user --scope -p MemoryMax=SIZE
-//!   -p MemorySwapMax=0 -p OOMPolicy=stop`, so the whole tree shares one
-//!   limit. At the limit the kernel kills the largest process and systemd
-//!   stops the rest; the kill count and peak come from the scope's cgroup. A
-//!   SIGKILL death at the peak counts as the limit too, for a kill the
-//!   counters do not show yet.
-//! - [`Method::Rlimit`] (macOS, a sandbox, a bare ssh command): every process
-//!   gets an address-space limit of SIZE (`setrlimit(RLIMIT_AS)`, unless
-//!   [`CapSpec::address_limit`] is off, as sanitizer builds need), and a
-//!   watchdog kills the tree when its sampled resident total passes SIZE.
-//!
-//! Nesting (Linux scopes): a bridge turn runs in a transient slice of its own
-//! ([`CapCommand::slice`], `app-hgl_ai_turn_<id>.slice`, `MemoryMax=SIZE`), and the
-//! command's environment names it in [`SLICE_ENV`]. A cap started inside the turn
-//! (`hgl-ai cap` run by the agent) puts its scope in that slice, so its own limit and
-//! the turn's both hold and the turn's reaper sees its processes. A scope's report file
-//! goes to the command's `TMPDIR` (the task's `tmp/`), never to the bridge's.
-//!
-//! [`CapCommand::process_group`] starts the command as the leader of a process group of
-//! its own; signals to the tree also go to the group, which reaches processes that left
-//! the parent chain where nothing else finds them (macOS).
-//!
-//! A time limit works like `timeout -k GRACE N`: TERM to the whole tree, then
-//! KILL after the grace. A run that reached a limit ends with status 137 or
-//! 143, never with a status that passes for a finished run, and
-//! [`CapOutcome::report`] says what happened.
-//!
-//! Before a run, the soft `RLIMIT_NOFILE` is raised to the hard limit (clamped to
-//! the kernel's ceiling on macOS) so the tree inherits it: parallel steps exhaust a
-//! 1024 login or service default long before the host's allowance ([`nofile`]).
-//!
-//! [`run`] is the blocking entry point of `hgl-ai cap`. Other crates wrap a
-//! [`std::process::Command`] in a [`CapCommand`], [`spawn`](CapCommand::spawn)
-//! it, and call the blocking [`CapChild::wait`] (from async code, inside
-//! `spawn_blocking`); [`Stopper::stop`] ends a run early from any thread.
-
 #[cfg(target_os = "linux")]
 pub mod admission;
 pub mod container;
@@ -49,6 +8,8 @@ mod lines;
 pub use lines::SoftLimits;
 pub mod nofile;
 pub mod procs;
+#[cfg(target_os = "macos")]
+mod run_groups;
 pub mod sandbox;
 pub mod seatbelt;
 mod settings;
@@ -76,8 +37,8 @@ const POLL: Duration = Duration::from_millis(50);
 const SAMPLE: Duration = Duration::from_millis(250);
 #[cfg(not(target_os = "linux"))]
 const SAMPLE: Duration = Duration::from_millis(500);
-/// How long the scope's inner shell may outlive the KILL of its command, to write its report.
-const SHELL_GRACE: Duration = Duration::from_secs(2);
+/// How long the scope's reporter may outlive the KILL of its command, to write its report.
+const REPORT_GRACE: Duration = Duration::from_secs(2);
 const REPORT_ENV: &str = "HGL_AI_CAP_REPORT";
 /// Names the turn slice a nested cap puts its scope in ([`CapCommand::slice`]).
 pub const SLICE_ENV: &str = "HGL_AI_SLICE";
@@ -612,7 +573,7 @@ fn drain(cg: &Path, grace: Duration) {
     while Instant::now() < end && !cgroup_procs(cg).is_empty() {
         std::thread::sleep(POLL);
     }
-    let end = Instant::now() + SHELL_GRACE;
+    let end = Instant::now() + REPORT_GRACE;
     while left(libc::SIGKILL) && Instant::now() < end {
         std::thread::sleep(POLL);
     }
@@ -641,37 +602,91 @@ fn report_dir(envs: &[(OsString, Option<OsString>)]) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// Runs in the scope: keeps the command in the foreground (so a terminal and
-/// Ctrl-C work as without the cap), then records the scope's counters before
-/// the cgroup goes away.
-///
-/// The report is opened once, to append: the command can delete or empty the file (it is
-/// in the `TMPDIR` the command inherits), but what is written still reaches the supervisor.
-/// Without `started` in the report the command does not run ([`command_started`]).
-/// `command` keeps a failed `exec` redirection from ending the shell with its own status.
-const INNER: &str = r#"r=$HGL_AI_CAP_REPORT
-unset HGL_AI_CAP_REPORT
-{ command exec 9>>"$r" && echo started >&9; } 2>/dev/null || exit 125
-trap : INT TERM HUP
-# Keep the shell's signal diagnostics off the result stream. Restore the
-# original stderr in the child before exec, including for exec failures.
-exec 3>&2 2>/dev/null
-(exec 2>&3 3>&- 9>&-; exec "$@")
-rc=$?
-exec 2>&3 3>&-
-cg=
-while IFS= read -r line; do
-  case $line in 0::*) cg=/sys/fs/cgroup${line#0::} ;; esac
-done < /proc/self/cgroup
-{
-  echo "rc $rc"
-  cat "$cg/memory.events" 2>/dev/null
-  { while IFS= read -r line; do echo "local $line"; done < "$cg/memory.events.local"; } 2>/dev/null
-  printf 'peak '
-  cat "$cg/memory.peak" 2>/dev/null || echo
-} >&9
-exit $rc
-"#;
+/// Private entry point of the reporter that systemd-run execs in the scope.
+#[doc(hidden)]
+pub const INNER: &str = "cap-scope-reporter";
+
+static REPORTER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Select the cap executable for this process's Linux scopes before starting
+/// commands. Repeating the same selection is harmless. Otherwise the library
+/// resolves HGL_AI_CAP or the installed `cap` on the caller's PATH, independently
+/// of the command's environment and working directory.
+pub fn set_scope_reporter(path: impl AsRef<Path>) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
+    if REPORTER.get_or_init(|| path.clone()) != &path {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a different scope reporter is already configured",
+        ));
+    }
+    Ok(())
+}
+
+fn reporter_exe() -> io::Result<PathBuf> {
+    if let Some(path) = REPORTER.get() {
+        return Ok(path.clone());
+    }
+    let program = std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into());
+    sandbox::executable(&program)
+}
+
+/// Stay in the foreground with the command, then sample its cgroup before
+/// it disappears. Keep the report open across the wait even if unlinked.
+#[doc(hidden)]
+pub fn scope_reporter(command: &[OsString]) -> i32 {
+    use std::io::Write;
+    let Some((program, args)) = command.split_first() else {
+        return 125;
+    };
+    let Some(path) = std::env::var_os(REPORT_ENV) else {
+        return 125;
+    };
+    let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) else {
+        return 125;
+    };
+    let _handlers = Forwarding::install();
+    if file.write_all(b"started\n").is_err() {
+        return 125;
+    }
+    let status = match Command::new(program)
+        .args(args)
+        .env_remove(REPORT_ENV)
+        .status()
+    {
+        Ok(status) => status,
+        Err(e) => {
+            let (code, msg) = exec_error(&e);
+            eprintln!(
+                "{PREFIX}: {}: {msg}",
+                program.to_string_lossy().escape_debug()
+            );
+            return code;
+        }
+    };
+    let code = status_code(status);
+    let _ = writeln!(file, "rc {code}");
+    if let Some(group) = cgroup_of("self") {
+        let cg = PathBuf::from(format!("/sys/fs/cgroup{group}"));
+        for (name, prefix) in [("memory.events", ""), ("memory.events.local", "local ")] {
+            if let Ok(events) = read_limited(cg.join(name), SMALL_READ) {
+                for line in events.lines() {
+                    let _ = writeln!(file, "{prefix}{line}");
+                }
+            }
+        }
+        if let Ok(peak) = read_limited(cg.join("memory.peak"), SMALL_READ) {
+            let _ = writeln!(file, "peak {}", peak.trim());
+        }
+    }
+    // Preserve the distinction in the supervisor's wait result, independently
+    // of the writable report. An ordinary exit 137 must stay an ordinary exit.
+    if status.signal() == Some(libc::SIGKILL) {
+        // SAFETY: raise targets only this reporter, after its writes completed.
+        unsafe { libc::raise(libc::SIGKILL) };
+    }
+    code
+}
 
 /// A command prepared to run under a cap.
 ///
@@ -833,6 +848,7 @@ impl CapCommand {
         };
         let mut cmd = match self.method {
             Method::Scope => {
+                let reporter = reporter_exe()?;
                 let file = tempfile::Builder::new()
                     .prefix("hgl-ai-cap-")
                     .tempfile_in(report_dir(&self.envs))?;
@@ -873,11 +889,9 @@ impl CapCommand {
                         "--property=MemorySwapMax=0",
                         "--property=OOMPolicy=stop",
                         "--",
-                        "/bin/sh",
-                        "-c",
-                        INNER,
                     ])
-                    .arg(PREFIX)
+                    .arg(reporter)
+                    .arg(INNER)
                     .arg(&program)
                     .args(&args)
                     .env("XDG_RUNTIME_DIR", runtime_dir())
@@ -918,11 +932,19 @@ impl CapCommand {
             cmd.env(SLICE_ENV, s);
         }
         if self.session {
-            // SAFETY: setsid is async-signal-safe and called only in the child.
+            #[cfg(target_os = "macos")]
+            let registration = run_groups::prepare(&mut cmd)?;
+            // SAFETY: setsid and the prepared registration use only async-signal-safe
+            // operations. The parent owns the registration lock until spawn returns.
             unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() < 0 {
+                cmd.pre_exec(move || {
+                    let group = libc::setsid();
+                    if group < 0 {
                         return Err(io::Error::last_os_error());
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(record) = &registration {
+                        record.publish(group)?;
                     }
                     Ok(())
                 });
@@ -1047,6 +1069,9 @@ pub struct CapOutcome {
     pub status: i32,
     /// The command's own status (128 + signal when a signal ended it).
     pub command_status: i32,
+    /// The actual wait signal, before conversion to a shell status.
+    #[serde(skip)]
+    command_signal: Option<i32>,
     pub method: Method,
     pub memory_limit: bool,
     pub time_limit: bool,
@@ -1074,6 +1099,26 @@ pub struct CapOutcome {
 }
 
 impl CapOutcome {
+    fn from_wait(method: Method, status: ExitStatus) -> Self {
+        let command_status = status_code(status);
+        CapOutcome {
+            status: command_status,
+            command_status,
+            command_signal: status.signal(),
+            method,
+            memory_limit: false,
+            time_limit: false,
+            stopped: false,
+            killed: false,
+            oom_kills: 0,
+            local_oom: false,
+            scope_kills_reported: false,
+            peak_bytes: None,
+            started: true,
+            forwarded: false,
+        }
+    }
+
     /// A global OOM also increments oom_kill in the victim's cgroup.
     /// Attribute the kill to this cap only with evidence of local pressure.
     pub fn step_memory(
@@ -1108,7 +1153,7 @@ impl CapOutcome {
                     StepMemory::HostOom
                 };
             }
-            if self.command_status == STATUS_KILL && near {
+            if self.command_signal == Some(libc::SIGKILL) && near {
                 return StepMemory::Limit;
             }
         }
@@ -1269,6 +1314,7 @@ impl CapChild {
         let mut out = CapOutcome {
             status: 0,
             command_status: 0,
+            command_signal: None,
             method: self.method,
             memory_limit: false,
             time_limit: false,
@@ -1429,7 +1475,9 @@ impl CapChild {
             return Err(io::Error::other(gap));
         }
         out.forwarded = profile_signals.forwarded;
-        out.command_status = status_code(ExitStatus::from_raw(status));
+        let status = ExitStatus::from_raw(status);
+        out.command_status = status_code(status);
+        out.command_signal = status.signal();
         out.status = final_status(&out);
         Ok((out, cpu))
     }
@@ -1686,30 +1734,23 @@ impl CapChild {
                 Phase::Kill(_) => {}
             }
             if let Phase::Kill(since) = phase {
-                // The scope's inner shell is spared for a moment so it can record the counters.
+                // The scope's reporter is spared for a moment so it can record the counters.
                 let spare = (self.method == Method::Scope
-                    && now.duration_since(since) < SHELL_GRACE)
+                    && now.duration_since(since) < REPORT_GRACE)
                     .then_some(me);
                 signal(libc::SIGKILL, spare);
             }
             std::thread::sleep(POLL);
         };
-        let command_status = status_code(status);
-        let killed = matches!(phase, Phase::Kill(_)) && (time_limit || stopped);
         let mut outcome = CapOutcome {
-            status: command_status,
-            command_status,
-            method: self.method,
             memory_limit,
             time_limit,
             stopped,
-            killed,
+            killed: matches!(phase, Phase::Kill(_)) && (time_limit || stopped),
             oom_kills: watchdog_kills,
-            local_oom: false,
-            scope_kills_reported: false,
             peak_bytes: peak,
-            started: true,
             forwarded,
+            ..CapOutcome::from_wait(self.method, status)
         };
         let cap_group = self.cap_slice.as_ref().and_then(|(s, _)| slice_group(s));
         if let Some(file) = &self.report {
@@ -1835,7 +1876,7 @@ impl Report {
     }
 }
 
-/// Parse what the scope's inner shell wrote: `started`, `rc N`, the cgroup's
+/// Parse what the scope's reporter wrote: `started`, `rc N`, the cgroup's
 /// `memory.events` lines, the same of `memory.events.local` prefixed `local `, and
 /// `peak N`.
 fn parse_report(text: &str) -> Report {
@@ -1905,7 +1946,7 @@ fn peak_slack(limit: u64) -> u64 {
 /// Whether a scope run reached its memory limit: the kernel counted an OOM kill (of a
 /// process or a group) and the scope's own limit was hit, or the command died of SIGKILL, not sent by the cap, with its
 /// peak at the limit (the kill is counted in `memory.events` after the victim is
-/// signalled, so the inner shell can read the counters before the count lands).
+/// signalled, so the reporter can read the counters before the count lands).
 fn scope_memory_limit(r: &Report, o: &CapOutcome, limit: u64) -> bool {
     if r.oom_kills > 0 || r.group_kills > 0 {
         // A kill for an enclosing slice or the host is counted here too (hgl-ai#3004).
@@ -1913,7 +1954,7 @@ fn scope_memory_limit(r: &Report, o: &CapOutcome, limit: u64) -> bool {
         return !r.local_kills_reported || r.local_oom;
     }
     let killed_by_us = o.time_limit || o.stopped;
-    o.command_status == STATUS_KILL
+    o.command_signal == Some(libc::SIGKILL)
         && !killed_by_us
         && r.peak
             .is_some_and(|p| p.saturating_add(peak_slack(limit)) >= limit)
@@ -2615,7 +2656,7 @@ mod tests {
     fn only_an_intact_empty_report_proves_that_the_command_did_not_run() {
         assert!(!command_started(Some(""), true, false));
         assert!(command_started(Some("started\n"), true, false));
-        // Emptied by the command: what the shell appended after it still counts.
+        // Emptied by the command: what the reporter appended after it still counts.
         assert!(command_started(Some("rc 3\npeak 5\n"), true, false));
         assert!(command_started(Some(""), false, false), "deleted");
         assert!(command_started(Some(""), true, true), "killed");
@@ -2691,30 +2732,55 @@ mod tests {
     }
 
     #[test]
+    fn normal_exit_137_near_the_peak_is_not_a_sigkill() {
+        let limit = 100 << 20;
+        let report =
+            scope_report("started\nrc 137\noom_kill 0\noom_group_kill 0\npeak 103809024\n");
+        assert_eq!(report.peak, Some(99 << 20));
+        for (raw, expected) in [
+            (137 << 8, StepMemory::Within),
+            (libc::SIGKILL, StepMemory::Limit),
+        ] {
+            let mut run = CapOutcome::from_wait(Method::Scope, ExitStatus::from_raw(raw));
+            assert_eq!(run.command_status, 137);
+            assert_eq!(run.classify_memory(&report, report.peak, limit), expected);
+            run.peak_bytes = report.peak;
+            run.memory_limit = scope_memory_limit(&report, &run, limit);
+            assert_eq!(run.memory_limit, expected == StepMemory::Limit);
+            assert_eq!(final_status(&run), 137);
+            assert_eq!(
+                run.report(&CapSpec::new(limit)).is_empty(),
+                !run.memory_limit
+            );
+        }
+    }
+
+    #[test]
     fn a_kill_at_the_peak_is_the_memory_limit() {
         let limit = 100 << 20;
+        let killed = CapOutcome::from_wait(Method::Scope, ExitStatus::from_raw(libc::SIGKILL));
         // The runner's case: KILL at exactly the limit, no `oom_kill` counted yet.
         let at = Report {
             started: true,
             peak: Some(limit),
             ..Report::default()
         };
-        assert!(scope_memory_limit(&at, &outcome(137), limit));
+        assert!(scope_memory_limit(&at, &killed, limit));
         let near = Report {
             peak: Some(limit - (1 << 20)),
             ..at
         };
-        assert!(scope_memory_limit(&near, &outcome(137), limit));
+        assert!(scope_memory_limit(&near, &killed, limit));
         let low = Report {
             peak: Some(limit / 2),
             ..Report::default()
         };
-        assert!(!scope_memory_limit(&low, &outcome(137), limit));
+        assert!(!scope_memory_limit(&low, &killed, limit));
         assert!(!scope_memory_limit(&at, &outcome(0), limit));
         assert!(!scope_memory_limit(&at, &outcome(143), limit));
         let timed = CapOutcome {
             time_limit: true,
-            ..outcome(137)
+            ..killed
         };
         assert!(
             !scope_memory_limit(&at, &timed, limit),
@@ -2724,7 +2790,7 @@ mod tests {
             peak: None,
             ..Report::default()
         };
-        assert!(!scope_memory_limit(&no_peak, &outcome(137), limit));
+        assert!(!scope_memory_limit(&no_peak, &killed, limit));
         let group = Report {
             group_kills: 1,
             ..Report::default()
@@ -2798,21 +2864,7 @@ mod tests {
     }
 
     fn outcome(command_status: i32) -> CapOutcome {
-        CapOutcome {
-            status: command_status,
-            command_status,
-            method: Method::Scope,
-            memory_limit: false,
-            time_limit: false,
-            stopped: false,
-            killed: false,
-            oom_kills: 0,
-            local_oom: false,
-            scope_kills_reported: false,
-            peak_bytes: None,
-            started: true,
-            forwarded: false,
-        }
+        CapOutcome::from_wait(Method::Scope, ExitStatus::from_raw(command_status << 8))
     }
 
     #[test]
@@ -3010,202 +3062,7 @@ mod tests {
         assert_eq!((pids, missed.is_none()), (HashSet::from([7, 8]), true));
     }
 
-    /// The cases behind the integration feature: the release build's integration step.
-    #[cfg(feature = "integration")]
-    mod integration {
-        use super::*;
-
-        // Exercise the scope reporter even when the test host has no user bus.
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn scope_keeps_child_stderr_without_shell_signal_diagnostics() {
-            for (signal, code) in [("TERM", STATUS_TERM), ("KILL", STATUS_KILL)] {
-                let report = tempfile::NamedTempFile::new().unwrap();
-                let out = Command::new("/bin/sh")
-                    .args(["-c", INNER, PREFIX, "/bin/sh", "-c"])
-                    .arg(format!("echo child >&2; kill -{signal} $$"))
-                    .env(REPORT_ENV, report.path())
-                    .output()
-                    .unwrap();
-                assert_eq!(out.status.code(), Some(code));
-                assert_eq!(out.stderr, b"child\n");
-                let text = std::fs::read_to_string(report.path()).unwrap();
-                assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
-            }
-        }
-
-        /// Also inside a confined macOS step: this needs no profile of its own.
-        #[test]
-        fn a_group_is_drained_without_a_process_list() {
-            use std::io::Read;
-            use std::os::unix::process::CommandExt;
-            let guard = Duration::from_secs(60);
-            for (script, grace, killed) in [
-                ("exit 7", guard, false),
-                ("exec 3<&0; /bin/cat <&3 & exit 7", guard, false),
-                (
-                    "trap '' TERM; exec 3<&0; /bin/cat <&3 & exit 7",
-                    Duration::ZERO,
-                    true,
-                ),
-            ] {
-                let mut child = Command::new("/bin/sh")
-                    .args(["-c", script])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .process_group(0)
-                    .spawn()
-                    .unwrap();
-                // Only a signal ends the worker: its input stays open.
-                let input = child.stdin.take();
-                let mut output = child.stdout.take().unwrap();
-                assert_eq!(drain_group(&mut child, grace).unwrap(), killed, "{script}");
-                // The worker held it open.
-                assert_eq!(output.read_to_end(&mut Vec::new()).unwrap(), 0);
-                assert_eq!(child.wait().unwrap().code(), Some(7), "{script}");
-                drop(input);
-            }
-        }
-
-        #[test]
-        fn a_helper_whose_time_is_over_is_killed_and_reaped() {
-            // Only a signal ends it: its input stays open.
-            let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
-            let input = child.stdin.take();
-            assert!(!succeeds(&mut child, || true));
-            // Its status was collected: the kernel has no such child any more.
-            let pid = child.id() as libc::pid_t;
-            // SAFETY: no status is asked for.
-            let left = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
-            assert_eq!(left, -1);
-            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
-            drop(input);
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn the_scope_does_not_run_a_command_whose_start_it_cannot_record() {
-            let dir = tempfile::tempdir().unwrap();
-            for report in [Path::new("/dev/full"), &dir.path().join("none/report")] {
-                let out = Command::new("/bin/sh")
-                    .args(["-c", INNER, PREFIX, "/bin/echo", "ran"])
-                    .env(REPORT_ENV, report)
-                    .output()
-                    .unwrap();
-                assert_eq!(out.status.code(), Some(125), "{report:?}");
-                assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
-            }
-        }
-
-        /// Runs in a process of its own ([`adopted_orphans_are_reaped`]): the supervisor
-        /// reaps every child of its process. The time limit's clock is read once a pass,
-        /// after the reaping, so it paces the test without a wait of its own.
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn reaping_helper() {
-            use std::io::BufRead;
-            if std::env::var_os("CAP_REAPING_HELPER").is_none() {
-                return;
-            }
-            // SAFETY: this process runs this test only.
-            assert_eq!(
-                unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
-                0
-            );
-            // Each substitution ends before its pid is printed, so this process has
-            // adopted the daemon by then. The second is left for the final drain. `read`
-            // holds the command until its input closes.
-            let mut cmd = Command::new("/bin/sh");
-            cmd.args([
-                "-c",
-                r#"for i in 1 2; do
-                    pid=$(setsid tail -f /dev/null >/dev/null 2>&1 & echo $!)
-                    echo "$pid"
-                done
-                read -r line
-                exit 7"#,
-            ]);
-            let mut child = CapCommand::new(CapSpec::new(512 << 20), &cmd)
-                .method(Method::Rlimit)
-                .container_session()
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.subreaper = true;
-            let mut input = child.take_stdin();
-            let mut lines = std::io::BufReader::new(child.take_stdout().unwrap()).lines();
-            let mut daemons = Vec::new();
-            let mut pass = 0;
-            let mut reaped = false;
-            let outcome = child
-                .supervise(None, |_| {
-                    pass += 1;
-                    if pass == 1 {
-                        daemons.extend((0..2).map(|_| lines.next().unwrap().unwrap()));
-                        let pid = daemons[0].parse().unwrap();
-                        send(pid, libc::SIGKILL);
-                        // SAFETY: a zeroed siginfo_t is valid. This returns once the
-                        // adopted daemon has exited, and leaves it unreaped.
-                        unsafe {
-                            let mut info: libc::siginfo_t = std::mem::zeroed();
-                            let flags = libc::WEXITED | libc::WNOWAIT;
-                            assert_eq!(libc::waitid(libc::P_PID, pid, &mut info, flags), 0);
-                        }
-                    } else if input.is_some() {
-                        reaped = procs::get(daemons[0].parse().unwrap()).is_none();
-                        drop(input.take());
-                    }
-                    false
-                })
-                .unwrap();
-            assert_eq!(outcome.status, 7, "{outcome:?}");
-            assert!(reaped, "the killed daemon was left while the command ran");
-            // SAFETY: a null status is allowed.
-            let left = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
-            let error = io::Error::last_os_error().raw_os_error();
-            assert_eq!((left, error), (-1, Some(libc::ECHILD)), "a child is left");
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn adopted_orphans_are_reaped() {
-            let out = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tests::integration::reaping_helper",
-                    "--nocapture",
-                ])
-                .env("CAP_REAPING_HELPER", "1")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
-        }
-
-        #[test]
-        fn term_grace_starts_after_signal_delivery() {
-            let start = Instant::now();
-            let clock = std::cell::Cell::new(start);
-            let grace = Duration::from_secs(1);
-            let phase = term_phase(|| clock.set(start + grace), || clock.get());
-            let Phase::Term(since) = phase else {
-                panic!("expected TERM phase");
-            };
-            // A delayed signal operation must not consume any of the grace period.
-            assert!(clock.get().duration_since(since) < grace);
-            assert_eq!(since, start + grace);
-        }
-
-        #[test]
-        fn this_process_is_measured() {
-            let (members, rss) = tree_rss(std::process::id(), false).unwrap();
-            assert!(members.contains(&std::process::id()));
-            assert!(rss > 0);
-            let me = std::process::id();
-            let ppid = std::os::unix::process::parent_id();
-            let table = process_table().unwrap();
-            assert_eq!(table.get(&me).map(|e| e.0), Some(ppid));
-        }
-    }
+    crate::integration_items!("src_lib_tests.rs");
 }
+
+include!("../../../ci/v3-unit.rs");

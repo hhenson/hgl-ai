@@ -379,7 +379,7 @@ impl Rules {
         let served = match &self.served {
             Some(served) => {
                 let (ours, its) = UnixStream::pair()?;
-                Some((above_shell(&its.into())?, ours, served.clone()))
+                Some((step_fd(&its.into())?, ours, served.clone()))
             }
             None => None,
         };
@@ -387,8 +387,8 @@ impl Rules {
         let rewrite_host_flag = self.host_snapshot.as_ref().is_some_and(|s| s.rewrite_flag);
         Ok(Step {
             program: std::env::current_exe()?,
-            ruleset: above_shell(&self.fd)?,
-            refused: above_shell(&write)?,
+            ruleset: step_fd(&self.fd)?,
+            refused: step_fd(&write)?,
             refusal: Refusal {
                 pipe: read.into(),
                 calls: Arc::default(),
@@ -403,8 +403,8 @@ impl Rules {
     }
 }
 
-// The scope's shell uses descriptors 3 and 9. Keep clear of any it could pick.
-fn above_shell(fd: &OwnedFd) -> io::Result<OwnedFd> {
+// Keep the step's inherited descriptors clear of low numbers used during launch.
+fn step_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
     // SAFETY: duplicates a live descriptor.
     let new = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
     if new < 0 {
@@ -625,47 +625,7 @@ fn restrict(
     filter::install(filter)
 }
 
-#[cfg(all(test, feature = "integration"))]
-#[test]
-fn a_parent_changed_after_the_check_does_not_redirect_a_grant() {
-    use super::Profile;
-    use std::fs;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    for tree in ["checked", "other"] {
-        for name in ["read", "write"] {
-            fs::create_dir_all(root.join(tree).join(name)).unwrap();
-            fs::write(root.join(tree).join(name).join("file"), tree).unwrap();
-        }
-    }
-    let program = Path::new("/bin/sh");
-    let writable = [root.join("checked/write")];
-    let opts = LaunchOptions::new(Profile::Build, &writable, program, &[])
-        .unwrap()
-        .readable(&[root.join("checked/read")])
-        .unwrap();
-    fs::rename(root.join("checked"), root.join("moved")).unwrap();
-    fs::rename(root.join("other"), root.join("checked")).unwrap();
-    let rules = Rules::new(&opts, program).unwrap();
-    let mut cmd = Command::new(program);
-    cmd.current_dir("/").arg("-ec").arg(
-        r#"cd "$1"
-        cat moved/read/file moved/write/file
-        echo ok > moved/write/new
-        if cat checked/read/file 2>/dev/null; then exit 11; fi
-        if (echo no > checked/write/new) 2>/dev/null; then exit 12; fi"#,
-    );
-    cmd.arg("sh").arg(&root);
-    let filter = filter::sockets(Sockets::Network).unwrap();
-    let fd = rules.fd.as_raw_fd();
-    // SAFETY: only raw system calls in the child. `rules` outlives it.
-    unsafe {
-        cmd.pre_exec(move || restrict(fd, None, &filter));
-    }
-    let out = cmd.output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, b"checkedchecked");
-}
+crate::integration_items!("src_sandbox_linux.rs");
 
 #[cfg(test)]
 mod tests {

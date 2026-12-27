@@ -1,0 +1,22 @@
+{
+  "days": {
+    "20261224": [
+      {
+        "event": "evt.roles.question",
+        "when": { "(rows)": ["others"] },
+        "stage": "beside",
+        "wakes": 2,
+        "events": 3,
+        "notes": 0
+      },
+      {
+        "event": "evt.roles.question",
+        "when": { "priority": ["p2"] },
+        "stage": "beside",
+        "wakes": 0,
+        "events": 0,
+        "notes": 1
+      }
+    ]
+  }
+}

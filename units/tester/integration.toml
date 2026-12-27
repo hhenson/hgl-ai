@@ -1,0 +1,10 @@
+repo = "hgl-ai"
+unit = "tester"
+
+[pack]
+targets = [
+    "integration_cap",
+    "integration_hub",
+    "integration_installed",
+    "integration_engine",
+]

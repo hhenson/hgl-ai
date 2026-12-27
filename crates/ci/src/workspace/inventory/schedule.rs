@@ -2,10 +2,23 @@
 //! omits. Use the census only to find omissions. List each command with Cargo.
 use super::*;
 
-// Check the path contract even on a full gate. Today every Rust test step
-// runs on all triggers. Accept only positive pathspecs and known scopes.
+fn check_triggers(step: &Step) -> Result<()> {
+    if let Some(on) = &step.on {
+        ensure!(
+            !matches!(step.name.as_str(), "test" | "web")
+                && on.len() == 2
+                && on.iter().any(|trigger| trigger == "nightly")
+                && on.iter().any(|trigger| trigger == "release"),
+            "{}: tests must run on every trigger or on both nightly and release",
+            step.name
+        );
+    }
+    Ok(())
+}
+
+// Check the path contract even on a full gate. Accept only positive pathspecs
+// and known scopes.
 fn check_plan(step: &Step, dir: &str, target: &str) -> Result<()> {
-    ensure!(step.on.is_none(), "{}: restricted test trigger", step.name);
     let Some(paths) = &step.paths else {
         return Ok(());
     };
@@ -131,7 +144,11 @@ fn require_release(rows: &[Row]) -> Result<()> {
 /// contract of the workspace step. `run` and the gate's unit test share it.
 fn read_steps(steps: &[Step]) -> Result<Vec<(&Step, &str)>> {
     let mut commands = vec![];
-    for step in steps.iter().filter(|s| s.name != "web") {
+    for step in steps {
+        check_triggers(step)?;
+        if step.name == "web" {
+            continue;
+        }
         if step.name == "test" {
             check_plan(step, "", "")?;
         }
@@ -174,7 +191,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn process_cases_require_their_package_paths_and_triggers() {
+    fn process_cases_require_their_package_paths() {
         let mut step: Step = toml::from_str(
             r#"
             name = "process-fixtures-integration"
@@ -189,8 +206,6 @@ mod tests {
         }
         step.paths = Some(vec!["crates/**".into()]);
         check_plan(&step, "crates/build", "lib:hgl_ai_build").unwrap();
-        step.on = Some(vec!["main".into()]);
-        assert!(check_plan(&step, "crates/build", "lib:hgl_ai_build").is_err());
     }
 
     // hgl-ai#2382: `**/*.rs` would select the workspace suite for each v3 change.
@@ -331,6 +346,21 @@ mod tests {
 
     const SUPPORTED: &str =
         "cargo test --locked -p demo --features integration-tests --lib -- works";
+
+    #[test]
+    fn a_scheduled_test_runs_on_nightly_and_release() {
+        let both = "on = [\"nightly\", \"release\"]\n";
+        assert_eq!(read("demo-integration", SUPPORTED, both).unwrap(), 1);
+        for on in ["nightly", "release", "main"] {
+            assert!(read("demo-integration", SUPPORTED, &format!("on = [\"{on}\"]\n")).is_err());
+        }
+        let recipe = recipe_with("demo-integration", SUPPORTED, both);
+        for name in ["test", "web"] {
+            let entry = format!("name = \"{name}\"\n");
+            let recipe = recipe.replace(&entry, &format!("{entry}{both}"));
+            assert!(read_steps(&audited(&recipe, "linux").unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn a_step_outside_the_list_needs_a_recognised_test_command() {

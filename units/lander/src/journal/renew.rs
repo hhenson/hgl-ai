@@ -590,14 +590,14 @@ impl Journal {
         let read = lease.and_then(|_| Self::restore(repo, &doc.value));
         Ok(read
             .ok()
-            .and_then(|kept| Self::answer(&kept, by, copy.value)))
+            .and_then(|kept| Self::answer(&kept, by, &copy.value)))
     }
 
     /// The answer that a document which reads has for this renewal. Only the renewal's own
     /// write put it there.
-    fn answer(kept: &Kept, by: &str, before: Value) -> Option<Renewed> {
+    fn answer(kept: &Kept, by: &str, before: &Value) -> Option<Renewed> {
         let set_aside = kept.renewed.get(by)?.clone();
-        Some(Renewed::new(before, set_aside))
+        Some(Renewed::new(before.clone(), set_aside))
     }
 
     /// Get past the dispatch document of `repo`. `began`: whether something is written, by
@@ -616,13 +616,19 @@ impl Journal {
         let now = doc.revision;
         let bad = doc.value.get("_lease").cloned();
         let (doc, lease) = split(doc);
-        if lease.is_ok()
-            && let Ok(kept) = Self::restore(repo, &doc.value)
-        {
-            let done = copy.and_then(|copy| Self::answer(&kept, r.by, copy));
-            return done.with_context(|| {
-                NotRenewed(format!("the lander can read {name} at revision {now}"))
-            });
+        if let Ok(kept) = Self::restore(repo, &doc.value) {
+            if let Some(done) = copy
+                .as_ref()
+                .and_then(|copy| Self::answer(&kept, r.by, copy))
+            {
+                // The answer was saved. If the lease broke again, wait for its repair
+                // before taking the journal and publishing the queue.
+                return lease.map(|_| done);
+            }
+            if lease.is_ok() {
+                let reason = NotRenewed(format!("the lander can read {name} at revision {now}"));
+                return Err(anyhow::Error::msg(reason));
+            }
         }
         // Taking the lease moves the revision, so a repeat goes by the copy.
         match &copy {

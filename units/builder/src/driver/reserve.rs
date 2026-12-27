@@ -211,12 +211,7 @@ fn a_peak_above_the_pool_leaves_the_step_the_whole_pool() {
 #[test]
 fn a_step_that_asks_for_the_whole_pool_starts_alone_with_what_is_free() {
     let host = Host::with_sample(24 * GIB, || {
-        Ok(super::capacity::Capacity {
-            idle_measured: true,
-            since: None,
-            bytes: 23 * GIB,
-            cores: 32,
-        })
+        Ok(super::capacity::Capacity { bytes: 23 * GIB })
     });
     let unit = step("unit", "memcap_gb=44\nmemory_per_job_mib=1024");
     ended(&host, 1, StepStatus::Pass, 30 * GIB);
@@ -225,7 +220,7 @@ fn a_step_that_asks_for_the_whole_pool_starts_alone_with_what_is_free() {
     assert!(ask(&client, "gate", &unit).is_none());
     drop(held);
     let grant = ask(&client, "gate", &unit).unwrap();
-    assert_eq!((grant.reserved, grant.jobs), (24 * GIB, 2));
+    assert_eq!((grant.reserved, grant.jobs), (24 * GIB, 8));
     assert!(other.take(1, false).is_none());
 }
 

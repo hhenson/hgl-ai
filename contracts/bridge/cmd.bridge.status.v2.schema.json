@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.bridge.status v2 for `hgl-ai bridge status --json` (#5436). Retain the v1 hosts and note rows. `waits` gains `tick` so readers can distinguish gathered lines from a busy seat. Level: the task's.",
+  "type": "object",
+  "required": [
+    "args",
+    "exit"
+  ],
+  "properties": {
+    "args": {
+      "$ref": "./cmd.bridge.status.v1.schema.json#/properties/args"
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "result"
+      ],
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "object",
+          "required": [
+            "hosts",
+            "notes"
+          ],
+          "properties": {
+            "hosts": {
+              "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/hosts"
+            },
+            "notes": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items"
+                  },
+                  {
+                    "type": "object",
+                    "description": "A worker's `note.distil` waits for the next tick of the `distil` schedule. A manual delivery bypasses the wait. The reason in `text` includes the due time when known.",
+                    "required": [
+                      "note",
+                      "seat",
+                      "revision",
+                      "kind",
+                      "waits"
+                    ],
+                    "properties": {
+                      "waits": {
+                        "const": "tick"
+                      },
+                      "kind": {
+                        "const": "distil"
+                      },
+                      "note": {
+                        "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/note"
+                      },
+                      "seq": {
+                        "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/seq"
+                      },
+                      "sender": {
+                        "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/sender"
+                      },
+                      "seat": {
+                        "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/seat",
+                        "properties": {
+                          "kind": {
+                            "const": "control"
+                          }
+                        }
+                      },
+                      "revision": {
+                        "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/revision"
+                      },
+                      "text": {
+                        "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/0/properties/result/properties/notes/items/properties/text"
+                      },
+                      "ask": {
+                        "enum": []
+                      },
+                      "task": {
+                        "enum": []
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$ref": "./cmd.bridge.status.v1.schema.json#/oneOf/1",
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "description": "A usage error writes only to stderr.",
+      "properties": {
+        "exit": {
+          "const": 2
+        },
+        "result": {
+          "enum": []
+        }
+      }
+    }
+  ]
+}

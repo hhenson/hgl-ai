@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFX524400000000000000023",
+    "kind": "req.release.override",
+    "v": 4,
+    "time": "20261225T080000Z",
+    "sender": "operator",
+    "until": "20261225T080500Z"
+  },
+  "body": {
+    "way": "review-renew",
+    "item": {
+      "repo": "demo",
+      "row": "89abcdef0123456789abcdef0123456789abcdef",
+      "at": 17
+    },
+    "reason": "Preserve the unreadable row and file a new issue documenting the missing pull request. Review remains blocked."
+  }
+}

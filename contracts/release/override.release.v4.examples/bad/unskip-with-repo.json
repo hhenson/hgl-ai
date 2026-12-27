@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFX524400000000000000036",
+    "kind": "req.release.override",
+    "v": 4,
+    "time": "20261226T090000Z",
+    "sender": "operator",
+    "until": "20261226T090500Z"
+  },
+  "body": {
+    "way": "unskip",
+    "item": {
+      "id": "message-42",
+      "repo": "demo"
+    },
+    "reason": "The reader can handle this event again."
+  }
+}

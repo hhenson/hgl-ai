@@ -769,3 +769,5 @@ fn input<T: serde::de::DeserializeOwned>() -> Result<T> {
     ensure!(text.len() <= 65536, "oversized profile");
     toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid profile"))
 }
+
+include!("../../../ci/v3-unit.rs");

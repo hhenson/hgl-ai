@@ -622,7 +622,16 @@ impl Handling<'_> {
             if waits && row.one_more.waits_for_head(&worker, trigger) {
                 held = turn.clone().map(|turn| Held { turn, binding });
             }
+            // A failed checkout belongs to the note it took. A queued replacement
+            // on the same binding does not give this report a review to repeat.
+            let replaced_checkout = failed::prep_failed(&m.body)
+                && crate::worker::review(&worker.role)
+                && row
+                    .owed_review(hub, &worker, &m.body["notes"])
+                    .await?
+                    .is_none();
             match to {
+                to if replaced_checkout => Decides::Control(to),
                 Some(to) if held.is_some() && served => Decides::Again(to),
                 to if held.is_some() => Decides::Control(to),
                 to => row.stalled(trigger, &worker, (binding, turn), to, served),

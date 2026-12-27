@@ -468,10 +468,19 @@ impl Reading {
             ends.insert(task.clone(), row);
             s.tasks.insert(task, work);
         }
+        let task_links: BTreeMap<_, _> = s
+            .task_prs
+            .iter()
+            .map(|(task, &pr)| ((task.repo.as_str(), pr), task))
+            .collect();
         for pr in self.pulls(hub).await?.open() {
-            // State can be behind the end that made this room, and nothing
-            // offers the room again once it has caught up.
-            if let (Some(task), Some(folded)) = (&pr.task, pr.folded) {
+            // State can be behind the end that made this room. Its link can
+            // be on the task document alone while the PR still looks open.
+            let task = pr
+                .task
+                .as_ref()
+                .or_else(|| task_links.get(&(pr.repo.as_str(), pr.number)).copied());
+            if let (Some(task), Some(folded)) = (task, pr.folded) {
                 if !ends.contains_key(task) {
                     ends.insert(task.clone(), self.row(hub, task).await?);
                 }

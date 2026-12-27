@@ -810,6 +810,59 @@ async fn a_bind_answered_not_yet_sends_no_note_when_the_bridge_catches_up() {
     }
 }
 
+#[tokio::test]
+async fn a_writer_gap_can_only_be_cut_at_a_recorded_task_end() {
+    for ended in [false, true] {
+        let (p, unit, ctx, _) = setup_route(14, true, false).await;
+        upgrade(&p, 20);
+        let answering = p.answer_requests(&unit).await;
+        let mut first = turn_between("earlier-write", MAIN, NEXT);
+        first.body["family"] = json!("independent");
+        first.body["model"] = json!(NEON);
+        if first.env.model.is_some() {
+            first.env.model = Some(NEON.into());
+        }
+        let mut opened = pr(0, "opened-with-files", NEXT, Some(12));
+        inject(&p, &mut opened);
+        inject(&p, &mut first);
+        let closed = issue_of(&p, 12, "issue-closed");
+        let mut history = vec![opened, first, closed.clone()];
+        if ended {
+            let mut end = closed.clone();
+            end.env.kind = "evt.coordinator.decision".into();
+            end.env.sender = "coordinator".into();
+            end.env.v = 2;
+            end.env.id = "prior-task-end".into();
+            end.env.about.as_mut().unwrap().issue = Some(12);
+            end.body = json!({"trigger":closed.place.seq,"rule":"task-end",
+                "action":"closed","state":"applied","to":null,"candidates":[],
+                "reason":"the earlier task ended"});
+            inject(&p, &mut end);
+            history.push(end);
+        }
+        history.push(issue_of(&p, 12, "issue-opened"));
+        history.push(wrote(&p));
+        let landing = landing(&p);
+        play(&ctx, &landing).await;
+        history.push(landing);
+        timeline(&p, &history.iter().collect::<Vec<_>>()).await;
+        play(&ctx, &issue(&p, "issue-opened")).await;
+
+        if ended {
+            accepted(&ctx, "rel-1").await;
+            assert_eq!(asks(&p).len(), 1);
+        } else {
+            for _ in 0..2 {
+                let why = of_refused(reply(&ctx, &wanted("rel-1", |_| ())).await, false);
+                assert!(why.contains("gap"), "{why}");
+            }
+            assert!(binds(&p).is_empty());
+            assert!(asks(&p).is_empty());
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// The turns that are left have no gap, and yet do not show every writer.
 #[tokio::test]
 async fn a_lost_turn_leaves_the_writers_unknown() {

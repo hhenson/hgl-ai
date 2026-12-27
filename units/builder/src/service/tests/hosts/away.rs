@@ -322,64 +322,7 @@ async fn work_that_the_proxy_of_a_lost_executor_takes_ends_as_away() {
     ended_away(&memory, h, &id, why).await;
 }
 
-/// hgl-ai#3219: a command is kept while the builder serves. Its peers know it at once, not
-/// after the next try to free what is kept.
-#[cfg(feature = "integration")]
-#[tokio::test(start_paused = true)]
-async fn a_kept_command_changes_the_sign_at_once() {
-    use crate::exec::record::{Container, Record, Records};
-    let (memory, _) = fleet();
-    let linux = Site::new(&memory, LINUX).await;
-    let mut cfg = linux.worker.lane.cfg.clone();
-    let stub = fs::canonicalize("tests/support/tree").unwrap();
-    cfg.tree = cfg.root.join("tree");
-    std::os::unix::fs::symlink(stub, &cfg.tree).unwrap();
-    fs::write(cfg.root.join("list.json"), "[]").unwrap();
-    let mut lane = Lane::for_shell(cfg).await.unwrap();
-    lane.exec = linux.worker.lane.exec.clone();
-    lane.arch = linux.worker.lane.arch.clone();
-    let worker = &Worker::new(lane);
-    let h = linux.h.as_ref();
-    worker.admit();
-    let mut signs = h.doc_watch("doc.builder.sign.host-a").await.unwrap();
-    signs.next().await.unwrap().unwrap();
-    let (beats, kept) = (worker.beats(h), worker.follow_kept());
-    tokio::pin!(beats, kept);
-    let mut next = async || {
-        tokio::select! {
-            sign = signs.next() => sign.unwrap().unwrap().value,
-            () = &mut beats => unreachable!(),
-            () = &mut kept => unreachable!(),
-        }
-    };
-    assert!(next().await["refuses"].is_null());
-    let lane = &worker.lane;
-    let records = Records::new(lane.cfg.root.join("records"));
-    let keep = |nonce: &str, root: std::path::PathBuf| {
-        let record = Record {
-            nonce: nonce.repeat(32),
-            what: "fetch".into(),
-            owner: 1,
-            container: Container::Session {
-                sid: Some(std::process::id()),
-                leader: Some(1),
-            },
-            roots: vec![root.display().to_string()],
-            boot: crate::procs::boot_id(),
-            slice: None,
-        };
-        drop(records.create(record).unwrap());
-        lane.exec.take_over(&Cancel::default()).unwrap();
-    };
-    // Tree makes no checkout in the service's own directory.
-    keep("a", lane.cfg.root.join("clones/demo"));
-    lane.look_new();
-    assert!(lane.exec.unsettled() && !lane.refuses());
-    keep("b", linux.root.path().join("clone"));
-    assert_eq!(next().await["refuses"], true);
-    lane.exec.set_aside(&"b".repeat(32)).unwrap();
-    assert!(next().await["refuses"].is_null());
-}
+crate::integration_items!("src_service_tests_hosts_away.rs");
 
 /// hgl-ai#3219: a former command keeps host-a from making a new checkout. It would refuse
 /// the build, and its peer can run it.
@@ -442,18 +385,13 @@ async fn a_landed_artifact_that_ended_as_away_is_published_by_whoever_is_left() 
     }
 }
 
-// The removal runs the tree command.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
     let (memory, _) = fleet();
     let mut mac = Site::new(&memory, MAC).await;
+    let script = Arc::new(crate::lane::scripted::Script::default());
     let mut cfg = mac.worker.lane.cfg.clone();
-    let stub = fs::canonicalize("tests/support/tree").unwrap();
-    let tree = cfg.root.join("tree");
-    std::os::unix::fs::symlink(stub, &tree).unwrap();
-    let removed = cfg.root.join("removed");
-    cfg.tree = tree;
+    cfg.script = Some(script.clone());
     let peer = cfg.peers[LINUX].clone();
     cfg.peers.insert("host-c".into(), peer);
     let mut lane = Lane::for_shell(cfg).await.unwrap();
@@ -479,7 +417,7 @@ async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
         ("host-c", "retired"),
     ] {
         assert!(doc(h, &place).await["done"].is_null());
-        assert!(!removed.exists());
+        assert!(script.tree.lock().unwrap().removed.is_empty());
         let control = format!("doc.builder.control.{host}");
         owner::replace(h, &control, json!({"state":state}))
             .await
@@ -488,8 +426,8 @@ async fn a_landed_task_keeps_its_place_until_every_away_builder_is_retired() {
     }
     let row = doc(h, &place).await;
     assert_eq!(row["done"], true, "{row}");
-    let gone = fs::read_to_string(removed).unwrap();
-    assert_eq!(gone, format!("{MAC}=demo={issue}\n"));
+    let gone = script.tree.lock().unwrap().removed.clone();
+    assert_eq!(gone, [format!("{MAC}=demo={issue}")]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -565,12 +503,10 @@ async fn a_read_or_retry_of_work_on_a_dead_builder_is_refused_with_the_reason() 
     service.stop().await.unwrap();
 }
 
-// The takeover at a start runs cap.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_started_builder_gives_its_sign_of_life_again() {
     let (memory, clock) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let site = Site::scripted(&memory, LINUX).await;
     clock.advance(holds());
     let h = site.h.as_ref();
     let running = site.worker.start(site.h.clone()).await.unwrap();
@@ -591,12 +527,11 @@ async fn a_started_builder_gives_its_sign_of_life_again() {
 
 /// hgl-ai#4020: the old name is the kit's now, which leaves a document of the builder's
 /// own there and warns.
-#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_start_gives_the_name_of_its_old_sign_to_the_kit() {
     const ALIVE: &str = "doc.builder.alive.host-a";
     let (memory, clock) = fleet();
-    let site = Site::new(&memory, LINUX).await;
+    let site = Site::scripted(&memory, LINUX).await;
     let h = site.h.as_ref();
     let old = json!({"host":LINUX,"owner":7,"holds_secs":120,"runs":true});
     h.doc_create(ALIVE, old).await.unwrap();
@@ -612,7 +547,7 @@ async fn a_start_gives_the_name_of_its_old_sign_to_the_kit() {
             .boot(clock.now(), Some(LINUX))
             .started(clock.now())
             .start(Builder::new(
-                Contracts::open(&site.examples.roots()).unwrap(),
+                Contracts::built().unwrap(),
                 site.worker.clone(),
             ))
             .await

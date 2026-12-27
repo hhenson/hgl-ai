@@ -143,6 +143,45 @@ enum Slot {
     Review,
 }
 
+impl Row {
+    fn prospective_receipt(
+        &self,
+        key: &str,
+        worker: &Worker,
+        binding: &Binding,
+        model: &str,
+        family: &str,
+        snapshot: &Snapshot,
+    ) -> Receipt {
+        Receipt {
+            seq: u64::MAX,
+            seat: key.into(),
+            family: family.into(),
+            model: model.into(),
+            effort: self.proofs.effort(worker, binding, family, snapshot),
+            runtime: KnownFact::Unknown("not recorded by receipt".into()),
+            proof: ProofFact::Proven {
+                kind: Proof::Bridge,
+                note: None,
+            },
+            main: MainFact::Current,
+            carry: Carry::Exact,
+            verdict: "clean".into(),
+        }
+    }
+
+    fn restore_review_proofs(&self, snapshot: &mut Snapshot) {
+        self.proofs.restore(snapshot);
+        // A retry competes for its own reservation, never against it.
+        if let Some(order) = &self.routing.review
+            && let Some((w, b)) = &order.intent.reviewer
+            && snapshot.pending.get(w) == Some(b)
+        {
+            snapshot.pending.remove(w);
+        }
+    }
+}
+
 impl Routing {
     /// Whether a review or a takeover waits for a place on an account.
     pub(super) fn waits_for_room(&self) -> bool {
@@ -317,6 +356,16 @@ impl Intent {
     fn refused(c: &Candidate, rules: &Rules, why: Refusal, max_bytes: usize) -> Self {
         let waits = why.wait();
         if waits.is_none() {
+            if why.word() == Some(For::Family) {
+                let reason = format!(
+                    "Configure an independent review account or change which writer families the review rule allows. {}",
+                    why.why
+                );
+                return Self {
+                    waits: Some(For::Family),
+                    ..Self::escalate(c, rules, reason.into(), max_bytes)
+                };
+            }
             return Self::escalate(c, rules, why.why.into(), max_bytes);
         }
         Self {
@@ -338,7 +387,7 @@ impl Intent {
 }
 
 impl Order {
-    fn matches(&self, want: &Intent, revision: Revision) -> bool {
+    fn matches(&self, want: &Intent, revision: Option<Revision>) -> bool {
         let old = &self.intent;
         match old.action.as_str() {
             "escalate" => (),
@@ -354,7 +403,8 @@ impl Order {
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
-        self.revision == revision
+        (want.waits == Some(For::Family) || revision.is_none_or(|r| self.revision == r))
+            && old.waits == want.waits
             && old.action == want.action
             && old.pr == want.pr
             && old.head == want.head
@@ -391,9 +441,11 @@ impl Order {
         };
         let mut body = json!({"trigger":self.trigger,"action":i.action,"rule":i.rule.as_deref().unwrap_or("ready-review"),
             "to":to,"reason":format!("rules r{}: {}",self.revision.0,i.reason),"candidates":[],
-            "state":if i.recipient.is_some()||i.waits.is_some(){"applied"}else{"not-acted"}});
+            "state":if i.recipient.is_some()||i.action=="park"&&i.waits.is_some(){"applied"}else{"not-acted"}});
         // State reads what a task waits for from an applied decision alone.
-        if let Some(word) = i.waits {
+        if i.action == "park"
+            && let Some(word) = i.waits
+        {
             body["for"] = json!(word);
         }
         if let Some((w, b)) = &i.reviewer {
@@ -568,21 +620,8 @@ fn plan_item(
                 let model = b.model.as_deref().ok_or("no reviewer model")?;
                 let family = pool.rules.family(model)?;
                 b.account.as_ref().ok_or("no reviewer account")?;
-                let prospective = Receipt {
-                    seq: u64::MAX,
-                    seat: key.clone(),
-                    family: family.into(),
-                    model: model.into(),
-                    effort: row.proofs.effort(&w, b, family, pool.snapshot),
-                    runtime: KnownFact::Unknown("not recorded by receipt".into()),
-                    proof: ProofFact::Proven {
-                        kind: Proof::Bridge,
-                        note: None,
-                    },
-                    main: MainFact::Current,
-                    carry: Carry::Exact,
-                    verdict: "clean".into(),
-                };
+                let prospective =
+                    row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
                 refuses(&prospective).map_or(Ok(()), Err)
             })?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
@@ -650,15 +689,59 @@ pub(super) async fn published(
         return Ok(None);
     };
     ensure!(
-        m.env.sender == hub.identity()
-            && m.env.kind == draft.kind
-            && m.env.v == draft.v
-            && m.env.about == draft.about
-            && to.is_none_or(|seat| m.env.recipient().as_ref() == Some(seat))
-            && m.body == draft.body,
+        matches_draft(hub, &m, draft, to),
         "review routing id already used"
     );
     Ok(Some(m.place.seq))
+}
+
+pub(super) fn matches_draft(hub: &dyn Hub, m: &Message, draft: &Draft, to: Option<&Seat>) -> bool {
+    draft.id.as_deref() == Some(m.env.id.as_str())
+        && m.env.sender == hub.identity()
+        && m.env.kind == draft.kind
+        && m.env.v == draft.v
+        && m.env.about == draft.about
+        && to.is_none_or(|seat| m.env.recipient().as_ref() == Some(seat))
+        && m.body == draft.body
+}
+
+/// Proof inputs shared by ordinary routing and controller repeat admission.
+struct ReviewChecks<'a> {
+    row: &'a Row,
+    candidate: &'a Candidate,
+    rules: &'a Rules,
+    snapshot: &'a Snapshot,
+    landing: &'a crate::LandingSettings,
+    after: u64,
+    denied: u64,
+}
+
+impl<'a> ReviewChecks<'a> {
+    fn check(&self, main: Option<&str>, carry: Option<u64>) -> Result<Checked<'a>, String> {
+        self.row.proofs.check(
+            &self.row.task,
+            self.candidate,
+            &self.row.review,
+            (self.rules, self.snapshot),
+            self.landing,
+            main,
+            carry,
+            self.after,
+        )
+    }
+
+    fn assumed_main(&self, main: Option<&str>) -> Option<String> {
+        // Until a land ask names main, go by the newest review's checkout.
+        // The lander still judges the ask against the real main (#3386).
+        if main.is_some() {
+            return None;
+        }
+        self.check(None, None).ok()?.checkout_main(self.denied)
+    }
+
+    fn carries(&self) -> [Option<u64>; 2] {
+        [None, Some(self.denied)]
+    }
 }
 
 impl Handling<'_> {
@@ -845,7 +928,7 @@ impl Handling<'_> {
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
         // would choose a different reviewer, or the PR has moved on.
-        if let Some(order) = &mut j.row.routing.review
+        let recovered = if let Some(order) = &mut j.row.routing.review
             && !order.sent
             && let Some((w, b)) = &order.intent.reviewer
             && let Some(to) = &order.intent.recipient
@@ -857,6 +940,11 @@ impl Handling<'_> {
                 .proofs
                 .sent(seq, order.trigger, &order.intent.head, order.visit, w, b);
             order.sent = true;
+            true
+        } else {
+            false
+        };
+        if j.row.routing.retire_review_retry() || recovered {
             rev = j.save(hub, Some(rev)).await?;
         }
         if let Some(order) = &mut j.row.routing.signoff
@@ -1014,14 +1102,7 @@ impl Handling<'_> {
                 .as_ref()
                 .and_then(|s| s.key().ok())
                 .is_some_and(|key| contributors.as_ref().is_ok_and(|a| !a.contains(&key)));
-            j.row.proofs.restore(&mut snapshot);
-            // A retry competes for its own reservation, never against it.
-            if let Some(order) = &j.row.routing.review
-                && let Some((w, b)) = &order.intent.reviewer
-                && snapshot.pending.get(w) == Some(b)
-            {
-                snapshot.pending.remove(w);
-            }
+            j.row.restore_review_proofs(&mut snapshot);
             let mut work = j.row.work.clone();
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
@@ -1029,34 +1110,30 @@ impl Handling<'_> {
             self.reading.restore(hub, task, &mut snapshot).await?;
             let usage = self.reading.usage(hub).await?;
             let signed_out = allowance::signed_out(hub).await?;
+            // List waits using the same instant at which the picker saw the limit.
+            let now = hub.clock().now();
             if j.row.routing.quota.is_some() {
-                spent = rules.spent(&usage, &signed_out, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, now);
             }
             let pool = Pool {
                 rules: &rules,
                 snapshot: &snapshot,
                 usage: &usage,
                 signed_out: &signed_out,
-                now: hub.clock().now(),
+                now,
             };
-            let check = |main, carry| {
-                let (row, landing) = (&j.row, &self.landing);
-                let after = row.routing.signoff_after(visit.as_ref());
-                row.proofs
-                    .check(task, c, &row.review, &pool, landing, main, carry, after)
+            let checks = ReviewChecks {
+                row: &j.row,
+                candidate: c,
+                rules: &rules,
+                snapshot: &snapshot,
+                landing: &self.landing,
+                after: j.row.routing.signoff_after(visit.as_ref()),
+                denied: j.row.routing.denied(visit.as_ref()),
             };
-            let denied = j.row.routing.denied(visit.as_ref());
-            // The lander names `main` only for an ask, and the first ask needs
-            // a review (#3386). Until it does, go by the newest review's own
-            // checkout. The lander judges the ask against the real `main`.
-            let assumed = match main {
-                Some(_) => None,
-                None => check(None, None)
-                    .ok()
-                    .and_then(|facts| facts.checkout_main(denied)),
-            };
+            let assumed = checks.assumed_main(main);
             let base = main.or(assumed.as_deref());
-            let checked = check(base, None);
+            let checked = checks.check(base, None);
             if !j.row.routing.repeated.is_empty() {
                 let found = j.row.disputes(c, checked.as_ref().ok(), (known, newer));
                 let later = std::mem::take(&mut j.row.routing.repeated);
@@ -1082,7 +1159,7 @@ impl Handling<'_> {
             if let Some(d) = dispute {
                 // No other account can answer it.
                 let own = d.offer(task, &snapshot);
-                spent = rules.spent(&usage, &signed_out, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, now);
                 spent.retain(|o| own.as_ref() == Some(o));
             }
             if let Ok(facts) = &checked {
@@ -1167,10 +1244,11 @@ impl Handling<'_> {
                 None
             };
             // Ask the lander before another review of what may still carry.
-            let reviewed = [None, Some(denied)]
+            let reviewed = checks
+                .carries()
                 .into_iter()
                 .filter(|_| sendback.is_none() && dispute.is_none())
-                .filter_map(|carry| check(base, carry).ok())
+                .filter_map(|carry| checks.check(base, carry).ok())
                 .find(|facts| {
                     let held = contract_read::held(read, facts);
                     landing::reviewed(doc.as_ref(), facts, &tuning, &held)
@@ -1239,8 +1317,10 @@ impl Handling<'_> {
             // Any account that is back can help, also where a full one is the
             // first cause. A dispute waits for its own.
             let mut asked = [&review, &sendback].into_iter().flatten();
-            if dispute.is_none() && asked.any(|i| i.waits.is_some()) {
-                spent = rules.spent(&usage, &signed_out, hub.clock().now());
+            if dispute.is_none()
+                && asked.any(|i| matches!(i.waits, Some(For::Room | For::Allowance)))
+            {
+                spent = rules.spent(&usage, &signed_out, now);
             }
         }
         if j.row.routing.waits_for_account() || !spent.is_empty() {
@@ -1263,18 +1343,36 @@ impl Handling<'_> {
             limits: Limits::new(&rules, &tuning),
             now: hub.clock().now(),
         });
+        let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
-            && let Some(why) = j.row.routing.attention(task, ask, visit.as_ref(), dropped)
+            && let Some(why) = j.row.routing.attention(task, ask, Some(now), dropped)
         {
-            j.row.routing.told_controller();
-            review = Some(Intent::escalate(
-                ask.change,
-                &rules,
-                why.into(),
-                tuning.escalation_bytes,
-            ));
+            let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes);
+            let told = j.row.routing.unrun_told(now);
+            let saved = j.row.routing.review.as_ref().filter(|order| {
+                if !now.holds(order.visit) {
+                    return false;
+                }
+                let mut want = intent.clone();
+                want.recipient = order.intent.recipient.clone();
+                order.matches(&want, None)
+            });
+            let due = match saved {
+                _ if told != Some(true) => true,
+                Some(order) if order.intent.recipient == intent.recipient => true,
+                // A new controller may take an alert whose decision is still
+                // unpublished. Once published, the decision fixes its recipient.
+                Some(order) if !order.sent => {
+                    published(hub, &order.decision(task), None).await?.is_none()
+                }
+                _ => false,
+            };
+            if due {
+                unrun_alert = told.is_some();
+                review = Some(intent);
+            }
         }
         for (slot, want) in [
             (Slot::Signoff, signoff),
@@ -1312,12 +1410,12 @@ impl Handling<'_> {
             }
             // Its turn is over with no answer, so the same request is due again.
             let unread = reviewing && j.row.routing.unread(old.as_ref());
+            let unrun_alert = reviewing && unrun_alert;
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    !(reviewing && early)
-                        && !unread
-                        && visit.as_ref().is_some_and(|v| v.holds(o.visit))
-                        && o.matches(i, rules_doc.revision)
+                    visit.as_ref().is_some_and(|v| v.holds(o.visit))
+                        && (unrun_alert || !(unread || reviewing && early))
+                        && o.matches(i, (!unrun_alert).then_some(rules_doc.revision))
                 }
                 (None, None) => true,
                 _ => false,
@@ -1462,6 +1560,9 @@ impl Handling<'_> {
                 j.row.routing.waiting = None;
                 j.row.routing.blocked = None;
             }
+            if unrun_alert {
+                j.row.routing.told_controller();
+            }
             rev = j.save(hub, Some(rev)).await?;
             let revision = rules_doc.revision;
             let done =
@@ -1471,7 +1572,7 @@ impl Handling<'_> {
                     j.row.routing.slot(slot).as_mut().unwrap().sent = true;
                     j.row.sent_back(&order);
                     if reviewing && order.intent.action == "review" {
-                        j.row.routing.quota = None;
+                        j.row.routing.retire_review_retry();
                     }
                 }
                 Delivery::Pending => continue,
@@ -1678,6 +1779,22 @@ impl Handling<'_> {
                 j.row
                     .proofs
                     .sent(seq, order.trigger, &order.intent.head, order.visit, w, b)
+            }
+        }
+        if order.intent.action == "escalate" && order.intent.waits == Some(For::Family) {
+            // Record the family wait after the alarm so it is the visible wait.
+            let park = Draft::new(
+                "evt.coordinator.decision",
+                json!({"trigger":order.trigger,"action":"park","rule":"ready-review",
+                    "state":"applied","for":"family","to":null,"candidates":[],
+                    "reason":order.intent.reason}),
+            )
+            .v(2)
+            .id(format!("family-{}", order.id))
+            .about(order.about(&j.row.task));
+            if published(hub, &park, None).await?.is_none() {
+                check(*rev).await?;
+                hub.publish(park).await?;
             }
         }
         Ok(Delivery::Sent)

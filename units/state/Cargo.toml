@@ -29,3 +29,13 @@ regex = "1"
 serde_json = "1"
 sha2 = "0.10"
 toml = "0.8"
+
+[[test]]
+name = "integration"
+path = "integration/integration.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_unit"
+path = "integration/unit.rs"
+required-features = ["integration"]

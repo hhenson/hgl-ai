@@ -8,6 +8,9 @@ rust-version = "1.89"
 license = "MIT"
 publish = false
 
+[lib]
+path = "src/root.rs"
+
 [features]
 integration = []
 
@@ -39,3 +42,23 @@ tokio = { version = "1", features = ["test-util"] }
 name = "hgl-ai-tester"
 path = "src/main.rs"
 test = false
+
+[[test]]
+name = "integration_cap"
+path = "integration/cap.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_hub"
+path = "integration/hub.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_installed"
+path = "integration/installed.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_engine"
+path = "integration/engine.rs"
+required-features = ["integration"]
