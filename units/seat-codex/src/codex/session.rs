@@ -202,6 +202,10 @@ fn open_traverse(at: impl AsFd, name: impl Arg) -> io::Result<Step> {
     }
 }
 
+fn pending_key(key: &str) -> String {
+    format!(".import-{key}")
+}
+
 fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<Forgotten> {
     let login = match open_traverse(CWD, login)? {
         Step::Dir(fd) => fd,
@@ -216,15 +220,26 @@ fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<Forgotten> 
         Step::Stop(outcome) => return Ok(outcome),
     };
     let key = b.key();
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = match openat(&dir, key.as_str(), flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(Forgotten::No),
-        #[cfg(target_os = "macos")]
-        Err(Errno::PERM) => return Ok(Forgotten::Denied),
-        Err(e) => return Err(e.into()),
+    let pending = pending_key(&key);
+    let mut file = loop {
+        let current = open_mark_at(&dir, &key);
+        match open_mark_at(&dir, &pending) {
+            Ok(file) => break file,
+            Err(Errno::NOENT) => {}
+            #[cfg(target_os = "macos")]
+            Err(Errno::PERM) => return Ok(Forgotten::Denied),
+            Err(e) => return Err(e.into()),
+        }
+        match current {
+            // A rollback can replace the canonical file between the two opens.
+            Ok(file) if file.metadata()?.nlink() == 0 => {}
+            Ok(file) => break file,
+            Err(Errno::NOENT) => return Ok(Forgotten::No),
+            #[cfg(target_os = "macos")]
+            Err(Errno::PERM) => return Ok(Forgotten::Denied),
+            Err(e) => return Err(e.into()),
+        }
     };
-    let mut file = fs::File::from(fd);
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("invalid forgotten mark"));
     }
@@ -235,6 +250,11 @@ fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<Forgotten> 
     } else {
         Forgotten::No
     })
+}
+
+fn open_mark_at(dir: &OwnedFd, key: &str) -> Result<fs::File, Errno> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    openat(dir, key, flags, Mode::empty()).map(fs::File::from)
 }
 
 /// The time and the session id in a rollout's file name.
@@ -337,6 +357,22 @@ pub fn resume(
         && (tag.name == session || tag.id == session)
         && find(dir, &tag.id).is_some_and(|path| matches_id(&path, &tag.id))
     {
+        // A sandboxed turn can resume its own copy even if the login is inaccessible.
+        let state = forgotten(login, b, session);
+        match state {
+            Ok(Forgotten::Yes) => {
+                return Err(Refusal::new("forgotten", "the session was forgotten"));
+            }
+            Err(e)
+                if !matches!(
+                    e.raw_os_error(),
+                    Some(libc::EACCES | libc::EPERM | libc::ENOTDIR | libc::ELOOP)
+                ) =>
+            {
+                return Err(Refusal::io("binding", e));
+            }
+            _ => {}
+        }
         return Ok(tag.id);
     }
     if forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))? == Forgotten::Yes {
@@ -362,21 +398,20 @@ pub struct Exported {
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let dir = checked_dir(login, b).map_err(|e| Refusal::io("binding", e))?;
     check_dir(&login.join("sessions/.forgotten")).map_err(|e| Refusal::io("binding", e))?;
-    if read_tag(&dir).is_none_or(|t| t.name != session && t.id != session) {
-        let state = forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))?;
-        if state == Forgotten::Yes {
-            return Err(Refusal::new("forgotten", "the session was forgotten"));
-        }
-        #[cfg(target_os = "macos")]
-        if state == Forgotten::Denied {
-            return Err(Refusal::io(
-                "binding",
-                io::Error::from(io::ErrorKind::PermissionDenied),
-            ));
-        }
+    let tag = read_tag(&dir);
+    let state = forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))?;
+    if state == Forgotten::Yes {
+        return Err(Refusal::new("forgotten", "the session was forgotten"));
+    }
+    #[cfg(target_os = "macos")]
+    if state == Forgotten::Denied {
+        return Err(Refusal::io(
+            "binding",
+            io::Error::from(io::ErrorKind::PermissionDenied),
+        ));
     }
     let none = || Refusal::new("no-session", "no such session in this binding");
-    let tag = read_tag(&dir)
+    let tag = tag
         .filter(|t| t.name == b.session_name(&t.model) && (t.name == session || t.id == session))
         .ok_or_else(none)?;
     let file = find(&dir, &tag.id).ok_or_else(none)?;
@@ -527,35 +562,55 @@ pub fn import(
     check_dir(&login.join("sessions/.forgotten"))
         .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let mark = forgotten_mark(login, b);
-    let backup =
-        clear_import_mark(&mark, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let pending = mark.with_file_name(pending_key(&b.key()));
+    restore_pending_mark(&mark, &pending)
+        .map_err(|e| Refusal::io("restoring the forgotten mark", e))?;
+    let changed = begin_mark_update(&mark, &pending, &tag)
+        .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let installed = install_import(login, b, &tag, &text, &encoded, time);
-    if let Some(backup) = backup
-        && installed.is_err()
-        && let Err(e) = fs::rename(backup.path().join("mark"), &mark)
-    {
-        // Keep the original available if the filesystem also refuses restoration.
-        let _ = backup.keep();
-        return Err(Refusal::io("putting the forgotten mark back", e));
+    if changed {
+        if installed.is_ok() {
+            fs::remove_file(&pending).map_err(|e| Refusal::io("committing the import", e))?;
+        } else {
+            restore_pending_mark(&mark, &pending)
+                .map_err(|e| Refusal::io("restoring the forgotten mark", e))?;
+        }
     }
     installed.map(|()| tag)
 }
 
-fn clear_import_mark(mark: &Path, tag: &Tag) -> io::Result<Option<tempfile::TempDir>> {
-    let matches = |line: &str| line == tag.name || line == tag.id;
-    let Some(text) = read_mark(mark)?.filter(|text| text.lines().any(matches)) else {
-        return Ok(None);
+// Under the ending lock, a pending link is the original mark until removed at commit.
+fn begin_mark_update(mark: &Path, pending: &Path, tag: &Tag) -> io::Result<bool> {
+    let Some(text) = read_mark(mark)? else {
+        return Ok(false);
     };
     let mut kept = String::new();
-    for line in text.lines().filter(|line| !matches(line)) {
-        kept.push_str(line);
-        kept.push('\n');
+    let mut changed = false;
+    for line in text.split_inclusive('\n') {
+        match line.lines().next() {
+            Some(name) if name == tag.name || name == tag.id => changed = true,
+            _ => kept.push_str(line),
+        }
     }
-    // Keep the original inode so restoration only needs a rename.
-    let backup = tempfile::tempdir_in(mark.parent().expect("mark has a parent"))?;
-    fs::hard_link(mark, backup.path().join("mark"))?;
-    save(mark, kept.as_bytes())?;
-    Ok(Some(backup))
+    if changed {
+        fs::hard_link(mark, pending)?;
+        save(mark, kept.as_bytes())?;
+    }
+    Ok(changed)
+}
+
+fn restore_pending_mark(mark: &Path, pending: &Path) -> io::Result<()> {
+    match open_regular(pending) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    fs::rename(pending, mark)?;
+    // If interrupted before replacement, both paths name the same inode and rename is a no-op.
+    match fs::remove_file(pending) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 fn install_import(
@@ -983,6 +1038,7 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
     if let Some(parent) = mark.parent() {
         private_dir(parent)?;
     }
+    restore_pending_mark(&mark, &mark.with_file_name(pending_key(&key)))?;
     if let Some(tag) = &tag {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -1694,6 +1750,36 @@ mod tests {
         assert!(err.error.starts_with("writing the session's tag:"));
         assert_eq!(fs::read_to_string(&mark).unwrap(), marked);
         assert_eq!(fs::read_dir(marks).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_interrupted_import_stays_forgotten_until_a_retry_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let tag = import(login, &b, BUNDLE, Level::Full, "m", "1", "m").unwrap();
+        let dir = binding_dir(login, &b);
+        let mark = forgotten_mark(login, &b);
+        let pending = mark.with_file_name(pending_key(&b.key()));
+        private_dir(mark.parent().unwrap()).unwrap();
+        fs::write(&mark, format!("{}\n{}\nother", tag.name, tag.id)).unwrap();
+        assert!(begin_mark_update(&mark, &pending, &tag).unwrap());
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "other");
+
+        let out = login.join("export");
+        assert_eq!(
+            resume(login, &b, &dir, &tag.name, "m").unwrap_err().code,
+            Some("forgotten")
+        );
+        assert_eq!(
+            export(login, &b, &tag.id, &out).unwrap_err().code,
+            Some("forgotten")
+        );
+
+        import(login, &b, BUNDLE, Level::Full, "m", "2", "m").unwrap();
+        assert!(!pending.exists());
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "other");
+        assert_eq!(resume(login, &b, &dir, &tag.name, "m").unwrap(), tag.id);
     }
 
     /// Search-only (`0100`) `sessions` or `sessions/.forgotten` never turns a `forgotten`
