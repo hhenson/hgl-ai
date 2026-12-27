@@ -997,6 +997,8 @@ mod tests {
             answer: Cell::new(GOOD),
             checked: Cell::new(0),
         };
+        // Whatever the umask is, only root can change its files.
+        fs::set_permissions(host.dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(host.dir.path().join("v2.toml"), OFF.to_owned() + FORGE).unwrap();
         // Its script is there, with no right to it, and one process runs.
         let script = host.dir.path().join("land.sh");

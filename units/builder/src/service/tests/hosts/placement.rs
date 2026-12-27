@@ -701,4 +701,25 @@ async fn placement_uses_local_grants_and_only_the_current_peer_row() {
     assert_eq!(choose().await.unwrap().as_deref(), Some(MAC));
     peer.doc_update(name, row(2, 1), old).await.unwrap();
     assert_eq!(choose().await.unwrap().as_deref(), Some(LINUX));
+
+    let mut test = b.clone();
+    test["purpose"] = "iterate".into();
+    test["steps"] = json!(["lint"]);
+    let rules = memory.connect("rules");
+    rules
+        .doc_create(
+            "doc.rules.rules",
+            json!({"builder":{"test_slots":{MAC:{"demo":1}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        worker
+            .select(h, &test, None, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(MAC)
+    );
+    assert_eq!(choose().await.unwrap().as_deref(), Some(LINUX));
 }
