@@ -1795,7 +1795,7 @@ async fn late_binding_without_run_and_bound_only_reopen_advance_folded() {
     let host_a = b.host_doc("doc.usage.host.host-a").await.unwrap();
     assert_eq!(host_a["folded"]["id"], "b-late-88");
 
-    // Part B: bound-only pin task closed then reopened while an older task remains on host-b.
+    // Part B: bound-only task closed then reopened while an older task remains on host-b.
     let older = Worker {
         host: "host-b",
         role: "pin",
@@ -1805,12 +1805,17 @@ async fn late_binding_without_run_and_bound_only_reopen_advance_folded() {
     };
     let newer = Worker {
         host: "host-b",
-        role: "pin",
+        role: "impl",
         repo: "demo",
         issue: 90,
         binding: 1,
     };
-    for (id, w) in [("b-89", &older), ("b-90", &newer)] {
+    let account = Some("claude-b");
+    let model = Some("model-b");
+    for (id, body) in [
+        ("b-89", bound(&older, None, None)),
+        ("b-90", bound(&newer, account, model)),
+    ] {
         b.give(Send {
             sender: "bridge.host-b",
             kind: "evt.bridge.seat",
@@ -1818,7 +1823,7 @@ async fn late_binding_without_run_and_bound_only_reopen_advance_folded() {
             id,
             stamp: "20261220T100000Z",
             about: None,
-            body: bound(w, None, None),
+            body,
         })
         .await;
     }
@@ -1883,4 +1888,27 @@ async fn late_binding_without_run_and_bound_only_reopen_advance_folded() {
     assert_eq!(tasks[0]["task"]["issue"], 89);
     assert_eq!(after["folded"]["id"], "reopen-90");
     assert!(after["folded"]["place"].as_u64().unwrap() > closed_place);
+
+    let rebound = Worker {
+        binding: 2,
+        ..newer
+    };
+    b.give(Send {
+        sender: "bridge.host-b",
+        kind: "evt.bridge.seat",
+        v: 1,
+        id: "rebind-90",
+        stamp: "20261220T100700Z",
+        about: None,
+        body: bound(&rebound, account, model),
+    })
+    .await;
+
+    assert_eq!(b.host_doc("doc.usage.host.host-b").await.unwrap(), after);
+    let model = b
+        .model_doc("doc.usage.model.claude-b.model-b")
+        .await
+        .unwrap();
+    assert_eq!(model["folded"], after["folded"]);
+    assert_eq!(model["by"], json!([]));
 }

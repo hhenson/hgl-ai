@@ -1241,7 +1241,9 @@ struct TargetAcc {
     findings: u64,
     failures: u64,
     has_runs: bool,
-    /// Keyed by rendered `record.v1` role name.
+    /// Earliest binding or identifying turn for this target, even after rebinding.
+    first_presence_place: Option<u64>,
+    /// Keyed by the full role name.
     roles: BTreeMap<String, RoleAcc>,
     folded: Folded,
 }
@@ -1630,6 +1632,12 @@ impl TaskRecord {
                             }
                             role_acc.is_writer |= is_writer;
                             if let Some(pf) = presence_folded {
+                                if pf.is_set() {
+                                    acc.first_presence_place = Some(
+                                        acc.first_presence_place
+                                            .map_or(pf.place, |first| first.min(pf.place)),
+                                    );
+                                }
                                 role_acc.presence_folded.bump(pf);
                             }
                             if topic && let Some(cf) = &rec.control_role_folded {
@@ -1801,9 +1809,8 @@ impl TaskRecord {
             let mut retain_folded = false;
             if let Some(rf) = &removed_done_folded
                 && acc
-                    .roles
-                    .values()
-                    .any(|r| r.presence_folded.is_set() && r.presence_folded.place < rf.place)
+                    .first_presence_place
+                    .is_some_and(|place| place < rf.place)
             {
                 acc.folded.bump(rf);
                 retain_folded = true;
