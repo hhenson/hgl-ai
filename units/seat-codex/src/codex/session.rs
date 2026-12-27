@@ -159,12 +159,12 @@ struct StoredTag {
 
 fn read_stored_tag(dir: &Path) -> Option<StoredTag> {
     let bytes = super::auth::read_with_limit(&dir.join(TAG), MAX_STORED_TAG).ok()?;
-    let stored: StoredTag = serde_json::from_slice(&bytes).ok()?;
+    let mut stored: StoredTag = serde_json::from_slice(&bytes).ok()?;
+    stored.import_token = stored
+        .import_token
+        .filter(|token| token.len() == 36 && uuid::Uuid::parse_str(token).is_ok());
     if bytes.len() as u64 > MAX_TAG {
-        let token = stored.import_token.as_deref()?;
-        if token.len() != 36 || uuid::Uuid::parse_str(token).is_err() {
-            return None;
-        }
+        stored.import_token.as_ref()?;
         encode_tag(&stored.tag).ok()?;
     }
     let tag = &stored.tag;
@@ -191,10 +191,17 @@ fn encode_stored_tag(tag: &Tag, import_token: Option<String>) -> io::Result<Vec<
     if import_token.is_none() {
         return Ok(plain);
     }
-    Ok(serde_json::to_vec(&StoredTag {
+    let stored = serde_json::to_vec(&StoredTag {
         tag: tag.clone(),
         import_token,
-    })?)
+    })?;
+    if stored.len() as u64 > MAX_STORED_TAG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stored session tag too large",
+        ));
+    }
+    Ok(stored)
 }
 
 pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
@@ -2116,6 +2123,19 @@ mod tests {
         assert_eq!(read_tag(&dir), Some(full.clone()));
         let id = resume(&login, &b, &dir, &full.name, "gpt-5").unwrap();
         assert_eq!(id, "new");
+
+        let mut small = full.clone();
+        small.runtime_version = None;
+        let malformed = serde_json::to_vec(&StoredTag {
+            tag: small.clone(),
+            import_token: Some("invalid".repeat(20)),
+        })
+        .unwrap();
+        fs::write(dir.join(TAG), malformed).unwrap();
+        assert_eq!(read_tag(&dir), Some(small));
+        write_tag(&dir, &full).unwrap();
+        assert_eq!(fs::metadata(dir.join(TAG)).unwrap().len(), MAX_TAG);
+        assert_eq!(read_tag(&dir), Some(full.clone()));
 
         assert!(forget(&login, &b, false, at(0)).unwrap());
         assert_eq!(
