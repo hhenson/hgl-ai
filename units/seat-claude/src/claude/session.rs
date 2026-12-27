@@ -403,17 +403,51 @@ pub fn import(
     };
     let encoded_tag = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
     // A new copy is not a forgotten one. This comes first: a mark that cannot be cleared
-    // refuses the import with no session changed. Where a later step fails, the forgotten
-    // session is still gone: `forget` took its files away.
+    // refuses the import with no session changed.
     let mark = forgotten_mark(login, b);
-    if let Some(text) = read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))? {
-        let kept: String = text
-            .lines()
-            .filter(|l| *l != tag.name && *l != tag.id)
-            .map(|l| format!("{l}\n"))
-            .collect();
-        save(&mark, kept.as_bytes()).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let old = clear_mark(&mark, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    let done = install(login, b, &tag, &text, &encoded_tag);
+    if let Some(old) = old {
+        if done.is_ok() {
+            let _ = std::fs::remove_file(&old);
+        } else {
+            std::fs::rename(&old, &mark)
+                .map_err(|e| Refusal::io("putting the forgotten mark back", e))?;
+        }
     }
+    done.map(|()| tag)
+}
+
+/// Take the lines of `tag`'s session out of the forgotten mark. The result is the mark as
+/// it was, under another name beside it, so that putting it back needs no space on the
+/// disk. `None`: the mark has no such line and is as it was.
+fn clear_mark(mark: &Path, tag: &Tag) -> std::io::Result<Option<PathBuf>> {
+    let of_tag = |l: &str| l == tag.name || l == tag.id;
+    let Some(text) = read_mark(mark)?.filter(|t| t.lines().any(of_tag)) else {
+        return Ok(None);
+    };
+    let kept: String = text
+        .lines()
+        .filter(|l| !of_tag(l))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let old = mark.with_file_name(format!(".hgl-tmp-{}", uuid::Uuid::new_v4()));
+    std::fs::hard_link(mark, &old)?;
+    if let Err(e) = save(mark, kept.as_bytes()) {
+        let _ = std::fs::remove_file(&old);
+        return Err(e);
+    }
+    Ok(Some(old))
+}
+
+/// Write an imported session and its tag into the binding's directory.
+fn install(
+    login: &Path,
+    b: &Binding,
+    tag: &Tag,
+    text: &str,
+    encoded_tag: &[u8],
+) -> Result<(), Refusal> {
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
     // One copy of a session in a binding: an older one, in any project, is replaced.
     for old in copies(&dir, &tag.id) {
@@ -423,8 +457,7 @@ pub fn import(
     private_dir(&project).map_err(|e| Refusal::io("the session's project", e))?;
     save(&project.join(format!("{}.jsonl", tag.id)), text.as_bytes())
         .map_err(|e| Refusal::io("writing the session", e))?;
-    save(&dir.join(TAG), &encoded_tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
-    Ok(tag)
+    save(&dir.join(TAG), encoded_tag).map_err(|e| Refusal::io("writing the session's tag", e))
 }
 
 /// A new session whose history is the text of the first: each user and assistant entry
@@ -935,6 +968,11 @@ mod tests {
     fn an_import_that_cannot_clear_the_mark_changes_no_session() {
         use std::os::unix::fs::PermissionsExt as _;
 
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // The mode below does not hold root back.
+            return;
+        }
         let d = tempfile::tempdir().unwrap();
         let login = d.path();
         let one = binding(1);
@@ -957,9 +995,42 @@ mod tests {
         assert_eq!(read_tag(&dir), tag);
         assert_eq!(copies(&dir, "id-1"), [file]);
         assert_eq!(std::fs::read_to_string(&mark).unwrap(), "first\nid-1\n");
+    }
+
+    /// Review of hgl-ai#6115: an import that fails at its first or its last write leaves the
+    /// session forgotten. Only one that is done clears the mark.
+    #[test]
+    fn a_failed_import_keeps_the_forgotten_mark() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let dir = binding_dir(login, &one);
+        let mark = forgotten_mark(login, &one);
+        let marks = mark.parent().unwrap();
+        private_dir(marks).unwrap();
+        std::fs::write(&mark, "first\nid-1\n").unwrap();
+        let bundle = br#"{"sessionId":"id-1"}"#;
+        let load = || import(login, &one, bundle, Level::Full, "m", "1", "m");
+        let holds = |text: &str| {
+            assert_eq!(std::fs::read_to_string(&mark).unwrap(), text);
+            assert_eq!(std::fs::read_dir(marks).unwrap().count(), 1);
+        };
+
+        std::fs::write(&dir, "no directory").unwrap();
+        let e = load().unwrap_err();
+        assert!(e.error.starts_with("the binding's directory:"), "{e:?}");
+        holds("first\nid-1\n");
+        std::fs::remove_file(&dir).unwrap();
+
+        std::fs::create_dir_all(dir.join(TAG)).unwrap();
+        let e = load().unwrap_err();
+        assert!(e.error.starts_with("writing the session's tag:"), "{e:?}");
+        holds("first\nid-1\n");
+        assert!(forgotten(login, &one, "id-1").unwrap());
+        std::fs::remove_dir(dir.join(TAG)).unwrap();
 
         load().unwrap();
-        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "first\n");
+        holds("first\n");
     }
 
     /// Review r26 6 and 7: a refused import leaves no binding directory, and a replay
