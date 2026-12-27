@@ -144,7 +144,7 @@ impl Worker {
             }
         };
         if !judged(&ended) {
-            announce(h, ended).await?;
+            announce(self, h, ended).await?;
         }
         get(h, id).await
     }

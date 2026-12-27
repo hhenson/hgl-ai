@@ -588,13 +588,13 @@ fn not_run(r: &mut Value, reason: &str, cause: Option<&str>) {
     }
 }
 /// Send what is still to be said of a run that has ended.
-async fn announce(h: &dyn Hub, mut r: Value) -> Result<()> {
+async fn announce(worker: &Worker, h: &dyn Hub, mut r: Value) -> Result<()> {
     if r["starting"] == true && r["sent_start"] != true {
         publish::started(h, &r).await?;
         publish::mark(h, field(&r, "id")?, "sent_start").await?;
         r["sent_start"] = true.into();
     }
-    publish::settle(h, &r).await
+    publish::settle(worker, h, &r).await
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
@@ -1304,7 +1304,7 @@ impl Worker {
             }
         }
         let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
-        announce(h, r).await?;
+        announce(self, h, r).await?;
         if prune {
             let logs = self.lane.cfg.root.join("logs");
             if std::fs::write(logs.join(id).join("published"), b"").is_ok() {
