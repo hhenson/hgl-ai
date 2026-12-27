@@ -1,0 +1,13 @@
+# Core row for the owner's landing file (#6156). Keep all other gates.
+[github.gate.hgl_core]
+followed = true
+tier3_paths = []
+review_receipt = true
+owner_bar = true
+bar = "architect"
+signoff_paths = ["spec/", "hgl/"]
+owner_question_labels = ["needs-owner"]
+global_paths = ["spec/hgl_spec", ".gitmodules", "recipe.toml", "tests.toml"]
+
+[github.gate.hgl_core.units.repository]
+verdicts = ["linux-x86_64", "macos-arm64"]
