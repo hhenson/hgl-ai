@@ -5,7 +5,7 @@ use crate::{
     admit,
     build::{BuildStatus, ReuseKind, Summary},
     exec::Cancel,
-    lane::{Lane, Prepared, field, task_issue},
+    lane::{Lane, Prepared, field, gates::Outcome, task_issue},
     request::{self, asked_body},
     turn::Turn,
 };
@@ -308,6 +308,14 @@ impl Unit for Builder {
         ctx: &Ctx,
         m: &Message,
     ) -> hgl_ai_kit::hub::Result<Option<String>> {
+        // The journal is shared. A late take does not need its carrier's build.
+        if m.env
+            .until
+            .is_some_and(|until| until <= ctx.hub.clock().now())
+            && self.late_request(m).is_some()
+        {
+            return Ok(None);
+        }
         // Bad asks must reach request() for a refusal. A hub read failure,
         // however, must leave the shared delivery unclaimed for retry.
         if self.check(m).is_err() {
@@ -325,10 +333,51 @@ impl Unit for Builder {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
         }
+        if m.env.kind == "req.builder.artifact" && m.env.reply.is_some() {
+            // Serve through answer(), where a hub fault can leave the delivery unsettled.
+            return Reply::accepted();
+        }
         self.jobs
             .request(ctx.hub.clone(), m)
             .await
             .unwrap_or_else(|e| Reply::refused(e.to_string()))
+    }
+    fn late_request(&self, m: &Message) -> Option<Reply> {
+        (m.env.kind == "req.builder.artifact"
+            && m.env.reply.is_some()
+            && m.body["taken"].is_string()
+            && self.check(m).is_ok())
+        .then(Reply::accepted)
+    }
+    async fn answer_or_later(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+        reply: Reply,
+    ) -> hgl_ai_kit::hub::Result<bool> {
+        let reply =
+            if m.env.kind == "req.builder.artifact" && reply.state == hgl_ai_kit::State::Accepted {
+                let served = if m
+                    .env
+                    .until
+                    .is_some_and(|until| until <= ctx.hub.clock().now())
+                {
+                    self.jobs.late_piece(&ctx.hub, m).await
+                } else {
+                    self.jobs.request(ctx.hub.clone(), m).await
+                };
+                match served {
+                    Ok(reply) => reply,
+                    Err(error) if is_away(&error) => return Ok(false),
+                    Err(error) => Reply::refused(error.to_string()),
+                }
+            } else {
+                reply
+            };
+        match self.jobs.answer_piece(&ctx.hub, m, reply).await {
+            Err(HubError::Unreachable { .. }) if m.env.kind == "req.builder.artifact" => Ok(false),
+            result => result.map(|()| true),
+        }
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
@@ -547,9 +596,9 @@ impl Worker {
         }
         let mut told = false;
         loop {
-            let unproven = match self.free_owned(h, id).await {
-                Ok(true) => return,
-                Ok(false) => {
+            let unproven = match self.release_owned(h, id).await {
+                Ok(Outcome::Freed | Outcome::Lent) => return,
+                Ok(Outcome::Kept) => {
                     tracing::warn!(%id, "a command may still write in the tree of a lost build");
                     true
                 }
@@ -621,7 +670,7 @@ impl Worker {
                 let now = get(h, id).await?;
                 // The write took effect, and its answer was lost.
                 if !pending(&now.value) {
-                    self.kept.add(&now.value);
+                    self.keep(h, &now.value).await;
                     return publish(h, &now.value).await;
                 }
             }
@@ -723,6 +772,10 @@ impl Worker {
         claim: Option<&str>,
         error: anyhow::Error,
     ) -> Result<anyhow::Error> {
+        if error.is::<crate::lane::gates::Returned>() {
+            self.returned(field(&d.value, "id")?, Outcome::Freed);
+            return self.put_back(h, d, waiting, claim).await;
+        }
         let Some(missing) = error.downcast_ref::<MissingInput>() else {
             return Ok(error);
         };
@@ -816,7 +869,6 @@ impl Worker {
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             return self.conclude(h.as_ref(), d, Some(&reason)).await;
         }
-        let (tree, turn) = (queue::tree(&d.value), turn(&d.value));
         let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
         let Some((main_guard, slot)) = claimed else {
             return Ok(());
@@ -953,7 +1005,7 @@ impl Worker {
             let admitted = admit_while(h.as_ref(), &input, &name, cancel, &self.shutdown, async {
                 self.phase(h.as_ref(), &mut d, "cleanup").await?;
                 ensure!(
-                    self.free(&tree_key, &d.value).await?,
+                    self.free(h.as_ref(), &tree_key, &d.value).await?,
                     "an earlier command may still run in the checkout"
                 );
                 self.phase(h.as_ref(), &mut d, "admission").await?;
@@ -1005,12 +1057,15 @@ impl Worker {
             let _slot = match slot.take() {
                 Some(slot) => slot,
                 None => {
-                    let both = self.slots.both(asked, turn, tree, cancel);
-                    let both = tokio::select! {
-                        biased;
-                        both = both => Some(both?),
-                        () = self.slots.closed() => None,
-                    };
+                    let mut row = Row::of(&mut d);
+                    let both = self
+                        .wait_for_build(h.as_ref(), &mut row, asked, cancel, self.slots.closed())
+                        .await?;
+                    if both.is_some() {
+                        deadline::resume(h.as_ref(), suspended.take());
+                    }
+                    self.settle_done(h.as_ref(), id, &mut row).await?;
+                    waits_no_more(&mut d.value);
                     let Some(both) = both else {
                         // No place is given here any more. The next start takes it from the
                         // queue. What closed the places can be a hub that is away. The
@@ -1027,7 +1082,6 @@ impl Worker {
                         });
                         return again.await;
                     };
-                    deadline::resume(h.as_ref(), suspended.take());
                     self.reserve_checkout(id, both.0);
                     both.1
                 }
@@ -1058,6 +1112,10 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
+            let r = &d.value;
+            if let Some(offer) = self.lane.share_gate(r, &job) {
+                self.slots.share(r, offer);
+            }
             let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await;
             // It is on the disk, whatever becomes of the result.
             if self.lane.has_met(id) {
@@ -1065,14 +1123,14 @@ impl Worker {
             }
             let result = result?;
             self.phase(h.as_ref(), &mut d, "cleanup").await?;
-            freed = self.free(&tree_key, &d.value).await?;
+            freed = self.free(h.as_ref(), &tree_key, &d.value).await?;
             released = true;
             result
         };
         if !released {
             // Immediate reuse still needs its slot to start cleanup during a takeover.
             self.phase(h.as_ref(), &mut d, "cleanup").await?;
-            freed = self.free(&tree_key, &d.value).await?;
+            freed = self.free(h.as_ref(), &tree_key, &d.value).await?;
         }
         drop(slot);
         if freed {
@@ -1139,12 +1197,20 @@ impl Worker {
         landed: &[crate::lane::Landed],
         cancel: &Cancel,
     ) -> Result<Prepared> {
+        let reader = self
+            .reserved
+            .lock()
+            .unwrap()
+            .get(field(r, "id")?)
+            .is_some_and(queue::Hold::reader);
         self.free_kept(h, Some(&owner::place(r))).await;
         let lane = self.lane.clone();
         let (input, landed, cancel) = (r.clone(), landed.to_vec(), cancel.clone());
         let writing = self.writing(r)?;
         let job = self
-            .blocking(writing, move || lane.prepare(&input, &landed, &cancel))
+            .blocking(writing, move || {
+                lane.prepare_as(&input, &landed, &cancel, reader)
+            })
             .await??;
         if r["unit"] == "release" {
             return self.prepare_packages(h, r, job).await;
@@ -1156,25 +1222,28 @@ impl Worker {
             self.reserved.lock().unwrap().insert(id.into(), held);
         }
     }
-    fn returned(&self, id: &str, freed: bool) -> bool {
-        if freed {
+    fn returned(&self, id: &str, outcome: Outcome) -> bool {
+        if outcome != Outcome::Kept {
             self.reserved.lock().unwrap().remove(id);
         }
-        freed
+        outcome == Outcome::Freed
     }
     fn writing(&self, r: &Value) -> Result<queue::Hold> {
         self.slots
             .writer(field(r, "id")?, Some(queue::tree(r)))
             .context("build already has a writer")
     }
-    async fn free(&self, key: &str, r: &Value) -> Result<bool> {
+    async fn free(&self, h: &dyn Hub, key: &str, r: &Value) -> Result<bool> {
         let lane = self.lane.clone();
         let tree = key.to_owned();
         let user = field(r, "id")?.to_owned();
         let freed = self
-            .blocking(self.writing(r)?, move || lane.free(&tree, &user))
+            .blocking(self.writing(r)?, move || lane.release(&tree, &user))
             .await??;
-        Ok(self.returned(field(r, "id")?, freed))
+        let id = field(r, "id")?;
+        let returned = self.returned(id, freed);
+        self.retire_lender(h, id).await;
+        Ok(returned)
     }
     pub async fn drained(&self) {
         let mut finished = self.finished.subscribe();
@@ -1392,7 +1461,7 @@ impl Worker {
                 self.finish(h, d, Some("builder restarted")).await
             }
         } else {
-            self.kept.add(&d.value);
+            self.keep(h, &d.value).await;
             publish(h, &d.value).await
         }
     }
@@ -1417,7 +1486,7 @@ impl Worker {
         ensure!(!self.fenced.is_cancelled(), "successor took over");
         h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         // The row has ended now, whether or not its result can be published.
-        self.kept.add(&d.value);
+        self.keep(h, &d.value).await;
         publish(h, &d.value).await
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
@@ -2204,8 +2273,10 @@ impl Worker {
             }
             "req.builder.log" | "req.builder.artifact" => {
                 self.owner_here(h.as_ref(), m).await?;
-                if m.env.kind == "req.builder.artifact" {
-                    self.piece_asked(&h, m);
+                if m.env.kind == "req.builder.artifact"
+                    && let Some(reply) = self.piece_asked(&h, m).await?
+                {
+                    return Ok(reply);
                 }
                 self.read(h.as_ref(), m).await
             }

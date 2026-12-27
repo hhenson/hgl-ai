@@ -1,0 +1,871 @@
+//! An outstanding train is one decision. The last queue entry owns the
+//! push. The prefix is pinned alongside it, including each saved review.
+use super::*;
+
+const DISPATCH: &str = "doc.lander.dispatch.";
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(super) struct SavedTrain {
+    pub attempt: attempt::Train,
+    pub prefix: Vec<Reviewed>,
+    /// Earlier and later PR of each pair that touched the same path.
+    pub overlaps: Vec<[u64; 2]>,
+    /// Keep any pre-upgrade decision's event bodies unchanged on replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remaining: bool,
+    /// Explicit operator decision on a replacement primary, whose mark
+    /// need not descend from the original dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(super) struct Reviewed {
+    pub ask: LandAsk,
+    pub staged: Staged,
+    pub review: Judgement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<crate::contract_read::Read>,
+}
+
+impl SavedTrain {
+    pub(super) fn validate(&self, record: &Record) -> Result<()> {
+        let train = &self.attempt;
+        attempt::Train::read(json!(train))?;
+        ensure!(
+            self.aside.as_ref().is_none_or(
+                |by| hub::is_id(by) && matches!(record.state, State::Landed | State::Finished)
+            ) && train.nonce == record.nonce
+                && (train.receiver == record.primary || self.aside.is_some())
+                && record.over.is_none()
+                && record.unit.unit == crate::plan::REPOSITORY
+                && record.proofs.len() == record.unit.platforms.len()
+                && record.proofs.iter().all(|p| p.main.is_none())
+                && record.staged.tree == train.land.tree
+                && record.staged.merge == train.land.tip
+                && self.prefix.len() + 1 == train.land.members.len(),
+            "invalid saved train"
+        );
+        for m in &self.prefix {
+            let a = &m.ask;
+            ensure!(
+                a.repo == record.ask.repo
+                    && !a.under_way
+                    && a.revision > 0
+                    && hub::is_id(&a.request)
+                    && a.issue.is_none_or(|i| i > 0 && i != a.pr)
+                    && crate::git::full_head(&m.staged.tree)
+                    && Record::valid_success(&m.review)
+                    && m.review.revision == record.review.revision,
+                "invalid saved train review"
+            );
+        }
+        let mut requests = BTreeSet::new();
+        let mut places = BTreeMap::new();
+        let steps = self
+            .prefix
+            .iter()
+            .map(|m| (&m.ask, &m.staged))
+            .chain([(&record.ask, &record.staged)]);
+        for (i, ((ask, staged), (base, member))) in steps.zip(train.steps()).enumerate() {
+            ensure!(
+                requests.insert(&ask.request)
+                    && ask.pr == member.pr
+                    && ask.head == member.head
+                    && staged.main == base
+                    && staged.pr == member.pr
+                    && staged.head == member.head
+                    && staged.merge == member.merge,
+                "saved member differs from train mark"
+            );
+            places.insert(ask.pr, i);
+        }
+        ensure!(
+            self.overlaps.iter().all(|[a, b]| {
+                matches!((places.get(a), places.get(b)), (Some(i),Some(j)) if i < j)
+            }),
+            "unknown or out-of-order train overlap"
+        );
+        Ok(())
+    }
+}
+
+impl Journal {
+    /// A replacement may lack the original mark. If it inherited that
+    /// history, check the accepted push before fencing the exact ref read.
+    pub(super) async fn fence_aside(
+        &self,
+        record: &Record,
+        remote: &Remotes,
+        named: &Aside,
+        outcome: Said,
+        allowed: &Allowed<'_>,
+    ) -> Result<String> {
+        let saved = record.train.as_ref().context("missing saved train")?;
+        let current = remote.current_mark().await?.unwrap_or_default();
+        if let Some(prior) = &saved.aside {
+            record
+                .verify_aside(prior, &self.kept, self.hub.as_ref())
+                .await?;
+        } else {
+            // A second override must not become the first by losing its
+            // pointer, even when the receiver did not change.
+            let check = |aside: &Value| {
+                ensure!(
+                    aside["attempt"] != record.nonce,
+                    "missing prior train set-aside"
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            for aside in self.kept.drops.iter().filter_map(|d| d.aside.as_ref()) {
+                check(aside)?;
+            }
+            let prefix = format!("doc.lander.dropped.{}.", queue::token(&self.repo)?);
+            for key in self.hub.doc_keys(&prefix).await? {
+                if let Some(doc) = self.hub.doc_get(&key).await? {
+                    check(&doc.value["aside"])?;
+                }
+            }
+            if !current.is_empty() && remote.ws.is_ancestor(&record.mark, &current).await? {
+                let accepted = current != record.mark
+                    && remote
+                        .accepted_train(&record.mark, &current, &saved.attempt)
+                        .await?;
+                ensure!(
+                    accepted || outcome == Said::Missed,
+                    "missing accepted train mark"
+                );
+            }
+        }
+        remote
+            .advance_from(&named.receiver, &current, allowed)
+            .await
+    }
+}
+
+impl TrainGate {
+    pub(crate) fn check_jobs(&self, jobs: &TrainJobs) -> Result<()> {
+        let tag = crate::plan::request_tag(&self.request()?, self.after());
+        let prefix = format!("gate-{tag}-");
+        ensure!(
+            jobs.iter()
+                .all(|(id, job)| crate::builds::valid_id(&job.build)
+                    && self.platforms.contains(&job.platform)
+                    && id.strip_prefix(&prefix).is_some_and(
+                        |digest| digest.len() == 24 && digest.starts_with(&job.build[16..])
+                    )),
+            "train jobs do not match the saved gate"
+        );
+        Ok(())
+    }
+}
+
+/// A recorded send owns the exact gate until all work is settled.
+pub(super) fn ownership(raw: &Value) -> Result<(Option<TrainGate>, TrainJobs)> {
+    let gate = TrainGate::read(raw)?;
+    let jobs: TrainJobs = if let Some(gate) = &gate {
+        let jobs: TrainJobs = part(raw, "train_jobs")?.context("missing train_jobs")?;
+        gate.check_jobs(&jobs)?;
+        jobs
+    } else {
+        ensure!(raw.get("train_jobs").is_none(), "train jobs without a gate");
+        TrainJobs::new()
+    };
+    if let Some(sent) = raw.get("train_sent") {
+        ensure!(
+            gate.is_some()
+                && sent["train_gate"] == raw["train_gate"]
+                && sent["train_jobs"] == raw["train_jobs"],
+            "train ownership differs from the saved send"
+        );
+    }
+    Ok((gate, jobs))
+}
+
+/// Either copy may be shorter after damage. The gate digest in each
+/// request binds all its members and platforms. Never retire a job that
+/// appears in only one copy or choose between incompatible owners.
+pub(super) fn repair_ownership(raw: &Value) -> Result<(Option<TrainGate>, TrainJobs)> {
+    let sent = raw
+        .get("train_sent")
+        .context("cannot release unverified train work")?;
+    let mut jobs = TrainJobs::new();
+    for copy in [raw, sent] {
+        let rows: TrainJobs = part(copy, "train_jobs")?.unwrap_or_default();
+        for (id, job) in rows {
+            if let Some(other) = jobs.get(&id) {
+                ensure!(*other == job, "conflicting train job {id}");
+            } else {
+                jobs.insert(id, job);
+            }
+        }
+    }
+    ensure!(!jobs.is_empty(), "missing saved train work");
+    let mut gates = [raw, sent]
+        .into_iter()
+        .filter_map(|copy| TrainGate::read(copy).ok().flatten())
+        .filter(|gate| gate.check_jobs(&jobs).is_ok());
+    let gate = gates.next().context("no gate owns all train jobs")?;
+    ensure!(gates.all(|other| other == gate), "conflicting train gates");
+    Ok((Some(gate), jobs))
+}
+
+/// Whether any copy says that this repository can own a place in the roster.
+fn reserves(raw: &Value) -> bool {
+    raw["train_place"] == true
+        || raw["train_gate"].is_object()
+        || raw["train_sent"]["train_gate"].is_object()
+}
+
+/// [reserves] of a whole dispatch document. One without a mark has to read, its lease too:
+/// without that a damaged one can pass for an empty journal.
+fn reserved(repo: &str, doc: Doc) -> Result<bool> {
+    let (doc, lease) = split(doc);
+    if reserves(&doc.value) {
+        return Ok(true);
+    }
+    lease.and_then(|_| Journal::restore(repo, &doc.value))?;
+    Ok(false)
+}
+
+/// The dispatch document with its place marked, and with both copies of the train as
+/// [repair_ownership] has them where they do not agree.
+fn with_ownership(repo: &str, raw: &Value) -> Result<Value> {
+    ensure!(raw.is_object(), "the dispatch state is no object");
+    let mut new = raw.clone();
+    new["train_place"] = json!(true);
+    if ownership(raw).is_err() {
+        let (gate, jobs) = repair_ownership(raw)?;
+        new["train_gate"] = json!(gate);
+        new["train_jobs"] = json!(jobs);
+        new["train_sent"] = json!({"train_gate":gate, "train_jobs":jobs});
+    }
+    Journal::restore(repo, &new)?;
+    Ok(new)
+}
+
+impl Journal {
+    /// Following a repository must not create a dispatch journal. A mark that does not read
+    /// was set once.
+    pub(crate) async fn needs_drain(hub: &dyn Hub, repo: &str) -> Result<bool> {
+        let name = format!("{DISPATCH}{}", queue::token(repo)?);
+        let doc = hub.doc_get(&name).await?;
+        Ok(doc
+            .is_some_and(|d| reserves(&d.value) || part::<bool>(&d.value, "train_place").is_err()))
+    }
+
+    /// Restore a train that only a part of the dispatch document still has. A followed
+    /// repository takes no `queue-renew`, and its train has to drain all the same. Any other
+    /// damage stays as it is. The write is under the lease, so it fences an older holder.
+    pub(crate) async fn mend_train(
+        hub: Arc<dyn Hub>,
+        repo: &str,
+        holder: &str,
+        ttl: chrono::Duration,
+        mended: &Mended,
+    ) -> Result<()> {
+        let name = format!("{DISPATCH}{}", queue::token(repo)?);
+        let unread = match Self::readable(hub.as_ref(), &name, repo).await {
+            Err(e) if e.is::<Unread>() => e,
+            read => return read,
+        };
+        let doc = hub.doc_get(&name).await?.context("lost dispatch state")?;
+        let (doc, lease) = split(doc);
+        if lease.is_err() || with_ownership(repo, &doc.value).is_err() {
+            return Err(unread);
+        }
+        let mut lease = take_lease(hub.clone(), &name, holder, ttl).await?;
+        let work = async {
+            // Another holder can have written since the read above.
+            let raw = lease.value().clone();
+            if Self::restore(repo, &raw).is_ok() {
+                return Ok(());
+            }
+            let new = with_ownership(repo, &raw)?;
+            let kept = unread::keep_value(hub.as_ref(), &name, &raw).await?;
+            let token = lease.revision();
+            fenced_write(&mut lease, token, new).await?;
+            let how = format!(
+                "it could not be read: its train was restored from what was left of it. The old \
+                 value is in {kept}"
+            );
+            mended.add(&name, &how);
+            anyhow::Ok(())
+        };
+        let done = work.await;
+        if let Err(e) = lease.release().await {
+            let why = crate::redact::redact(&e.to_string());
+            tracing::warn!(repo, %why, "lease not released");
+        }
+        done
+    }
+
+    /// The repositories whose dispatch document says that they can own a place in the roster:
+    /// it says so before the roster does, and until after the place is given up. One that
+    /// does not read and does not say so is an error, as its place may only be lost there.
+    pub(crate) async fn train_owners(hub: &dyn Hub) -> Result<BTreeSet<String>> {
+        let mut owners = BTreeSet::new();
+        for key in hub.doc_keys(DISPATCH).await? {
+            let token = key.strip_prefix(DISPATCH).context("wrong dispatch key")?;
+            let repo = hub::read_key_token(token).map_err(anyhow::Error::msg)?;
+            let Some(doc) = hub.doc_get(&key).await? else {
+                continue;
+            };
+            if reserved(&repo, doc).with_context(|| format!("{key} cannot be read"))? {
+                owners.insert(repo);
+            }
+        }
+        Ok(owners)
+    }
+
+    /// Whether this row of the roster can be of a reservation. A journal that reads and has
+    /// no mark of one shows that it is over: the mark is saved before the roster has the row.
+    /// One that is gone or does not read shows nothing.
+    pub(crate) async fn may_reserve(hub: &dyn Hub, repo: &str) -> Result<bool> {
+        let Ok(token) = queue::token(repo) else {
+            return Ok(false);
+        };
+        let Some(doc) = hub.doc_get(&format!("{DISPATCH}{token}")).await? else {
+            return Ok(true);
+        };
+        Ok(reserved(repo, doc).unwrap_or(true))
+    }
+
+    pub(crate) fn mended(&self) -> &Mended {
+        &self.mended
+    }
+}
+
+pub(super) fn check_answers(
+    gate: Option<&TrainGate>,
+    jobs: &TrainJobs,
+    answers: &crate::plan::Asked,
+) -> Result<()> {
+    let owner = gate.map(TrainGate::request).transpose()?;
+    ensure!(
+        answers
+            .iter()
+            .all(|(id, (request, _))| jobs.contains_key(id) && Some(request) == owner.as_ref()),
+        "train reply has no matching request"
+    );
+    Ok(())
+}
+
+pub(crate) fn train_key(repo: &str, tip: &str) -> Result<String> {
+    ensure!(crate::git::full_head(tip), "invalid landed train tip");
+    Ok(format!("doc.lander.overlaps.{}.{tip}", queue::token(repo)?))
+}
+
+/// A later dispatch replaces the record. Keep membership even without
+/// overlaps so a replacement lacking the train mark can recognise it.
+pub(super) async fn archive_overlaps(
+    h: &dyn Hub,
+    repo: &str,
+    train: &attempt::Train,
+    pairs: &[[u64; 2]],
+) -> Result<()> {
+    let land = &train.land;
+    let key = train_key(repo, &land.tip)?;
+    let members: Vec<_> = land
+        .members
+        .iter()
+        .map(|m| json!({"pr":m.pr,"head":m.head,"visit":m.visit,"merge":m.merge}))
+        .collect();
+    write_once(
+        h,
+        &key,
+        json!({"repo":repo,"tip":land.tip,"members":members,"pairs":pairs}),
+    )
+    .await
+}
+
+impl TrainGate {
+    pub(super) fn overlaps(&self) -> Vec<[u64; 2]> {
+        self.members
+            .iter()
+            .flat_map(|m| m.overlaps.iter().map(|earlier| [*earlier, m.staged.pr]))
+            .collect()
+    }
+
+    pub(super) fn matches_mark(&self, train: &attempt::Train) -> bool {
+        self.search.is_none()
+            && self.members.len() == train.land.members.len()
+            && self.tip().tree == train.land.tree
+            && self
+                .members
+                .iter()
+                .zip(train.steps())
+                .all(|(pin, (base, m))| {
+                    pin.visit == m.visit
+                        && pin.staged.pr == m.pr
+                        && pin.staged.head == m.head
+                        && pin.staged.main == base
+                        && pin.staged.merge == m.merge
+                })
+    }
+}
+
+impl Record {
+    pub(super) async fn archive_overlaps(&self, h: &dyn Hub) -> Result<()> {
+        if let Some(saved) = &self.train {
+            archive_overlaps(h, &self.ask.repo, &saved.attempt, &saved.overlaps).await?;
+        }
+        Ok(())
+    }
+
+    /// Keep the gate through publication, even after a confirmed push.
+    pub(super) fn check_train_gate(&self, gate: Option<&TrainGate>) -> Result<()> {
+        if !self.outstanding() {
+            // A later gate can coexist with the previous settled record.
+            return Ok(());
+        }
+        let (saved, gate) = match (&self.train, gate) {
+            (None, None) => return Ok(()),
+            (None, Some(gate))
+                if gate.search.is_none()
+                    && gate.platforms == self.unit.platforms
+                    && gate.members.len() == 1
+                    && gate.members[0].request == self.ask.request
+                    && gate.tip() == &self.staged
+                    && self.over.is_none() =>
+            {
+                return Ok(());
+            }
+            (Some(saved), Some(gate)) => (saved, gate),
+            _ => anyhow::bail!("outstanding attempt and train gate disagree"),
+        };
+        let stages = self
+            .prefix()
+            .map(|m| (&m.ask, &m.staged))
+            .chain([(&self.ask, &self.staged)]);
+        ensure!(
+            gate.matches_mark(&saved.attempt)
+                && gate.platforms == self.unit.platforms
+                && gate.overlaps() == saved.overlaps
+                && gate.members.iter().zip(stages).all(|(pin, (ask, staged))| {
+                    pin.request == ask.request && pin.staged == *staged
+                }),
+            "saved train does not match its train gate"
+        );
+        Ok(())
+    }
+
+    pub(super) fn prefix(&self) -> impl Iterator<Item = &Reviewed> {
+        self.train.iter().flat_map(|t| &t.prefix)
+    }
+
+    pub(super) fn asks(&self) -> impl Iterator<Item = &LandAsk> {
+        self.prefix().map(|m| &m.ask).chain([&self.ask])
+    }
+
+    /// Used also for a set-aside on a replacement primary. Never accept a
+    /// prefix as evidence of a landing.
+    pub(super) async fn on_primary(&self, remote: &Remotes) -> Result<bool> {
+        let Some(saved) = &self.train else {
+            return remote.on_primary(&self.staged).await;
+        };
+        let main = remote.required_main().await?;
+        if !remote.ws.is_ancestor(&self.staged.merge, &main).await? {
+            for member in self.prefix() {
+                ensure!(
+                    !remote.ws.is_ancestor(&member.staged.merge, &main).await?,
+                    "only a prefix of the train is on main"
+                );
+            }
+            return Ok(false);
+        }
+        remote.verify_train(&saved.attempt, &main).await?;
+        for m in self.prefix() {
+            ensure!(
+                remote.ws.tree_of(&m.staged.merge).await? == m.staged.tree,
+                "saved train tree differs from primary"
+            );
+        }
+        Ok(true)
+    }
+
+    /// The operator confirms the entire decision, including the original
+    /// train evidence, every review and entry, and the replacement fence.
+    pub(super) fn decision_digest(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+    }
+
+    /// Independent of the current primary. Its predecessor's fence need
+    /// not be present on a replacement, but its decision still binds.
+    pub(super) async fn verify_aside(&self, by: &str, kept: &Kept, hub: &dyn Hub) -> Result<()> {
+        let drop = kept
+            .dropped(hub, &self.ask.repo, by)
+            .await?
+            .context("missing train set-aside")?;
+        let decision = drop.aside.context("missing train set-aside outcome")?;
+        ensure!(
+            drop.ask == self.ask
+                && decision["outcome"] == Said::Landed.word()
+                && decision["attempt"] == self.nonce
+                && decision["receiver"] == self.primary
+                && decision["merge"] == self.staged.merge
+                && decision["decision"] == self.decision_digest()?,
+            "different train set-aside"
+        );
+        Ok(())
+    }
+
+    /// Both normal replay and queue repair need the same evidence before
+    /// publishing even one member on a replacement primary.
+    pub(super) async fn verify_landed(
+        &self,
+        remote: &Remotes,
+        kept: &Kept,
+        hub: &dyn Hub,
+    ) -> Result<()> {
+        ensure!(self.state == State::Landed, "unconfirmed landing");
+        let current = remote.bound(&self.mark).await?;
+        if let Some(saved) = &self.train {
+            if let Some(by) = &saved.aside {
+                self.verify_aside(by, kept, hub).await?;
+            } else {
+                ensure!(
+                    remote
+                        .accepted_train(&self.mark, &current, &saved.attempt)
+                        .await?,
+                    "missing accepted train mark"
+                );
+            }
+        }
+        ensure!(
+            self.on_primary(remote).await?,
+            "saved landing missing from primary"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn resolve(&self, remote: &Remotes) -> Result<bool> {
+        let Some(saved) = &self.train else {
+            return Ok(remote
+                .resume(&self.staged, &self.mark, &self.primary)
+                .await?
+                .1);
+        };
+        // The same tip could have reached main independently. The mark
+        // immediately after ours must agree with the entire saved attempt.
+        let accepted = remote.fence_train(&self.mark, &saved.attempt).await?;
+        ensure!(
+            self.on_primary(remote).await? == accepted,
+            "train mark and primary main disagree"
+        );
+        Ok(accepted)
+    }
+}
+
+/// The pass is for the ordered membership and the exact proposed tip.
+pub(crate) struct TrainWork {
+    pub gate: TrainGate,
+    pub unit: GateUnit,
+    pub passes: Vec<crate::builds::DispatchPass>,
+}
+
+pub(crate) struct MemberCheck<'a> {
+    pub ask: &'a LandAsk,
+    pub gate: Gate<'a>,
+    pub proof: Proof,
+    pub through: u64,
+}
+
+/// One set of bounds for the receiver. Keep the earliest observation of a
+/// shared subject. A replacement stream invalidates the entire decision.
+fn combined(evidence: Vec<attempt::Evidence>) -> Result<attempt::Bounds> {
+    let settings = evidence.first().context("empty train")?.settings.clone();
+    let mut hub = BTreeMap::new();
+    let mut streams = BTreeMap::new();
+    for member in evidence {
+        ensure!(member.settings == settings, "landing settings changed");
+        for bound in member.hub {
+            let created = streams.entry(bound.stream.clone()).or_insert(bound.created);
+            ensure!(*created == bound.created, "evidence stream replaced");
+            let key = (bound.stream.clone(), bound.subject.clone());
+            hub.entry(key)
+                .and_modify(|first: &mut attempt::Bound| first.after = first.after.min(bound.after))
+                .or_insert(bound);
+        }
+    }
+    Ok(attempt::Bounds {
+        settings,
+        hub: hub.into_values().collect(),
+    })
+}
+
+impl Journal {
+    /// The next probe or the one refusal and the retirement of the old
+    /// requests are a single fenced write. On a crash, state_refusal
+    /// finishes publication before the survivors can form another gate.
+    pub(crate) async fn narrow_train(
+        &mut self,
+        gate: &TrainGate,
+        decision: Result<Search, (&LandAsk, Value)>,
+    ) -> Result<()> {
+        ensure!(
+            self.train_gate() == Some(gate)
+                && self.train().starts_with(&gate.members)
+                && self.kept.refusal.is_none()
+                && !self.outstanding(),
+            "train changed during failure isolation"
+        );
+        let mut kept = self.kept.clone();
+        let mut next = gate.clone();
+        match decision {
+            Ok(search) => next.search = Some(search),
+            Err((ask, body)) => {
+                self.queue().refusable(ask)?;
+                ensure!(
+                    gate.members
+                        .iter()
+                        .any(|m| m.request == ask.request && m.staged.head == ask.head),
+                    "refusal is outside the failed train"
+                );
+                kept.refusal = Some(Refusal {
+                    ask: ask.clone(),
+                    body,
+                });
+                // Keep the original group pinned while it is restacked.
+                next.search = None;
+            }
+        }
+        kept.replace_gate((kept.refusal.is_none() || next.members.len() > 1).then_some(next));
+        self.save(kept).await?;
+        self.state_refusal().await
+    }
+
+    /// Use the same lease, receiver questions and recovery as singles.
+    pub(crate) async fn dispatch_train(
+        &mut self,
+        remote: &Remotes,
+        mark: String,
+        work: TrainWork,
+        checks: &[MemberCheck<'_>],
+        tail: impl AsyncFn() -> Result<u64>,
+        allowed: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.sent = Sent::No;
+        let members = &work.gate.members;
+        let base = &members.first().context("empty train")?.staged.main;
+        let tip = &members.last().context("empty train")?.staged;
+        let last = checks.last().context("missing train checks")?;
+        let primary = self.primary(remote, &last.gate).await?;
+        self.refresh().await?;
+        ensure!(
+            !self.outstanding() && self.overriding().is_none(),
+            UNSETTLED
+        );
+        ensure!(
+            work.gate.search.is_none()
+                && checks.len() == members.len()
+                && self.train_gate() == Some(&work.gate)
+                && self.train().starts_with(members)
+                && work.unit.platforms == work.gate.platforms,
+            "train changed before dispatch"
+        );
+        self.unspent(tip, &mark, &primary)?;
+        let mut kept = self.kept.clone();
+        let active = kept.queue.begin(last.ask)?;
+        let hub = self.hub.clone();
+        let mut decisions = Vec::new();
+        let mut reviewed = Vec::new();
+        let mut entries = Vec::new();
+        let mut observations = Vec::new();
+        for (member, check) in members.iter().zip(checks) {
+            let staged = &member.staged;
+            let asked = check.gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
+            ensure!(asked.receiver == primary, OTHER_PRIMARY);
+            ensure!(
+                asked.visit == member.visit
+                    && asked.after <= member.after
+                    && self.to_dispatch(staged)? == *check.ask
+                    && check.ask.request == member.request,
+                "train member changed"
+            );
+            let (decision, _) = check
+                .gate
+                .check(
+                    hub.as_ref(),
+                    remote,
+                    check.ask,
+                    staged,
+                    &mark,
+                    &check.proof,
+                    Some((base, &work)),
+                    async || Ok(check.through),
+                )
+                .await?;
+            observations.push(decision.before(hub.as_ref()).await?);
+            reviewed.push(Reviewed {
+                ask: check.ask.clone(),
+                staged: staged.clone(),
+                review: decision.review.clone(),
+                read: decision.read.clone(),
+            });
+            entries.push(attempt::Member {
+                pr: staged.pr,
+                head: staged.head.clone(),
+                visit: asked.visit.clone(),
+                merge: staged.merge.clone(),
+                issues: asked.issues.clone(),
+                facts: asked.facts.clone(),
+            });
+            decisions.push(decision);
+        }
+        let read = tail().await?;
+        let mut evidence = Vec::new();
+        for ((decision, before), check) in decisions.iter().zip(observations).zip(checks) {
+            evidence.push(decision.evidence(
+                check.gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?,
+                before,
+                read,
+            ));
+        }
+        let nonce = hub::new_id();
+        let final_review = reviewed.pop().context("missing final review")?;
+        let (train, message) = if reviewed.is_empty() {
+            // A one-member train still uses the single-landing contract.
+            let entry = entries.pop().context("missing member")?;
+            let land = Land {
+                pr: tip.pr,
+                base: base.clone(),
+                head: tip.head.clone(),
+                visit: entry.visit,
+                by: By::Rules,
+                evidence: evidence.pop(),
+            };
+            (None, Attempt::new(&primary, &nonce, Some(land)).message()?)
+        } else {
+            let attempt = attempt::Train {
+                v: 2,
+                receiver: primary.clone(),
+                nonce: nonce.clone(),
+                land: attempt::Batch {
+                    by: By::Rules,
+                    base: base.clone(),
+                    tip: tip.merge.clone(),
+                    tree: tip.tree.clone(),
+                    members: entries,
+                    evidence: combined(evidence)?,
+                },
+            };
+            let message = attempt.message()?;
+            let saved = SavedTrain {
+                attempt,
+                prefix: reviewed,
+                overlaps: work.gate.overlaps(),
+                remaining: true,
+                aside: None,
+            };
+            (Some(Box::new(saved)), message)
+        };
+        let record = Record {
+            ask: active,
+            staged: tip.clone(),
+            primary,
+            mark,
+            nonce,
+            review: final_review.review,
+            read: final_review.read,
+            train,
+            unit: work.unit.clone(),
+            proofs: decisions.last().context("missing pass")?.proofs(),
+            over: None,
+            state: State::Dispatched,
+        };
+        record.validate(&self.repo)?;
+        kept.attempt = Some(record.clone());
+        allowed()?;
+        self.save(kept).await?;
+        self.refresh().await?;
+        // Recheck every member after saving. All observations predate this
+        // second collect, including the bounds on sets of documents.
+        let mut policies = Vec::new();
+        for ((member, check), decision) in members.iter().zip(checks).zip(&decisions) {
+            let (current, facts) = check
+                .gate
+                .check(
+                    hub.as_ref(),
+                    remote,
+                    check.ask,
+                    &member.staged,
+                    &record.mark,
+                    &check.proof,
+                    Some((base, &work)),
+                    async || Ok(check.through),
+                )
+                .await?;
+            ensure!(&current == decision, "train decision changed");
+            remote.ready(&member.staged, &record.mark).await?;
+            policies.push(
+                current
+                    .before_acceptance(hub.as_ref(), &facts, check.gate.settings)
+                    .await?,
+            );
+        }
+        let next = remote.mark_message(&record.mark, &message).await?;
+        self.refresh().await?;
+        tail().await?;
+        for decision in &decisions {
+            decision.unchanged(hub.as_ref()).await?;
+        }
+        for ((check, decision), rules) in checks.iter().zip(&decisions).zip(&policies) {
+            let gate = &check.gate;
+            decision.settled(
+                gate.settings,
+                rules,
+                &self.repo,
+                hub.clock().now(),
+                &(gate.hold_labels)(),
+            )?;
+            ensure!(!(gate.news)(), "news of the train during the last checks");
+        }
+        allowed()?;
+        self.push(remote, &record, &next).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_conflict_on_a_saved_job_blocks_retirement() {
+        let job = TrainJob {
+            build: "20261218-010000-000003".into(),
+            platform: "linux-x86_64".into(),
+            until: Time::UNIX_EPOCH,
+        };
+        let mut raw = json!({"train_jobs":{"id":job},"train_sent":{"train_jobs":{"id":job}}});
+        raw["train_sent"]["train_jobs"]["id"]["platform"] = json!("macos-arm64");
+        let err = repair_ownership(&raw).unwrap_err();
+        assert!(err.to_string().contains("conflicting train job"), "{err:#}");
+    }
+
+    #[test]
+    fn shared_bounds_keep_the_earliest_place_and_one_stream_creation() -> Result<()> {
+        let member = |after| attempt::Evidence {
+            issues: vec![],
+            facts: "facts".into(),
+            settings: "same".into(),
+            hub: vec![attempt::Bound {
+                stream: "EVT".into(),
+                subject: "evt.roles.receipt".into(),
+                created: Time::UNIX_EPOCH,
+                after,
+            }],
+        };
+        let merged = combined(vec![member(9), member(4), member(7)])?;
+        assert_eq!(merged.hub, member(4).hub);
+        let mut changed = member(7);
+        changed.settings = "other".into();
+        assert!(combined(vec![member(4), changed]).is_err());
+        let mut remade = member(1);
+        remade.hub[0].subject = "evt.builder.built".into();
+        remade.hub[0].created = Time::from_timestamp(1, 0).unwrap();
+        assert!(combined(vec![member(4), remade]).is_err());
+        Ok(())
+    }
+}

@@ -750,7 +750,7 @@ impl Pool<'_> {
         if current.is_none() || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
-        let active = s.readable(active);
+        let active = self.reviewable(active, w);
         let counts = self.counts(Some(w), &BTreeSet::new());
         let own = self.kept(&w.task, w, None);
         let none = BTreeSet::new();
@@ -916,14 +916,16 @@ impl Pool<'_> {
         let mut admission = None;
         if start {
             admission = self.check_admission(&w.task, &active).err();
-            if let Some(why) = admission.take_if(|why| why.cause.is_none()) {
+            if let Some(why) =
+                admission.take_if(|why| why.cause.is_none() || why.cause == Some(Cause::Pause))
+            {
                 return Err(why);
             }
         }
         if start || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
-        let active = s.readable(active);
+        let active = self.reviewable(active, w);
         let choice = self.choose(w, class, request, host, &active, filter);
         let Some(full) = admission else {
             return choice;
@@ -1056,6 +1058,43 @@ impl Pool<'_> {
         }
         let refused = refused.into_iter().chain(Self::in_choice(passed, true));
         Err(cause::any(refused).expect("all candidates refused"))
+    }
+
+    /// A task blocked on reviewer independence cannot reserve future reviews
+    /// or release its bindings in another task's landing plan.
+    fn reviewable(&self, active: BTreeSet<Task>, worker: &Worker) -> BTreeSet<Task> {
+        let mut active = self.snapshot.readable(active);
+        active.retain(|task| {
+            if *task == worker.task {
+                return true;
+            }
+            let Some(class) = self.snapshot.tasks.get(task).and_then(|work| work.class) else {
+                return true;
+            };
+            let Ok(reviews) = self.reviews(task, class, worker, None) else {
+                return true;
+            };
+            if reviews.conflict.is_some() {
+                return false;
+            }
+            !reviews.stages.iter().any(|stage| {
+                let mut offers = self.rules.offers(stage, class).filter(|offer| {
+                    offer
+                        .accounts
+                        .iter()
+                        .any(|a| self.rules.accounts.contains_key(a))
+                });
+                offers.next().is_some_and(|first| {
+                    std::iter::once(first).chain(offers).all(|offer| {
+                        matches!(
+                            self.barred(stage, class, &reviews.writers, &offer.model),
+                            Ok(Some(_))
+                        )
+                    })
+                })
+            })
+        });
+        active
     }
 
     // Account for the proposed worker and keep every other binding fixed.

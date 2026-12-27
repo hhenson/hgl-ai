@@ -239,9 +239,14 @@ check does not ask the forge whether a merged head is that pull request's: the b
 review does.
 
 Each rule has an `ok` example in its contract that it passes or refuses, as a whole
-fixture. `ci/v3-gate.sh` runs the four commands, and `tests/gate.rs` proves from the
+fixture. `ci/v3-gate.sh` runs the four commands, and `integration/gate.rs` proves from the
 gate (hgl-ai#2438) that each compatibility rule and the literals rule rejects its case
 and that a clean control passes.
+
+In gate and Ready builds, the checks unit's compile step runs the same four commands
+with its freshly built binary over the whole checkout before packing it. A candidate
+rule can therefore fail its own gate on a file already in another unit. The change
+and contract comparisons use the prepared base the builder supplies for the proof.
 
 Copied, not linked, from v2 at `96f595fd1f04a002f9e6fa3b825232375ef8ba10` (the same
 files at `98ba2a9c4`, the newest commit that touches them), as the "Source in v2" table

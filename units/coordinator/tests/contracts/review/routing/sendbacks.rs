@@ -732,7 +732,7 @@ async fn a_refused_takeover_is_tried_again_or_told() {
 #[tokio::test]
 async fn a_failed_pin_waits_for_room_then_starts_once() {
     for (limit, why) in [
-        ("tasks", "tasks in hand: 0 of 0"),
+        ("tasks", "dispatch paused"),
         ("account", "claude-a"),
         ("reviews", "independent"),
     ] {
@@ -904,6 +904,9 @@ mod order;
 
 #[path = "disputes.rs"]
 mod disputes;
+
+#[path = "objection.rs"]
+mod objection;
 
 #[path = "unmergeable.rs"]
 mod unmergeable;

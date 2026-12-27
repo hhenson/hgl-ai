@@ -692,6 +692,7 @@ pub async fn turn(
             } else {
                 let busy = why == "in-use";
                 result["outcome"] = json!(if busy { "busy" } else { "prep-failed" });
+                let why = if busy { format!("{e:#}") } else { why };
                 result["why"] = json!(single_line(&why, 512));
             }
         }
@@ -708,7 +709,7 @@ pub async fn turn(
     // bridge has a turn try this again: tree does not remove the place until it is done.
     let ended = match runs.settle().await {
         Ok(_idle) => tree.end(env, j, build.is_some(), control).await,
-        Err(_) => Err(anyhow::anyhow!("a process of this turn is still running")),
+        Err(e) => Err(e.context("this turn's run may go on")),
     };
     let paid = tree.paid.take();
     let committed = paid.as_ref().is_some_and(|p| p.committed);

@@ -10,7 +10,7 @@ The builder keeps the remote helper, fetch and cache layout. There is no hub cli
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
     [--readable DIR]... [--sockets DIR] [--terminal]
-    [--dry-run [--json]] -- CMD...
+    [--slice-record PATH] [--dry-run [--json]] -- CMD...
 hgl-ai cap health [--json] [--host-file PATH] [--profile NAME]
 ```
 
@@ -53,6 +53,22 @@ On Linux a cap may wait until the host has room for it. Where the host refuses i
 with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSION.md).
 A 125 without a result is v2's alone; a reader of v1 takes it as a failure. Cap provides
 v1 beside v2 until its last reader, installed or kept, has gone (hgl-ai#5003).
+
+`--slice-record PATH` (Linux, hgl-ai#6111) tells the caller the control group of the run
+before the command starts. Cap makes the slice, writes `PATH` and only then starts the
+command in it: `{"slice":NAME,"cgroup":PATH,"boot_id":ID}`, the cgroup as below
+`/sys/fs/cgroup`. The file is written whole or not at all, and replaces what `PATH` names,
+also a link. A link in the directories before it is refused, so a caller resolves its path
+first. With the flag the command runs in that slice or not at all. If the slice
+cannot be made, its cgroup cannot be read, the record cannot be written or the scope fails
+first, cap ends with status 1 and an error line that says which and ends with
+`; the command did not run`. The flag does not go with `--dry-run`, and macOS refuses it.
+
+`slice_record::SliceRecord` of the library reads the file. `state` gives `Empty` (no such
+cgroup, no process in it, or another boot), `Populated` or `Unknown` with the reason. `end`
+kills all that is in the group and waits for it to be empty, up to a given time. While cap
+itself runs, `Empty` can also mean that the command is still to start. Once cap has ended
+or was killed it is final: a scope that is not there by then does not come.
 
 With no profile, no directory and no `--terminal` the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,

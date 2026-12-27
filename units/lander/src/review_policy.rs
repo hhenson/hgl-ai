@@ -35,8 +35,35 @@ pub enum MainNeed {
 
 impl MainNeed {
     pub fn as_str(self) -> &'static str {
+        TrainMain::from(self).as_str()
+    }
+}
+
+/// Only the optional train selector admits an exact receipt on published main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrainMain {
+    Any,
+    Stacked,
+    Disjoint,
+    Current,
+}
+
+impl From<MainNeed> for TrainMain {
+    fn from(need: MainNeed) -> Self {
+        match need {
+            MainNeed::Any => Self::Any,
+            MainNeed::Disjoint => Self::Disjoint,
+            MainNeed::Current => Self::Current,
+        }
+    }
+}
+
+impl TrainMain {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Any => "any",
+            Self::Stacked => "stacked",
             Self::Disjoint => "disjoint",
             Self::Current => "current",
         }
@@ -182,6 +209,9 @@ pub struct Stage {
     /// The proofs that count.
     pub proof: Vec<Proof>,
     pub main: MainNeed,
+    /// Used only above a preceding member of the same train (#6020).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_main: Option<TrainMain>,
     /// The carry kinds that count besides `exact`.
     #[serde(default)]
     pub carry: Vec<Carry>,
@@ -236,6 +266,8 @@ pub struct Rule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    #[serde(skip)]
+    above_predecessor: bool,
     #[serde(default)]
     pub reviewers: BTreeMap<String, Reviewer>,
     #[serde(default)]
@@ -277,6 +309,15 @@ fn check_globs(at: &str, key: &str, globs: &[String]) -> Result<(), String> {
 }
 
 impl Policy {
+    pub(crate) fn main_for(&self, stage: &Stage) -> TrainMain {
+        if self.above_predecessor
+            && let Some(need) = stage.train_main
+        {
+            return need;
+        }
+        stage.main.into()
+    }
+
     /// Parse `text` and validate it: refuses TOML that does not parse, an unknown key, a
     /// reference to an unknown reviewer group or a stage that is not earlier in its path,
     /// a rule with no path and a path with no stage. So no document says "no review".
@@ -487,8 +528,10 @@ fn check_shape(top: &Value, limits: &Limits) -> Result<(), String> {
                         selectors(r)?;
                     }
                 }
-                if stage.get("main").is_some_and(|v| !v.is_string()) {
-                    return Err("main must be a string".into());
+                for key in ["main", "train_main"] {
+                    if stage.get(key).is_some_and(|v| !v.is_string()) {
+                        return Err(format!("{key} must be a string"));
+                    }
                 }
                 for key in ["proof", "carry"] {
                     if let Some(list) = stage.get(key)
@@ -600,6 +643,8 @@ mod tests {
             ("".into(), "text must be"),
             ("rule = [".into(), "review policy:"),
             (stage("colour = \"red\""), "unknown field"),
+            (stage("train_main = \"unknown\""), "unknown variant"),
+            (stage("").replace("main = \"any\"", "main = \"stacked\""), "unknown variant"),
             (stage("writer_family_counts = \"yes\""), "expected a boolean"),
             (format!("bogus = 1\n{}", stage("")), "unknown field"),
             (
@@ -875,6 +920,15 @@ impl PolicyDoc {
     /// Who reads a contract change, by these rules.
     pub(crate) fn designer(&self) -> Option<&str> {
         self.designer.as_deref()
+    }
+
+    /// Select once for this judgement, including findings and writer checks.
+    /// The retained document itself is never changed.
+    pub(crate) fn above_predecessor(mut self) -> Self {
+        if let Ok(policy) = &mut self.rows {
+            policy.above_predecessor = true;
+        }
+        self
     }
 
     // A repository freeze prohibits landing. Dispatch holds cover the

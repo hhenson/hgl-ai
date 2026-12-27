@@ -11,6 +11,17 @@ build() {
         { cat "$work/built"; exit 1; }
 }
 build build --release --bins
+# The builder supplies the prepared base for gate and Ready builds.
+if [ -n "${HGL_AI_CHECKS_PROOF_BASE:-}" ]; then
+    checks=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "hgl-ai-checks")
+        | .executable // empty' "$work/built")
+    {
+        "$checks" change --base "$HGL_AI_CHECKS_PROOF_BASE"
+        "$checks" contracts --base "$HGL_AI_CHECKS_PROOF_BASE"
+        "$checks" units
+        "$checks" literals
+    } >&2
+fi
 cat "$work/built" > "$work/messages"
 # Without debug data: with it the tests can be larger than the 256 MiB that the builder
 # keeps, and it leaves a larger file out (hgl-ai#3891).

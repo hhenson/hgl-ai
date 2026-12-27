@@ -3,10 +3,10 @@
 //! and does not serve (hgl-ai#3111) another lander moves `main`: the mark is
 //! `followed`. On a served one a person merged by hand (hgl-ai#4328): `owner`.
 use crate::{
-    attempt::{self, Land},
+    attempt,
     git::{GitWorkspace, full_head},
     journal::{GateUnit, landed_id},
-    landing::{MAIN, Remotes},
+    landing::{MAIN, Made, Remotes},
     overrides::SKIP_MERGE,
     plan, queue,
     redact::redact,
@@ -673,7 +673,11 @@ async fn record(
                 ws.commit_exists(merge).await?,
                 Unrecordable(format!("the merge commit of #{pr} is not on main: {merge}"))
             );
-            remotes.made(merge).await?
+            let made = remotes.made(merge).await?;
+            if made.is_empty() && stated_member(hub, repo, pr, head, merge).await? {
+                return Ok(Recorded::new(main, true, Versions::new()));
+            }
+            made
         }
         By::Followed => Vec::new(),
     };
@@ -745,8 +749,13 @@ async fn brought(
     repo: &str,
     (pr, head): (u64, &str),
     merge: &str,
-    lands: &[Land],
+    lands: &[Made],
 ) -> Result<Option<Value>> {
+    // Forge can report the common tip for another member of the same
+    // train. That PR's event always uses its own merge ID.
+    if lands.iter().any(|land| land.train.contains(&pr)) {
+        return Ok(None);
+    }
     let mut landing = None;
     for land in lands.iter().filter(|land| land.pr != pr) {
         let id = landed_id(repo, land.pr, merge);
@@ -961,14 +970,87 @@ async fn stated(hub: &dyn Hub, id: &str, merge: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Forge can name the push tip for an earlier member. A replacement
+/// primary can lack the v2 mark even after publication finished.
+async fn stated_member(hub: &dyn Hub, repo: &str, pr: u64, head: &str, tip: &str) -> Result<bool> {
+    let key = crate::journal::train_key(repo, tip)?;
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(false);
+    };
+    let saved = doc.value;
+    ensure!(
+        saved["repo"] == repo && saved["tip"] == tip,
+        "wrong train for {key}"
+    );
+    let members = saved["members"]
+        .as_array()
+        .context("missing train members")?;
+    let Some(member) = members.iter().find(|m| m["pr"] == pr && m["head"] == head) else {
+        return Ok(false);
+    };
+    let merge = member["merge"].as_str().context("missing member merge")?;
+    let id = landed_id(repo, pr, merge);
+    let event = hub.fetch(&id).await?.context("missing train landing")?;
+    ensure!(
+        event.env.sender == "lander"
+            && event.env.kind == LANDED
+            && event
+                .env
+                .about
+                .as_ref()
+                .is_some_and(|a| a.repo.as_deref() == Some(repo)
+                    && a.pr == Some(pr)
+                    && a.head.as_deref() == Some(head))
+            && event.body["mark"] == "rules"
+            && event.body["merge"]["merge_commit"] == merge
+            && event.body["merge"]["resulting_main"] == tip,
+        Unrecordable(format!("conflicting event {id}"))
+    );
+    Ok(true)
+}
+
 /// Whether this lander pushed the merge while it served the repository, and
 /// has not stated it. The landing is stated from the saved attempt then.
 async fn own_push(hub: &dyn Hub, repo: &str, merge: &str) -> Result<bool> {
     let doc = hub.doc_get(&dispatch_key(repo)?).await?;
     Ok(doc.is_some_and(|doc| {
-        let attempt = &doc.value["attempt"];
-        attempt["staged"]["merge"] == merge
-            && (attempt["state"] == "Dispatched" || attempt["state"] == "Landed")
+        let raw = &doc.value;
+        let names = |record: &Value| {
+            record["staged"]["merge"] == merge
+                || record["train"]["prefix"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|m| m["staged"]["merge"] == merge)
+        };
+        let attempt = &raw["attempt"];
+        if names(attempt) && (attempt["state"] == "Dispatched" || attempt["state"] == "Landed") {
+            return true;
+        }
+        // Until renewal settles the push, Forge may report the common
+        // tip for any member, even one already published by its own ID.
+        let pending = |id: &Value| {
+            id.is_string()
+                && (raw["dropping"]["request"] == *id
+                    || raw["asks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|a| a["under_way"] == true && a["request"] == *id))
+        };
+        for gate in [&raw["train_gate"], &raw["train_sent"]["train_gate"]] {
+            if let Some(members) = gate["members"].as_array()
+                && members.iter().any(|m| pending(&m["request"]))
+                && members.iter().any(|m| m["staged"]["merge"] == merge)
+            {
+                return true;
+            }
+        }
+        raw["drops"].as_array().into_iter().flatten().any(|drop| {
+            pending(&drop["ask"]["request"])
+                && drop["aside"]["outcome"] == "landed"
+                && (drop["aside"]["merge"] == merge || names(&drop["confirmed"]))
+        })
     }))
 }
 

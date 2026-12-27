@@ -1062,6 +1062,29 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
 }
 
 #[tokio::test]
+async fn standalone_gate_proofs_leave_the_live_index_locked_and_unchanged() {
+    let fixture = LinkedFixture::new().await;
+    let src = fixture.root.join("origin");
+    let index = src.join(".git/index");
+    let lock = src.join(".git/index.lock");
+    let original = fs::read(&index).unwrap();
+    let expected = git(&src, &["rev-parse", "HEAD^{tree}"]);
+    fs::write(&lock, "held").unwrap();
+    let exec = &fixture.lane.exec;
+    let path = src.to_str().unwrap();
+    let merged = exec
+        .merge_tree(path, "hgl-ai", &fixture.empty, &fixture.head)
+        .unwrap();
+    let indexed = exec.index_tree(path, "hgl-ai").unwrap();
+    for proof in [merged, indexed] {
+        assert!(proof.ok, "{proof:?}");
+        assert_eq!(proof.stdout.trim(), expected);
+    }
+    assert_eq!(fs::read(index).unwrap(), original);
+    assert_eq!(fs::read(lock).unwrap(), b"held");
+}
+
+#[tokio::test]
 async fn linked_gate_verifies_merge_with_read_only_objects() {
     let fixture = LinkedFixture::new().await;
     let origin = fixture.root.join("origin");
@@ -1400,6 +1423,33 @@ pub(crate) fn real_cap() -> String {
     real_program("cap", "hgl-ai")
 }
 
+/// What the command itself printed into `log`, which a launch ends with cap's own notices.
+/// On a host short of memory those say that cap waited (hgl-ai#6098).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn printed(log: &str) -> &str {
+    let mut text = log;
+    while let Some(rest) = text.strip_suffix('\n') {
+        let last = rest.rfind('\n').map_or(0, |end| end + 1);
+        if !rest[last..].starts_with("hgl-ai cap: ") {
+            break;
+        }
+        text = &text[..last];
+    }
+    text
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_the_notices_after_the_output_are_caps() {
+    let waited = "hgl-ai cap: waiting for memory for 0s: full\nhgl-ai cap: the host has room\n";
+    for own in ["", "done\n", "\n", "no end", "hgl-ai cap: quoted\ndone\n"] {
+        assert_eq!(printed(own), own);
+    }
+    for own in ["", "done\n", "hgl-ai cap: quoted\ndone\n"] {
+        assert_eq!(printed(&format!("{own}{waited}")), own);
+    }
+}
+
 /// The program `bin` of `units/<unit>` of this tree, built apart as the cap is.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn real_program(unit: &str, bin: &str) -> String {
@@ -1680,18 +1730,29 @@ async fn a_unit_whose_scripts_name_the_stamp_is_refused_before_it_runs() {
     let head = "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='compile'\n";
     let one = format!("{head}run='{named}'\n");
     let other = format!("{head}run={{default='true',windows='{named}'}}\n");
-    let file = format!("{head}run='sh tools/pack.sh'\n");
+    let file = format!("{head}run='env -i sh tools/pack.sh'\n");
+    let sourced = format!("{head}run='cd tools && ./pack.sh'\n");
     for (recipe, by) in [
         (&one, "the script of step compile"),
         (&other, "the script of step compile"),
         (&file, "units/demo/tools/pack.sh"),
+        (&sourced, "units/demo/tools/include/settings"),
     ] {
         for purpose in ["artifact", "ready"] {
             let mut fixture = LinkedFixture::with_recipe(recipe).await;
             let origin = fixture.root.join("origin");
+            let tools = origin.join("units/demo/tools");
             if recipe == &file {
-                fs::create_dir_all(origin.join("units/demo/tools")).unwrap();
-                fs::write(origin.join("units/demo/tools/pack.sh"), named).unwrap();
+                fs::create_dir_all(&tools).unwrap();
+                fs::write(tools.join("pack.sh"), named).unwrap();
+            }
+            if recipe == &sourced {
+                fs::create_dir_all(tools.join("include")).unwrap();
+                executable(&tools.join("pack.sh"), "#!/bin/sh\n. './include/setup'\n");
+                fs::write(tools.join("include/setup"), "cd include; . ./settings\n").unwrap();
+                fs::write(tools.join("include/settings"), named).unwrap();
+            }
+            if recipe == &file || recipe == &sourced {
                 git(&origin, &["add", "."]);
                 git(&origin, &["commit", "-m", "script"]);
             }
@@ -1715,6 +1776,53 @@ async fn a_unit_whose_scripts_name_the_stamp_is_refused_before_it_runs() {
             let says = format!("{by} names HGL_AI_BUILD_COMMIT");
             assert!(why.contains(&says), "{purpose}: {why}");
         }
+    }
+}
+
+/// hgl-ai#6087: a repository Ready ignores a standalone macOS build script.
+#[tokio::test]
+async fn a_repository_ready_allows_the_standalone_macos_stamp() {
+    let fixture = LinkedFixture::new().await;
+    let origin = fixture.root.join("origin");
+    let recipe = "repo='hgl-ai'\nunit='repository'\n";
+    fs::write(
+        origin.join("recipe.toml"),
+        format!(
+            "{recipe}[[step]]\nname='lint'\nrun='''\ncat ./notes.txt >/dev/null # see golive/account.sh\nsh tools/check.sh\n'''\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        origin.join("tests.toml"),
+        format!("{recipe}[[step]]\nname='tests'\nrun='true'\n"),
+    )
+    .unwrap();
+    fs::create_dir(origin.join("tools")).unwrap();
+    fs::write(origin.join("tools/check.sh"), "true\n").unwrap();
+    fs::create_dir(origin.join("golive")).unwrap();
+    fs::write(origin.join("notes.txt"), "HGL_AI_BUILD_COMMIT=0\n").unwrap();
+    let account = include_str!("../../../../golive/account.sh");
+    assert!(account.contains("HGL_AI_BUILD_COMMIT="));
+    fs::write(origin.join("golive/account.sh"), account).unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "repository recipe"]);
+    git(&origin, &["switch", "-c", "topic"]);
+    fs::write(origin.join("tools/check.sh"), "true # changed\n").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "change repository script"]);
+    let head = git(&origin, &["rev-parse", "HEAD"]);
+    git(
+        &fixture.common,
+        &["-c", "fetch.unpackLimit=100", "fetch", "origin"],
+    );
+    let src = fixture.linked("work", ".tasks/hgl-ai#12", &head);
+    fixture.play("make", "host-a=hgl-ai=12", &src);
+    let id = "20261218-163500-4c2a43";
+    let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":head,"unit":"repository",
+        "purpose":"ready","asked":{"request":{"body":{"id":id,"issue":12,
+        "repo":"hgl-ai","head":head,"unit":"repository","purpose":"ready"}}}});
+    if let Err(error) = fixture.lane.prepare(&record, &[], &Default::default()) {
+        panic!("{error:#}");
     }
 }
 
@@ -2093,7 +2201,7 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
     let (with, text) = ran(Some(&*cargo));
     assert_eq!(with.exit, Some(0), "{with:?}\n{text}");
     assert!(
-        text.contains("library") && text.ends_with("done\n"),
+        text.contains("library") && printed(&text).ends_with("done\n"),
         "{text}"
     );
     assert!(!toolchain.join("lib/new").exists());
@@ -2205,7 +2313,7 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
         };
         let ran = local.fetch_child(&fetch, &cmd, &log, &cancel);
         assert_eq!(ran.error, None, "{path:?}");
-        (ran.exit == Some(0)).then(|| fs::read_to_string(&log).unwrap())
+        (ran.exit == Some(0)).then(|| printed(&fs::read_to_string(&log).unwrap()).to_owned())
     };
     assert_eq!(read(&checkout.join("near/Cargo.toml")), Some(library));
     assert_eq!(read(&root.join("tree/beside")), None);

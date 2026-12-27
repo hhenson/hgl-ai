@@ -74,23 +74,29 @@ async fn asks_once(p: &Player, ctx: &Ctx, events: [&Message; 2], account: &str) 
 }
 
 /// The other task ends, and its reviewer with it.
-fn ended(p: &Player) -> Message {
+fn ended(p: &Player, later_main: Option<&str>) -> Message {
     let mut m = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 0);
     let about = m.env.about.as_mut().unwrap();
     about.repo = Some("demo".into());
     about.issue = Some(77);
+    if let Some(main) = later_main {
+        m.body["merge"]["resulting_main"] = json!(main);
+    }
     placed(p, "landed-77", m)
 }
 
 #[tokio::test]
 async fn a_review_with_a_full_account_is_asked_for_when_the_worker_there_ends() {
-    let (mut p, unit, ctx, m) = asking(true, |_| ()).await;
-    let answering = p.answer_requests(&unit).await;
-    waits(&p, &ctx, &m, "room").await;
-    let end = ended(&p);
-    asks_once(&p, &ctx, [&m, &end], "codex-b").await;
-    assert!(answering.findings().is_empty());
-    keeps_contracts(&mut p, &unit);
+    // A late rules landing can name a newer main without another event to come.
+    for main in [None, Some(NEXT)] {
+        let (mut p, unit, ctx, m) = asking(true, |_| ()).await;
+        let answering = p.answer_requests(&unit).await;
+        waits(&p, &ctx, &m, "room").await;
+        let end = ended(&p, main);
+        asks_once(&p, &ctx, [&m, &end], "codex-b").await;
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
 }
 
 #[tokio::test]
@@ -359,7 +365,7 @@ async fn a_restart_at_any_write_loses_no_wait_and_asks_once() {
             stopped(&p, &ctx, &m, point, after).await;
         }
         waits(&p, &ctx, &m, "room").await;
-        let end = ended(&p);
+        let end = ended(&p, None);
         if at_end {
             stopped(&p, &ctx, &end, point, after).await;
         }

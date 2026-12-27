@@ -296,20 +296,35 @@ impl Worker {
     }
 
     pub(super) async fn free_owned(&self, h: &dyn Hub, id: &str) -> Result<bool> {
+        Ok(self.release_owned(h, id).await? == Outcome::Freed)
+    }
+
+    pub(super) async fn release_owned(&self, h: &dyn Hub, id: &str) -> Result<Outcome> {
+        self.release_if(h, id, || true).await
+    }
+
+    async fn release_if(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        needed: impl Fn() -> bool,
+    ) -> Result<Outcome> {
         self.cleanup_attempt(h, async {
             let lane = self.lane.clone();
             let user = id.to_owned();
-            let Some(writing) = self.slots.releasing(id).await else {
-                return Ok(false);
+            let Some(writing) = self.slots.releasing_if(id, needed).await else {
+                return Ok(Outcome::Kept);
             };
             let live = self.live.clone();
             let freed = self
                 .blocking(writing, move || {
                     let _held = live.recovery(&user)?;
-                    lane.free_owned(&user)
+                    lane.release_owned(&user)
                 })
                 .await??;
-            Ok(self.returned(id, freed))
+            self.returned(id, freed);
+            self.retire_lender(h, id).await;
+            Ok(freed)
         })
         .await
     }
@@ -319,18 +334,22 @@ impl Worker {
     pub(super) async fn free_kept(&self, h: &dyn Hub, only: Option<&Place>) {
         let mut builds = self.kept.0.lock().unwrap().clone();
         builds.retain(|_, place| only.is_none_or(|only| only == place));
-        for id in builds.into_keys() {
+        // After restart an ended owner can sort before its ended readers.
+        // Revisit it once if this pass released another build of its place.
+        let mut lent = Vec::new();
+        let mut freed = BTreeSet::new();
+        for (id, place) in builds {
             match self.free_kept_build(h, &id).await {
-                Ok(true) => {
-                    self.kept.0.lock().unwrap().remove(&id);
-                    // A job that still states the result lets the build go itself.
-                    let active = self.active.lock().unwrap();
-                    if !active.contains_key(&id) && !self.slots.writing(&id) {
-                        self.live.release(&id);
-                    }
+                Outcome::Lent => lent.push((id, place)),
+                Outcome::Freed => {
+                    freed.insert(place);
                 }
-                Ok(false) => {}
-                Err(error) => tracing::warn!(%id, %error, "cannot free a kept checkout"),
+                Outcome::Kept => {}
+            }
+        }
+        for (id, place) in lent {
+            if freed.contains(&place) && self.kept.has(&id) {
+                self.free_kept_build(h, &id).await;
             }
         }
         let all = only.is_none();
@@ -381,20 +400,88 @@ impl Worker {
         }
     }
 
-    async fn free_kept_build(&self, h: &dyn Hub, id: &str) -> Result<bool> {
-        if !self.free_owned(h, id).await? {
-            return Ok(false);
+    async fn free_kept_build(&self, h: &dyn Hub, id: &str) -> Outcome {
+        let release = async {
+            let outcome = self.release_if(h, id, || self.kept.has(id)).await?;
+            if outcome == Outcome::Freed {
+                self.clear_claim(h, id).await?;
+                self.retire(id);
+            }
+            anyhow::Ok(outcome)
+        };
+        release.await.unwrap_or_else(|error| {
+            tracing::warn!(%id, %error, "cannot free a kept checkout");
+            Outcome::Kept
+        })
+    }
+
+    /// The last reader may already have returned the tree while the owner
+    /// was still publishing its result. Only change an ended record.
+    pub(super) async fn keep(&self, h: &dyn Hub, r: &Value) {
+        self.kept.add(r);
+        if r["taking_tree"] == true
+            && let Some(id) = r["id"].as_str()
+        {
+            self.retire_lender(h, id).await;
         }
+    }
+
+    pub(super) async fn retire_lender(&self, h: &dyn Hub, id: &str) {
+        let Some(owner) = self.lane.returned_owner(id) else {
+            return;
+        };
+        if self.kept.has(&owner) {
+            if let Err(error) = self.clear_claim(h, &owner).await {
+                tracing::warn!(%owner, %error, "cannot clear a returned gate checkout yet");
+                return;
+            }
+        } else if self.active.lock().unwrap().contains_key(&owner) {
+            // A pending owner still has to save its result. Its keep or
+            // Active guard completes retirement, including on a fence.
+            return;
+        }
+        // A sweep can lose its waiter even while the owner is publishing.
+        // Keep the last reader in the drain through that recovery writer.
+        while !self.retire(&owner) {
+            if self.active.lock().unwrap().contains_key(&owner) && self.slots.build_writing(&owner)
+            {
+                // Only a stopped job retries its own writer in release_after_stop.
+                return;
+            }
+            self.slots.writer_done(&owner).await;
+        }
+        // The owner's waiter may have been cancelled before it saw Lent.
+        self.returned(&owner, Outcome::Freed);
+    }
+
+    /// Return false while a writer still needs the build's live file.
+    fn retire(&self, id: &str) -> bool {
+        let active = self.active.lock().unwrap();
+        self.slots.without_writer(id, || {
+            self.kept.0.lock().unwrap().remove(id);
+            // A job that still states the result lets the build go itself.
+            if !active.contains_key(id) {
+                self.live.release(id);
+                self.lane.retired(id);
+            }
+        })
+    }
+
+    async fn clear_claim(&self, h: &dyn Hub, id: &str) -> Result<()> {
         loop {
             let mut d = get(h, id).await?;
+            ensure!(
+                !pending(&d.value),
+                "cannot clear an active build's checkout"
+            );
             if d.value
                 .as_object_mut()
                 .is_none_or(|r| r.remove("taking_tree").is_none())
             {
-                return Ok(true);
+                return Ok(());
             }
             match h.doc_update(&d.name, d.value, d.revision).await {
-                Ok(_) => return Ok(true),
+                Ok(_) => return Ok(()),
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }

@@ -1,0 +1,897 @@
+//! Form, gate and dispatch a train for a repository-only gate (#6010).
+use super::*;
+use crate::journal::{Admission, MemberCheck, TrainGate, TrainWork};
+
+pub(super) mod capacity;
+mod isolate;
+
+enum Progress {
+    Waiting,
+    Narrow(Probe),
+    Passed(Box<TrainWork>),
+}
+use crate::landing::lander_identity;
+
+#[derive(Default)]
+struct Probe {
+    failures: Vec<plan::TrainFailure>,
+    unavailable: Vec<(String, Unmet)>,
+    passes: Vec<crate::builds::DispatchPass>,
+}
+
+#[derive(Default)]
+pub(super) struct Train {
+    live: bool,
+    members: Vec<Staged>,
+    paths: Vec<BTreeSet<String>>,
+    gate: bool,
+    dispatch: bool,
+    active: usize,
+    pub(super) passed: bool,
+    pub(super) again: bool,
+    draining: Option<String>,
+    isolating: Option<String>,
+}
+
+impl Train {
+    pub(super) fn live() -> Self {
+        Self {
+            live: true,
+            gate: true,
+            dispatch: true,
+            ..Self::default()
+        }
+    }
+
+    fn admit(&mut self, ask: &LandAsk, visit: String, judged: &mut Judged) -> Result<Admission> {
+        let staged = judged.staged.take().context("missing train merge")?;
+        let paths = judged.change.take().context("missing member paths")?.paths;
+        let overlaps = self
+            .members
+            .iter()
+            .zip(&self.paths)
+            .filter(|(_, other)| !other.is_disjoint(&paths))
+            .map(|(m, _)| m.pr)
+            .collect();
+        self.paths.push(paths);
+        self.members.push(staged.clone());
+        Ok(Admission {
+            request: ask.request.clone(),
+            visit,
+            after: judged.after,
+            staged,
+            overlaps,
+        })
+    }
+
+    /// Judge against the previous merge. Every fetch and ref check must
+    /// still see the same published main.
+    pub(super) async fn stage(
+        &self,
+        ws: &GitWorkspace,
+        main: &str,
+        ask: &LandAsk,
+    ) -> Result<Staged> {
+        if let Some(first) = self.members.first() {
+            ensure!(first.main == main, "main moved during train formation");
+        }
+        let pr = ask.pr;
+        let head = &ask.head;
+        let parent = self.members.last().map_or(main, |m| &m.merge);
+        if ws.is_ancestor(head, parent).await? {
+            if parent == main || ws.is_ancestor(head, main).await? {
+                return Err(gone("BLOCKED", "already on main"));
+            }
+            return Err(on(6, "head already included in the train"));
+        }
+        let Some(tree) = ws.batch_tree(parent, head).await? else {
+            // Only a conflict needs to replay the prefixes. A conflict on
+            // main itself must never be charged to the first member.
+            if !self.members.is_empty() && ws.batch_tree(main, head).await?.is_some() {
+                for member in &self.members {
+                    if ws.batch_tree(&member.merge, head).await?.is_none() {
+                        return Err(on(6, format!("conflicts with #{} in the train", member.pr)));
+                    }
+                }
+            }
+            return Err(gone("CONFLICT", "the head conflicts with main"));
+        };
+        // Rebuilding the same prefix after a restart gives the same commit.
+        let message = format!("Batch: merge #{pr} at {head}\n");
+        let merge = ws
+            .commit_tree(
+                &tree,
+                &[parent, head],
+                &message,
+                &lander_identity(),
+                Time::UNIX_EPOCH,
+            )
+            .await?;
+        Ok(Staged {
+            pr,
+            main: parent.to_owned(),
+            head: head.clone(),
+            tree,
+            merge,
+        })
+    }
+
+    fn describe(&self, pr: u64, judged: &mut Judged) {
+        let standing = &mut judged.standing;
+        let Some(index) = self.members.iter().position(|m| m.pr == pr) else {
+            let reason = match &judged.staged {
+                Some(m) => format!("waiting to join the train on {}", m.main),
+                None => "waiting to join the train".to_owned(),
+            };
+            standing.take::<()>(9, Err(on(9, reason)));
+            return;
+        };
+        let member = &self.members[index];
+        let (name, start, end) = if self.active == 0 {
+            ("train", 0, self.members.len())
+        } else if index < self.active {
+            ("train", 0, self.active)
+        } else {
+            ("next train", self.active, self.members.len())
+        };
+        let tip = &self.members[end - 1].merge;
+        if let Some(old) = &self.draining {
+            standing.replace(
+                5,
+                on(
+                    5,
+                    format!("waiting for the earlier gate on {old} to finish"),
+                ),
+            );
+        } else if let Some(why) = &self.isolating {
+            standing.replace(5, on(5, why));
+        } else if self.active > 0 {
+            let why = if index >= self.active {
+                "waiting for the preceding train to land"
+            } else if self.passed {
+                "train gate passed, landing disabled in preview"
+            } else {
+                "waiting for the train gate"
+            };
+            standing.replace(5, on(5, why));
+        }
+        let line = format!(
+            "{name} member {} of {} on {}, tip {tip}",
+            index + 1 - start,
+            end - start,
+            member.main
+        );
+        standing.take(9, Ok(()));
+        standing.says(9, &line);
+    }
+}
+
+impl Lander {
+    pub(super) async fn hold_train(
+        &self,
+        lane: &mut Lane,
+        asks: &[(LandAsk, (usize, usize))],
+        why: &str,
+    ) -> Result<()> {
+        for (ask, place) in asks {
+            let mut judged = Judged::default();
+            judged.standing.word = lane.words.get(&ask.request).cloned();
+            judged.standing.gone = true;
+            judged.standing.replace(5, on(5, why));
+            judged.standing.replace(9, on(9, "waiting to form a train"));
+            let body = judged.status(ask, *place)?;
+            if lane.told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+        }
+        Ok(())
+    }
+
+    /// Settle saved pushes before this point. Do not start a retry, a probe
+    /// or another push while the operator takes the repository out of service.
+    pub(super) async fn drain_train(&self, j: &mut Journal, repo: &str) -> Result<bool> {
+        let Some(gate) = j.train_gate() else {
+            capacity::release(self.hub.as_ref(), j, repo).await?;
+            return Ok(false);
+        };
+        ensure!(!j.outstanding(), "a train push still needs settlement");
+        if self
+            .cancellations
+            .train_ended(
+                self.hub.as_ref(),
+                repo,
+                gate,
+                j.train_jobs(),
+                j.train_answers(),
+                None,
+            )
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        j.save_train(Vec::new(), None).await?;
+        capacity::release(self.hub.as_ref(), j, repo).await?;
+        Ok(true)
+    }
+
+    /// [Self::drain_train] of a repository that is not served any more.
+    pub(super) async fn drain_followed(
+        &self,
+        slot: &mut Slot,
+        repo: &str,
+        figures: &Figures,
+    ) -> Result<bool> {
+        if !Journal::needs_drain(self.hub.as_ref(), repo).await? {
+            return Ok(false);
+        }
+        if slot.journal.is_none() {
+            let ttl = seconds(figures.lease_seconds);
+            Journal::mend_train(self.hub.clone(), repo, &self.holder, ttl, &self.mended).await?;
+        }
+        let j = self.journal(slot, repo, figures).await?;
+        self.drain_train(j, repo).await
+    }
+
+    /// Run one look in an isolated workspace without dispatch.
+    #[cfg(feature = "integration")]
+    pub async fn preview_train(&self, repo: &str) -> Result<Vec<Staged>> {
+        Ok(self.preview(repo, false, false).await?.members)
+    }
+
+    /// Exercise the real gate against scripted peers. No main update.
+    #[cfg(feature = "integration")]
+    pub async fn preview_train_gate(&self, repo: &str) -> Result<(Vec<Staged>, bool)> {
+        let train = self.preview(repo, true, false).await?;
+        Ok((train.members, train.passed))
+    }
+
+    #[cfg(feature = "integration")]
+    pub async fn exercise_train(&self, repo: &str) -> Result<bool> {
+        Ok(self.preview(repo, true, true).await?.passed)
+    }
+
+    #[cfg(feature = "integration")]
+    async fn preview(&self, repo: &str, gate: bool, dispatch: bool) -> Result<Train> {
+        let mut lane = Lane::new(repo.to_owned());
+        lane.train = Some(Train {
+            gate,
+            dispatch,
+            ..Train::default()
+        });
+        let (again, trouble) = self.round(&mut lane).await?;
+        ensure!(
+            !again && trouble.is_none(),
+            "train needs another look: {trouble:?}"
+        );
+        Ok(lane.train.expect("preview"))
+    }
+
+    pub(super) async fn form_train(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        mut asks: Vec<(LandAsk, (usize, usize))>,
+    ) -> Result<()> {
+        let (lease, order, active, jobs, answers) = {
+            let mut slot = r.slot.lock().await;
+            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+            (
+                journal.lease_token().to_owned(),
+                journal.train().to_vec(),
+                journal.train_gate().cloned(),
+                journal.train_jobs().clone(),
+                journal.train_answers().clone(),
+            )
+        };
+        let mut plans = Vec::new();
+        let mut candidates = Vec::new();
+        let pinned = active
+            .iter()
+            .flat_map(|g| g.members.iter())
+            .map(|m| &m.request)
+            .collect::<BTreeSet<_>>();
+        // Preserve first admission through restarts. Queue order breaks
+        // ties between changes first found ready in this look.
+        let places: BTreeMap<_, _> = active
+            .iter()
+            .flat_map(|g| g.members.iter())
+            .chain(order.iter().filter(|m| !pinned.contains(&m.request)))
+            .map(|m| &m.request)
+            .zip(0..)
+            .collect();
+        asks.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
+        let mut ready = Vec::new();
+        let mut statuses = Vec::new();
+        for (ask, place) in &asks {
+            self.keep_lease(&lane.repo, r, s).await?;
+            self.same_evt().await?;
+            let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
+            // A prefix can invalidate evidence that still holds on published
+            // main. Only a standalone terminal judgement ends an entry.
+            if judged.standing.end().is_some() && !ready.is_empty() {
+                let prefix = lane.train.replace(Train::default());
+                let standalone = self.look(lane, s, ask).await;
+                lane.train = prefix;
+                let (_, fresh, alone) = standalone?;
+                ensure!(alone.main == judged.main, "train base changed");
+                if alone.standing.end().is_some() {
+                    view = fresh;
+                    judged = alone;
+                } else {
+                    let mut alone = alone;
+                    alone
+                        .standing
+                        .replace(9, on(9, "waiting for the preceding train"));
+                    statuses.push((ask, *place, alone));
+                    continue;
+                }
+            }
+            if let Some((end, why)) = judged.standing.end() {
+                ensure!(!lane.unread, "incomplete train history");
+                self.tell(ask, &judged.status(ask, *place)?).await?;
+                if self.fresh_decision(lane, ask, &mut view, &judged).await? {
+                    if lane.train.as_ref().expect("preview").live {
+                        self.check_train_enabled(&lane.repo)?;
+                    }
+                    self.terminal(r, s, ask, &judged, end, &why).await?;
+                }
+                lane.train.as_mut().expect("preview").again = true;
+                return Ok(());
+            }
+            ensure!(!lane.unread, "train waits for the remaining merge events");
+            if judged.stands && judged.standing.only_gate_open() && judged.standing.end().is_none()
+            {
+                let train = lane.train.as_mut().expect("preview");
+                let answered = asked.map_err(anyhow::Error::msg)?;
+                let visit = answered.visit.clone();
+                let in_gate = match &active {
+                    Some(_) => pinned.contains(&ask.request),
+                    None => !train.live || candidates.len() < s.figures.batch as usize,
+                };
+                if train.gate && in_gate {
+                    let remote = lane.remotes.as_ref().context("no Git remotes")?;
+                    match train.plan(&remote.ws, &judged, ask).await {
+                        Ok(next) => {
+                            plans.push(next);
+                            candidates.push(Candidate {
+                                ask,
+                                answered,
+                                view,
+                                scope: judged.scope.clone(),
+                                rows: judged.rows.clone(),
+                            });
+                            ready.push(train.admit(ask, visit, &mut judged)?);
+                        }
+                        Err(e) if e.is::<Unmet>() => judged.standing.replace(5, e),
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    ready.push(train.admit(ask, visit, &mut judged)?);
+                }
+            } else if let Some(member) = &judged.staged
+                && Some(&member.main) != judged.main.as_ref()
+                && let Some(reason) = judged.standing.review_wait()
+            {
+                // Only a real gap on published main should solicit a review.
+                // Line 9 explains why it could not join this prefix.
+                let wait = format!("waiting to join the train on {}: {reason}", member.main);
+                let prefix = lane.train.replace(Train::default());
+                let standalone = self.look(lane, s, ask).await;
+                lane.train = prefix;
+                let (_, _, mut alone) = standalone?;
+                ensure!(
+                    !lane.unread && alone.main == judged.main,
+                    "train base changed"
+                );
+                alone.standing.replace(9, on(9, wait));
+                judged = alone;
+            }
+            judged.standing.word = lane.words.get(&ask.request).cloned();
+            statuses.push((ask, *place, judged));
+        }
+
+        let train = lane.train.as_mut().expect("preview");
+        let mut gate = plans.last().map(|plan| TrainGate {
+            members: ready.iter().take(candidates.len()).cloned().collect(),
+            platforms: plan.platforms.clone(),
+            search: None,
+            restart: None,
+        });
+        // Rejudge the entire group. Any changed visit, parent, plan or
+        // member discards the search once the running work has finished.
+        if let (Some(old), Some(next)) = (&active, &mut gate)
+            && old.members == next.members
+            && old.platforms == next.platforms
+        {
+            next.restart = old.restart.clone();
+            if let Some(search) = &old.search {
+                if search.current(self.hub.as_ref()).await? {
+                    next.search = Some(search.clone());
+                    train.isolating = Some(format!(
+                        "isolating {}: testing the first {} of {} members",
+                        search.failure,
+                        old.width(),
+                        old.members.len()
+                    ));
+                } else {
+                    next.restart();
+                }
+            }
+        }
+        if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
+            if train.live {
+                self.check_train_enabled(&lane.repo)?;
+            }
+            let withdrawn = old.members.iter().any(|m| {
+                !asks.iter().any(|(ask, _)| ask.request == m.request)
+                    || lane.visits.as_ref().is_some_and(|v| {
+                        v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
+                    })
+            });
+            let replacement = gate
+                .as_ref()
+                .map_or(&old.members[0].staged.main, |g| &g.tip().merge);
+            if withdrawn {
+                self.keep_lease(&lane.repo, r, s).await?;
+            }
+            let reason = format!("ended: replaced by {replacement}");
+            let stop = withdrawn.then(|| (reason.as_str(), seconds(s.figures.ask_seconds)));
+            if self
+                .cancellations
+                .train_ended(self.hub.as_ref(), &lane.repo, old, &jobs, &answers, stop)
+                .await?
+                .is_none()
+            {
+                train.draining = Some(old.tip().merge.clone());
+                plans.clear();
+            }
+        }
+        if let Some(gate) = &gate {
+            train.active = gate.members.len();
+        }
+        if let Some(first) = train.members.first() {
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            ensure!(
+                remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(&first.main),
+                "main moved during train formation"
+            );
+        }
+        // A drop, replacement or lease change while judging invalidates
+        // the whole snapshot. Never publish a partial order.
+        let mut slot = r.slot.lock().await;
+        let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+        journal.refresh().await?;
+        let queue = journal.queue().asks();
+        ensure!(
+            journal.lease_token() == lease
+                && queue.len() == asks.len()
+                && asks.iter().all(|(a, (i, _))| queue.get(i - 1) == Some(a))
+                && journal.train() == order
+                && journal.train_gate() == active.as_ref()
+                && journal.train_jobs() == &jobs
+                && journal.train_answers() == &answers,
+            "train queue changed"
+        );
+        if train.live && active.is_none() && gate.is_some() {
+            let current = self.settings.current();
+            ensure!(
+                current.train_repositories.contains(&lane.repo)
+                    && current.figures.batch == s.figures.batch,
+                "train admission changed"
+            );
+            if !capacity::admit(
+                self.hub.as_ref(),
+                journal,
+                &lane.repo,
+                current.figures.trains,
+            )
+            .await?
+            {
+                train.isolating = Some("waiting for a place under figures.trains".into());
+                gate = None;
+            }
+        }
+        if train.live {
+            self.check_train_enabled(&lane.repo)?;
+        }
+        train.again = active.is_some() && gate.is_none() && train.draining.is_none();
+        let saved = if train.draining.is_some() {
+            active
+        } else {
+            gate.clone()
+        };
+        journal.save_train(ready, saved).await?;
+        let answers = journal.train_answers().clone();
+        let jobs = journal.train_jobs().clone();
+        drop(slot);
+        if let Some(gate) = gate.filter(|_| !plans.is_empty()) {
+            let remote = lane.remotes.as_ref().context("no Git remotes")?;
+            let index = gate.width() - 1;
+            let view = &candidates[index].view;
+            let plan = plans.swap_remove(index);
+            ensure!(
+                plan.platforms == gate.platforms,
+                "different probe platforms"
+            );
+            match self
+                .train_gate(s, r, remote, &gate, plan, view, &answers, train.live)
+                .await?
+            {
+                Progress::Waiting => {}
+                // Replacement can make the proof complete while a
+                // superseded automatic test is still running.
+                Progress::Passed(_)
+                    if self
+                        .cancellations
+                        .train_ended(self.hub.as_ref(), &lane.repo, &gate, &jobs, &answers, None)
+                        .await?
+                        .is_none() =>
+                {
+                    train.draining = Some(gate.tip().merge.clone());
+                }
+                Progress::Passed(work) => {
+                    train.passed = true;
+                    if train.dispatch {
+                        if train.live {
+                            self.check_train_enabled(&lane.repo)?;
+                        }
+                        let mark = lane.mark.take().context("no train mark")?;
+                        return Box::pin(self.land_train(
+                            s,
+                            r,
+                            remote,
+                            mark,
+                            *work,
+                            &candidates,
+                            train.live,
+                        ))
+                        .await;
+                    }
+                }
+                Progress::Narrow(failed) => {
+                    if self
+                        .isolate(s, r, remote, &gate, train, &candidates, failed)
+                        .await?
+                    {
+                        train.again = true;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        for (ask, place, mut judged) in statuses {
+            train.describe(ask.pr, &mut judged);
+            let body = judged.status(ask, place)?;
+            if lane.told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A single repository target. The PR routes the job but the head of the
+/// gate is the proposed tip and every comparison starts on published main.
+struct Tip {
+    ask: LandAsk,
+    staged: Staged,
+    change: Change,
+    recipe: u64,
+    platforms: Vec<String>,
+}
+
+impl Train {
+    async fn plan(&self, ws: &GitWorkspace, judged: &Judged, ask: &LandAsk) -> Result<Tip> {
+        let [target] = judged.targets.as_slice() else {
+            return Err(on(5, "train gates need multi-unit support"));
+        };
+        if !plan::whole(&judged.rows) || target.unit != plan::REPOSITORY {
+            return Err(on(5, "train gates need multi-unit support"));
+        }
+        let paths = &judged
+            .change
+            .as_ref()
+            .context("missing member paths")?
+            .paths;
+        let mut staged = judged.staged.clone().context("missing train merge")?;
+        staged.main = judged.main.clone().context("missing published main")?;
+        staged.head = staged.merge.clone();
+        let compared =
+            crate::evidence::carry::files(ws, &staged.main, &staged.merge, false).await?;
+        let file = plan::tests_file(&ask.repo, &target.unit, &staged);
+        let tests = ws
+            .texts(&[file])
+            .await?
+            .pop()
+            .flatten()
+            .context("missing tests.toml at train tip")?;
+        let change = Change::union(&tests, &self.paths, paths, &compared)?;
+        Ok(Tip {
+            ask: ask.clone(),
+            staged,
+            change,
+            recipe: plan::recipe_rev(tests.as_bytes()),
+            platforms: target.platforms.clone(),
+        })
+    }
+}
+
+impl Lander {
+    fn check_train_enabled(&self, repo: &str) -> Result<()> {
+        let current = self.settings.current();
+        ensure!(
+            current.train_repositories.contains(repo) && current.figures.batch > 0,
+            "train dispatch paused"
+        );
+        let file = landing_file(&current)?;
+        ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+        ensure!(
+            plan::whole(plan::rows(&file, repo)),
+            "shared trains require a repository-only gate"
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn train_gate(
+        &self,
+        s: &Settings,
+        r: &Repo,
+        remote: &Remotes,
+        active: &TrainGate,
+        mut tip: Tip,
+        view: &View,
+        asked: &plan::Asked,
+        live: bool,
+    ) -> Result<Progress> {
+        let originals =
+            complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+        let after = active.after();
+        tip.ask.request = active.request()?;
+        tip.ask.head = tip.staged.merge.clone();
+        let change = tip.change.for_train(plan::ask_tag(&tip.ask, after));
+        let recorded = plan::recorded_for(self.hub.as_ref(), &tip.ask).await?;
+        let gate = plan::Gate {
+            ask: &tip.ask,
+            staged: &tip.staged,
+            unit: plan::REPOSITORY,
+            test_recipe: tip.recipe,
+            change: Some(&change),
+            originals: &originals,
+            after,
+            asked,
+            past: None,
+            recorded: Some(&recorded),
+        };
+        let mut requests = Vec::new();
+        let mut probe = Probe::default();
+        ensure!(!active.platforms.is_empty(), "no train platforms");
+        for platform in &active.platforms {
+            let state = match gate.train_state(self.hub.as_ref(), platform).await {
+                Ok(state) => state,
+                Err(e) => {
+                    match e.downcast::<plan::TrainFailure>() {
+                        Ok(failure) => probe.failures.push(failure),
+                        Err(e) if plan::is_end(&e) => probe
+                            .unavailable
+                            .push((platform.clone(), e.downcast::<Unmet>()?)),
+                        Err(e) => return Err(e),
+                    }
+                    continue;
+                }
+            };
+            match state {
+                Ok(pass) => probe.passes.push(pass),
+                Err(State::Open(draft) | State::Unheard(draft)) => requests.push(*draft),
+                Err(State::Held(_) | State::Building(_) | State::Testing(_)) => {}
+                Err(State::Pass(_)) => anyhow::bail!("missing train pass revisions"),
+            }
+        }
+        if !probe.failures.is_empty() || !probe.unavailable.is_empty() {
+            return Ok(Progress::Narrow(probe));
+        }
+        if requests.is_empty() {
+            if probe.passes.len() != active.platforms.len() {
+                return Ok(Progress::Waiting);
+            }
+            if active.search.is_some() {
+                return Ok(Progress::Narrow(probe));
+            }
+            return Ok(Progress::Passed(Box::new(TrainWork {
+                gate: active.clone(),
+                unit: GateUnit {
+                    unit: plan::REPOSITORY.into(),
+                    platforms: active.platforms.clone(),
+                },
+                passes: probe.passes,
+            })));
+        }
+        let head = &tip.ask.head;
+        let name = crate::landing::ahead_ref(head);
+        match remote.ws.remote_ref(&remote.forge, &name).await? {
+            Some(at) => ensure!(at == *head, "unexpected train ref"),
+            None => {
+                if live {
+                    self.check_train_enabled(&tip.ask.repo)?;
+                }
+                remote.keep_ahead(head).await?
+            }
+        }
+        ensure!(
+            remote.ws.remote_ref(&remote.forge, MAIN).await?.as_ref() == Some(&tip.staged.main),
+            "main moved before train gate"
+        );
+        let mut slot = r.slot.lock().await;
+        ensure!(slot.held_fence().is_some(), "train ref is not fenced");
+        let journal = self.journal(&mut slot, &tip.ask.repo, &s.figures).await?;
+        journal.refresh().await?;
+        if live {
+            self.check_train_enabled(&tip.ask.repo)?;
+        }
+        let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
+        let previous = journal.train_jobs().clone();
+        journal.sending_train(active, &requests, until).await?;
+        if live && let Err(paused) = self.check_train_enabled(&tip.ask.repo) {
+            journal.unsent_train(active, previous).await?;
+            return Err(paused);
+        }
+        drop(slot);
+        let mut replies = plan::Asked::new();
+        let mut error = None;
+        for answer in join_all(
+            requests
+                .into_iter()
+                .map(|request| self.send(s, request, until)),
+        )
+        .await
+        {
+            match answer {
+                Ok((id, told)) => {
+                    replies.insert(id, (tip.ask.request.clone(), told));
+                }
+                Err(e) => error = Some(e),
+            }
+        }
+        if !replies.is_empty() {
+            let mut slot = r.slot.lock().await;
+            let journal = self.journal(&mut slot, &tip.ask.repo, &s.figures).await?;
+            journal.refresh().await?;
+            journal.save_train_answers(active, replies).await?;
+        }
+        if let Some(e) = error {
+            return Err(e);
+        }
+        Ok(Progress::Waiting)
+    }
+}
+
+struct Candidate<'a> {
+    ask: &'a LandAsk,
+    answered: Asked,
+    view: View,
+    scope: Vec<String>,
+    rows: Value,
+}
+
+fn concerns(candidates: &[Candidate<'_>], m: &Message) -> bool {
+    candidates
+        .iter()
+        .any(|c| m.place.seq > c.view.through && c.view.concerns(m))
+}
+
+impl Lander {
+    async fn train_tail(&self, candidates: &[Candidate<'_>], through: u64) -> Result<u64> {
+        let place = self.newest().await?;
+        ensure!(place >= through, "train event history moved back");
+        for seq in through + 1..=place {
+            let event = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
+            ensure!(
+                event.as_ref().is_some_and(|m| !concerns(candidates, m)),
+                "news during train decision"
+            );
+        }
+        Ok(place)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn land_train(
+        &self,
+        s: &Settings,
+        r: &Repo,
+        remote: &Remotes,
+        mark: String,
+        work: TrainWork,
+        candidates: &[Candidate<'_>],
+        live: bool,
+    ) -> Result<()> {
+        let repo = &candidates.first().context("empty train")?.ask.repo;
+        let full = s.full(repo);
+        let empty = Works::new();
+        let holds = || self.settings.current().hold_labels;
+        let news = || {
+            r.heard
+                .lock()
+                .expect("heard")
+                .iter()
+                .flatten()
+                .any(|m| concerns(candidates, m))
+        };
+        let last = candidates
+            .iter()
+            .map(|c| c.view.through)
+            .min()
+            .context("no train history")?;
+        let scopes: Vec<Vec<_>> = candidates
+            .iter()
+            .map(|c| c.scope.iter().map(String::as_str).collect())
+            .collect();
+        let mut checks = Vec::new();
+        for ((c, scope), member) in candidates.iter().zip(&scopes).zip(&work.gate.members) {
+            let gate = Self::decision_gate(
+                s,
+                Ok(&c.answered),
+                &c.view,
+                scope,
+                &full,
+                plan::REPOSITORY,
+                &c.rows,
+                &empty,
+                &holds,
+                &news,
+                &|| Box::pin(async { Ok(()) }),
+            );
+            // Do not block a withdrawal while the forge refreshes risk.
+            let proving = {
+                let mut slot = r.slot.lock().await;
+                ensure!(slot.fenced, "lost train fence");
+                let journal = self.journal(&mut slot, repo, &s.figures).await?;
+                journal.proving(remote, &gate, &member.staged).await?
+            };
+            let proof = proving.wait(&gate).await?;
+            checks.push(MemberCheck {
+                ask: c.ask,
+                gate,
+                proof,
+                through: c.view.through,
+            });
+        }
+        let mut slot = r.slot.lock().await;
+        ensure!(slot.fenced, "lost train fence");
+        let journal = self.journal(&mut slot, repo, &s.figures).await?;
+        let through = Cell::new(last);
+        let tail = async || {
+            let place = self.train_tail(candidates, through.get()).await?;
+            through.set(place);
+            Ok(place)
+        };
+        *r.heard.lock().expect("heard") = Some(Vec::new());
+        let allowed = || {
+            if live {
+                self.check_train_enabled(repo)
+            } else {
+                Ok(())
+            }
+        };
+        let result = journal
+            .dispatch_train(remote, mark, work, &checks, tail, allowed)
+            .await;
+        *r.heard.lock().expect("heard") = None;
+        settle(journal, remote, |j| self.show_count(repo, j)).await?;
+        self.show_count(repo, journal);
+        if candidates.iter().any(|c| {
+            journal
+                .queue()
+                .asks()
+                .iter()
+                .any(|a| a.request == c.ask.request)
+        }) {
+            result?;
+            anyhow::bail!("train did not land");
+        }
+        Ok(())
+    }
+}
