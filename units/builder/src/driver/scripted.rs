@@ -60,10 +60,11 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         url: &str,
         _: &Cancel,
     ) -> Option<crate::exec::CxxStore> {
-        let mut store = crate::exec::CxxStore::new(Path::new(url), repo, 1 << 20);
-        store.seed = store
-            .select(&format!("{} {}", "b".repeat(40), "c".repeat(40)))
-            .unwrap();
+        let root = Path::new(url);
+        let history = std::fs::read_to_string(root.join("history"))
+            .unwrap_or_else(|_| format!("{} {}", "b".repeat(40), "c".repeat(40)));
+        let mut store = crate::exec::CxxStore::new(root, repo, 1 << 20);
+        store.seed = store.select(&history).unwrap();
         Some(store)
     }
     fn stage_ccache(
@@ -469,6 +470,380 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
         .unwrap();
 }
 
+/// hgl-ai#5707: a passing gate on the active recipe publishes a candidate, and
+/// once its tree lands on main's first-parent history a later gate uses it as a
+/// read-only seed; another recipe, a failure and a trimmed cache publish none
+/// and log why.
+#[tokio::test(start_paused = true)]
+async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
+    use std::cell::RefCell;
+    use std::os::unix::fs::MetadataExt as _;
+
+    // Global subscriber at INFO writing into a thread-local buffer: a scoped
+    // subscriber can miss events whose callsite another test thread registered
+    // first with no subscriber.
+    thread_local! {
+        static LOGS: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+    struct ThreadLog;
+    impl std::io::Write for ThreadLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            LOGS.with(|l| {
+                if let Some(out) = l.borrow_mut().as_mut() {
+                    out.extend_from_slice(buf);
+                }
+            });
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    struct LogSink;
+    impl LogSink {
+        fn take(&self) -> String {
+            LOGS.with(|l| {
+                let bytes = std::mem::take(l.borrow_mut().as_mut().unwrap());
+                String::from_utf8(bytes).unwrap()
+            })
+        }
+    }
+    impl Drop for LogSink {
+        fn drop(&mut self) {
+            LOGS.with(|l| *l.borrow_mut() = None);
+        }
+    }
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(|| ThreadLog)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+    LOGS.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    let sink = LogSink;
+
+    let recipe = Recipe::parse(&format!(
+        "{}\n[[step]]\nname = 'post-check'\nrun = 'check'\n",
+        include_str!("../../tests/fixtures/ccache.toml")
+    ))
+    .unwrap();
+    let lane = tempfile::tempdir().unwrap();
+    let tree_c = "c".repeat(40);
+    let tree_d = "d".repeat(40);
+    let older_main = "1".repeat(40);
+    let landed_main = "2".repeat(40);
+    let history_before = format!("{older_main} {tree_d}\n");
+    let history_after = format!("{landed_main} {tree_c}\n{history_before}");
+    std::fs::write(lane.path().join("history"), &history_before).unwrap();
+
+    let clean_stats = "0\n".repeat(30);
+    let trimmed_stats = format!("{}1\n", "0\n".repeat(29));
+
+    let run_gate = |active: bool, fail_step: Option<&str>, trimmed: bool, want_seed: bool| {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active,
+        });
+        let job_root = b.tmp.path().to_path_buf();
+        let cache = job_root.join("ccache");
+        let store_root = lane.path().join("cxx-store");
+        let stats_body = if trimmed {
+            trimmed_stats.clone()
+        } else {
+            clean_stats.clone()
+        };
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name != "post-check" {
+                assert_eq!(step.cxx_seed.is_some(), want_seed, "{}", step.name);
+                if let Some(seed) = &step.cxx_seed {
+                    assert!(seed.starts_with(store_root.canonicalize().unwrap()));
+                    assert!(!seed.starts_with(&job_root));
+                    assert_eq!(std::fs::metadata(seed).unwrap().mode() & 0o222, 0);
+                    let remote = step
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "CCACHE_REMOTE_STORAGE")
+                        .map(|(_, v)| v.as_str())
+                        .expect("remote storage");
+                    let suffix = " @layout=local read-only=true";
+                    assert!(remote.ends_with(suffix), "{remote}");
+                }
+                let shard = cache.join("0");
+                std::fs::create_dir_all(&shard).unwrap();
+                std::fs::write(shard.join("stats"), &stats_body).unwrap();
+                std::fs::write(cache.join("object"), "compiled").unwrap();
+                let scratch = step.scratch.as_deref().unwrap();
+                std::fs::create_dir_all(scratch).unwrap();
+                std::fs::write(
+                    Path::new(scratch).join("ccache.stats"),
+                    "# unit.cpp\ndirect_cache_hit\n",
+                )
+                .unwrap();
+            }
+            if fail_step == Some(step.name.as_str()) {
+                return StepRun {
+                    exit: Some(2),
+                    ..Default::default()
+                };
+            }
+            pass()
+        });
+        let summary = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        (summary, cache.exists())
+    };
+
+    // Another recipe, a failing cache step, a failing non-cache step and a trimmed
+    // cache each leave no candidate and log why.
+    for (active, fail_step, trimmed, want_status, want_cache_kept, want_reason) in [
+        (
+            false,
+            None,
+            false,
+            BuildStatus::Pass,
+            true,
+            "not on the active recipe",
+        ),
+        (
+            true,
+            Some("sdk-sanitize"),
+            false,
+            BuildStatus::Fail,
+            true,
+            "build did not pass",
+        ),
+        (
+            true,
+            Some("post-check"),
+            false,
+            BuildStatus::Fail,
+            true,
+            "build did not pass",
+        ),
+        (
+            true,
+            None,
+            true,
+            BuildStatus::Pass,
+            false,
+            "incomplete C++ cache after cleanup",
+        ),
+    ] {
+        let (summary, cache_kept) = run_gate(active, fail_step, trimmed, false);
+        assert_eq!(summary.status, want_status, "{want_reason}");
+        assert_eq!(cache_kept, want_cache_kept, "{want_reason}");
+        let log = sink.take();
+        assert!(log.contains("WARN"), "{log}");
+        assert!(log.contains("skipping C++ cache candidate"), "{log}");
+        assert!(log.contains(want_reason), "{log}");
+        assert!(
+            crate::exec::CxxStore::new(lane.path(), "demo", 1 << 20)
+                .select(&history_after)
+                .unwrap()
+                .is_none(),
+            "{want_reason}"
+        );
+    }
+
+    // A passing gate on the active recipe publishes a candidate, which stays
+    // unpromoted until its tree appears on main's first-parent history.
+    let (first, cache_kept) = run_gate(true, None, false, false);
+    assert_eq!(first.status, BuildStatus::Pass);
+    assert!(!cache_kept);
+    let log = sink.take();
+    assert!(log.contains("published C++ cache candidate"), "{log}");
+
+    let (unlanded, _) = run_gate(false, None, false, false);
+    assert_eq!(unlanded.status, BuildStatus::Pass);
+    assert_eq!(unlanded.steps[0].cxx_cache.as_ref().unwrap().seed, None);
+    let _ = sink.take();
+
+    // Once the gate's tree lands on main, the next gate selects it as its seed.
+    std::fs::write(lane.path().join("history"), &history_after).unwrap();
+    let (seeded, _) = run_gate(false, None, false, true);
+    assert_eq!(seeded.status, BuildStatus::Pass);
+    for step in &seeded.steps[..2] {
+        let seed = step.cxx_cache.as_ref().unwrap().seed.as_deref();
+        assert_eq!(seed, Some(landed_main.as_str()));
+    }
+    let _ = sink.take();
+
+    // A second passing gate for the already-seeded tree on unchanged main renews
+    // the seed to a new folder, while stale history still refuses rollback.
+    let first_seed = crate::exec::CxxStore::new(lane.path(), "demo", 1 << 20)
+        .select(&history_after)
+        .unwrap()
+        .unwrap();
+    let (renewed, cache_kept) = run_gate(true, None, false, true);
+    assert_eq!(renewed.status, BuildStatus::Pass);
+    assert!(!cache_kept);
+    let log = sink.take();
+    assert!(log.contains("published C++ cache candidate"), "{log}");
+    let second_seed = crate::exec::CxxStore::new(lane.path(), "demo", 1 << 20)
+        .select(&history_after)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_seed.commit, landed_main);
+    assert_ne!(second_seed.path, first_seed.path);
+    assert!(
+        crate::exec::CxxStore::new(lane.path(), "demo", 1 << 20)
+            .select(&history_before)
+            .unwrap()
+            .is_none()
+    );
+    drop((first_seed, second_seed));
+
+    // Pre-store skips (unavailable tool, all cache steps skipped, cold build)
+    // still log why no candidate was published.
+    {
+        let mut unavailable = recipe.clone();
+        unavailable.sources[0].name = "unavailable".into();
+        for step in &mut unavailable.steps {
+            if let Some(c) = &mut step.cxx_cache {
+                c.source = "unavailable".into();
+            }
+        }
+        let mut b = Build::from_recipe(unavailable);
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active: true,
+        });
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        let log = sink.take();
+        assert!(log.contains("skipping C++ cache candidate"), "{log}");
+        assert!(log.contains("ccache unavailable"), "{log}");
+    }
+    {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active: true,
+        });
+        let skipped = crate::selection::StepPlan {
+            omitted: true,
+            ..Default::default()
+        };
+        b.opts.plan = Some(std::collections::BTreeMap::from([
+            ("runtime-plain".into(), skipped),
+            ("sdk-sanitize".into(), skipped),
+        ]));
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        let log = sink.take();
+        assert!(log.contains("skipping C++ cache candidate"), "{log}");
+        assert!(log.contains("no C++ cache steps selected"), "{log}");
+    }
+    {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active: true,
+        });
+        let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        let log = sink.take();
+        assert!(log.contains("skipping C++ cache candidate"), "{log}");
+        assert!(log.contains("cold build"), "{log}");
+    }
+
+    // Deferred publication (`drive_for_pack`): packing failure skips publication
+    // and logs why; only a final Pass publishes.
+    let deferred_lane = tempfile::tempdir().unwrap();
+    std::fs::write(deferred_lane.path().join("history"), &history_before).unwrap();
+    for final_status in [BuildStatus::Fail, BuildStatus::NotRun, BuildStatus::Pass] {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: deferred_lane.path().display().to_string(),
+            active: true,
+        });
+        let path = b.tmp.path().display().to_string();
+        let cache = b.tmp.path().join("ccache");
+        let ws = Workspace {
+            src: path.clone(),
+            build: path.clone(),
+            job: Some(path.clone()),
+            tmp: path,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let meta = Meta {
+            builder_job: true,
+            head: Some("a".repeat(40)),
+            ..Default::default()
+        };
+        let stats_body = clean_stats.clone();
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name != "post-check" {
+                let shard = cache.join("0");
+                std::fs::create_dir_all(&shard).unwrap();
+                std::fs::write(shard.join("stats"), &stats_body).unwrap();
+                std::fs::write(cache.join("object"), "packed").unwrap();
+            }
+            pass()
+        });
+        let cancel = Cancel::default();
+        let (driven, pending) =
+            super::drive_for_pack(&ex, &ws, &b.recipe, &meta, &b.opts, &cancel, &mut |_| {});
+        assert_eq!(driven.summary.status, BuildStatus::Pass);
+        let pending = pending.expect("deferred candidate");
+        // Not indexed before packing finishes.
+        assert!(cache.exists());
+        assert!(
+            crate::exec::CxxStore::new(deferred_lane.path(), "demo", 1 << 20)
+                .select(&history_after)
+                .unwrap()
+                .is_none()
+        );
+        pending.finish(&ws, final_status, &cancel);
+        let log = sink.take();
+        if final_status == BuildStatus::Pass {
+            assert!(!cache.exists());
+            assert!(log.contains("published C++ cache candidate"), "{log}");
+            let seed = crate::exec::CxxStore::new(deferred_lane.path(), "demo", 1 << 20)
+                .select(&history_after)
+                .unwrap();
+            assert!(seed.is_some());
+        } else {
+            assert!(cache.exists());
+            assert!(log.contains("skipping C++ cache candidate"), "{log}");
+            assert!(log.contains("packing did not pass"), "{log}");
+            assert!(
+                crate::exec::CxxStore::new(deferred_lane.path(), "demo", 1 << 20)
+                    .select(&history_after)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    crate::exec::CxxStore::new(deferred_lane.path(), "demo", 0)
+        .select(&history_after)
+        .unwrap();
+    crate::exec::CxxStore::new(lane.path(), "demo", 0)
+        .select(&history_after)
+        .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn deps_only_steps_recheck_the_selected_sdk() {
     let b = Build::new(&[("consumer", &["sdk:hgraph-deps"])]);
@@ -481,6 +856,7 @@ async fn deps_only_steps_recheck_the_selected_sdk() {
         tree: None,
         selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),
         builder_job: false,
+        checks_proof_base: None,
         exec: &ex,
         ws: &Workspace {
             src: String::new(),
@@ -1674,6 +2050,41 @@ fn pooled_build(
 }
 
 #[test]
+fn a_host_job_default_is_capped_by_processors_and_step_memory() {
+    let host = super::admission::Host::new(8 << 30, 4, true);
+    let cfg = crate::config::Builder {
+        step_jobs: Some(8),
+        step_pool_gib: Some(8),
+        step_reserve_gib: Some(0),
+        ..Default::default()
+    };
+    host.adjust(&cfg).unwrap();
+
+    let mut build = pooled_build(&host, &[("fmt", 4, None)]);
+    let step = &mut build.recipe.steps[0];
+    step.memory_per_job_mib = Some(512);
+    assert_eq!(host.jobs(step).unwrap(), 4);
+    step.job_budget_mib = Some(1024);
+
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        for name in [
+            "CARGO_BUILD_JOBS",
+            "CMAKE_BUILD_PARALLEL_LEVEL",
+            "RUST_TEST_THREADS",
+        ] {
+            assert!(
+                step.env
+                    .iter()
+                    .any(|(key, value)| key == name && value == "2")
+            );
+        }
+        pass()
+    });
+    let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(statuses(&done.summary), [StepStatus::Pass]);
+}
+
+#[test]
 fn only_a_step_that_the_pool_admitted_is_marked_so() {
     let host = super::admission::Host::new(8 << 30, 8, true);
     for pooled in [true, false] {
@@ -1896,10 +2307,7 @@ fn a_reported_wait_is_looked_at_again_only_after_a_wake() {
         }
         let _ = looked.send(());
         Ok(super::capacity::Capacity {
-            idle_measured: true,
-            since: None,
             bytes: if look % 2 == 1 { 11 << 30 } else { 13 << 30 },
-            cores: 32,
         })
     });
     let peer = host.build().client(|| {});
@@ -2190,7 +2598,7 @@ fn a_fence_before_or_during_a_step_returns_a_partial_build_for_redelivery() {
 }
 
 #[test]
-fn a_failed_prerequisites_group_does_not_take_idle_cores() {
+fn a_failed_prerequisites_group_does_not_take_a_worker() {
     let mut host = super::admission::Host::new(12 << 30, 12, false);
     std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
     let mut build = pooled_build(
@@ -2481,15 +2889,15 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
 }
 
 #[test]
-fn an_oversized_request_refuses_the_recipe_before_any_program_starts() {
+fn a_larger_ceiling_is_clamped_before_the_step_starts() {
     let host = super::admission::Host::new(64 << 30, 8, true);
     let mut build = Build::new(&[("first", &[]), ("second", &[])]);
     build.opts.admission = Some(host.build());
     build.recipe.steps[1].jobs = Some(9);
-    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("started an invalid recipe"));
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
     let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
-    assert_eq!(result.status, BuildStatus::NotRun);
-    assert!(result.reason.unwrap().contains("8 processors"));
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert_eq!(result.steps[1].jobs, Some(8));
 }
 
 #[test]
@@ -2540,6 +2948,7 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
     build.recipe.steps[1].parallel_safe = false;
     for s in &mut build.recipe.steps {
         s.memcap_gb = Some(44);
+        s.jobs = Some(1);
     }
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
         assert_eq!(step.mem_bytes, 44 << 30);
@@ -2945,10 +3354,21 @@ fn a_backfill_leaves_the_shown_wait_in_place() {
     ];
     let build = pooled_build(&host, &steps);
     let queued = Gate::new();
-    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+    let stop = Cancel::default();
+    let (started, start) = std::sync::mpsc::channel();
+    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
         match step.name.as_str() {
-            "first" => queued.wait(),
-            "small" => drop(held.lock().unwrap().take()),
+            "first" => {
+                let tx = queued.tx.clone();
+                let _guard = cancel.hook(move || {
+                    let _ = tx.send(());
+                });
+                queued.wait();
+            }
+            "small" => {
+                let _ = started.send(());
+                drop(held.lock().unwrap().take());
+            }
             _ => {}
         }
         pass()
@@ -2959,10 +3379,20 @@ fn a_backfill_leaves_the_shown_wait_in_place() {
             host.wait_for_queued();
             queued.open();
         });
-        build.run::<3>(&exec, &Cancel::default(), |s| {
+        let guard = stop.clone();
+        scope.spawn(move || {
+            let limit = std::time::Duration::from_secs(60);
+            // test-sleeps: exception: cancel a hung build if backfill never starts small.
+            if start.recv_timeout(limit).is_err() {
+                guard.cancel();
+            }
+        });
+        let result = build.run::<3>(&exec, &stop, |s| {
             let small = s.steps.iter().any(|st| st.name == "small");
             seen.push((small, s.admission.as_ref().map(|w| w.step.clone())));
-        })
+        });
+        let _ = started.send(());
+        result
     });
     assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
     let start = seen.iter().find(|(small, _)| *small).unwrap();
@@ -2993,4 +3423,158 @@ fn a_backfill_shows_the_wait_that_it_passes() {
         assert_eq!(seen[0].as_deref(), shown, "{group:?}: {seen:?}");
         assert_eq!(seen.last(), Some(&None), "{group:?}");
     }
+}
+
+#[test]
+fn checks_compile_receives_only_the_prepared_proof_base() {
+    use crate::lane::scripted::{HEAD, Script as LaneScript};
+    use crate::unit::HOME;
+
+    const VAR: &str = "HGL_AI_CHECKS_PROOF_BASE";
+    let staged = "d".repeat(40);
+    let mut build = Build::from_recipe(
+        Recipe::parse(&format!(
+            "repo = '{HOME}'\nunit = 'checks'\n\
+             [[step]]\nname = 'compile'\nrun = 'sh pack.sh'\n\
+             [[step]]\nname = 'other'\nrun = 'true'\nneeds = ['step:compile']\n",
+        ))
+        .unwrap(),
+    );
+    build.recipe.env.insert(VAR.into(), "recipe".into());
+    build.recipe.steps[0].env.insert(VAR.into(), "step".into());
+    build
+        .opts
+        .env
+        .push((VAR.to_ascii_lowercase(), "caller".into()));
+    let path = build.tmp.path().display().to_string();
+    let mut ws = Workspace {
+        src: path.clone(),
+        build: path.clone(),
+        tmp: path.clone(),
+        job: Some(path),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let mut meta = Meta {
+        builder_job: true,
+        repo: HOME.into(),
+        head: Some(HEAD.into()),
+        ..Default::default()
+    };
+    let exec = LaneScript::default();
+    let fetched = exec
+        .git(&ws.src, &["rev-parse", "origin/main"])
+        .unwrap()
+        .stdout;
+    assert_ne!(fetched, staged);
+    for (purpose, base, expected) in [
+        ("gate", Some(staged.as_str()), Some(staged.as_str())),
+        ("ready", Some(fetched.as_str()), Some(fetched.as_str())),
+        ("artifact", None, Some("")),
+        ("release", None, Some("")),
+        ("iterate", None, Some("")),
+        ("gate", None, None),
+        ("ready", None, None),
+        ("gate", Some("origin/main"), None),
+    ] {
+        ws.base_sha = base.map(String::from);
+        meta.base_sha = match purpose {
+            "gate" => ws.base_sha.clone(),
+            "artifact" | "release" => Some(HEAD.into()),
+            _ => None,
+        };
+        meta.base = if matches!(purpose, "gate" | "ready") {
+            ws.base_sha.clone()
+        } else {
+            None
+        };
+        let request = serde_json::json!({"purpose": purpose});
+        build.opts.trigger = crate::request::trigger(&request);
+        build.opts.gate = purpose == "gate";
+        build.opts.ready = purpose == "ready";
+        let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = ran.clone();
+        let expected_base = expected.map(String::from);
+        *exec.run.lock().unwrap() = Some(std::sync::Arc::new(move |_, step, _, _| {
+            let values: Vec<_> = step
+                .env
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(VAR))
+                .map(|(_, value)| value.as_str())
+                .collect();
+            let want = if step.name == "compile" {
+                expected_base
+                    .as_deref()
+                    .expect("a baseless proof must not run")
+            } else {
+                ""
+            };
+            assert_eq!(values, [want]);
+            observed.lock().unwrap().push(step.name.clone());
+            LaneScript::pass()
+        }));
+        let driven = super::drive(
+            &exec,
+            &ws,
+            &build.recipe,
+            &meta,
+            &build.opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        let ran = ran.lock().unwrap();
+        if expected.is_some() {
+            assert_eq!(driven.summary.status, BuildStatus::Pass, "{purpose}");
+            assert_eq!(ran.as_slice(), ["compile", "other"]);
+        } else {
+            assert_eq!(driven.summary.status, BuildStatus::NotRun, "{purpose}");
+            assert_eq!(
+                driven.summary.reason.as_deref(),
+                Some("checks proof has no prepared comparison base")
+            );
+            assert!(ran.is_empty());
+        }
+    }
+}
+
+#[test]
+fn backfill_reports_only_waiters_that_can_run_beside_it() {
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let _time = host.script_clock();
+    let peer = host.build().client(|| {});
+    let held = peer.take(8 << 30, false).unwrap();
+    hgl_ai_kit::testing::admission::backfill(held, |steps, show| {
+        let build = pooled_build(&host, steps);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let result = build.run::<3>(&exec, &Cancel::default(), |s| {
+            let mut waits = Vec::new();
+            if let Some(wait) = &s.admission {
+                waits.push(wait.step.clone());
+                waits.extend(wait.other_jobs.keys().cloned());
+            }
+            show(waits);
+        });
+        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    });
+}
+
+#[test]
+fn a_transient_width_change_cannot_omit_the_final_step() {
+    let mut host = super::admission::Host::new(12 << 30, 16, true);
+    let _time = host.script_clock();
+    let build = pooled_build(&host, &[("first", 1, None), ("required", 1, None)]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let mut changed = false;
+    let result = build.run::<8>(&exec, &Cancel::default(), |s| {
+        if !changed && statuses(s) == [StepStatus::Pass] {
+            // The scheduler sees eight places both before and after the locked check.
+            assert_eq!(host.build().width(), 8);
+            *host.next_admission_width.lock().unwrap() = Some(1);
+            changed = true;
+        }
+    });
+    assert!(changed && host.next_admission_width.lock().unwrap().is_none());
+    assert_eq!(result.summary.status, BuildStatus::Pass);
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
 }

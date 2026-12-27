@@ -150,7 +150,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         s.status.as_str().to_uppercase(),
         ms(s.wall_ms)
     );
-    body(&mut o, s, width, shown);
+    body(&mut o, s, None, width, shown);
     o
 }
 
@@ -192,12 +192,18 @@ fn status_at(row: &Value, s: &Summary, width: usize, shown: usize) -> String {
     if let Some(by) = text(&row["replaced"]["by"]) {
         let _ = writeln!(o, "  replaced by test run {by}");
     }
-    body(&mut o, s, width, shown);
+    body(
+        &mut o,
+        s,
+        row["steps"].as_array().map(Vec::as_slice),
+        width,
+        shown,
+    );
     o
 }
 
 /// All that follows the first line.
-fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
+fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown: usize) {
     if let Some(rev) = s.recipe_rev {
         let _ = write!(o, "  imported recipe r{rev}");
         if let Some(sha) = &s.checkout_sha {
@@ -273,12 +279,18 @@ fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
         .max()
         .unwrap_or(4)
         .max(4);
-    for st in &s.steps {
+    for (index, st) in s.steps.iter().enumerate() {
         let mut line = format!(
             "  {:<wname$} {:<8} {:>7}",
             st.name,
             st.status.as_str(),
-            if st.wall_ms > 0 || st.status == StepStatus::Pass || st.status == StepStatus::Fail {
+            if st.wall_ms > 0
+                || (matches!(st.status, StepStatus::Pass | StepStatus::Fail)
+                    && rows.is_none_or(|rows| {
+                        rows.get(index)
+                            .is_some_and(|row| row["wall_ms"].is_number())
+                    }))
+            {
                 ms(st.wall_ms)
             } else {
                 "-".into()
@@ -348,6 +360,8 @@ fn body(o: &mut String, s: &Summary, width: usize, shown: usize) {
                 let _ = write!(line, " exit {exit}");
             }
             let _ = write!(line, " in {})", ms(first.wall_ms));
+        } else if st.flaky {
+            line.push_str(" flaky");
         }
         if let Some(skip) = st.trigger_skip {
             let _ = write!(line, " ({})", skip.reason());
@@ -553,58 +567,66 @@ pub fn flakes(groups: &Groups) -> String {
     table(&head, &rows)
 }
 
-/// The columns of `test resources` that are figures, by their settings' names.
-const FIGURES: [(&str, &str); 8] = [
-    ("POOL GIB", "step_pool_gib"),
-    ("RESERVE GIB", "step_reserve_gib"),
-    ("BACKFILL S", "step_backfill_seconds"),
-    ("JOBS SET", "step_jobs"),
-    ("PEAK RUNS", "step_peak_runs"),
-    ("MARGIN %", "step_peak_margin_percent"),
-    ("MARGIN MIB", "step_peak_margin_mib"),
-    ("UNMEASURED GIB", "step_unmeasured_gib"),
-];
-
-/// The text of `test resources`, from the rows that the testers wrote.
+/// Live queue counts and the effective default ceiling. JSON retains all rule details.
 pub fn resources(rows: &[Value]) -> String {
     if rows.is_empty() {
         return "no tester has shown its figures".into();
     }
-    let mut head = vec!["HOST", "FOR STEPS"];
-    head.extend(FIGURES.map(|(title, _)| title));
-    head.push("SINCE");
+    let head = [
+        "HOST",
+        "SLOTS",
+        "USED",
+        "WAITING",
+        "CPUS/STEP",
+        "LOAD 1M",
+        "FOR STEPS",
+        "AFTER FAILURE",
+        "SHORT MIN",
+        "STATUS",
+    ];
     let mut lines = Vec::new();
-    let mut notes = String::new();
     for row in rows {
-        let (host, good) = (cell(&row["host"]), &row["in_force"]);
+        let good = &row["in_force"];
+        let fig = &good["figures"];
         let pool = good["pool_bytes"].as_u64().map_or("-".into(), size);
-        let mut line = vec![host.clone(), pool];
-        line.extend(FIGURES.map(|(_, name)| cell(&good["figures"][name])));
-        line.push(cell(&good["since"]));
-        lines.push(line);
-        let jobs = &good["figures"]["jobs_by_step"];
-        if jobs.is_object() {
-            let _ = write!(notes, "\n{host}: jobs_by_step {jobs}");
-        }
+        let load = row["load"]
+            .as_f64()
+            .map_or_else(|| "-".into(), |n| format!("{n:.2}"));
+        let mut notes = Vec::new();
         let refused = &row["refused"];
         if !refused.is_null() {
-            let (revision, error) = (cell(&refused["rules_revision"]), cell(&refused["error"]));
-            let _ = write!(
-                notes,
-                "\n{host}: refused rules revision {revision}: {error}"
-            );
+            notes.push(format!(
+                "refused rules revision {}: {}",
+                cell(&refused["rules_revision"]),
+                cell(&refused["error"])
+            ));
         }
-        let unknown = row["unknown"].as_array().into_iter().flatten();
-        let unknown: Vec<_> = unknown.map(cell).collect();
+        let unknown: Vec<_> = row["unknown"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(cell)
+            .collect();
         if !unknown.is_empty() {
-            let _ = write!(
-                notes,
-                "\n{host}: unknown in the rules: {}",
-                unknown.join(", ")
-            );
+            notes.push(format!("unknown in the rules: {}", unknown.join(", ")));
         }
+        if notes.is_empty() {
+            notes.push(if good.is_null() { "none" } else { "ok" }.to_owned());
+        }
+        lines.push(vec![
+            cell(&row["host"]),
+            cell(&fig["slots"]),
+            cell(&row["used"]),
+            cell(&row["waiting"]),
+            cell(&fig["step_jobs"]),
+            load,
+            pool,
+            cell(&fig["after_failure"]),
+            cell(&fig["after_failure_minutes"]),
+            notes.join("; "),
+        ]);
     }
-    table(&head, &lines) + &notes
+    table(&head, &lines)
 }
 
 #[test]

@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "alert-question-1",
+    "kind": "evt.coordinator.alert",
+    "v": 1,
+    "time": "20261226T060000Z",
+    "sender": "coordinator"
+  },
+  "body": {
+    "opening": "alert-question-1",
+    "state": "open",
+    "question": "q-12345678",
+    "cause": "owner_question"
+  }
+}

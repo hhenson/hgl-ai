@@ -149,13 +149,15 @@ pub fn task_dir(value: &Value) -> Result<PathBuf> {
     path(value)
 }
 
-/// `reads` is a directory beside the checkout that the run may read.
+/// `reads` is a directory beside the checkout that the run may read, and `record` the file
+/// for the slice of the run.
 fn cap(
     env: &Env,
     j: &Job,
     (cwd, reads): (&Path, Option<&Path>),
     session: &Path,
     binding: &Path,
+    record: Option<&Path>,
 ) -> Result<Command> {
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
@@ -168,10 +170,13 @@ fn cap(
         "--time",
         &soft_limit::HARD_SECS.to_string(),
         "--soft-time",
-        "90m",
+        &format!("{}m", soft_limit::SOFT_MINS),
         "--profile",
         profile,
     ]);
+    if let Some(file) = record {
+        cmd.arg("--slice-record").arg(file);
+    }
     if j.edits() {
         cmd.arg("--writable").arg(cwd);
     }
@@ -590,12 +595,17 @@ pub async fn launch(
         );
     }
     let output = j.debugs().then(|| crate::debug::output(dir, cwd)).flatten();
+    #[cfg(target_os = "linux")]
+    let record = Some(idle.slice_record()?);
+    #[cfg(not(target_os = "linux"))]
+    let record: Option<PathBuf> = None;
     let mut cmd = cap(
         env,
         j,
         (cwd.as_path(), output.as_deref()),
         &session,
         binding.path(),
+        record.as_deref(),
     )?;
     let endpoint = Endpoint::bind().await?;
     cmd.env("HGL_AI_SEAT", j.serves())
@@ -676,8 +686,8 @@ pub async fn launch(
                 }
                 return Ok(());
             };
-            if v["cap"] == "soft" {
-                let _ = tx.try_send(format!("soft {} limit {} passed", v["limit"], v["soft"]));
+            if let Some(passed) = soft_limit::Passed::read(&v) {
+                let _ = tx.try_send(passed);
             } else if v["cap"] == "result" {
                 ensure!(cap_result.is_null(), "duplicate cap result");
                 cap_result = v;
@@ -690,6 +700,8 @@ pub async fn launch(
         done=control.beside(turn,limits,out,stop)=>done,
         err=endpoint.serve(handler,bridge.as_ref())=>{stop();child.wait().await?;err?;bail!("listener stopped");}
     };
+    // Of two cap results neither is proof.
+    let end = control.settle(end, cap.is_ok() && cap_result["time_limit"] == true);
     let exit = status.as_ref().ok().and_then(|status| status.code());
     let unread = cap.is_ok() && seat.is_ok() && run.unread(exit, &cap_result);
     let ended = (|| -> Result<i32> {

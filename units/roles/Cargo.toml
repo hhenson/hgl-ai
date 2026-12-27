@@ -7,6 +7,9 @@ rust-version = "1.89"
 license = "MIT"
 publish = false
 
+[lib]
+path = "src/root.rs"
+
 [workspace]
 
 [features]
@@ -22,7 +25,7 @@ futures = "0.3"
 anyhow = "1"
 libc = "0.2"
 regex = "1"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -42,4 +45,10 @@ serde_json = "1"
 
 [[test]]
 name = "integration"
+path = "integration/integration.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_engine"
+path = "integration/engine.rs"
 required-features = ["integration"]

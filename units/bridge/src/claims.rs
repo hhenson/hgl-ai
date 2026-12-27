@@ -29,6 +29,15 @@ pub(super) struct Claim {
     users: Vec<Value>,
 }
 
+impl Claim {
+    fn covers(&self, other: &Self) -> bool {
+        self.key == other.key
+            && other.users.iter().all(|user| {
+                identity(user).is_some_and(|id| self.users.iter().any(|u| identity(u) == Some(id)))
+            })
+    }
+}
+
 pub(super) enum Freed {
     /// None of its turns has the tree.
     Yes,
@@ -80,6 +89,8 @@ pub(super) struct Claims {
     tuning: tuning::Shown,
     shown: Shown,
     listed: Option<oneshot::Receiver<Vec<Value>>>,
+    /// Successful frees while the first listing could still name an old holder.
+    before_list: Vec<Claim>,
     frees: tokio::task::JoinSet<(Claim, Freed)>,
     /// Tried again at the next beat.
     waiting: Vec<Claim>,
@@ -120,6 +131,14 @@ impl Claims {
         self.free(bus, claim);
     }
 
+    fn listed(&mut self, bus: &Bus, mut claims: Vec<Claim>) {
+        claims.retain(|claim| !self.before_list.iter().any(|done| done.covers(claim)));
+        self.before_list.clear();
+        for claim in claims {
+            self.end(bus, claim);
+        }
+    }
+
     fn free(&mut self, bus: &Bus, claim: Claim) {
         let Some(tree) = self.tree.clone() else {
             return;
@@ -144,29 +163,30 @@ impl Claims {
     /// The next thing to act on. It can be dropped and asked again.
     pub async fn next(&mut self) -> Result<Step> {
         let Self { listed, frees, .. } = self;
-        loop {
-            let first = async {
-                match listed.as_mut() {
-                    Some(rows) => rows.await.ok(),
-                    None => futures::future::pending().await,
-                }
-            };
-            tokio::select! {
-                Some(freed) = frees.join_next() => {
-                    let (claim, freed) = freed?;
-                    return Ok(Step::Freed(claim, freed));
-                }
-                rows = first => {
-                    *listed = None;
-                    if let Some(rows) = rows {
-                        return Ok(Step::Listed(rows));
-                    }
-                }
+        let first = async {
+            match listed.as_mut() {
+                Some(rows) => rows.await.ok(),
+                None => futures::future::pending().await,
+            }
+        };
+        tokio::select! {
+            Some(freed) = frees.join_next() => {
+                let (claim, freed) = freed?;
+                Ok(Step::Freed(claim, freed))
+            }
+            rows = first => {
+                *listed = None;
+                Ok(Step::Listed(rows.unwrap_or_default()))
             }
         }
     }
 
     fn settle(&mut self, claim: Claim, freed: Freed) {
+        // A larger successful claim can settle a listing while its own
+        // attempt is still in flight. Ignore that attempt's late failure.
+        if !self.held.contains(&claim) {
+            return;
+        }
         let key = &claim.key;
         let mut shown = self.shown.0.lock().unwrap();
         let row = shown.iter().position(|(held, _)| *held == claim);
@@ -183,7 +203,15 @@ impl Claims {
             Freed::Refused(why) => {
                 tracing::warn!("the claim of a turn cut short on {key} is not freed: {why}");
             }
-            Freed::Yes => {}
+            Freed::Yes => {
+                self.held.retain(|other| !claim.covers(other));
+                self.waiting.retain(|other| !claim.covers(other));
+                shown.retain(|(other, _)| !claim.covers(other));
+                if self.listed.is_some() {
+                    self.before_list.push(claim);
+                }
+                return;
+            }
         }
         if let Some(at) = self.held.iter().position(|held| *held == claim) {
             self.held.swap_remove(at);
@@ -316,22 +344,11 @@ fn identity(user: &Value) -> Option<(&str, &str)> {
     Some((kind, user[kind].as_str()?))
 }
 
-/// The user that `why`, tree's `in-use` for `key`, names as the one that has the tree: a
-/// valid one, and not `asked` (tree, `User::busy`). Tree prints its errors by
-/// `single_line`: the marks are quoted, and a key can look like a secret and be masked, as
-/// that of a repository `seed` is.
-fn other(bus: &Bus, key: &str, why: &str, asked: &Value) -> Option<Value> {
-    let text = why.replace("\\\"", "\"");
-    let mut read = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
-    let owner = read.next()?.ok()?;
-    let rest = &text[read.byte_offset()..];
-    let record = json!({"args":["--request","free.json","--json"],
-        "request":{"key":key,"user":owner},"exit":1,"result":{"error":why,"code":"in-use"}});
-    let has = kit::redact::single_line(&format!(" has {key}: "), 1024);
-    let named = identity(&owner) != identity(asked)
-        && rest.starts_with(&has)
-        && bus.check("cmd.tree.free.v1", &record).is_ok();
-    named.then_some(owner)
+/// The structured `holder` of tree's `in-use` reply when it names another user than
+/// `asked` (cmd.tree.free.v1). `error` is for a person and is never read.
+fn other(holder: &Value, asked: &Value) -> Option<Value> {
+    let (owner, asked) = (identity(holder)?, identity(asked)?);
+    (owner != asked).then(|| holder.clone())
 }
 
 /// `hgl-ai tree free` for each turn that may have the tree, once they all have ended.
@@ -370,18 +387,19 @@ async fn free(
         bus.check("cmd.tree.free.v1", &record)
             .context("tree free gave an invalid answer")?;
         if said.exit != 0 {
-            let why = said.result["error"].as_str().unwrap_or_default();
-            // Its words can name a path: only the code goes on.
+            // Its words can name a path or be masked: only the code and structured
+            // `holder` are read.
             let code = said.result["code"].as_str().unwrap_or("no code");
             match code {
-                // The one `in-use` that names no other user (tree, `inspect_lock`).
-                "in-use" if why.contains("place lock") => {
-                    return Ok(Freed::Later("another command of tree is at it".into()));
-                }
                 // Another has the tree, so this turn owes no free (cmd.tree.free.v1).
+                // Without `holder` (e.g. place-lock contention or an older tree), keep
+                // the claim held and try again later.
                 "in-use" => {
                     ensure!(said.exit == 1, "tree free: in-use with another exit");
-                    let named = other(bus, key, why, user);
+                    let Some(holder) = said.result.get("holder") else {
+                        return Ok(Freed::Later("tree free: in-use without a holder".into()));
+                    };
+                    let named = other(holder, user);
                     owner = Some(named.context("tree free: in-use, and no other user named")?);
                     continue;
                 }
@@ -440,11 +458,14 @@ impl Bridge {
     /// Before anything starts: free what the recoveries since the last pass found.
     pub(super) fn free_left(&mut self) {
         let left = std::mem::take(&mut *self.bus.bound.left.lock().unwrap());
-        self.free_ended(left);
+        let left = self.ended_claims(left);
+        for claim in left {
+            self.claims.end(&self.bus, claim);
+        }
     }
 
-    /// Free those claims of `claims` whose turns do not run here.
-    fn free_ended(&mut self, claims: Vec<Claim>) {
+    /// Only claims whose turns do not run here.
+    fn ended_claims(&self, mut claims: Vec<Claim>) -> Vec<Claim> {
         // A turn is noted here before its command starts, so before it has a tree.
         let bound = self.bound.values().filter_map(|b| b.running.as_ref());
         let seats = self.seats.values().flat_map(|seat| {
@@ -453,14 +474,14 @@ impl Bridge {
         });
         let running: std::collections::BTreeSet<_> =
             bound.chain(seats).map(|run| run.job.clone()).collect();
-        for mut claim in claims {
+        for claim in &mut claims {
             claim.users.retain(|user| {
                 user["turn"]
                     .as_str()
                     .is_some_and(|id| !running.contains(id))
             });
-            self.claims.end(&self.bus, claim);
         }
+        claims
     }
 
     pub(super) fn claim_step(&mut self, step: Step) {
@@ -475,7 +496,8 @@ impl Bridge {
                 users: vec![row["user"].clone()],
             })
         });
-        self.free_ended(claims.collect());
+        let claims = self.ended_claims(claims.collect());
+        self.claims.listed(&self.bus, claims);
     }
 }
 
@@ -647,10 +669,17 @@ mod tests {
         (1, json!({"code":"in-use","error":why}))
     }
 
-    /// As tree says that `owner` has `key`, with its marks quoted.
-    fn has(owner: &Value, key: &str) -> (i32, Value) {
+    /// Printed `in-use` error without the structured `holder` field.
+    fn printed_has(owner: &Value, key: &str) -> (i32, Value) {
         let why = format!("{owner} has {key}: its end frees it");
         in_use(&kit::redact::single_line(&why, 1024))
+    }
+
+    /// As tree says that `owner` has `key`, with its structured `holder` and masked error.
+    fn has(owner: &Value, key: &str) -> (i32, Value) {
+        let mut reply = printed_has(owner, key);
+        reply.1["holder"] = owner.clone();
+        reply
     }
 
     #[tokio::test]
@@ -697,16 +726,17 @@ mod tests {
         assert_eq!(t.state(), (2, 1));
     }
 
-    /// Tree masks what looks like a named secret in its errors, and some keys do.
+    /// Tree masks what looks like a named secret in its errors, and some keys or holders do.
     #[tokio::test]
-    async fn another_user_is_known_where_tree_masks_the_key() {
+    async fn another_user_is_known_where_tree_masks_the_error() {
         let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
         let printed = concat!(
             r#"{\"build\":\"20261219-085000-4c2a19\",\"kind\":\"build\"} has host-a=[redacted] "#,
             "`hgl-ai build override end 20261219-085000-4c2a19 --reason TEXT` ends it"
         );
+        let with_holder = (1, json!({"code":"in-use","error":printed,"holder":&build}));
         for (key, why) in [
-            ("host-a=seed=12", in_use(printed)),
+            ("host-a=seed=12", with_holder),
             ("host-a=seed=12", has(&build, "host-a=seed=12")),
             (
                 "host-a=my-token=12=debug",
@@ -723,19 +753,100 @@ mod tests {
             t.step().await;
             assert_eq!(t.state(), (1, 0), "{key}");
         }
+
+        // Printed JSON alone without the structured `holder` stays held.
+        let mut t = T::new(vec![in_use(printed)]);
+        let mut seed_claim = claim(&[CUT]);
+        seed_claim.key = "host-a=seed=12".into();
+        t.claims.end(&t.bus, seed_claim);
+        t.step().await;
+        assert_eq!(t.state(), (1, 1));
+
+        // A holder whose repository looks like an access key is masked in `error`,
+        // while the structured `holder` keeps its identity intact (hgl-ai#5122).
+        let repo = format!("AKIA{}", "0".repeat(16));
+        let key = format!("host-a={repo}=12");
+        let seat = json!({"kind":"worker","role":"impl","repo":&repo,"issue":12});
+        let masked_turn = |suffix: &str| {
+            let id = format!("20261219T090000Z-host-a-impl-{repo}-12-1-{suffix}");
+            json!({"kind":"turn","seat":&seat,"turn":id})
+        };
+        let cut = masked_turn("1");
+        let second = masked_turn("2");
+        let foreign = masked_turn("3");
+
+        let foreign_reply = has(&foreign, &key);
+        let text = foreign_reply.1["error"].as_str().unwrap();
+        assert!(!text.contains(&repo), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+
+        // Foreign holder clears the claim even when `error` masks it.
+        let mut t = T::new(vec![foreign_reply]);
+        t.claims.end(
+            &t.bus,
+            Claim {
+                key: key.clone(),
+                users: vec![cut.clone()],
+            },
+        );
+        t.step().await;
+        assert_eq!(t.state(), (1, 0));
+
+        // Same-claim masked holders stay held, and never emit the raw holder.
+        let same_reply = has(&cut, &key);
+        let text = same_reply.1["error"].as_str().unwrap();
+        assert!(!text.contains(&repo), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        let mut t = T::new(vec![same_reply]);
+        t.claims.end(
+            &t.bus,
+            Claim {
+                key: key.clone(),
+                users: vec![cut.clone()],
+            },
+        );
+        t.step().await;
+        assert_eq!(t.state(), (1, 1));
+        let line = t.claims.shown().check().line();
+        assert!(line.starts_with("warn"), "{line}");
+        assert!(!line.contains(cut["turn"].as_str().unwrap()), "{line}");
+
+        let mut t = T::new(vec![has(&second, &key), has(&cut, &key)]);
+        t.claims.end(
+            &t.bus,
+            Claim {
+                key,
+                users: vec![cut.clone(), second.clone()],
+            },
+        );
+        t.step().await;
+        assert_eq!(t.state(), (2, 1));
+        let line = t.claims.shown().check().line();
+        assert!(line.starts_with("warn"), "{line}");
+        assert!(!line.contains(cut["turn"].as_str().unwrap()), "{line}");
+        assert!(!line.contains(second["turn"].as_str().unwrap()), "{line}");
     }
 
     #[tokio::test]
     async fn an_in_use_that_names_no_other_user_keeps_the_tree() {
         let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
+        let printed = concat!(
+            r#"{\"build\":\"20261219-085000-4c2a19\",\"kind\":\"build\"} has host-a=[redacted] "#,
+            "`hgl-ai build override end 20261219-085000-4c2a19 --reason TEXT` ends it"
+        );
         let bad = [
             (1, json!({"code":"in-use"})),
+            (1, json!({"code":"in-use","holder":&build})),
             in_use(""),
             in_use("somebody has it"),
             in_use(r#"{"kind":"build""#),
+            in_use(printed),
+            printed_has(&build, KEY),
+            (1, json!({"code":"in-use","error":"held","holder":null})),
+            (1, json!({"code":"in-use","error":"held","holder":"build"})),
             has(&json!({"kind":"build"}), KEY),
             has(&json!({"kind":"build","build":"x"}), KEY),
-            has(&build, "host-a=demo=123"),
+            has(&json!({"kind":"turn","turn":CUT}), KEY),
             has(&user(CUT), KEY),
             (101, has(&build, KEY).1),
         ];
@@ -752,11 +863,58 @@ mod tests {
         for tried in 1..=tries {
             t.step().await;
             assert_eq!(t.state(), (tried, 1));
-            assert!(t.claims.shown().check().line().starts_with("warn"));
+            let line = t.claims.shown().check().line();
+            assert!(line.starts_with("warn"), "{line}");
+            assert!(!line.contains("20261219-085000-4c2a19"), "{line}");
+            assert!(!line.contains(CUT), "{line}");
             t.claims.again(&t.bus);
         }
         t.step().await;
         assert_eq!(t.state(), (tries + 1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_listing_cannot_restore_a_freed_claim() {
+        let build = json!({"kind":"build","build":"20261219-085000-4c2a19"});
+        for answer in [freed(true), has(&build, KEY)] {
+            let mut t = T::new(vec![printed_has(&build, KEY), answer]);
+            let (_tx, rx) = oneshot::channel();
+            t.claims.listed = Some(rx);
+            t.claims.end(&t.bus, claim(&[CUT]));
+            t.step().await;
+            // Printed text alone never settles a claim for a late listing.
+            assert!(t.claims.before_list.is_empty());
+            assert_eq!(t.state(), (1, 1));
+            t.claims.again(&t.bus);
+            t.step().await;
+            let mut listed = claim(&[CUT]);
+            listed.users[0]["extra"] = json!(true);
+            t.claims.listed(&t.bus, vec![listed]);
+            t.claims.again(&t.bus);
+            assert_eq!(t.state(), (2, 0));
+            assert!(t.claims.frees.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_settles_an_overlapping_listing_in_either_order() {
+        for late in [false, true] {
+            let mut t = T::new(vec![]);
+            let both = claim(&[ALONE, CUT]);
+            let one = claim(&[ALONE]);
+            t.claims.held = vec![both.clone(), one.clone()];
+            if !late {
+                t.claims.settle(one.clone(), Freed::Later("locked".into()));
+            }
+            t.claims.settle(both, Freed::Yes);
+            if late {
+                t.claims.settle(one, Freed::Later("locked".into()));
+            }
+            assert!(t.claims.shown().check().line().starts_with("ok"));
+            t.claims.again(&t.bus);
+            assert_eq!(t.state(), (0, 0));
+            assert!(t.claims.frees.is_empty());
+        }
     }
 
     #[tokio::test]

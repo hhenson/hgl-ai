@@ -129,9 +129,8 @@ async fn publish(hub: &dyn Hub, task: &Task, on: On, through: u64) -> Result<()>
 /// Wake a task again that waits for its document, after an operator's step
 /// that stood in the way was refused. Where state is still behind, the task
 /// waits on, and the wake of its wait is still to come.
-pub(crate) async fn renew(hub: &dyn Hub, task: &Task, through: u64) -> Result<()> {
-    let tail = hub.events_tail().await?.seq;
-    let id = format!("wake-task-{through}-{}-{tail}", crate::review::scope(task));
+pub(crate) async fn renew(hub: &dyn Hub, task: &Task, through: u64, step: &str) -> Result<()> {
+    let id = format!("wake-task-{through}-{}-{step}", crate::review::scope(task));
     let reason = "an operator's step was refused while the task waited for its document".into();
     once(hub, task, id, through, TASK_RULE, "again", reason).await
 }
@@ -157,11 +156,32 @@ pub(crate) async fn not_run(hub: &dyn Hub, task: &Task, place: u64, why: String)
     once(hub, task, id, place, "not-run", "park", why).await
 }
 
+/// A definite refusal ends the automatic offer instead of its route decision.
+pub(crate) fn refused_offer(task: &Task, trigger: u64) -> (String, &'static str) {
+    let scope = crate::review::scope(task);
+    (
+        format!("queue-refused-{trigger}-{scope}"),
+        "queue-bind-refused",
+    )
+}
+
 /// Report that the bridge refused a worker for the room that an event made.
-pub(crate) async fn unassigned(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> Result<()> {
-    let id = format!("unassigned-{at}-{}", crate::review::scope(task));
+pub(crate) async fn unassigned(
+    hub: &dyn Hub,
+    task: &Task,
+    at: u64,
+    admission: Option<u64>,
+    why: &str,
+) -> Result<()> {
     let reason = format!("bind refused: {why}");
-    once(hub, task, id, at, "queue-assign", "park", reason).await
+    let (id, rule) = match admission {
+        Some(trigger) => refused_offer(task, trigger),
+        None => (
+            format!("unassigned-{at}-{}", crate::review::scope(task)),
+            "queue-assign",
+        ),
+    };
+    once(hub, task, id, admission.unwrap_or(at), rule, "park", reason).await
 }
 
 /// Report that an operator's repeat of a review request did not go out.

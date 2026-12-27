@@ -12,11 +12,6 @@ publish = false
 [features]
 integration = []
 
-[[test]]
-name = "command_health"
-required-features = ["integration"]
-harness = false
-
 [dependencies]
 hgl-ai-kit = { path = "../../kit" }
 anyhow = "1"
@@ -42,3 +37,24 @@ async-nats = { version = "0.42", default-features = false }
 rustix = { version = "1", features = ["net", "stdio"] }
 tokio = { version = "1", features = ["test-util"] }
 tracing-subscriber = "0.3"
+
+[[test]]
+name = "integration_roll"
+path = "integration/roll.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_command_health"
+harness = false
+path = "integration/command_health.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_helper"
+path = "integration/helper.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_deploy_deadline"
+path = "integration/deploy_deadline.rs"
+required-features = ["integration"]

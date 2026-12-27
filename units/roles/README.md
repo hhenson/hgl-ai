@@ -11,7 +11,9 @@ deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
-from the bridge on stdin.
+from the bridge on stdin. An answer to a warning counts until cap's hard limit,
+which runs from the start of the command. The role takes that from when it reads cap's soft
+time line, so its own deadline is later than cap's by the delay of that line (hgl-ai#6018).
 
 The role pairs each successful `tree make` with `tree free` for the same user.
 The turn request's `life`, which a task has once its issue was opened again,
@@ -22,7 +24,27 @@ only the capped run holds, by inheritance. It outlives a killed role, so
 the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,
 a new turn answers `in-use` and a round end stays owed. On macOS the
-process groups of such a run are kept beside the lock for the next try.
+supervisor records its group before exec in the boot-qualified
+`.run.groups` file that bridge checks. Roles passes its absolute path in
+`HGL_AI_RUN_GROUPS`. Cap verifies the run ID and supervisor group, then
+adds the adaptor's group after `setsid` and before exec (#6069).
+Recovery takes both registration locks before
+reading the file. A group with no proven member blocks checkout until
+it empties. A child that hides on purpose, with the lock closed and a session of
+its own, is not found on macOS. Linux keeps the plain run ID in the lock for
+bridge, and there the control group of the run alone decides (hgl-ai#6097).
+Cap writes its slice to `.run.ID.slice`, ID being the run's, before it starts the
+command (`--slice-record`, units/cap/README.md). The checkout is held while a
+process is in that slice, whatever became of its lock, environment or parent, and
+free once the slice is empty or gone, or where the record is still the empty one
+that roles leaves for cap to replace. No process outside it holds a checkout. The
+lock tells one thing more: while cap itself has it, the command can still start, so
+an empty slice is not free yet. A slice that cannot be read is `in-use`, with the
+reason. A run that outlived its role gets TERM, and after `run_grace` its whole
+slice gets KILL. A run ID in the lock without a record of that ID is of a version
+from before the records, also after a roll back. Such a run gets no signal, and its
+checkout is `in-use` while a process with that ID in its environment can be read,
+or while that look fails for another reason than that a process ended or refuses it.
 If release fails, the role keeps the commit and push facts and restores
 the previous waits.
 The implementor can write the checkout and the session directory from

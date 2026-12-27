@@ -443,7 +443,7 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
                 .map_err(|e| refuse(None, format!("the lock of the login {account}: {e}")))?
         }
     };
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     let got = runtime(crate::claude::usage::collect(&src, &cfg.host, account))?;
     match got {
         Ok(record) => Ok(serde_json::to_value(record)?),
@@ -464,11 +464,13 @@ fn settle(cfg: &Config, login: &Path) -> anyhow::Result<()> {
 }
 
 /// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
-fn expire(cfg: &Config, login: &Path) {
+fn expire(cfg: &Config, login: &Path, now: chrono::DateTime<chrono::Utc>) {
     let keep = &cfg.keep_transcripts;
-    let gone = keep
-        .note()
-        .and_then(|()| session::expire(login, keep.time, chrono::Utc::now()));
+    let Some(time) = keep.time else {
+        tracing::warn!("transcript retention is unknown; skipping expiry");
+        return;
+    };
+    let gone = keep.note().and_then(|()| session::expire(login, time, now));
     if let Err(e) = gone {
         tracing::warn!("deleting the old transcripts: {e}");
     }
@@ -582,7 +584,7 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
     debug_assert_eq!(dir, binding_dir(&login, &b));
     settle(cfg, &login)?;
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
@@ -600,7 +602,7 @@ fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     }
     let forgotten = session::forget(&login, &b, chrono::Utc::now())
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
-    expire(cfg, &login);
+    expire(cfg, &login, chrono::Utc::now());
     Ok(json!({ "forgotten": forgotten }))
 }
 
@@ -672,13 +674,17 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         ),
     });
     let kept = &cfg.keep_transcripts;
-    let time = kept.time.as_secs();
-    let time = match time {
-        t if t % 86_400 == 0 => format!("{}d", t / 86_400),
-        t if t % 3600 == 0 => format!("{}h", t / 3600),
-        t => format!("{t}s"),
+    let time = match kept.time.map(|time| time.as_secs()) {
+        Some(t) => {
+            let period = match t {
+                t if t % 86_400 == 0 => format!("{}d", t / 86_400),
+                t if t % 3600 == 0 => format!("{}h", t / 3600),
+                t => format!("{t}s"),
+            };
+            format!("the transcript of an ended task is kept for {period}")
+        }
+        None => "transcript retention is unknown; expiry is skipped".to_string(),
     };
-    let time = format!("the transcript of an ended task is kept for {time}");
     out.push(match &kept.bad {
         None => Check::ok("transcripts", time),
         Some(bad) => Check::warn(
@@ -1802,6 +1808,92 @@ mod tests {
         list.iter()
             .find(|c| c.name == name)
             .unwrap_or_else(|| panic!("missing check {name}: {list:?}"))
+    }
+
+    #[test]
+    fn unreadable_last_good_retention_preserves_transcripts() {
+        for (kind, reason) in [
+            (
+                "malformed file",
+                ".keep_transcripts does not contain a duration",
+            ),
+            ("directory", "cannot read .keep_transcripts"),
+            ("dangling symlink", "cannot read .keep_transcripts"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let logins = d.path().join("logins");
+            std::fs::create_dir(&logins).unwrap();
+            let last_good = logins.join(".keep_transcripts");
+            match kind {
+                "malformed file" => std::fs::write(&last_good, "invalid").unwrap(),
+                "directory" => std::fs::create_dir(&last_good).unwrap(),
+                "dangling symlink" => {
+                    std::os::unix::fs::symlink("missing-retention", &last_good).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let check = retention_case(d.path(), "soon", None, "20261201T000000000Z", false);
+            assert_eq!(check.level, hgl_ai_kit::way::Level::Warn);
+            assert!(check.detail.contains("transcript retention is unknown"));
+            assert!(check.detail.contains(reason), "{check:?}");
+        }
+    }
+
+    #[test]
+    fn expiry_uses_the_default_last_good_corrected_and_zero_periods() {
+        for (written, saved, ended, removed, period) in [
+            ("soon", None, "20261201T000000000Z", true, "14d"),
+            ("soon", Some("90d"), "20261201T000000000Z", false, "90d"),
+            ("14d", Some("invalid"), "20261201T000000000Z", true, "14d"),
+            ("0d", Some("90d"), "20261221T000000000Z", true, "0d"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let check = retention_case(d.path(), written, saved, ended, removed);
+            assert!(
+                check.detail.contains(&format!("kept for {period}")),
+                "{check:?}"
+            );
+        }
+    }
+
+    fn retention_case(
+        root: &Path,
+        written: &str,
+        saved: Option<&str>,
+        ended: &str,
+        removed: bool,
+    ) -> Check {
+        let logins = root.join("logins");
+        let login = logins.join("claude-a");
+        let transcript = login
+            .join("sessions/.ended")
+            .join(format!("worker.impl.demo.12.2.{ended}"))
+            .join("projects/transcript.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        if let Some(text) = saved {
+            std::fs::write(logins.join(".keep_transcripts"), text).unwrap();
+        }
+        let cfg = Config::resolve(
+            &crate::claude::Settings {
+                logins: Some(logins.to_string_lossy().into_owned()),
+                program: Some("/nonexistent/claude".into()),
+                host: Some("h".into()),
+                keep_transcripts: Some(json!(written)),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        expire(&cfg, &login, now);
+        assert_eq!(transcript.exists(), !removed, "{written}, {saved:?}");
+        checks(Ok(cfg))
+            .into_iter()
+            .find(|check| check.name == "transcripts")
+            .unwrap()
     }
 
     fn write_private(path: &Path, contents: &str, mode: u32) {

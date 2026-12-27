@@ -1,0 +1,33 @@
+{
+  "review": {
+    "rule": [
+      {
+        "id": "ordinary",
+        "when": {
+          "risk": [
+            "ordinary"
+          ]
+        },
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "proof": [
+                  "bridge"
+                ],
+                "seat_not_in": [
+                  "contributors"
+                ],
+                "main": "current",
+                "train_main": "unknown",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -3,7 +3,7 @@
 use crate::{
     evidence::{Passed, Target, carry},
     git::{full_head, parse_ls_remote_head},
-    landing::{MAIN, MARK, Remotes, landing_ref, pull_ref},
+    landing::{MAIN, MARK, Remotes, Stage, landing_ref, pull_ref},
     risk, schema, standing,
 };
 use anyhow::{Context, Result, ensure};
@@ -203,7 +203,12 @@ fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
 }
 
 impl Remotes {
-    pub(crate) async fn verify_target(&self, t: Target<'_>, mark: Option<&str>) -> Result<String> {
+    pub(crate) async fn verify_target(
+        &self,
+        t: Target<'_>,
+        mark: Option<&str>,
+        stage: Stage<'_>,
+    ) -> Result<String> {
         let pull = pull_ref(t.pr);
         let refs = self
             .ws
@@ -213,12 +218,19 @@ impl Remotes {
                 None,
             )
             .await?;
-        let targets = [(MAIN, Some(t.main)), (&pull, Some(t.head)), (MARK, mark)];
+        let main = match stage {
+            Stage::Single => t.main,
+            Stage::Member { base, .. } => base,
+        };
+        let targets = [(MAIN, Some(main)), (&pull, Some(t.head)), (MARK, mark)];
         for (name, expected) in targets {
             ensure!(
                 expected.is_none() || parse_ls_remote_head(&refs, name)?.as_deref() == expected,
                 "landing ref moved or missing: {name}"
             );
+        }
+        if let Stage::Member { merge, .. } = stage {
+            return Ok(merge.to_owned());
         }
         self.ws
             .remote_ref(&self.mirror, &landing_ref(t.pr))
@@ -230,8 +242,9 @@ impl Remotes {
         &self,
         t: Target<'_>,
         merge: &str,
+        stage: Stage<'_>,
     ) -> Result<BTreeSet<String>> {
-        let (tree, paths) = self.merged_paths(t.main, t.head).await?;
+        let (tree, paths) = self.merged_paths(t.main, t.head, stage).await?;
         ensure!(
             self.matches_merge(merge, t.main, t.head, &tree).await?,
             "staged merge changed"
@@ -244,13 +257,14 @@ impl Remotes {
         &self,
         main: &str,
         head: &str,
+        stage: Stage<'_>,
     ) -> Result<(String, BTreeSet<String>)> {
         let (_, mut paths) = carry::comparison(&self.ws, main, head).await?;
-        let tree = self
-            .ws
-            .merge_tree(main, head)
-            .await?
-            .context("the head conflicts with main")?;
+        let tree = match stage {
+            Stage::Single => self.ws.merge_tree(main, head).await?,
+            Stage::Member { .. } => self.ws.batch_tree(main, head).await?,
+        }
+        .context("the head conflicts with main")?;
         // Main can rename a file edited on the branch. Preserve the original
         // name and include the edit's destination, excluding unrelated changes
         // already present on main.
@@ -285,7 +299,7 @@ impl Remotes {
         };
         let labels = risk::judge(risk, t, full, &read)?;
         let (assessment, _) = self
-            .landing_tier_snapshot(t, Some(mark), &labels, settings, scope)
+            .landing_tier_snapshot(t, Some(mark), &labels, settings, scope, Stage::Single)
             .await?;
         require_current(events, &[], current_evt().await?)?;
         Ok(assessment)
@@ -300,6 +314,7 @@ impl Remotes {
         labels: &Labels,
         settings: &Path,
         scope: &[&str],
+        stage: Stage<'_>,
     ) -> Result<(Assessment, String)> {
         ensure!(
             hub::is_repo(t.repo)
@@ -309,8 +324,8 @@ impl Remotes {
                 && [t.head, t.main].into_iter().chain(mark).all(full_head),
             "invalid tier target"
         );
-        let merge = self.verify_target(t, mark).await?;
-        let files = self.landing_paths(t, &merge).await?;
+        let merge = self.verify_target(t, mark, stage).await?;
+        let files = self.landing_paths(t, &merge, stage).await?;
         check_scope(scope, &files)?;
         let text = std::fs::read_to_string(settings).context("cannot read landing settings")?;
         let settings =
@@ -318,7 +333,7 @@ impl Remotes {
         let gate = Gate::read(&settings, t.repo)?;
         let result = gate.assess(&files, labels)?;
         ensure!(
-            self.verify_target(t, mark).await? == merge,
+            self.verify_target(t, mark, stage).await? == merge,
             "staged merge moved"
         );
         Ok((result, text))

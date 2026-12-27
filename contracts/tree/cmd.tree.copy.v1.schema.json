@@ -201,12 +201,12 @@
             "head": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
-              "description": "The task's head."
+              "description": "The task's head. Only for a builder's train gate copy (purpose `gate`) for the last member's task, this can be the staged tip T. Verify the exact ref `refs/landing/ahead/<T>` on the repository's forge names T and fetch and verify the commit. This permission excludes test and debug replays."
             },
             "base": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
-              "description": "The commit of `main`, or a staged merge that the lander keeps on the forge, that the gate names, a full hash; never the moving branch."
+              "description": "The commit of `main`, or a staged merge that the lander keeps on the forge, that the gate names, a full hash; never the moving branch. For a train gate require published main M and verify M is an ancestor of T. The merge fast-forwards to T."
             }
           },
           "required": [

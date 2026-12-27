@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 # The program is the release build. The tests have Cargo's test profile, as the gate's
 # `cargo test` has: optimised, they would hide a stack overflow (hgl-ai#3833).
 build() {
-    cargo "$@" --locked --features integration --message-format=json > "$work/built" ||
+    cargo "$@" --locked --message-format=json > "$work/built" ||
         { cat "$work/built"; exit 1; }
 }
 build build --release --bins

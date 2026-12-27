@@ -17,7 +17,7 @@ fn with(m: &Message, names: &[&str]) -> Message {
     m
 }
 
-fn rules_changed(seq: u64) -> Message {
+pub(super) fn rules_changed(seq: u64) -> Message {
     let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
     Message::decode(&serde_json::to_vec(&e).unwrap(), Place::new("EVT", seq)).unwrap()
 }

@@ -83,6 +83,10 @@ pub struct Figures {
     pub ask_seconds: u32,
     /// How many asks have a gate under way at once. 1: only the first in line.
     pub gates_ahead: u32,
+    /// How many changes a gate of a repository-only project may cover. 0: no new gate.
+    pub batch: u32,
+    /// Maximum number of repository trains with a gate in flight.
+    pub trains: u32,
     /// How many changes a gate may stand on that are to land first. 0: each gate is on
     /// `main` alone.
     pub stack_ahead: u32,
@@ -157,6 +161,8 @@ impl Default for Figures {
             recheck_seconds: 60,
             ask_seconds: 30,
             gates_ahead: 6,
+            batch: 16,
+            trains: 4,
             stack_ahead: 0,
             risk_seconds: 60,
             git_seconds: 60,
@@ -327,7 +333,8 @@ impl Figures {
     fn line(&self) -> String {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
-             recheck_seconds {}, ask_seconds {}, gates_ahead {}, stack_ahead {}, risk_seconds {}, \
+             recheck_seconds {}, ask_seconds {}, gates_ahead {}, batch {}, trains {}, stack_ahead {}, \
+             risk_seconds {}, \
              git_seconds {}, override_wait_seconds {}, override_judge_seconds {}, \
              override_late_seconds {}, override_merge_tries {}, page_bytes {}, \
              evidence_head_pages {}, evidence_page_cache {}, evidence_index_rows {}, \
@@ -344,6 +351,8 @@ impl Figures {
             self.recheck_seconds,
             self.ask_seconds,
             self.gates_ahead,
+            self.batch,
+            self.trains,
             self.stack_ahead,
             self.risk_seconds,
             self.git_seconds,
@@ -488,6 +497,9 @@ impl Default for Gate {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    /// Explicit opt-in. Only repositories with the sole target `repository`.
+    #[serde(default)]
+    pub train_repositories: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub gate: Gate,
     pub hub: HubSettings,
@@ -521,6 +533,13 @@ impl Settings {
         let settings: Self = load_from(path, "lander")?;
         settings.wide.check()?;
         settings.figures.check()?;
+        ensure!(
+            settings
+                .train_repositories
+                .iter()
+                .all(|r| hgl_ai_kit::hub::is_repo(r)),
+            "invalid name in train_repositories"
+        );
         ensure!(
             settings
                 .full_name
@@ -583,10 +602,11 @@ impl Live {
         let settings = self.current();
         let labels = settings.hold_labels.join(", ");
         let line = format!(
-            "{}, {}, gate.stop_on_failure {}, hold_labels [{labels}]",
+            "{}, {}, gate.stop_on_failure {}, train_repositories {:?}, hold_labels [{labels}]",
             settings.figures.line(),
             settings.wide.line(),
-            settings.gate.stop_on_failure
+            settings.gate.stop_on_failure,
+            settings.train_repositories
         );
         (line, self.state.lock().expect("settings").1.clone())
     }
@@ -617,8 +637,15 @@ mod tests {
         assert!(live.current().gate.stop_on_failure);
         write("[lander.figures]\nretry_seconds=7\n")?;
         assert_eq!(live.current().figures.retry_seconds, 7);
+        assert_eq!(live.current().figures.batch, 16);
+        assert_eq!(live.current().figures.trains, 4);
+        assert!(live.current().train_repositories.is_empty());
         assert_eq!(live.current().figures.stack_ahead, 0);
         assert!(live.shown().1.is_none());
+        write("[lander.figures]\nretry_seconds=7\nbatch=0\n")?;
+        assert_eq!(live.current().figures.batch, 0);
+        let (line, error) = live.shown();
+        assert!(line.contains("batch 0") && error.is_none());
         for bad in [
             "retry_seconds=0",
             "retry_seconds='x'",
@@ -626,6 +653,8 @@ mod tests {
             "page_bytes=0",
             "risk_seconds=0",
             "gates_ahead=0",
+            "batch=-1",
+            "trains=-1",
             "stack_ahead=-1",
             "page_bytes=100000000",
             "lease_refreshes=1",

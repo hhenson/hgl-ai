@@ -1,0 +1,15 @@
+{
+  "expected_work": {
+    "jobs": [
+      {
+        "repo": "demo",
+        "schedule": "counts",
+        "source": "daily",
+        "enabled": true,
+        "first_due": "20261226T060000Z",
+        "every_seconds": 86400,
+        "grace_seconds": 300
+      }
+    ]
+  }
+}

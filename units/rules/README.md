@@ -133,6 +133,16 @@ pauses of up to a minute, also past its `until`: the write may have landed.
 A refusal is final. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
 
+On rollback keep a refusal-aware rules reader. New refusals use
+`refusal_fingerprint` even in a pending journal outcome. The reader at
+`f3a08bb2` rejects those IDs as already used. Earlier receipts containing
+both `fingerprint` and `refusal` remain readable here but that reader can
+return `Done(null)` for them. Do not downgrade across such outstanding edits.
+Before switching, compare each pending rollback's `installed` and `build`
+in `hgl-ai deploy status --json` with the active `version` and `build` in
+`document.pins.UNIT` from `hgl-ai rules show --json` (`doc.rules.rules`).
+Resolve discrepancies and verify the pending orders clear. Corrected edits need fresh IDs.
+
 ## The deputy
 
 `deputy` is optional, and the first document has none: then there is no deputy.
@@ -228,6 +238,34 @@ again or remove it with null. Even identical rows get a fresh validated
 revision. The old revision stays unproved. Other edits and due hold
 expirations wait for repair. Ticks with nothing to expire let subsequent
 account reports through.
+
+### Switch the train review base
+
+Deploy Rules, Coordinator and Lander with `train_main` support before any
+set or revert containing it. Singles and the first member use required
+`main`. Above a predecessor, a stage uses `train_main` (`stacked`, `disjoint`,
+`current` or `any`) when present and `main` otherwise.
+
+As operator, save revision N and its complete `document.review` from
+`hgl-ai rules show --json`. Stop if the policy is absent or unproved.
+Edit a copy of those rows. The [test fixture](../../contracts/rules/doc.rules.v2.examples/ok/review-train-by-risk.json)
+pairs `when.risk` of `["ordinary"]` with stage `"train_main": "stacked"`
+and `["sensitive"]` with `"train_main": "disjoint"`. Never grant ordinary
+credit for missing or unknown risk. Preserve every other selector, rule
+and path order, reviewer, proof, carry, exclusion, family and ordering
+condition. Keep every `main`.
+
+Write the edited review JSON with
+`hgl-ai rules set review "$edited" --if-revision "$N" --reason "switch train review"`.
+Verify the rows and revision with `rules show --json` and `rules log --key review`.
+To restore just review, check for intervening edits at revision R and run
+`hgl-ai rules set review "$saved" --if-revision "$R" --reason "restore prior review"`.
+`rules revert N` restores the entire document.
+
+Before rolling back any reader, use the newer Rules service to settle
+pending writes and record a compatible policy without `train_main`.
+Verify the write has settled. Keep immutable history and avoid reverting
+to incompatible revisions until all three readers support them again.
 
 ## Source
 

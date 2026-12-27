@@ -1,0 +1,602 @@
+//! Keep the normal pack, plan and default Rust harnesses separate from integration.
+use crate::{
+    finding::{Finding, Report},
+    recipe::{Recipe, StepTrigger, integration_target},
+    rust_source::re,
+    source::Source,
+    test_code::features_from,
+    test_time::integration_sites,
+    units::platform,
+};
+use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet};
+
+const EXCEPTIONS: &str = "ci/v3-tier-exceptions.tsv";
+
+fn mentions_program(run: &str) -> bool {
+    run.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(integration_target)
+}
+
+fn opts_in(pack: &str, aliases: &BTreeSet<String>) -> bool {
+    let script = pack.replace("\\\n", " ");
+    script
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .any(|l| {
+            re!(r"(^|\s)--all-features\b").is_match(l)
+                || re!(r"(^|\s)-Fintegration\b").is_match(l)
+                || mentions_program(l)
+                || re!(r#"(?:--features[=\s]+|-F[=\s]*)("[^"]*"|'[^']*'|[^\s;|&]+)"#)
+                    .captures_iter(l)
+                    .any(|args| {
+                        args[1].contains(['$', '`', '\\'])
+                            || args[1]
+                                .split(|c: char| {
+                                    !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                                })
+                                .any(|f| aliases.contains(f))
+                    })
+        })
+}
+
+type Env = BTreeMap<String, String>;
+
+// Match the runner's recipe-then-step expansion. Leave unknown references
+// visible so a dynamic feature argument fails closed.
+fn expand(text: &str, env: &Env) -> String {
+    re!(r"\$([a-zA-Z0-9_]+)|\$\{([a-zA-Z0-9_]+)\}")
+        .replace_all(text, |m: &regex::Captures<'_>| {
+            let (_, [name]) = m.extract();
+            env.get(name).cloned().unwrap_or_else(|| m[0].to_owned())
+        })
+        .into_owned()
+}
+
+fn environment(plan: &toml::Table, step: &toml::Value) -> Env {
+    let mut env = Env::new();
+    for scope in [plan.get("env"), step.get("env")].into_iter().flatten() {
+        if let Some(bindings) = scope.as_table() {
+            for (name, value) in bindings {
+                if let Some(value) = value.as_str() {
+                    env.insert(name.clone(), expand(value, &env));
+                }
+            }
+        }
+    }
+    env
+}
+
+// A shell assignment can replace an inherited value. If its value is
+// needed for feature selection we can no longer prove the selector safe.
+fn inherited(script: &str, mut env: Env) -> Env {
+    for binding in re!(r"(?:^|[\s;&|])([A-Za-z_]\w*)\+?=").captures_iter(script) {
+        env.remove(&binding[1]);
+    }
+    env
+}
+
+// Only accept a direct Cargo invocation. Install first prepares the pack
+// exercised by its tests. A printed command or shell fallback proves nothing.
+fn selects(run: &str, names: &BTreeSet<String>, pack: bool) -> bool {
+    let run = if pack {
+        run.strip_prefix("sh pack.sh && ").unwrap_or(run)
+    } else {
+        run
+    };
+    if run.contains(['\r', '\n']) {
+        return false;
+    }
+    let mut words = run.split([' ', '\t']).filter(|word| !word.is_empty());
+    if words.next() != Some("cargo") || words.next() != Some("test") {
+        return false;
+    }
+    let mut selected = BTreeSet::new();
+    let mut feature = false;
+    let mut no_run = false;
+    while let Some(word) = words.next() {
+        match word {
+            "--features" if words.next() == Some("integration") => feature = true,
+            "--no-run" => no_run = true,
+            "--test" => {
+                let Some(name) = words.next() else {
+                    return false;
+                };
+                if !integration_target(name) {
+                    return false;
+                }
+                selected.insert(name.to_owned());
+            }
+            "--locked" | "--message-format=json" | "--no-fail-fast" => {}
+            _ => return false,
+        }
+    }
+    &selected == names && feature && no_run == pack
+}
+
+pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Result<()> {
+    let mut exceptions = BTreeSet::new();
+    for (n, line) in head
+        .read(EXCEPTIONS)?
+        .unwrap_or_default()
+        .lines()
+        .enumerate()
+    {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let fields: Vec<_> = line.split('\t').map(str::trim).collect();
+        if fields.len() != 3
+            || fields.iter().any(|s| s.is_empty())
+            || !exceptions.insert((fields[0].to_owned(), fields[1].to_owned()))
+        {
+            out.push(
+                Finding::new("tests", EXCEPTIONS, "expected unique path, line and reason")
+                    .at(n + 1),
+            );
+        }
+    }
+    let mut used = BTreeSet::new();
+    let mut files = BTreeMap::new();
+    let mut manifests = BTreeMap::new();
+    let mut aliases = BTreeMap::new();
+    for path in paths {
+        let Some(root) = path.strip_suffix("/Cargo.toml") else {
+            continue;
+        };
+        let Some(unit) = root.strip_prefix("units/").filter(|u| !u.contains('/')) else {
+            continue;
+        };
+        let Some(raw) = head.read(path)? else {
+            continue;
+        };
+        if let Ok(table) = raw.parse::<toml::Table>() {
+            let names: BTreeSet<_> = table
+                .get("features")
+                .and_then(|t| t.as_table())
+                .into_iter()
+                .flat_map(|t| t.keys())
+                .filter(|key| features_from(&table, key).contains("integration"))
+                .cloned()
+                .collect();
+            aliases.insert(unit, names);
+        }
+        manifests.insert(root.to_owned(), raw);
+    }
+    let empty = BTreeSet::new();
+    let mut packs = Vec::new();
+    let mut callers: BTreeMap<String, Vec<Env>> = BTreeMap::new();
+    for path in paths {
+        let (unit, rel) = match path.as_str() {
+            "tests.toml" | "recipe.toml" | "pack.sh" => ("repository", path.as_str()),
+            _ => {
+                let Some(pair) = path.strip_prefix("units/").and_then(|s| s.split_once('/')) else {
+                    continue;
+                };
+                pair
+            }
+        };
+        // Reviewed first-unit plans also supply the pack before the unit exists.
+        let (unit, rel) = rel
+            .strip_prefix("plans/hgl-ai/")
+            .and_then(|s| s.split_once('/'))
+            .unwrap_or((unit, rel));
+        let indirect = aliases.get(unit).unwrap_or(&empty);
+        if rel.ends_with(".rs") {
+            if let Some(raw) = head.read(path)? {
+                files.insert(path.clone(), raw);
+            }
+            continue;
+        }
+        if !matches!(rel, "pack.sh" | "recipe.toml" | "tests.toml" | "Cargo.toml") {
+            continue;
+        }
+        let Some(raw) = head.read(path)? else {
+            continue;
+        };
+        if rel == "Cargo.toml" {
+            let Ok(manifest) = raw.parse::<toml::Table>() else {
+                continue;
+            };
+            if indirect.contains("default") {
+                out.push(Finding::new("tests", path, "integration must be opt-in"));
+            }
+            let mut names = BTreeSet::new();
+            for t in manifest
+                .get("test")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let name = t.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+                let src = t.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+                let gated = t
+                    .get("required-features")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|v| v.iter().any(|f| f.as_str() == Some("integration")));
+                if !integration_target(name) && !src.starts_with("integration/") && !gated {
+                    continue;
+                }
+                if !integration_target(name)
+                    || !src.starts_with("integration/")
+                    || src.contains("..")
+                    || !gated
+                {
+                    out.push(Finding::new(
+                        "tests", path,
+                        format!("{name} needs an integration name, integration/ path and required feature"),
+                    ));
+                }
+                names.insert(name.to_owned());
+            }
+            if !names.is_empty() {
+                let recipe = format!("units/{unit}/integration.toml");
+                let plan = head
+                    .read(&recipe)?
+                    .and_then(|s| Recipe::parse_integration(&s).ok());
+                let descriptor = head
+                    .read(&format!("units/{unit}/unit.toml"))?
+                    .unwrap_or_default()
+                    .parse::<toml::Table>()
+                    .unwrap_or_default();
+                let hosts: Vec<_> = descriptor
+                    .get("platforms")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| platform(v.as_str()?))
+                    .collect();
+                for step in ["pack", "integration"] {
+                    let applicable = plan
+                        .as_ref()
+                        .and_then(|plan| plan.steps.iter().find(|s| s.name == step))
+                        .filter(|s| {
+                            s.on.as_ref()
+                                .is_none_or(|ts| ts.contains(&StepTrigger::PullRequest))
+                        })
+                        .is_some_and(|s| {
+                            !hosts.is_empty()
+                                && hosts.iter().all(|&(os, arch)| {
+                                    s.run_on(os, arch)
+                                        .is_some_and(|run| selects(run, &names, step == "pack"))
+                                })
+                        });
+                    if !applicable {
+                        out.push(Finding::new(
+                            "tests",
+                            &recipe,
+                            format!(
+                                "{step} must select exactly {names:?} on every supported platform"
+                            ),
+                        ));
+                    }
+                }
+            }
+        } else if rel == "pack.sh" {
+            packs.push((path, raw, indirect));
+        } else if let Ok(plan) = raw.parse::<toml::Table>() {
+            for step in plan
+                .get("step")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let env = environment(&plan, step);
+                let mut invalid_env = false;
+                for (key, _) in env.iter().filter(|(_, v)| opts_in(v, indirect)) {
+                    invalid_env = true;
+                    out.push(Finding::new(
+                        "tests",
+                        path,
+                        format!("integration in normal step environment variable {key}"),
+                    ));
+                }
+                let Some(run) = step.get("run") else { continue };
+                let commands: Vec<_> = match run.as_table() {
+                    Some(by_os) => by_os.values().filter_map(|v| v.as_str()).collect(),
+                    None => run.as_str().into_iter().collect(),
+                };
+                for command in commands {
+                    let env = inherited(command, env.clone());
+                    let run = expand(command, &env);
+                    if run.contains("pack.sh") {
+                        let pack = path.strip_suffix(rel).unwrap().to_owned() + "pack.sh";
+                        callers.entry(pack).or_default().push(env);
+                    }
+                    let kit_program =
+                        unit == "kit" && matches!(run.as_str(), "tests/nats" | "tests/proc");
+                    let restricted = kit_program || opts_in(&run, indirect);
+                    let entry = (path.clone(), command.to_owned());
+                    if restricted && exceptions.contains(&entry) {
+                        used.insert(entry.clone());
+                    }
+                    if restricted && !invalid_env && !used.contains(&entry) {
+                        out.push(Finding::new(
+                            "tests",
+                            path,
+                            "normal step names an integration program or feature",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (path, script, indirect) in packs {
+        let restricted = match callers.get(path) {
+            Some(envs) => envs
+                .iter()
+                .any(|env| opts_in(&expand(&script, &inherited(&script, env.clone())), indirect)),
+            None => opts_in(&script, indirect),
+        };
+        if restricted {
+            out.push(Finding::new(
+                "tests",
+                path,
+                "integration or unresolved features in normal pack",
+            ));
+        }
+    }
+    for (path, lines) in integration_sites(&files, &manifests) {
+        for n in lines {
+            let line = files[&path].lines().nth(n - 1).unwrap().trim().to_owned();
+            let entry = (path.clone(), line);
+            if exceptions.contains(&entry) {
+                used.insert(entry);
+            } else {
+                out.push(
+                    Finding::new(
+                        "tests",
+                        &path,
+                        "process, server or connection in unit tests",
+                    )
+                    .at(n),
+                );
+            }
+        }
+    }
+    for (path, line) in exceptions.difference(&used) {
+        // The source and exception list land in separate areas. Allow
+        // a new row to precede the source and an obsolete row to follow it.
+        out.push(
+            Finding::new(
+                "tests",
+                EXCEPTIONS,
+                format!("unused exception {path} {line}"),
+            )
+            .advisory(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Mem;
+
+    #[test]
+    fn normal_commands_cannot_opt_in() {
+        for run in [
+            "tests/integration_serve",
+            "cd unit && tests/integration",
+            "cargo build --release --features=integration",
+            "cargo test -F 'integration'",
+            "cargo test -Fintegration",
+            "cargo test --all-features",
+        ] {
+            assert!(opts_in(run, &BTreeSet::new()), "{run}");
+        }
+        assert!(!opts_in(
+            "cargo test --no-run\n# integration is separate",
+            &BTreeSet::new()
+        ));
+    }
+
+    #[test]
+    fn feature_selectors_use_the_effective_environment_in_commands_and_packs() {
+        for command in [
+            r#"cargo test --features "$TIER""#,
+            "cargo build -F${TIER}",
+            "cargo build --features=$TIER",
+        ] {
+            for (base, step, refused) in [
+                ("full", None, true),
+                ("full", Some("safe"), false),
+                ("safe", Some("full"), true),
+                ("safe", Some("$UNRESOLVED"), true),
+            ] {
+                for script in [true, false] {
+                    let run = if script { "sh pack.sh" } else { command };
+                    let recipe = format!(
+                        "env = {{ TIER = '{base}' }}\n[[step]]\nrun = '{run}'\n{}",
+                        step.map(|v| format!("env = {{ TIER = '{v}' }}"))
+                            .unwrap_or_default()
+                    );
+                    let tree = Mem::new([
+                        (
+                            "units/a/Cargo.toml",
+                            "[features]\nfull=['integration']\nintegration=[]\nsafe=[]",
+                        ),
+                        ("units/a/recipe.toml", &recipe),
+                        ("units/a/pack.sh", if script { command } else { "true" }),
+                    ]);
+                    let mut out = Report::new("units");
+                    check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
+                    assert_eq!(!out.findings().is_empty(), refused, "{recipe} {command}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_calls_include_imports_and_client_sends_but_not_maps() {
+        let tree = Mem::new([(
+            "units/a/tests/http.rs",
+            r#"
+            use reqwest::{get, Client as Http};
+            use reqwest::get as fetch;
+            async fn example() {
+                get(url).await;
+                fetch(url).await;
+                reqwest::Client::new().get(url).send().await;
+                let http = Http::new();
+                let request = http.post(url);
+                request.send().await;
+                map.get(url);
+                tx.send(value);
+            }
+        "#,
+        )]);
+        let mut out = Report::new("units");
+        check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
+        let lines: Vec<_> = out.findings().iter().filter_map(|f| f.line).collect();
+        assert_eq!(lines, [5, 6, 7, 10]);
+    }
+
+    #[test]
+    fn the_command_must_run_the_selected_tests_and_propagate_failure() {
+        let names = BTreeSet::from(["integration_live".to_owned()]);
+        let run = "cargo test --features integration --test integration_live";
+        for pack in [true, false] {
+            let cmd = if pack {
+                format!("{run} --no-run")
+            } else {
+                run.to_owned()
+            };
+            assert!(selects(&cmd, &names, pack));
+            assert!(!selects(&format!("echo {cmd}"), &names, pack));
+            assert!(!selects(&format!("{cmd} || true"), &names, pack));
+            assert!(!selects(&format!("{cmd} -- --list"), &names, pack));
+        }
+    }
+
+    #[test]
+    fn staged_exceptions_are_advisory_and_unlisted_commands_still_fail() {
+        let tree = Mem::new([
+            (
+                EXCEPTIONS,
+                "units/sample/tests/a.rs\tlet old = Command::new(x);\tinspects arguments",
+            ),
+            (
+                "units/sample/tests/a.rs",
+                "fn test(){std::process::Command::new(x);}",
+            ),
+        ]);
+        let mut out = Report::new("units");
+        check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
+        assert_eq!(out.findings().len(), 2);
+        for f in out.findings() {
+            assert_eq!(f.advisory, f.file == EXCEPTIONS);
+        }
+    }
+
+    #[test]
+    fn integration_requires_a_named_target_and_both_recipe_steps() {
+        let tree = Mem::new([
+            (
+                "units/sample/Cargo.toml",
+                r#"
+                [features]
+                default = ["integration"]
+                integration = []
+                [[test]]
+                name = "serve"
+                path = "tests/serve.rs"
+                required-features = ["integration"]
+            "#,
+            ),
+            ("tests.toml", "[[step]]\nrun='tests/integration_landing'"),
+        ]);
+        let mut out = Report::new("units");
+        check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
+        assert_eq!(out.findings().len(), 5, "{:?}", out.findings());
+    }
+
+    #[test]
+    fn features_custom_roots_and_conditional_programs_cannot_bypass_the_guard() {
+        let tree = Mem::new([
+            (
+                "units/sample/Cargo.toml",
+                r#"
+                [features]
+                default = ["full"]
+                full = ["extra"]
+                extra = ["integration"]
+                integration = []
+                [[test]]
+                name = "integration_live"
+                path = "integration/live.rs"
+                required-features = ["integration"]
+                [[test]]
+                name = "smoke"
+                path = "smoke.rs"
+            "#,
+            ),
+            (
+                "units/sample/unit.toml",
+                r#"platforms = ["linux-x86_64","macos-arm64"]"#,
+            ),
+            ("units/sample/pack.sh", "cargo build --features full"),
+            (
+                "units/sample/recipe.toml",
+                r#"
+                env = { PACK_FLAGS = "--features full" }
+                [[step]]
+                run = "cargo test $PACK_FLAGS"
+                env = { EXTRA = "--all-features" }
+            "#,
+            ),
+            (
+                "units/sample/smoke.rs",
+                "fn start(){std::process::Command::new(program);}",
+            ),
+            (
+                "units/sample/tests/remote.rs",
+                "fn remote(){reqwest::get(url);}",
+            ),
+            (
+                "units/sample/integration.toml",
+                r#"
+                repo = "hgl-ai"
+                unit = "sample"
+                [[step]]
+                name = "pack"
+                on = ["nightly","release"]
+                run = "cargo test --features integration --test integration_live --no-run"
+                [[step]]
+                name = "integration"
+                platforms = ["linux"]
+                run = "cargo test --features integration --test integration_live"
+            "#,
+            ),
+        ]);
+        let mut out = Report::new("units");
+        check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
+        assert_eq!(out.findings().len(), 8, "{:?}", out.findings());
+    }
+
+    #[test]
+    fn only_the_separate_program_starts_a_server_or_child() {
+        let tree = Mem::new([
+            ("units/sample/Cargo.toml", "[lib]\npath='src/root.rs'"),
+            ("units/sample/src/root.rs", "include!(\"lib.rs\");"),
+            ("units/sample/src/lib.rs", "#[cfg(test)] mod tests;"),
+            (
+                "units/sample/src/tests.rs",
+                "use std::process::Command as Child;\nfn start(){Child::new(\"hgl\");}\nfn serve(){TcpListener::bind(addr);}\nfn remote(){TcpStream::connect(addr);}",
+            ),
+            (
+                "units/sample/integration/live.rs",
+                "fn serve(){TcpListener::bind(addr);}",
+            ),
+            (
+                "units/sample/tests.toml",
+                "[[step]]\nrun='tests/integration_live'",
+            ),
+            ("units/sample/pack.sh", "cargo build --features integration"),
+        ]);
+        let mut out = Report::new("units");
+        check(&tree, &tree.paths().unwrap(), &mut out).unwrap();
+        assert_eq!(out.findings().len(), 5, "{:?}", out.findings());
+    }
+}

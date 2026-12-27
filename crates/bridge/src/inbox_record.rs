@@ -774,8 +774,7 @@ impl<B: BusApi> Bridge<B> {
                     st.release.fence.as_ref().map(|f| f.generation),
                     remote.fence.as_ref().map(|f| f.generation)
                 ),
-            )
-            .await;
+            );
             return Err(BusError::LeaseLost { name: lock_name });
         }
         Ok(())
@@ -810,8 +809,7 @@ impl<B: BusApi> Bridge<B> {
                     st.release.fence.as_ref().map(|f| f.generation),
                     remote.fence.as_ref().map(|f| f.generation)
                 ),
-            )
-            .await;
+            );
             return Err(BusError::LeaseLost { name: lock_name });
         }
         let mut newly_persisted = 0usize;
@@ -1173,8 +1171,7 @@ impl<B: BusApi> Bridge<B> {
                             my_fence.generation,
                             remote.fence.as_ref().map(|f| f.generation)
                         ),
-                    )
-                    .await;
+                    );
                     return Err(BusError::LeaseLost { name: lock_name });
                 }
                 if remote == rec {

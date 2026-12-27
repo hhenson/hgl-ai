@@ -1,4 +1,4 @@
-//! Hold the forge's database and the source branch from Git's `prepared` phase
+//! Hold the forge's database and every source branch from Git's `prepared` phase
 //! until the push has committed or aborted.
 //!
 //! A hook ends before Git commits, so a second process keeps the locks. The
@@ -7,12 +7,13 @@
 //! not even a restart of the forge. It never ends a push itself, because Git
 //! moves main and the mark one after the other.
 use super::{
-    Config, Land, Place, Refusal, Update, What, facts, hub, identity, record::Record, report, wait,
-    within,
+    Config, Place, Refusal, Update, What, facts, hub, identity, record::Record, report,
+    settings_unchanged, train::Landing, wait, within,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader, Read, Write},
     os::{
@@ -22,7 +23,7 @@ use std::{
             process::CommandExt,
         },
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -35,7 +36,7 @@ pub(super) struct Request {
     pub repo: u64,
     /// The identity that the attempt names.
     pub receiver: String,
-    pub land: Land,
+    pub land: Landing,
     pub all: Vec<Update>,
 }
 
@@ -107,14 +108,20 @@ pub(super) fn start(place: &Place, ask: &Request, end: Instant) -> Result<()> {
 
 /// Run by the `committed` or `aborted` hook. Returns once the locks are gone,
 /// so that the forge's own work after the push does not wait for them. True if
-/// the holder says in time that both were kept until now. It asks them one after
+/// the holder says in time that all were kept until now. It asks them one after
 /// the other, so its answer may take `answer_wait` for each, and once more for
 /// itself. The figure is the holder's own: an edit now is for the next push.
 pub(super) fn release(place: &Place) -> bool {
     let kept = || -> Result<String> {
         let file = answer_wait(place);
         // Without the file there is no holder.
-        let limit = wait(&std::fs::read_to_string(&file)?)? * 3;
+        let saved = std::fs::read_to_string(&file)?;
+        // One Git transaction per source repository, then SQLite and the
+        // holder. A single-source holder stores only the wait.
+        let limit = match saved.split_once('\n') {
+            Some((time, count)) => wait(time)? * count.parse::<u32>()?,
+            None => wait(&saved)? * 3,
+        };
         std::fs::remove_file(&file)?;
         let (_dir, path) = socket(place)?;
         let mut text = String::new();
@@ -152,6 +159,16 @@ pub(super) struct Locker {
 }
 
 impl Locker {
+    /// A process that died during the remaining checks can no longer
+    /// guarantee its lock. Refuse while Git still waits for our answer.
+    pub fn check(&mut self) -> Result<()> {
+        ensure!(
+            self.child.try_wait()?.is_none(),
+            "a lock was lost before acceptance"
+        );
+        Ok(())
+    }
+
     pub fn start(cmd: &mut Command) -> Result<Self> {
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -195,20 +212,28 @@ impl Drop for Locker {
     }
 }
 
-/// A Git transaction on the source branch that only verifies it. While it is
-/// prepared, no push, edit, deletion or rename can change the branch.
+/// One verify-only transaction per source repository. Git keeps all of its
+/// branches locked together, including when the source is a fork.
 struct SourceLock(Locker);
 
 impl SourceLock {
-    fn take(cfg: &Config, at: &facts::Binding, head: &str) -> Result<Self> {
+    fn take(cfg: &Config, dir: &Path, branches: BTreeMap<&str, &str>) -> Result<Self> {
         let ms = wait(&cfg.source_wait)?.as_millis();
         let mut lock = Locker::start(
-            facts::git_in(&at.dir)
+            facts::git_in(dir)
                 .args(["-c", &format!("core.filesRefLockTimeout={ms}")])
                 .args(["update-ref", "--stdin"]),
         )?;
         let ask = lock.ask.as_mut().context("no pipe")?;
-        write!(ask, "start\nverify {} {head}\nprepare\n", at.branch)?;
+        writeln!(ask, "start")?;
+        for (branch, head) in branches {
+            ensure!(
+                !branch.bytes().any(|b| b.is_ascii_whitespace() || b == 0),
+                "invalid source branch"
+            );
+            writeln!(ask, "verify {branch} {head}")?;
+        }
+        writeln!(ask, "prepare")?;
         ask.flush()?;
         for want in ["start: ok", "prepare: ok"] {
             let mut line = String::new();
@@ -224,6 +249,39 @@ impl SourceLock {
 
     fn release(mut self, limit: Duration) -> bool {
         self.0.release("abort\n", "abort: ok", limit)
+    }
+}
+
+impl Request {
+    /// The database lock fixes the bindings. Take *all* source locks before
+    /// reading any visit or digest. An error drops every transaction so far.
+    fn sources(&self, db: &mut facts::Database) -> Result<Vec<SourceLock>> {
+        let mut bindings = Vec::new();
+        for input in self.land.inputs() {
+            let at = facts::bind(db, &self.cfg, &self.dir, self.repo, input.pr)?;
+            bindings.push((input, at));
+        }
+        let mut repos = BTreeMap::new();
+        for (input, at) in &bindings {
+            let (_, branches) = repos
+                .entry(at.directory()?)
+                .or_insert_with(|| (at.dir.as_path(), BTreeMap::new()));
+            let old = branches.insert(at.branch.as_str(), input.head);
+            ensure!(
+                old.is_none_or(|head| head == input.head),
+                "inconsistent source heads"
+            );
+        }
+        let mut locks = Vec::new();
+        for (dir, branches) in repos.into_values() {
+            locks.push(SourceLock::take(&self.cfg, dir, branches)?);
+        }
+        for (input, at) in bindings {
+            let (now, _) = at.source(db, self.repo, input.pr, input.issues)?;
+            now.require(&input)
+                .with_context(|| format!("pull request {}", input.pr))?;
+        }
+        Ok(locks)
     }
 }
 
@@ -328,16 +386,13 @@ fn held(place: &Place, text: &str) -> Result<()> {
     let hub_wait = wait(&cfg.hub_wait)?;
     let runtime = hub::runtime()?;
     // Connect first: an absent hub then costs the forge no waiting.
-    let reader = match &land.evidence {
+    let reader = match land.evidence() {
         Some(_) => Some(hub::within(&runtime, hub_wait, hub::Reader::open(cfg))?),
         None => None,
     };
     // Every write of the forge waits from here: rebinding, dismissal, labels.
     let mut db = facts::Database::open(cfg, "BEGIN IMMEDIATE")?;
-    let at = facts::bind(&mut db, cfg, &ask.dir, ask.repo, land.pr)?;
-    let source = SourceLock::take(cfg, &at, &land.head)?;
-    let (now, _) = at.source(&mut db, ask.repo, land.pr, land.issues())?;
-    now.require(land)?;
+    let mut sources = ask.sources(&mut db)?;
     let record = || Record::open(place, ask.repo);
     // Any wait for the record's lock comes before the hub is read.
     let mut own = record()?;
@@ -349,16 +404,24 @@ fn held(place: &Place, text: &str) -> Result<()> {
     );
     // The hub shares no transaction with Git, so it is read last. A write that
     // it stored before this read refuses the attempt; a later one follows it.
-    if let (Some(evidence), Some(reader)) = (&land.evidence, reader) {
-        evidence.settings_unchanged(cfg)?;
-        hub::within(&runtime, hub_wait, reader.unchanged(&evidence.hub))?;
+    if let (Some((settings, hub)), Some(reader)) = (land.evidence(), reader) {
+        settings_unchanged(settings, cfg)?;
+        hub::within(&runtime, hub_wait, reader.unchanged(hub))?;
     }
     drop(runtime);
     let (_dir, path) = socket(place)?;
     // Left by a holder that was killed. The number is free, so its push ended.
     let _ = std::fs::remove_file(&path);
     let line = UnixListener::bind(&path)?;
-    std::fs::write(answer_wait(place), &cfg.answer_wait)?;
+    for source in &mut sources {
+        source.0.check()?;
+    }
+    db.check()?;
+    let mut saved = cfg.answer_wait.clone();
+    if sources.len() > 1 {
+        saved.push_str(&format!("\n{}", sources.len() + 2));
+    }
+    std::fs::write(answer_wait(place), saved)?;
     own.prepare(&cfg.main(), &ask.all)?;
     drop(own);
     // Git goes on only if its hook reads this. An error here still refuses.
@@ -370,7 +433,11 @@ fn held(place: &Place, text: &str) -> Result<()> {
         return Err(err.into());
     }
     let hook = ended(&line, &push);
-    let kept = [source.release(limit), db.release(limit)] == [true; 2];
+    let mut kept = true;
+    for source in sources {
+        kept &= source.release(limit);
+    }
+    kept &= db.release(limit);
     let _ = std::fs::remove_file(&path);
     if hook.is_none() {
         let _ = std::fs::remove_file(answer_wait(place));
@@ -381,14 +448,17 @@ fn held(place: &Place, text: &str) -> Result<()> {
             Err(err) => Some(format!("its end is not recorded: {err:#}")),
         };
         if let Some(why) = why {
-            let text = format!(
-                "the push that lands pull request {} at {} was killed, and {why}. Nothing lands \
-                 until the operator has checked the repository and run `renew {}`",
-                land.pr, land.head, ask.repo
-            );
-            let land = Some((land.pr, land.head.as_str()));
-            let told = report::tell(place, What::EndUnknown, land, &text);
-            report::send(place, vec![told], true);
+            let mut told = Vec::new();
+            for input in land.inputs() {
+                let text = format!(
+                    "the push that lands pull request {} at {} was killed, and {why}. Nothing lands \
+                     until the operator has checked the repository and run `renew {}`",
+                    input.pr, input.head, ask.repo
+                );
+                let member = Some((input.pr, input.head));
+                told.push(report::tell(place, What::EndUnknown, member, &text));
+            }
+            report::send(place, told, true);
         }
     }
     // The hook reads until the connection closes.
