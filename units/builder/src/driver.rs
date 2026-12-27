@@ -262,6 +262,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         tests: Tests::default(),
         warnings_total: 0,
         warnings: BTreeMap::new(),
+        cxx_cache_unsaved: None,
         admission: None,
     }
 }
@@ -295,8 +296,18 @@ pub(crate) struct CxxCandidate {
     repo: String,
 }
 
+/// A passing build whose cache this lane could not take, for want of a store.
+const NO_STORE: &str = "checkout tree or C++ cache store unavailable";
+
 impl CxxCandidate {
-    pub(crate) fn finish(self, ws: &Workspace, status: BuildStatus, cancel: &Cancel) {
+    /// Publish it. The answer is why a passing build's cache was not saved, for the
+    /// summary ([`Summary::cxx_cache_unsaved`]).
+    pub(crate) fn finish(
+        self,
+        ws: &Workspace,
+        status: BuildStatus,
+        cancel: &Cancel,
+    ) -> Option<String> {
         if cancel.is_cancelled() {
             tracing::warn!(
                 build = %self.build,
@@ -304,6 +315,7 @@ impl CxxCandidate {
                 reason = "build cancelled",
                 "skipping C++ cache candidate"
             );
+            None
         } else if status != BuildStatus::Pass {
             tracing::warn!(
                 build = %self.build,
@@ -311,13 +323,20 @@ impl CxxCandidate {
                 reason = "packing did not pass",
                 "skipping C++ cache candidate"
             );
-        } else if let Err(error) = self.store.publish(ws, &self.tree, self.tracked_profiles) {
-            tracing::warn!(
-                build = %self.build,
-                repo = %self.repo,
-                %error,
-                "skipping C++ cache candidate"
-            );
+            None
+        } else {
+            match self.store.publish(ws, &self.tree, self.tracked_profiles) {
+                Ok(unsaved) => unsaved.map(str::to_owned),
+                Err(error) => {
+                    tracing::warn!(
+                        build = %self.build,
+                        repo = %self.repo,
+                        %error,
+                        "skipping C++ cache candidate"
+                    );
+                    Some(crate::redact::single_line(&error.to_string(), 240))
+                }
+            }
         }
     }
 }
@@ -1220,7 +1239,7 @@ fn drive_inner<const WIDTH: usize>(
         scratch_root,
         checks_proof_base,
     };
-    let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
+    let mut driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
     let tree = context.tree;
     // Still under the build slot lease. Only a passing build on the active
     // recipe whose selected cache steps all passed can contribute a candidate.
@@ -1252,11 +1271,14 @@ fn drive_inner<const WIDTH: usize>(
         {
             Some("build did not pass")
         } else if tree.is_none() || store.is_none() {
-            Some("checkout tree or C++ cache store unavailable")
+            Some(NO_STORE)
         } else {
             None
         };
         if let Some(reason) = skip {
+            if reason == NO_STORE {
+                driven.summary.cxx_cache_unsaved = Some(reason.into());
+            }
             tracing::warn!(
                 build = %meta.id,
                 repo = %recipe.repo,
@@ -1275,7 +1297,8 @@ fn drive_inner<const WIDTH: usize>(
             if let Some(slot) = deferred {
                 *slot = Some(pending);
             } else {
-                pending.finish(ws, driven.summary.status, cancel);
+                driven.summary.cxx_cache_unsaved =
+                    pending.finish(ws, driven.summary.status, cancel);
             }
         }
     }

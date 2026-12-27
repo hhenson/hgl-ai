@@ -319,6 +319,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Only active-recipe builds qualify. A worktree or `--recipe-rev` run,
   including a review import, cannot contribute a candidate.
   A cache the supervisor does not take stays in the job for ordinary slot cleanup.
+  If a passing build's cache was to be saved and could not be, the summary says
+  `C++ cache not saved: <reason>`.
 
   Before steps start, the supervisor fetches forge `main` through the lane's
   checkout transport. A matching tree on its first-parent history advances
@@ -328,7 +330,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   in the fresh cache too. A failed lookup leaves ordinary compilation available.
   Eviction starts with the oldest candidates and skips all active readers.
 
-  The supervisor keeps `builder/cxx-store` across lane takeovers. An
+  The supervisor keeps the store across lane takeovers. A v3 builder has it at
+  `<work_root>/.builder/cxx-store`, beside the checkouts, since a rename into it
+  crosses no mount there (hgl-ai#6257). It empties the former `cxx-store` in its
+  own root. An
   incompatible index starts empty. An unindexed entry that is still in
   use or cannot be removed consumes the whole collection budget until a
   sweep reclaims it. Existing seeds remain readable. A profiled macOS step

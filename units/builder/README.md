@@ -919,9 +919,12 @@ another build has it, this one goes on without a seed, or keeps no candidate. A 
 `gate`, `ready`, `artifact` or `release` build on the unmodified landed recipe publishes
 its cache as a candidate; the next build whose fetched `main` first-parent history holds
 that tree promotes it to the lane's seed (#5707). Each seed lives sealed read-only under
-`<root>/cxx-store/entry-<nonce>/cache`, outside every job and checkout, and `cap` grants
+`<work_root>/.builder/cxx-store/entry-<nonce>/cache`, outside every job and checkout, and `cap` grants
 later steps read-only access to that directory alone (`--readable`, never `--writable`,
-under Landlock on Linux and Seatbelt on macOS).
+under Landlock on Linux and Seatbelt on macOS). `<work_root>` is tree's. A build's cache
+gets there by a rename, which cannot cross a mount, so the store is not in the builder's
+own root (#6257). Where the cache of such a build cannot be saved, its summary and
+`build status` say `C++ cache not saved: <reason>`.
 
 Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
 reach, run no server that starts programs for a client it does not

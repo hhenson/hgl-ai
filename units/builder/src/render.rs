@@ -405,6 +405,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             shown_kinds.join(", ")
         );
     }
+    if let Some(why) = &s.cxx_cache_unsaved {
+        let _ = writeln!(o, "C++ cache not saved: {}", cut(why, width));
+    }
     let location = if s.log_dir.is_empty() {
         String::new()
     } else {
@@ -1238,6 +1241,9 @@ fn status_warnings(out: &mut String, row: &Value) {
 }
 
 fn status_extras(out: &mut String, row: &Value) {
+    if let Some(why) = opt_str(row, "cxx_cache_unsaved") {
+        let _ = writeln!(out, "C++ cache not saved: {}", clean(why, 240));
+    }
     if let Some(plan) = row.get("test_plan").and_then(Value::as_array)
         && !plan.is_empty()
     {

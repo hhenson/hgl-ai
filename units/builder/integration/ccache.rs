@@ -479,7 +479,10 @@ int main() { puts(captured); }
 fn cross_job_objects_follow_compiler_inputs() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let local = Local::new(root.join("lane"), Default::default(), Default::default());
+    // The lane's root on another disk than the checkouts, as on a live host (hgl-ai#6257).
+    let lane = super::store::tests::other_disk();
+    let local = Local::new(lane.path().into(), Default::default(), Default::default());
+    let local = local.cxx_cache_gib(1);
     let recipe = crate::Recipe::parse(include_str!("../tests/fixtures/ccache.toml")).unwrap();
     let (step, suffix) = if cfg!(target_os = "macos") {
         ("macos-sdk-plain", "pch")
@@ -813,27 +816,18 @@ fn stats_logs_share_the_cutoff_and_reject_links() {
 // Two successive first-parent commits have the same tree. Give the third
 // build only the second cache, which contains no locally compiled results.
 fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, cxx: &str) {
-    let lane = root.join("seed #1 %");
+    let work = root.join("seed #1 %");
     let tree = "c".repeat(40);
     let mut history = String::new();
     let mut previous = None;
     for i in 1..=3 {
-        let job = root.join(format!("replay {i}"));
-        fs::create_dir(&job).unwrap();
-        let path = job.display().to_string();
-        let ws = Workspace {
-            src: path.clone(),
-            build: path.clone(),
-            tmp: path.clone(),
-            job: Some(path.clone()),
-            clone: None,
-            base_sha: None,
-            slot: false,
-        };
+        let ws = super::store::tests::tree_workspace(&work, &format!("replay {i}"));
+        let job = PathBuf::from(&ws.build);
+        let path = ws.build.clone();
         let tools = local
             .ccache_tools(&ws, source, &job, &Cancel::default())
             .unwrap();
-        let mut store = CxxStore::new(&lane, "demo", 1 << 30);
+        let mut store = local.store_for(&ws, "demo");
         store.seed = store.select(&history).unwrap();
         if i > 1 {
             let seed = store.seed.as_ref().unwrap();
@@ -910,5 +904,5 @@ fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, 
         assert!(!job.join("ccache").exists());
         history = format!("{} {tree}\n{history}", i.to_string().repeat(40));
     }
-    super::super::remove_dir(&lane).unwrap();
+    super::super::remove_dir(&work.join(".builder")).unwrap();
 }

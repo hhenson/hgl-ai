@@ -638,6 +638,9 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
         let (summary, cache_kept) = run_gate(active, fail_step, trimmed, false);
         assert_eq!(summary.status, want_status, "{want_reason}");
         assert_eq!(cache_kept, want_cache_kept, "{want_reason}");
+        // Only a cache that was to be saved and could not be is in the summary (#6257).
+        let unsaved = trimmed.then_some(want_reason);
+        assert_eq!(summary.cxx_cache_unsaved.as_deref(), unsaved);
         let log = sink.take();
         assert!(log.contains("WARN"), "{log}");
         assert!(log.contains("skipping C++ cache candidate"), "{log}");
@@ -655,6 +658,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
     // unpromoted until its tree appears on main's first-parent history.
     let (first, cache_kept) = run_gate(true, None, false, false);
     assert_eq!(first.status, BuildStatus::Pass);
+    assert_eq!(first.cxx_cache_unsaved, None);
     assert!(!cache_kept);
     let log = sink.take();
     assert!(log.contains("published C++ cache candidate"), "{log}");
@@ -814,7 +818,7 @@ async fn gate_cache_candidates_renew_seed_and_log_skip_reasons() {
                 .unwrap()
                 .is_none()
         );
-        pending.finish(&ws, final_status, &cancel);
+        assert_eq!(pending.finish(&ws, final_status, &cancel), None);
         let log = sink.take();
         if final_status == BuildStatus::Pass {
             assert!(!cache.exists());

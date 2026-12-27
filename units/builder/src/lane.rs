@@ -1624,7 +1624,7 @@ impl Lane {
             }
         }
         if let Some(candidate) = cxx_candidate {
-            candidate.finish(&job.ws, summary.status, cancel);
+            summary.cxx_cache_unsaved = candidate.finish(&job.ws, summary.status, cancel);
         }
         self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
