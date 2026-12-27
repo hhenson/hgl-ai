@@ -483,6 +483,10 @@ impl Worker {
             _ = service.wait(|_| false) => return Ok(service.join().await?),
             held = lock => held?,
         };
+        // Stop may have arrived between the first poll and the lock grant.
+        if futures::poll!(&mut stop).is_ready() {
+            return Ok(service.stop().await?);
+        }
         let drain = self.handover();
         let mut jobs = tokio::spawn(self.run());
         tokio::select! {
@@ -823,6 +827,30 @@ mod tests {
         stop.notify_one();
         grant.notify_one();
         serving.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_lock_grant_exits_as_standby() {
+        let (_, _, h) = hub();
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Fixture(dir.path().into(), Default::default());
+        let (service, worker) = backend.open(&h).await;
+        let stop = tokio::sync::Notify::new();
+        let lock = tokio::sync::Mutex::new(());
+        let grant = async {
+            let guard = lock.lock().await;
+            stop.notify_one();
+            Ok(guard)
+        };
+        let checkpoints = std::cell::Cell::new(0);
+        worker
+            .serve(service, grant, stop.notified(), || {
+                checkpoints.set(checkpoints.get() + 1);
+            })
+            .await
+            .unwrap();
+        assert_eq!(checkpoints.get(), 0);
+        assert!(lock.try_lock().is_ok());
     }
 
     #[tokio::test(start_paused = true)]
