@@ -40,55 +40,6 @@ fn track_since(first_seen: &mut FirstSeen, key: &str, now: DateTime<Utc>) -> Dat
     parse_stamp(stamp).unwrap_or(now)
 }
 
-/// The tester resets idle_since on every step start or loss of spare capacity.
-pub fn test_queue(row: &Value, now: DateTime<Utc>) -> Option<Stall> {
-    let host = row["host"].as_str()?;
-    let waiting = row["waiting"].as_u64()?;
-    let slots = row["in_force"]["figures"]["slots"].as_u64()?;
-    let free = slots.saturating_sub(row["used"].as_u64()?);
-    let since = parse_stamp(row["idle_since"].as_str()?)?;
-    let seconds = row["queue_stall_seconds"].as_u64().unwrap_or(180);
-    let limit = TimeDelta::try_seconds(seconds.try_into().ok()?)?;
-    if waiting == 0 || free == 0 || seconds == 0 || now - since < limit {
-        return None;
-    }
-    Some(Stall::simple(
-        format!("test-queue:{host}"),
-        None,
-        json!({
-            "kind":"test_queue", "host":host, "waiting":waiting, "free":free,
-            "since":utc_stamp(since), "limit":limit_secs("queue_stall_seconds", limit)
-        }),
-        format!(
-            "{host} has {waiting} tests queued and {free} free places, no step started for {}s",
-            (now - since).num_seconds()
-        ),
-    ))
-}
-
-#[test]
-fn queued_tests_need_spare_places_and_a_full_idle_interval() {
-    let since = parse_stamp("20261227T123000Z").unwrap();
-    let mut row = json!({"host":"test-a","waiting":4,"used":15,
-        "in_force":{"figures":{"slots":16}},"idle_since":utc_stamp(since)});
-    let now = since + TimeDelta::seconds(180);
-    assert!(test_queue(&row, now - TimeDelta::seconds(1)).is_none());
-    let stall = test_queue(&row, now).unwrap();
-    assert!(crate::schema::accepts("evt.watcher.stall.v3", &stall.body));
-    row["queue_stall_seconds"] = 181.into();
-    assert!(test_queue(&row, now).is_none());
-    row["queue_stall_seconds"] = 30.into();
-    assert!(test_queue(&row, now).is_some());
-    row["idle_since"] = utc_stamp(now).into();
-    assert!(test_queue(&row, now).is_none());
-    row["idle_since"] = utc_stamp(since).into();
-    row["used"] = 16.into();
-    assert!(test_queue(&row, now).is_none());
-    row["used"] = 0.into();
-    row["waiting"] = 0.into();
-    assert!(test_queue(&row, now).is_none());
-}
-
 /// Canonical string key for a `seat-parts.v1` JSON object.
 pub fn parts_key(parts: &Value) -> Option<String> {
     serde_json::from_value::<hgl_ai_kit::hub::Seat>(parts.clone())

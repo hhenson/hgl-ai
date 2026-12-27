@@ -12,7 +12,7 @@ report ("The report") and times the gates ("Gate speed").
   `override` with `skip` and `unskip`.
 - Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
   `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, `evt.builder.fault.v1`,
-  `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`, `evt.watcher.stall.v3`,
+  `evt.release.published.v1`, `evt.release.stopped.v1`, `evt.watcher.stall.v2`,
   `evt.scheduler.tick.v1`, `evt.lander.landed.v1`, `evt.owner.answer.v1`, every
   `evt.<unit>.override` (`override-record.v1`), `doc.rules.v2`, `doc.owner.thread.v1`,
   `doc.state.{unit.v1,pr.v1,seat.v2,host.v1,task.v1,day.v1}`, `doc.builder.build.v2`

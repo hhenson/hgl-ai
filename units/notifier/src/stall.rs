@@ -1340,7 +1340,6 @@ pub fn key(b: &Value) -> String {
         "non_active_builder" => format!("non_active_builder:{}", text(b, "builder")),
         "builder_restarts" => format!("builder_restarts:{}", text(b, "builder")),
         "shutdown_requeues" => format!("shutdown_requeues:{}", text(b, "builder")),
-        "test_queue" => format!("test_queue:{}", text(b, "host")),
         "queued_build" => format!("queued_build:{}", text(b, "build_id")),
         "overdue_build" => format!(
             "overdue_build:{}:{}",
@@ -1492,13 +1491,6 @@ fn detail(on: &str, b: &Value) -> String {
                 text(b, "builder")
             )
         }
-        "test_queue" => format!(
-            "{} has {} queued tests and {} free places, no step started since {}",
-            text(b, "host"),
-            num(b, "waiting"),
-            num(b, "free"),
-            text(b, "since")
-        ),
         "queued_build" => format!(
             "build {} queued on {} for {}s",
             text(b, "build_id"),

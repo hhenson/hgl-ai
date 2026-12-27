@@ -229,9 +229,10 @@ over, as where a launch record proves nothing, ends with the error.
 
 During hand-over, `test resources` and `test status RUN` show the outgoing
 process ID and the run IDs it still holds. The host row records when a queue
-first has a free place and resets that time on a step start. The watcher
-reports `test_queue` after `[tester] queue_stall_seconds` (default 180,
-0 disables it, restart to change).
+first has a free place and resets that time on a step start. It also reports
+the threshold for the queue alert tracked in #6292. Set `queue_stall_seconds`
+under `[tester]` and restart to change the default of 180 seconds. Zero
+disables the alert.
 
 Each step starts by the tester's own program, inside cap. The tester keeps a copy of itself
 for that, in `program` of its `root`, from its start to its end. So a roll that replaces the

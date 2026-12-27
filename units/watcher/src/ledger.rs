@@ -188,14 +188,14 @@ pub(crate) async fn publish_scoped(
         let Some(stall) = by_key.get(key.as_str()) else {
             continue;
         };
-        let (contract, version) = stall.contract();
-        if !schema::accepts(contract, &stall.body) {
-            let why = format!("{key}: invalid {contract}");
-            first_err.get_or_insert(HubError::Invalid(why));
+        if !schema::accepts("evt.watcher.stall.v2", &stall.body) {
+            first_err.get_or_insert_with(|| {
+                HubError::Invalid(format!("{key}: invalid evt.watcher.stall.v2"))
+            });
             continue;
         }
         let mut draft = Draft::new("evt.watcher.stall", stall.body.clone())
-            .v(version)
+            .v(2)
             .id(&fault.event_id);
         if let Some(about) = &stall.about {
             draft = draft.about(about.clone());

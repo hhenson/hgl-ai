@@ -34,9 +34,9 @@ pub async fn run_check(hub: &dyn Hub) -> Result<Done> {
     let bodies: Vec<Value> = stalls.iter().map(|s| s.body.clone()).collect();
     if let Some(stall) = stalls
         .iter()
-        .find(|stall| !schema::accepts(stall.contract().0, &stall.body))
+        .find(|stall| !schema::accepts("evt.watcher.stall.v2", &stall.body))
     {
-        return Err(anyhow!("{}: invalid {}", stall.key, stall.contract().0));
+        return Err(anyhow!("{}: invalid evt.watcher.stall.v2", stall.key));
     }
     let mut text = String::new();
     if stalls.is_empty() {

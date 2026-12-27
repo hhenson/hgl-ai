@@ -68,9 +68,8 @@ pub(crate) fn is_override(kind: &str) -> bool {
 }
 
 /// The contract and major version of an event that the unit reads.
-pub(crate) fn contract(kind: &str, version: u32) -> Option<(String, u32)> {
+pub(crate) fn contract(kind: &str) -> Option<(String, u32)> {
     match kind {
-        STALL if version == 3 => Some((format!("{kind}.v3"), 3)),
         DECISION | STALL => Some((format!("{kind}.v2"), 2)),
         QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | LANDED | ANSWER => {
             Some((format!("{kind}.v1"), 1))
@@ -819,7 +818,7 @@ impl Unit for Notify {
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
         let kind = msg.env.kind.as_str();
-        let Some((id, v)) = contract(kind, msg.env.v) else {
+        let Some((id, v)) = contract(kind) else {
             return Handled::Refused(format!("{kind} is not read here"));
         };
         if msg.env.v != v || !schema::accepts(&id, &msg.body) {
