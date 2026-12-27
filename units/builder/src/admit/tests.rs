@@ -11,6 +11,28 @@ fn recipe() -> crate::Recipe {
 fn job(id: &str) -> Value {
     json!({"id":id,"repo":"demo","unit":"demo","purpose":"ready","issue":7})
 }
+
+#[test]
+fn an_iterate_with_only_tester_steps_cannot_supply_a_gate() {
+    let mut gate = job("gate");
+    gate["purpose"] = "gate".into();
+    let mut test = gate.clone();
+    test["purpose"] = "iterate".into();
+    test["test"] = json!({"steps":["unit"]});
+    let key = |b: &Value| {
+        Identity::of(
+            b,
+            &json!({"tree":HEAD}),
+            &recipe(),
+            &facts(),
+            None,
+            &Value::Null,
+        )
+        .key()
+    };
+    assert_ne!(key(&test), key(&gate));
+}
+
 #[test]
 fn the_identity_holds_what_the_result_depends_on() {
     let j = job("a");

@@ -454,9 +454,7 @@ async fn reads_and_retry_follow_saved_work_even_through_reuse() {
                 .decode(answer.body["value"]["data"].as_str().unwrap())
                 .unwrap();
             assert_eq!(bytes, if *kind == "log" { b"output" } else { b"report" });
-            if *kind == "log" {
-                assert_eq!(answer.body["value"]["purpose"], "iterate");
-            }
+            assert!(answer.body["value"].get("purpose").is_none());
             assert_eq!(records(h).await.unwrap().len(), 3);
         }
         service.stop().await.unwrap();

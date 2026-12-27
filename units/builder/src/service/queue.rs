@@ -134,10 +134,11 @@ impl Held {
         // The others keep the order asked. A gate goes first only among those that wait
         // for the same checkout.
         let mut waits = Vec::new();
+        let mut capped = Vec::new();
         let mut same: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (n, (turn, ask)) in &self.line {
             if self.capped(ask) {
-                order.push((*n, For::TestSlot));
+                capped.push((*n, For::TestSlot));
             } else if let Ask::Build(tree, ..) = ask
                 && !starts.contains(n)
             {
@@ -160,6 +161,7 @@ impl Held {
                 .unwrap_or_default();
             order.extend(next.map(|(n, _)| (n, For::Tree(blocker))));
         }
+        order.extend(capped);
         let inputs = line(&|ask| matches!(ask, Ask::Inputs));
         order.extend(inputs.into_iter().map(|(n, _)| (*n, For::Inputs)));
         let drained = line(&|ask| matches!(ask, Ask::Resume));
@@ -382,6 +384,10 @@ impl Places {
 
     pub(super) fn limit(&self) -> u32 {
         self.0.borrow().limit as u32
+    }
+
+    pub(super) fn test_limit(&self, repo: &str) -> u32 {
+        self.0.borrow().test_slots.get(repo).copied().unwrap_or(0)
     }
 
     /// The number of a build that is asked now. It keeps it however often it waits.

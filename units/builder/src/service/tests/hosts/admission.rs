@@ -369,6 +369,51 @@ async fn activation_requires_the_addressed_host_and_only_shares_unit_files() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn debugger_must_name_tests_and_cannot_wait_on_a_disabled_host() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let service = site.serve().await;
+    let bridge = memory.connect("bridge.host-a");
+    let until = bridge.clock().now() + chrono::Duration::seconds(30);
+    let mut ask = ready(FIRST).from_seat("seat-d", "debugger");
+    ask.body["purpose"] = "iterate".into();
+    ask.body["tree"] = "host-a=demo=12=debug".into();
+    let send =
+        async |id: &str, ask: &Draft| reply(bridge.request(ask.clone().id(id), until).await).body;
+    let empty = send("empty", &ask).await;
+    assert_eq!(empty["state"], "refused");
+    assert!(
+        empty["reason"]
+            .as_str()
+            .unwrap()
+            .contains("roles run-build --tests"),
+        "{empty}"
+    );
+    ask.body["test"] = json!({"steps":["unit"],"times":1});
+    let off = send("off", &ask).await;
+    assert_eq!(off["state"], "refused");
+    assert!(
+        off["reason"]
+            .as_str()
+            .unwrap()
+            .contains("builder.test_slots.host-a.demo"),
+        "{off}"
+    );
+    assert!(records(site.h.as_ref()).await.unwrap().is_empty());
+    site.worker
+        .slots
+        .resize(1, BTreeMap::from([("demo".into(), 1)]));
+    let on = send("on", &ask).await;
+    assert_eq!(on["state"], "accepted", "{on}");
+    site.worker.slots.resize(1, BTreeMap::new());
+    let repeated = send("again", &ask).await;
+    assert_eq!(repeated["state"], "accepted", "{repeated}");
+    assert_eq!(records(site.h.as_ref()).await.unwrap().len(), 1);
+    service.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn operator_iteration_requires_named_build_steps_and_never_hands_off_a_gate() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;

@@ -682,7 +682,9 @@ impl Worker {
     // change check must never stand in for an artifact build on main.
     async fn successful_work(&self, h: &dyn Hub, proof: &Value) -> Result<Option<Summary>> {
         let leader = get(h, work(proof)).await?.value;
+        // A Ready pass saved before #6137 can point to an iterate build.
         if leader["status"] != "pass"
+            || leader["purpose"] == "iterate"
             || leader["host"] != self.lane.cfg.host
             || !leader["replaced"].is_null()
             || leader["removed"] == true
@@ -2009,11 +2011,7 @@ impl Worker {
             Err(_) if !dir.exists() && task_issue(&leader.value).is_some() => return gone(),
             Err(e) => bail!("{e}"),
         };
-        let mut value = json!({"data":STANDARD.encode(data)});
-        if d.value["purpose"] == "iterate" {
-            value["purpose"] = "iterate".into();
-        }
-        Ok(Reply::value(value))
+        Ok(Reply::value(json!({"data":STANDARD.encode(data)})))
     }
     async fn again(&self, h: Bus, m: &Message, old: &Value, way: &str) -> Result<Reply> {
         let made = match way {
@@ -2251,10 +2249,22 @@ impl Worker {
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
                 let mut r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
+                // A debugger yields its turn until the answer. Don't open a wait
+                // on a disabled host. A redelivery still gets its saved answer.
+                let debugging =
+                    m.env.role.as_deref() == Some("debugger") && m.body["purpose"] == "iterate";
+                if (h.host().is_some() || debugging) && h.doc_get(&key(id)).await?.is_some() {
+                    return self.submit(h, r).await;
+                }
+                if debugging {
+                    let repo = field(&m.body, "repo")?;
+                    ensure!(
+                        self.slots.test_limit(repo) > 0,
+                        "TEST disabled by builder.test_slots.{}.{repo} = 0. Send a debug report instead",
+                        self.lane.cfg.host
+                    );
+                }
                 if h.host().is_some() {
-                    if h.doc_get(&key(id)).await?.is_some() {
-                        return self.submit(h, r).await;
-                    }
                     self.admit_request(h.as_ref(), m, &mut r).await?;
                     if !pending(&r) {
                         return self.submit(h, r).await;

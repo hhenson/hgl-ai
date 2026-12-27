@@ -77,7 +77,7 @@ pub fn check(m: &Message) -> Result<()> {
         );
     }
     if b["purpose"] == "iterate" {
-        named_steps(b)?;
+        named_steps(b, env.role.as_deref() == Some("debugger"))?;
     }
     match b["purpose"].as_str() {
         Some("iterate") if env.sender == "operator" => {
@@ -166,7 +166,7 @@ pub fn check(m: &Message) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn named_steps(b: &Value) -> Result<()> {
+pub(crate) fn named_steps(b: &Value, debugger: bool) -> Result<()> {
     let named = |v: &Value| {
         v.as_array().is_some_and(|steps| {
             !steps.is_empty()
@@ -175,10 +175,12 @@ pub(crate) fn named_steps(b: &Value) -> Result<()> {
                     .all(|s| s.as_str().is_some_and(|s| !s.is_empty()))
         })
     };
-    ensure!(
-        named(&b["steps"]) || named(&b["test"]["steps"]),
-        "Name at least one test, e.g. --steps parser,unit"
-    );
+    if !named(&b["steps"]) && !named(&b["test"]["steps"]) {
+        if debugger {
+            bail!("Name at least one test, e.g. hgl-ai roles run-build --tests parser,unit");
+        }
+        bail!("Name at least one test, e.g. --steps parser,unit");
+    }
     Ok(())
 }
 

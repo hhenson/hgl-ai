@@ -1138,7 +1138,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 b["id"] = new_build_id().into();
             }
             if cmd == "run" && b["purpose"] == "iterate" {
-                crate::request::named_steps(&b)?;
+                crate::request::named_steps(&b, false)?;
                 if b["worktree_trigger"].is_null() && b["steps"].is_array() {
                     b["worktree_trigger"] = "manual".into();
                 }
@@ -1152,6 +1152,10 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 _ => 1,
             };
             let way = b["way"].as_str().unwrap_or_default().to_owned();
+            let log = b["id"]
+                .as_str()
+                .filter(|_| cmd == "log")
+                .map(|id| format!("doc.builder.build.{id}"));
             let mut draft = Draft::new(format!("req.builder.{cmd}"), b).v(version);
             let mut to = None;
             if cmd == "override" {
@@ -1207,12 +1211,16 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             if let Some(id) = v["id"].as_str() {
                 return Ok(Done::new(v.clone(), id));
             }
-            if cmd == "log"
+            if let Some(key) = log
                 && let Some(data) = v["data"].as_str()
             {
                 let bytes = STANDARD.decode(data)?;
                 let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                if v["purpose"] == "iterate" {
+                // A worker relay can allow its own log but deny document reads.
+                // Keep the authorized bytes available in that case.
+                if let Ok(Some(row)) = h.doc_get(&key).await
+                    && row.value["purpose"] == "iterate"
+                {
                     text.insert_str(0, "TEST\n");
                 }
                 return Ok(Done::new(v, text));
@@ -1297,6 +1305,54 @@ mod tests {
     }
 
     const BUILT: &str = "20261218-160000-7a6b5c";
+
+    #[tokio::test(start_paused = true)]
+    async fn iterate_cli_requires_steps_selects_manual_and_labels_only_log_text() {
+        let (hub, _) = hub();
+        let op = hub.connect("operator");
+        let builder = hub.connect("builder.host-a");
+        let mut requests = builder.requests("builder").await.unwrap();
+        let mut answer = async |value: Value| {
+            let d = requests.next().await.unwrap().unwrap();
+            let m = d.message.clone().unwrap();
+            builder
+                .answer(&m, json!({"id":m.env.id,"state":"done","value":value}))
+                .await
+                .unwrap();
+            d.ack().await.unwrap();
+            m
+        };
+        let mut args = vec![
+            "--purpose".into(),
+            "iterate".into(),
+            "--id".into(),
+            BUILT.into(),
+        ];
+        let error = client(&op, "run", &args, None).await.unwrap_err();
+        assert!(error.to_string().contains("--steps"));
+        args.extend(["--steps".into(), "lint,unit".into()]);
+        let (result, run) =
+            tokio::join!(client(&op, "run", &args, None), answer(json!({"id":BUILT})));
+        assert_eq!(result.unwrap().text, BUILT);
+        assert_eq!(run.body["steps"], json!(["lint", "unit"]));
+        assert_eq!(run.body["worktree_trigger"], "manual");
+        assert_eq!(crate::request::handoff(&run.body), None);
+
+        builder
+            .doc_create(&format!("doc.builder.build.{BUILT}"), run.body)
+            .await
+            .unwrap();
+        let bytes = json!({"data":STANDARD.encode("line\n")});
+        let args = [BUILT.into()];
+        let (result, _) = tokio::join!(client(&op, "log", &args, None), answer(bytes.clone()));
+        let log = result.unwrap();
+        assert_eq!(log.text, "TEST\nline\n");
+        assert_eq!(log.value, bytes);
+
+        let args = ["20261218-160000-7a6b5d".into()];
+        let (result, _) = tokio::join!(client(&op, "log", &args, None), answer(bytes));
+        assert_eq!(result.unwrap().text, "line\n");
+    }
 
     /// hgl-ai#5379, hgl-ai#5506
     #[tokio::test]
