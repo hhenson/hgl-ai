@@ -38,7 +38,7 @@ mod tests {
             tokio::pin!(doctor);
             let delivery = tokio::select! {
                 out = &mut doctor => anyhow::bail!("skipped builder health: {:?}", out?),
-                d = stream.try_next() => d?.context("missing health request")?,
+                d = stream.try_next() => d.map_err(anyhow::Error::msg)?.context("missing health request")?,
             };
             let request = hgl_ai_kit::Message::decode(
                 &delivery.payload,
