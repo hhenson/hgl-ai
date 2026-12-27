@@ -11,6 +11,9 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
+mod job;
+
+#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     use std::{env, fs, path::Path};
     anyhow::ensure!(
@@ -30,5 +33,6 @@ fn main() -> anyhow::Result<()> {
         &recipe,
         name.to_str().ok_or_else(|| anyhow::anyhow!(usage))?,
     )?;
+    job::contain_build_one()?;
     std::process::exit(cmd.status()?.code().unwrap_or(1))
 }

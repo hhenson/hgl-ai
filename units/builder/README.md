@@ -36,13 +36,15 @@ own connection.
 On Windows x64 MSVC, `hgl-ai-builder build-one TREE STEP` reads
 `TREE/recipe.toml` and runs the named Windows step in PowerShell, under
 the step's `cwd`. Recipe variables apply first, then step variables. The
-command returns the step's exit code.
+builder joins a private kill-on-close Job Object before starting PowerShell.
+If setup fails, the step never starts. The builder returns PowerShell's exit
+code. Windows ends remaining job processes when the builder exits or is killed.
 
 Use only a trusted, prepared tree with its tools on PATH and prerequisites
 in place. This runs as the caller with the caller's environment, without
 checkout, isolation, time or memory limits, packing or fleet service.
 Run `cargo test --locked --features integration --test integration_installed`
-to exercise an offline build and a compiler error.
+to exercise an offline build, a compiler error and both cleanup paths.
 
 ## Running
 
