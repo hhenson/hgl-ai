@@ -542,8 +542,26 @@ async fn in_a_roll_the_old_tester_ends_its_test_and_the_new_one_runs_the_next() 
         sigterm(&undone);
         site.ended(undone).await;
 
-        let (new, id) = site.start().await;
-        assert!(is_standby(&site.health(&id).await));
+        // On a Mac this path cannot be mounted automatically. The warning must
+        // wait for takeover and the usable directory must still serve the run.
+        let scratch = tempfile::tempdir().unwrap();
+        let more = format!(
+            "scratch = {:?}\nscratch_free_gib = 0\nscratch_memory_gib = 1\n",
+            scratch.path()
+        );
+        let new = daemon(&site.live, "tester", "test-a", site.dir.path(), &more);
+        let id = next(&mut site.ups).await["id"].clone();
+        let has_scratch = |health: &Value| {
+            health["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "scratch")
+        };
+        let health = site.health(&id).await;
+        assert!(is_standby(&health) && !has_scratch(&health));
+        #[cfg(target_os = "macos")]
+        assert!(!site.log().contains("cannot make scratch disk in memory"));
         // The old one still takes builds, and answers what the standby does not.
         site.build(BUILDS[1]).await;
         let mut rows = site
@@ -572,7 +590,10 @@ async fn in_a_roll_the_old_tester_ends_its_test_and_the_new_one_runs_the_next() 
         assert_eq!(passed(&mut site.results, BUILDS[0]).await, first);
 
         assert_eq!(site.running().await, second);
-        assert!(!is_standby(&site.health(&id).await));
+        let health = site.health(&id).await;
+        assert!(!is_standby(&health) && has_scratch(&health));
+        #[cfg(target_os = "macos")]
+        assert!(site.log().contains("cannot make scratch disk in memory"));
         site.go();
         assert_eq!(passed(&mut site.results, BUILDS[1]).await, second);
         sigterm(&new);
