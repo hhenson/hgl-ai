@@ -2,8 +2,10 @@
 //! Its age is by the hub's own times alone, that of its write and that of the reader's
 //! own mark, so no clock of a builder counts.
 use super::*;
+use crate::waits::Shown;
 use hgl_ai_kit::clock::Time;
 use std::time::Duration;
+use tokio::sync::watch;
 
 #[cfg(test)]
 mod tests;
@@ -264,20 +266,33 @@ impl Worker {
     }
 
     /// After the withdrawal, while builds still run here: withdraw the sign anew each time,
-    /// so that no peer takes over these builds. Never returns.
-    async fn beats_while_ending(&self, h: &dyn Hub) {
+    /// so that no peer takes over these builds. A change of the waits does so at once, as the
+    /// last sign may not last until a later one. Never returns.
+    async fn beats_while_ending(&self, h: &dyn Hub, changes: &mut watch::Receiver<Shown>) {
         let clock = h.clock();
+        let waits = &self.lane.cfg.waits;
+        let mut every = waits.get().alive_every;
         loop {
-            let waits = &self.lane.cfg.waits;
-            waits.pause(clock.as_ref(), |w| w.alive_every).await;
+            let due = clock.now() + every;
+            tokio::select! {
+                () = clock.until(due) => {}
+                _ = changes.changed() => {}
+            }
+            let next = waits.get().alive_every;
             let signs = self.signs.lock().await;
             let keeps = self.keeps();
             if !signs.withdrawn || keeps.is_zero() || h.host().is_none() {
+                every = next;
                 continue;
             }
-            if let Err(error) = withdrawn(h, &self.lane.cfg.host, signs.owner, keeps).await {
-                tracing::warn!(%error, "cannot say that builds still run here");
-            }
+            every = match withdrawn(h, &self.lane.cfg.host, signs.owner, keeps).await {
+                Ok(()) => next,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot say that builds still run here");
+                    // The sign that the hub has was made for the former interval.
+                    every.min(next)
+                }
+            };
         }
     }
 
@@ -306,7 +321,7 @@ impl Worker {
             tokio::select! {
                 biased;
                 () = opened => {}
-                () = self.beats_while_ending(h) => unreachable!("goes on for ever"),
+                () = self.beats_while_ending(h, &mut changes) => unreachable!("goes on for ever"),
             }
             if let Err(error) = self.beat(h).await {
                 tracing::warn!(%error, "cannot give a sign of life");

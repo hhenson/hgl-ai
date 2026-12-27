@@ -641,7 +641,11 @@ person (hgl-ai#6162):
   gets one result, from the new builder.
 - If the former attempt had chosen the commit of main to compare with, the new one uses
   the same commit and recipe (`resolved`), wherever main is by then. If it cannot, the
-  build ends as not run with the reason.
+  build ends as not run with the reason. A peer takes the build only if it can do what
+  that recipe needs. Without a copy of that recipe it leaves the build where it is.
+- The built-in checks are no part of that. Each host has its own choice of the program
+  ([The rules of main](#the-rules-of-main)), so a build that moved is judged by that of its
+  new builder.
 - One write at the revision that the peer read decides. Of two peers one gets the
   build. The peer looks at the sign right before it. A builder that is back by that look,
   or that writes the record before the peer does, keeps its build. A sign between the
@@ -654,8 +658,9 @@ person (hgl-ai#6162):
   for it. The lander takes a result only from the builder that made it. That a build did
   not run is told by the peer.
 - A builder that never gave a sign, or whose sign holds, loses nothing. One that was
-  told to stop renews its withdrawn sign while its last builds run. That sign says for how
-  long they are its own (`keeps_secs`, as long as `waits.alive_for`).
+  told to stop renews its withdrawn sign while its last builds run, also at once when the
+  waits change. That sign says for how long they are its own (`keeps_secs`, as long as
+  `waits.alive_for`).
 - The new build of a `fresh` that was saved and not submitted waits for its builder.
 - Update all builders together: one from before this rule does not know that a build it
   had can be another's when it comes back.

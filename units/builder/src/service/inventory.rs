@@ -160,7 +160,41 @@ impl Worker {
             .map(|d| d.value["packages"].clone()))
     }
 
+    /// The recipe of `unit` on main, or at the main that `resolved` names. Without a copy of
+    /// that one, the installed recipe does if it has the same revision.
+    async fn main_recipe(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        unit: &str,
+        resolved: &Value,
+    ) -> Result<Option<crate::Recipe>> {
+        if let Some(main) = resolved["main"].as_str()
+            && let Some(recipe) = self.exact_recipe(h, repo, unit, main).await?
+        {
+            return Ok(Some(recipe));
+        }
+        let root = self.lane.cfg.installed_recipes(repo);
+        let Some(text) = optional(&root.join(unit))? else {
+            return Ok(None);
+        };
+        let recipe = crate::Recipe::parse(&text)?;
+        let same = resolved.is_null()
+            || resolved["recipe_rev"] == crate::lane::digest(&serde_json::to_vec(&recipe)?);
+        Ok(same.then_some(recipe))
+    }
+
     pub(super) async fn placement_data(&self, h: &dyn Hub, b: &Value) -> Result<PlacementData> {
+        self.placement_data_at(h, b, &Value::Null).await
+    }
+
+    /// [`Self::placement_data`] for a build whose former attempt chose `resolved` from main.
+    pub(super) async fn placement_data_at(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        resolved: &Value,
+    ) -> Result<PlacementData> {
         let unit = field(b, "unit")?;
         ensure!(crate::recipe::unit_ok(unit), "bad unit");
         let repo = field(b, "repo")?;
@@ -168,13 +202,6 @@ impl Worker {
         let head = field(b, "head")?;
         crate::check_head(head)?;
         let purpose = field(b, "purpose")?;
-        let root = self.lane.cfg.installed_recipes(repo);
-        let main = || -> Result<Option<crate::Recipe>> {
-            Ok(optional(&root.join(unit))?
-                .as_deref()
-                .map(crate::Recipe::parse)
-                .transpose()?)
-        };
         let base = b["base"].as_str().filter(|_| purpose == "gate");
         let mut recipe = match purpose {
             "gate" => {
@@ -184,13 +211,17 @@ impl Worker {
             "iterate" | "custom" | "artifact" | "release" => {
                 self.exact_recipe(h, repo, unit, head).await?
             }
-            _ => Some(main()?.with_context(|| {
-                format!(
-                    "missing installed placement recipe: `hgl-ai build recipe activate {unit} \
-                     --repo {repo} --host {}` installs it",
-                    self.lane.cfg.host
-                )
-            })?),
+            _ => {
+                let main = self.main_recipe(h, repo, unit, resolved).await?;
+                Some(main.with_context(|| match resolved["main"].as_str() {
+                    Some(main) => format!("no copy here of the recipe of {unit} at {main}"),
+                    None => format!(
+                        "missing installed placement recipe: `hgl-ai build recipe activate \
+                         {unit} --repo {repo} --host {}` installs it",
+                        self.lane.cfg.host
+                    ),
+                })?)
+            }
         };
         let source = self.lane.cfg.placement_sources.get(repo);
         let check_omissions = recipe.as_ref().is_some_and(|r| !r.left_out.is_empty());
@@ -233,7 +264,7 @@ impl Worker {
             // disagreement makes the step mandatory here too.
             if check_omissions && !matches!(purpose, "artifact" | "release") {
                 let other = match purpose {
-                    "iterate" | "custom" => main()?,
+                    "iterate" | "custom" => self.main_recipe(h, repo, unit, resolved).await?,
                     "gate" if base != Some(head) => merged,
                     _ => self.exact_recipe(h, repo, unit, head).await?,
                 };

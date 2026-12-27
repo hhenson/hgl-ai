@@ -33,9 +33,18 @@ fn left(ask: &Message, status: &str) -> Value {
     row
 }
 
+/// Where `site` has the recipe at the main that a running build of [`left`] has chosen.
+fn placed(site: &Site) -> std::path::PathBuf {
+    let dir = site.worker.lane.cfg.root.join("placement");
+    dir.join("c".repeat(40)).join("demo")
+}
+
 /// A worker of `site` on Linux that takes over builds, and never starts one of them: its
 /// only place is taken. A pause of the places would hold up its cleanup too.
 async fn rescuer(site: &Site) -> (Worker, queue::Hold) {
+    let recipe = placed(site);
+    fs::create_dir_all(recipe.parent().unwrap()).unwrap();
+    fs::write(recipe, RECIPE).unwrap();
     let worker = live(site).await;
     worker.admit();
     let busy = worker.slots.acquire().await.unwrap();
@@ -135,6 +144,78 @@ async fn a_build_moves_only_after_the_grace_and_its_former_attempt_counts_no_mor
         assert_eq!(get(a.h.as_ref(), FIRST).await.unwrap().value["host"], MAC);
         stop(&peer).await;
     }
+}
+
+/// The recipe of main can have other needs since the former attempt chose its own.
+#[tokio::test(start_paused = true)]
+async fn a_build_moves_by_the_needs_of_the_recipe_that_it_keeps() {
+    let needy = format!("{RECIPE}needs=['sdk:absent']\n");
+    let recipe = crate::Recipe::parse(RECIPE).unwrap();
+    let same = crate::lane::digest(&serde_json::to_vec(&recipe).unwrap());
+    // The one that it keeps, if the peer has it, the installed one, and whether it moves.
+    let cases = [
+        (Some(needy.as_str()), RECIPE, 5, false),
+        (Some(RECIPE), needy.as_str(), 5, true),
+        (None, RECIPE, 5, false),
+        (None, RECIPE, same, true),
+    ];
+    for (kept, installed, rev, moves) in cases {
+        // On its first move, and on one before a second attempt chose anything.
+        for status in ["running", "queued"] {
+            let (memory, clock) = fleet();
+            let a = Site::new(&memory, LINUX).await;
+            let b = Site::new(&memory, MAC).await;
+            let (peer, _busy) = rescuer(&b).await;
+            match kept {
+                Some(text) => fs::write(placed(&b), text).unwrap(),
+                None => fs::remove_file(placed(&b)).unwrap(),
+            }
+            let recipes = b.worker.lane.cfg.installed_recipes("demo");
+            fs::write(recipes.join("demo"), installed).unwrap();
+            let resolved = json!({"main":"c".repeat(40),"recipe_rev":rev});
+            let mut row = left(&role_request(FIRST), status);
+            if status == "running" {
+                row["recipe_rev"] = rev.into();
+            } else {
+                row["resolved"] = resolved.clone();
+            }
+            a.h.doc_create(&key(FIRST), row).await.unwrap();
+            later(&clock, &b, patience()).await;
+            look(&peer, &b.h).await;
+            let row = get(b.h.as_ref(), FIRST).await.unwrap().value;
+            assert_eq!(row["host"] == MAC, moves, "{kept:?} {rev} {row}");
+            if moves {
+                assert_eq!(row["resolved"], resolved);
+            }
+            stop(&peer).await;
+        }
+    }
+}
+
+/// The builder tries to save its result again, and a peer has saved one meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_late_try_to_save_a_result_does_not_tell_that_of_a_peer() {
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let row = left(&role_request(FIRST), "running");
+    a.h.doc_create(&key(FIRST), row).await.unwrap();
+    let mut late = get(a.h.as_ref(), FIRST).await.unwrap();
+    let mut other = late.clone();
+    late.value["status"] = "pass".into();
+    let lossy = Faulty::at(&a.h, "put", &key(FIRST), Fault::Away, 1);
+    let saved = a.worker.conclude(lossy.as_ref(), late, None);
+    tokio::pin!(saved);
+    assert!(saved.as_mut().now_or_never().is_none());
+    other.value["host"] = MAC.into();
+    other.value["status"] = "pass".into();
+    let peer = memory.connect("builder.host-b");
+    peer.doc_update(&other.name, other.value, other.revision)
+        .await
+        .unwrap();
+    assert!(with_time(&clock, saved).await.is_err());
+    assert!(events(&memory, "evt.builder.built").is_empty());
+    let row = get(a.h.as_ref(), FIRST).await.unwrap().value;
+    assert!(row["published"].is_null());
 }
 
 #[tokio::test(start_paused = true)]
@@ -573,6 +654,23 @@ async fn a_builder_that_ends_its_last_builds_is_not_absent() {
             (clock.now(), &json!(0))
         );
     }
+    // Longer waits come into force. The last sign would not last until the next one by them.
+    let waits = &worker.lane.cfg.waits;
+    waits.set(Waits {
+        alive_every: std::time::Duration::from_secs(300),
+        alive_for: std::time::Duration::from_secs(600),
+        ..Waits::default()
+    });
+    assert!(beats.as_mut().now_or_never().is_none());
+    let sign = signs.next().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(sign.value["keeps_secs"], 600);
+    clock.advance(holds() + chrono::Duration::from_std(grace).unwrap());
+    assert!(beats.as_mut().now_or_never().is_none());
+    assert!(!gone().await);
+    waits.set(Waits::default());
+    assert!(beats.as_mut().now_or_never().is_none());
+    let sign = signs.next().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(sign.value["keeps_secs"], 120);
     worker.active.lock().unwrap().clear();
     clock.advance(every);
     assert!(beats.as_mut().now_or_never().is_none());

@@ -9,15 +9,24 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-const KEPT: [&str; 7] = [
+const KEPT: [&str; 6] = [
     "started_at",
     "landing",
     "retry_of",
     "automatic_retry",
     "without",
     "replaces",
-    "resolved",
 ];
+
+/// The commit of main and the recipe revision that an attempt of the build `r` had chosen,
+/// or null. Main can have moved on since.
+pub(super) fn resolved(r: &Value) -> Value {
+    match r["checked_base"].is_string() {
+        true => json!({"main":r["checked_base"],"recipe_rev":r["recipe_rev"]}),
+        // None did since it moved here.
+        false => r["resolved"].clone(),
+    }
+}
 
 /// Why a build ends whose task ended while it moved.
 pub(super) const TASK_OVER: &str = "its task has ended";
@@ -210,9 +219,9 @@ impl Worker {
                 r[k] = row[k].clone();
             }
         }
-        // Main can have moved on since the former attempt chose what to compare with.
-        if row["checked_base"].is_string() {
-            r["resolved"] = json!({"main":row["checked_base"],"recipe_rev":row["recipe_rev"]});
+        let resolved = resolved(&row);
+        if !resolved.is_null() {
+            r["resolved"] = resolved;
         }
         let mut moved = row["moved"].as_array().cloned().unwrap_or_default();
         moved.push(json!({"from":host,"at":utc_stamp(h.clock().now())}));

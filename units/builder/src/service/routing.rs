@@ -11,6 +11,8 @@ const NOT_ELIGIBLE: &str = "builder no longer eligible: ask for a new build";
 
 enum Target<'a> {
     Request(Option<&'a str>),
+    // A build that moves, as a request, with what its former attempt chose from main.
+    Moved(Option<&'a str>, &'a Value),
     // An election is provisional until the owner commits the submission.
     Claim(&'a str),
     // The kit passed the request to this builder. It stays unless another has more packages.
@@ -245,7 +247,8 @@ impl Worker {
                 return Ok(None);
             }
         }
-        let (target, without) = (Target::Request(here), r["without"].as_str());
+        let resolved = absent::resolved(r);
+        let (target, without) = (Target::Moved(here, &resolved), r["without"].as_str());
         let plan = self.select_plan(h, &b, sender, target, without, task_issue(r));
         Ok(match plan.await? {
             Placement::Run(host) => Some(host),
@@ -255,7 +258,8 @@ impl Worker {
 
     /// Whether every package that the release `r` with the ask `b` needs is known and here.
     async fn has_inputs(&self, h: &dyn Hub, b: &Value, r: &Value) -> Result<bool> {
-        let packages = self.placement_data(h, b).await?.packages;
+        let resolved = absent::resolved(r);
+        let packages = self.placement_data_at(h, b, &resolved).await?.packages;
         let platform = format!("{}-{}", self.lane.exec.platform().as_str(), self.lane.arch);
         let Some(required) = packages[platform].as_object() else {
             return Ok(false);
@@ -326,7 +330,7 @@ impl Worker {
                     .is_none_or(|a| Some(a) == r.arch.as_deref())
         });
         let addressed = |row: &BuilderRecord| match target {
-            Target::Request(Some(host)) => row.label == host,
+            Target::Request(Some(host)) | Target::Moved(Some(host), _) => row.label == host,
             _ => true,
         };
         let live = |row: &BuilderRecord| row.reachable;
@@ -336,11 +340,15 @@ impl Worker {
         if rows.is_empty() || destination.is_none() && rows.iter().any(live) {
             return Ok(Placement::Unsupported);
         }
+        let resolved = match target {
+            Target::Moved(_, resolved) => resolved,
+            _ => &Value::Null,
+        };
         let inventory::PlacementData {
             mut recipe,
             packages,
             pending_omissions,
-        } = self.placement_data(h, b).await?;
+        } = self.placement_data_at(h, b, resolved).await?;
         let trigger = request::trigger(b);
         let steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let checks = b["repo"] == "hgl-ai";
