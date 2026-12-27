@@ -1166,12 +1166,13 @@ async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
     assert!(gate.as_mut().now_or_never().is_none());
     assert!(artifact.as_mut().now_or_never().is_none());
     let started = iterate.await.unwrap();
-    // The artifact build asked before the gate, which does not pass it.
+    // As soon as its checkout is free the gate passes even the earlier artifact.
     drop(running);
+    assert!(artifact.as_mut().now_or_never().is_none());
+    let gate = gate.await.unwrap();
     drop(started);
-    assert!(gate.as_mut().now_or_never().is_none());
     assert!(artifact.await.is_ok());
-    assert!(gate.await.is_ok());
+    drop(gate);
 }
 
 /// hgl-ai#3139: a gate goes first only among the builds that wait for its checkout.
