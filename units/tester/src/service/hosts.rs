@@ -1,7 +1,7 @@
 //! Which tester acts, where the tester of each host has a hub identity of its
 //! own (`tester.<host>`). A run belongs to the host in its record. The first
-//! create of that record settles who that is, so each automatic test has one
-//! owner, whoever else was given the same event. With one identity for the
+//! create settles initial ownership. A transfer after silence compares the
+//! same record revision (see `rescue`). With one identity for the
 //! unit there are no peers, and nothing here changes what it does.
 use super::*;
 use crate::config::Peer;

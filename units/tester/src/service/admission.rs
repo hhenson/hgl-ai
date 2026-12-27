@@ -2,9 +2,9 @@ use super::*;
 
 /// State whose result the run waits for. It runs nothing itself, so it has no
 /// position. The wait goes on without the statement.
-async fn wait_on(h: &dyn Hub, id: &str, other: &str) {
+async fn wait_on(h: &dyn Hub, id: &str, run: &Value, other: &str) {
     let why = format!("{}{other} of the same build", line::WAITS_FOR_RUN);
-    if let Err(e) = line::state(h, id, None, &why).await {
+    if let Err(e) = line::state(h, id, rescue::claim(run), None, &why).await {
         tracing::warn!(%id, %e, "could not state what the run waits for");
     }
 }
@@ -81,7 +81,7 @@ pub(super) async fn admit(
             {
                 crate::build::check_build_id(next)?;
                 ensure!(seen.insert(next.to_owned()), "invalid replacement chain");
-                wait_on(h, id, next).await;
+                wait_on(h, id, r, next).await;
                 let mut watch = h.doc_watch(&key(next)).await?;
                 tokio::select! {
                     v=watch.next()=>d=v.context("replacement disappeared")??,
@@ -105,7 +105,7 @@ pub(super) async fn admit(
                     }
                 }
                 attached = Some(d.name.clone());
-                wait_on(h, id, target).await;
+                wait_on(h, id, r, target).await;
                 let mut watch = h.doc_watch(&d.name).await?;
                 while pending(&d.value) {
                     tokio::select! {

@@ -19,7 +19,7 @@ exit 2, and with `--request` the option is refused, as `--root` and `--base` are
 
 | Command | Rules |
 | --- | --- |
-| `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time` |
+| `change` | `one-area`, `unit-name`, `test-sleeps`, `test-time`, `release-workflow` (removal from the base) |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `release-list`, `lock-source`, `lock-lag`, `unit-read`, `release-workflow` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |

@@ -170,6 +170,7 @@ pub fn check(input: &Input) -> Result<Report> {
     let areas = areas(&touched);
     let mut report = Report::new("change");
     report.set("areas", json!(areas.keys().collect::<Vec<_>>()));
+    crate::release_workflow::check_removal(&diff, &mut report);
     for (file, message) in misnamed(&diff, &input.head.units()?) {
         report.push(Finding::new("unit-name", file, message));
     }

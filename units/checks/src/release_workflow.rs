@@ -4,6 +4,7 @@ use anyhow::Result;
 use serde_yaml_ng::Value;
 
 use crate::{
+    diff::Diff,
     finding::{Finding, Report},
     source::Source,
 };
@@ -15,20 +16,25 @@ const PUBLISH: &str = "bash ci/publish-release.sh";
 const MANIFEST: &str = "${{ needs.verify.outputs.manifest }}";
 const PUBLISH_IF: &str = "!cancelled() && github.ref_type == 'tag' && needs.verify.result == 'success' && needs.plan.outputs.published != 'true'";
 
-pub(crate) fn check(head: &dyn Source, paths: &[String], report: &mut Report) -> Result<()> {
-    if !paths.iter().any(|path| path == FILE) {
-        return Ok(());
+pub(crate) fn check_removal(diff: &Diff, report: &mut Report) {
+    let replaced = diff.added.contains(FILE) || diff.moved.contains_key(FILE);
+    if diff.removed.contains(FILE) && !replaced {
+        report.push(Finding::new(RULE, FILE, "keep the hosted release workflow"));
     }
-    let text = head.read(FILE)?.unwrap_or_default();
-    match serde_yaml_ng::from_str(&text) {
-        Ok(workflow) => {
-            for message in violations(&workflow) {
+}
+
+pub(crate) fn check(head: &dyn Source, paths: &[String], report: &mut Report) -> Result<()> {
+    if let Some(text) = head.read(FILE)? {
+        match serde_yaml_ng::from_str(&text) {
+            Ok(workflow) => {
+                for message in violations(&workflow) {
+                    report.push(Finding::new(RULE, FILE, message));
+                }
+            }
+            Err(err) => {
+                let message = format!("cannot read workflow: {err}");
                 report.push(Finding::new(RULE, FILE, message));
             }
-        }
-        Err(err) => {
-            let message = format!("cannot read workflow: {err}");
-            report.push(Finding::new(RULE, FILE, message));
         }
     }
 
@@ -100,8 +106,11 @@ fn violations(workflow: &Value) -> Vec<&'static str> {
                 .is_some_and(|(name, _)| name.eq_ignore_ascii_case("actions/attest"))
         })
         .collect();
-    if !matches!(attest.as_slice(), [(name, _)] if name.as_str() == Some("build")) {
-        errors.push("attest the archives once in the build job");
+    if !matches!(attest.as_slice(), [(name, step)]
+        if name.as_str() == Some("build") && required(step))
+        || !no_continue_on_error(&jobs["build"])
+    {
+        errors.push("require archive attestation in the build job and propagate signing errors");
     }
 
     let verify: Vec<_> = steps()
@@ -117,9 +126,14 @@ fn violations(workflow: &Value) -> Vec<&'static str> {
     }
 
     let release = &jobs["release"];
-    let needs_verify = release["needs"]
-        .as_sequence()
-        .is_some_and(|needs| needs.iter().any(|need| need.as_str() == Some("verify")));
+    let has_dependencies = release["needs"].as_sequence().is_some_and(|needs| {
+        ["version", "plan", "verify"]
+            .iter()
+            .all(|name| needs.iter().any(|need| need.as_str() == Some(*name)))
+    });
+    if !has_dependencies {
+        errors.push("declare direct release dependencies on version, plan and verify");
+    }
     let guard = release["if"].as_str().unwrap_or_default().trim();
     let guard = guard
         .strip_prefix("${{")
@@ -128,10 +142,10 @@ fn violations(workflow: &Value) -> Vec<&'static str> {
     let publish: Vec<_> = steps()
         .filter(|(_, step)| step["run"].as_str().map(str::trim) == Some(PUBLISH))
         .collect();
-    if !needs_verify
-        || !guard.split_whitespace().eq(PUBLISH_IF.split_whitespace())
+    if !guard.split_whitespace().eq(PUBLISH_IF.split_whitespace())
         || !matches!(publish.as_slice(), [(name, step)] if name.as_str() == Some("release")
-            && step["env"]["VERIFIED_MANIFEST"].as_str() == Some(MANIFEST))
+            && required(step) && step["env"]["VERIFIED_MANIFEST"].as_str() == Some(MANIFEST))
+        || !no_continue_on_error(release)
     {
         errors.push("publish tags only after verification succeeds and pass its manifest");
     }
@@ -169,7 +183,7 @@ jobs:
       - id: provenance
         run: bash ci/verify-release.sh
   release:
-    needs: [verify]
+    needs: [version, plan, verify]
     if: >-
       !cancelled() && github.ref_type == 'tag' && needs.verify.result == 'success' &&
       needs.plan.outputs.published != 'true'
@@ -182,6 +196,14 @@ jobs:
     fn accepts_workflow_with_scoped_signing_and_verified_publication() {
         let workflow = serde_yaml_ng::from_str(WORKFLOW).unwrap();
         assert!(violations(&workflow).is_empty());
+    }
+
+    #[test]
+    fn accepts_the_checked_in_release_workflow() {
+        let text = include_str!("../../../.github/workflows/release.yml");
+        let workflow = serde_yaml_ng::from_str(text).unwrap();
+        let findings = violations(&workflow);
+        assert!(findings.is_empty(), "{findings:?}");
     }
 
     #[test]
@@ -200,17 +222,56 @@ jobs:
             (
                 "actions/attest@revision",
                 "actions/checkout@revision",
-                "attest the archives",
+                "require archive attestation",
             ),
             (
                 "id: provenance",
                 "id: provenance\n        continue-on-error: true",
                 "verify the archives",
             ),
-            ("needs: [verify]", "needs: [build]", "publish tags only"),
+            (
+                "uses: actions/attest@revision",
+                "uses: actions/attest@revision\n        if: false",
+                "require archive attestation",
+            ),
+            (
+                "uses: actions/attest@revision",
+                "uses: actions/attest@revision\n        continue-on-error: true",
+                "require archive attestation",
+            ),
+            (
+                "needs: [version, plan, verify]",
+                "needs: [version, verify]",
+                "declare direct release dependencies",
+            ),
+            (
+                "needs: [version, plan, verify]",
+                "needs: [plan, verify]",
+                "declare direct release dependencies",
+            ),
+            (
+                "needs: [version, plan, verify]",
+                "needs: [version, plan]",
+                "declare direct release dependencies",
+            ),
             (
                 "needs.verify.result == 'success'",
                 "always()",
+                "publish tags only",
+            ),
+            (
+                "run: bash ci/publish-release.sh",
+                "run: bash ci/publish-release.sh\n        if: false",
+                "publish tags only",
+            ),
+            (
+                "run: bash ci/publish-release.sh",
+                "run: bash ci/publish-release.sh\n        continue-on-error: true",
+                "publish tags only",
+            ),
+            (
+                "  release:\n",
+                "  release:\n    continue-on-error: true\n",
                 "publish tags only",
             ),
             (
@@ -229,11 +290,30 @@ jobs:
     }
 
     #[test]
-    fn reports_legacy_tap_token_in_workflow_scripts() {
-        let tree = Mem::new([(FILE, WORKFLOW), ("ci/release-tap.sh", "$TAP_TOKEN")]);
+    fn reports_legacy_tap_token_even_without_release_workflow() {
+        let tree = Mem::new([("ci/release-tap.sh", "$TAP_TOKEN")]);
         let mut report = Report::new("units");
         check(&tree, &tree.paths().unwrap(), &mut report).unwrap();
         assert_eq!(report.findings().len(), 1);
         assert_eq!(report.findings()[0].file, "ci/release-tap.sh");
+    }
+
+    #[test]
+    fn reports_removal_or_rename_of_release_workflow() {
+        use crate::{change, source::Input};
+
+        for head in [
+            Mem::default(),
+            Mem::new([(".github/workflows/moved.yml", WORKFLOW)]),
+        ] {
+            let input = Input {
+                head: Box::new(head),
+                base: Some(Box::new(Mem::new([(FILE, WORKFLOW)]))),
+                git: None,
+            };
+            let report = change::check(&input).unwrap();
+            assert_eq!(report.findings().len(), 1);
+            assert_eq!(report.findings()[0].file, FILE);
+        }
     }
 }
