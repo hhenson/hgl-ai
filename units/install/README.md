@@ -500,24 +500,30 @@ key (#2777). Nothing here starts it.
    units. The entry point is the bootstrap's, `bin/deploy` without arguments, and it runs
    `deploy agent`. Stage refuses the agent while `queue-deploy` holds a request, and the
    bridge while `queue-bridge` does, since launchd would start it. In `[….settings.agent]` `lock` is under this home,
-   `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has these two and no other, with `UNITS`
-   the directory `units` beside the home:
+   `reboot` is `UNITS/deploy/hgl-ai-reboot`, and `units` has `deploy` and any of the services
+   below, with `UNITS` the directory `units` beside the home. One agent rolls them all: the
+   build home has none.
 
    | Unit | `helper` | `stage` | `binary` | `service` |
    | --- | --- | --- | --- | --- |
-   | `bridge` | `UNITS/bridge/hgl-ai-deploy` | `UNITS/bridge/stage` | `UNITS/bridge/bin/bridge` | `true` |
+   | `bridge`, `builder`, `tester` | `UNITS/UNIT/hgl-ai-deploy` | `UNITS/UNIT/stage` | `UNITS/UNIT/bin/UNIT` | `true` |
    | `deploy` | `UNITS/deploy/hgl-ai-deploy` | `UNITS/deploy/stage` | `UNITS/deploy/bin/deploy` | `false` |
 
-3. Stage the bridge too, if it is not. Then print root's step as the seat login, with
-   `install mac-pairs < FILE`. It changes nothing and needs no right:
+3. Stage the services too, each in its home. Then print root's step as the seat login, with
+   `install mac-pairs < FILE`. It changes nothing and needs no right. For the builder and the
+   tester the build login prints `install mac-pairs --build`, and FILE ends with that:
 
    ```toml
    git_dir = "/opt/git/bin"            # as in the bootstrap's profile
-   bridge = "COMMIT.BUILD"             # the releases that are staged now
-   deploy = "COMMIT.BUILD"
+   deploy = "COMMIT.BUILD"             # the releases that are staged now
+   bridge = "COMMIT.BUILD"             # these three as in the agent's units, else left out
+   builder = "COMMIT.BUILD"
+   tester = "COMMIT.BUILD"
    bridge_exit_seconds = 86400         # the default: how long the bridge may end its work
+   builder_exit_seconds = 86400        # the same for the builder
+   tester_exit_seconds = 86400         # and for the tester
    agent_exit_seconds = 300            # the default, for the agent
-   manager_seconds = 540               # the default, for one step of the bridge's helper
+   manager_seconds = 540               # the default, for one step of a service's helper
    verify_seconds = 60                 # the default: how often root looks whether a job runs and is `ready to roll`
 
    [helper]                            # the reviewed hgl-ai-deploy-mac, readable to this login
@@ -529,11 +535,17 @@ key (#2777). Nothing here starts it.
    sha256 = "..."
    ```
 
-4. **Once, by the operator:** review the script and run it as root, without arguments. It is
+4. Before that, each of the two logins and root can run `sh SCRIPT check`. It names every job
+   that it sees and what only another login or root can read, and changes nothing. As root it
+   refuses all that the real run refuses, but for a lock that is held.
+5. **Once, by the operator:** review the script and run it as root, without arguments. It is
    the only protected step. It takes the staged programs and the two helpers by their SHA-256 and
    makes, with the texts that it shows, what units/deploy lists in "The helper of a Mac":
-   `UNITS/bridge` and `UNITS/deploy`, the sudo rules of the seat login's UID for exactly the
-   helper's command lines (`hgl-v3-mac-units`), the bridge's pair and the agent's guard.
+   a directory in `UNITS` for each unit, the sudo rules of the seat login's UID for exactly the
+   helper's command lines (`hgl-v3-mac-units`), the pairs and the agent's guard. The build
+   login gets no right. The pairs of builder and tester run as that login, with what their
+   launchers set. The tester's launcher also makes its disk in memory, and a pair has no
+   launcher: until #6174 such a tester uses its own directory.
 
    For a planned restart (units/deploy, "The reboot helper of a Mac") it also puts
    `hgl-ai-reboot-mac` at `UNITS/deploy/hgl-ai-reboot`, root's and 0755, and adds one line to
@@ -543,23 +555,44 @@ key (#2777). Nothing here starts it.
    #UID ALL=(root) NOPASSWD: NOSETENV: UNITS/deploy/hgl-ai-reboot reboot
    ```
 
-The script disables the bootstrap's jobs `org.hgl-ai.v3.deploy` and `org.hgl-ai.v3.bridge`,
-empties their queues, asks them to stop, waits for their end however long the bridge works, and unloads
-them. Only then does it load `org.hgl-ai.v3.bridge-a` and `org.hgl-ai.v3.deploy-agent`, or starts
-one that is there and idle, and sees that each keeps its process. So no two of them run together, and there is a moment without a bridge. Cut off, also by a
-restart of the host, the Mac may be without a bridge or an agent until the script runs
+The script ends the bootstrap's `org.hgl-ai.v3.deploy`. Then for one service after the other
+it disables the bootstrap's job, empties its queue, asks it to stop, waits for its end however
+long it works, and unloads it. Only then does it load `org.hgl-ai.v3.UNIT-a`, or starts
+one that is there and idle, and sees that it keeps its process. The agent's
+`org.hgl-ai.v3.deploy-agent` comes last. So no two of a unit run together, and each takes no new
+work from its stop to the end of its last. Cut off, also by a
+restart of the host, the Mac may be without a service or an agent until the script runs
 again. It then goes on, and changes nothing that a roll has changed since. Before any job is
 touched it refuses another program, login or setting than when it was printed, a file or
 directory that is not root's alone, an earlier file of another content, a stage, roll or `abandon`
-under way, a job of another definition under one of these names, and a bridge in the other slot,
+under way, a job of another definition under one of these names, and a service in the other slot,
 which may still have work: run it again once that has ended. If the agent's settings were staged
 again before the guard was there, print the script again.
 
-Afterwards deploy alone replaces the two programs, and stage refuses to. The agent's settings may
-change by a stage with `replace = true`, but not its `lock` or the places of its units. The bootstrap's `verify`
-no longer fits these two jobs. There is no automatic way back: root unloads the new jobs,
-removes their files in `LaunchDaemons`, the sudo rules and `UNITS`, and enables and loads the
-old jobs.
+Afterwards deploy alone replaces these programs, and stage refuses to. The agent's settings may
+change by a stage with `replace = true`, but not its `lock`, which units it has or their places. For
+another service go back first, and then print the script for all of them. The bootstrap's `verify`
+no longer fits these jobs.
+
+**The way back** is `sh SCRIPT back`, as root, and again if it was cut off. It ends the agent, takes
+the sudo rules away, and for each service unloads the pair, waits for the end of its work, and
+starts the bootstrap's job. That runs the program that is staged, which is the one from before
+the first roll. `UNITS` stays as `UNITS.back-N`, and a stage replaces programs again. No stage
+runs meanwhile.
+
+- Take the script that was run, or one printed from the same FILE. It refuses before any change if
+  `UNITS` has a unit that it does not name, or the rules, the guard or a definition are of
+  another plan.
+- It refuses, as `check` and the run do, if a pair or its definition for a restart is there
+  while the unit's directory in `UNITS` is not. Put that back first.
+- It refuses while a roll or an `abandon` is under way. If one began as the agent ended, the agent
+  runs again to end it.
+- If launchd refuses a request, it stops there with `UNITS` in place. Run it again.
+
+The agent's report on the hub outlives this, and the agent halts at a roll from any other release
+than its report has. So the script lets a unit in again only as the release that it had last, which
+the newest `UNITS.back-N` says, and with the program that is there: stage that one, print the script
+for it, and let deploy roll on from there.
 
 A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
 The proof of an automatic roll is #2636. The script has

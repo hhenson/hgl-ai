@@ -728,6 +728,11 @@ async fn install(args: &[&str]) -> Result<()> {
             return Ok(());
         }
         ["install", "mac-build-check"] => return client::mac_host::build_check(),
+        ["install", "mac-pairs", "--build"] => {
+            let part = mac_pairs::build_part(&client::Host::open()?)?;
+            report!("{}", part.trim_end());
+            return Ok(());
+        }
         ["install", "mac-pairs"] => {
             let host = client::Host::open()?;
             let script = mac_pairs::script(&host, &input()?)?;
@@ -760,7 +765,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG\ninstall mac-host < PROFILE\ninstall mac-pairs < FILE\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]] (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall start [--wait DUR] NAMES...\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall prepare|stage|apply|stop --single-user (a person's own Mac: stage < FILE, apply [--bridge-exit-seconds N], stop [SERVICE...])\ninstall login ACCOUNT --runtime RUNTIME [--pasted] [--reauth] --single-user\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--single-user] [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG\ninstall mac-host < PROFILE\ninstall mac-pairs < FILE\ninstall mac-pairs --build (in the build home, for that FILE)\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall window FILE [--to v2|v3|none [--reconciled COMMIT] [--despite REASON]] (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall start [--wait DUR] NAMES...\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall clear-reads\ninstall switch --quiesced --effects-settled < profile\ninstall prepare|stage|apply|stop --single-user (a person's own Mac: stage < FILE, apply [--bridge-exit-seconds N], stop [SERVICE...])\ninstall login ACCOUNT --runtime RUNTIME [--pasted] [--reauth] --single-user\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256 [--replace]\ninstall prune-backups DIR --keep COUNT\ndoctor [--single-user] [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--verify-restore DIR] [--json]"
             );
             return Ok(());
         }

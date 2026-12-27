@@ -914,8 +914,8 @@ impl Host {
         launch::interrupted(self, settings, &[]).map(drop)
     }
 
-    /// Root's guard watches the lock of these settings, and its helpers have fixed places. Once
-    /// they are there, a change of the settings leaves both.
+    /// Root's guard watches the lock of these settings, and its helpers and rights are for the
+    /// units that they name. Once they are there, a change of the settings leaves both.
     fn keeps_places(&self, settings: &toml::Table) -> Result<()> {
         let deploy = crate::hub::DEPLOY;
         if !mac::handed_over(self, deploy)? {
@@ -923,9 +923,16 @@ impl Host {
         }
         let new = toml::Table::from_iter([(deploy.to_owned(), settings.clone().into())]);
         let old = launch::reader_settings(self, deploy)?;
+        let (lock, services) = crate::mac_pairs::places(self, &new)?;
+        let (had, rolled) = crate::mac_pairs::places(self, &old)?;
         ensure!(
-            crate::mac_pairs::lock(self, &new)? == crate::mac_pairs::lock(self, &old)?,
+            lock == had,
             "agent.lock stays as it is: the guard that root installed watches it"
+        );
+        ensure!(
+            services == rolled,
+            "agent.units stays as it is ({rolled:?} and deploy, not {services:?}): root installed \
+             the helpers and rights of just these. Go back first (install mac-pairs, back)"
         );
         Ok(())
     }

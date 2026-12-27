@@ -1,14 +1,22 @@
 #!/bin/sh
-# Printed by `install mac-pairs`, for a review. Root runs it once, without arguments, and
-# again if it was cut off. It moves the bridge and deploy's agent of this Mac from the jobs
-# of the bootstrap to the ones that deploy rolls.
+# Printed by `install mac-pairs`, for a review. It moves deploy's agent of this Mac and the
+# services below from the jobs of the bootstrap to the ones that deploy rolls.
+#
+#   sh SCRIPT check    look, as root or as either login, and change nothing
+#   sh SCRIPT          root's one step. If it was cut off, again
+#   sh SCRIPT back     the way back, as root: the jobs of the bootstrap run what is staged
 set -efu
 umask 077
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 cd /
+mode=${1:-go}
+services='@SERVICES@'
 user=@USER@
 uid=@UID@
 home=@HOME@
+build=@BUILD_USER@
+build_uid=@BUILD_UID@
+build_home=@BUILD_HOME@
 units=@UNITS@
 helper=@HELPER@
 helper_sha=@HELPER_SHA@
@@ -18,8 +26,9 @@ library=/Library
 daemons=$library/LaunchDaemons
 rules=/private/etc/sudoers.d
 own=org.hgl-ai.v3
-boot=$daemons/$own.bridge-a.pair.plist
 guard=$daemons/$own.deploy-agent.plist
+granted=$rules/hgl-v3-mac-units
+marker=@MARKER@
 tmp=
 
 # Each text that root keeps, by its name.
@@ -30,9 +39,25 @@ text() {
     esac
 }
 
+# The staged program of each unit.
+staged() {
+    case "$1" in
+@STAGED@
+    *) exit 1 ;;
+    esac
+}
+
 fail() {
-    echo "failed: $1" >&2
+    echo "STOPPED: $1" >&2
     exit 1
+}
+
+# The login that runs unit or job $1.
+who() {
+    case "$1" in
+        builder*|tester*) role=$build role_uid=$build_uid role_home=$build_home ;;
+        *) role=$user role_uid=$uid role_home=$home ;;
+    esac
 }
 
 no_acl() {
@@ -66,20 +91,36 @@ private_stage() {
     no_acl "$1"
 }
 
-as_user() {
-    sudo -n -H -u "#$uid" /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME="$home" "$@"
+# As the login of the last `who`.
+as_role() {
+    sudo -n -H -u "#$role_uid" /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME="$role_home" "$@"
 }
 
 # Read as the login, so its links lead root nowhere. Only the reviewed bytes stay.
 take() {
-    as_user /bin/cat "$1" > "$2"
+    as_role /bin/cat "$1" > "$2"
     sum=$(shasum -a 256 < "$2")
     [ "${sum%% *}" = "$3" ] || fail "$1 is not the reviewed file"
 }
 
+# The same as a look alone. Without root each login can read its own files.
+reviewed() {
+    if [ "$me" = 0 ]; then
+        sum=$(as_role /bin/cat "$1" | shasum -a 256)
+    elif [ "$me" = "$role_uid" ]; then
+        sum=$(shasum -a 256 < "$1")
+    else
+        echo "not checked, as only $role and root can: $1"
+        return 0
+    fi
+    [ "${sum%% *}" = "$2" ] || fail "$1 is not the reviewed file"
+}
+
+there() { [ -e "$1" ] || [ -L "$1" ]; }
+
 # Whether this text is there as this file, with this mode. Another file is an error.
 kept() {
-    if [ ! -e "$2" ] && [ ! -L "$2" ]; then return 1; fi
+    if ! there "$2"; then return 1; fi
     protected_file "$2" "$3"
     text "$1" | cmp -s - "$2" || fail "another $2 is there"
 }
@@ -92,17 +133,74 @@ keep() {
     mv "$fresh" "$2"
 }
 
+# The texts of unit $1 that stay as they were made.
+texts_of() {
+    files=profile
+    [ "$1" = deploy ] || files='profile labels service-user manager_seconds a.plist b.plist'
+}
+
+# The directory of unit $1 is root's alone and of this plan. Each login can see that.
+known_unit() {
+    dir=$units/$1
+    texts_of "$1"
+    protected_dir "$dir"
+    protected_dir "$dir/private"
+    protected_dir "$dir/bin"
+    protected_file "$dir/bin/$1" 755
+    protected_file "$dir/hgl-ai-deploy" 755
+    sum=$(shasum -a 256 < "$dir/hgl-ai-deploy")
+    [ "${sum%% *}" = "$helper_sha" ] || fail "$dir has another helper"
+    for file in $files; do
+        kept "$1/$file" "$dir/$file" 644 || fail "$dir/$file is gone"
+    done
+}
+
+known_reboot() {
+    protected_file "$units/deploy/hgl-ai-reboot" 755
+    sum=$(shasum -a 256 < "$units/deploy/hgl-ai-reboot")
+    [ "${sum%% *}" = "$reboot_sha" ] || fail "$units/deploy/hgl-ai-reboot is another helper"
+}
+
+# The agent's report on the hub outlives `back`, and the agent halts a roll from any other
+# release than its report has. So a unit that was rolled comes back as what it was last, by the
+# name of its release and by its bytes.
+reported() {
+    n=1 last=
+    while there "$units.back-$n"; do
+        if there "$units.back-$n/$1"; then old=$units.back-$n/$1 last=$old/private/live/journal; fi
+        n=$((n + 1))
+    done
+    [ -n "$last" ] || return 0
+    if [ "$me" != 0 ]; then
+        echo "not checked, as only root can: $last"
+        return 0
+    fi
+    protected_file "$last" 600
+    was=$(tail -n 1 "$last" | awk 'NF == 4 && $3 == "over" { print $2 }')
+    [ "$was" = "$release" ] ||
+        fail "$1 was at ${was:-an unknown release} before the way back, and the agent's report still has that. Stage it, and print this script again for it"
+    protected_file "$old/bin/$1" 755
+    sum=$(shasum -a 256 < "$old/bin/$1")
+    [ "${sum%% *}" = "$sha" ] ||
+        fail "the staged $1 is not the program of $release in $old. Stage that, and print this script again"
+}
+
 # The directory of a unit appears whole. Later its program and journal are the helper's.
 make_unit() {
-    unit=$1 sha=$2 release=$3 files=$4
+    unit=$1
+    staged "$unit"
+    texts_of "$unit"
     dir=$units/$unit
-    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+    if ! there "$dir"; then
+        reported "$unit"
         new=$units/.new-$unit
         rm -rf "$new"
         mkdir "$new" "$new/bin" "$new/stage" "$new/private" "$new/private/a" "$new/private/a/new"
         chmod 755 "$new" "$new/bin"
+        who deploy
         take "$helper" "$new/hgl-ai-deploy" "$helper_sha"
-        take "$home/services/bin/$unit" "$new/bin/$unit" "$sha"
+        who "$unit"
+        take "$role_home/services/bin/$unit" "$new/bin/$unit" "$sha"
         cp "$new/bin/$unit" "$new/private/a/new/$unit"
         chmod 755 "$new/hgl-ai-deploy" "$new/bin/$unit" "$new/private/a/new/$unit"
         for file in $files; do
@@ -112,7 +210,7 @@ make_unit() {
         text "$unit/digests" > "$new/private/a/new/digests"
         echo "bootstrap $release over none" > "$new/private/a/journal"
         echo complete > "$new/private/a/phase"
-        if [ "$unit" = bridge ]; then echo a > "$new/private/slot"; fi
+        if [ "$unit" != deploy ]; then echo a > "$new/private/slot"; fi
         ln -s a "$new/private/live"
         chown "$uid" "$new/stage"
         sync
@@ -120,22 +218,14 @@ make_unit() {
         echo "made $dir"
     fi
     # Before a right to run it as root is given, and before root runs it here.
-    protected_dir "$dir"
-    protected_dir "$dir/private"
-    protected_dir "$dir/bin"
-    protected_file "$dir/bin/$unit" 755
-    protected_file "$dir/hgl-ai-deploy" 755
-    sum=$(shasum -a 256 < "$dir/hgl-ai-deploy")
-    [ "${sum%% *}" = "$helper_sha" ] || fail "$dir has another helper"
-    for file in $files; do
-        kept "$unit/$file" "$dir/$file" 644 || fail "$dir/$file is gone"
-    done
+    known_unit "$unit"
 }
 
 # The helper of a planned restart, beside the one of deploy itself. The agent never replaces it.
 place_reboot() {
     file=$units/deploy/hgl-ai-reboot
-    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+    if ! there "$file"; then
+        who deploy
         take "$reboot" "$tmp/reboot" "$reboot_sha"
         chmod 755 "$tmp/reboot"
         sync
@@ -143,18 +233,16 @@ place_reboot() {
         echo "made $file"
     fi
     # Before the right to run it as root is given.
-    protected_file "$file" 755
-    sum=$(shasum -a 256 < "$file")
-    [ "${sum%% *}" = "$reboot_sha" ] || fail "$file is another helper"
+    known_reboot
 }
 
 # What launchd has as job $1: `state` is absent, idle or running, that with its `pid`. The job
-# has to be of program $2, of this login, and loaded from one of the further files.
+# has to be of program $2, of its login, and loaded from one of the further files.
 look() {
     label=$own.$1 program=$2 pid=
     shift 2
     if info=$(launchctl print "system/$label" 2>/dev/null); then
-        pid=$(printf '%s\n' "$info" | awk -v program="$program" -v user="$user" -v files="$*" '
+        pid=$(printf '%s\n' "$info" | awk -v program="$program" -v user="$role" -v files="$*" '
             $NF == "{" { depth++; next }
             $1 == "}" { depth--; next }
             depth != 1 || $2 != "=" { next }
@@ -180,12 +268,14 @@ look() {
     esac
 }
 see() {
+    who "$1"
     case "$1" in
-        bridge|deploy) look "$1" "${units%/*}/launch-$1" "$daemons/$own.$1.plist" ;;
-        bridge-a|bridge-b)
-            look "$1" "$units/bridge/bin/bridge" "$boot" "$units/bridge/${1#bridge-}.plist" ;;
         deploy-agent) look "$1" "$units/deploy/hgl-ai-deploy" "$guard" ;;
-        *) exit 1 ;;
+        *-a|*-b)
+            of=${1%-?}
+            look "$1" "$units/$of/bin/$of" "$daemons/$own.$of-a.pair.plist" \
+                "$units/$of/${1##*-}.plist" ;;
+        *) look "$1" "${units%/*}/launch-$1" "$daemons/$own.$1.plist" ;;
     esac
 }
 
@@ -193,7 +283,8 @@ see() {
 # the two never run together, also after a restart of the host.
 retire() {
     launchctl disable "system/$own.$1"
-    as_user /bin/rm -f "$home/queue-$1/ready"
+    who "$1"
+    as_role /bin/rm -f "$role_home/queue-$1/ready"
     see "$1"
     if [ "$state" = running ]; then
         echo "waiting for the end of $1. If this is cut off, run it again"
@@ -208,6 +299,25 @@ retire() {
         see "$1"
     fi
     [ "$state" = absent ] || fail "launchd still has $own.$1"
+}
+
+# A job that launchd would start again after a failure: it is told to unload it. Then it ends
+# its work, however long that takes, and goes.
+unload() {
+    see "$1"
+    [ "$state" != absent ] || return 0
+    echo "waiting for the end of $1. If this is cut off, run it again"
+    if launchctl bootout "system/$own.$1"; then told=0; else told=$?; fi
+    see "$1"
+    # The reply can be lost, and the job gone. 36 and 37: launchd is ending it already.
+    case "$state:$told" in
+        absent:*|*:0|*:36|*:37) ;;
+        *) fail "launchd did not take the request to unload $own.$1 (status $told). Run this again" ;;
+    esac
+    while [ "$state" != absent ]; do
+        sleep 1
+        see "$1"
+    done
 }
 
 # Load job $1 from $2, or start it once if it is there and idle. It has to keep its process.
@@ -233,12 +343,39 @@ begin() {
     done
 }
 
-# The bridge's selected slot is the one that this run found, and the other one is not loaded.
+# The selected slot of service $1, the other one, and the file from which a restart of the
+# host starts the selected one.
+slots() {
+    protected_file "$units/$1/private/slot" 600
+    slot=$(cat "$units/$1/private/slot")
+    case "$slot" in
+        a) other=b ;;
+        b) other=a ;;
+        *) fail "a roll of $1 is under way" ;;
+    esac
+    boot=$daemons/$own.$1-a.pair.plist
+}
+
+# The selected slot of $1 is the one that `slots` found, and the other one is not loaded.
 alone() {
-    [ "$(cat "$units/bridge/private/slot")" = "$slot" ] || fail 'a roll of the bridge is under way'
-    see "bridge-$other"
+    [ "$(cat "$units/$1/private/slot")" = "$slot" ] || fail "a roll of $1 is under way"
+    see "$1-$other"
     [ "$state" = absent ] ||
-        fail "$own.bridge-$other is still loaded. Run this again once its work has ended"
+        fail "$own.$1-$other is still loaded. Run this again once its work has ended"
+}
+
+# No roll of $1 is half done. The helper reads its own journal.
+whole() {
+    said=$("$units/$1/hgl-ai-deploy" status) || fail "the journal of $1 is not whole"
+    case "$said" in 'installed '*) ;; *) fail "a roll of $1 is under way" ;; esac
+    # A note from before a restart of the host says nothing. The helper removes it.
+    ending=$units/$1/private/ending
+    if there "$ending"; then
+        booted=$(sysctl -n kern.bootsessionuuid) && [ -n "$booted" ] || fail 'cannot tell the boot'
+        noted=$(cat "$ending") || fail "cannot read $ending"
+        [ "${noted%% *}" != "$booted" ] ||
+            fail "an abandon is not finished. Repeat $units/$1/hgl-ai-deploy abandon first"
+    fi
 }
 
 proved() {
@@ -254,71 +391,257 @@ proved() {
     echo "$1 is ready to roll"
 }
 
-[ "$#" = 0 ] && [ "$(id -u)" = 0 ] || fail 'root runs this, without arguments'
-[ "$(id -u "$user")" = "$uid" ] || fail "$user is not UID $uid"
-groups=$(id -Gn "$user")
-case " $groups " in
-    '  '|*' admin '*|*' wheel '*) fail "$user is an admin, or its groups are unknown" ;;
+# A login of the services: the UID is still its own, and it is no admin.
+ordinary() {
+    who "$1"
+    [ "$(id -u "$role")" = "$role_uid" ] || fail "$role is not UID $role_uid"
+    groups=$(id -Gn "$role")
+    case " $groups " in
+        '  '|*' admin '*|*' wheel '*) fail "$role is an admin, or its groups are unknown" ;;
+    esac
+}
+
+# What an earlier run made is of this plan: no other unit, right or definition. A step that is
+# missing was cut off, and is no error.
+known() {
+    if there "$units"; then
+        protected_dir "$units"
+        for name in $(ls -A "$units"); do
+            case " $services deploy " in *" $name "*) continue ;; esac
+            case "$name" in
+                .new-*|.tmp.*) ;;
+                *) fail "$units has $name, which this script does not know. Take the one that names every unit there" ;;
+            esac
+        done
+    fi
+    kept guard "$guard" 644 || :
+    if [ "$me" = 0 ]; then
+        kept rules "$granted" 440 || :
+    elif there "$granted"; then
+        protected_file "$granted" 440
+        echo "not checked, as only root can: $granted"
+    fi
+    for unit in $services deploy; do
+        if there "$units/$unit"; then
+            known_unit "$unit"
+            private_stage "$units/$unit/stage"
+        fi
+    done
+    if there "$units/deploy/hgl-ai-reboot"; then known_reboot; fi
+}
+
+# No roll of $1 is half done, and a service has the definition of its selected slot at boot, or
+# none if a step here was cut off.
+rests() {
+    whole "$1"
+    if [ "$1" != deploy ]; then
+        slots "$1"
+        kept "$1/$slot.plist" "$boot" 644 || :
+    fi
+}
+
+# The service can go on from the slot that its helper selected.
+ready() {
+    rests "$1"
+    there "$boot" || [ "$slot" = a ] || fail "$boot is gone"
+    see "$1-$slot"
+    alone "$1"
+}
+
+# Of unit $1 nothing else is there while its directory is not: that comes first, and goes last.
+# Without it nobody could tell which slot runs, and the job of the bootstrap would run beside it.
+homeless() {
+    if there "$units/$1"; then return 0; fi
+    case "$1" in
+        deploy) jobs=deploy-agent boot=$guard ;;
+        *) jobs="$1-a $1-b" boot=$daemons/$own.$1-a.pair.plist ;;
+    esac
+    if there "$boot"; then fail "$units/$1 is gone, but $boot is there. Put the directory back first"; fi
+    for job in $jobs; do
+        see "$job"
+        [ "$state" = absent ] ||
+            fail "$units/$1 is gone, but launchd has $own.$job. Put the directory back first"
+    done
+}
+
+# The agent rolls itself, by its note in the seat home.
+itself() {
+    if [ "$me" != 0 ] && [ "$me" != "$uid" ]; then
+        echo "not checked, as only $user and root can: $marker"
+    elif there "$marker"; then
+        fail "a roll of deploy is under way, which only its agent can end: $marker is there"
+    fi
+}
+
+# All that can be seen before a change, for a look and for each run. It changes nothing.
+before() {
+    for unit in $services deploy; do ordinary "$unit"; done
+    protected_dir "${units%/*}"
+    protected_dir "$daemons"
+    protected_dir "$rules"
+    known
+    for unit in $services deploy; do
+        for job in "$unit" "$unit-a" "$unit-b"; do
+            case "$job" in deploy-a) job=deploy-agent ;; deploy-b) continue ;; esac
+            see "$job"
+            echo "$own.$job is $state"
+        done
+        homeless "$unit"
+        [ "$mode" != back ] || continue
+        if ! there "$units/$unit"; then
+            staged "$unit"
+            reported "$unit"
+            who deploy
+            reviewed "$helper" "$helper_sha"
+            who "$unit"
+            reviewed "$role_home/services/bin/$unit" "$sha"
+        elif [ "$me" != 0 ]; then
+            echo "not checked, as only root can: the journal and the slot of $unit"
+        elif [ "$unit" = deploy ]; then
+            rests deploy
+        else
+            ready "$unit"
+        fi
+    done
+    [ "$mode" != back ] || return 0
+    itself
+    who deploy
+    if ! there "$units/deploy/hgl-ai-reboot"; then reviewed "$reboot" "$reboot_sha"; fi
+    if ! there "$guard"; then reviewed "$home/services/deploy.toml" @SETTINGS_SHA@; fi
+}
+
+# The guard watches the lock that the agent's settings name, and the jobs of the bootstrap run
+# what is staged. So no stage runs meanwhile.
+hold_stages() {
+    exec 8<"$home"
+    lockf -t 0 8 || fail 'a stage of this login is under way'
+    if [ -n "$build" ]; then
+        exec 7<"$build_home"
+        lockf -t 0 7 || fail "a stage of $build is under way"
+    fi
+}
+
+# Only what this script or the helper wrote goes.
+drop() {
+    if there "$1"; then
+        protected_file "$1" "$2"
+        rm -f "$1"
+    fi
+}
+
+# Nothing rolls, by the journals and by the note of the agent's roll of itself.
+quiet() {
+    for unit in $services deploy; do
+        if there "$units/$unit"; then rests "$unit"; fi
+    done
+    itself
+}
+
+back() {
+    if ! there "$units"; then
+        echo 'DONE: nothing is there to take back'
+        return 0
+    fi
+    for unit in $services deploy; do protected_file "$daemons/$own.$unit.plist" 600; done
+    see deploy-agent
+    if ! (quiet); then
+        # An earlier run can have ended the agent in the middle of a roll.
+        [ "$state" = running ] || echo "Only the agent can end that roll. Start it: launchctl enable system/$own.deploy-agent && launchctl bootstrap system $guard" >&2
+        exit 1
+    fi
+    # Nothing rolls from here on. A roll can have begun since the look.
+    launchctl disable "system/$own.deploy-agent"
+    unload deploy-agent
+    if ! (quiet); then
+        if there "$guard"; then begin deploy-agent "$guard"; fi
+        fail 'a roll began meanwhile. The agent runs again to end it. Then run this again'
+    fi
+    drop "$guard" 644
+    drop "$granted" 440
+    for unit in $services; do
+        if there "$units/$unit"; then
+            # The file for the next boot goes last: a restart of the host before that starts
+            # the pair again, and not nothing.
+            unload "$unit-a"
+            unload "$unit-b"
+            drop "$daemons/$own.$unit-a.pair.plist" 644
+        fi
+        who "$unit"
+        as_role /bin/sh -c 'umask 077; : > "$1"' sh "$role_home/queue-$unit/ready"
+        begin "$unit" "$daemons/$own.$unit.plist"
+        echo "$unit runs what is staged, from the job of the bootstrap"
+    done
+    launchctl enable "system/$own.deploy"
+    see deploy
+    if [ "$state" = absent ]; then
+        launchctl bootstrap system "$daemons/$own.deploy.plist" || :
+        see deploy
+        # With an empty queue it is there and idle.
+        [ "$state" != absent ] || fail "launchd did not load $own.deploy. Run this again"
+    fi
+    n=1
+    while there "$units.back-$n"; do n=$((n + 1)); done
+    mv "$units" "$units.back-$n"
+    echo "DONE: deploy rolls nothing here. Its journals and programs are in $units.back-$n"
+}
+
+me=$(id -u)
+case "$#:$mode" in
+    0:go|1:back) [ "$me" = 0 ] || fail 'root runs this' ;;
+    1:check) ;;
+    *) fail 'the one argument is check or back' ;;
 esac
-protected_dir "${units%/*}"
-protected_dir "$daemons"
-protected_dir "$rules"
+if [ "$mode" = check ]; then
+    before
+    echo 'DONE: nothing speaks against it. Nothing was changed'
+    exit 0
+fi
 # The lock of the bootstrap.
 exec 9<"$daemons"
 lockf -t 0 9 || fail 'another installation is under way'
-if [ ! -e "$units" ]; then mkdir -m 755 "$units"; fi
-protected_dir "$units"
+hold_stages
+before
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM HUP
+if [ "$mode" = back ]; then
+    back
+    exit 0
+fi
+if ! there "$units"; then mkdir -m 755 "$units"; fi
+protected_dir "$units"
 tmp=$(mktemp -d "$units/.tmp.XXXXXXXX")
 
 text rules > "$tmp/rules"
 visudo -cf "$tmp/rules" >/dev/null || fail 'sudo does not take the rules'
-# The guard below watches the lock that the agent's settings name. No stage runs until the
-# unit of deploy is there. From then on a stage leaves that lock as it is.
-exec 8<"$home"
-lockf -t 0 8 || fail 'a stage of this login is under way'
+who deploy
 kept guard "$guard" 644 || take "$home/services/deploy.toml" "$tmp/settings" @SETTINGS_SHA@
-make_unit bridge @BRIDGE_SHA@ @BRIDGE_RELEASE@ 'profile labels service-user manager_seconds a.plist b.plist'
-make_unit deploy @DEPLOY_SHA@ @DEPLOY_RELEASE@ 'profile'
+for one in $services deploy; do make_unit "$one"; done
 place_reboot
-exec 8<&-
-keep rules "$rules/hgl-v3-mac-units" 440
+# From here on a stage leaves the programs and the lock as they are.
+exec 8<&- 7<&-
+keep rules "$granted" 440
 
-# All that can be refused is, before a job is touched. The helper reads its own journal.
-for unit in bridge deploy; do
-    said=$("$units/$unit/hgl-ai-deploy" status) || fail "the journal of $unit is not whole"
-    case "$said" in 'installed '*) ;; *) fail "a roll of $unit is under way" ;; esac
-    private_stage "$units/$unit/stage"
+# All that can be refused is, before a job is touched.
+for one in $services deploy; do
+    private_stage "$units/$one/stage"
+    see "$one"
+    if [ "$one" = deploy ]; then rests deploy; else ready "$one"; fi
 done
-ending=$units/bridge/private/ending
-if [ -e "$ending" ] || [ -L "$ending" ]; then
-    # The helper removes a note from before a restart of the host. Another one stays.
-    "$units/bridge/hgl-ai-deploy" verify >/dev/null 2>&1 || :
-    if [ -e "$ending" ] || [ -L "$ending" ]; then
-        fail "an abandon is not finished. Repeat $units/bridge/hgl-ai-deploy abandon first"
-    fi
-fi
-protected_file "$units/bridge/private/slot" 600
-slot=$(cat "$units/bridge/private/slot")
-case "$slot" in
-    a) other=b ;;
-    b) other=a ;;
-    *) fail 'a roll of the bridge is under way' ;;
-esac
-# From the first load on it is the helper's, and has the definition of the selected slot.
-kept "bridge/$slot.plist" "$boot" 644 || [ "$slot" = a ] || fail "$boot is gone"
-for job in bridge deploy "bridge-$slot" deploy-agent; do see "$job"; done
-alone
+itself
+see deploy-agent
 
 # Nothing rolls meanwhile.
 retire deploy
-retire bridge
-alone
-keep "bridge/$slot.plist" "$boot" 644
-begin "bridge-$slot" "$boot"
-proved bridge
+for unit in $services; do
+    slots "$unit"
+    alone "$unit"
+    retire "$unit"
+    alone "$unit"
+    keep "$unit/$slot.plist" "$boot" 644
+    begin "$unit-$slot" "$boot"
+    proved "$unit"
+done
 keep guard "$guard" 644
 begin deploy-agent "$guard"
 proved deploy
-echo 'done. The jobs org.hgl-ai.v3.bridge and org.hgl-ai.v3.deploy of the bootstrap stay disabled'
+echo "DONE: deploy rolls $services and itself. The jobs of the bootstrap stay disabled"

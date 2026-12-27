@@ -810,6 +810,17 @@ echo confined
             assert!(next.contains(from));
             f.refused(&layout, &next.replace(from, to), why)?;
         }
+        // Nor does a service come or go: root made no helper and no right for another one.
+        let at = "[program.'deploy-agent.one'.settings.agent.units.";
+        let (head, rest) = next.split_once(&format!("{at}bridge]")).unwrap();
+        let (bridge, rest) = rest.split_once(at).unwrap();
+        let builder = bridge.replace("bridge", "builder");
+        for text in [
+            format!("{head}{at}{rest}"),
+            format!("{head}{at}bridge]{bridge}{at}builder]{builder}{at}{rest}"),
+        ] {
+            f.refused(&layout, &text, "agent.units stays")?;
+        }
         assert_eq!(f.state()?, state);
         let other = next.replace("/fixture/reboot", "/fixture/other");
         f.stage(&layout, &other, false)?;
