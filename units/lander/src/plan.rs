@@ -1496,7 +1496,10 @@ mod tests {
         let mut requests = replacement.requests("builder").await?;
         let accept = async {
             let delivery = requests.next().await.context("missing replay")??;
-            let replay = delivery.message.as_ref().context("invalid replay")?;
+            let replay = delivery
+                .message
+                .as_ref()
+                .map_err(|bad| anyhow::anyhow!("invalid replay: {}", bad.reason))?;
             assert_eq!(Some(&replay.env.id), request.id.as_ref());
             assert_eq!(replay.body, request.body);
             let mut reply = Reply::accepted();
