@@ -39,7 +39,7 @@ pub fn backfill<P>(
 }
 
 /// Run the same legacy writer against each unit's locks and admission clients.
-pub fn legacy<L, C, P, T: Fn(u64)>(
+pub fn legacy<L: Send + 'static, C, P, T: Fn(u64)>(
     dir: &std::path::Path,
     lock: impl Fn(&std::path::Path) -> std::io::Result<Option<L>>,
     open: impl Fn(crate::admission::StartToken) -> (C, C, std::path::PathBuf, T),
@@ -47,7 +47,7 @@ pub fn legacy<L, C, P, T: Fn(u64)>(
 ) {
     use std::fs;
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     };
     let path = dir.join(".pool.42.0");
@@ -58,17 +58,21 @@ pub fn legacy<L, C, P, T: Fn(u64)>(
         guard
     };
     let owner = Arc::new(AtomicU64::new(1));
-    let join = || {
+    let join = |crash: Option<L>| {
         let owner = owner.clone();
+        let crash = Mutex::new(crash);
         open(Box::new(move |pid| {
             assert_eq!(pid, 42);
+            if crash.lock().unwrap().take().is_some() {
+                owner.fetch_add(1, Ordering::SeqCst);
+            }
             Ok(owner.load(Ordering::SeqCst))
         }))
     };
 
     // A torn marker still blocks ordinary steps. A gate counts the full charge.
     let old = hold(60);
-    let (next, gate, ledger, _) = join();
+    let (next, gate, ledger, _) = join(None);
     fs::write(&marker, b"\n").unwrap();
     assert!(take(&next, 10, true).is_none());
     assert!(take(&gate, 41, false).is_none());
@@ -87,16 +91,20 @@ pub fn legacy<L, C, P, T: Fn(u64)>(
 
     // Reap both stale and live originals, then relock in place with and
     // without PID reuse. Only the original owner on the original file wins.
+    #[derive(Debug)]
     enum Case {
         Stale,
         Unlink,
         Restart,
+        MidSample,
         SameOwner,
     }
     use Case::*;
-    for case in [Stale, Unlink, Restart, SameOwner] {
+    for case in [Stale, Unlink, Restart, MidSample, SameOwner] {
         let mut old = (!matches!(case, Stale)).then_some(hold(60));
-        let (client, _, _, at) = join();
+        // Crash during the token read. The new owner can relock only after join.
+        let (client, _, _, at) = join(old.take_if(|_| matches!(case, MidSample)));
+        let restarted = matches!(case, MidSample).then(|| hold(60));
         let held = matches!(case, Stale | Unlink).then(|| {
             drop(old.take());
             let held = take(&client, 60, false).unwrap();
@@ -110,14 +118,15 @@ pub fn legacy<L, C, P, T: Fn(u64)>(
         if matches!(case, Restart) {
             owner.fetch_add(1, Ordering::SeqCst);
         }
-        let replacement = hold(30);
+        let replacement = restarted.unwrap_or_else(|| lock(&path).unwrap().unwrap());
+        fs::write(&path, b"30\n").unwrap();
         fs::write(&marker, b"[[10,0],[130,0]]").unwrap();
         at(250);
         if matches!(case, SameOwner) {
             assert!(take(&client, 70, true).is_none());
             fs::remove_file(&marker).unwrap();
         }
-        drop(take(&client, 70, true).expect("70 free"));
+        assert!(take(&client, 70, true).is_some(), "{case:?} with 70 free");
         assert!(take(&client, 71, false).is_none());
         drop(replacement);
         assert!(take(&client, 71, false).is_some());
