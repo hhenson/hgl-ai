@@ -22,21 +22,26 @@ fn main() -> anyhow::Result<()> {
     if let [command, action, flag, root, tree] = args.as_slice()
         && command == "builder"
         && action == "serve"
-        && flag == "--prepared"
     {
-        return prepared::serve(Path::new(root), Path::new(tree));
+        return prepared::serve(Path::new(root), flag, tree);
+    }
+    if let [command, tree, source, head] = args.as_slice()
+        && command == "__fetch-revision"
+    {
+        prepared::await_assignment()?;
+        return hgl_ai_builder::revision::checkout(Path::new(tree), source, head);
     }
     if let [command, root, tree, id, step] = args.as_slice()
-        && command == "__prepared-owner"
+        && (command == "__prepared-owner" || command == "__fetch-owner")
     {
-        return prepared::own(Path::new(root), Path::new(tree), id, step);
+        return prepared::own(Path::new(root), tree, id, step, command == "__fetch-owner");
     }
     if let [command, tree] = args.as_slice()
         && command == "__checkout-guard"
     {
         return job::supervise(Path::new(tree));
     }
-    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve --prepared ROOT TREE";
+    let usage = "usage: hgl-ai-builder build-one TREE STEP | builder serve --prepared ROOT TREE | builder serve --fetch ROOT SOURCE";
     let [command, tree, name] = args.as_slice() else {
         anyhow::bail!(usage);
     };

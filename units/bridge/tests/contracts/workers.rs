@@ -1229,14 +1229,26 @@ async fn retain(w: &W, turn: &Value, head: &Value) {
 
 #[tokio::test(start_paused = true)]
 async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
+    remote_displacement(None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remote_bind_preserves_the_displaced_turns_effort() {
+    remote_displacement(Some("high")).await;
+}
+
+async fn remote_displacement(effort: Option<&str>) {
     let mut w = W::new().await;
     let path = contracts().join("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
     let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    // Its host is gone. Only the turn's note end says that it ran.
+    // Its host is gone. In both cases its note admits the turn.
     let last = doc["bindings"].as_array().unwrap().len() - 1;
     doc["bindings"][last]["host"] = json!("third");
     doc["bindings"][last]["account"] = json!("login");
     doc["bindings"][last]["model"] = json!("model-a");
+    if let Some(effort) = effort {
+        doc["bindings"][last]["effort"] = json!(effort);
+    }
     doc.as_object_mut().unwrap().remove("handoff");
     let number = doc["bindings"][last]["number"].as_u64().unwrap() + 1;
     let turn = doc["turn"].clone();
@@ -1251,6 +1263,23 @@ async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
     )
     .await
     .unwrap();
+    if let Some(effort) = effort {
+        // The original bridge published the start after preparation.
+        let start = json!({"id":turn["id"],"phase":"started","host":"third",
+            "seat":worker("impl"),"role":"implementor","started_at":turn["started_at"],
+            "task":{"repo":"demo","issue":12},"binding":turn["binding"],
+            "account":"login","model":"model-a","runtime":"codex","family":"gpt",
+            "effort":effort,"can_write":false,"start_head":H1,
+            "target":{"kind":"tree","repo":"demo","issue":12},
+            "notes":[{"id":turn["notes"][0]}]});
+        hub.publish(
+            Draft::new("evt.bridge.turn", start)
+                .v(3)
+                .id(turn["id"].as_str().unwrap()),
+        )
+        .await
+        .unwrap();
+    }
     let (second, _theirs) = w.second().await;
     let mut over = there("impl", number);
     over["over"] = json!(true);
@@ -1263,12 +1292,14 @@ async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
     assert_eq!(end["body"]["outcome"], "displaced");
     let start = &w.turns("started")[0].body;
     assert_eq!(start["id"], turn["id"]);
-    // Nothing shows that it prepared: both halves say that it wrote nothing.
     for half in [start, &end["body"]] {
         assert_eq!(half["host"], "third");
+        assert_eq!(half["binding"], turn["binding"]);
         assert_eq!(half["can_write"], false);
-        assert!(half["family"].is_null());
+        assert_eq!(half["effort"].as_str(), effort);
+        assert_eq!(half["family"].as_str(), effort.map(|_| "gpt"));
     }
+    assert!(doc["bindings"][last + 1].get("effort").is_none());
     assert!(end.get("owed").is_none());
     second.stop().await.unwrap();
     w.check();
