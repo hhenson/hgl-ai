@@ -55,6 +55,7 @@ pub(super) struct Held {
     last: u64,
     /// Who waits, by number, so in the order asked.
     line: BTreeMap<u64, (Turn, Ask)>,
+    attached: BTreeMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -101,9 +102,15 @@ impl Held {
     /// The builds that wait, in the order in which they start, with what each waits for.
     /// One whose checkout is in use cannot start, so it changes the order of no other.
     fn order(&self) -> Vec<(u64, For)> {
+        let priority = |turn: Turn, ask: &Ask| match ask {
+            Ask::Build(_, id, ..) if self.attached.contains_key(id) => Turn::Gate,
+            _ => turn,
+        };
         let line = |keep: &dyn Fn(&Ask) -> bool| {
             let kept = self.line.iter().filter(|(_, (_, ask))| keep(ask));
-            gates_first(kept.collect::<Vec<_>>(), |(_, (turn, _))| *turn)
+            gates_first(kept.collect::<Vec<_>>(), |(_, (turn, ask))| {
+                priority(*turn, ask)
+            })
         };
         let can_start = |ask: &Ask| match ask {
             Ask::Build(tree, _, gate, _) => {
@@ -143,7 +150,9 @@ impl Held {
                 && !starts.contains(n)
             {
                 waits.push(tree);
-                same.entry(tree).or_default().push((*n, *turn));
+                same.entry(tree)
+                    .or_default()
+                    .push((*n, priority(*turn, ask)));
             }
         }
         let mut same: BTreeMap<_, _> = same
@@ -339,6 +348,46 @@ impl Asker<'_> {
     }
 }
 
+/// The identity includes the lane. Count gate followers here so that
+/// cancellation restores ordinary priority only when the last one leaves.
+pub(super) struct Attachment<'a> {
+    worker: &'a Worker,
+    id: String,
+}
+
+impl Worker {
+    pub(super) fn attach_gate(&self, id: &str) -> Attachment<'_> {
+        self.slots.0.send_modify(|held| {
+            let n = held.attached.entry(id.into()).or_default();
+            *n += 1;
+            if *n == 1
+                && let Some(pool) = self.lane.pool()
+            {
+                pool.gate_attached(id, true);
+            }
+        });
+        Attachment {
+            worker: self,
+            id: id.into(),
+        }
+    }
+}
+
+impl Drop for Attachment<'_> {
+    fn drop(&mut self) {
+        self.worker.slots.0.send_modify(|held| {
+            let n = held.attached.get_mut(&self.id).expect("counted follower");
+            *n -= 1;
+            if *n == 0 {
+                held.attached.remove(&self.id);
+                if let Some(pool) = self.worker.lane.pool() {
+                    pool.gate_attached(&self.id, false);
+                }
+            }
+        });
+    }
+}
+
 impl Places {
     pub(super) fn new(free: usize) -> Self {
         Self(Arc::new(watch::Sender::new(Held {
@@ -353,6 +402,7 @@ impl Places {
             writers: Default::default(),
             last: 0,
             line: Default::default(),
+            attached: Default::default(),
         })))
     }
 
@@ -367,6 +417,11 @@ impl Places {
             held.limit = limit;
             true
         });
+    }
+
+    /// How many TEST builds of `repo` may run at a time, by the figures in force.
+    pub(super) fn test_slots(&self, repo: &str) -> u32 {
+        self.0.borrow().test_slots.get(repo).copied().unwrap_or(0)
     }
 
     pub(super) fn counts(&self) -> (u32, usize, usize) {

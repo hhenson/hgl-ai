@@ -230,15 +230,20 @@ impl Worker {
             }
         }
         if let Some(here) = here {
-            // Without a TEST slot here it would never start.
-            if let Some(repo) = queue::test_repo(r) {
-                let rules = h.doc_get("doc.rules.rules").await?;
-                let slots = rules.map(|d| d.value["builder"]["test_slots"][here][repo].clone());
-                if slots.and_then(|n| n.as_u64()).unwrap_or(0) == 0 {
-                    return Ok(None);
-                }
+            // Without a TEST slot here it would never start. The rules can ask for one and
+            // not be in force.
+            if here == self.lane.cfg.host
+                && let Some(repo) = queue::test_repo(r)
+                && self.slots.test_slots(repo) == 0
+            {
+                return Ok(None);
             }
             self.refresh_inputs(h, &b).await?;
+            // A new request without the list of packages leaves the choice to the checkout.
+            // This build has a builder already, which can have them all.
+            if b["unit"] == "release" && !self.has_inputs(h, &b, r).await? {
+                return Ok(None);
+            }
         }
         let (target, without) = (Target::Request(here), r["without"].as_str());
         let plan = self.select_plan(h, &b, sender, target, without, task_issue(r));
@@ -246,6 +251,20 @@ impl Worker {
             Placement::Run(host) => Some(host),
             _ => None,
         })
+    }
+
+    /// Whether every package that the release `r` with the ask `b` needs is known and here.
+    async fn has_inputs(&self, h: &dyn Hub, b: &Value, r: &Value) -> Result<bool> {
+        let packages = self.placement_data(h, b).await?.packages;
+        let platform = format!("{}-{}", self.lane.exec.platform().as_str(), self.lane.arch);
+        let Some(required) = packages[platform].as_object() else {
+            return Ok(false);
+        };
+        let rows = records(h).await?;
+        Ok(required.iter().all(|(unit, version)| {
+            let version = version.as_str();
+            version.is_some_and(|version| self.package(&rows, r, unit, version).is_some())
+        }))
     }
 
     pub(super) async fn recheck_claim(
@@ -616,7 +635,7 @@ impl Worker {
                 }
                 if required
                     .is_none_or(|m| v["version"].is_string() && m.get(unit) == Some(&v["version"]))
-                    && package_available(saved, v, b, &row.label, os, arch)
+                    && package_available(saved.iter(), v, b, &row.label, os, arch)
                     && (if row.label == self.lane.cfg.host {
                         self.has_package(work(v))
                     } else {

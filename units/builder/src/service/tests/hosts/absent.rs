@@ -27,6 +27,8 @@ fn left(ask: &Message, status: &str) -> Value {
         row["phase"] = "steps".into();
         row["taking_tree"] = true.into();
         row["steps"] = json!([{"name":"lint","status":"running","wall_ms":0}]);
+        row["checked_base"] = "c".repeat(40).into();
+        row["recipe_rev"] = 5.into();
     }
     row
 }
@@ -98,9 +100,15 @@ async fn a_build_moves_only_after_the_grace_and_its_former_attempt_counts_no_mor
             assert_eq!(row[k], before[k], "{k}");
         }
         assert_eq!(row["moved"][0]["from"], LINUX);
-        for k in ["taking_tree", "phase", "fingerprint"] {
+        for k in ["taking_tree", "phase", "fingerprint", "checked_base"] {
             assert!(row[k].is_null(), "{k}: {row}");
         }
+        // What the former attempt had chosen from main goes with the build.
+        let resolved = match status {
+            "running" => json!({"main":"c".repeat(40),"recipe_rev":5}),
+            _ => Value::Null,
+        };
+        assert_eq!(row["resolved"], resolved);
         assert_eq!(row["steps"], json!([]));
         assert!(has(&peer, FIRST));
 
@@ -194,6 +202,167 @@ async fn a_builder_that_is_back_in_time_keeps_its_build() {
         (&json!(LINUX), &json!("pack"))
     );
     assert!(!has(&peer, FIRST));
+
+    // The record decides. A sign alone, after the last look at it, is too late.
+    later(&clock, &b, patience()).await;
+    let writing = memory.gate(&format!("put:{}", key(FIRST)));
+    let back = async {
+        writing.reached().await;
+        sign(a.h.as_ref(), LINUX).await;
+        writing.open();
+    };
+    tokio::join!(look(&peer, &b.h), back);
+    let row = get(b.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(
+        (&row["host"], &row["status"]),
+        (&json!(MAC), &json!("queued"))
+    );
+    assert!(has(&peer, FIRST));
+    let wake = owner::late_doc(LINUX);
+    assert!(a.h.doc_get(&wake).await.unwrap().is_some());
+    stop(&peer).await;
+}
+
+/// A peer that took over a build can go away before its next sign.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_an_absent_builder_gets_after_its_last_sign_is_found() {
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let (peer, _busy) = rescuer(&b).await;
+    later(&clock, &b, patience()).await;
+    let mut known = Default::default();
+    peer.look_absent(&b.h, &mut known).await.unwrap();
+    let row = left(&role_request(FIRST), "queued");
+    a.h.doc_create(&key(FIRST), row).await.unwrap();
+    peer.look_absent(&b.h, &mut known).await.unwrap();
+    assert_eq!(get(b.h.as_ref(), FIRST).await.unwrap().value["host"], MAC);
+    assert!(has(&peer, FIRST));
+    stop(&peer).await;
+}
+
+/// The lander takes a pass only from the builder on the host that it names.
+#[tokio::test(start_paused = true)]
+async fn a_saved_pass_waits_for_the_builder_that_made_it() {
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let owner = placement::pair(&a, "x86_64").await;
+    let (peer, _busy) = rescuer(&b).await;
+    let mut row = left(&role_request(FIRST), "pass");
+    row["purpose"] = "gate".into();
+    let revision = a.h.doc_create(&key(FIRST), row).await.unwrap();
+    later(&clock, &b, patience()).await;
+    look(&peer, &b.h).await;
+    assert_eq!(get(b.h.as_ref(), FIRST).await.unwrap().revision, revision);
+    assert!(events(&memory, "evt.builder.built").is_empty());
+
+    sign(a.h.as_ref(), LINUX).await;
+    owner.reconcile_runs(a.h.clone()).await.unwrap();
+    let stored = memory.stored().into_iter().map(|m| m.decode().unwrap());
+    let told: Vec<_> = stored
+        .filter(|m| m.env.kind == "evt.builder.built")
+        .collect();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].env.sender, "builder.host-a");
+    assert_eq!(told[0].body["host"], LINUX);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_moves_only_to_a_peer_that_is_known_to_have_its_packages() {
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let (peer, _busy) = rescuer(&b).await;
+    let h = b.h.as_ref();
+    let version = "d".repeat(40);
+    let mut ask = role_request(FIRST);
+    ask.body["unit"] = "release".into();
+    ask.body["purpose"] = "release".into();
+    let mut row = left(&ask, "queued");
+    row["unit"] = "release".into();
+    let head = field(&row, "head").unwrap().to_owned();
+    // It had chosen its packages, which are other builds than those of the peer.
+    let mut chosen = row.clone();
+    chosen["packed"] = json!([{"unit":"demo","version":version,"build":THIRD}]);
+    let revision = a.h.doc_create(&key(FIRST), row).await.unwrap();
+    later(&clock, &b, patience()).await;
+    let stays = async |revision: hgl_ai_kit::hub::Revision| {
+        look(&peer, &b.h).await;
+        assert_eq!(get(h, FIRST).await.unwrap().revision, revision);
+    };
+    // Nobody knows what it needs. Then the peer knows it, and lacks it.
+    stays(revision).await;
+    let dir = peer.lane.cfg.root.join("placement").join(&head);
+    fs::create_dir_all(&dir).unwrap();
+    let list = json!({"linux-x86_64":{"demo":version}});
+    fs::write(dir.join("packages.json"), list.to_string()).unwrap();
+    stays(revision).await;
+
+    let mut input = record(SECOND, "pass");
+    input["purpose"] = "artifact".into();
+    input["version"] = version.into();
+    input["host"] = MAC.into();
+    input["package_present"] = true.into();
+    input["published"] = true.into();
+    h.doc_create(&key(SECOND), input).await.unwrap();
+    fs::create_dir_all(peer.lane.cfg.root.join("artifacts").join(SECOND)).unwrap();
+    let queued = get(h, FIRST).await.unwrap().value;
+    let revision = a.h.doc_update(&key(FIRST), chosen, revision).await.unwrap();
+    stays(revision).await;
+    a.h.doc_update(&key(FIRST), queued, revision).await.unwrap();
+    look(&peer, &b.h).await;
+    assert_eq!(get(h, FIRST).await.unwrap().value["host"], MAC);
+    stop(&peer).await;
+}
+
+/// The figures in force count, whatever the rules ask for.
+#[tokio::test(start_paused = true)]
+async fn a_test_build_moves_only_where_it_has_a_slot() {
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let (peer, _busy) = rescuer(&b).await;
+    let mut ask = role_request(FIRST);
+    ask.body["purpose"] = "iterate".into();
+    let row = left(&ask, "queued");
+    let revision = a.h.doc_create(&key(FIRST), row).await.unwrap();
+    later(&clock, &b, patience()).await;
+    look(&peer, &b.h).await;
+    let now = get(b.h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(now.revision, revision);
+    peer.slots.resize(1, [("demo".to_owned(), 1)].into());
+    look(&peer, &b.h).await;
+    assert_eq!(get(b.h.as_ref(), FIRST).await.unwrap().value["host"], MAC);
+    stop(&peer).await;
+}
+
+/// The cleanup of the task on the peer is over before the build is there.
+#[tokio::test(start_paused = true)]
+async fn a_build_whose_task_ends_while_it_moves_does_not_run() {
+    let (memory, clock) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let (peer, _busy) = rescuer(&b).await;
+    let row = left(&role_request(FIRST), "running");
+    a.h.doc_create(&key(FIRST), row).await.unwrap();
+    later(&clock, &b, patience()).await;
+    let writing = memory.gate(&format!("put:{}", key(FIRST)));
+    let cleanup = async {
+        writing.reached().await;
+        let place = format!("doc.builder.retire.{MAC}.demo.12");
+        let over = json!({"repo":"demo","issue":12,"ended":true,"builds":[],"done":true});
+        b.h.doc_create(&place, over).await.unwrap();
+        writing.open();
+    };
+    tokio::join!(look(&peer, &b.h), cleanup);
+    peer.drained().await;
+    let row = get(b.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(
+        (&row["host"], &row["status"], &row["not_run_cause"]),
+        (&json!(MAC), &json!("not-run"), &json!("ended"))
+    );
+    assert_eq!(row["reason"], "its task has ended");
 }
 
 #[tokio::test(start_paused = true)]
@@ -388,8 +557,15 @@ async fn a_builder_that_ends_its_last_builds_is_not_absent() {
     assert!(beats.as_mut().now_or_never().is_none());
     while signs.next().now_or_never().is_some() {}
     let every = chrono::Duration::from_std(Waits::default().alive_every).unwrap();
+    let second = chrono::Duration::seconds(1);
+    // A peer with a much shorter grace, which looks right before the next sign.
+    let peer = memory.connect("builder.host-b");
+    let grace = std::time::Duration::from_secs(5);
+    let gone = async || alive::is_absent(&peer, MAC, LINUX, grace).await.unwrap();
     for _ in 0..2 {
-        clock.advance(every);
+        clock.advance(every - second);
+        assert!(!gone().await);
+        clock.advance(second);
         assert!(beats.as_mut().now_or_never().is_none());
         let sign = signs.next().await.unwrap().unwrap();
         assert_eq!(
@@ -401,6 +577,9 @@ async fn a_builder_that_ends_its_last_builds_is_not_absent() {
     clock.advance(every);
     assert!(beats.as_mut().now_or_never().is_none());
     assert!(signs.next().now_or_never().is_none());
+    // One that is lost while it ends its builds is away in the end.
+    clock.advance(holds());
+    assert!(gone().await);
 }
 
 /// The host is one of the inputs, so a build that moved away does other work from then on.

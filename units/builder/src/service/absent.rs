@@ -5,26 +5,28 @@
 //! back at any time. It then stops its attempt and frees the checkout.
 use super::*;
 use hgl_ai_kit::clock::Time;
-use std::{collections::btree_map::Entry, time::Duration};
+use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-const KEPT: [&str; 6] = [
+const KEPT: [&str; 7] = [
     "started_at",
     "landing",
     "retry_of",
     "automatic_retry",
     "without",
     "replaces",
+    "resolved",
 ];
 
-/// What a builder that is away left.
+/// Why a build ends whose task ended while it moved.
+pub(super) const TASK_OVER: &str = "its task has ended";
+
+/// What this builder knows of one that is away.
 struct Left {
-    /// Its last sign. After a later one, its builds are listed again.
+    /// Its last sign. After a later one, this is of an earlier absence.
     last: Time,
-    /// Its builds that still wait for a peer, or for the word that they have ended.
-    ids: BTreeSet<String>,
-    /// Those that this builder has left once to a peer that suits them better.
+    /// Its builds that this builder has left once to a peer that suits them better.
     passed: BTreeSet<String>,
 }
 
@@ -99,31 +101,58 @@ impl Worker {
         let absent = alive::absent(h.as_ref(), &self.lane.cfg.host, grace).await?;
         let Absent { hosts, taking } = known;
         hosts.retain(|host, left| absent.get(host) == Some(&left.last));
-        for (host, last) in absent {
-            let left = match hosts.entry(host.clone()) {
-                Entry::Occupied(known) => known.into_mut(),
-                Entry::Vacant(new) => new.insert(Left {
-                    last,
-                    ids: left_by(h.as_ref(), &host).await?,
-                    passed: BTreeSet::new(),
-                }),
+        if absent.is_empty() {
+            return Ok(());
+        }
+        // Listed anew each time. A write can give a builder a build after its last sign, as
+        // that of a peer which took one over and went away too.
+        for (id, host) in self.unfinished(h.as_ref()).await? {
+            let Some(&last) = absent.get(&host) else {
+                continue;
             };
-            for id in left.ids.clone() {
-                let done = self.take_over(h, &id, &host, grace, &mut left.passed, taking);
-                match done.await {
-                    Ok(true) => {
-                        left.ids.remove(&id);
-                    }
-                    Ok(false) => {}
-                    Err(error) if is_away(&error) => return Err(error),
-                    Err(error) => tracing::warn!(%id, %error, "cannot take over a build"),
-                }
+            let left = hosts.entry(host.clone()).or_insert_with(|| Left {
+                last,
+                passed: BTreeSet::new(),
+            });
+            let done = self.take_over(h, &id, &host, grace, &mut left.passed, taking);
+            match done.await {
+                Err(error) if is_away(&error) => return Err(error),
+                Err(error) => tracing::warn!(%id, %error, "cannot take over a build"),
+                Ok(()) => {}
             }
         }
         Ok(())
     }
 
-    /// Take over the build `id` of `host`, which is away. `false`: look at it again.
+    /// The builds that a peer may have to take care of, each with its builder: each one that
+    /// is pending, or that did not run and was not told, and each landed artifact that was
+    /// submitted and has no build. A result is its builder's own to tell: who reads it goes
+    /// by the identity that states it, and its files are there.
+    async fn unfinished(&self, h: &dyn Hub) -> Result<Vec<(String, String)>> {
+        let history = self.history(h).await?;
+        let mut found = Vec::new();
+        for (name, d) in history.iter() {
+            if d.value["published"] != true
+                && !judged(&d.value)
+                && let (Some(id), Some(host)) =
+                    (name.strip_prefix(PREFIX), d.value["host"].as_str())
+            {
+                found.push((id.to_owned(), host.to_owned()));
+            }
+        }
+        for name in h.doc_keys(CLAIMS).await? {
+            if let Some(id) = name.strip_prefix(CLAIMS)
+                && !history.contains_key(&key(id))
+                && let Some(row) = submission(h, id).await?
+            {
+                found.push((id.to_owned(), field(&row, "host")?.to_owned()));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Take over the build `id` of `host`, which is away. What cannot move now is looked at
+    /// again.
     async fn take_over(
         &self,
         h: &Bus,
@@ -132,46 +161,47 @@ impl Worker {
         grace: Duration,
         passed: &mut BTreeSet<String>,
         taking: &mut BTreeSet<String>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let (hub, here) = (h.as_ref(), self.lane.cfg.host.as_str());
         let saved = h.doc_get(&key(id)).await?;
         let row = match &saved {
             Some(d) => d.value.clone(),
             None => match submission(hub, id).await? {
                 Some(row) => row,
-                None => return Ok(true),
+                None => return Ok(()),
             },
         };
-        if row["host"] != host {
-            return Ok(true);
+        if row["host"] != host || judged(&row) {
+            return Ok(());
         }
         if saved.is_some() && !pending(&row) {
-            // It has its result, which nobody was told. That stands, whoever tells it.
-            if row["published"] != true {
-                if !alive::is_absent(hub, here, host, grace).await? {
-                    return Ok(false);
-                }
+            // It did not run, and nobody was told. That stands, whoever tells it.
+            if row["published"] != true && alive::is_absent(hub, here, host, grace).await? {
                 Box::pin(self.publish_ended(hub, id)).await?;
             }
-            return Ok(true);
+            return Ok(());
+        }
+        // A release that has chosen its packages is of those very builds, which are only there.
+        if !row["packed"].is_null() {
+            return Ok(());
         }
         // An earlier attempt here, before the build moved away, must be over.
         if self.active.lock().unwrap().contains_key(id) || self.held_beside(id) || self.kept.has(id)
         {
-            return Ok(false);
+            return Ok(());
         }
         let over = self.task_over(hub, &row).await?;
         if !over {
             match self.takeover(hub, &row, None).await? {
-                None => return Ok(false),
+                None => return Ok(()),
                 // Each looks by its own data, so the best one may not see itself as that. A
                 // second look here takes the build all the same.
-                Some(best) if best != here && passed.insert(id.to_owned()) => return Ok(false),
+                Some(best) if best != here && passed.insert(id.to_owned()) => return Ok(()),
                 Some(_) => {}
             }
             let fit = self.takeover(hub, &row, Some(here)).await?;
             if fit.as_deref() != Some(here) {
-                return Ok(false);
+                return Ok(());
             }
         }
         let mut r = self.initial(hub, id, row["asked"].clone());
@@ -180,17 +210,23 @@ impl Worker {
                 r[k] = row[k].clone();
             }
         }
+        // Main can have moved on since the former attempt chose what to compare with.
+        if row["checked_base"].is_string() {
+            r["resolved"] = json!({"main":row["checked_base"],"recipe_rev":row["recipe_rev"]});
+        }
         let mut moved = row["moved"].as_array().cloned().unwrap_or_default();
         moved.push(json!({"from":host,"at":utc_stamp(h.clock().now())}));
         r["moved"] = moved.into();
         if over {
-            not_run(hub, &mut r, "its task has ended", Some("ended"));
+            not_run(hub, &mut r, TASK_OVER, Some("ended"));
         }
         self.forget_attempt(id)?;
-        // Last, right before the write: a builder that is back keeps its build. It may also
-        // write the record from here on, and then this write fails.
+        // The last look, right before the write. A builder whose sign is there by now keeps its
+        // build. From here on only a write of the record itself comes before this one: a
+        // sign is another document, so one that comes in between is too late, and the
+        // builder finds its build gone.
         if !alive::is_absent(hub, here, host, grace).await? {
-            return Ok(false);
+            return Ok(());
         }
         // The answer can be lost. The next look then starts what was written.
         taking.insert(id.to_owned());
@@ -202,7 +238,7 @@ impl Worker {
             Ok(_) => {}
             Err(HubError::Conflict { .. }) => {
                 taking.remove(id);
-                return Ok(false);
+                return Ok(());
             }
             Err(e) => return Err(e.into()),
         }
@@ -213,7 +249,7 @@ impl Worker {
         }
         self.settle_taken(h, id).await?;
         taking.remove(id);
-        Ok(true)
+        Ok(())
     }
 
     /// Start the build `id` that this builder took over, or tell that it has ended. Does
@@ -254,28 +290,6 @@ impl Worker {
         }
         self.lane.forget_log(id)
     }
-}
-
-/// The builds of `host` that are not over: each one that is pending or whose end was not
-/// told, and each landed artifact that it submitted and made no build of.
-async fn left_by(h: &dyn Hub, host: &str) -> Result<BTreeSet<String>> {
-    let (mut ids, mut built) = (BTreeSet::new(), BTreeSet::new());
-    for r in records(h).await? {
-        let Some(id) = r["id"].as_str() else { continue };
-        built.insert(id.to_owned());
-        if r["host"] == host && r["published"] != true {
-            ids.insert(id.to_owned());
-        }
-    }
-    for name in h.doc_keys(CLAIMS).await? {
-        if let Some(id) = name.strip_prefix(CLAIMS)
-            && !built.contains(id)
-            && submission(h, id).await?.is_some_and(|r| r["host"] == host)
-        {
-            ids.insert(id.to_owned());
-        }
-    }
-    Ok(ids)
 }
 
 /// The queued build that the builder of the landed artifact `id` submitted. One that ended

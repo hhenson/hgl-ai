@@ -118,7 +118,9 @@ impl Worker {
     ) -> Result<Summary> {
         let r = &d.value;
         let lane = self.lane.clone();
-        let usual = median(&records(h.as_ref()).await?, r, true);
+        let history = self.history(h.as_ref()).await?;
+        let usual = median(history.values().map(|doc| &doc.value), r, true);
+        drop(history);
         deadline::usual(usual);
         let writing = self.writing(r)?;
         let id = field(r, "id")?.to_owned();
@@ -202,15 +204,16 @@ impl Worker {
                         return;
                     };
                     // A peer can have the build since this host was away. Then nothing more
-                    // of it is told here, and it need not run on.
+                    // of it is told here, and it need not run on. While the hub does not say
+                    // whose it is, it runs on and tells nothing.
                     if !stated {
-                        match report(&runtime, worker.lost(h.as_ref(), &id)) {
-                            Ok(false) => {}
-                            Ok(true) => {
+                        match report(&runtime, worker.owns(h.as_ref(), &id)) {
+                            Ok(Some(true)) => {}
+                            Ok(Some(false)) => {
                                 cancel.cancel();
                                 return;
                             }
-                            Err(_) => return,
+                            Ok(None) | Err(_) => return,
                         }
                     }
                 }
@@ -247,9 +250,12 @@ impl Worker {
     }
 }
 /// Median pass of this unit here, restricted to this recipe once it is known.
-pub(super) fn median(rows: &[Value], r: &Value, exact: bool) -> Option<u64> {
+pub(super) fn median<'a>(
+    rows: impl Iterator<Item = &'a Value>,
+    r: &Value,
+    exact: bool,
+) -> Option<u64> {
     let mut times: Vec<_> = rows
-        .iter()
         .filter(|v| {
             v["unit"] == r["unit"]
                 && v["repo"] == r["repo"]

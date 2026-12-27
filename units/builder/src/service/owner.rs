@@ -209,10 +209,16 @@ impl Worker {
 
     /// Whether build `id`, which has stopped here, is a successor's now.
     pub(super) async fn lost(&self, h: &dyn Hub, id: &str) -> bool {
-        self.fenced.is_cancelled()
-            || get(h, id)
-                .await
-                .is_ok_and(|d| self.check_owner(&d.value).is_err())
+        self.owns(h, id).await == Some(false)
+    }
+
+    /// Whether build `id` is still this worker's. `None`: the hub does not say.
+    pub(super) async fn owns(&self, h: &dyn Hub, id: &str) -> Option<bool> {
+        if self.fenced.is_cancelled() {
+            return Some(false);
+        }
+        let d = get(h, id).await.ok()?;
+        Some(self.check_owner(&d.value).is_ok())
     }
 
     /// Have the successor look again at the queue and at the checkouts.

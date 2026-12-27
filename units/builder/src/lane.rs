@@ -1198,6 +1198,15 @@ impl Lane {
             base.clone()
         } else if matches!(purpose, "artifact" | "release") {
             head.to_owned()
+        } else if let Some(main) = record["resolved"]["main"].as_str() {
+            // The former builder of this build chose it. Main only goes on from there.
+            crate::check_head(main)?;
+            let landed = ["merge-base", "--is-ancestor", main, fetched_main.as_str()];
+            ensure!(
+                main == fetched_main || self.exec.git(&ws.src, &landed).is_ok_and(|out| out.ok),
+                "the main that the former builder of this build used is not on main"
+            );
+            main.to_owned()
         } else {
             fetched_main.clone()
         };
@@ -1275,6 +1284,12 @@ impl Lane {
         meta.recipe_rev = Some(recipe_rev);
         if let Some(rev) = b["recipe_rev"].as_u64() {
             ensure!(rev == recipe_rev, "stale recipe");
+        }
+        if let Some(rev) = record["resolved"]["recipe_rev"].as_u64() {
+            ensure!(
+                rev == recipe_rev,
+                "the recipe is not the one that the former builder of this build used"
+            );
         }
         if proof {
             self.pins_landed(&ws, &pins, cancel)?;
@@ -1374,6 +1389,10 @@ impl Lane {
             None
         };
         let log_dir = self.logs(&ws, id, meta.issue.is_some())?;
+        // A build that moved away and came back has the files of its former attempt there.
+        if record["moved"].is_array() && log_dir.exists() {
+            fs::remove_dir_all(&log_dir)?;
+        }
         fs::create_dir_all(&log_dir)?;
         self.install(&log_dir, "unit", unit.as_bytes())?;
         if !pins.is_empty() {
@@ -1456,7 +1475,8 @@ impl Lane {
             log_dir,
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
-            admission: (self.admission.as_ref()).map(|a| a.build().of(Turn::of(purpose))),
+            admission: (self.admission.as_ref())
+                .map(|a| a.build().of(Turn::of(purpose)).for_run(id)),
             measured_as: driver::peaks::scope(record),
             artifact_limit: self.artifact_limit.clone(),
             waits: self.cfg.waits.clone(),

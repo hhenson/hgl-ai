@@ -108,6 +108,16 @@ pub(super) async fn give(
     owner::post_own(h, &name(host), owner, sign).await
 }
 
+/// The sign of a builder that takes no more requests. It holds no longer, but for `keeps`
+/// the builds that still run there are its own.
+async fn withdrawn(h: &dyn Hub, host: &str, owner: i64, keeps: Duration) -> Result<()> {
+    let mut sign = json!({"host":host,"owner":owner,"holds_secs":0,"runs":false});
+    if !keeps.is_zero() {
+        sign["keeps_secs"] = keeps.as_secs().into();
+    }
+    owner::post_own(h, &name(host), owner, sign).await
+}
+
 /// The hub's time now, from a write by the builder of `here`.
 pub(super) async fn hub_now(h: &dyn Hub, here: &str) -> Result<Time> {
     let mark = format!("doc.builder.mark.{here}");
@@ -126,6 +136,8 @@ pub(super) struct Seen {
     last: Option<Time>,
     /// When its sign expires.
     until: Option<Time>,
+    /// Until when its builds are its own, by that sign alone.
+    keeps: Option<Time>,
     /// Its sign still holds, so it takes requests for what it has.
     pub answers: bool,
     /// It can run a build too.
@@ -138,7 +150,7 @@ impl Seen {
     /// Whether at `now` its last sign had ended for `grace` or longer. One that never gave a
     /// sign may be older than the signs, so nothing says that it is away.
     fn absent(&self, now: Time, grace: Duration) -> bool {
-        self.until.is_some_and(|until| now >= until + grace)
+        self.keeps.is_some_and(|until| now >= until + grace)
     }
 
     /// Why the builder of `host` takes no work.
@@ -158,18 +170,24 @@ pub(super) async fn seen(h: &dyn Hub, host: &str, now: Time) -> Result<Seen> {
         return Ok(Seen {
             last: None,
             until: None,
+            keeps: None,
             answers: false,
             runs: false,
             refuses: false,
         });
     };
-    let holds = Duration::from_secs(sign.value["holds_secs"].as_u64().unwrap_or(0));
-    let until = sign.created + holds.min(crate::waits::MOST_ALIVE_FOR);
+    let lasts = |k: &str| {
+        let secs = Duration::from_secs(sign.value[k].as_u64().unwrap_or(0));
+        secs.min(crate::waits::MOST_ALIVE_FOR)
+    };
+    let holds = lasts("holds_secs");
+    let until = sign.created + holds;
     // A withdrawal never holds, even if it was written after the scan that gave us `now`.
     let answers = !holds.is_zero() && now < until;
     Ok(Seen {
         last: Some(sign.created),
         until: Some(until),
+        keeps: Some(until.max(sign.created + lasts("keeps_secs"))),
         answers,
         runs: answers && sign.value["runs"] == true,
         refuses: sign.value["refuses"] == true,
@@ -230,26 +248,32 @@ impl Worker {
         let mut signs = self.signs.lock().await;
         signs.withdrawn = true;
         if h.host().is_some() {
-            beat(h, &self.lane.cfg.host, signs.owner, Duration::ZERO, false).await?;
+            withdrawn(h, &self.lane.cfg.host, signs.owner, self.keeps()).await?;
         }
         Ok(())
     }
 
-    /// After the withdrawal, while builds still run here: withdraw the sign anew each time.
-    /// It holds no longer for that, but it is not old, so no peer takes over these builds.
-    /// Never returns.
+    /// For how long a withdrawn sign says that the builds here are this builder's.
+    fn keeps(&self) -> Duration {
+        if self.active.lock().unwrap().is_empty() {
+            return Duration::ZERO;
+        }
+        self.lane.cfg.waits.get().alive_for
+    }
+
+    /// After the withdrawal, while builds still run here: withdraw the sign anew each time,
+    /// so that no peer takes over these builds. Never returns.
     async fn beats_while_ending(&self, h: &dyn Hub) {
         let clock = h.clock();
         loop {
             let waits = &self.lane.cfg.waits;
             waits.pause(clock.as_ref(), |w| w.alive_every).await;
             let signs = self.signs.lock().await;
-            let runs = !self.active.lock().unwrap().is_empty();
-            if !(signs.withdrawn && runs && h.host().is_some()) {
+            let keeps = self.keeps();
+            if !signs.withdrawn || keeps.is_zero() || h.host().is_none() {
                 continue;
             }
-            let host = &self.lane.cfg.host;
-            if let Err(error) = beat(h, host, signs.owner, Duration::ZERO, false).await {
+            if let Err(error) = withdrawn(h, &self.lane.cfg.host, signs.owner, keeps).await {
                 tracing::warn!(%error, "cannot say that builds still run here");
             }
         }

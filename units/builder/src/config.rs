@@ -17,6 +17,7 @@ pub struct Builder {
     pub step_idle_min_percent: Option<u32>,
     pub step_idle_wait_seconds: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
+    pub step_count_percent: Option<u32>,
     pub step_small_mib: Option<u32>,
     pub step_small_total_mib: Option<u32>,
     pub step_growth_percent: Option<u32>,
