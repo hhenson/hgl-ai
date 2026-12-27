@@ -54,9 +54,9 @@ async fn retargeting_one_member_drains_the_gate_and_leaves_the_other_free() -> R
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
     // The fixture normally puts told at u64::MAX. Let the edit advance it.
     let hub = run.fleet.hub("lander");
-    let mut visits = hub.doc_get(VISITS).await?.unwrap();
-    visits.value["seen"]["34"]["told"] = json!(hub.events_tail().await?.seq);
-    hub.doc_update(VISITS, visits.value, visits.revision).await?;
+    let mut seen = hub.doc_get(VISITS).await?.unwrap();
+    seen.value["seen"]["34"]["told"] = json!(hub.events_tail().await?.seq);
+    hub.doc_update(VISITS, seen.value, seen.revision).await?;
     enable(&run, 16, 4)?;
     idle(&run).await;
     let old = saved_tip(&run).await?;
