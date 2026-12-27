@@ -1188,6 +1188,14 @@
           "description": "Live run limit by host. Falls back to concurrency. Running work finishes after a decrease.",
           "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 4294967295}
         },
+        "test_slots": {
+          "type": "object",
+          "description": "Concurrent iterate builds within the host's slots, by host then repository. Set builder.test_slots.HOST.REPO. Missing or zero holds new starts. Running builds finish.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+          }
+        },
         "step_jobs": {
           "type": "object",
           "description": "Default CPU ceiling per step by host. Defaults to 8 and is clamped to the execution host.",

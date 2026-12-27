@@ -44,7 +44,7 @@ pub(crate) struct Reading {
 
 /// A model on an account, as the mix offers it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Offered {
+pub struct Offered {
     pub account: String,
     pub model: String,
 }
@@ -55,9 +55,16 @@ pub(crate) struct Short {
     /// The event of that try. It names the one wake.
     pub at: u64,
     pub spent: BTreeSet<Offered>,
+    /// The refused stage offers that held this task back for an allowance,
+    /// keyed by worker role. Kept distinct from the fleet-wide `spent` wake
+    /// list so only this task's own refused offers retain priority across a
+    /// reset.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waiting: BTreeMap<String, BTreeSet<Offered>>,
 }
 
 pub(crate) type Listed = BTreeMap<Task, Short>;
+pub(crate) type Waiting = BTreeMap<Task, BTreeMap<String, BTreeSet<Offered>>>;
 
 /// The list, and the usage documents that the bridges' readings go to. A
 /// document that is not written yet is in no listing of the hub, so its name
@@ -171,6 +178,20 @@ pub(crate) async fn heard(hub: &dyn Hub, reading: &Reading, at: u64) -> Result<b
 /// The logins whose newest reading says that they are signed out.
 pub(crate) async fn signed_out(hub: &dyn Hub) -> Result<BTreeSet<Login>> {
     Ok(Known::read(hub).await?.0.signed_out())
+}
+
+/// The logins that are signed out, and the refused stage offers each task
+/// waits for an allowance on (from the same document).
+pub(crate) async fn state(hub: &dyn Hub) -> Result<(BTreeSet<Login>, Waiting)> {
+    let (known, _) = Known::read(hub).await?;
+    let out = known.signed_out();
+    let waiting = known
+        .waits
+        .into_iter()
+        .filter(|(_, short)| !short.waiting.is_empty())
+        .map(|(task, short)| (task, short.waiting))
+        .collect();
+    Ok((out, waiting))
 }
 
 /// Whether this turn is over and its allowance ran out. The bridge states it as

@@ -342,6 +342,20 @@ waits for memory before the first step shows the same, as the step
 
 ## Gates go first
 
+The operator can ask for one pushed change with
+`build run --purpose iterate --repo REPO --issue N --head SHA --unit UNIT --steps A,B`.
+This runs the named recipe steps with the manual trigger. No gate or automatic
+release tests follow. A bridge request may instead name `test.steps` for the
+tester. An empty selection is refused. List, status and log show `TEST`.
+Where a worker relay denies the build document, log still returns the bytes
+without a label.
+
+`rules set builder.test_slots.HOST.REPO N --reason TEXT` limits these builds
+within the host's slots. Missing or zero holds them in the queue. Raising
+the number wakes waiters and lowering it lets running builds finish.
+The debugger's `roles run-build` keeps its usual host slot with or without
+`--tests`. It needs no TEST slot. No iterate build can supply a gate.
+
 A build gets its checkout and its place on the host together, so a waiting build holds
 neither. The next free place goes to the first waiting build whose checkout is free: a
 build with purpose `gate` before those with purpose `iterate`, `custom` or `ready`

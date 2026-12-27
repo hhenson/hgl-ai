@@ -17,11 +17,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hgl_ai_kit::clock::utc_stamp;
 use hgl_ai_kit::hub::{is_head, is_repo};
 use hgl_ai_kit::{About, Doc, Hub, HubError, Message, Revision, Seat, key_token};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,7 +28,8 @@ use sha2::{Digest, Sha256};
 use crate::run::{ProviderTurnUsage, RunSeat};
 use crate::schema;
 use crate::seat::{TURN, short_model};
-use crate::task::{Earlier, RUN, Task, Tokens, bridge_host};
+use crate::store::{load, put_rev};
+use crate::task::{RUN, Task, Tokens, bridge_host};
 
 pub const RECEIPT: &str = "evt.roles.receipt";
 pub const ESCAPED: &str = "evt.roles.escaped";
@@ -1320,31 +1320,8 @@ fn read_landed(msg: &Message) -> Result<Option<Change>, String> {
     Ok(Some(Change { what }))
 }
 
-async fn load<T: DeserializeOwned + Default>(
-    hub: &dyn Hub,
-    name: &str,
-) -> Result<(Option<Doc>, T)> {
-    let doc = hub.doc_get(name).await?;
-    let value = match &doc {
-        Some(doc) => {
-            serde_json::from_value(doc.value.clone()).with_context(|| format!("reading {name}"))?
-        }
-        None => T::default(),
-    };
-    Ok((doc, value))
-}
-
 async fn put(hub: &dyn Hub, name: &str, held: Option<&Doc>, value: Value) -> Result<bool> {
-    let written = match held {
-        Some(doc) if doc.value == value => return Ok(true),
-        Some(doc) => hub.doc_update(name, value, doc.revision).await,
-        None => hub.doc_create(name, value).await,
-    };
-    match written {
-        Ok(_) => Ok(true),
-        Err(HubError::Conflict { .. }) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    Ok(put_rev(hub, name, held, value).await?.is_some())
 }
 
 async fn record_branch_head(
@@ -2513,36 +2490,12 @@ pub async fn settle_pending(hub: &dyn Hub) -> Result<()> {
 /// as [`crate::task::count_history`] and [`crate::seat::count_history`] do. The marker is
 /// written last, so a stop on the way starts it over and counts nothing twice.
 pub async fn count_history(hub: &dyn Hub) -> Result<()> {
-    if hub.doc_get(HISTORY).await?.is_some() {
-        return Ok(());
-    }
-    let mut earlier = Earlier::open(hub, &[RUN, TURN, RECEIPT, ESCAPED, LANDED, PR]).await?;
-    while let Some(msg) = earlier.next(hub).await? {
-        let id = &msg.env.id;
-        let counted = match read(&msg) {
-            Ok(Some(change)) => count(hub, &change).await,
-            Ok(None) => continue,
-            Err(why) => Ok(Err(why)),
-        };
-        match counted {
-            Ok(Ok(())) => {}
-            Ok(Err(why)) => tracing::warn!(id, why, "an earlier event is refused"),
-            Err(e) if e.is::<HubError>() => return Err(e),
-            Err(e) => tracing::warn!(id, "an earlier event is not counted: {e:#}"),
-        }
-    }
-    if earlier.gone > 0 || earlier.unread > 0 {
-        tracing::warn!(
-            gone = earlier.gone,
-            unread = earlier.unread,
-            "earlier pull request cost events could not be counted: the hub no longer holds them, or they cannot be read"
-        );
-    }
-    match hub
-        .doc_create(HISTORY, json!({ "through": earlier.tail.seq }))
-        .await
-    {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
+    crate::store::count_history(
+        hub,
+        HISTORY,
+        &[RUN, TURN, RECEIPT, ESCAPED, LANDED, PR],
+        read,
+        |change| async move { count(hub, &change).await },
+    )
+    .await
 }

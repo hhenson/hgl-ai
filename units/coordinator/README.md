@@ -12,7 +12,11 @@ The kit runs the service. The host file supplies `[coordinator.hub]`,
 The rules supply the mix, model families and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct
-worker. Admission requires room for all reviews at once. For work in
+worker. Admission requires room for the new task's own writer and reviews
+without taking an account slot claimed by an older active task (including
+accounts an older task waits for), so a task waiting for an account holds only
+work that needs the same account; when held for another task, the refusal names
+what the task waits for and which task holds it (#6139). For work in
 hand, the picker counts how many tasks can land by fitting each task's
 remaining reviews together and releasing its slots on landing. It takes
 the first candidate in preference order that maximizes this count and
@@ -233,9 +237,9 @@ The `park` of a refusal states what the task waits for in `for` (#3886):
 | --- | --- |
 | `room` | `tasks_in_hand`, the repository cap or a limit of `accounts` is full |
 | `allowance` | usage holds the account: at the rules' figure, spent, reserved, or no reading that says |
-| `hold` | a dispatch hold, or a host whose bridge gives no answer to a bind |
+| `hold` | a dispatch hold, a host whose bridge gives no answer to a bind, or a fleet pause (`paused: true` when `tasks_in_hand` is zero) |
 | `family` | no account of a family that may review, whatever stands against one |
-| `owner` | something is wrong or missing, or no place ever comes free: a limit is 0, control seats hold all of it, or it is too small for the task's own author and reviews |
+| `owner` | something is wrong or missing, or no place ever comes free because a repository or account limit is zero, control seats hold all of it, or it is too small for the task's own author and reviews |
 
 One of several accounts is enough, so the first in this order counts. All that
 stands against one account must end, and the author and each review need a
@@ -379,6 +383,54 @@ The service in it is the release build. The tests are built in Cargo's test
 profile, as the gate builds them, so that v3's tester and the gate see the same
 failures (hgl-ai#3833).
 
+## Expected work and resuming dispatch
+
+`doc.rules.expected_work.jobs` lists one expectation per repository and
+schedule (#5874): its period (`every_seconds`), its `grace_seconds` and the
+first slot (`first_due`, UTC). The coordinator checks each row on its own clock
+every `check_seconds` (default 60), by one rule (#6093):
+
+- A row is late while its newest pass that counts is older than a period and the
+  grace. A pass has the time of its slot. It counts if an automatic tick started
+  it, it succeeded and it gives its count, also zero. Manual triggers do not
+  count. A daily job reports in `work-pass.v1` under the tick's ID. It starts after
+  the tick and ends before the check. The passes of another unit or schedule are no
+  evidence.
+- A late row opens one alert: `never_started` if no pass ever began, else
+  `overdue`. A newer pass closes it. Nothing else does, except taking the row out
+  of the rules.
+- While every row of a schedule is late, one alert of the schedule stands for all of
+  them: `missing_tick` if no tick came either, else `schedule` if there are several
+  rows. It takes over from alerts of single rows, which then end. It stays until
+  each row that it stands for has a newer pass.
+- A read that fails decides nothing. One that fails for longer than the grace
+  opens `evidence` until a read succeeds. A queue that cannot be read holds back no
+  decision about a row.
+- A disabled row, or any row while dispatch is paused, is not late. Its clock
+  starts again afterwards.
+
+The alert is for work that is still not happening. A miss that was over before a
+check saw it is not reported. Missing rules, repositories, seats and schedules
+show in the health check and in `doc.coordinator.work`. So do conflicting entries
+for one row. It is then checked by an entry that is enabled.
+Nightly tests show as switched off until the second step of #5874.
+
+At startup, on leaving a pause and every `progress_seconds` (default 300),
+the coordinator can ask the event consumer to reconsider waiting tasks.
+It reads the current queue, bindings, questions and holds through ordinary
+admission. No wait expires a question or authorizes repeating a bind.
+Existing retry timers (#3908) continue to own outstanding requests.
+If admission succeeds but the bridge definitely refuses the bind, a
+`queue-bind-refused` park names the automatic offer's trigger. This ends
+an earlier admission wait without assigning a worker. Operator steps and
+repeated requests leave that wait alone.
+
+`evt.coordinator.alert` opens once per cause and names the same opening on
+recovery. A pause affects the fleet. Capacity may affect the fleet or a
+repository. Only a current question has a question ID. `progress` is for a queued
+task with no worker and no known cause after `progress_seconds`. Another refused
+bind does not end it.
+
 ## Triage passes
 
 The coordinator starts each pass of the triage seat over the open issues of one
@@ -404,7 +456,7 @@ One pass of a repository runs at a time. It ends when a turn that names its note
 ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
 note that is moved still waits. Issues that are opened meanwhile count for the next
 pass, and if there are enough, the end of this one starts it. A tick meanwhile
-starts nothing and is not kept. A pass that failed is not tried again: the next
+starts no additional pass. The monitor still records the automatic tick. A pass that failed is not tried again: the next
 cause starts another.
 
 `doc.coordinator.triage.<repo>` holds the last pass and the issues that count. It is
@@ -774,14 +826,31 @@ The read holds by two events of one bridge that is not revoked:
 | The designer | Next |
 | --- | --- |
 | has not finished | wait |
-| sends `evt.roles.blocked` with the same `about`, `ask` or not | `escalate` with its text, unless a later done of the same turn lifts it |
-| ends the turn without that done, or the turn fails | `escalate` |
+| sends `evt.roles.blocked` with the same `about`, `ask` or not | `sendback` to the author once the turn is over, unless a later done of the same turn lifts it |
+| does so with a text that begins with `could not read` | `escalate` with its text, also once the turn is over |
+| does so again after the author had a send-back for an earlier read | `escalate` with its text |
+| ends the turn without that done, or the turn fails, also after a `blocked` | `escalate`, with the text of the `blocked` |
+| sends a `blocked` that is not from the bridge of that turn, or comes after its end | `escalate` with its text |
 | is not configured, or not alone in its role | `escalate` |
 | wrote part of the change, by the bridge's turns that can write | `escalate` |
 
 Each `escalate` has the rule `contract-read` and goes out once the last review is
-due. No finding goes to the author by itself: a `blocked` can also say that the
-designer could not read. After one, only a new head gets a new request.
+due. The request asks the designer to begin with `could not read` (or `cannot
+read`) where that is so. The names of the runtime and the role can stand before it.
+Any other `blocked` asks for edits.
+
+The edits go to the author as findings do (#6151, "Send-backs" below), with the rule
+`contract-read`, or `receipt-findings` where review findings or an architect's
+objection go with them. If a send-back for this head was out before the designer's
+turn was over, one more takes its place, with the edits and what else still stands.
+The note has the designer's text whole, up to `sendback_note_bytes`. What goes with
+it keeps the room that it needs, up to a quarter. If it is cut there, or EVT no
+longer has it, the note says so, and the round does not count as the author's. The
+decision of the send-back and that of an `escalate` begin with the EVT place of the
+text, since a reason is cut at `escalation_bytes`. The comment with the text on the
+pull request is for `units/forge` (#6152). Only a new head gets a new request: a
+Ready at the same one disputes nothing and records one wait. The next refusal on
+this pull request then goes to a person, until a read has held.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
@@ -825,7 +894,8 @@ of `crates/gh/src/routing.rs`, with `author_seats` and `current_seats` of
 slice 1. Bridge writers and lander events replace forge reads and comments.
 
 Work goes back for findings in a receipt that answers a request of the
-current visit, for an architect's objection at the current head (below), for a `BLOCKED` with failure `checks_failed` or
+current visit, for an architect's objection at the current head (below), for the
+edits of the designer's read (above), for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
 with any other failure is refused as contradictory. It can also go
 back where the forge itself says that the head does not merge (below). Only the
@@ -854,14 +924,16 @@ again at the next delivery. If the bridge refuses it for any other reason and
 no turn runs, one `escalate` says so, and the same pick is not asked for
 again under the same rules. An author that cannot be named goes to the controller.
 
-A send-back is made once for each visit. It stays as decided once its note,
-decision or bind is out, and until then it is decided again from what is
-known. While it stands, no review goes out for that head. Each Ready that
-arrives there after the note records one wait, except one that opens a dispute
-(below). A new head, or a push that returns to this one, starts a new visit and
-its review carries the earlier findings. An order belongs to the visit in which its Ready stands, by EVT
-place, so an earlier event that comes late sends nothing again. A note that is out gets its
-decision even if the head has moved. A bind that has not won is made void.
+A send-back is made once for each visit, but for a newer `main` (below) and for
+edits of the designer that came after it (above). It stays as decided once its note,
+decision or bind is out, and until then it is decided again from what is known.
+While it stands, no review goes out for that head. Each Ready that arrives there
+after the note records one wait, except one that opens a dispute (below). A new
+head, or a push that returns to this one, starts a new visit and its review carries
+the earlier findings. An order belongs to the visit in which its Ready stands, by
+EVT place, so an earlier event that comes late sends nothing again. A note that is
+out gets its decision even if the head has moved. A bind that has not won is made
+void.
 
 The note quotes the receipt from its EVT place, or the line saved in the
 task row once EVT has dropped it. Text is redacted and bounded, first each
@@ -911,7 +983,7 @@ gave them. Its stamp has that head as `earlier` and that reviewer's findings. Th
 | findings again | one more send-back, which says that only a new head enters review again |
 | a Ready while the reviewer has the dispute | nothing |
 | a Ready after findings that followed a dispute | one wait |
-| a Ready while a failed gate or a conflict of this head stands | one wait |
+| a Ready while a failed gate or a conflict of this head stands, or the send-back has the designer's edits | one wait |
 
 No other binding is asked: none has read the change. While that one cannot be
 used, one `escalate` says so, or a `park` if only a place or its allowance is

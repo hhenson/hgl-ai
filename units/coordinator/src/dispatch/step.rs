@@ -740,7 +740,8 @@ impl Handling<'_> {
             s.tasks.insert(task.clone(), j.row.work.clone());
             self.reading.restore(hub, task, &mut s).await?;
             let usage = self.reading.usage(hub).await?;
-            let signed_out = allowance::signed_out(hub).await?;
+            let (signed_out, waiting) = allowance::state(hub).await?;
+            s.waiting_offers = waiting;
             let pool = Pool {
                 rules: &rules,
                 snapshot: &s,
@@ -917,6 +918,7 @@ impl Handling<'_> {
         let order = open.cloned();
         let step = j.row.stepped.as_ref().filter(|s| !s.done);
         let turn = step.is_some_and(|s| s.asked.seat.is_some());
+        let admission = j.row.pending.as_ref().and_then(Step::admission);
         let outcome = if let Some(order) = &order {
             Box::pin(self.ask_again(hub, j, order)).await?
         } else if let Some(pending) = &j.row.pending {
@@ -942,6 +944,7 @@ impl Handling<'_> {
         }
         if let (Some(at), Handled::Refused(why) | Handled::Stuck(why)) = (park, &outcome) {
             j.row.unassigned = Some(Unassigned {
+                admission,
                 review: order.is_some(),
                 turn,
                 ..self.unassigned(at, why, false)

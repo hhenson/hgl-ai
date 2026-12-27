@@ -1,14 +1,25 @@
 # scheduler
 
-The Linux service says when each timed job is due, by a tick, and does none of
+The Linux and macOS service says when each timed job is due, by a tick, and does none of
 the work. Start it with `serve` (or `run`) and its `[scheduler.hub]` settings.
-Commands use the caller's identity (`[hub]`, falling back to `[scheduler.hub]`
+`list` and `trigger` use the caller's identity (`[hub]`, falling back to `[scheduler.hub]`
 for `list`), or the turn's relay (`HGL_AI_RELAY`) in a control seat's turn.
 
 ```text
 hgl-ai schedule list
 hgl-ai schedule trigger NAME
+hgl-ai schedule tick NAME --reason TEXT
 ```
+
+When the service is down, run `tick` with the operator's settings file. It
+needs the operator key in `[hub]` and the scheduler key in `[scheduler.hub]`
+on the same hub. A relay cannot run it. A held scheduler lease refuses it.
+
+`tick` fires immediately, even before the first slot or outside grace.
+It leaves planned slots untouched. The event carries `manual: true`, the
+authenticated operator in `by` and the supplied `reason` (one nonblank
+line up to 200 bytes). Calls for the same schedule, UTC second, operator
+and reason share a `manual_id` and produce one event, even across restart.
 
 ## Contracts
 
@@ -18,7 +29,8 @@ hgl-ai schedule trigger NAME
 - **Private documents (rule 8):** `doc.scheduler.lease` (fenced generator lease
   and schedule vault read by `schedule list`), `doc.scheduler.schedule.<name>`
   (per-schedule mirror and migration source), `doc.scheduler.trigger.<name>`
-  (manual trigger queue), and separate outcome and coalescing records.
+  (manual trigger queue), `doc.scheduler.manual.<manual_id>` (operator
+  tick receipt), and separate trigger outcome and coalescing records.
 
 A tick missed while the scheduler was down fires at most once if within the
 schedule's `grace` window; older slots are skipped and counted in `misses`.

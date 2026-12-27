@@ -328,6 +328,13 @@ const build = (id, more = {}) => ({
   status: "running", started_at: at, steps: [], ...more,
 });
 
+test("iterate builds and their runs say TEST", () => {
+  for (const name of ["doc.builder.build.b-1", "doc.tester.run.r-1"]) {
+    const [row] = model.runs({ [name]: build("one", { purpose: "iterate" }) }, STATUS);
+    assert.equal(row.why, "TEST");
+  }
+});
+
 test("a build says what runs, how far it is and what the change does not need", () => {
   const fields = [{ name: "steps", value: 2, total: 75 }, { name: "step", value: "lint" }, { name: "usual_s", value: 840 }];
   const all = {
@@ -1286,6 +1293,95 @@ test("a row kept by its digest is named so", () => {
 
 test("without a count there is no day", () => {
   assert.deepEqual([model.counts({}), countsOf({}), countsOf({ 20261224: [] })], [[], [], []]);
+});
+
+test("an active task matches its usual step duration by unit, falling back to the repository row", () => {
+  const usual = {
+    "doc.state.usual.demo": {
+      rows: [
+        { state: "CODING", usual_s: 2400, count: 5, recent_s: [1800, 2100, 2400, 3000, 5400] },
+        { state: "CODING", unit: "console", usual_s: 1800, count: 3, recent_s: [1200, 1800, 2400] },
+        { state: "WAITING", for: "review", usual_s: 900, count: 2, recent_s: [600, 1200] },
+        { state: "WAITING", for: "review", unit: "console", usual_s: 1200, count: 2, recent_s: [1000, 1400] },
+        { state: "WAITING", for: "room", usual_s: 600, count: 1, recent_s: [600] },
+        { state: "WAITING", for: "hold", usual_s: 600, count: 1, recent_s: [600] },
+        { state: "WAITING", for: "owner", usual_s: 1800, count: 2, recent_s: [1800, 1800] },
+        { state: "BUILDING", unit: "console", usual_s: 0, count: 1, recent_s: [0] },
+        { state: "BUILDING", usual_s: 600, count: 2, recent_s: [600, 600] },
+      ],
+    },
+  };
+  const all = {
+    ...usual,
+    ...docs(
+      // 35 min in CODING: late against console's 30 min, though within demo's 40 min.
+      task(1, { name: "CODING", since: "20261223T112500Z" }),
+      // Exactly 30 min in CODING: on time against console's 30 min (strictly longer is late).
+      task(2, { name: "CODING", since: "20261223T113000Z" }),
+      // Builder has no unit row: falls back to demo's 40 min -> 35 min is on time.
+      task(3, { name: "CODING", since: "20261223T112500Z" }),
+      // Multi-unit title has no single unit match: falls back to demo's 40 min -> 45 min is late.
+      task(4, { name: "CODING", since: "20261223T111500Z" }),
+      // WAITING matches by (state, for, unit): console review usual is 20 min -> 15 min is on time.
+      task(5, { name: "WAITING", for: "review", since: "20261223T114500Z" }),
+      // WAITING fallback: builder review usual is 15 min -> 20 min is late.
+      task(6, { name: "WAITING", for: "review", since: "20261223T114000Z" }),
+      // Reported block uses raw state (WAITING, owner): 40 min > 30 min -> late.
+      task(7, { name: "WAITING", for: "owner", detail: "blocked", since: "20261223T112000Z" }),
+      // Unit row with usual_s 0 is preserved (does not fall back); hour-old task is late, 0s is on time.
+      task(8, { name: "BUILDING", since: "20261223T110000Z" }),
+      task(11, { name: "BUILDING", since: "20261223T120000Z" }),
+      // Non-active tasks (queue, landed) get no usual duration and are never late.
+      task(9, { name: "WAITING", for: "room", since: "20261223T100000Z" }),
+      task(12, { name: "WAITING", for: "hold", paused: true, since: "20261223T100000Z" }),
+      task(10, { name: "DONE", since: "20261223T100000Z" }, { landed: { place: 10 } }),
+    ),
+    "doc.state.thread.demo.1": { issue_text: { title: "v3 console: mark late tasks" } },
+    "doc.state.thread.demo.2": { issue_text: { title: "v3 console: show usual time" } },
+    "doc.state.thread.demo.3": { issue_text: { title: "v3 builder: keep logs" } },
+    "doc.state.thread.demo.4": { issue_text: { title: "v3 kit, forge: share clock" } },
+    "doc.state.thread.demo.5": { issue_text: { title: "v3 console: review wait" } },
+    "doc.state.thread.demo.6": { issue_text: { title: "v3 builder: review wait" } },
+    "doc.state.thread.demo.8": { issue_text: { title: "v3 console: build fast" } },
+    "doc.state.thread.demo.11": { issue_text: { title: "v3 console: build just started" } },
+  };
+  const { active, queue, landed } = model.tasks(all, STATUS, NOW);
+  const by = (rows) => Object.fromEntries(rows.map((r) => [r.name, [r.usual, r.usualMs, r.late]]));
+  assert.deepEqual(by(active), {
+    "demo#1": ["30 min", 1_800_000, true],
+    "demo#2": ["30 min", 1_800_000, false],
+    "demo#3": ["40 min", 2_400_000, false],
+    "demo#4": ["40 min", 2_400_000, true],
+    "demo#5": ["20 min", 1_200_000, false],
+    "demo#6": ["15 min", 900_000, true],
+    "demo#7": ["30 min", 1_800_000, true],
+    "demo#8": ["less than a minute", 0, true],
+    "demo#11": ["less than a minute", 0, false],
+  });
+  assert.deepEqual(by(queue), { "demo#9": ["", null, false], "demo#12": ["", null, false] });
+  assert.deepEqual(by(landed), { "demo#10": ["", null, false] });
+
+  // Single-task lookup returns usual duration, and marks late when given `now`.
+  const single = model.task(all, "demo.1", STATUS, [], NOW);
+  assert.deepEqual([single.usual, single.usualMs, single.late], ["30 min", 1_800_000, true]);
+  const withoutNow = model.task(all, "demo.1", STATUS);
+  assert.deepEqual([withoutNow.usual, withoutNow.usualMs, withoutNow.late], ["30 min", 1_800_000, false]);
+});
+
+test("missing or empty doc.state.usual leaves active tasks unmarked, and repo names are tokenised", () => {
+  const coding = { name: "CODING", since: "20261223T100000Z" };
+  const absent = docs(task(1, coding));
+  assert.deepEqual(model.tasks(absent, STATUS, NOW).active.map((r) => [r.usual, r.usualMs, r.late]), [["", null, false]]);
+
+  const empty = { ...absent, "doc.state.usual.demo": { rows: [] } };
+  assert.deepEqual(model.tasks(empty, STATUS, NOW).active.map((r) => [r.usual, r.usualMs, r.late]), [["", null, false]]);
+
+  const encoded = {
+    "doc.state.task.my_5frepo_2e1.7": { repo: "my_repo.1", issue: 7, state: coding },
+    "doc.state.usual.my_5frepo_2e1": { rows: [{ state: "CODING", usual_s: 3600, count: 4, recent_s: [3600] }] },
+  };
+  const [row] = model.tasks(encoded, STATUS, NOW).active;
+  assert.deepEqual([row.usual, row.usualMs, row.late], ["1 h", 3_600_000, true]);
 });
 
 test("rules extracts populated schedules in all forms", () => {

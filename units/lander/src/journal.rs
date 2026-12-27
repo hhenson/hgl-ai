@@ -1483,7 +1483,8 @@ impl Journal {
             counted: part(value, "counted")?.unwrap_or_default(),
             gates: part(value, "gates")?.unwrap_or_default(),
             train: part(value, "train")?.unwrap_or_default(),
-            train_place: value["train_place"] == true,
+            // Damage can drop the mark alone. The gate still owns its place.
+            train_place: part(value, "train_place")?.unwrap_or(false) || train_gate.is_some(),
             train_gate,
             train_jobs,
             train_answers,
@@ -2000,15 +2001,6 @@ impl Journal {
         let mut kept = self.kept.clone();
         kept.train_place = reserved;
         self.save(kept).await
-    }
-
-    /// Following a repository must not create a dispatch journal.
-    pub(crate) async fn needs_drain(hub: &dyn Hub, repo: &str) -> Result<bool> {
-        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
-        Ok(hub
-            .doc_get(&name)
-            .await?
-            .is_some_and(|d| d.value["train_place"] == true || d.value["train_gate"].is_object()))
     }
 
     pub(crate) fn train_answers(&self) -> &crate::plan::Asked {

@@ -228,6 +228,7 @@ impl Bridge {
         };
         self.state.invalid = false;
         self.state.rules = doc.value;
+        self.refresh_logins();
         self.state.holds = holds;
         // A restart can be cleared while even the first seat read is pending.
         self.remember_holds().await?;

@@ -6,5 +6,6 @@ targets = [
     "integration_roll",
     "integration_command_health",
     "integration_helper",
+    "integration_launchd",
     "integration_deploy_deadline",
 ]

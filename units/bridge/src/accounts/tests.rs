@@ -200,6 +200,56 @@ async fn a_login_is_reported_with_its_own_times_before_any_rules() {
     t.shows("main", "ok", "signed in as 0123456789ab").await;
 }
 
+#[test]
+fn health_names_unregistered_logins_of_this_host() {
+    let mut t = T::new();
+    let opts: Options = serde_json::from_value(json!({
+        "host": PLAYED_HOST,
+        "roles": "roles",
+        "data_dir": "data",
+    }))
+    .unwrap();
+    let rules = json!({"accounts": {
+        "missing": {"host": PLAYED_HOST, "runtime": "codex", "user": "hgl"},
+        "remote": {"host": "second", "runtime": "agy", "user": "hgl"},
+    }});
+    t.accounts.set(&t.bus, &opts, &opts.tuning, &rules);
+    let checks = t.accounts.shown.checks();
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].line().contains("login missing:"));
+    assert!(checks[0].line().contains("not registered on this host"));
+
+    t.accounts.set(&t.bus, &opts, &opts.tuning, &Value::Null);
+    assert!(t.accounts.shown.checks().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_shows_a_missing_login_directory_before_the_hub_confirms_it() {
+    let mut t = T::new();
+    t.follow(&logins(&[("main", "hgl")]), &Value::Null);
+    t.reading(0, figures(FIRST, OLD), 1).await;
+    t.shows("main", "ok", "signed in").await;
+
+    t.p.hub.cut("evt.bridge.account", 0);
+    t.advance(900);
+    t.describe(true).await;
+    let asked = t.next("usage").await;
+    let result = json!({"error":"private words","code":"no-login"});
+    let _ = asked.answer.send(Ok(Said { exit: 1, result }));
+    t.shows("main", "warn", "not confirmed").await;
+    t.shows("main", "warn", "login directory missing").await;
+    t.reported(1).await;
+
+    t.advance(60);
+    assert_eq!(t.reported(2).await[1].body["signed_in"], false);
+    t.shows("main", "warn", "login directory missing").await;
+
+    t.quiet().await;
+    t.advance(60);
+    t.reading(0, figures(FIRST, OLD), 3).await;
+    t.shows("main", "ok", "signed in").await;
+}
+
 /// #3803: a login that is signed in again is not held for the rest of `usage_every_s`.
 #[tokio::test(start_paused = true)]
 async fn a_signed_out_login_is_read_again_after_the_least_time() {
@@ -458,7 +508,7 @@ fn another_users_adaptor_runs_through_installs_helper() {
     let of = |opts: &Options, own| Program::of(opts, &login("hgl"), own);
     assert_eq!(
         of(&opts, Some("hgl")),
-        Program("seat-claude".into(), vec![])
+        Program::new("seat-claude".into(), vec![])
     );
     let helper = [
         "-n",
@@ -469,12 +519,34 @@ fn another_users_adaptor_runs_through_installs_helper() {
         "/usr/local/libexec/hgl-v3-seat",
         "claude",
     ];
-    let helped = Program("/usr/bin/sudo".into(), helper.map(str::to_owned).into());
+    let helped = Program::new("/usr/bin/sudo".into(), helper.map(str::to_owned).into());
     assert_eq!(of(&opts, Some("bridge")), helped);
     opts.adaptors.insert("claude".into(), "/opt/seat".into());
-    assert_eq!(of(&opts, Some("hgl")), Program("/opt/seat".into(), vec![]));
+    assert_eq!(
+        of(&opts, Some("hgl")),
+        Program::new("/opt/seat".into(), vec![])
+    );
     // A row that names an own program says nothing of another user's.
     assert_eq!(of(&opts, None), helped);
+
+    let file = PathBuf::from("selected-host.toml");
+    opts.file = Some(file.clone());
+    for words in [
+        &["describe", "--json"][..],
+        &["usage", "--account", "main", "--json"][..],
+    ] {
+        let direct = of(&opts, Some("hgl")).command(words);
+        assert!(direct.as_std().get_envs().any(|(key, value)| {
+            key == kit::settings::HOST_FILE_ENV && value == Some(file.as_os_str())
+        }));
+        let other = of(&opts, Some("bridge")).command(words);
+        assert!(
+            !other
+                .as_std()
+                .get_envs()
+                .any(|(key, _)| key == kit::settings::HOST_FILE_ENV)
+        );
+    }
 }
 
 /// A name that sudo or an adaptor could take for an option runs nothing.

@@ -113,9 +113,13 @@ impl Worker {
                 .unwrap()
                 .insert(held.build.clone());
             let row = h.doc_get(&key(&held.build)).await?;
-            let place = self
-                .slots
-                .beside_build(row.map(|d| queue::tree(&d.value)), &held.build);
+            let place = self.slots.beside_build(
+                row.as_ref().map(|d| queue::tree(&d.value)),
+                &held.build,
+                row.as_ref()
+                    .and_then(|d| queue::test_repo(&d.value))
+                    .map(str::to_owned),
+            );
             beside.builds.push((held, place));
         }
         Ok(beside)

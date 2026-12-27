@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use chrono::Duration;
 use hgl_ai_kit::{
-    Clock, Hub, HubError, Lease, LeaseError, LockRecord, Revision, fenced_write, lock_acquire,
+    Clock, Hub, HubError, Lease, LeaseError, LockRecord, Revision, SendReceipt, fenced_write,
+    lock_acquire,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -199,6 +200,10 @@ impl TimerStore {
     /// Return the authoritative schedule states from the fenced vault.
     pub fn states(&self) -> Vec<ScheduleState> {
         self.vault.states.values().cloned().collect()
+    }
+
+    pub(crate) fn state(&self, name: &TimerName) -> Option<ScheduleState> {
+        self.vault.states.get(name).cloned()
     }
 
     /// Refresh the underlying `doc.scheduler.lease`.
@@ -438,6 +443,33 @@ fn decode_triggers(value: Value) -> hgl_ai_kit::hub::Result<Vec<QueuedTrigger>> 
 
 fn trigger_outcome_doc(id: &str) -> String {
     format!("doc.scheduler.trigger-outcome.{:x}", Sha256::digest(id))
+}
+
+/// An operator call keeps the first event's receipt, even across intervening calls.
+pub(crate) async fn manual_outcome(hub: &dyn Hub, id: &str) -> Result<Option<SendReceipt>> {
+    let Some(doc) = hub.doc_get(&format!("doc.scheduler.manual.{id}")).await? else {
+        return Ok(None);
+    };
+    let (id, place) = serde_json::from_value(doc.value)
+        .map_err(|e| StoreError::Invalid(format!("decoding manual tick outcome: {e}")))?;
+    Ok(Some(SendReceipt {
+        id,
+        place,
+        duplicate: true,
+    }))
+}
+
+pub(crate) async fn record_manual_outcome(
+    hub: &dyn Hub,
+    id: &str,
+    receipt: &SendReceipt,
+) -> Result<()> {
+    let key = format!("doc.scheduler.manual.{id}");
+    let body = serde_json::json!([receipt.id, receipt.place]);
+    match hub.doc_create(&key, body).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn trigger_group_doc(state: &ScheduleState, req: &TriggerRequest) -> String {

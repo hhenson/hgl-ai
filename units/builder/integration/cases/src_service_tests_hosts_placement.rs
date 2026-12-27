@@ -13,6 +13,9 @@ mod git_cases {
         let mut ask = gate();
         ask.body = ready(FIRST).body;
         ask.body["purpose"] = "iterate".into();
+        site.worker
+            .slots
+            .resize(1, BTreeMap::from([("demo".into(), 1)]));
         ask.body["steps"] = json!(["unknown"]);
         ask.body["head"] = head.clone().into();
         ask.env.about.as_mut().unwrap().head = Some(head);
@@ -39,6 +42,9 @@ mod git_cases {
             let mut ask = gate();
             ask.body = ready(id).body;
             ask.body["purpose"] = "iterate".into();
+            site.worker
+                .slots
+                .resize(1, BTreeMap::from([("demo".into(), 1)]));
             ask.body["test"] = json!({"steps":tests});
             ask.body["head"] = head.clone().into();
             ask.env.about.as_mut().unwrap().head = Some(head.clone());
@@ -248,6 +254,7 @@ mod git_cases {
                 )
                 .unwrap();
             }
+            worker.slots.resize(1, BTreeMap::from([("demo".into(), 1)]));
             for (purpose, id) in [("ready", FIRST), ("iterate", SECOND), ("custom", THIRD)] {
                 let mut ask = role_request(id);
                 ask.body["purpose"] = purpose.into();
