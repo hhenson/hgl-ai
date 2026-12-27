@@ -6,7 +6,6 @@
   "properties": {
     "failure_logs": {
       "type": "array",
-      "minItems": 1,
       "description": "Optional on failed results. Redacted excerpts from the producing unit’s saved failed steps, in step order. Keep repository paths relative. Put identified failure lines before the tail. The producer bounds the combined UTF-8 text bytes, with a default of 24 KiB.",
       "items": {
         "type": "object",
@@ -14,8 +13,7 @@
         "properties": {
           "step": {"type": "string"},
           "text": {"type": "string", "minLength": 1}
-        },
-        "additionalProperties": false
+        }
       }
     },
     "status": {
