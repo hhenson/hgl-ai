@@ -1129,7 +1129,14 @@ impl Worker {
                 None => {
                     let mut row = Row::of(&mut d);
                     let both = self
-                        .wait_for_build(h.as_ref(), &mut row, asked, cancel, self.slots.closed())
+                        .wait_for_build(
+                            h.as_ref(),
+                            &mut row,
+                            asked,
+                            cancel,
+                            self.slots.closed(),
+                            None,
+                        )
                         .await?;
                     if both.is_some() {
                         deadline::resume(h.as_ref(), suspended.take());

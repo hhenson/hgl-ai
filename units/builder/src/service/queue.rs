@@ -814,8 +814,12 @@ impl Worker {
         asked: u64,
         cancel: &Cancel,
         stop: impl Future<Output = ()>,
+        peer_turn: Option<Hold>,
     ) -> Result<Option<(Option<Hold>, Hold)>> {
         let asker = self.slots.build(asked, &row.doc.value)?;
+        // Rejoin at the original number before releasing the unit. Even a
+        // concurrently polled retry now sees this build ahead of it.
+        drop(peer_turn);
         let taken = async {
             tokio::select! {
                 biased;
@@ -962,6 +966,7 @@ impl Worker {
             self.save(h, d).await?;
         }
         let turn = turn(&d.value);
+        let mut peer_turn = None;
         let mut row = Row::of(d);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
@@ -998,6 +1003,7 @@ impl Worker {
             if row.doc.value["unit"] == "release"
                 && let Some(input) = self.replaced_input(h, &row.doc.value).await?
             {
+                drop(peer_turn.take());
                 let ended = async {
                     tokio::select! {
                         ended = self.replacement_changed(h, &input, &stop) => ended,
@@ -1009,7 +1015,14 @@ impl Worker {
                 continue;
             }
             // A build waiting for its unit takes no place on the host.
-            let taken = self.wait_for_build(h, &mut row, asked, cancel, self.none_starts());
+            let taken = self.wait_for_build(
+                h,
+                &mut row,
+                asked,
+                cancel,
+                self.none_starts(),
+                peer_turn.take(),
+            );
             let Some((tree, slot)) = taken.await? else {
                 return Ok(None);
             };
@@ -1049,7 +1062,10 @@ impl Worker {
                         return Ok(None);
                     }
                     landing::UnitTurn::Wait(id) => {
-                        drop((tree, slot));
+                        // Only the local unit turn is held during a peer wait.
+                        // The physical checkout is borrowed after admission.
+                        peer_turn = tree;
+                        drop(slot);
                         self.save(h, row.doc).await?;
                         deadline::queued();
                         let ended = async {

@@ -390,12 +390,38 @@ async fn a_new_landing_on_the_host_with_more_packages_waits_for_the_other_host()
     );
     assert_eq!(second.slots.available_permits(), free);
 
+    // A retry does not supersede the waiting landing. It queues behind
+    // that landing even though the host has a free execution slot.
+    const FOURTH: &str = "20261218-163500-4c2a22";
+    let mut body = body;
+    body["id"] = FOURTH.into();
+    let mut retry = second.initial(peer, FOURTH, json!({"event":{"body":body}}));
+    retry["landing"] = 13.into();
+    retry["retry_of"] = FIRST.into();
+    peer.doc_create(&key(FOURTH), retry).await.unwrap();
+    let mut retry = get(peer, FOURTH).await.unwrap();
+    let mut later = Box::pin(second.claim(peer, &mut retry, &cancel));
+    assert!(later.as_mut().now_or_never().is_none());
+    assert_eq!(
+        get(peer, FOURTH).await.unwrap().value["reason"],
+        format!("waits for build {THIRD} of the same unit")
+    );
+    assert_eq!(second.slots.available_permits(), free);
+
     running_write.open();
     let running = start.await.unwrap().unwrap();
     assert!(claim.as_mut().now_or_never().is_none());
     drop(running);
     old.value["status"] = "pass".into();
     first.save(h, &mut old).await.unwrap();
-    assert!(claim.await.unwrap().is_some());
+    // Poll the later waiter first when the peer ends.
+    assert!(later.as_mut().now_or_never().is_none());
+    let held = claim.await.unwrap().unwrap();
     assert_eq!(next.value["status"], "running");
+    assert!(later.as_mut().now_or_never().is_none());
+    next.value["status"] = "pass".into();
+    second.save(peer, &mut next).await.unwrap();
+    drop(held);
+    assert!(later.await.unwrap().is_some());
+    assert_eq!(retry.value["status"], "running");
 }
