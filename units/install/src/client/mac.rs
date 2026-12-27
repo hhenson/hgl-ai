@@ -817,7 +817,7 @@ pub(crate) fn units(home: &Path) -> Result<PathBuf> {
 }
 
 /// Whether root's step has moved `app` there.
-pub(super) fn handed_over(host: &Host, app: &str) -> Result<bool> {
+pub(crate) fn handed_over(host: &Host, app: &str) -> Result<bool> {
     match units(&host.home)?.join(app).symlink_metadata() {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),

@@ -140,12 +140,12 @@ endpoint="nats://hub.invalid:1234"
 path="b"
 manifest="manifest"
 sha256="unused"
-settings.resources={concurrency=2,step_pool_gib=1}
+settings.resources={concurrency=1,step_pool_gib=1,step_jobs=1,step_max_parallel=1}
 [program."tester.demo"]
 path="t"
 manifest="manifest"
 sha256="unused"
-settings.resources={concurrency=1,step_pool_gib=1}
+settings.resources={concurrency=1,step_pool_gib=1,step_jobs=1}
 "#;
     write(&file, plan);
     let ask = |share, input| {
@@ -155,6 +155,7 @@ settings.resources={concurrency=1,step_pool_gib=1}
             file.to_str().unwrap(),
             "1",
             share,
+            "2",
             "--json",
         ];
         let result = run(dir.path(), &args, input);
@@ -186,11 +187,298 @@ settings.resources={concurrency=1,step_pool_gib=1}
         assert_eq!(ask("0", "")["ok"], true);
     } else {
         assert!(
-            result["error"].as_str().unwrap().contains("need 4 GiB"),
+            ["need 4 GiB", "exceeds 1 processors"]
+                .iter()
+                .any(|s| result["error"].as_str().unwrap().contains(s)),
             "{result}"
         );
     }
     assert_eq!(fs::read_to_string(&file).unwrap(), plan);
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(ask("0", "")["ok"], false);
+}
+
+// Directory service, launchd and role commands are doubles. The installer,
+// emitted shell, journals, digests and publications run on private real files.
+const FRESH_DOUBLE: &str = r#"#!/bin/sh
+set -eu
+root=${0%/bin/*}
+state=$root/state
+case "${0##*/}" in
+uname) case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; -n) echo fixture ;; esac ;;
+dscl)
+    case "$2" in
+    -list)
+        echo 'root 0'
+        if [ -f "$state/_v3build" ]; then echo '_v3build 460'; fi
+        if [ -f "$state/_v3deploy" ]; then echo '_v3deploy 461'; fi ;;
+    -create) if [ "${4-}" = UniqueID ]; then echo "$5" > "$state/${3##*/}"; fi ;;
+    -read)
+        case "$4" in
+        IsHidden) echo 'dsAttrTypeNative:IsHidden: 1' ;;
+        UserShell) echo 'UserShell: /usr/bin/false' ;;
+        NFSHomeDirectory) echo "NFSHomeDirectory: $root/Library/fixture-v3/${3##*_v3}" ;;
+        esac ;;
+    esac ;;
+id)
+    case "$*" in
+    -u) echo 0 ;;
+    '-u '*) cat "$state/$2" ;;
+    '-un 460') [ -e "$state/_v3build" ] && echo _v3build || exit 1 ;;
+    '-un 461') [ -e "$state/_v3deploy" ] && echo _v3deploy || exit 1 ;;
+    '-g '*) echo 20 ;;
+    '-Gn '*) echo staff ;;
+    *) exit 1 ;;
+    esac ;;
+stat)
+    mode() { /usr/bin/stat -c %a "$3" 2>/dev/null || /usr/bin/stat -f %Lp "$3"; }
+    case "$2" in
+    %u) echo 0 ;;
+    %Lp) mode "$@" ;;
+    '%u %Lp') case "$3" in */build) echo '460 700' ;; */deploy) echo '461 700' ;; *) exit 1 ;; esac ;;
+    '%u %Lp %l') echo "0 $(mode "$@") 1" ;;
+    esac ;;
+ls) echo listed ;;
+df) printf 'device\ndisk 2000 10 1990\n' ;;
+sysctl) echo 8192 ;;
+xcode-select) echo "$root/dev" ;;
+shasum)
+    if [ -x /usr/bin/sha256sum ]; then exec /usr/bin/sha256sum; fi
+    exec /usr/bin/shasum -a 256 ;;
+chown|sync|lockf) ;;
+plutil|visudo) cat >/dev/null ;;
+launchctl)
+    case "$1" in
+    print-disabled) printf 'disabled services = {\n "example.builder" => disabled\n}\n' ;;
+    limit) echo "$2 256 unlimited" ;;
+    print) [ -e "$state/${2#system/}" ] || exit 113; cat "$state/${2#system/}" ;;
+    bootstrap)
+        label=$(sed -n 's|.*<key>Label</key><string>\(.*\)</string>.*|\1|p' "$3")
+        if [ -f "$state/interrupt" ] && [ "$label" = org.hgl-ai.v3.tester-a ]; then exit 1; fi
+        echo 'pid = 42' > "$state/$label" ;;
+    bootout) rm "$state/${2#system/}" ;;
+    *) exit 1 ;;
+    esac ;;
+sudo)
+    case "$4" in '#460'|'#461') ;; *) exit 1 ;; esac
+    case "$*" in
+        *'/bin/cat services/bin/'*) printf program ;;
+        *'install stage'*) cat >/dev/null ;;
+        *'exec tar'*) cat >/dev/null ;;
+        *'install mac-build-check'*) ;;
+        *'command -v'*) ;;
+        *) exit 1 ;;
+    esac ;;
+*) exit 1 ;;
+esac
+"#;
+
+#[test]
+fn fresh_pairs_refuse_conflicts_before_writes_resume_and_withdraw() {
+    let dir = OwnedDir::new("fresh-mac").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for d in [
+        "bin",
+        "state",
+        "Library/LaunchDaemons",
+        "sudoers.d",
+        "dev/SDKs/MacOSX.sdk",
+        "dev/usr/bin",
+    ] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let executable = |path: &str, data: &str| {
+        write(&root.join(path), data);
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    executable("bin/mock", FRESH_DOUBLE);
+    executable("dev/usr/bin/clang", "");
+    for tool in [
+        "uname",
+        "dscl",
+        "id",
+        "stat",
+        "ls",
+        "df",
+        "sysctl",
+        "xcode-select",
+        "shasum",
+        "chown",
+        "sync",
+        "lockf",
+        "plutil",
+        "visudo",
+        "launchctl",
+        "sudo",
+    ] {
+        symlink("mock", root.join("bin").join(tool)).unwrap();
+    }
+    let helper = "#!/bin/sh\ncase $1 in status) echo 'installed fixture' ;; verify) echo 'ready to roll' ;; *) exit 1 ;; esac\n";
+    let installer = "#!/bin/sh\n[ \"$*\" = 'install mac-budget build.toml 4 0 2' ]\n";
+    executable("install", installer);
+    write(&root.join("helper"), helper);
+    for name in ["reboot", "deploy.tar", "build.tar"] {
+        write(&root.join(name), "fixture");
+    }
+    let sha = |s: &str| format!("{:x}", Sha256::digest(s));
+    let mut plan = String::from(
+        "parent='/Library/fixture-v3'\nbuild_uid=460\ndeploy_uid=461\nbridge=false\nheadroom_gib=4\nv2_gib=0\nv3_jobs=2\nv2_label='example.builder'\nmin_free_kib=100\nmin_files=1024\nmin_processes=128\nexit_seconds=3600\n[release]\n",
+    );
+    let header = "host='demo'\nmachine='fixture'\nendpoint='nats://hub.invalid:1234'\n";
+    let mut build = format!(
+        "{header}user='_v3build'\n[tree]\nclone_url='https://forge.invalid'\n[contracts]\npath='contracts'\nsha256='x'\n"
+    );
+    let mut deploy = format!("{header}user='_v3deploy'\n");
+    let program = |name: &str| {
+        format!(
+            "[program.\"{name}\"]\nmanifest='m'\npath='p'\nsha256='{}'\n",
+            sha("program")
+        )
+    };
+    for tool in ["cap", "tree", "checks"] {
+        build.push_str(&program(tool));
+    }
+    for name in ["builder", "tester"] {
+        build.push_str(&program(&format!("{name}.demo")));
+        build.push_str("settings.resources={concurrency=1,step_pool_gib=1,step_jobs=1");
+        if name == "builder" {
+            build.push_str(",step_max_parallel=1");
+        }
+        build.push_str("}\n");
+    }
+    deploy.push_str(&program("deploy-agent.demo"));
+    deploy.push_str("[program.\"deploy-agent.demo\".settings.agent]\nlock='/Library/fixture-v3/deploy/work/agent.lock'\nreboot='/Library/fixture-v3/units/deploy/hgl-ai-reboot'\n");
+    let release = "0000000000000000000000000000000000000000.20260101-000000-abcdef";
+    let unit = |name: &str| {
+        let d = format!("/Library/fixture-v3/units/{name}");
+        format!(
+            "[program.\"deploy-agent.demo\".settings.agent.units.{name}]\nhelper='{d}/hgl-ai-deploy'\nbinary='{d}/bin/{name}'\nstage='{d}/stage'\nservice={}\n",
+            name != "deploy"
+        )
+    };
+    for name in ["builder", "tester", "deploy"] {
+        deploy.push_str(&unit(name));
+        plan.push_str(&format!("{name}='{release}'\n"));
+    }
+    plan.push_str("[sha256]\n");
+    for (name, data) in [
+        ("install", installer),
+        ("helper", helper),
+        ("reboot", "fixture"),
+        ("build.tar", "fixture"),
+        ("deploy.tar", "fixture"),
+    ] {
+        plan.push_str(&format!("'{name}'='{}'\n", sha(data)));
+    }
+    write(&root.join("build.toml"), &build);
+    let render = |profile: &str, seat: &str| {
+        write(&root.join("deploy.toml"), seat);
+        write(&root.join("profile"), profile);
+        Command::new(binary())
+            .current_dir(&root)
+            .args(["install", "mac-host"])
+            .stdin(fs::File::open(root.join("profile")).unwrap())
+            .output()
+            .unwrap()
+    };
+    let full = format!("{deploy}{}{}", unit("bridge"), program("bridge.demo"));
+    assert!(!render(&plan, &full).status.success());
+    assert!(
+        !render(&plan.replace("460", "461"), &deploy)
+            .status
+            .success()
+    );
+    assert!(
+        !render(&plan.replace("fixture-v3", "fixture-v3;bad"), &deploy)
+            .status
+            .success()
+    );
+    let seat_plan = plan
+        .replace("bridge=false", "bridge=true")
+        .replace("[release]", &format!("[release]\nbridge='{release}'"));
+    let seat = render(&seat_plan, &full);
+    ok(&seat);
+    assert!(
+        String::from_utf8(seat.stdout)
+            .unwrap()
+            .contains("bridge/service-user) printf %s '_v3deploy 461")
+    );
+    let out = render(&plan, &deploy);
+    ok(&out);
+    let script = String::from_utf8(out.stdout).unwrap();
+    assert!(!script.contains("bridge/service-user") && !script.contains("hub.invalid"));
+    assert!(script.contains("<string>test</string><string>serve</string>"));
+    assert!(script.contains("<string>builder</string><string>serve</string>"));
+    assert!(script.contains("<key>HGL_AI_CAP</key>"));
+    let base = root.to_str().unwrap();
+    let script = script
+        .replace("PATH=/usr/bin", &format!("PATH={base}/bin:/usr/bin"))
+        .replace("/Library", &format!("{base}/Library"))
+        .replace("/private/etc/sudoers.d", &format!("{base}/sudoers.d"))
+        .replace(
+            "while [ -n \"$path\" ]",
+            &format!("while [ \"$path\" != {base} ]"),
+        );
+    executable("mac.sh", &script);
+    let run = |mode: &str, expected: &str| {
+        let out = Command::new("/bin/sh")
+            .env_clear()
+            .current_dir(&root)
+            .args(["./mac.sh", mode])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            out.status.success(),
+            expected.starts_with("DONE"),
+            "{text} {:?}",
+            out.stderr
+        );
+        assert!(text.contains(expected), "{text}");
+    };
+    let old = root.join("state/example.builder");
+    let parent = root.join("Library/fixture-v3");
+    write(&old, "pid = 52");
+    run("--apply", "STOPPED at v2");
+    fs::remove_file(old).unwrap();
+    write(&root.join("build.tar"), "bad");
+    run("--apply", "STOPPED at reviewed kit");
+    write(&root.join("build.tar"), "fixture");
+    run("--check", "DONE: read-only");
+    assert!(!parent.exists() && !root.join("state/_v3build").exists());
+    let interrupt = root.join("state/interrupt");
+    write(&interrupt, "");
+    run("--apply", "STOPPED at start and verify tester");
+    fs::remove_file(interrupt).unwrap();
+    run("--apply", "DONE: initial pairs");
+    run("--apply", "DONE: initial pairs");
+    let grant = root.join("sudoers.d/hgl-v3-mac-units");
+    let grants = fs::read_to_string(&grant).unwrap();
+    assert!(!grants.contains("#460") && !grants.contains("/bridge/"));
+    for name in ["builder", "tester"] {
+        let unit = parent.join("units").join(name);
+        assert_eq!(
+            fs::read_to_string(unit.join("service-user")).unwrap(),
+            "_v3build 460\n"
+        );
+        assert_eq!(
+            fs::read_to_string(unit.join("private/slot")).unwrap(),
+            "a\n"
+        );
+        assert!(
+            fs::read_to_string(unit.join("profile"))
+                .unwrap()
+                .contains("hands_over yes")
+        );
+    }
+    run("--back", "DONE: initial boot jobs");
+    assert!(!grant.exists());
+    assert_eq!(
+        fs::read_dir(root.join("Library/LaunchDaemons"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(parent.join("units/tester/private/live/journal").exists());
 }

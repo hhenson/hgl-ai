@@ -15,7 +15,7 @@ use serde::Deserialize;
 use std::{fmt::Write as _, path::Path};
 
 const BRIDGE: &str = "bridge";
-const OWN: &str = "org.hgl-ai.v3";
+pub(crate) const OWN: &str = "org.hgl-ai.v3";
 
 fn bridge_exit_seconds() -> u32 {
     86400
@@ -72,7 +72,7 @@ struct Facts {
 }
 
 /// A path that means the same to the shell, launchd, sudo and the helper.
-fn plain(path: &str) -> Result<&str> {
+pub(crate) fn plain(path: &str) -> Result<&str> {
     let part = |part: &str| {
         !matches!(part, "" | "." | "..")
             && part
@@ -94,13 +94,23 @@ fn text(path: &Path) -> Result<&str> {
 /// The agent that is staged rolls the two units from the places that the script makes, and
 /// no other one: it does not start without the helper of each. Its lock.
 fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<String> {
+    layout(settings, home, units, &[BRIDGE, DEPLOY])
+}
+
+pub(crate) fn layout(
+    settings: &toml::Table,
+    home: &str,
+    units: &str,
+    expected: &[&str],
+) -> Result<String> {
     let agent = settings.get(DEPLOY).and_then(|d| d.get("agent"));
     let agent = agent.context("the staged deploy has no agent settings")?;
     let named = agent.get("units").and_then(|u| u.as_table());
     let named = named.context("missing agent units")?;
     ensure!(
-        named.keys().eq([BRIDGE, DEPLOY]),
-        "agent.units of the staged agent must be {BRIDGE} and {DEPLOY}"
+        named.len() == expected.len() && expected.iter().all(|name| named.contains_key(*name)),
+        "agent.units of the staged agent must be {}",
+        expected.join(" and ")
     );
     for (name, unit) in named {
         let dir = format!("{units}/{name}");
@@ -114,7 +124,7 @@ fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<String>
                 "agent.units.{name}.{key} of the staged agent must be {wanted}"
             );
         }
-        let service = name == BRIDGE;
+        let service = name != DEPLOY;
         ensure!(
             unit.get("service").and_then(|v| v.as_bool()) == Some(service),
             "agent.units.{name}.service of the staged agent must be {service}"
@@ -135,7 +145,7 @@ fn reboot_helper(units: &str) -> String {
 }
 
 /// The staged agent calls that helper and no other one: sudo refuses it any other path.
-fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
+pub(crate) fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
     let agent = settings.get(DEPLOY).and_then(|d| d.get("agent"));
     let named = agent.and_then(|a| a.get("reboot")).and_then(|v| v.as_str());
     let wanted = reboot_helper(units);
@@ -149,7 +159,17 @@ fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
 /// The lock in the settings of the agent in the seat home of `host`.
 pub fn lock(host: &Host, settings: &toml::Table) -> Result<String> {
     let units = mac::units(&host.home)?;
-    agent_lock(settings, text(&host.home)?, text(&units)?)
+    let mut expected = vec![DEPLOY];
+    for unit in [BRIDGE, "builder", "tester"] {
+        if mac::handed_over(host, unit)? {
+            expected.push(unit);
+        }
+    }
+    ensure!(
+        expected.len() > 1 && expected.contains(&"builder") == expected.contains(&"tester"),
+        "incomplete Mac service set"
+    );
+    layout(settings, text(&host.home)?, text(&units)?, &expected)
 }
 
 pub fn script(host: &Host, plan: &Plan) -> Result<String> {
@@ -184,7 +204,7 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
         "invalid account"
     );
     plan.render(&Facts {
-        lock: lock(host, &table)?,
+        lock: agent_lock(&table, home, units)?,
         settings: digest(file.as_bytes()),
         home: home.into(),
         units: units.into(),
@@ -196,12 +216,19 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
 }
 
 /// One definition for launchd. All values are plain words, so none needs an escape.
-fn plist(facts: &Facts, label: &str, args: &[&str], more: &[(&str, &str)], exit: u32) -> String {
+pub(crate) fn plist(
+    user: &str,
+    home: &str,
+    label: &str,
+    args: &[&str],
+    more: &[(&str, &str)],
+    exit: u32,
+) -> String {
     let args: String = args
         .iter()
         .map(|a| format!("<string>{a}</string>"))
         .collect();
-    let first = [("HOME", facts.home.as_str())];
+    let first = [("HOME", home)];
     let env: String = first
         .iter()
         .chain(more)
@@ -227,13 +254,11 @@ fn plist(facts: &Facts, label: &str, args: &[&str], more: &[(&str, &str)], exit:
          \x20 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
          \x20 <key>ExitTimeOut</key><integer>{exit}</integer>\n\
          </dict></plist>\n",
-        user = facts.user,
-        home = facts.home,
     )
 }
 
 /// The words of the helpers that the agent uses. Each line is one whole command.
-fn rules(facts: &Facts) -> String {
+pub(crate) fn rules(uid: u32, units: &str, names: &[&str]) -> String {
     let all = [
         "--supervised status",
         "--supervised check",
@@ -243,12 +268,13 @@ fn rules(facts: &Facts) -> String {
     let pair = ["selection", "start-a", "start-b", "drain", "abandon"];
     let none: &[&str] = &[];
     let mut out = String::from("# Written by the script of hgl-ai install mac-pairs.\n");
-    for (name, more) in [(BRIDGE, &pair[..]), (DEPLOY, none)] {
+    for &name in names {
+        let more = if name == DEPLOY { none } else { &pair[..] };
         for words in all.iter().chain(more) {
             writeln!(
                 out,
                 "#{} ALL=(root) NOPASSWD: NOSETENV: {}/{name}/hgl-ai-deploy {words}",
-                facts.uid, facts.units
+                uid, units
             )
             .unwrap();
         }
@@ -256,8 +282,8 @@ fn rules(facts: &Facts) -> String {
     writeln!(
         out,
         "#{} ALL=(root) NOPASSWD: NOSETENV: {} reboot",
-        facts.uid,
-        reboot_helper(&facts.units)
+        uid,
+        reboot_helper(units)
     )
     .unwrap();
     out
@@ -318,7 +344,14 @@ impl Plan {
         let slots = labels.each_ref().map(|label| {
             let program = format!("{units}/{BRIDGE}/bin/{BRIDGE}");
             let env = [("HGL_AI_HOST_FILE", &*host_file), ("PATH", &*path)];
-            plist(facts, label, &[&program], &env, self.bridge_exit_seconds)
+            plist(
+                user,
+                home,
+                label,
+                &[&program],
+                &env,
+                self.bridge_exit_seconds,
+            )
         });
         let agent = {
             let helper = format!("{units}/{DEPLOY}/hgl-ai-deploy");
@@ -328,7 +361,7 @@ impl Plan {
             let env = [("HGL_AI_HOST_FILE", &*file), ("PATH", &*path)];
             let args = [&*helper, "guard", &*marker];
             let label = format!("{OWN}.{AGENT}");
-            plist(facts, &label, &args, &env, self.agent_exit_seconds)
+            plist(user, home, &label, &args, &env, self.agent_exit_seconds)
         };
         let mut texts = String::new();
         for (name, text) in [
@@ -345,7 +378,7 @@ impl Plan {
             ("deploy/profile", &deploy),
             ("deploy/digests", &digests(DEPLOY, &deploy, &facts.deploy)),
             ("guard", &agent),
-            ("rules", &rules(facts)),
+            ("rules", &rules(facts.uid, units, &[BRIDGE, DEPLOY])),
         ] {
             // No here-document: the shell of a Mac writes each to a shared temporary directory.
             ensure!(!text.contains('\''), "{name} has a quote");

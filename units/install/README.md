@@ -281,7 +281,7 @@ The build stage is the caller's private 0600 file. Keep the old builder's
 configuration on its own host and out of both v3 homes.
 
 ```sh
-hgl-ai-install install mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB < V2_CONFIG
+hgl-ai-install install mac-budget BUILD_STAGE HEADROOM_GIB V2_GIB V3_JOBS < V2_CONFIG
 ```
 
 Once v2 has retired and its work has finished, pass 0 for its share and
@@ -289,11 +289,17 @@ redirect from `/dev/null`.
 Otherwise the v2 configuration must set a positive `builder.step_memory_gib`
 within that share. The report gives the configured places, pool and reserve.
 
-In each worker's `settings.resources` set positive `concurrency` and
-`step_pool_gib`. The two pools, the v2 share and positive headroom for
+In each worker's `settings.resources` set positive `concurrency`,
+`step_jobs` and `step_pool_gib`. Set the builder's `step_max_parallel=1`.
+The two pools, the v2 share and positive headroom for
 the system, seats and peaks must fit physical RAM. Each pool must also fit
 after its own `step_reserve_gib`. Memory scratch comes out of the tester's
 pool once. It must leave space for tests.
+
+Budget `V3_JOBS` across both workers. Each uses `slots` (default
+`concurrency`) times `step_jobs`. The check refuses a higher named override.
+Recipes and live rules can still exceed these defaults (#6180, #6181).
+Keep a host requiring a strict ceiling out of routing until that is enforced.
 
 The check only reads startup settings. Before routing work, verify the
 running v2 builder's figures separately. Check v3 overrides with
