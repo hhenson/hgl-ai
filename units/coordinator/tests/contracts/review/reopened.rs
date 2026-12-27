@@ -1,14 +1,14 @@
 //! A pull request that closes and opens again needs fresh evidence (#2970).
 use super::{regressions::joined, *};
 
-fn closed(seq: u64) -> Message {
+pub(super) fn closed(seq: u64) -> Message {
     let mut m = pr(seq, "opened", HEAD, None);
     m.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
     m
 }
 
 /// The close, the opening and all that the new visit needs.
-fn visit(from: u64) -> [Message; 5] {
+pub(super) fn visit(from: u64) -> [Message; 5] {
     [
         closed(from),
         pr(from + 1, "opened-with-files", HEAD, Some(12)),
