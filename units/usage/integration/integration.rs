@@ -435,6 +435,9 @@ async fn live_pr_cost_over_a_restart() {
     let forge = live.connect("forge", clock()).await.unwrap();
     let lander = live.connect("lander", clock()).await.unwrap();
     let mut writes = usage.doc_watch("doc.usage.cost.demo.40").await.unwrap();
+    // Watched from before the first start, so no creation is missed.
+    let mut history = usage.doc_watch("doc.usage.cost-history").await.unwrap();
+    let mut live_writes = usage.doc_watch("doc.usage.cost.demo.41").await.unwrap();
 
     let head1 = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
     let head2 = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
@@ -466,6 +469,10 @@ async fn live_pr_cost_over_a_restart() {
     let mut rcpt2 = rcpt1.clone();
     rcpt2["head"] = json!(head2);
     rcpt2["verdict"] = json!("clean");
+    let head_live = "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432";
+    let mut rcpt_live = rcpt1.clone();
+    rcpt_live["pr"] = json!(41);
+    rcpt_live["head"] = json!(head_live);
     let mut landed = body("lander/evt.lander.landed.v1.examples/ok/by-rules.json");
     landed["merge"]["merge_commit"] = json!(merge_commit);
     landed["merge"]["resulting_main"] = json!(merge_commit);
@@ -500,7 +507,20 @@ async fn live_pr_cost_over_a_restart() {
             break;
         }
     }
-    drop(daemon);
+    // The first start's recovery can write the document above before it is done. Its marker,
+    // written last, says that it is (hgl-ai#6027).
+    let marker = history.next().await.unwrap().unwrap();
+    assert!(marker.value["through"].is_u64(), "{:?}", marker.value);
+    // Published after the marker, so only the running service counts it, after all the
+    // events before it. The stop then leaves none of them unacknowledged.
+    let draft = Draft::new("evt.roles.receipt", rcpt_live)
+        .v(2)
+        .id("rcpt-live")
+        .about(about(Some(13), Some(41), Some(head_live)));
+    bridge.publish(draft).await.unwrap();
+    let counted = live_writes.next().await.unwrap().unwrap();
+    assert_eq!(counted.value["folded"]["id"], "rcpt-live");
+    daemon.stop();
 
     // Publish reviewer turn (no run -> unknown tokens), second receipt, landing, and
     // head-only escaped defect (by merge commit) while the daemon is down.
