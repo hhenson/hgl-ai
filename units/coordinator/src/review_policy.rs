@@ -44,6 +44,17 @@ impl MainNeed {
     }
 }
 
+/// Only the lander can judge a stage above a train predecessor. Keep this
+/// list separate so `stacked` cannot be used for a published-main review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrainMain {
+    Stacked,
+    Disjoint,
+    Current,
+    Any,
+}
+
 /// Who may review: each key a list of globs (`*`, `?`) over the receipt's recorded
 /// text. A missing key accepts anything; an unknown value never matches a present key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +194,8 @@ pub struct Stage {
     /// The proofs that count.
     pub proof: Vec<Proof>,
     pub main: MainNeed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_main: Option<TrainMain>,
     /// The carry kinds that count besides `exact`.
     #[serde(default)]
     pub carry: Vec<Carry>,
@@ -614,8 +627,10 @@ fn check_shape(top: &Value) -> Result<(), Fault> {
                         selectors(r)?;
                     }
                 }
-                if stage.get("main").is_some_and(|v| !v.is_string()) {
-                    return Err("main must be a string".into());
+                for key in ["main", "train_main"] {
+                    if stage.get(key).is_some_and(|v| !v.is_string()) {
+                        return Err(format!("{key} must be a string").into());
+                    }
                 }
                 for key in ["proof", "carry"] {
                     if let Some(list) = stage.get(key)
@@ -674,6 +689,39 @@ pub(crate) const DEC19: &str = include_str!("review_policy/2026-12-19.toml");
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn train_main_is_optional_and_cannot_replace_main() {
+        let decode = |stage: &Value| {
+            let raw = json!({"rule":[{"id":"r","path":[{"id":"p","stage":[stage]}]}]});
+            Policy::decode(&raw).map(|p| p.rule[0].path[0].stage[0].clone())
+        };
+        let mut stage = json!({"id":"s","proof":["bridge"],"main":"current"});
+        let old = decode(&stage).unwrap();
+        assert_eq!(old.train_main, None);
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("train_main")
+                .is_none()
+        );
+        for need in ["stacked", "current", "disjoint", "any"] {
+            stage["train_main"] = need.into();
+            let s = decode(&stage).unwrap();
+            assert_eq!(s.main, MainNeed::Current);
+            assert_eq!(serde_json::to_value(s).unwrap()["train_main"], need);
+        }
+        for bad in [Value::Null, "unknown".into(), json!({"any":null})] {
+            stage["train_main"] = bad;
+            assert!(decode(&stage).is_err());
+        }
+        stage["train_main"] = "stacked".into();
+        stage["main"] = "stacked".into();
+        assert!(decode(&stage).is_err());
+        stage.as_object_mut().unwrap().remove("main");
+        assert!(decode(&stage).is_err());
+    }
 
     #[test]
     fn both_dated_documents_parse() {

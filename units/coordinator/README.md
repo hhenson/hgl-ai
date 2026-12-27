@@ -753,6 +753,26 @@ review that it did not count gives no such baseline. Only the lander proves
 Git carry. A configured architect
 outside the contributors can sign the current visit independently.
 
+Coordinator routes on published `main` using the stage's `main`. Only Lander
+applies `train_main` above a predecessor (#6023). A wait on the batch line
+leaves the ask queued. The receipt line still reports the review on published
+main. Each landed event ends its own task and records the shared
+`resulting_main`. Even a late rules landing that names a newer main offers
+the freed place to reviews waiting for room in the same repository.
+
+On a confirmed train, each nonfinal event carries the remaining members
+in landing order (#6065). Coordinator saves them with the tip before routing.
+Only a matching task, PR, head, visit and original entry defer a new review
+or land ask. It checks the pre-push EVT stream and coverage on each use.
+A restart preserves those bindings. A replacement EVT stream starts a new
+landing history. Restoring an older delivery can finish its task without
+moving the new stream's main. Each member closes on its own event, even if
+an earlier delivery was skipped. Its neighbours in the saved chain still
+determine which merge and suffix it must report. Coordinator retires the
+member's wait only after recording the landing in the pool.
+Unlisted tasks can route immediately, including when a brought merge names
+a later main and carries no list.
+
 ### A seat's state that comes again
 
 A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so

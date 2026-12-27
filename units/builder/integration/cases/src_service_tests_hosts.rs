@@ -1171,11 +1171,12 @@ mod execution {
         let (memory, _) = fleet();
         let (site, old, release) = packing(&memory, repo.path(), &version).await;
         let h = site.h.as_ref();
-        let running = |r: &Value| r["status"] == "running";
-        let held = submit_and_hold(&memory, &site, release, running).await;
+        // From this write on it has read the history of the builds (hgl-ai#6098).
+        let takes_tree = |r: &Value| r["taking_tree"] == true;
+        let held = submit_and_hold(&memory, &site, release, takes_tree).await;
         let second = replace_first(h, &old).await;
-        // It reads the records once to refresh them, and then to choose its packages. The
-        // hub holds the answer, which says that the new build is queued.
+        // It then reads the records once to refresh them, and once to choose its packages.
+        // The hub holds that answer, which says that the new build is queued.
         let read = format!("get:{}", key(SECOND));
         let (refreshes, chooses) = (memory.gate(&read), memory.gate(&read));
         held.open();

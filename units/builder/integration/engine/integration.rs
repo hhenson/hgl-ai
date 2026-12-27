@@ -1423,6 +1423,33 @@ pub(crate) fn real_cap() -> String {
     real_program("cap", "hgl-ai")
 }
 
+/// What the command itself printed into `log`, which a launch ends with cap's own notices.
+/// On a host short of memory those say that cap waited (hgl-ai#6098).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn printed(log: &str) -> &str {
+    let mut text = log;
+    while let Some(rest) = text.strip_suffix('\n') {
+        let last = rest.rfind('\n').map_or(0, |end| end + 1);
+        if !rest[last..].starts_with("hgl-ai cap: ") {
+            break;
+        }
+        text = &text[..last];
+    }
+    text
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_the_notices_after_the_output_are_caps() {
+    let waited = "hgl-ai cap: waiting for memory for 0s: full\nhgl-ai cap: the host has room\n";
+    for own in ["", "done\n", "\n", "no end", "hgl-ai cap: quoted\ndone\n"] {
+        assert_eq!(printed(own), own);
+    }
+    for own in ["", "done\n", "hgl-ai cap: quoted\ndone\n"] {
+        assert_eq!(printed(&format!("{own}{waited}")), own);
+    }
+}
+
 /// The program `bin` of `units/<unit>` of this tree, built apart as the cap is.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn real_program(unit: &str, bin: &str) -> String {
@@ -2174,7 +2201,7 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
     let (with, text) = ran(Some(&*cargo));
     assert_eq!(with.exit, Some(0), "{with:?}\n{text}");
     assert!(
-        text.contains("library") && text.ends_with("done\n"),
+        text.contains("library") && printed(&text).ends_with("done\n"),
         "{text}"
     );
     assert!(!toolchain.join("lib/new").exists());
@@ -2286,7 +2313,7 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
         };
         let ran = local.fetch_child(&fetch, &cmd, &log, &cancel);
         assert_eq!(ran.error, None, "{path:?}");
-        (ran.exit == Some(0)).then(|| fs::read_to_string(&log).unwrap())
+        (ran.exit == Some(0)).then(|| printed(&fs::read_to_string(&log).unwrap()).to_owned())
     };
     assert_eq!(read(&checkout.join("near/Cargo.toml")), Some(library));
     assert_eq!(read(&root.join("tree/beside")), None);
