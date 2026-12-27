@@ -98,6 +98,11 @@ impl Predecessors {
                 let Some(id) = token(&start, pid)? else {
                     continue;
                 };
+                // The owner can die during the sample, leaving a reused PID's
+                // token. Its replacement cannot relock until we release the gate.
+                if !live(&path)? {
+                    continue;
+                }
                 Some((pid, id))
             } else {
                 None

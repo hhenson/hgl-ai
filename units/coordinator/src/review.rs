@@ -30,6 +30,9 @@ pub(crate) struct History {
     // Where a later PR that was followed before this one closed.
     #[serde(default)]
     followed_from: u64,
+    // The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    followed_from_in: Option<Origin>,
     // Landings at a head that the forge has yet to state, by EVT place.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     landings: BTreeMap<u64, Landing>,
@@ -96,19 +99,19 @@ pub(crate) struct Visit {
     pub pr: u64,
     pub head: String,
     /// The EVT place of the push that returned to the head, or 0.
-    pub from: u64,
+    pub from: At,
     /// The EVT place after which evidence can belong to it.
-    pub after: u64,
+    pub after: At,
     /// A reopening needs a new Ready even when it keeps the same head.
-    pub ready_after: u64,
+    pub ready_after: At,
 }
 
 impl Visit {
     /// Whether something that rests on this EVT place belongs here. Compare
     /// places, never two visits: an earlier event that comes late can show
     /// that this visit is a return, or move the place it starts after.
-    pub fn holds(&self, at: u64) -> bool {
-        at >= self.from
+    pub fn holds(&self, at: At) -> bool {
+        !self.from.newer(&at)
     }
 }
 
@@ -128,6 +131,21 @@ struct Ready {
     origin: Option<Origin>,
     pr: Option<u64>,
     topic: Option<(String, String)>,
+}
+
+impl Ready {
+    fn place(&self) -> At {
+        At {
+            seq: self.at,
+            origin: self.origin,
+        }
+    }
+}
+
+/// The newest of these.
+fn newest<'a>(claims: impl IntoIterator<Item = &'a Ready>) -> Option<&'a Ready> {
+    let newer = |a: &'a Ready, b: &'a Ready| if a.place().newer(&b.place()) { a } else { b };
+    claims.into_iter().reduce(newer)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -196,24 +214,28 @@ impl History {
     /// The EVT place and the head of the task's newest Ready.
     pub fn newest_ready(&self) -> Option<(u64, &str)> {
         let heads = self.ready.iter();
-        heads
-            .filter_map(|(head, claims)| {
-                let at = claims.iter().map(|r| r.at).max()?;
-                Some((at, head.as_str()))
-            })
-            .max()
+        let each = heads.filter_map(|(head, claims)| Some((newest(claims)?, head)));
+        let last = each.reduce(|a, b| {
+            if a.0.place().newer(&b.0.place()) {
+                a
+            } else {
+                b
+            }
+        });
+        last.map(|(ready, head)| (ready.at, head.as_str()))
     }
 
     /// The EVT place of the newest Ready at this head, if it can still be
     /// reviewed. One whose push the forge has yet to state can.
     pub fn waiting_ready(&self, head: &str) -> Option<u64> {
-        let at = self.ready.get(head)?.iter().map(|r| r.at).max()?;
+        let ready = newest(self.ready.get(head)?)?;
+        let at = ready.at;
         let waits = self.pull.as_ref().is_none_or(|p| {
             let now = p.current();
             if p.closed {
-                p.gave_way(u64::MAX).is_some_and(|closed| at > closed)
+                p.shut().is_some_and(|closed| ready.place().newer(&closed))
             } else if now.head.is_some_and(|h| h == head) {
-                at > now.ready_after
+                ready.place().newer(&now.ready_after)
             } else {
                 self.newest_ready() == Some((at, head))
             }
@@ -226,8 +248,9 @@ impl History {
         !self.landings.is_empty() || self.pulls().any(|p| p.merged.is_some())
     }
 
-    pub fn evidence_after(&self) -> u64 {
-        self.pull.as_ref().map_or(0, |p| p.current().evidence_after)
+    pub fn evidence_after(&self) -> At {
+        let pull = self.pull.as_ref();
+        pull.map_or_else(At::default, |p| p.current().evidence_after)
     }
 
     /// The open PR's current visit. Evidence and decisions for another one
@@ -252,14 +275,14 @@ impl History {
             .is_some_and(|p| p.current().awaiting_push)
     }
 
-    pub fn open_at(&self, head: &str, at: u64) -> Option<Current<'_>> {
+    pub fn open_at(&self, head: &str, at: At) -> Option<Current<'_>> {
         let then = self.pull.as_ref()?.open_at(at)?;
         (!then.awaiting_push && then.head.is_some_and(|h| h == head)).then_some(then)
     }
 
     /// The open PR's visit, if the forge says that its head does not merge with
     /// `main`, and the EVT place that says so. It says the same of any draft.
-    pub fn unmergeable(&self) -> Option<(Visit, u64)> {
+    pub fn unmergeable(&self) -> Option<(Visit, At)> {
         let now = self.visit()?;
         let current = self.pull.as_ref()?.current();
         let (at, _) = current.mergeable.filter(|(_, merges)| !merges)?;
@@ -269,10 +292,20 @@ impl History {
 
     /// Whether the forge said after this EVT place that the open PR's head
     /// merges with `main`, and nothing else since.
-    pub fn merges_since(&self, at: u64) -> bool {
+    pub fn merges_since(&self, at: At) -> bool {
         let open = self.pull.as_ref().filter(|p| !p.closed);
         let said = open.and_then(|p| p.current().mergeable);
-        said.is_some_and(|(seq, merges)| merges && seq > at)
+        said.is_some_and(|(said, merges)| merges && said.newer(&at))
+    }
+
+    /// The EVT of the oldest event that is known of this PR.
+    pub fn born(&self, pr: u64) -> Option<Origin> {
+        self.pulls().find(|p| p.number == pr)?.born()
+    }
+
+    /// The place where the forge said whether the PR merges, with the EVT of that.
+    pub fn mergeable_at(&self, seq: u64) -> Option<At> {
+        self.pull.as_ref()?.mergeable_at(seq)
     }
 
     /// A Ready at a head that does not merge. The forge may never confirm it,
@@ -328,7 +361,7 @@ impl History {
         self.pulls().map(|p| p.number)
     }
 
-    /// The PRs that were first seen before this place.
+    /// The PRs that were seen before this place.
     pub fn first_before(&self, at: u64) -> impl Iterator<Item = u64> {
         let old = self.pulls().filter(move |p| p.first() < at);
         old.map(|p| p.number)
@@ -471,33 +504,41 @@ impl History {
         let next = self.others.remove(&next);
         if let Some(old) = std::mem::replace(&mut self.pull, next) {
             if self.pull.as_ref().is_some_and(|p| p.number < old.number) {
-                let closed = old.gave_way(u64::MAX).unwrap_or_default();
-                self.followed_from = self.followed_from.max(closed);
+                let from = self.followed_from();
+                let from = from.or_newer(old.shut().unwrap_or_default());
+                (self.followed_from, self.followed_from_in) = (from.seq, from.origin);
             }
             self.others.insert(old.number, old);
         }
         true
     }
 
+    fn followed_from(&self) -> At {
+        At {
+            seq: self.followed_from,
+            origin: self.followed_from_in,
+        }
+    }
+
     // A Ready that names no PR belongs to the one followed at its place.
     // The close of an earlier PR can come late, and so can the Ready.
     // What becomes of that PR once it has given way takes no Ready back.
-    fn unnamed_after(&self, pull: &Pull) -> u64 {
+    fn unnamed_after(&self, pull: &Pull) -> At {
         self.others
             .range(..pull.number)
             .filter_map(|(_, p)| p.gave_way(pull.began()))
-            .fold(self.followed_from, u64::max)
+            .fold(self.followed_from(), At::or_newer)
     }
 
     /// Whether a Ready at this place can count for the PR's current visit.
-    pub fn counts(&self, pr: Option<u64>, at: u64) -> bool {
+    pub fn counts(&self, pr: Option<u64>, at: At) -> bool {
         let Some(pull) = &self.pull else {
             return false;
         };
-        at > pull.current().ready_after
+        at.newer(&pull.current().ready_after)
             && match pr {
                 Some(n) => n == pull.number,
-                None => at > self.unnamed_after(pull),
+                None => at.newer(&self.unnamed_after(pull)),
             }
     }
 
@@ -523,8 +564,20 @@ impl History {
         Ok(Ok(first || changed || moved))
     }
 
-    /// Find the EVT of each Ready that an earlier version saved without it.
-    pub async fn date(&mut self, hub: &dyn Hub) -> anyhow::Result<()> {
+    /// Find the EVT of each Ready that an earlier version saved without it, and
+    /// of what was seen of each PR.
+    pub async fn date(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
+        let others = self.others.values_mut().chain(self.former.values_mut());
+        for pull in self.pull.iter_mut().chain(others) {
+            pull.date(hub, &task.repo).await?;
+        }
+        if self.followed_from > 0 && self.followed_from_in.is_none() {
+            let closed = self.pulls().find_map(|p| p.closed_at(self.followed_from));
+            self.followed_from_in = match closed {
+                Some(at) => at.origin,
+                None => Origin::past_end(hub, self.followed_from).await?,
+            };
+        }
         let seen = &self.seen;
         for (head, claims) in &mut self.ready {
             for r in claims.iter_mut().filter(|r| r.origin.is_none()) {
@@ -542,6 +595,30 @@ impl History {
         Ok(())
     }
 
+    /// The EVT of a Ready at this head that something rests on, which an earlier
+    /// version saved by its place alone. The claims have to be dated first.
+    pub async fn ready_origin(
+        &self,
+        hub: &dyn Hub,
+        head: &str,
+        seq: u64,
+    ) -> anyhow::Result<Option<Origin>> {
+        if seq == 0 {
+            return Ok(None);
+        }
+        let mut claims = self.ready.get(head).into_iter().flatten();
+        if let Some(r) = claims.find(|r| r.at == seq) {
+            return Ok(r.origin);
+        }
+        // A newer one at the head can have taken its claim.
+        let same = |m: &Message| {
+            let about = m.env.about.as_ref();
+            self.seen.contains(&m.env.id) && about.is_some_and(|a| a.head.as_deref() == Some(head))
+        };
+        let found = Origin::of_place(hub, &["evt.roles.ready"], seq, same).await?;
+        Ok(Some(found))
+    }
+
     /// The place of the Ready that this candidate was selected by, with its
     /// EVT. If that Ready is not known any more, its EVT is taken as gone.
     pub fn ready_place(&self, task: &Task, rules: &Rules, c: &Candidate) -> At {
@@ -553,10 +630,7 @@ impl History {
             Ok((pull, now, ready))
                 if pull.number == c.pr && now.head == Some(&c.head) && ready.at == c.ready_at =>
             {
-                At {
-                    seq: ready.at,
-                    origin: ready.origin,
-                }
+                ready.place()
             }
             _ => gone,
         }
@@ -574,18 +648,11 @@ impl History {
             .iter_mut()
             .find(|r| r.pr == about.pr && r.topic == topic)
         {
-            let (old, new) = (
-                At {
-                    seq: claim.at,
-                    origin: claim.origin,
-                },
-                At {
-                    seq: m.place.seq,
-                    origin: Some(origin),
-                },
-            );
-            // The visit goes by the places alone. The EVT is of the one kept.
-            if new.seq > old.seq || (new.seq == old.seq && new.newer(&old)) {
+            let new = At {
+                seq: m.place.seq,
+                origin: Some(origin),
+            };
+            if new.newer(&claim.place()) {
                 (claim.at, claim.origin) = (new.seq, new.origin);
             }
         } else {
@@ -646,7 +713,8 @@ impl History {
             .into_iter()
             .flatten()
             .filter(|r| {
-                r.at > current.ready_after && (r.pr.is_some() || r.at > self.unnamed_after(pull))
+                r.place().newer(&current.ready_after)
+                    && (r.pr.is_some() || r.place().newer(&self.unnamed_after(pull)))
             })
             .peekable();
         claims.peek().ok_or("waiting for Ready at current head")?;
@@ -657,14 +725,12 @@ impl History {
             .filter(|r| r.pr.is_none_or(|n| n == pull.number))
             .peekable();
         matching.peek().ok_or("Ready names another PR")?;
-        let ready = matching
-            .filter(|r| {
-                r.topic
-                    .as_ref()
-                    .is_none_or(|(name, role)| self.writers.author(name, role, rules))
-            })
-            .max_by_key(|r| r.at)
-            .ok_or("waiting for control author")?;
+        let authors = matching.filter(|r| {
+            r.topic
+                .as_ref()
+                .is_none_or(|(name, role)| self.writers.author(name, role, rules))
+        });
+        let ready = newest(authors).ok_or("waiting for control author")?;
         Ok((pull, current, ready))
     }
 
@@ -716,11 +782,10 @@ impl History {
             .as_ref()
             .and_then(|p| p.current().head)
             .or_else(|| {
-                self.ready
-                    .iter()
-                    .max_by_key(|(_, claims)| claims.iter().map(|r| r.at).max())
-                    .map(|(h, _)| h)
+                let (_, head) = self.newest_ready()?;
+                self.ready.get_key_value(head).map(|(h, _)| h)
             })
+            .cloned()
         else {
             return;
         };
@@ -729,14 +794,14 @@ impl History {
         if self
             .step
             .as_ref()
-            .is_some_and(|s| s.head == *head && s.pr == pr && s.choice == choice)
+            .is_some_and(|s| s.head == head && s.pr == pr && s.choice == choice)
         {
             return;
         }
         self.step = Some(ReviewDecision {
             task: task.clone(),
             trigger,
-            head: head.clone(),
+            head,
             pr,
             choice,
             supersedes: self.step.as_ref().map(ReviewDecision::id),
