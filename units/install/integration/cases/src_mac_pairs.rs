@@ -558,6 +558,45 @@ fi
     }
 
     #[test]
+    fn what_is_left_of_a_unit_without_its_directory_is_refused_before_a_change() {
+        let mac = Mac::moved();
+        let at = |path: &str| mac.root.join(path);
+        let gone = |what: &str, why: &str| {
+            mac.stays(why);
+            for args in [&["check"][..], &[]] {
+                mac.refused(args, why);
+                assert!(mac.calls().is_empty() && !mac.there(what), "{why}");
+            }
+        };
+        let boot = "Library/LaunchDaemons/org.hgl-ai.v3.tester-a.pair.plist";
+        let (a, b) = (format!("{JOB}.tester-a"), format!("{JOB}.tester-b"));
+        let (tester, of_b) = ("units/tester", at("units/tester/b.plist"));
+        let runs = mac.read(&a);
+        fs::rename(at(tester), at("tester")).unwrap();
+        // The pair as it runs, its job alone, the other slot alone, and its file alone.
+        gone(tester, "tester is gone, but ");
+        fs::rename(at(boot), at("boot")).unwrap();
+        gone(tester, "tester is gone, but launchd has org.hgl-ai.v3.tester-a");
+        mac.remove(&a);
+        mac.put(&b, &runs.replace(at(boot).to_str().unwrap(), of_b.to_str().unwrap()));
+        gone(tester, "tester is gone, but launchd has org.hgl-ai.v3.tester-b");
+        mac.remove(&b);
+        fs::rename(at("boot"), at(boot)).unwrap();
+        gone(tester, "tester-a.pair.plist is there");
+        fs::rename(at("tester"), at(tester)).unwrap();
+        mac.put(&a, &runs);
+
+        // The same for the agent, and where all of it is gone.
+        fs::rename(at("units/deploy"), at("deploy")).unwrap();
+        gone("units/deploy", "deploy is gone, but ");
+        fs::rename(at("deploy"), at("units/deploy")).unwrap();
+        fs::rename(at("units"), at("all")).unwrap();
+        gone("units", "is gone, but ");
+        fs::rename(at("all"), at("units")).unwrap();
+        mac.goes_back();
+    }
+
+    #[test]
     fn no_stage_runs_from_the_look_of_the_way_back_to_its_end() {
         let mac = Mac::moved();
         for (lock, why) in [
@@ -586,8 +625,11 @@ fi
         let mac = Mac::moved();
         // The request to unload a slot: refused, on its way, or done with a lost reply.
         mac.put("state/bootout.org.hgl-ai.v3.bridge-a", "refused\n");
+        let hook = "state/on.bootout.org.hgl-ai.v3.bridge-a";
+        mac.put(hook, "cp \"$state/naps\" \"$state/naps.before\"\n");
         mac.refused(&["back"], "did not take the request to unload org.hgl-ai.v3.bridge-a");
-        assert!(!mac.there("state/naps") || mac.read("state/naps").lines().count() < 20);
+        assert_eq!(mac.read("state/naps"), mac.read("state/naps.before"), "it waits for nothing");
+        mac.remove(hook);
         let boot = "Library/LaunchDaemons/org.hgl-ai.v3.bridge-a.pair.plist";
         assert!(mac.there("units") && mac.there(boot));
         assert!(mac.there(&format!("{JOB}.bridge-a")) && !mac.there(&format!("{JOB}.bridge")));
@@ -614,11 +656,15 @@ fi
         };
         let mac = Mac::of(true);
         let boot = "Library/LaunchDaemons/org.hgl-ai.v3.tester-a.pair.plist";
-        for (path, bits) in [(GUARD, 0o644), (RULES, 0o440), (boot, 0o644)] {
+        for (path, bits, why) in [
+            (GUARD, 0o644, "another "),
+            (RULES, 0o440, "another "),
+            (boot, 0o644, "tester is gone, but "),
+        ] {
             mac.put(path, "other\n");
             mode(&mac, path, bits);
             for args in [&["check"][..], &[]] {
-                mac.refused(args, "another ");
+                mac.refused(args, why);
                 assert!(!mac.there("units") && mac.calls().is_empty(), "{path}");
             }
             fs::remove_file(mac.root.join(path)).unwrap();
@@ -649,6 +695,21 @@ fi
         mac.put(ending, "last-boot b\n");
         mac.call(&["check"]).unwrap();
         assert!(mac.there(ending));
+        // The agent rolls itself. The build login cannot see that.
+        let marker = "seat/work/agent.lock.rolling";
+        fs::create_dir_all(mac.root.join("seat/work")).unwrap();
+        mac.put(marker, "x\n");
+        for args in [&["check"][..], &[]] {
+            mac.refused(args, "agent.lock.rolling is there");
+            assert!(mac.calls().is_empty());
+        }
+        mac.put("state/me", "471");
+        mac.refused(&["check"], "agent.lock.rolling is there");
+        mac.put("state/me", "472");
+        let said = mac.call(&["check"]).unwrap();
+        let line = |l: &str| l.starts_with("not checked, as only _seat") && l.ends_with(marker);
+        assert!(said.lines().any(line), "{said}");
+        mac.remove(marker);
         // Without root it says what it cannot see.
         for me in ["471", "472"] {
             mac.put("state/me", me);
@@ -690,6 +751,12 @@ fi
         let said = mac.call(&["check"]).unwrap();
         assert!(said.contains("only root can") && said.contains("units.back-1/builder"));
         mac.put("state/me", "0");
+        // Its name alone, with the bytes of the first one still staged.
+        mac.print(|p, _| p.builder = Some(TWO.into()));
+        for args in [&["check"][..], &[]] {
+            mac.refused(args, "the staged builder is not the program of ");
+            assert!(mac.calls().is_empty() && !mac.there("units"));
+        }
         mac.put("build/services/bin/builder", "builder 2");
         mac.print(|p, f| {
             p.builder = Some(TWO.into());

@@ -162,11 +162,12 @@ known_reboot() {
 }
 
 # The agent's report on the hub outlives `back`, and the agent halts a roll from any other
-# release than its report has. So a unit that was rolled comes back as what it was last.
+# release than its report has. So a unit that was rolled comes back as what it was last, by the
+# name of its release and by its bytes.
 reported() {
     n=1 last=
     while there "$units.back-$n"; do
-        if there "$units.back-$n/$1"; then last=$units.back-$n/$1/private/live/journal; fi
+        if there "$units.back-$n/$1"; then old=$units.back-$n/$1 last=$old/private/live/journal; fi
         n=$((n + 1))
     done
     [ -n "$last" ] || return 0
@@ -178,6 +179,10 @@ reported() {
     was=$(tail -n 1 "$last" | awk 'NF == 4 && $3 == "over" { print $2 }')
     [ "$was" = "$release" ] ||
         fail "$1 was at ${was:-an unknown release} before the way back, and the agent's report still has that. Stage it, and print this script again for it"
+    protected_file "$old/bin/$1" 755
+    sum=$(shasum -a 256 < "$old/bin/$1")
+    [ "${sum%% *}" = "$sha" ] ||
+        fail "the staged $1 is not the program of $release in $old. Stage that, and print this script again"
 }
 
 # The directory of a unit appears whole. Later its program and journal are the helper's.
@@ -443,6 +448,31 @@ ready() {
     alone "$1"
 }
 
+# Of unit $1 nothing else is there while its directory is not: that comes first, and goes last.
+# Without it nobody could tell which slot runs, and the job of the bootstrap would run beside it.
+homeless() {
+    if there "$units/$1"; then return 0; fi
+    case "$1" in
+        deploy) jobs=deploy-agent boot=$guard ;;
+        *) jobs="$1-a $1-b" boot=$daemons/$own.$1-a.pair.plist ;;
+    esac
+    if there "$boot"; then fail "$units/$1 is gone, but $boot is there. Put the directory back first"; fi
+    for job in $jobs; do
+        see "$job"
+        [ "$state" = absent ] ||
+            fail "$units/$1 is gone, but launchd has $own.$job. Put the directory back first"
+    done
+}
+
+# The agent rolls itself, by its note in the seat home.
+itself() {
+    if [ "$me" != 0 ] && [ "$me" != "$uid" ]; then
+        echo "not checked, as only $user and root can: $marker"
+    elif there "$marker"; then
+        fail "a roll of deploy is under way, which only its agent can end: $marker is there"
+    fi
+}
+
 # All that can be seen before a change, for a look and for each run. It changes nothing.
 before() {
     for unit in $services deploy; do ordinary "$unit"; done
@@ -456,6 +486,7 @@ before() {
             see "$job"
             echo "$own.$job is $state"
         done
+        homeless "$unit"
         [ "$mode" != back ] || continue
         if ! there "$units/$unit"; then
             staged "$unit"
@@ -464,8 +495,6 @@ before() {
             reviewed "$helper" "$helper_sha"
             who "$unit"
             reviewed "$role_home/services/bin/$unit" "$sha"
-            [ "$unit" = deploy ] ||
-                kept "$unit/a.plist" "$daemons/$own.$unit-a.pair.plist" 644 || :
         elif [ "$me" != 0 ]; then
             echo "not checked, as only root can: the journal and the slot of $unit"
         elif [ "$unit" = deploy ]; then
@@ -475,6 +504,7 @@ before() {
         fi
     done
     [ "$mode" != back ] || return 0
+    itself
     who deploy
     if ! there "$units/deploy/hgl-ai-reboot"; then reviewed "$reboot" "$reboot_sha"; fi
     if ! there "$guard"; then reviewed "$home/services/deploy.toml" @SETTINGS_SHA@; fi
@@ -504,7 +534,7 @@ quiet() {
     for unit in $services deploy; do
         if there "$units/$unit"; then rests "$unit"; fi
     done
-    if there "$marker"; then fail "a roll of deploy is under way: $marker is there"; fi
+    itself
 }
 
 back() {
@@ -597,6 +627,7 @@ for one in $services deploy; do
     see "$one"
     if [ "$one" = deploy ]; then rests deploy; else ready "$one"; fi
 done
+itself
 see deploy-agent
 
 # Nothing rolls meanwhile.

@@ -468,14 +468,16 @@ runs meanwhile.
 - Take the script that was run, or one printed from the same FILE. It refuses before any change if
   `UNITS` has a unit that it does not name, or the rules, the guard or a definition are of
   another plan.
+- It refuses, as `check` and the run do, if a pair or its definition for a restart is there
+  while the unit's directory in `UNITS` is not. Put that back first.
 - It refuses while a roll or an `abandon` is under way. If one began as the agent ended, the agent
   runs again to end it.
 - If launchd refuses a request, it stops there with `UNITS` in place. Run it again.
 
 The agent's report on the hub outlives this, and the agent halts at a roll from any other release
 than its report has. So the script lets a unit in again only as the release that it had last, which
-the newest `UNITS.back-N` says: stage that one, print the script for it, and let deploy roll on from
-there.
+the newest `UNITS.back-N` says, and with the program that is there: stage that one, print the script
+for it, and let deploy roll on from there.
 
 A later stage may name another `reboot`, but sudo then refuses it and a planned restart fails.
 The proof of an automatic roll is #2636. The script has
