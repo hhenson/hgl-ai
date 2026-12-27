@@ -201,6 +201,7 @@ impl<'a> Formatter<'a> {
 /// Kept outside the worktree. It must survive a stopped role until recovery has
 /// either restored the original or reported where it is held.
 const ORIGINAL: &str = "HGL_AI_RUSTFMT_ORIGINAL";
+const ARCHIVE_PREFIX: &str = "hgl-ai-rustfmt-original-";
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -291,7 +292,7 @@ fn archive_original(
     id: uuid::Uuid,
     held: bool,
 ) -> Result<PathBuf> {
-    let name = format!("hgl-ai-rustfmt-original-{id}");
+    let name = format!("{ARCHIVE_PREFIX}{id}");
     let path = git_dir.join(&name);
     if held {
         renameat_with(git, ORIGINAL, git, name.as_str(), RenameFlags::NOREPLACE)
@@ -318,17 +319,40 @@ pub(super) fn read_archive_notices<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-/// Move only whole notices into the selected head's bounded diagnostics.
-pub(super) fn render_diagnostics(notices: &mut Vec<String>, errors: String) -> String {
+/// Move notices into the selected head's bounded diagnostics. Keep the full
+/// mapping when only the archive name can be reported.
+pub(super) fn render_diagnostics(
+    notices: &mut Vec<String>,
+    long_archives: &mut Vec<String>,
+    errors: String,
+) -> String {
     let mut rendered = String::new();
     notices.retain(|notice| {
-        if rendered.len() + usize::from(!rendered.is_empty()) + notice.len() > DIAGNOSTIC_LIMIT {
+        let shortened;
+        let line = if notice.len() > DIAGNOSTIC_LIMIT {
+            let Some((_, id)) = notice.rsplit_once(ARCHIVE_PREFIX) else {
+                return true;
+            };
+            let Ok(id) = uuid::Uuid::parse_str(id) else {
+                return true;
+            };
+            shortened = format!(
+                "rustfmt kept an original in the Git directory as {ARCHIVE_PREFIX}{id}. The work journal has the full source and archive paths."
+            );
+            shortened.as_str()
+        } else {
+            notice.as_str()
+        };
+        if rendered.len() + usize::from(!rendered.is_empty()) + line.len() > DIAGNOSTIC_LIMIT {
             return true;
         }
         if !rendered.is_empty() {
             rendered.push('\n');
         }
-        rendered.push_str(notice);
+        rendered.push_str(line);
+        if notice.len() > DIAGNOSTIC_LIMIT {
+            long_archives.push(notice.clone());
+        }
         false
     });
     if rendered.is_empty() {
@@ -529,8 +553,31 @@ fn ready_budget_leaves_complete_archive_notices_pending() {
     let first = format!("{} archive-one", "a".repeat(1500));
     let second = format!("{} archive-two", "b".repeat(1000));
     let mut notices = vec![first.clone(), second.clone()];
-    assert_eq!(render_diagnostics(&mut notices, String::new()), first);
+    assert_eq!(
+        render_diagnostics(&mut notices, &mut Vec::new(), String::new()),
+        first
+    );
     assert_eq!(notices.as_slice(), std::slice::from_ref(&second));
-    assert_eq!(render_diagnostics(&mut notices, String::new()), second);
+    assert_eq!(
+        render_diagnostics(&mut notices, &mut Vec::new(), String::new()),
+        second
+    );
+    assert!(notices.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn an_oversized_notice_reports_its_archive_name_and_keeps_the_full_mapping() {
+    let archive = format!("{ARCHIVE_PREFIX}{}", "b1483ca6-5c7a-4b68-b72b-4da66625a45d");
+    let original = format!(
+        "rustfmt kept the original of {} at {archive}",
+        "dir/".repeat(600)
+    );
+    let mut notices = vec![original.clone()];
+    let mut long_archives = Vec::new();
+    let diagnostics = render_diagnostics(&mut notices, &mut long_archives, String::new());
+    assert!(diagnostics.contains(&archive), "{diagnostics}");
+    assert!(diagnostics.len() <= DIAGNOSTIC_LIMIT);
+    assert_eq!(long_archives, [original]);
     assert!(notices.is_empty());
 }

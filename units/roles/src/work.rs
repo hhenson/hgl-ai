@@ -126,6 +126,9 @@ pub struct WorkRecord {
         deserialize_with = "format::read_archive_notices"
     )]
     pending_format_archives: Vec<String>,
+    /// Full mappings for archives reported by identifier because the paths were too long.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    long_format_archives: Vec<String>,
     /// Original moved aside while placing a formatted file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     formatting: Option<format::Recovery>,
@@ -1161,7 +1164,11 @@ impl Trees {
                 archived_err = Some(e);
             }
         }
-        format_errors = format::render_diagnostics(&mut rec.pending_format_archives, format_errors);
+        format_errors = format::render_diagnostics(
+            &mut rec.pending_format_archives,
+            &mut rec.long_format_archives,
+            format_errors,
+        );
         if !format_errors.is_empty() {
             rec.format_errors = Some((head.clone(), format_errors));
         }
