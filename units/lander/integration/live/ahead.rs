@@ -727,6 +727,8 @@ mod train {
     //! Real judge and Git. Played builder, tester and receiver.
     use super::*;
 
+    mod replay;
+
     async fn caught_up(run: &Run) -> Result<()> {
         let tail = run.fleet.hub("lander").events_tail().await?.seq;
         run.hub
