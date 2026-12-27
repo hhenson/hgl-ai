@@ -785,7 +785,7 @@ fn check_git(
 
 /// Status of a Git `.lock` file inspected read-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitLockState {
+pub(super) enum GitLockState {
     /// A live process currently holds the lock file open.
     Held,
     /// No live process was found holding the lock file open.
@@ -885,6 +885,37 @@ fn scan_proc_lock(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn probe_linux_git_lock(meta: &std::fs::Metadata) -> GitLockState {
+    use std::os::unix::fs::MetadataExt as _;
+    const HOST_PIDS: &str = "pid:[4026531836]";
+    let ns = std::fs::read_link("/proc/self/ns/pid");
+    let in_host_pid_ns = ns.is_ok_and(|n| n.as_os_str() == HOST_PIDS);
+    let mount_ok = std::fs::read_to_string("/proc/self/mountinfo")
+        .is_ok_and(|text| proc_mount_unrestricted(&text));
+    let full_visibility = in_host_pid_ns && mount_ok;
+    let own_pid = std::process::id();
+    let id = (meta.dev(), meta.ino());
+    let read_fds = |dir: &Path| -> ProcFdRead {
+        let mut out = Vec::new();
+        let mut partial_err = false;
+        for entry in std::fs::read_dir(dir)? {
+            match entry {
+                Ok(e) => out.push(e.path()),
+                Err(e) if is_vanished(&e) => {}
+                Err(_) => partial_err = true,
+            }
+        }
+        Ok((out, partial_err))
+    };
+    let stat_fd = |fd: &Path| -> std::io::Result<(u64, u64)> {
+        let m = std::fs::metadata(fd)?;
+        Ok((m.dev(), m.ino()))
+    };
+    let proc = Path::new("/proc");
+    scan_proc_lock(proc, id, own_pid, full_visibility, read_fds, stat_fd)
+}
+
 /// Inspect whether some running process has `path` open, without modifying it.
 fn probe_git_lock(path: &Path) -> GitLockState {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -895,33 +926,7 @@ fn probe_git_lock(path: &Path) -> GitLockState {
     }
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        const HOST_PIDS: &str = "pid:[4026531836]";
-        let ns = std::fs::read_link("/proc/self/ns/pid");
-        let in_host_pid_ns = ns.is_ok_and(|n| n.as_os_str() == HOST_PIDS);
-        let mount_ok = std::fs::read_to_string("/proc/self/mountinfo")
-            .is_ok_and(|text| proc_mount_unrestricted(&text));
-        let full_visibility = in_host_pid_ns && mount_ok;
-        let own_pid = std::process::id();
-        let id = (meta.dev(), meta.ino());
-        let read_fds = |dir: &Path| -> ProcFdRead {
-            let mut out = Vec::new();
-            let mut partial_err = false;
-            for entry in std::fs::read_dir(dir)? {
-                match entry {
-                    Ok(e) => out.push(e.path()),
-                    Err(e) if is_vanished(&e) => {}
-                    Err(_) => partial_err = true,
-                }
-            }
-            Ok((out, partial_err))
-        };
-        let stat_fd = |fd: &Path| -> std::io::Result<(u64, u64)> {
-            let m = std::fs::metadata(fd)?;
-            Ok((m.dev(), m.ino()))
-        };
-        let proc = Path::new("/proc");
-        scan_proc_lock(proc, id, own_pid, full_visibility, read_fds, stat_fd)
+        probe_linux_git_lock(&meta)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -3864,6 +3869,7 @@ mod tests {
         // All readable, own PID listed, no match -> Stale.
         let state = scan_proc_lock(proc, target, 10, true, empty, |_| Ok((1, 1)));
         assert_eq!(state, GitLockState::Stale);
+        assert!(!held_open_or_age(state, Some(std::time::Duration::ZERO)));
 
         // Own PID missing from /proc -> Unknown.
         let state = scan_proc_lock(proc, target, 99, true, empty, |_| Ok((1, 1)));
@@ -3902,6 +3908,11 @@ mod tests {
             |_| Ok((1, 1)),
         );
         assert_eq!(state, GitLockState::Unknown);
+        assert!(held_open_or_age(
+            state,
+            Some(GIT_LOCK_AGE_GUARD - std::time::Duration::from_secs(1))
+        ));
+        assert!(!held_open_or_age(state, Some(GIT_LOCK_AGE_GUARD)));
 
         // Partial fd iteration error: earlier matching fd still wins (Held),
         // while non-matching partial listing returns Unknown.
@@ -3972,6 +3983,7 @@ mod tests {
             },
         );
         assert_eq!(state, GitLockState::Held);
+        assert!(held_open_or_age(state, Some(GIT_LOCK_AGE_GUARD * 2)));
 
         // Restricted visibility (e.g. hidepid=2 or non-host PID namespace):
         // Unknown on no match, Held on positive match.
