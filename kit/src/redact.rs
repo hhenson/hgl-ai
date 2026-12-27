@@ -154,7 +154,7 @@ struct Enclosed {
 struct Line {
     end: usize,
     quotes: Vec<Token>,
-    /// Where white space, a comma or a semicolon stands.
+    /// Where white space, a comma, a semicolon or a double quote stands.
     stops: Vec<usize>,
     /// What the values on the line have read of it, and how much they may.
     work: Cell<usize>,
@@ -183,6 +183,9 @@ impl Line {
                 '"' | '\'' => {
                     let mark = if c == '"' { b'"' } else { b'\'' };
                     let (at, this) = (i - slashes, quotes.len());
+                    if mark == b'"' {
+                        stops.push(at);
+                    }
                     if let Some(last) = last[usize::from(mark == b'"')].replace(this) {
                         quotes[last].next = Some(this);
                     }
@@ -254,6 +257,23 @@ impl Line {
         (next.run == self.quotes[quote].run).then_some(quote + 1)
     }
 
+    /// A fragment may follow several escaped quotes, of either mark. A drop
+    /// from three backslashes to one still leaves an escaped quote.
+    fn after_escapes(&self, at: usize) -> Option<usize> {
+        let mut open = at;
+        let mut quote = at;
+        while self.quotes[open].quote.slashes > 0
+            && let Some(next) = self.joined(quote)
+        {
+            self.read(1);
+            if self.quotes[next].quote.slashes < self.quotes[open].quote.slashes {
+                open = next;
+            }
+            quote = next;
+        }
+        (open != at).then_some(open)
+    }
+
     /// The quote after `after` that closes the text in the quote `open`, and whether only a
     /// shell reads it so. A quote with more backslashes than the opening one is part of the
     /// text, but for a backslash at the end of a shell's single quotes, which escapes
@@ -309,6 +329,17 @@ impl Line {
             Step::Opens { open, .. } if self.quotes[open].quote == outer => Some(open),
             _ => None,
         }
+    }
+
+    /// A single-quoted fragment of a nested command can start the value or
+    /// follow another fragment, including one in double quotes.
+    fn nested(&self, at: usize) -> Option<Step> {
+        let quote = self.quotes[at].quote;
+        if quote.mark != b'\'' {
+            return None;
+        }
+        let open = self.reopened(at, quote)?;
+        Some(Step::Nested { open, quoted: true })
     }
 
     /// The end of the text in the shell's `$'` at `open` if the first quote that closes it is
@@ -369,12 +400,8 @@ impl Line {
         if escapes || !value_ends(s, token.text()) {
             return opens(at, Unclosed::Apostrophe);
         }
-        // An escaped quote, then a fragment in quotes of another kind.
-        match self.joined(at) {
-            Some(open)
-                if self.quotes[open].quote.slashes < quote.slashes
-                    && !value_ends(s, self.quotes[open].text()) =>
-            {
+        match self.after_escapes(at) {
+            Some(open) if !value_ends(s, self.quotes[open].text()) => {
                 opens(open, Unclosed::Apostrophe)
             }
             _ => Step::Ends(token.at),
@@ -391,16 +418,18 @@ impl Line {
             if around(quote) {
                 return None;
             }
-            let (close, _) = self.closed(open, quote, self.is_literal(s, open))?;
+            let (mut close, shell) = self.closed(open, quote, self.is_literal(s, open))?;
+            // The shell's close can be an escaped quote in the other reading.
+            if shell && around(kind(close)) {
+                close = self.closed(close, quote, true)?.0;
+            }
             (!around(kind(close))).then_some(Step::Opens {
                 open,
                 after: open,
                 unclosed: Unclosed::Outside,
             })
         };
-        let second = self.joined(at);
-        let second = second.filter(|second| kind(*second).slashes < kind(at).slashes);
-        [opens(at), second.and_then(opens)]
+        [opens(at), self.after_escapes(at).and_then(opens)]
     }
 
     /// Whether a `Digest` parameter's value follows `text`: `=`, then only horizontal white space.
@@ -584,6 +613,8 @@ struct Context {
     before: Option<Quote>,
     /// Whether the name has a `Digest` header, whose quotes are its parameters'.
     digest: bool,
+    /// An assignment in a shell trace can have unquoted spaces.
+    trace: bool,
 }
 
 /// Where a text ends after each step, and the context in which that was read. In another one
@@ -692,6 +723,7 @@ fn fields(s: &str) -> Vec<Range<usize>> {
         let before_quote = before.map(|before| line.quotes[before].quote);
         let mut header = before;
         let first = line.quote_at(from);
+        let nested = first.and_then(|i| line.nested(i));
         if let Some(first) = first
             && !digest
             && after_scheme(line.quotes[first].text()).1
@@ -708,6 +740,10 @@ fn fields(s: &str) -> Vec<Range<usize>> {
             passed: *passed,
             before: before_quote,
             digest,
+            trace: name.as_str().ends_with('=')
+                && ["+ env ", "+ export ", "+ "]
+                    .iter()
+                    .any(|p| s[..name.start()].ends_with(p)),
         };
         // However the line is read. The quote before the name is the one that a text around
         // the field is in.
@@ -724,22 +760,35 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     mark: b'"',
                 })
         };
-        let word = first.is_none()
-            && name.as_str().ends_with('=')
-            && before_quote.is_some_and(|quote| open.iter().any(|o| o.places.contains_key(&quote)));
-        // A header inside the text of another one ends with it, if that end is sure.
+        // At a word boundary a quote can open an assignment even if an earlier
+        // apostrophe made it look closed. The first value byte may itself be quoted.
+        let word = name.as_str().trim_end().ends_with('=')
+            && (first.is_none() || before_quote.is_some_and(|q| q.mark == b'\''))
+            && before.is_some_and(|i| {
+                let token = &line.quotes[i];
+                let prefix = &s[..token.at];
+                prefix.is_empty()
+                    || prefix.ends_with(char::is_whitespace)
+                    || open.iter().any(|o| o.places.contains_key(&token.quote))
+            });
+        // A nested header with quotes of its own can outlast even a sure outer one.
         let inside = name.start() < digest_end;
-        let header_text = named && digest && !(inside && digest_sure);
+        let header_text = named && digest && (header.is_some() || !inside || !digest_sure);
         if header_text {
             let text = header
                 .map(|open| line.enclosed(s, open, true, around, context, &mut HashMap::new()));
             let (end, sure) = text.map_or((line.end, true), |text| (text.end, text.sure));
-            digest_end = digest_end.max(end);
-            digest_sure = sure && !inside || digest_end == line.end;
+            // A contained header cannot change the certainty of the outer end.
+            if end > digest_end {
+                digest_end = end;
+                digest_sure = sure && !inside || end == line.end;
+            }
             found.push(name.start()..end);
         }
         if (inside || !header_text)
             && let Some(open) = before
+            // In sh -c 'TOKEN=…' the outer quotes hold a command, not one assignment.
+            && !(nested.is_some() && s[..line.quotes[open].at].trim_end().ends_with(" -c"))
             && let Enclosed { end, fragments, .. } =
                 line.enclosed(s, open, false, around, context, enclosed)
             && (fragments || word)
@@ -772,7 +821,9 @@ fn fields(s: &str) -> Vec<Range<usize>> {
             {
                 longest = longest.max(value.end);
                 // A name in the same quotes is part of the field that has this value.
-                if (read_in.passed, read_in.digest) == (context.passed, digest) {
+                if (read_in.passed, read_in.digest, read_in.trace)
+                    == (context.passed, digest, context.trace)
+                {
                     continue;
                 }
             }
@@ -791,12 +842,8 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     unclosed: Unclosed::Line,
                 }
             })];
-            if second
-                && let Some(first) = first
-                && line.quotes[first].quote.mark == b'\''
-                && let Some(open) = line.reopened(first, line.quotes[first].quote)
-            {
-                steps.push(Step::Nested { open, quoted: true });
+            if second && let Some(step) = nested {
+                steps.push(step);
             }
             // Where a quote can be read in two ways, the value has the text of both. A step
             // that an earlier name went through adds what that name's value has. It is gone
@@ -837,6 +884,11 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                         let quote = line.quotes[open].quote;
                         let stays_open = match unclosed {
                             Unclosed::Line => Step::Ends(line.end),
+                            // Dash can print an apostrophe and spaces verbatim. No
+                            // reliable end remains before the newline in that trace.
+                            Unclosed::Apostrophe if context.trace && quote.mark == b'\'' => {
+                                Step::Ends(line.end)
+                            }
                             Unclosed::Apostrophe => Step::Word(line.quotes[after].text()),
                             Unclosed::Outside => Step::Ends(line.quotes[open].at),
                         };
@@ -867,6 +919,9 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     }
                     Step::Closed { close, open } => match line.joined(close) {
                         Some(next) => {
+                            if second && let Some(step) = line.nested(next) {
+                                steps.push(step);
+                            }
                             // After the fragment, and as after a word.
                             steps.push(line.next(s, next, Some(open), around));
                             steps.push(Step::Stops(next));
@@ -876,14 +931,28 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                     Step::Nested { open, quoted } => {
                         let quote = line.quotes[open].quote;
                         let text = line.quotes[open].text();
-                        let Some((close, _)) = line.closed(open, quote, false) else {
+                        let close = line.closed(open, quote, false).map(|(i, _)| i);
+                        let until = close.map_or(line.end, |i| line.quotes[i].at);
+                        if !quoted && let Some(stop) = line.stop(text..until) {
+                            // A double quote either closes the log text or opens another
+                            // fragment of this assignment in the nested command.
+                            if let Some(i) = line.quote_at(stop)
+                                && !around(line.quotes[i].quote)
+                            {
+                                steps.push(Step::Opens {
+                                    open: i,
+                                    after: i,
+                                    unclosed: Unclosed::Line,
+                                });
+                            } else {
+                                steps.push(Step::Ends(stop));
+                            }
+                            continue;
+                        }
+                        let Some(close) = close else {
                             steps.push(Step::Ends(line.end));
                             continue;
                         };
-                        if !quoted && let Some(stop) = line.stop(text..line.quotes[close].at) {
-                            steps.push(Step::Ends(stop));
-                            continue;
-                        }
                         let Some(open) = line.reopened(close, quote) else {
                             steps.push(Step::Ends(line.quotes[close].at));
                             continue;
@@ -893,7 +962,7 @@ fn fields(s: &str) -> Vec<Range<usize>> {
                         let quoted = !quoted && !escaped;
                         let at = line.quotes[open].text();
                         let ends = !quoted && !escaped && value_ends(s, at);
-                        steps.push(if ends && !s[at..].starts_with(['\\', '\'']) {
+                        steps.push(if ends && !s[at..].starts_with(['\\', '\'', '"']) {
                             Step::Ends(at)
                         } else {
                             Step::Nested { open, quoted }
@@ -1229,7 +1298,16 @@ mod tests {
         for name in ["TOKEN", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "seed"] {
             assert!(is_credential(name), "{name}");
         }
-        for name in ["HOME", "TOKEN_COUNT", "random_seed", "x token", ""] {
+        // The rules document's powers.pass and the tester's PASS are ordinary fields.
+        for name in [
+            "pass",
+            "PASS",
+            "HOME",
+            "TOKEN_COUNT",
+            "random_seed",
+            "x token",
+            "",
+        ] {
             assert!(!is_credential(name), "{name}");
         }
     }
@@ -1382,6 +1460,8 @@ mod tests {
     #[test]
     fn ordinary_prose_is_not_over_matched() {
         for prose in [
+            "pass=12 pass=true",
+            "PASS: 12 tests",
             "ghs_foo.",
             "See ghs_foo. Next sentence.",
             "ghs_foo.bar",
