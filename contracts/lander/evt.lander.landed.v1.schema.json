@@ -194,6 +194,23 @@
             ]
           },
           "description": "Each prerequisite that did not hold."
+        },
+        "waiver": {
+          "type": "object",
+          "description": "Added (hgl-ai#6024). Only on a member of a train that landed by `waive-gate` (override.lander.v4). Publish one event for each member in order, only after the whole push is confirmed, with the merge's own event ID. `request`, `by`, `reason` (on one line), `unmet` and this field are the same on each. `unmet` has one row: item 5, `gate`, `missing`, whose record names what was waived. Refuse any other row (reader check): nothing else was set aside. The reviews that did hold are in the document, since an override has no `review`. A retry finds these events and adds only those that are missing. It proves no build and no test: deploy keeps its own checks. Absent: a single override.",
+          "properties": {
+            "document": {
+              "type": "string",
+              "pattern": "^doc\\.lander\\.waiver\\.[A-Za-z0-9_-]{1,300}\\.[A-Za-z0-9_-]{1,160}$",
+              "description": "The saved decision, doc.lander.waiver.<repo>.<request>. Its last part is `request`."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Its digest, as doc.lander.waiver.v1 defines it."
+            }
+          },
+          "required": ["document", "sha256"]
         }
       },
       "required": [
