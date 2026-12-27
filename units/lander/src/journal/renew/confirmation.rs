@@ -3,8 +3,8 @@
 use super::*;
 
 impl Sorter<'_> {
-    /// Each confirmation binds its own fence and override ID. All the
-    /// other fields must describe the same decision on this receiver.
+    /// Each confirmation binds its own receiver, fence and override ID.
+    /// All other fields must agree, even across receiver changes.
     pub(super) async fn confirmed_train(
         &self,
         attempt: &Value,
@@ -29,22 +29,24 @@ impl Sorter<'_> {
         let mut candidates = BTreeMap::<&str, Option<&Value>>::new();
         for drop in drops {
             let active = known.get(&drop.ask.request).is_some_and(|k| k.own);
-            let Some(answer) = drop
+            if drop
                 .aside
                 .as_ref()
-                .filter(|a| landed(a) && (names(a) || active || *pointer == drop.by))
-            else {
+                .is_some_and(|a| landed(a) && (names(a) || active || *pointer == drop.by))
+            {
+                owed = true;
+                candidates.entry(&drop.by).or_default();
+            }
+        }
+        for drop in drops {
+            let Some(saved) = candidates.get_mut(drop.by.as_str()) else {
                 ensure!(
-                    !active || drop.confirmed.is_none(),
+                    drop.confirmed.is_none()
+                        || !known.get(&drop.ask.request).is_some_and(|k| k.own),
                     "missing train set-aside outcome"
                 );
                 continue;
             };
-            owed = true;
-            if answer["receiver"] != self.r.receiver {
-                continue;
-            }
-            let saved = candidates.entry(&drop.by).or_default();
             if let Some(copy) = &drop.confirmed {
                 ensure!(
                     *saved.get_or_insert(copy) == copy,
@@ -62,15 +64,24 @@ impl Sorter<'_> {
             .context("missing train fence")?;
         let mut decision = None;
         let mut newest: Option<Record> = None;
+        let mut prior = None;
+        let preferred = pointer
+            .as_str()
+            .filter(|by| candidates.contains_key(by))
+            .or_else(|| {
+                kept.drops
+                    .iter()
+                    .rev()
+                    .map(|d| d.by.as_str())
+                    .find(|by| candidates.contains_key(by))
+            });
         for (by, copy) in candidates {
             let copy = copy
                 .or_else(|| (*pointer == by).then_some(attempt))
                 .context("missing confirmed train set-aside")?;
             let record = self.attempt(copy)?;
             ensure!(
-                record.state == State::Landed
-                    && copy["train"]["aside"] == by
-                    && record.primary == self.r.receiver,
+                record.state == State::Landed && copy["train"]["aside"] == by,
                 "conflicting train set-aside"
             );
             record.verify_aside(by, kept, self.hub.as_ref()).await?;
@@ -78,6 +89,7 @@ impl Sorter<'_> {
                 record.check_train_gate(gate)?;
             }
             let mut common = record.clone();
+            common.primary.clear();
             common.mark.clear();
             common.train.as_mut().context("missing train")?.aside = None;
             if let Some(other) = &decision {
@@ -85,7 +97,13 @@ impl Sorter<'_> {
             } else {
                 decision = Some(common);
             }
-            if remote.ws.is_ancestor(&record.mark, &current).await? {
+            if record.primary != self.r.receiver {
+                // Only for retention pending another operator decision.
+                // Prefer the dispatch pointer or its unarchived drop.
+                if prior.is_none() || preferred == Some(by) {
+                    prior = Some(record);
+                }
+            } else if remote.ws.is_ancestor(&record.mark, &current).await? {
                 if let Some(old) = &newest {
                     if remote.ws.is_ancestor(&record.mark, &old.mark).await? {
                         continue;
@@ -98,8 +116,10 @@ impl Sorter<'_> {
                 newest = Some(record);
             }
         }
-        ensure!(newest.is_some(), "missing confirmed train set-aside");
-        Ok(newest)
+        let confirmed = newest
+            .or(prior)
+            .context("missing confirmed train set-aside")?;
+        Ok(Some(confirmed))
     }
 
     /// Neither losing a drop nor finding an unrelated older mark proves a
