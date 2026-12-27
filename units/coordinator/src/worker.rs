@@ -1372,17 +1372,14 @@ impl Pool<'_> {
         let mut claim_id = 0usize;
         for entry in stages {
             if !entry.usable.is_empty() {
-                let res = room.reserve_claim(
-                    self.rules,
-                    counts,
-                    &entry.stage,
-                    claim_id,
-                    &entry.usable,
-                );
+                let res =
+                    room.reserve_claim(self.rules, counts, &entry.stage, claim_id, &entry.usable);
                 match res {
                     Ok(()) => {
                         claim_id += 1;
-                        let kept = self.snapshot.waits_for_any(&entry.stage.task, &entry.usable);
+                        let kept = self
+                            .snapshot
+                            .waits_for_any(&entry.stage.task, &entry.usable);
                         if !entry.waiting.is_empty() {
                             saved_waiting.insert(entry.stage.clone(), entry.waiting);
                         }
