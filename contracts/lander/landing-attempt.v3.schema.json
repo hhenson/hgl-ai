@@ -28,10 +28,7 @@
         },
         "tree": {
           "description": "The exact tree that the waiver names. The receiver checks that `tip` has it. It is no claim that this tree passed.",
-          "type": "string",
-          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
-          "minLength": 40,
-          "maxLength": 40
+          "$ref": "doc.lander.waiver.v1.schema.json#/properties/item/properties/tree"
         },
         "members": {
           "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members"
@@ -46,19 +43,15 @@
           "properties": {
             "request": {
               "description": "The `waive-gate` request's ID. The same on each push for it.",
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+              "$ref": "doc.lander.waiver.v1.schema.json#/properties/request"
             },
             "by": {
               "description": "The authenticated sender of the request.",
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+              "$ref": "doc.lander.waiver.v1.schema.json#/properties/by"
             },
             "reason": {
               "description": "The request's reason, unchanged.",
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
+              "$ref": "doc.lander.waiver.v1.schema.json#/properties/reason"
             },
             "plan": {
               "$ref": "doc.lander.waiver.v1.schema.json#/properties/item/properties/plan"

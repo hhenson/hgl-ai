@@ -125,7 +125,7 @@
         "owner",
         "followed"
       ],
-      "description": "Added (the card): by the landing rules; by req.lander.override merge; a merge by the owner's own hand, which the lander records from evt.forge.pr; or, added (hgl-ai#3109), a merge by another lander on a followed repository (file.lander.landing `followed`), recorded the same way. A reader that counts the owner's own merges does not count a followed one. Absent is rules."
+      "description": "Added (the card): by the landing rules; by req.lander.override `merge`, or `waive-gate`, for each member of the train; a merge by the owner's own hand, which the lander records from evt.forge.pr; or, added (hgl-ai#3109), a merge by another lander on a followed repository (file.lander.landing `followed`), recorded the same way. A reader that counts the owner's own merges does not count a followed one. Absent is rules."
     },
     "override": {
       "type": "object",
@@ -222,7 +222,7 @@
     },
     "review": {
       "type": "object",
-      "description": "Added (#2607). Only a rules landing that used review records Outcome::Holds for env.about.head on body.merge.previous_main. Recovery emits the same decision saved before the push.",
+      "description": "Added (#2607). Only a rules landing that used review records Outcome::Holds for env.about.head on body.merge.previous_main. Recovery emits the same decision saved before the push. For a member landed by `waive-gate` the reviews are in the document that `override.waiver` names.",
       "properties": {
         "revision": {
           "type": "integer",

@@ -21,15 +21,11 @@
     },
     "reason": {
       "description": "The request's reason, unchanged.",
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 4096
+      "$ref": "../common/override.v2.schema.json#/properties/reason"
     },
     "thread": {
       "description": "The request's thread, where it names one.",
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 128
+      "$ref": "../common/override.v2.schema.json#/properties/thread"
     },
     "item": {
       "description": "What `waive-gate` names: one exact train and the gate proof that it lacks. At most 16384 bytes as JSON (override.v2, reader check).",
@@ -37,29 +33,19 @@
       "properties": {
         "repo": {
           "description": "The repository.",
-          "type": "string",
-          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+          "$ref": "../common/override.v2.schema.json#/properties/item/properties/repo"
         },
         "base": {
           "description": "The published `main` that the train is stacked on.",
-          "type": "string",
-          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
-          "minLength": 40,
-          "maxLength": 40
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/base"
         },
         "tip": {
           "description": "The last member's merge, the new `main`.",
-          "type": "string",
-          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
-          "minLength": 40,
-          "maxLength": 40
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/tip"
         },
         "tree": {
           "description": "The tree of `tip`. Nothing here says that it passed.",
-          "type": "string",
-          "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
-          "minLength": 40,
-          "maxLength": 40
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/tree"
         },
         "members": {
           "description": "In landing order. Reader check: at least two, and no PR twice.",
@@ -78,20 +64,15 @@
             "properties": {
               "pr": {
                 "description": "The pull request.",
-                "type": "integer",
-                "minimum": 1
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/pr"
               },
               "head": {
                 "description": "Its actual head.",
-                "type": "string",
-                "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
-                "minLength": 40,
-                "maxLength": 40
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/head"
               },
               "visit": {
                 "description": "The newest move of its source branch, from receiver-answer.v1. A branch that left the head and came back is at another visit.",
-                "type": "string",
-                "pattern": "^[0-9a-f]{64}$"
+                "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/visit"
               }
             },
             "required": [
@@ -107,8 +88,7 @@
           "properties": {
             "settings": {
               "description": "SHA-256 of the bytes of file.lander.landing.v1 that the plan was made with.",
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence/properties/settings"
             },
             "targets": {
               "description": "Every required target. Reader check: no unit twice.",
@@ -127,8 +107,7 @@
                 "properties": {
                   "unit": {
                     "description": "A unit, or a reserved name such as `repository`.",
-                    "type": "string",
-                    "pattern": "^[a-z][a-z0-9-]{0,31}$"
+                    "$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/unit"
                   },
                   "platforms": {
                     "description": "Every platform of its gate. Reader check: none twice.",
@@ -143,8 +122,7 @@
                       }
                     ],
                     "items": {
-                      "type": "string",
-                      "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
+                      "$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/platforms/items"
                     }
                   },
                   "full": {
@@ -181,12 +159,10 @@
             "type": "object",
             "properties": {
               "unit": {
-                "type": "string",
-                "pattern": "^[a-z][a-z0-9-]{0,31}$"
+                "$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/unit"
               },
               "platform": {
-                "type": "string",
-                "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
+                "$ref": "evt.lander.landed.v1.schema.json#/properties/units/items/properties/platforms/items"
               },
               "lacks": {
                 "description": "`build`: no build pass that can be read, attributed and is still in force, so no tests either. `tests`: the build passed, and such a verdict on it is missing.",
@@ -275,15 +251,11 @@
         "type": "object",
         "properties": {
           "pr": {
-            "type": "integer",
-            "minimum": 1
+            "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/pr"
           },
           "merge": {
             "description": "This member's own merge. The last one is `item.tip`.",
-            "type": "string",
-            "pattern": "^[0-9a-f]*[1-9a-f][0-9a-f]*$",
-            "minLength": 40,
-            "maxLength": 40
+            "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members/items/properties/merge"
           },
           "review": {
             "description": "The review that this member passed at its head on its first parent. Absent only where the landing settings ask for none.",
