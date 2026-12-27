@@ -1,7 +1,7 @@
 use super::*;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use windows_sys::Win32::Foundation::ERROR_SERVICE_NOT_ACTIVE;
 
 type Run = fn(Stop) -> anyhow::Result<()>;
@@ -74,7 +74,7 @@ unsafe extern "system" fn main(argc: u32, argv: *mut *mut u16) {
         }
         Ok(())
     });
-    let Ok((state, stop)) = Host::start(report) else {
+    let Ok((state, stop)) = Host::start(report, crate::settings::process_path().ok()) else {
         std::process::exit(1);
     };
     let host = Arc::new(Mutex::new(state));
