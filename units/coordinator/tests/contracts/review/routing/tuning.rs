@@ -38,19 +38,23 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     document_reads 64 (default 64), \
                     not_run_wait_seconds 60 (default 60), \
                     override_request_seconds 300 (default 300), \
-                    again_request_seconds 70 (default 70)";
+                    again_request_seconds 70 (default 70), \
+                    ready_linux_weight 1 (default 1), ready_macos_weight 1 (default 1)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 
-    file.set("history_reads = 8");
+    file.set("history_reads = 8\nready_linux_weight = 2\nready_macos_weight = 3");
     let now = shown().await;
-    let eight = defaults.replacen("64", "8", 1);
+    let eight = defaults
+        .replacen("64", "8", 1)
+        .replace("ready_linux_weight 1", "ready_linux_weight 2")
+        .replace("ready_macos_weight 1", "ready_macos_weight 3");
     assert_eq!((now.level, &now.detail), (Level::Ok, &eight));
 
     // The rest of a file with one bad value still applies.
     file.set("history_reads = 0\nescalation_bytes = 512");
     let now = shown().await;
-    let mixed = eight.replacen("1024", "512", 1);
+    let mixed = defaults.replacen("64", "8", 1).replacen("1024", "512", 1);
     assert_eq!(now.level, Level::Warn);
     assert_eq!(
         now.detail,

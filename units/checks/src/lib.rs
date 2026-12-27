@@ -17,6 +17,7 @@ mod embed;
 pub mod finding;
 pub mod health;
 pub mod layers;
+mod link;
 pub mod literals;
 pub mod locks;
 pub mod options;

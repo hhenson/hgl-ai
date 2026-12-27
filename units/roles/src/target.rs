@@ -325,11 +325,11 @@ pub enum Ask {
     /// The repository has no units.
     Plain,
     /// The unit is the worker's to name.
-    Units,
-    /// The one unit that the task's branch has changed.
-    Unit(String),
+    Units(Platform),
+    /// The one unit that the task's branch has changed, and its platform.
+    Unit(String, Platform),
     /// The branch has changed only the kit, with the units' locks, or only the contracts.
-    Area(&'static str),
+    Area(&'static str, Platform),
     /// The branch has changed only what no unit, the kit or the contracts hold.
     Repository,
 }
@@ -337,6 +337,10 @@ pub enum Ask {
 impl Ask {
     /// `main` is the last one that the role merged: the clone's own can be older.
     pub fn of(trees: &Trees, main: Option<&str>) -> Result<Self> {
+        Self::on(trees, main, Platform::local())
+    }
+
+    fn on(trees: &Trees, main: Option<&str>, local: Platform) -> Result<Self> {
         let head = trees.head()?;
         let units = units_at(trees, &head)?;
         if units.is_empty() {
@@ -348,7 +352,7 @@ impl Ask {
             .git
             .output(&trees.checkout, mains.into_iter().chain(main))?;
         if !base.ok {
-            return Ok(Self::Units);
+            return Ok(Self::Units(local));
         }
         let base = base.stdout.trim();
         let args = [
@@ -362,7 +366,7 @@ impl Ask {
         ];
         let diff = trees.git.output(&trees.checkout, args)?;
         if !diff.ok {
-            return Ok(Self::Units);
+            return Ok(Self::Units(local));
         }
         // Without renames each entry is a status and one path.
         let fields: Vec<_> = diff.stdout.split_terminator('\0').collect();
@@ -387,10 +391,13 @@ impl Ask {
                 continue;
             }
             let one = paths().all(inside) || (area == "kit" && refresh());
-            if one && in_commit(trees, &head, area)?.is_some() {
-                return Ok(Self::Area(area));
+            if one
+                && in_commit(trees, &head, area)?.is_some()
+                && let Ok(target) = choose(&AREA_PLATFORMS, None, &local)
+            {
+                return Ok(Self::Area(area, target));
             }
-            return Ok(Self::Units);
+            return Ok(Self::Units(local));
         }
         let mut touched: Vec<_> = paths()
             .filter_map(|path| path.strip_prefix("units/")?.split_once('/'))
@@ -400,45 +407,43 @@ impl Ask {
         if let [unit] = touched[..]
             && units.iter().any(|u| u == unit)
             && let Some(text) = in_commit(trees, &head, unit)?
-            && select(&text, None, &Platform::local()).is_ok()
+            && let Ok(target) = select(&text, None, &local)
         {
-            return Ok(Self::Unit(unit.into()));
+            return Ok(Self::Unit(unit.into(), target));
         }
-        Ok(Self::Units)
+        Ok(Self::Units(local))
     }
 
     pub fn text(&self) -> String {
         let send = |args: &str| {
             format!("`hgl-ai note send --kind ready --headline \"TEXT\"{args} --body-file -`")
         };
-        let platform = "Use `--platform` only when the change is specific to that OS. For example, use `--platform linux` for a systemd or cgroups change and `--platform macos` for a launchd or Seatbelt change. OS-specific cfg code and recipe or test rows also qualify.";
-        let ask = match self {
+        match self {
             Self::Plain => format!("Ask with {}, the body on stdin.", send("")),
-            Self::Units => format!(
-                "Ask with {}, the body on stdin. UNIT is the directory under `units/` that you changed, and its `unit.toml` lists its platforms. For a change of `kit/` UNIT is `kit`, and for one of `contracts/` it is `contracts`. For a change outside all three UNIT is `{REPOSITORY}`: it has no `unit.toml`.",
-                send(" --unit UNIT")
+            Self::Units(local) => format!(
+                "Ask with {}, the body on stdin. UNIT is the directory under `units/` that you changed, and its `unit.toml` lists its platforms. Without `--platform` the build is on {local} where the unit lists that, and else on the first one listed. For a change of `kit/` UNIT is `kit`, and for one of `contracts/` it is `contracts`. For a change outside all three UNIT is `{REPOSITORY}`: it has no `unit.toml`, and needs no `--platform`.",
+                send(" --unit UNIT [--platform linux|macos|windows]")
             ),
-            Self::Unit(unit) => format!(
-                "Your branch changes the unit `{unit}`. Ask with {}, the body on stdin. Its `unit.toml` lists the supported platforms.",
-                send(&format!(" --unit {unit}"))
+            Self::Unit(unit, target) => format!(
+                "Your branch changes the unit `{unit}`. Ask with {}, the body on stdin. That build is on {target}. Name another OS only where `units/{unit}/unit.toml` lists it.",
+                send(&format!(" --unit {unit} --platform {}", target.os))
             ),
-            Self::Area(area) => {
+            Self::Area(area, target) => {
                 let locks = if *area == "kit" {
                     " The locks of units go with `kit/Cargo.toml` and `kit/Cargo.lock` alone."
                 } else {
                     ""
                 };
                 format!(
-                    "Your branch changes `{area}/`. Ask with {}, the body on stdin. The builder refuses a change that also holds another area.{locks}",
-                    send(&format!(" --unit {area}"))
+                    "Your branch changes `{area}/`. Ask with {}, the body on stdin. That build is on {target}. The builder refuses a change that also holds another area.{locks}",
+                    send(&format!(" --unit {area} --platform {}", target.os))
                 )
             }
             Self::Repository => format!(
                 "Your branch changes nothing in `units/`, `kit/` or `contracts/`. Ask with {}, the body on stdin. For a change in a unit, name its directory under `units/` instead.",
                 send(&format!(" --unit {REPOSITORY}"))
             ),
-        };
-        format!("{ask} {platform}")
+        }
     }
 }
 
@@ -669,22 +674,25 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_names_the_target_and_limits_platform_flags_to_os_specific_changes() {
-        let text = Ask::Unit("coordinator".into()).text();
+    fn the_prompt_names_the_unit_and_platform_where_they_are_known() {
+        let at = |p| Platform::parse(p).unwrap();
+        let text = Ask::Unit("coordinator".into(), at("linux-x86_64")).text();
         assert!(
             text.contains(
-                "`hgl-ai note send --kind ready --headline \"TEXT\" --unit coordinator --body-file -`"
-            ) && text.contains("only when the change is specific to that OS"),
+                "`hgl-ai note send --kind ready --headline \"TEXT\" --unit coordinator --platform linux --body-file -`"
+            ) && text.contains("on linux-x86_64"),
             "{text}"
         );
-        let text = Ask::Units.text();
+        let text = Ask::Units(at("macos-arm64")).text();
         assert!(
-            text.contains("--unit UNIT") && text.contains("UNIT is `repository`"),
+            text.contains("--unit UNIT")
+                && text.contains("macos-arm64")
+                && text.contains("UNIT is `repository`"),
             "{text}"
         );
         for area in AREAS {
-            let text = Ask::Area(area).text();
-            let send = format!("--unit {area} --body-file -`");
+            let text = Ask::Area(area, at("macos-arm64")).text();
+            let send = format!("--unit {area} --platform macos --body-file -`");
             assert!(text.contains(&send), "{text}");
             assert_eq!(text.contains("locks of units"), area == "kit", "{text}");
         }

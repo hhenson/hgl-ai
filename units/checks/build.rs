@@ -11,6 +11,8 @@ use std::{
 
 #[path = "src/embed.rs"]
 mod embed;
+#[path = "src/link.rs"]
+mod link;
 
 fn list(out: &Path, name: &str, root: &Path, files: &[std::path::PathBuf]) -> io::Result<()> {
     let mut out = fs::File::create(out.join(name))?;
@@ -19,7 +21,7 @@ fn list(out: &Path, name: &str, root: &Path, files: &[std::path::PathBuf]) -> io
         writeln!(
             out,
             "({:?},include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"),\"/\",{:?}))),",
-            path.strip_prefix(root).unwrap(),
+            embed::name(root, path)?,
             path
         )?;
     }
