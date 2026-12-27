@@ -277,8 +277,9 @@ impl View {
     /// Find what the notes `open` answer, each only at a seat that takes it from where it
     /// waits, with the proof that its admission there needs.
     async fn answer(&mut self, bus: &Bus, open: &[Open]) -> Result<()> {
-        for (name, (value, _)) in &self.seats {
-            for ask in asks(value) {
+        for (name, (value, _)) in &mut self.seats {
+            let scoped = replies::scoped(bus, value).await?;
+            for (ask, of) in asks(value).zip(asks(&scoped)) {
                 let Some(id) = ask["id"].as_str() else {
                     continue;
                 };
@@ -290,7 +291,8 @@ impl View {
                     if !ways::ours(name, &json!(note.seat)) {
                         continue;
                     }
-                    if let Some(means) = answers(bus, value, ask, msg).await? {
+                    let selector = if work::closes(msg) { of } else { ask };
+                    if let Some(means) = answers(bus, value, selector, msg).await? {
                         found.push(Answer {
                             note: note.note.id.clone(),
                             at: note.at(),
@@ -305,6 +307,9 @@ impl View {
                 if !found.is_empty() {
                     self.answers.insert((name.clone(), id.into()), found);
                 }
+            }
+            if let std::borrow::Cow::Owned(scoped) = scoped {
+                *value = scoped;
             }
         }
         self.order_assigns();
@@ -1862,6 +1867,22 @@ mod tests {
             assert!(text.contains(&part), "{text}");
         }
         assert!(!text_of(&done, "asked").contains("next tick"));
+
+        // Two adjoining spans keep the window open all week. There is no
+        // tick to announce at their join or at the next local midnight.
+        let live = hub.doc_get(RULES).await.unwrap().unwrap();
+        let mut rules = live.value;
+        rules["schedules"]["distil"]["spec"]["schedule"] = json!({"window":{
+            "tz":"UTC","spans":[{"days":127,"start":0,"end":720},
+                                {"days":127,"start":720,"end":1440}]}});
+        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        let done = rig.look().await;
+        let waiting = text_of(&done, "lines");
+        assert!(
+            waiting.contains("next tick of the schedule distil"),
+            "{waiting}"
+        );
+        assert!(!waiting.contains("due at"), "{waiting}");
 
         let name = "doc.bridge.seat.control.desk";
         let live = rig.bridge.doc_get(name).await.unwrap().unwrap();

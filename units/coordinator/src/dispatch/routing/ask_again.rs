@@ -256,13 +256,50 @@ impl Handling<'_> {
             return refused(format!("a turn of {name} runs: {id}"));
         }
         let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
-        notes.extend(hub.fetch(&note).await?.map(|n| n.place.seq));
+        let sent = hub.fetch(&note).await?.map(|n| n.place.seq).or_else(|| {
+            // The bridge can still deliver a receipt after its request has expired.
+            row.proofs
+                .newest_request(worker, &order.intent.head, order.visit)
+        });
+        notes.extend(sent);
+        let answers = row.answers(&order.intent, &notes, &worker.seat());
+        if by.seat.is_some() && answers > 0 && row.routing.landed.is_none() {
+            let rules = rules(hub).await?;
+            let candidate = row.review.current(&row.task, &rules, &self.landing);
+            if let Some(mut c) = candidate.and_then(|c| c.choice.ok()) {
+                let visit = row.review.visit();
+                c.writers.extend(row.routing.wrote(visit.as_ref()));
+                let mut snapshot = s.clone();
+                row.restore_review_proofs(&mut snapshot);
+                let doc = hub.doc_get(&main_key(&row.task.repo)?).await?;
+                let main = doc.as_ref().and_then(|d| d.value["main"].as_str());
+                let checks = ReviewChecks {
+                    row,
+                    candidate: &c,
+                    rules: &rules,
+                    snapshot: &snapshot,
+                    landing: &self.landing,
+                    after: row.routing.signoff_after(visit.as_ref()),
+                    denied: row.routing.denied(visit.as_ref()),
+                };
+                let assumed = checks.assumed_main(main);
+                let base = main.or(assumed.as_deref());
+                let tuning = self.tuning.get();
+                if checks.carries().into_iter().any(|carry| {
+                    checks
+                        .check(base, carry)
+                        .is_ok_and(|f| f.clean_for(&notes, &rules, &tuning))
+                }) {
+                    return refused("the reviewer has already answered the request cleanly".into());
+                }
+            }
+        }
         let held = crate::dispatch::step::held(hub, worker, binding).await?;
         let waits = crate::question::aside(&row.asks_owner(hub, &self.reading).await?);
         Ok(Ok(order.again(Again {
             by,
             set_aside: held.into_iter().chain(waits).collect(),
-            answers: row.answers(&order.intent, &notes, &worker.seat()),
+            answers,
             notes,
         })))
     }

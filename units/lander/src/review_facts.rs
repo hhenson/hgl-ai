@@ -86,11 +86,36 @@ pub enum ProofFact {
 #[serde(rename_all = "snake_case")]
 pub enum MainFact {
     Current,
+    /// The receipt names the published base of this clean train. Keep the
+    /// independent disjointness result for stages requiring that proof.
+    Published {
+        not_disjoint: Option<String>,
+    },
     /// An earlier main; git proves main's changes since then touch no file of the head,
     /// no global path, no shared commit and no renamed path.
     Disjoint,
     /// Not carried to current main, with the reason (e.g. the file main changed).
     NotCarried(String),
+}
+
+impl MainFact {
+    /// A train never changes the answer to a disjoint or current stage.
+    pub(crate) fn published(self) -> Self {
+        match self {
+            Self::Disjoint => Self::Published { not_disjoint: None },
+            Self::NotCarried(why) => Self::Published {
+                not_disjoint: Some(why),
+            },
+            other => other,
+        }
+    }
+
+    pub(crate) fn carries(&self) -> bool {
+        matches!(
+            self,
+            Self::Current | Self::Disjoint | Self::Published { not_disjoint: None }
+        )
+    }
 }
 
 /// How a receipt reaches this head: `exact`, or the kind of the carry proof.

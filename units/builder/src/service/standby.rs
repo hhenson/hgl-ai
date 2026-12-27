@@ -109,6 +109,21 @@ impl Unit for Late {
             None => Reply::refused(self.no_work()),
         }
     }
+    async fn answer(&self, ctx: &Ctx, m: &Message, reply: Reply) -> Result<()> {
+        match self.builder.get() {
+            Some(builder) => builder.answer(ctx, m, reply).await,
+            None => ctx.hub.answer(m, reply.body(&m.env.id)).await,
+        }
+    }
+    async fn answer_or_later(&self, ctx: &Ctx, m: &Message, reply: Reply) -> Result<bool> {
+        match self.builder.get() {
+            Some(builder) => builder.answer_or_later(ctx, m, reply).await,
+            None => self.answer(ctx, m, reply).await.map(|()| true),
+        }
+    }
+    fn late_request(&self, m: &Message) -> Option<Reply> {
+        self.builder.get()?.late_request(m)
+    }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         match self.builder.get() {
             Some(builder) => builder.way(ctx, m, ov).await,
@@ -209,6 +224,16 @@ impl Hub for Standby {
     }
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
         self.hub.answer(request, body).await
+    }
+    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer_if_empty(request, body).await
+    }
+    async fn replace_reply(
+        &self,
+        target: &hgl_ai_kit::hub::ReplyTarget,
+        body: Value,
+    ) -> Result<()> {
+        self.hub.replace_reply(target, body).await
     }
     async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
         self.hub.answer_first(request, body).await

@@ -32,6 +32,26 @@ fn collect(root: &Path, dir: &Path, out: &mut fs::File) -> io::Result<()> {
 }
 fn main() -> io::Result<()> {
     let root = Path::new("../../contracts");
+    // Refuse any train input outside the receiver's by-sequence grants,
+    // even on a hub with more permissive credentials.
+    let rights: toml::Table = include_str!("../../contracts/receiver/hub.toml")
+        .parse()
+        .unwrap();
+    let streams: Vec<_> = rights["access"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            matches!(r["access"].as_str(), Some("r" | "rw"))
+                && r["target"]["kind"].as_str() == Some("by-sequence")
+        })
+        .map(|r| r["target"]["stream"].as_str().unwrap())
+        .collect();
+    let output = env::var_os("OUT_DIR").unwrap();
+    fs::write(
+        Path::new(&output).join("streams.rs"),
+        format!("&{streams:?}"),
+    )?;
     let mut out =
         fs::File::create(Path::new(&env::var_os("OUT_DIR").unwrap()).join("examples.rs"))?;
     writeln!(out, "&[")?;

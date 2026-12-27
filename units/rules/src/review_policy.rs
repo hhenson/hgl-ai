@@ -54,6 +54,16 @@ pub enum MainNeed {
     Current,
 }
 
+/// Base comparison for a train member with a predecessor (#6020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrainMain {
+    Stacked,
+    Disjoint,
+    Current,
+    Any,
+}
+
 /// Who may review: each key a list of globs (`*`, `?`) over the receipt's recorded
 /// text. A missing key accepts anything; an unknown value never matches a present key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +203,9 @@ pub struct Stage {
     /// The proofs that count.
     pub proof: Vec<Proof>,
     pub main: MainNeed,
+    /// Singles, first members and stages without this field use main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_main: Option<TrainMain>,
     /// The carry kinds that count besides `exact`.
     #[serde(default)]
     pub carry: Vec<Carry>,
@@ -418,6 +431,13 @@ mod tests {
         let other = &p.rule[1].path[0].stage[0];
         assert!(other.reviewer.is_none());
         assert_eq!(other.main, MainNeed::Any);
+        assert_eq!(other.train_main, None);
+        assert!(
+            serde_json::to_value(other)
+                .unwrap()
+                .get("train_main")
+                .is_none()
+        );
         assert_eq!(other.carry.len(), 4);
         let p = fixture(
             include_str!("../tests/fixtures/2026-12-14.toml"),
@@ -454,6 +474,20 @@ mod tests {
             assert_eq!(serde_json::from_value::<Carry>(s.into()).unwrap(), c);
             assert_eq!(serde_json::to_value(c).unwrap(), s);
         }
+        for (choice, name) in [
+            (TrainMain::Stacked, "stacked"),
+            (TrainMain::Disjoint, "disjoint"),
+            (TrainMain::Current, "current"),
+            (TrainMain::Any, "any"),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<TrainMain>(name.into()).unwrap(),
+                choice
+            );
+            assert_eq!(serde_json::to_value(choice).unwrap(), name);
+        }
+        assert!(serde_json::from_str::<MainNeed>("\"stacked\"").is_err());
+        assert!(serde_json::from_str::<TrainMain>("\"unknown\"").is_err());
         assert!(serde_json::from_str::<Proof>("\"trust\"").is_err());
         assert!(serde_json::from_str::<Carry>("\"rebase\"").is_err());
     }

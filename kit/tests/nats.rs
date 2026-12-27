@@ -204,6 +204,11 @@ async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
 }
 
+#[tokio::test]
+async fn a_malformed_binding_leaves_the_jetstream_reply_readable() {
+    hub_suite::rejects_malformed_binding_without_replacing_reply(&Nats::start().await).await;
+}
+
 /// The suite's fetches by the reads of each unit, on a layout with units (hgl-ai#5184).
 #[tokio::test]
 async fn a_fetch_goes_by_the_reads_of_a_layout_with_units() {

@@ -12,6 +12,8 @@ pub(crate) const IN_FORCE: &str = "doc.builder.resources.";
 
 type Applied = std::result::Result<Vec<String>, String>;
 
+pub(crate) use hgl_ai_kit::hub::one_minute_load as load;
+
 struct Following {
     worker: Worker,
     /// The set in force: its figures and its pool, with when and by which revision of the
@@ -74,6 +76,7 @@ impl Following {
     /// that failed is tried again meanwhile, and stops no change.
     async fn follow(&mut self, h: &dyn Hub, (mut changes, applied): Watch) -> anyhow::Error {
         let mut waits = self.worker.lane.cfg.waits.changes();
+        let mut slots = self.worker.slots.changes();
         let mut shows = self.worker.shows.subscribe();
         // It may have taken over since the document was read.
         self.show(h).await;
@@ -93,6 +96,7 @@ impl Following {
                     }
                 }
                 Ok(()) = waits.changed() => self.show(h).await,
+                Ok(()) = slots.changed() => self.show(h).await,
                 Ok(()) = shows.changed() => self.show(h).await,
                 () = self.pause(h), if self.owes() => {
                     self.show(h).await;
@@ -151,7 +155,7 @@ impl Following {
         }
         let (figures, pool_bytes) = now;
         let before = &self.good["figures"];
-        if *before != figures {
+        if *before != figures || self.good["set"] != set {
             for (name, value) in figures.as_object().into_iter().flatten() {
                 if !before.is_null() && before[name] != *value {
                     tracing::info!(revision, "{name}: {} -> {value}", before[name]);
@@ -194,7 +198,8 @@ impl Following {
         let cfg = &self.worker.lane.cfg;
         let retry = cfg.waits.get().rules_retry.as_secs();
         let owner = *self.worker.shows.borrow();
-        json!({"host":cfg.host,"owner":owner,"in_force":self.good,"refused":self.refused,
+        let (_, used, waiting) = self.worker.slots.counts();
+        json!({"used":used,"waiting":waiting,"host":cfg.host,"owner":owner,"in_force":self.good,"refused":self.refused,
             "unknown":self.unknown,"retry":format!("{retry}s")})
     }
 
@@ -221,8 +226,8 @@ impl Following {
     async fn apply(&self, section: Value) -> Result<(Applied, (Value, Option<u64>))> {
         let lane = self.worker.lane.clone();
         // The pool's ledger is on disk.
-        // Site failures belong to the retry loop, never to the refused revision.
-        let processors = lane.processors()?;
+        let processors = lane.processors();
+        let slots = self.worker.slots.clone();
         Ok(tokio::task::spawn_blocking(move || {
             let pool = lane.pool();
             let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
@@ -232,14 +237,14 @@ impl Following {
                         pool.adjust(&cfg)?;
                     } else {
                         let rules = figures::Rules::unpooled(&cfg);
-                        rules.check_processors(processors)?;
                         *lane.serial_jobs.write().unwrap() = rules;
                     }
                     lane.artifact_limit.set(artifacts);
+                    slots.resize(cfg.slots.unwrap_or(cfg.concurrency.max(1)));
                     Ok(unknown)
                 },
             );
-            let now = match pool {
+            let (mut active, pool_bytes) = match pool {
                 Some(pool) => {
                     let (figures, bytes) = pool.figures();
                     (figures, Some(bytes))
@@ -247,21 +252,24 @@ impl Following {
                 None => {
                     let mib = figures::artifacts_mib(lane.artifact_limit.get());
                     let rules = lane.serial_jobs.read().unwrap();
-                    let mut active = json!({"step_artifacts_mib":mib, "step_jobs": rules.jobs});
+                    let mut active = json!({"step_artifacts_mib":mib, "step_jobs": rules.jobs, "slots":rules.slots});
                     if !rules.jobs_by_step.is_empty() {
                         active["jobs_by_step"] = json!(&*rules.jobs_by_step);
                     }
                     (active, None)
                 }
             };
-            (applied, now)
+            if let Some(n) = active["step_jobs"].as_u64() {
+                active["step_jobs"] = json!(n.min(processors as u64));
+            }
+            (applied, (active, pool_bytes))
         })
         .await?)
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_missing_site_count_is_retryable_and_does_not_refuse_the_rules() {
+async fn missing_or_smaller_site_counts_do_not_refuse_the_rules() {
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
         "toolchain":"example","resources":{"concurrency":0}});
@@ -271,7 +279,7 @@ async fn a_missing_site_count_is_retryable_and_does_not_refuse_the_rules() {
     let section = json!({"jobs_by_step":{"build-a":{"test":4}}});
     lane.site_processors = None;
     let mut following = Following::new(Worker::new(lane));
-    assert!(following.apply(section.clone()).await.is_err());
+    following.apply(section.clone()).await.unwrap().0.unwrap();
     assert!(following.refused.is_null());
 
     let mut connected = Lane::for_shell(following.worker.lane.cfg.clone())
@@ -282,10 +290,49 @@ async fn a_missing_site_count_is_retryable_and_does_not_refuse_the_rules() {
     let (accepted, (active, _)) = following.apply(section).await.unwrap();
     accepted.unwrap();
     assert_eq!(active["jobs_by_step"]["test"], 4);
-    let (refused, (kept, _)) = following
+    let (accepted, (active, _)) = following
         .apply(json!({"step_jobs":{"build-a":5}}))
         .await
         .unwrap();
-    assert!(refused.unwrap_err().contains("4 processors"));
-    assert_eq!(kept, active);
+    accepted.unwrap();
+    assert_eq!(active["step_jobs"], 4);
+    let (accepted, (active, _)) = following
+        .apply(json!({"jobs_by_step":{"build-a":{"test":5}}}))
+        .await
+        .unwrap();
+    accepted.unwrap();
+    assert_eq!(active["jobs_by_step"]["test"], 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_slots_wake_the_line_and_drain_excess_without_revoking_places() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
+        "toolchain":"example","resources":{"concurrency":0}});
+    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let following = Following::new(Worker::new(lane));
+    let slots = &following.worker.slots;
+    let first = slots.acquire().await.unwrap();
+    let second = slots.acquire();
+    tokio::pin!(second);
+    assert!(futures::poll!(&mut second).is_pending());
+    following
+        .apply(json!({"slots":{"build-a":2}}))
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    let second = second.await.unwrap();
+    following.apply(json!({})).await.unwrap().0.unwrap();
+    let third = slots.acquire();
+    tokio::pin!(third);
+    assert!(futures::poll!(&mut third).is_pending());
+    assert_eq!(slots.counts(), (1, 2, 1));
+    drop(first);
+    assert!(futures::poll!(&mut third).is_pending());
+    drop(second);
+    drop(third.await.unwrap());
+    assert_eq!(slots.counts(), (1, 0, 0));
 }

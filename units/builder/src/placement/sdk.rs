@@ -260,6 +260,7 @@ pub(crate) fn ranked<'a>(
                 b.state == "draining",
                 !b.ready(),
                 b.takeover_pending,
+                b.load_key(),
                 *sdk,
                 u64::from(b.busy) * (1 << 32) / u64::from(b.slots.max(1)),
                 !change.is_some_and(|slot| b.change_slots.contains(slot)),

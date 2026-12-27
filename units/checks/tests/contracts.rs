@@ -10,12 +10,13 @@ use serde_json::json;
 /// `contracts/checks` (embedded by `build.rs`) and `unit.toml`. A tester has no checkout.
 struct Data(tempfile::TempDir);
 
+const FILES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+
 impl Data {
     fn new() -> Self {
         let data = Self(tempfile::tempdir().unwrap());
-        let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
-        assert!(!files.is_empty(), "no contracts embedded");
-        for (name, bytes) in files {
+        assert!(!FILES.is_empty(), "no contracts embedded");
+        for (name, bytes) in FILES {
             let path = data.contracts().join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
@@ -45,24 +46,46 @@ fn the_commands_play_their_examples() {
     let data = Data::new();
     let report = contract::command(&data.roots(), &data.unit_toml(), &hgl_ai_checks::Checks);
     report.assert_clean();
-    for command in ["change", "contracts", "units", "literals", "layers"] {
-        let name = format!("cmd.checks.{command}.v1");
-        assert!(
-            report.played.iter().any(|p| p.contains(&name)),
-            "{name} played no example: {:?}",
-            report.played
-        );
+    assert!(
+        FILES
+            .iter()
+            .all(|(name, _)| !name.starts_with("common/alive.v1.examples/"))
+    );
+    let manifest: toml::Value = toml::from_str(include_str!("../unit.toml")).unwrap();
+    for name in manifest["provides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(toml::Value::as_str)
+    {
+        for kind in ["ok", "bad"] {
+            let prefix = format!("checks/{name}.examples/{kind}/");
+            let mut files = FILES
+                .iter()
+                .map(|(path, _)| *path)
+                .filter(|path| path.starts_with(&prefix))
+                .peekable();
+            assert!(files.peek().is_some(), "{name} has no {kind} examples");
+            for path in files {
+                let path = data.contracts().join(path);
+                assert!(
+                    report.played.contains(&path.display().to_string()),
+                    "{} was not played",
+                    path.display()
+                );
+            }
+        }
     }
 }
 
 /// An argument is any text: `--root` takes an absolute path, `.` or `../repo`.
 #[test]
 fn the_arguments_may_be_any_path() {
-    let data = Data::new();
-    let roots = data.roots();
-    let mut schemas = Schemas::new(&roots);
+    let mut schemas = Schemas::built();
     for command in ["change", "contracts", "units", "literals", "layers"] {
-        let file = roots[1].join(format!("cmd.checks.{command}.v1.schema.json"));
+        let file = PathBuf::from(format!(
+            "contracts/checks/cmd.checks.{command}.v1.schema.json"
+        ));
         for root in ["/srv/checkout", ".", "../repo", "~/work/repo", "a b"] {
             let run = json!({"args": [command, "--root", root], "exit": 0});
             let found = schemas.validate(&file, &run);
@@ -85,32 +108,6 @@ fn release_tests_run_every_test_target() {
     let expected = [
         ("unit", "tests/hgl_ai_checks", &[][..]),
         ("contracts", "tests/contracts", &["step:unit"]),
-        (
-            "git_change",
-            "tests/git_change",
-            &["tool:git", "step:contracts"],
-        ),
-        (
-            "git_contracts",
-            "tests/git_contracts",
-            &["tool:git", "step:contracts"],
-        ),
-        (
-            "git_units",
-            "tests/git_units",
-            &["tool:git", "step:contracts"],
-        ),
-        (
-            "git_literals",
-            "tests/git_literals",
-            &["tool:git", "step:contracts"],
-        ),
-        (
-            "git_layers",
-            "tests/git_layers",
-            &["tool:git", "step:contracts"],
-        ),
-        ("gate", "tests/gate", &["tool:git", "step:contracts"]),
     ];
     let steps = recipe["step"].as_array().unwrap();
     assert_eq!(steps.len(), expected.len(), "{steps:?}");
@@ -121,13 +118,14 @@ fn release_tests_run_every_test_target() {
         let found = step["needs"].as_array().cloned().unwrap_or_default();
         assert_eq!(found, needs, "{name}");
     }
-    // Each `[[test]]` of the manifest, and the library's own cases, are a step; and
+    // Each default `[[test]]` of the manifest, and the library's own cases, are a step; and
     // each source Cargo would find in `tests/` by itself is a `[[test]]` (`build.rs`).
     let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
     let mut paths: Vec<&str> = manifest["test"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|t| t.get("required-features").is_none())
         .map(|t| t["path"].as_str().unwrap())
         .collect();
     paths.sort();
@@ -140,6 +138,7 @@ fn release_tests_run_every_test_target() {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|t| t.get("required-features").is_none())
         .map(|t| format!("tests/{}", t["name"].as_str().unwrap()))
         .collect();
     targets.push(format!(

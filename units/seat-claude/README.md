@@ -57,8 +57,10 @@ Ask `where` for a binding's directory rather than building the path by hand. It 
 `<seat parts>.<number>` in lowercase, with a `~<mask>` hex suffix recording uppercase
 positions when the repository name contains uppercase letters so case-insensitive storage
 keeps mixed-case bindings distinct (#2769). `forget` records forgotten sessions at
-`<login>/sessions/.forgotten/<key>` under the same key. Prior session directories and
-forgotten marks created under mixed-case names without `~<mask>` are not migrated: they
+`<login>/sessions/.forgotten/<key>` under the same key. A link, a FIFO or a directory in
+place of that file is refused by a command that has to open it, and no session changes
+(hgl-ai#6108). `import` and `forget` change it under the login's lock.
+Prior session directories and forgotten marks created under mixed-case names without `~<mask>` are not migrated: they
 stay separate from the new `~<mask>` mixed-case paths, but on case-insensitive storage an
 unsuffixed legacy mixed-case entry (such as `worker.impl.Demo.12.2`) aliases the
 all-lowercase binding's path (`worker.impl.demo.12.2`), so a lowercase binding can reuse
@@ -233,12 +235,12 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
     has the login and none of these arguments. `RemoteTrigger` is back in it, and it can
     take `--cloud`; only the connectors stay off, by the environment (hgl-ai#3730).
 
-The stand-in refuses a run without the denied tools or `--agents`. `tests/seat.rs` runs the
+The stand-in refuses a run without the denied tools or `--agents`. `integration/seat.rs` runs the
 hooks. `tests/real/` starts the real `claude` of `PATH` with an API of its own in the
 model's place, so it needs no account and reaches no other host. It reads the CLI's debug
 log, which names each remote agent that the CLI wants (2.1.354). The builders have no CLI,
 so the nightly leaves these tests out. Run them by hand, at least for each new CLI version:
-`cargo test --locked --features integration --test seat -- --ignored real::`
+`cargo test --locked --features integration --test integration_seat -- --ignored real::`
 
 ## Frame for the next adaptors
 
@@ -256,9 +258,10 @@ For #2484, #2485 and #2486, copy these files and change the vendor hooks.
   secret names and unattended settings. Each CLI starts with the filtered
   `ctx.env` and the adaptor's overrides. Inherited credentials cannot override
   the chosen login.
-- `kit/tests/proc.rs` exercises process handling, here as the test target `proc`
-  (Cargo.toml). `tests/seat.rs` and
-  `tests/examples/mod.rs` exercise the built program and contracts.
+- `integration_proc` includes the items from `kit/tests/proc.rs` at the crate root.
+  Its Linux tests start the same binary with exact helper names.
+  `integration/seat.rs` and `tests/examples/mod.rs` exercise the built program
+  and contracts.
   Replace `src/claude/`, `fixtures/` and `tests/stand-in/claude` together for
   the new vendor.
 
@@ -278,10 +281,9 @@ tests need no real CLI or account; `tests/real/` needs the CLI and is run by han
 
 ## Release tests
 
-`tests.toml` runs three Cargo targets from an extracted pack: `tests/hgl_ai_seat_claude`,
-`tests/proc` and `tests/seat`, with `bin/seat-claude` beside `tests/`. The test programs
-embed the contracts (`build.rs`), `unit.toml`, the fixtures and the stand-in
-(`tests/support/mod.rs`), so they need no checkout, compiler or login.
+`tests.toml` runs `tests/hgl_ai_seat_claude` from the extracted pack.
+`sh ci/v3-gate.sh --integration seat-claude` selects `integration.toml` to build
+and run `integration_proc` and `integration_seat` separately.
 
 ## Moved from v2, with their tests
 

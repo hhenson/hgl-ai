@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use crate::{
-    attempt::{Answer, Attempt, Land, question},
+    attempt::{Answer, Attempt, By, Mark, Train, question},
     git::{CommitIdentity, GitEndpoint, GitWorkspace, MOST_LIST, Pushed, full_head},
     standing::gone,
 };
@@ -24,6 +24,16 @@ pub struct Remotes {
     pub mirror: GitEndpoint,
 }
 
+/// The step that brought a head. This is solely for recognising an earlier
+/// landing. It cannot be used to dispatch a member on its own.
+pub(crate) struct Made {
+    pub pr: u64,
+    pub base: String,
+    pub head: String,
+    pub by: By,
+    pub train: Vec<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Staged {
     pub pr: u64,
@@ -31,6 +41,14 @@ pub struct Staged {
     pub head: String,
     pub tree: String,
     pub merge: String,
+}
+
+/// Where the judge can verify a staged merge. Only singles use the mirror's
+/// per-PR ref. In a train the member's first parent can differ from live main.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage<'a> {
+    Single,
+    Member { base: &'a str, merge: &'a str },
 }
 
 /// The staged merge of pull request `number` on the second host (FORGE-15).
@@ -52,7 +70,7 @@ pub(crate) fn ahead_ref(base: &str) -> String {
 }
 
 /// The merge commit's author and committer.
-fn lander_identity() -> CommitIdentity {
+pub(crate) fn lander_identity() -> CommitIdentity {
     CommitIdentity {
         name: "hgl-ai lander".into(),
         email: "lander@hgl-ai.invalid".into(),
@@ -105,15 +123,26 @@ impl Remotes {
 
     /// The mark commit of an attempt, after the mark `previous`.
     pub async fn mark(&self, previous: &str, attempt: &Attempt) -> Result<String> {
+        self.mark_message(previous, &attempt.message()?).await
+    }
+
+    pub(crate) async fn mark_message(&self, previous: &str, message: &str) -> Result<String> {
         let parents: &[&str] = if previous.is_empty() {
             &[]
         } else {
             &[previous]
         };
-        self.empty_commit(&attempt.message()?, parents).await
+        self.empty_commit(message, parents).await
     }
 
-    async fn current_mark(&self) -> Result<Option<String>> {
+    pub(crate) async fn required_main(&self) -> Result<String> {
+        self.ws
+            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
+            .await?
+            .context("main is absent")
+    }
+
+    pub(crate) async fn current_mark(&self) -> Result<Option<String>> {
         self.ws
             .fetch_ref_history(&self.forge, MARK, "refs/hgl/mark")
             .await
@@ -123,7 +152,7 @@ impl Remotes {
     /// did not make it. v2's lander commits by the same address, so a mark on the forge has
     /// to state the attempt as well. The pull request that Forge names the merge for can be
     /// another one, whose head it brought.
-    pub(crate) async fn made(&self, merge: &str) -> Result<Vec<Land>> {
+    pub(crate) async fn made(&self, merge: &str) -> Result<Vec<Made>> {
         ensure!(full_head(merge), "invalid merge commit");
         let args = ["show", "-s", "--format=%ce", merge];
         let by = self.ws.run_checked(&args, None, None).await?;
@@ -140,12 +169,75 @@ impl Remotes {
         let of = format!("--grep={head}");
         let args = ["log", "-z", "--format=%B", "--fixed-strings", &of, &mark];
         let marks = self.ws.run_checked(&args, None, None).await?;
-        let lands = marks
-            .split('\0')
-            .filter_map(|text| Attempt::of_message(text).ok()?.land);
-        Ok(lands
-            .filter(|land| land.base == *base && land.head == *head)
-            .collect())
+        let mut lands = Vec::new();
+        for text in marks.split_terminator('\0') {
+            match Mark::read(text)? {
+                Mark::Single(attempt) => {
+                    if let Some(land) = attempt.land
+                        && land.base == *base
+                        && land.head == *head
+                    {
+                        lands.push(Made {
+                            pr: land.pr,
+                            base: land.base,
+                            head: land.head,
+                            by: land.by,
+                            train: Vec::new(),
+                        });
+                    }
+                }
+                Mark::Train(train) => {
+                    if let Some((_, member)) = train.steps().find(|(_, m)| m.merge == merge) {
+                        let main = self.required_main().await?;
+                        self.verify_train(&train, &main).await?;
+                        lands.push(Made {
+                            pr: member.pr,
+                            base: base.clone(),
+                            head: head.clone(),
+                            by: By::Rules,
+                            train: train.land.members.iter().map(|m| m.pr).collect(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(lands)
+    }
+
+    /// A mark that reached the primary states an atomic landing. A missing
+    /// tip or a partial chain cannot be recovered as a successful prefix.
+    pub(crate) async fn verify_train(&self, train: &Train, main: &str) -> Result<()> {
+        ensure!(
+            self.ws.is_ancestor(&train.land.tip, main).await?,
+            "train tip missing from primary"
+        );
+        for (parent, member) in train.steps() {
+            let merge = &member.merge;
+            let tree = self
+                .ws
+                .batch_tree(parent, &member.head)
+                .await?
+                .context("train member conflicts")?;
+            let args = [
+                "--no-replace-objects",
+                "show",
+                "-s",
+                "--no-notes",
+                "--format=%H%x00%P%x00%T%x00%s",
+                merge,
+                "--",
+            ];
+            let actual = self.ws.run_checked(&args, None, None).await?;
+            let expected = format!(
+                "{merge}\0{parent} {}\0{tree}\0Batch: merge #{} at {}\n",
+                member.head, member.pr, member.head
+            );
+            ensure!(actual == expected, "train merge of #{} changed", member.pr);
+            if merge == &train.land.tip {
+                ensure!(tree == train.land.tree, "wrong train tree");
+            }
+        }
+        Ok(())
     }
 
     /// The newest of these `main`s that `head` holds and `main` lacks: the
@@ -181,7 +273,7 @@ impl Remotes {
         self.advance_from(&receiver, &previous, allowed).await
     }
 
-    async fn advance_from(
+    pub(crate) async fn advance_from(
         &self,
         receiver: &str,
         previous: &str,
@@ -477,6 +569,53 @@ impl Remotes {
         Ok((new_mark, self.on_primary(staged).await?))
     }
 
+    /// Fence any late train push first, including after a lost reply to a
+    /// previous fence. Only the direct successor could have used this mark.
+    pub(crate) async fn fence_train(&self, previous: &str, train: &Train) -> Result<bool> {
+        self.require(&train.receiver).await?;
+        let current = self.bound(previous).await?;
+        let fence = self
+            .advance_from(&train.receiver, &current, &|| Ok(()))
+            .await?;
+        self.accepted_train(previous, &fence, train).await
+    }
+
+    /// Read the direct successor without advancing the mark again when
+    /// replaying a confirmed landing.
+    pub(crate) async fn accepted_train(
+        &self,
+        previous: &str,
+        fence: &str,
+        train: &Train,
+    ) -> Result<bool> {
+        let range = format!("{previous}..{fence}");
+        let args = ["log", "--first-parent", "--reverse", "--format=%H", &range];
+        let commits = self.ws.run_checked(&args, None, None).await?;
+        let next = commits.lines().next().context("missing train fence")?;
+        ensure!(
+            full_head(next) && self.ws.parents_of(next).await? == [previous],
+            "invalid train mark chain"
+        );
+        let message = self
+            .ws
+            .run_checked(
+                &["show", "-s", "--no-notes", "--format=%B", next],
+                None,
+                None,
+            )
+            .await?;
+        match Mark::read(&message)? {
+            Mark::Train(found) if found.nonce == train.nonce => {
+                ensure!(
+                    found == *train,
+                    "accepted train differs from saved decision"
+                );
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(crate) async fn matches_merge(
         &self,
         merge: &str,
@@ -499,11 +638,7 @@ impl Remotes {
     }
 
     pub(crate) async fn on_primary(&self, staged: &Staged) -> Result<bool> {
-        let main = self
-            .ws
-            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
-            .await?
-            .context("main is absent")?;
+        let main = self.required_main().await?;
         ensure!(full_head(&staged.merge), "invalid staged merge");
         if !self.ws.is_ancestor(&staged.merge, &main).await? {
             return Ok(false);
@@ -520,11 +655,7 @@ impl Remotes {
         if self.identity().await? != primary {
             return Ok(());
         }
-        let main = self
-            .ws
-            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
-            .await?
-            .context("main is absent")?;
+        let main = self.required_main().await?;
         if !self.ws.is_ancestor(merge, &main).await? {
             return Ok(());
         }

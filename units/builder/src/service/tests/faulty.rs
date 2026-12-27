@@ -6,37 +6,54 @@ use hgl_ai_kit::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum Fault {
+pub(in crate::service) enum Fault {
     No,
     /// The hub does not get the call.
     Away,
     /// The hub does it, and the caller is not told.
     Lost,
+    /// The hub rejects the call.
+    Invalid,
 }
 
 type Pick = dyn Fn(&str, &str, &Value) -> Fault + Send + Sync;
 
-pub(super) struct Faulty {
+pub(in crate::service) struct Faulty {
     hub: Bus,
     pick: Box<Pick>,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl Faulty {
-    /// `pick` gets each call of `get`, `keys`, `create`, `put`, `publish` or `note` (to a
-    /// seat by its parts), with the name of the document, the prefix of the names or the
-    /// subject, and the value that a document is to have.
-    pub(super) fn picked(
+    /// `pick` gets the operation, its document, subject or request ID, and the value
+    /// being written when available.
+    pub(in crate::service) fn picked(
         hub: &Bus,
         pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
     ) -> Bus {
         Arc::new(Self {
             hub: hub.clone(),
             pick: Box::new(pick),
+            clock: None,
+        })
+    }
+
+    pub(in crate::service) fn with_clock(hub: &Bus, clock: Arc<dyn Clock>) -> Bus {
+        Arc::new(Self {
+            hub: hub.clone(),
+            pick: Box::new(|_, _, _| Fault::No),
+            clock: Some(clock),
         })
     }
 
     /// The first `times` calls `call` of `name` have `fault`.
-    pub(super) fn at(hub: &Bus, call: &str, name: &str, fault: Fault, times: usize) -> Bus {
+    pub(in crate::service) fn at(
+        hub: &Bus,
+        call: &str,
+        name: &str,
+        fault: Fault,
+        times: usize,
+    ) -> Bus {
         let at = (call.to_owned(), name.to_owned());
         let left = Mutex::new(times);
         Self::picked(hub, move |call, name, _| {
@@ -63,6 +80,9 @@ impl Faulty {
         if matches!(fault, Fault::Lost) {
             done.await?;
         }
+        if matches!(fault, Fault::Invalid) {
+            return Err(HubError::Invalid(format!("{call} {name}")));
+        }
         Err(HubError::Unreachable {
             url: "faulty".into(),
             reason: format!("{call} {name}"),
@@ -79,7 +99,7 @@ impl Hub for Faulty {
         self.hub.host()
     }
     fn clock(&self) -> Arc<dyn Clock> {
-        self.hub.clock()
+        self.clock.clone().unwrap_or_else(|| self.hub.clock())
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         let kind = event.kind.clone();
@@ -109,7 +129,20 @@ impl Hub for Faulty {
         self.hub.pass(request, host).await
     }
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.hub.answer(request, body).await
+        let done = self.hub.answer(request, body.clone());
+        self.call("answer", &request.env.id, &body, done).await
+    }
+    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
+        let done = self.hub.answer_if_empty(request, body.clone());
+        self.call("answer", &request.env.id, &body, done).await
+    }
+    async fn replace_reply(
+        &self,
+        target: &hgl_ai_kit::hub::ReplyTarget,
+        body: Value,
+    ) -> Result<()> {
+        let done = self.hub.replace_reply(target, body.clone());
+        self.call("answer", target.id(), &body, done).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await

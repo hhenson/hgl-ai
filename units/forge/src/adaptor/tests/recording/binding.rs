@@ -470,7 +470,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             }
             "pulls/40/reviews?page=0" => json!([]),
             // As Forgejo: of any state, and one of several.
-            _ if path == format!("pulls/main/{}", task.branch) => {
+            _ if path.starts_with("pulls/main/") => {
+                let branch = &path["pulls/main/".len()..];
                 if f.fail_after_post && f.posts > 0 {
                     return Ok(Reply::new(503, ""));
                 }
@@ -478,7 +479,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 let found = f.pulls.iter().find(|p| {
                     p["base"]["ref"] == "main"
                         && p["base"]["repo"]["full_name"] == full
-                        && p["head"]["ref"] == task.branch
+                        && p["head"]["ref"] == branch
                         && p["head"]["repo"]["full_name"] == full
                 });
                 match found {
@@ -621,7 +622,7 @@ pub(super) fn following(repos: &[&str]) -> ready::Rows {
     rows(repos).following(followed::Followed::of(repos))
 }
 
-fn table(rows: Vec<Value>) -> ready::Rows {
+pub(super) fn table(rows: Vec<Value>) -> ready::Rows {
     let rows = rows.into_iter().map(serde_json::from_value);
     let rows = rows.collect::<std::result::Result<Vec<_>, _>>();
     // The landing settings are named, as an installed adaptor has them.
@@ -1009,6 +1010,27 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
         assert!(bus.stored().is_empty());
         assert_eq!(state.lock().unwrap().posts, 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ours_requires_a_served_row_and_configured_repository() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let mut ingress = start(&bus, &state);
+    Arc::get_mut(&mut ingress).unwrap().rows = table(vec![
+        json!({"repo":"demo","writer_id":9}),
+        json!({"repo":"missing","writer_id":11}),
+    ]);
+    let (repo, writer) = ready::ours(&ingress, "demo").unwrap();
+    assert_eq!(repo.repo, "demo");
+    assert_eq!(writer, 9);
+    // A configured row without a matching repository is not ours.
+    assert!(ready::ours(&ingress, "missing").is_none());
+    // A configured repository without a row is not ours.
+    assert!(ready::ours(&unlisted(&bus, &state), "demo").is_none());
+    // A followed-only repository is not ours, even with a row and a repository.
+    Arc::get_mut(&mut ingress).unwrap().rows = following(&["demo"]);
+    assert!(ready::ours(&ingress, "demo").is_none());
 }
 
 mod claim;

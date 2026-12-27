@@ -83,9 +83,10 @@ of `units/README.md` keeps a unit and the contracts out of one change.
 
 A task's wait on a question ends at its answer, or when the operator closes
 the question with `hgl-ai thread override close` (hgl-ai#3853). A later block
-on a closed question starts no wait. The close sends the asking seat no note,
-since the owner said nothing: whoever closes it gives the seat its next work.
-Whether to add an operator's note is an open decision of hgl-ai#3853.
+on a closed question starts no wait. Closing an unanswered native
+worker question sends the asking seat one `note.answer` with `closed=true`.
+The bridge starts a turn. There is no `evt.owner.answer`. Closing an answered
+question or a conversation sends no such note (hgl-ai#5240, hgl-ai#5359).
 
 When a build, a test run or a landing's gate was not run, the task's
 `state.detail` says so and why (hgl-ai#4032). The text is the reason of the
@@ -128,7 +129,17 @@ gives its `failure` (hgl-ai#4447).
 
 A `park` that states its cause in `for` gives that word to `state.for` and to
 `change.for` in the timeline. Without it the task waits for the owner. The
-same events end the wait whatever its cause (hgl-ai#3880).
+same events end the wait whatever its cause (hgl-ai#3880). An automatic
+`queue-assign` park also ends when the labels remove the issue from the
+queue. On re-entry a park must come from the current stay in the queue.
+A `queue-bind-refused` decision ends the earlier admission wait even though
+the bridge accepted no worker. State uses the offer’s trigger to ignore a
+late refusal after a new pause. Other waits keep their original place.
+An owner question survives withdrawal. Only a newer offer can replace the
+coordinator’s question park. During a dispatch pause
+the task waits for `hold` with `state.paused` true. The timeline row marking
+that change carries `paused` too. Both forms of `status` say `paused`, distinct
+from an ordinary `hold`, a full pool (`room`) and an `owner` wait (#5874).
 
 `evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
 the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
@@ -240,7 +251,10 @@ the original inbox and the admission identifies that exact ask.
 
 A close that the bridge runs again starts with no notes. State takes that
 start only from a worker or topic whose last admission was its task's
-closure, and admits nothing again. Any other start with no notes is refused.
+closure, and admits nothing again. The turn of a `ready` override starts with
+no notes too: State takes it from an implementor that runs no model and writes
+nothing, with the request in `override`, and it admits nothing. Any other start
+with no notes is refused.
 Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
 README and the comment on `state_reads` in its `tests/contracts/workers.rs`
 still say that State sets this start aside. Correct both, then remove this note.

@@ -72,7 +72,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 16] = [
+const SOURCES: [Source; 18] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -196,6 +196,16 @@ const SOURCES: [Source; 16] = [
             "forecast",
             "replaced_by",
         ],
+    ),
+    all(
+        "doc.builder.resources.",
+        "doc.builder.resources.v1",
+        &["host", "used", "waiting", "in_force.figures"],
+    ),
+    all(
+        "doc.tester.resources.",
+        "doc.tester.resources.v1",
+        &["host", "used", "waiting", "in_force.figures"],
     ),
     all("doc.bridge.load.", "doc.bridge.load.v1", &[]),
     // One document: whether each account gets work now, and if not why.

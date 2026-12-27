@@ -82,20 +82,10 @@ impl Contracts {
     /// Every `<id>.schema.json` under `roots`. An id is in one place only.
     pub fn open(roots: &[PathBuf]) -> Result<Self, String> {
         let mut found = Vec::new();
-        let mut dirs = roots.to_vec();
-        while let Some(dir) = dirs.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            for entry in entries {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if let Some(id) = name.strip_suffix(".schema.json") {
-                    found.push((id.to_owned(), path));
-                }
+        for path in files_under(roots)? {
+            let name = path.file_name().and_then(|n| n.to_str());
+            if let Some(id) = name.and_then(|n| n.strip_suffix(".schema.json")) {
+                found.push((id.to_owned(), path));
             }
         }
         Self::of(found, roots, Schemas::new(roots))
@@ -141,19 +131,8 @@ impl Contracts {
     ///
     /// [`Layout::built`]: crate::testing::layout::Layout::built
     pub fn hub_tomls(&self) -> Result<Vec<PathBuf>, String> {
-        let mut found = Vec::new();
-        let mut dirs = self.roots.clone();
-        while let Some(dir) = dirs.pop() {
-            let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            for entry in entries {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.file_name().is_some_and(|n| n == "hub.toml") {
-                    found.push(path);
-                }
-            }
-        }
+        let mut found = files_under(&self.roots)?;
+        found.retain(|path| path.file_name().is_some_and(|n| n == "hub.toml"));
         found.sort();
         Ok(found)
     }
@@ -268,6 +247,27 @@ impl Contracts {
     pub fn doc_contract(&self, name: &str) -> Option<String> {
         longest_stem(self.ids(), name)
     }
+}
+
+/// Every file under `roots`. A link counts as what it leads to.
+fn files_under(roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    let mut dirs = roots.to_vec();
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            // The directory says what an entry is. Only a link needs a look of its own.
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
+                dirs.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The kind that a contract's messages carry.
@@ -503,6 +503,8 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
         reads.extend(match stem {
             "up" => Some("evt.*.up".to_owned()),
             _ if id == ALIVE => Some("doc.*.alive.>".to_owned()),
+            // Per-tick work records belong to the unit that ran the job.
+            _ if id == "work-pass.v1" => Some("doc.*.pass.>".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
             // The envelope alone: notes, whose bodies it leaves to another.
             _ if id == ENVELOPE => Some("note.>".to_owned()),
@@ -1478,6 +1480,42 @@ mod tests {
         bad_id["env"]["id"] = json!("not an id");
         let given = player.give_example("override.marker.v1", &bad_id, false);
         assert_eq!(given.unwrap().id.as_deref(), Some("not an id"));
+    }
+
+    #[tokio::test]
+    async fn work_pass_reads_are_scoped_to_pass_documents_and_version_one() {
+        let player = Player::new(&crate::testing::data::sample_contracts()).unwrap();
+        let unit = UnitToml {
+            name: "reader".into(),
+            consumes: vec!["work-pass.v1".into()],
+            ..UnitToml::default()
+        };
+        assert_eq!(reads_of(&unit), ["doc.*.pass.>"]);
+        player.limit_reads(&unit);
+        let reader = player.connect("reader");
+        for producer in ["reports", "integration"] {
+            let key = format!("doc.{producer}.pass.daily.my_2erepo.tick-1");
+            let value = json!({"repo":"my.repo","tick":"tick-1","started_at":"20261226T060000Z"});
+            player
+                .connect(producer)
+                .doc_create(&key, value.clone())
+                .await
+                .unwrap();
+            assert_eq!(reader.doc_get(&key).await.unwrap().unwrap().value, value);
+            assert!(
+                reader
+                    .doc_get(&format!("doc.{producer}.private.tick-1"))
+                    .await
+                    .is_err()
+            );
+        }
+        for id in ["work-pass.v2", "other-pass.v1"] {
+            let other = UnitToml {
+                consumes: vec![id.into()],
+                ..UnitToml::default()
+            };
+            assert!(reads_of(&other).is_empty());
+        }
     }
 
     /// What a `unit.toml` consumes is what its unit may read: events by subject, documents

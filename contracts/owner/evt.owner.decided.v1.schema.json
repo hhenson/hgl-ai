@@ -8,11 +8,11 @@
     "thread": { "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" },
     "what": { "type": "string", "enum": ["decided", "corrected", "struck"] },
     "line": { "description": "The decision in one line: as it holds now; for `struck`, as it was.", "type": "string", "minLength": 1, "maxLength": 300, "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$" },
-    "by": { "description": "Who wrote the line: `owner`, `operator` or a seat, as it is written. The line is not the owner's own words unless it is `owner`.", "type": "string", "minLength": 1 },
+    "by": { "description": "Who wrote the line: `owner`, `operator` or a seat, as it is written. The line is not the owner's own words unless it is `owner`. It must contain a non-whitespace character (reader check).", "type": "string", "minLength": 1 },
     "issue": { "description": "The issue it is about, `repo#n`. Absent: the thread states none, and the reader does not choose one from the thread.", "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}#[1-9][0-9]{0,18}$" },
     "was_issue": { "description": "Only for `corrected`, where the correction changes the issue: the issue it was about.", "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}#[1-9][0-9]{0,18}$" },
     "message": {
-      "description": "The owner's own message that it rests on, whole, to be quoted apart from the line.",
+      "description": "The owner's own message that it rests on, whole, to be quoted apart from the line. `text` and any `handle` must each contain a non-whitespace character (reader check).",
       "type": "object",
       "required": ["id", "text", "at"],
       "properties": {

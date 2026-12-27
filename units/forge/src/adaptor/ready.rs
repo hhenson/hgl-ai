@@ -96,6 +96,9 @@ struct Intent {
     // A 201 supplies a constraint, not yet a verified binding.
     #[serde(default)]
     created: Option<u64>,
+    /// Proved by the marker during reopening, before a binding is published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovered: Option<u64>,
     pr: Option<u64>,
     // Only a matching 201 corroborates the ref checked before POST.
     // Older claims saved just the preflight tip under create_head.
@@ -161,7 +164,7 @@ struct Passing {
     begun: BTreeMap<String, Begun>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Past {
     pr: u64,
     /// As the claim's: it can have closed before anything else on the hub had it.
@@ -360,6 +363,8 @@ struct Ready<'a> {
     settle_s: u32,
     /// The pull requests of the task's ended lives. A closed one of them is not looked at.
     past: Vec<u64>,
+    /// Keep the ended claim through the last check before replacing it.
+    previous: Option<Box<life::Recovery<'a>>>,
 }
 
 struct Tracking<'a> {
@@ -583,6 +588,13 @@ impl Work {
 
 fn forge_of<'a>(ingress: &'a Ingress, repo: &str) -> Option<&'a ForgejoForge> {
     ingress.repos.values().find(|r| r.repo == repo)
+}
+
+/// Without a row here the repository is another's to write, as for a Ready.
+pub(super) fn ours<'a>(ingress: &'a Ingress, repo: &str) -> Option<(&'a ForgejoForge, u64)> {
+    let row = ingress.rows.of(repo)?;
+    let forge = forge_of(ingress, repo)?;
+    Some((forge, row.writer_id))
 }
 
 fn assignment_id(ingress: &Ingress, work: &Work, writer_id: u64) -> String {
@@ -986,6 +998,7 @@ async fn publish(
         quoted: ingress.refusals.quoted(),
         settle_s: ingress.writes.settle_s(),
         past: Vec::new(),
+        previous: None,
     };
     let full = repo.full(name);
     let mut saved = match read_doc(hub, &key, attempt).await? {
@@ -1269,6 +1282,7 @@ async fn publish(
         .map_err(|e| publication_error(e, &work.branch))?;
 
     let existing = ready.branch_pr(tracking).await?;
+    ready.previous = None;
     let (number, mut revision) = match revision {
         // No answer of the forge can prove non-creation. Only time does.
         Some(r) if !intent.unsent && !again => (
@@ -1493,6 +1507,7 @@ async fn publish(
     let passes = passing.is_some();
     if intent.pr.is_none() || (passes && intent.passing != passing) {
         intent.pr = Some(number);
+        intent.recovered = None;
         intent.tips.clear();
         intent.told = None;
         intent.starts.clear();

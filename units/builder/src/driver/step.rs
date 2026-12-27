@@ -17,6 +17,7 @@ pub(super) struct StepContext<'a> {
     pub started: std::time::Instant,
     pub selected_sdk: Option<(String, String)>,
     pub builder_job: bool,
+    pub checks_proof_base: Option<&'a str>,
     pub exec: &'a dyn Executor,
     pub ws: &'a Workspace,
     /// Captured before the first step, even if a command later moves HEAD.
@@ -146,6 +147,13 @@ impl StepContext<'_> {
             let sha = super::comparison_base(self.ws, self.opts, self.builder_job);
             paths.push(("HGL_AI_BASE_SHA".into(), sha.unwrap_or("none").into()));
         }
+        // Overlay even the empty value so packing and other steps cannot inherit a proof base.
+        let proof_base = if step.name == "compile" {
+            self.checks_proof_base.unwrap_or_default()
+        } else {
+            ""
+        };
+        paths.push(("HGL_AI_CHECKS_PROOF_BASE".into(), proof_base.into()));
         if exec.platform() == crate::build::Platform::Windows {
             paths.extend([
                 ("TEMP".into(), scratch.clone()),

@@ -8,7 +8,6 @@
 //! the seat leases' refresh) and a daily report of stale trees and disk use.
 
 mod activity;
-mod assign_drops;
 pub mod bus;
 pub mod children;
 mod cleanup;
@@ -53,7 +52,6 @@ pub use seat_lease::take_seat_lease;
 use seats::usage;
 pub use seats::{adapter, proc};
 
-use crate::assign_drops::AssignDrops;
 use crate::cleanup::Cleanup;
 use crate::ended::EndedTasks;
 use crate::lock::FileLock;
@@ -161,6 +159,8 @@ pub struct Options {
     pub scripted_cli_root: Option<PathBuf>,
     #[cfg(feature = "test-util")]
     pub captured_command: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "test-util")]
+    pub local_removal_save_failed: Arc<tokio::sync::Notify>,
     pub config_path: Option<PathBuf>,
     pub bins: BTreeMap<Runtime, PathBuf>,
     /// How turns are capped; `None` detects it (`hgl_ai_cap::Method::detect`).
@@ -203,6 +203,8 @@ impl Options {
             scripted_cli_root: None,
             #[cfg(feature = "test-util")]
             captured_command: Arc::default(),
+            #[cfg(feature = "test-util")]
+            local_removal_save_failed: Arc::default(),
             config_path: Config::default_path().ok(),
             bins: Runtime::ALL
                 .iter()
@@ -231,7 +233,7 @@ pub struct Bridge<B: BusApi> {
     /// Seats this bridge serves now (it holds their seat lock and lease).
     served: Mutex<BTreeMap<Seat, Arc<SeatRt>>>,
     /// The seat leases held (PROTO-6), refreshed with the heartbeat.
-    leases: tokio::sync::Mutex<BTreeMap<Seat, HeldLease<B::Lease>>>,
+    leases: Mutex<BTreeMap<Seat, HeldLease<B::Lease>>>,
     /// This host's id in lease holder strings ([`holder`]).
     host_id: String,
     /// Distinguishes overlapping bridges of the same host in `HGL_HOSTS`.
@@ -241,7 +243,7 @@ pub struct Bridge<B: BusApi> {
     power_lost: watch::Sender<bool>,
     power_awake: watch::Sender<bool>,
     /// How the seat leases are kept, from the hub's `max_age` ([`LeaseTiming`]).
-    lease_timing: Mutex<LeaseTiming>,
+    lease_timing: Mutex<Option<LeaseTiming>>,
     /// A lock per tree key ([`Bridge::registry_lock`]), held by the report from its check
     /// that a listed tree is still there through its write, and by a removal across its
     /// deregistering, so the report never registers a tree removed after its listing
@@ -257,8 +259,13 @@ pub use hgl_ai_bus::LeaseTiming;
 /// per bridge, so two bridges of one process (tests) never share an id and reap each other.
 static TURNS: AtomicU64 = AtomicU64::new(0);
 
+/// Serialize writes to one acquisition. Removal takes the lease for release
+/// even when a refresh round still has a snapshot of this slot.
+type LeaseSlot<L> = Arc<tokio::sync::Mutex<Option<L>>>;
+
 struct HeldLease<L> {
-    lease: L,
+    lease: LeaseSlot<L>,
+    claim: hgl_ai_bus::power::Claim,
     seat: Arc<SeatRt>,
     /// The last write of the lease that the hub confirmed.
     ok_at: Instant,
@@ -282,9 +289,10 @@ pub struct SeatRt {
     lost: watch::Sender<bool>,
     lost_why: Mutex<String>,
     ended: Mutex<EndedTasks>,
-    assign_drops: Mutex<AssignDrops>,
     /// Tree removals that failed, tried again until they work.
     cleanup: Mutex<Cleanup>,
+    /// A live audit can fill the journal after the startup scan completed.
+    retry_audit_scan: AtomicBool,
     /// No turn starts before this: a quota refusal with no binding left (PROTO-17).
     quota_until: Mutex<Option<Instant>>,
     /// When the seat last moved to a fallback binding; it returns to the primary after the
@@ -364,6 +372,7 @@ impl SeatRt {
         SeatRt {
             lost_why: Mutex::default(),
             cleanup: Mutex::default(),
+            retry_audit_scan: AtomicBool::new(false),
             cfg,
             usage,
             binding: Mutex::new(0),
@@ -373,7 +382,6 @@ impl SeatRt {
             blocked_told: Mutex::default(),
             lost: watch::Sender::new(false),
             ended: Mutex::default(),
-            assign_drops: Mutex::default(),
             quota_until: Mutex::new(None),
             failed_over_at: Mutex::new(None),
             turn: Mutex::new(None),
@@ -386,16 +394,15 @@ impl SeatRt {
         let bridge = data.join("bridge");
         let file = format!("{}.json", self.name());
         *lock(&self.ended) = EndedTasks::load(bridge.join("ended").join(&file));
-        *lock(&self.assign_drops) = AssignDrops::load(bridge.join("assign-drops").join(&file));
-        self.load_cleanup(data);
         *lock(&self.activity) =
             activity::Activity::load(bridge.join("activity").join(&file), chrono::Utc::now());
     }
-    fn load_cleanup(&self, data: &std::path::Path) {
+    fn load_cleanup(&self, data: &std::path::Path) -> std::io::Result<()> {
         let path = data
             .join("bridge/cleanup")
             .join(format!("{}.json", self.name()));
-        *lock(&self.cleanup) = Cleanup::load(path);
+        *lock(&self.cleanup) = Cleanup::load(path)?;
+        Ok(())
     }
     pub fn name(&self) -> &Seat {
         &self.cfg.name
@@ -558,10 +565,6 @@ impl<B: BusApi> Bridge<B> {
                 format!("{:016x}", std::process::id())
             }
         };
-        let lease_timing = Mutex::new(LeaseTiming::of(
-            hgl_ai_bus::LOCKS_MAX_AGE,
-            opts.heartbeat_every,
-        ));
         let instance = format!("{host_id}.{}", holder::random_id());
         Arc::new(Bridge {
             host_id,
@@ -569,7 +572,7 @@ impl<B: BusApi> Bridge<B> {
             heartbeat: tokio::sync::Mutex::default(),
             power_lost: watch::channel(false).0,
             power_awake: watch::channel(!cfg.power.can_sleep).0,
-            lease_timing,
+            lease_timing: Mutex::default(),
             cfg,
             bus,
             roles,
@@ -577,7 +580,7 @@ impl<B: BusApi> Bridge<B> {
             opts,
             gate: Mutex::new(Gate::Open),
             served: Mutex::default(),
-            leases: tokio::sync::Mutex::default(),
+            leases: Mutex::default(),
             registry: Mutex::default(),
             beat_now: Arc::default(),
         })
@@ -714,16 +717,12 @@ impl<B: BusApi> Bridge<B> {
         }
         let data = self.cfg.data_dir()?;
         self.retire_dead_heartbeats().await;
-        match self.bus.lease_max_age().await {
-            Ok(max_age) => {
-                let t = LeaseTiming::of(max_age, self.opts.heartbeat_every);
-                tracing::info!(?max_age, refresh = ?t.every, deadline = ?t.deadline, "seat leases");
-                *lock(&self.lease_timing) = t;
-            }
-            Err(e) => tracing::warn!(
-                "reading the leases' max_age: {e}; assuming {:?}",
-                hgl_ai_bus::LOCKS_MAX_AGE
-            ),
+        // No seat may run on an assumed lifetime, even on the first attempt.
+        let mut startup = control.clone();
+        tokio::select! {
+            biased;
+            _ = startup.wait_for(|s| *s != RunState::Serving) => return Ok(()),
+            t = self.read_lease_timing() => *lock(&self.lease_timing) = Some(t),
         }
         let (stop, stopped) = watch::channel(false);
         let mut services = tokio::task::JoinSet::new();
@@ -880,9 +879,10 @@ impl<B: BusApi> Bridge<B> {
             lock(&self.served).remove(seat.name());
             self.beat(&control.bridge).await;
             // Released once the host record no longer lists the seat.
-            let lease = self.leases.lock().await.remove(seat.name());
+            let lease = lock(&self.leases).remove(seat.name());
             if let Some(l) = lease {
-                match l.lease.release().await {
+                let lease = l.lease.lock().await.take().expect("held lease");
+                match lease.release().await {
                     Ok(true) => {}
                     Ok(false) => {
                         tracing::warn!(seat = %seat.name(), "the seat lease was no longer ours at release")
@@ -980,7 +980,8 @@ impl<B: BusApi> Bridge<B> {
         // handed over its notes (hgl-ai#872): a reassignment still in the stream proves
         // the tree is the task's again, and it must not be removed first.
         let mut cleanup_at = Instant::now();
-        let mut retry_audit_scan = !self.recover_audits(seat).await;
+        seat.retry_audit_scan
+            .store(!self.recover_audits(seat).await, Ordering::Relaxed);
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
         loop {
@@ -1014,7 +1015,10 @@ impl<B: BusApi> Bridge<B> {
             }
             // Service a due extension even when the inbox is always ready.
             if !forced && tick.tick().now_or_never().is_some() {
-                self.keep_alive(&st).await;
+                self.keep_alive(&st, &mut lost).await;
+                if *lost.borrow() {
+                    continue;
+                }
             }
             if !stopping && st.running.is_none() {
                 // Leave room for one receive in select! before checking control again.
@@ -1076,7 +1080,8 @@ impl<B: BusApi> Bridge<B> {
             } else {
                 None
             };
-            let owed = retry_audit_scan || !lock(&seat.cleanup).is_empty();
+            let owed =
+                seat.retry_audit_scan.load(Ordering::Relaxed) || !lock(&seat.cleanup).is_empty();
             tokio::select! {
                 _ = control.changed(), if control_open => {}
                 _ = down(&mut lost), if !forced => {}
@@ -1111,7 +1116,7 @@ impl<B: BusApi> Bridge<B> {
                     let r = st.running.take().expect("a running turn");
                     self.finish(seat, r, out, &mut st, None, &control).await;
                 }
-                _ = tick.tick(), if !forced => self.keep_alive(&st).await,
+                _ = tick.tick(), if !forced => self.keep_alive(&st, &mut lost).await,
                 _ = tokio::time::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
                     let now = Instant::now();
                     st.busy.retain(|_, until| *until > now);
@@ -1145,8 +1150,8 @@ impl<B: BusApi> Bridge<B> {
                         cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;
                     }
-                    if retry_audit_scan {
-                        retry_audit_scan = !self.recover_audits(seat).await;
+                    if seat.retry_audit_scan.load(Ordering::Relaxed) {
+                        seat.retry_audit_scan.store(!self.recover_audits(seat).await, Ordering::Relaxed);
                     }
                     self.retry_cleanup(seat, &mut st).await;
                     cleanup_at = Instant::now() + self.opts.cleanup_retry;

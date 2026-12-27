@@ -19,10 +19,49 @@ pub mod ssh;
 pub(crate) mod toolchain;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::build::Platform;
+
+pub(crate) const RETIRED_BUILD_PREFIX: &str = "stale-build-";
+
+/// Identity of the replaceable roots a recorded executor gives to its recipe steps.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BuildRoots {
+    pub(crate) root: String,
+    pub(crate) generation: u64,
+}
+
+impl BuildRoots {
+    const RECORD: &str = "tmp/build-generation";
+
+    pub(crate) fn read(dir: &Path) -> std::io::Result<Option<Self>> {
+        let record = dir.join(Self::RECORD);
+        match record.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        Ok(serde_json::from_slice(&std::fs::read(record)?).ok())
+    }
+
+    pub(crate) fn forget(dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(dir.join(Self::RECORD)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(crate) fn record(&self, dir: &Path) -> std::io::Result<()> {
+        let mut stamp = tempfile::NamedTempFile::new_in(dir.join("tmp"))?;
+        serde_json::to_writer(&mut stamp, self).map_err(std::io::Error::other)?;
+        stamp.persist(dir.join(Self::RECORD)).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
 
 /// Native builder paths. Only the step executes the staged program.
 pub struct CxxTools {
@@ -32,11 +71,32 @@ pub struct CxxTools {
 
 /// A request to stop: hooks run once, at [`Cancel::cancel`] or at once when added after it.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
+pub struct Cancel(Arc<CancelGate>, Option<Arc<CancelGate>>);
+
+#[derive(Default)]
+struct CancelGate {
+    requested: AtomicBool,
+    state: Mutex<CancelState>,
+}
+
+/// Inherited by blocking lane work, including Git queries and helpers that have no
+/// driver step. A stuck cap gets a second signal after its cleanup grace.
+#[derive(Clone, Default)]
+pub(crate) struct BuildStop {
+    pub stop: Cancel,
+    pub kill: Cancel,
+}
+
+tokio::task_local! {
+    pub(crate) static BUILD_STOP: BuildStop;
+}
+
+pub(crate) fn build_stop() -> BuildStop {
+    BUILD_STOP.try_with(Clone::clone).unwrap_or_default()
+}
 
 #[derive(Default)]
 struct CancelState {
-    cancelled: bool,
     next: u64,
     hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
     #[cfg(all(test, feature = "integration"))]
@@ -51,12 +111,27 @@ pub struct Hook {
 
 impl Drop for Hook {
     fn drop(&mut self) {
-        let mut s = self.cancel.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self
+            .cancel
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         s.hooks.retain(|(i, _)| *i != self.id);
     }
 }
 
 impl Cancel {
+    /// A deadline cannot wait for an in-flight spawn or its hooks. Refuse
+    /// subsequent launches now. The hook registered by the current spawn
+    /// is collected under the usual lock once that spawn returns.
+    pub(crate) fn request_stop(&self) -> bool {
+        let already = self.0.requested.swap(true, Ordering::SeqCst);
+        let cancel = self.clone();
+        tokio::task::spawn_blocking(move || cancel.cancel());
+        already
+    }
+
     pub fn cancel(&self) {
         let run_hooks = self.begin_cancel();
         run_hooks();
@@ -66,8 +141,8 @@ impl Cancel {
     /// releasing the coordinator lock since a hook may block.
     pub(crate) fn begin_cancel(&self) -> impl FnOnce() + use<> {
         let hooks = {
-            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            s.cancelled = true;
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.0.requested.store(true, Ordering::SeqCst);
             std::mem::take(&mut s.hooks)
         };
         move || {
@@ -81,7 +156,7 @@ impl Cancel {
     #[cfg(all(test, feature = "integration"))]
     pub(crate) fn refusals(&self) -> std::sync::mpsc::Receiver<()> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.0.lock().unwrap().refused = Some(tx);
+        self.0.state.lock().unwrap().refused = Some(tx);
         rx
     }
 
@@ -93,8 +168,8 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.1
             .as_ref()
-            .is_some_and(|build| build.lock().unwrap_or_else(|e| e.into_inner()).cancelled)
-            || self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+            .is_some_and(|build| build.requested.load(Ordering::SeqCst))
+            || self.0.requested.load(Ordering::SeqCst)
     }
 
     /// The scheduler forwards build stops to the child, but an earlier hook
@@ -115,12 +190,12 @@ impl Cancel {
     ) -> Result<Option<(T, Hook)>, E> {
         // Always take the build lock first. Both decisions stay fenced until
         // the child is registered, even before the forwarding hook fires.
-        let build = self
+        let _build = self
             .1
             .as_ref()
-            .map(|b| b.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if s.cancelled || build.as_ref().is_some_and(|b| b.cancelled) {
+            .map(|b| b.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
             return Ok(None);
         }
         let (child, stop) = start()?;
@@ -137,10 +212,10 @@ impl Cancel {
     }
 
     pub fn hook(&self, f: impl Fn() + Send + 'static) -> Hook {
-        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let id = s.next;
         s.next += 1;
-        if s.cancelled {
+        if self.0.requested.load(Ordering::SeqCst) {
             drop(s);
             f();
         } else {
@@ -194,6 +269,11 @@ impl ResourceWait {
         self.tx.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn notified(&self) {
+        self.rx.recv().expect("the wait owns a sender");
+    }
+
     pub fn check(&self) -> Result<(), String> {
         self.remaining().map(drop)
     }
@@ -231,7 +311,7 @@ impl ResourceWait {
                 return Ok(guard);
             }
             #[cfg(all(test, feature = "integration"))]
-            if let Some(refused) = &self.cancel.0.lock().unwrap().refused {
+            if let Some(refused) = &self.cancel.0.state.lock().unwrap().refused {
                 let _ = refused.send(());
             }
             self.again()?;
@@ -678,6 +758,10 @@ const FETCH_MAIN: &[&str] = &[
 pub trait Executor: Send + Sync {
     /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
+    /// Identity and generation of the replaceable roots, if recorded.
+    fn build_roots(&self) -> Option<BuildRoots> {
+        None
+    }
     fn image_digest(&self) -> Option<&str> {
         None
     }
@@ -850,6 +934,10 @@ pub trait Executor: Send + Sync {
     /// The same for every command that may write outside each of the directories `others`.
     fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
         Ok(())
+    }
+    /// The local unit command launcher, absent on a proxy.
+    fn unit_launcher(&self) -> Option<&launch::Launcher> {
+        None
     }
     /// The same for every command of tree, which may still take a checkout.
     fn settle_tree(&self) -> Result<(), HostError> {
