@@ -127,7 +127,7 @@ fn measured(step: &StepSummary, own: bool, at: i64) -> Option<Measured> {
 impl Peaks {
     /// Take the peaks in the records of the builds that `host` made. A step that this
     /// version cannot read counts for nothing.
-    pub fn learn(&mut self, builds: &[Value], host: &str) {
+    pub fn learn<'a>(&mut self, builds: impl IntoIterator<Item = &'a Value>, host: &str) {
         for build in builds {
             let Some(id) = build["id"].as_str() else {
                 continue;

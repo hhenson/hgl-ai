@@ -576,7 +576,7 @@ impl Worker {
                 }
                 if required
                     .is_none_or(|m| v["version"].is_string() && m.get(unit) == Some(&v["version"]))
-                    && package_available(saved, v, b, &row.label, os, arch)
+                    && package_available(saved.iter(), v, b, &row.label, os, arch)
                     && (if row.label == self.lane.cfg.host {
                         self.has_package(work(v))
                     } else {

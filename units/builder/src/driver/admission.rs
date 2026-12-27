@@ -1436,7 +1436,11 @@ impl Host {
     }
 
     /// Count what the records of former builds of `host` show that their steps used.
-    pub(crate) fn learn(&self, builds: &[serde_json::Value], host: &str) {
+    pub(crate) fn learn<'a>(
+        &self,
+        builds: impl IntoIterator<Item = &'a serde_json::Value>,
+        host: &str,
+    ) {
         let mut state = self.state.lock().unwrap();
         state.peaks.learn(builds, host);
         state.refresh_waiters(&self.rules(), self.processors);

@@ -223,7 +223,7 @@ impl Worker {
                 && rows.iter().any(|v| {
                     v["unit"] == *unit
                         && v["version"] == *version
-                        && package_available(rows, v, r, &self.lane.cfg.host, os, arch)
+                        && package_available(rows.iter(), v, r, &self.lane.cfg.host, os, arch)
                         && self.has_package(work(v))
                 })
         };
