@@ -2249,22 +2249,10 @@ impl Worker {
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
                 let mut r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
-                // A debugger yields its turn until the answer. Don't open a wait
-                // on a disabled host. A redelivery still gets its saved answer.
-                let debugging =
-                    m.env.role.as_deref() == Some("debugger") && m.body["purpose"] == "iterate";
-                if (h.host().is_some() || debugging) && h.doc_get(&key(id)).await?.is_some() {
-                    return self.submit(h, r).await;
-                }
-                if debugging {
-                    let repo = field(&m.body, "repo")?;
-                    ensure!(
-                        self.slots.test_limit(repo) > 0,
-                        "TEST disabled by builder.test_slots.{}.{repo} = 0. Send a debug report instead",
-                        self.lane.cfg.host
-                    );
-                }
                 if h.host().is_some() {
+                    if h.doc_get(&key(id)).await?.is_some() {
+                        return self.submit(h, r).await;
+                    }
                     self.admit_request(h.as_ref(), m, &mut r).await?;
                     if !pending(&r) {
                         return self.submit(h, r).await;

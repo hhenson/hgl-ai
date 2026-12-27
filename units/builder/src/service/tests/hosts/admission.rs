@@ -369,47 +369,41 @@ async fn activation_requires_the_addressed_host_and_only_shares_unit_files() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn debugger_must_name_tests_and_cannot_wait_on_a_disabled_host() {
+async fn debugger_run_build_with_or_without_tests_uses_an_ordinary_slot() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
     site.control("draining").await;
     let service = site.serve().await;
     let bridge = memory.connect("bridge.host-a");
     let until = bridge.clock().now() + chrono::Duration::seconds(30);
-    let mut ask = ready(FIRST).from_seat("seat-d", "debugger");
-    ask.body["purpose"] = "iterate".into();
-    ask.body["tree"] = "host-a=demo=12=debug".into();
-    let send =
-        async |id: &str, ask: &Draft| reply(bridge.request(ask.clone().id(id), until).await).body;
-    let empty = send("empty", &ask).await;
-    assert_eq!(empty["state"], "refused");
-    assert!(
-        empty["reason"]
-            .as_str()
-            .unwrap()
-            .contains("roles run-build --tests"),
-        "{empty}"
-    );
-    ask.body["test"] = json!({"steps":["unit"],"times":1});
-    let off = send("off", &ask).await;
-    assert_eq!(off["state"], "refused");
-    assert!(
-        off["reason"]
-            .as_str()
-            .unwrap()
-            .contains("builder.test_slots.host-a.demo"),
-        "{off}"
-    );
-    assert!(records(site.h.as_ref()).await.unwrap().is_empty());
-    site.worker
-        .slots
-        .resize(1, BTreeMap::from([("demo".into(), 1)]));
-    let on = send("on", &ask).await;
-    assert_eq!(on["state"], "accepted", "{on}");
-    site.worker.slots.resize(1, BTreeMap::new());
-    let repeated = send("again", &ask).await;
-    assert_eq!(repeated["state"], "accepted", "{repeated}");
-    assert_eq!(records(site.h.as_ref()).await.unwrap().len(), 1);
+    for id in [FIRST, SECOND] {
+        let mut ask = ready(id).id(id);
+        ask.seat = None;
+        let seat = Seat::Worker {
+            repo: "demo".into(),
+            issue: 12,
+            role: "debug".into(),
+        };
+        let mut ask = ask
+            .from_parts(seat, "debugger")
+            .binding("worker-a", "vendor/model");
+        ask.body["purpose"] = "iterate".into();
+        ask.body["tree"] = "host-a=demo=12=debug".into();
+        if id == SECOND {
+            ask.body["test"] = json!({"steps":["unit"],"times":1});
+        }
+        let handoff = ask.body.get("test").cloned();
+        let answer = reply(bridge.request(ask, until).await).body;
+        assert_eq!(answer["state"], "accepted", "{answer}");
+        let r = get(site.h.as_ref(), id).await.unwrap().value;
+        assert_eq!(request::handoff(asked_body(&r["asked"])), handoff);
+        let slot = site
+            .worker
+            .slots
+            .for_build(&r, &Cancel::default())
+            .now_or_never();
+        assert!(matches!(slot, Some(Ok(_))));
+    }
     service.stop().await.unwrap();
 }
 

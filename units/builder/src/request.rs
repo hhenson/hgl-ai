@@ -76,8 +76,8 @@ pub fn check(m: &Message) -> Result<()> {
             "only role builds notify a seat"
         );
     }
-    if b["purpose"] == "iterate" {
-        named_steps(b, env.role.as_deref() == Some("debugger"))?;
+    if b["purpose"] == "iterate" && !debugger(&env.sender, env.role.as_deref()) {
+        named_steps(b)?;
     }
     match b["purpose"].as_str() {
         Some("iterate") if env.sender == "operator" => {
@@ -166,7 +166,12 @@ pub fn check(m: &Message) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn named_steps(b: &Value, debugger: bool) -> Result<()> {
+/// Only the bridge stamp identifies the debugger's existing roles run-build.
+pub(crate) fn debugger(sender: &str, role: Option<&str>) -> bool {
+    sender.starts_with("bridge.") && role == Some("debugger")
+}
+
+pub(crate) fn named_steps(b: &Value) -> Result<()> {
     let named = |v: &Value| {
         v.as_array().is_some_and(|steps| {
             !steps.is_empty()
@@ -175,12 +180,10 @@ pub(crate) fn named_steps(b: &Value, debugger: bool) -> Result<()> {
                     .all(|s| s.as_str().is_some_and(|s| !s.is_empty()))
         })
     };
-    if !named(&b["steps"]) && !named(&b["test"]["steps"]) {
-        if debugger {
-            bail!("Name at least one test, e.g. hgl-ai roles run-build --tests parser,unit");
-        }
-        bail!("Name at least one test, e.g. --steps parser,unit");
-    }
+    ensure!(
+        named(&b["steps"]) || named(&b["test"]["steps"]),
+        "Name at least one test, e.g. --steps parser,unit"
+    );
     Ok(())
 }
 

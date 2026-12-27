@@ -1138,7 +1138,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 b["id"] = new_build_id().into();
             }
             if cmd == "run" && b["purpose"] == "iterate" {
-                crate::request::named_steps(&b, false)?;
+                crate::request::named_steps(&b)?;
                 if b["worktree_trigger"].is_null() && b["steps"].is_array() {
                     b["worktree_trigger"] = "manual".into();
                 }

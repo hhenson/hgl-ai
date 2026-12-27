@@ -353,9 +353,8 @@ without a label.
 `rules set builder.test_slots.HOST.REPO N --reason TEXT` limits these builds
 within the host's slots. Missing or zero holds them in the queue. Raising
 the number wakes waiters and lowering it lets running builds finish.
-For a debugger, `roles run-build` needs `--tests A,B`. When the limit is zero
-the builder refuses a new debugger request so the debugger can report back.
-With a positive limit a busy host queues it as usual.
+The debugger's `roles run-build` keeps its usual host slot with or without
+`--tests`. It needs no TEST slot. No iterate build can supply a gate.
 
 A build gets its checkout and its place on the host together, so a waiting build holds
 neither. The next free place goes to the first waiting build whose checkout is free: a

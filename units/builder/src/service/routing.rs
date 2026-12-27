@@ -457,8 +457,7 @@ impl Worker {
                         .iter()
                         .filter(|r| {
                             r["host"] == row.label
-                                && r["repo"] == repo
-                                && r["purpose"] == "iterate"
+                                && queue::test_repo(r) == Some(repo)
                                 && pending(r)
                         })
                         .count();

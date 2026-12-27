@@ -386,10 +386,6 @@ impl Places {
         self.0.borrow().limit as u32
     }
 
-    pub(super) fn test_limit(&self, repo: &str) -> u32 {
-        self.0.borrow().test_slots.get(repo).copied().unwrap_or(0)
-    }
-
     /// The number of a build that is asked now. It keeps it however often it waits.
     pub(super) fn number(&self) -> u64 {
         let mut number = 0;
@@ -488,7 +484,12 @@ impl Places {
         Ok(self.ask(
             asked,
             turn(r),
-            Ask::Build(tree(r), field(r, "id")?.into(), Gate::of(r), test_repo(r)),
+            Ask::Build(
+                tree(r),
+                field(r, "id")?.into(),
+                Gate::of(r),
+                test_repo(r).map(str::to_owned),
+            ),
         ))
     }
 
@@ -623,8 +624,14 @@ pub(super) fn tree(r: &Value) -> Tree {
     task_issue(r).map(|n| (r["repo"].as_str().unwrap_or_default().into(), n))
 }
 
-pub(super) fn test_repo(r: &Value) -> Option<String> {
-    (r["purpose"] == "iterate").then(|| r["repo"].as_str().unwrap_or_default().to_owned())
+pub(super) fn test_repo(r: &Value) -> Option<&str> {
+    let env = &r["asked"]["request"]["env"];
+    (r["purpose"] == "iterate"
+        && !request::debugger(
+            env["sender"].as_str().unwrap_or_default(),
+            env["role"].as_str(),
+        ))
+    .then(|| r["repo"].as_str().unwrap_or_default())
 }
 
 impl Worker {

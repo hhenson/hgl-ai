@@ -116,7 +116,9 @@ impl Worker {
             let place = self.slots.beside_build(
                 row.as_ref().map(|d| queue::tree(&d.value)),
                 &held.build,
-                row.and_then(|d| queue::test_repo(&d.value)),
+                row.as_ref()
+                    .and_then(|d| queue::test_repo(&d.value))
+                    .map(str::to_owned),
             );
             beside.builds.push((held, place));
         }
