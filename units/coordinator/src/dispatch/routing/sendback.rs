@@ -10,6 +10,7 @@ use super::*;
 use crate::{
     allowance::Offered,
     dispatch::step::note_open,
+    evt::event_at,
     proof::{ARCHITECT, Objection},
     redact::{QUOTE_CUT, quoted},
     refusal::{Conflicted, Fault, Refusal},
@@ -209,7 +210,7 @@ async fn text(
     for o in raised.objections {
         // The saved receipt keeps one bounded line. Give the author the whole
         // text while EVT still holds the original.
-        let whole = hub.read_at(&Place::new(hub::EVENTS, o.seq)).await?;
+        let whole = event_at(hub, o.at()).await?;
         let field = |k: &str| {
             whole
                 .as_ref()
@@ -312,7 +313,7 @@ pub(super) fn starts(
     c: &Candidate,
     pool: &Pool<'_>,
     raised: Raised<'_>,
-    entry: (Option<(u64, &str)>, Option<&str>),
+    entry: (Option<(At, &str)>, Option<&str>),
 ) -> bool {
     (!raised.objections.is_empty() || raised.edits.is_some() || !row.faults(entry).is_empty())
         && matches!(author(row, c, pool), Ok(Author::Pin))
@@ -326,7 +327,7 @@ pub(super) async fn correct(
     c: &Candidate,
     pool: &Pool<'_>,
     raised: Raised<'_>,
-    entry: (Option<(u64, &str)>, Option<&str>),
+    entry: (Option<(At, &str)>, Option<&str>),
     tuning: &Tuning,
 ) -> Result<Option<Intent>> {
     let objections = raised.objections;
@@ -398,7 +399,9 @@ pub(super) async fn correct(
         intent.edits = raised.edits.map(|e| e.seq);
         intent.excerpt = excerpt;
         let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
-        intent.objection = signs.next().map(|o| o.seq);
+        if let Some(o) = signs.next() {
+            (intent.objection, intent.objection_origin) = (Some(o.seq), o.origin);
+        }
         intent.untold = intent.objection.is_some() && !told;
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
@@ -406,7 +409,7 @@ pub(super) async fn correct(
             let main = entry.0.filter(|_| r.request.is_empty());
             intent.clash = main.map(|(main_at, _)| Clash {
                 stated: r.seq,
-                main_at,
+                main_at: main_at.seq,
                 alone: why.len() == 1,
             });
         }
@@ -418,7 +421,7 @@ impl Row {
     /// This visit's faults that still stand. `entry` is as in [`starts`].
     pub(super) fn faults(
         &self,
-        (main, newer): (Option<(u64, &str)>, Option<&str>),
+        (main, newer): (Option<(At, &str)>, Option<&str>),
     ) -> Vec<(Refusal, Fault)> {
         let Some(now) = self.review.visit() else {
             return Vec::new();
@@ -441,18 +444,20 @@ impl Row {
     /// The conflict of this head that the forge states, with the newest `main`
     /// that the lander named. A head that did not merge with an earlier one is
     /// taken not to merge with this one either.
-    fn clash(&self, main: Option<(u64, &str)>) -> Option<Refusal> {
+    fn clash(&self, main: Option<(At, &str)>) -> Option<Refusal> {
         let (_, main) = main?;
         let (now, at) = self.review.unmergeable()?;
         // A gate that failed later ran on a clean merge.
         let later = self.refusals.faults(&now, None);
-        let merged = later.iter().any(|(r, f)| *f == Fault::Gate && r.seq > at);
+        let merged = later
+            .iter()
+            .any(|(r, f)| *f == Fault::Gate && r.at().newer(&at));
         (!merged).then(|| Refusal::by_forge(&self.task, &now, at, main))
     }
 
     /// What an operator's `assign` gives the worker to merge, whether the forge
     /// or the lander found the conflict.
-    pub(in crate::dispatch) fn conflicted(&self, main: Option<(u64, &str)>) -> Option<Conflicted> {
+    pub(in crate::dispatch) fn conflicted(&self, main: Option<(At, &str)>) -> Option<Conflicted> {
         if self.review.awaits_push() {
             return None;
         }
@@ -482,7 +487,7 @@ impl Row {
     pub(super) async fn conflicts_anew(
         &self,
         hub: &dyn Hub,
-        main: Option<(u64, &str)>,
+        main: Option<(At, &str)>,
     ) -> Result<bool> {
         let order = self.routing.sendback.as_ref();
         let (Some((at, base)), Some(order), Some((_, stated))) = (
@@ -499,7 +504,7 @@ impl Row {
             None => 0,
         };
         let step = self.stepped.as_ref();
-        if (stated < at && stated < told)
+        if (stated.seq < at.seq && stated.seq < told)
             || self.clash(main).is_none()
             || order.intent.conflict.as_deref() == Some(base)
             || step.is_some_and(|s| s.gave(&order.intent.head, base))
@@ -545,7 +550,9 @@ impl Row {
     pub(super) fn visits(&self, order: &Order) -> bool {
         !self.work.ended
             && self.review.visit().is_some_and(|now| {
-                now.holds(order.visit) && order.intent.pr == now.pr && order.intent.head == now.head
+                now.holds(order.visit())
+                    && order.intent.pr == now.pr
+                    && order.intent.head == now.head
             })
     }
 }
@@ -629,7 +636,7 @@ impl Handling<'_> {
         j: &mut Journal,
         c: &Candidate,
         (rules, at): (&Rules, Revision),
-        entry: (Option<(u64, &str)>, Option<&str>),
+        entry: (Option<(At, &str)>, Option<&str>),
     ) -> Result<(Option<Intent>, Snapshot, BTreeSet<Offered>)> {
         let task = j.row.task.clone();
         let mut snapshot = j.snapshot(hub).await?;
@@ -692,6 +699,7 @@ impl Handling<'_> {
         hub: &dyn Hub,
         row: &Row,
         m: &Message,
+        at: At,
     ) -> Result<Option<String>> {
         let about = m.env.about.as_ref();
         let head = about.and_then(|a| a.head.as_ref());
@@ -701,7 +709,7 @@ impl Handling<'_> {
                 && row.visits(o)
                 && !row.withdrawn(&o.intent)
                 && head == Some(&o.intent.head)
-                && row.review.counts(pr, m.place.seq)
+                && row.review.counts(pr, at)
         }) else {
             return Ok(None);
         };

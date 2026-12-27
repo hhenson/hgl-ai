@@ -4,6 +4,7 @@
 use crate::{
     Task,
     events::{Landing, commit, timestamp},
+    evt::{At, Origin},
     proof::Withheld,
     refusal::Refusals,
 };
@@ -21,6 +22,8 @@ pub(crate) struct Observation {
     issue: Option<u64>,
     head: Option<String>,
     seq: u64,
+    /// The EVT that `seq` is of, once dispatch has read it.
+    pub origin: Option<Origin>,
     change: Change,
     text_only: bool,
     mergeable: Option<bool>,
@@ -159,6 +162,7 @@ impl Observation {
             issue: a.issue,
             head,
             seq: m.place.seq,
+            origin: None,
             text_only: matches!(change, Change::Edit) && b["base_changed"] == false,
             change,
             mergeable,
@@ -363,6 +367,9 @@ pub(crate) struct Pull {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stamp {
+    // The EVT that its place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     head: Option<String>,
     issue: Option<u64>,
     change: Change,
@@ -389,17 +396,17 @@ impl Stamp {
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
     pub push: Option<u64>,
-    pub ready_after: u64,
+    pub ready_after: At,
     /// The EVT place after which receipts and refusals can count. An opening
     /// after a close needs a new Ready, but keeps what was said of its head.
-    pub evidence_after: u64,
+    pub evidence_after: At,
     /// The EVT place of the push that returned to this head, or 0 on the
     /// head's first visit. History that comes late can set it, too.
-    pub returned: u64,
+    pub returned: At,
     pub awaiting_push: bool,
     /// Whether the head merges with `main`, as the forge said last, and the EVT
     /// place that says so.
-    pub mergeable: Option<(u64, bool)>,
+    pub mergeable: Option<(At, bool)>,
     // Visit history survives invalidation of the usable evidence below.
     had_binding_or_read: bool,
     issue: Option<u64>,
@@ -482,6 +489,7 @@ impl Pull {
         self.timeline.insert(
             o.seq,
             Stamp {
+                origin: o.origin,
                 head: o.head.clone(),
                 issue: o.issue,
                 change: o.change.clone(),
@@ -658,11 +666,15 @@ impl Pull {
         let mut pending_head = None;
         let mut pending_read: Option<&Stamp> = None;
         let mut last_push = 0;
-        let mut last_head_at = 0;
+        let mut last_head_at = At::default();
         let mut established = false;
         let mut closes = self.states.iter().filter(|(_, open)| !**open).peekable();
         let mut shut = false;
         for (&at, stamp) in self.timeline.range(..=through) {
+            let place = At {
+                seq: at,
+                origin: stamp.origin,
+            };
             while closes.next_if(|(close, _)| **close < at).is_some() {
                 shut = true;
             }
@@ -684,12 +696,12 @@ impl Pull {
                 }
                 let (returned, evidence_after) = match (same, known) {
                     (true, _) => (c.returned, c.evidence_after),
-                    (_, true) => (at, at),
-                    _ => (0, last_head_at),
+                    (_, true) => (place, place),
+                    _ => (At::default(), last_head_at),
                 };
                 c = Current {
                     head,
-                    ready_after: at,
+                    ready_after: place,
                     evidence_after,
                     returned,
                     ..Current::default()
@@ -751,9 +763,9 @@ impl Pull {
                 c.had_binding_or_read = pending_head.take().is_some();
                 if returning {
                     retired.remove(head);
-                    c.ready_after = at;
-                    c.evidence_after = at;
-                    c.returned = at;
+                    c.ready_after = place;
+                    c.evidence_after = place;
+                    c.returned = place;
                     if let Some(read) = pending_read
                         && !matches!((read.issue, stamp.issue), (Some(a), Some(b)) if a != b)
                     {
@@ -783,7 +795,7 @@ impl Pull {
                 c.push_issue = stamp.issue.or(c.push_issue);
             }
             if stamp.head.is_some() {
-                last_head_at = at;
+                last_head_at = place;
             }
             if matches!(
                 stamp.change,
@@ -798,7 +810,7 @@ impl Pull {
                         c.comparison = Some((at, stamp));
                     }
                     if let Some(merges) = stamp.mergeable {
-                        c.mergeable = Some((at, merges));
+                        c.mergeable = Some((place, merges));
                     }
                 }
                 Change::Read(_) => {
@@ -820,6 +832,33 @@ impl Pull {
             }
         }
         c
+    }
+
+    /// Find the EVT of the places that bound the current visit, where an earlier
+    /// version saved them without it.
+    pub async fn date(&mut self, hub: &dyn Hub, repo: &str) -> Result<()> {
+        let now = self.current();
+        let bounds = [now.ready_after, now.evidence_after, now.returned];
+        let bounds: BTreeSet<u64> = bounds.iter().map(|at| at.seq).collect();
+        for seq in bounds {
+            let Some(stamp) = self.timeline.get_mut(&seq) else {
+                continue;
+            };
+            if stamp.origin.is_some() {
+                continue;
+            }
+            let (seen, number) = (&self.seen, self.number);
+            let same = |m: &Message| {
+                seen.contains(&m.env.id)
+                    && Observation::read(m).is_ok_and(|o| {
+                        (o.repo.as_str(), o.number) == (repo, number)
+                            && (&o.head, o.issue) == (&stamp.head, stamp.issue)
+                    })
+            };
+            let found = Origin::of_place(hub, &["evt.forge.pr"], seq, same).await?;
+            stamp.origin = Some(found);
+        }
+        Ok(())
     }
 
     pub fn paths(&self, current: &Current<'_>) -> Option<&[String]> {

@@ -7,20 +7,25 @@ use crate::{
     again::{self, BIND},
     allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
+    evt::{At, Origin},
     wake::On,
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use hgl_ai_kit::{
-    Answer, Check, Ctx, Handled, Hub, HubError, Message, Reply, Revision, Running, Service, State,
-    Unit,
+    Answer, Check, Ctx, Handled, Hub, HubError, Message, Place, Reply, Revision, Running, Service,
+    State, Unit,
+    hub::EVENTS,
     settings::HubSettings,
     way::{Override, WayOutcome},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 mod closing;
 pub mod expected;
@@ -121,6 +126,8 @@ pub struct Dispatch {
 struct Handling<'a> {
     dispatch: &'a Dispatch,
     reading: Reading,
+    // The message itself, once it is known which copy counts.
+    given: Mutex<Option<Message>>,
 }
 
 impl<'a> Handling<'a> {
@@ -128,7 +135,23 @@ impl<'a> Handling<'a> {
         Self {
             dispatch,
             reading: Reading::new(&dispatch.kept, dispatch.tuning.get()),
+            given: Mutex::new(None),
         }
+    }
+
+    /// The place of what a step is made for, with its EVT. An `unskip` gives a
+    /// message of an EVT that has gone. Anything else is of today's.
+    async fn place_of(&self, hub: &dyn Hub, seq: u64) -> Result<At> {
+        let given = self.given.lock().unwrap().clone();
+        let given = given.filter(|m| m.place == Place::new(EVENTS, seq));
+        let origin = match given {
+            Some(m) => Origin::read(hub, &m).await?,
+            None => Origin::today(hub).await?,
+        };
+        Ok(At {
+            seq,
+            origin: Some(origin),
+        })
     }
 }
 
@@ -391,12 +414,13 @@ impl Row {
     }
 
     /// Find the EVT of each place that an earlier version saved without it,
-    /// where a step compares it with the lander's answers.
+    /// where a step compares it with one that came later.
     async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
         self.refusals.date(hub).await?;
-        self.proofs.date(hub, &self.task).await?;
-        self.review.date(hub).await?;
-        self.routing.date(hub, &self.refusals).await
+        self.review.date(hub, &self.task).await?;
+        self.proofs.date(hub, &self.task, &self.review).await?;
+        let (said, history, proofs) = (&self.refusals, &self.review, &self.proofs);
+        self.routing.date(hub, said, history, proofs).await
     }
 
     /// State reads the same events and can be behind. That ends by itself, so
@@ -2271,6 +2295,7 @@ impl Handling<'_> {
             Fact::Refusal(r) => Some(&mut r.origin),
             Fact::Receipt(_, seen) => Some(&mut seen.origin),
             Fact::Withheld(_, said) => Some(&mut said.origin),
+            Fact::Pull(o) => Some(&mut o.origin),
             _ => None,
         };
         if let Some(origin) = origin {
@@ -2304,7 +2329,7 @@ impl Handling<'_> {
                 let keep = |r: &mut crate::refusal::Refusals| {
                     let status = matches!(a.what, crate::lander::What::Status(..));
                     let request = a.request.as_ref().filter(|_| status);
-                    let asked = request.is_some_and(|id| r.asked(id, a.seq));
+                    let asked = request.is_some_and(|id| r.asked(id, a.at()));
                     // What it says of the review counts once a step stands.
                     r.hear(a, None) | asked | r.dropped(a, None)
                 };
@@ -2786,8 +2811,12 @@ impl Handling<'_> {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
-                if let Some(order) = self.told_before(hub, row, m).await? {
-                    row.routing.repeated.push((trigger, order));
+                let at = At {
+                    seq: trigger,
+                    origin: Some(origin),
+                };
+                if let Some(order) = self.told_before(hub, row, m, at).await? {
+                    row.routing.repeat(at, order);
                 }
                 false
             }
@@ -2861,7 +2890,7 @@ impl Handling<'_> {
                 if let Some(request) = &a.request
                     && matches!(a.what, crate::lander::What::Status(..))
                 {
-                    row.refusals.asked(request, a.seq);
+                    row.refusals.asked(request, a.at());
                 }
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
@@ -3150,6 +3179,7 @@ impl Unit for Dispatch {
             Err(outcome) => return outcome,
         };
         for (m, fact) in facts {
+            *pass.given.lock().unwrap() = Some(m.clone());
             // Boxed, as each large step below it: a debug build must fit in
             // the stack of a test's thread.
             match pass.boxed_handle_fact(hub, &m, fact).await {

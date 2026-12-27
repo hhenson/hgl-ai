@@ -3,13 +3,13 @@
 use super::*;
 use hgl_ai_kit::Clock;
 
-fn remake(p: &Player) {
+pub(crate) fn remake(p: &Player) {
     p.clock.advance(chrono::Duration::seconds(1));
     p.hub.remake_stream("EVT");
 }
 
 /// What a set-aside keeps of this message: its place and when the hub took it.
-fn kept(p: &Player, mut m: Message) -> Message {
+pub(crate) fn kept(p: &Player, mut m: Message) -> Message {
     m.place = m.place.with_accepted_at(p.clock.now());
     m
 }
@@ -39,11 +39,22 @@ enum Old {
 const OLD: [Old; 4] = [Old::Restored, Old::Undated, Old::Saved, Old::Unmarked];
 
 /// Leave the coordinator's rows as an earlier version saved them.
-async fn unmark(ctx: &Ctx) {
+pub(crate) async fn unmark(ctx: &Ctx) {
+    const ADDED: [&str; 9] = [
+        "origin",
+        "origins",
+        "asked_in",
+        "repeated_in",
+        "finding_places",
+        "ready_origin",
+        "visit_origin",
+        "trigger_origin",
+        "objection_origin",
+    ];
     fn strip(v: &mut Value) {
         match v {
             Value::Object(o) => {
-                for key in ["origin", "origins"] {
+                for key in ADDED {
                     o.remove(key);
                 }
                 o.values_mut().for_each(strip);
@@ -810,5 +821,83 @@ async fn only_the_same_review_under_an_old_id_dates_the_unmarked_one() {
             assert_eq!(asks(&p).len(), want, "{n} {digest}");
             keeps_contracts(&mut p, &unit);
         }
+    }
+}
+
+/// Another head, and a push that returns to HEAD at 53 of today's EVT.
+async fn returns(ctx: &Ctx) {
+    let mut push = pr(53, "synchronized-with-files", HEAD, Some(12));
+    push.body["whole"] = json!(true);
+    push.body["push"] = json!(53);
+    for m in [
+        pr(50, "read", NEXT, Some(12)),
+        push,
+        pr(54, "read", HEAD, Some(12)),
+        pr(55, "unlabelled", HEAD, None),
+        ready(56, HEAD, Some(40)),
+    ] {
+        give(ctx, &m).await;
+    }
+}
+
+#[tokio::test]
+async fn nothing_of_an_earlier_evt_counts_in_a_visit_of_todays() {
+    // A review, or a failed gate, above the place where the visit starts.
+    for (reviewed, failed) in [(41, true), (81, false), (81, true)] {
+        for marked in [true, false] {
+            let case = format!("{reviewed} {failed} {marked}");
+            let (mut p, unit, ctx, _a) = queued_at(|_| (), reviewed).await;
+            let refused = |seq| re(&p, refusal(seq, "checks_failed", "BLOCKED", false));
+            let restored = kept(&p, refused(91));
+            if failed {
+                give(&ctx, &refused(90)).await;
+            }
+            let backs = usize::from(failed);
+            assert_eq!(all(&p, "note.sendback").len(), backs, "{case}");
+            if !marked {
+                unmark(&ctx).await;
+            }
+            remake(&p);
+            queue(&p, None).await;
+            returns(&ctx).await;
+            // The head is reviewed anew, and its old fault goes back to nobody.
+            assert_eq!(all(&p, "note.sendback").len(), backs, "{case}");
+            assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{case}");
+            give(&ctx, &receipt(&asks(&p)[1], 58, NEON, "clean")).await;
+            assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{case}");
+            // Nor does an old answer that comes only now end the new ask.
+            give(&ctx, &restored).await;
+            assert_eq!(land(&ctx).await["state"], "Queued", "{case}");
+            assert_eq!(all(&p, "note.sendback").len(), backs, "{case}");
+            assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{case}");
+            // The new ask's own answer does.
+            give(&ctx, &re(&p, refused(60))).await;
+            assert_eq!(all(&p, "note.sendback").len(), backs + 1, "{case}");
+            keeps_contracts(&mut p, &unit);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_review_of_todays_evt_renews_an_ask_that_an_older_answer_ended() {
+    for marked in [true, false] {
+        let (mut p, unit, ctx, _a) = queued(carries).await;
+        give(&ctx, &status(79, LATER)).await;
+        let mut no = re(&p, refusal(80, "review", "BLOCKED", false));
+        no.body["main"] = json!(LATER);
+        give(&ctx, &no).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{marked}");
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        queue(&p, None).await;
+        let mut again = receipt(&asks(&p)[1], 54, NEON, "clean");
+        again.body["main"] = json!(LATER);
+        again.body["receipt_checkout"]["main"] = json!(LATER);
+        give(&ctx, &again).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (2, 2), "{marked}");
+        assert!(told(&p).is_empty(), "{marked}");
+        keeps_contracts(&mut p, &unit);
     }
 }

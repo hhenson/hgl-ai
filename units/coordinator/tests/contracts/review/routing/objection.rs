@@ -1,6 +1,9 @@
 //! An architect's objection at a head goes back to the author, and a new
 //! sign-off request at that head names it (#6103).
-use super::super::landing::{asked, give};
+use super::super::landing::{
+    asked, give,
+    restored::{kept, remake, unmark},
+};
 use super::disputes::{WORDS, answer, said, waits};
 use super::*;
 
@@ -544,4 +547,111 @@ async fn an_objection_for_another_task_under_an_old_id_does_not_date_the_unmarke
         assert_eq!(asked(&p).len(), usize::from(issue == 13), "{issue}");
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+/// EVT is made again, and its next event gets this place.
+fn remade(p: &Player, next: u64) {
+    remake(p);
+    upgrade(p, next - 2);
+}
+
+#[tokio::test]
+async fn another_objection_at_the_place_of_the_one_sent_is_told_before_it_is_disputed() {
+    for marked in [true, false] {
+        let (mut p, unit, ctx, _a) = reviewed().await;
+        let old = objects(&p, "objection-1");
+        give(&ctx, &old).await;
+        assert_eq!(all(&p, "note.sendback").len(), 1);
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remade(&p, old.place.seq);
+        let mut other = against("objection-2");
+        other.body["text"] = json!("[claude] (arch) Withheld.\n`src/b.rs:9` has no owner.");
+        inject(&p, &mut other);
+        assert_eq!(other.place.seq, old.place.seq);
+        give(&ctx, &other).await;
+        // The author disputes the first one, and gets the other.
+        give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+        let backs = all(&p, "note.sendback");
+        assert_eq!((backs.len(), requests(&p).len()), (2, 1), "{marked}");
+        assert!(text(&backs[1]).contains("`src/b.rs:9` has no owner"));
+        assert!(!text(&backs[1]).contains("only a new head"), "{marked}");
+        give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+        let notes = requests(&p);
+        assert_eq!((notes.len(), waits(&p)), (2, 0), "{marked}");
+        assert!(text(&notes[1]).contains("`src/b.rs:9` has no owner"));
+        assert_eq!(all(&p, "note.sendback").len(), 2, "{marked}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn another_objection_at_the_place_of_a_disputed_one_goes_back() {
+    for marked in [true, false] {
+        let (mut p, unit, ctx, _a) = reviewed().await;
+        let old = objects(&p, "objection-1");
+        give(&ctx, &old).await;
+        give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+        assert_eq!((all(&p, "note.sendback").len(), requests(&p).len()), (1, 2));
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remade(&p, old.place.seq);
+        let other = objects(&p, "objection-2");
+        assert_eq!(other.place.seq, old.place.seq);
+        give(&ctx, &other).await;
+        give(&ctx, &other).await;
+        let backs = all(&p, "note.sendback");
+        assert_eq!((backs.len(), requests(&p).len()), (2, 2), "{marked}");
+        assert!(text(&backs[1]).contains("only a new head enters review again"));
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_ready_of_an_earlier_evt_disputes_no_objection_of_todays() {
+    let (mut p, unit, ctx, _a) = reviewed().await;
+    upgrade(&p, 90);
+    let old = kept(&p, said(&p, "ready-old", HEAD, WORDS));
+    remade(&p, 53);
+    let objection = objects(&p, "objection-1");
+    assert!(objection.place.seq < old.place.seq);
+    give(&ctx, &objection).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    give(&ctx, &old).await;
+    assert_eq!((requests(&p).len(), waits(&p)), (1, 1));
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    assert_eq!((requests(&p).len(), waits(&p)), (2, 1));
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_finding_at_the_place_of_the_objection_sent_is_told_before_it_is_disputed() {
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    let objection = objects(&p, "objection-1");
+    give(&ctx, &objection).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    remade(&p, objection.place.seq);
+    let finding = answer(&p, &asks(&p)[0], "finding", NEON, "findings");
+    assert_eq!(finding.place.seq, objection.place.seq);
+    give(&ctx, &finding).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    let backs = all(&p, "note.sendback");
+    assert_eq!(backs.len(), 2);
+    for part in ["finding: `src/a.rs:3`", "breaks the agreed design"] {
+        assert!(text(&backs[1]).contains(part), "{part}");
+    }
+    assert!(!text(&backs[1]).contains("only a new head"));
+    assert_eq!((requests(&p).len(), asks(&p).len()), (1, 1));
+    // The author has both now, so the next Ready disputes both.
+    give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+    assert_eq!((requests(&p).len(), asks(&p).len()), (2, 2));
+    assert_eq!((all(&p, "note.sendback").len(), waits(&p)), (2, 0));
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }

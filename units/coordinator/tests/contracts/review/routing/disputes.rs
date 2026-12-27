@@ -1,6 +1,9 @@
 //! A Ready at a head that was sent back for findings disputes them, once for
 //! each head and stage (#3107).
-use super::super::landing::{asked, give};
+use super::super::landing::{
+    asked, give,
+    restored::{kept, remake, unmark},
+};
 use super::*;
 
 pub(super) const WORDS: &str =
@@ -272,5 +275,57 @@ async fn a_final_reviewers_clean_answer_goes_through_both_reviews_to_the_lander(
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 5));
     assert_eq!(all(&p, "note.sendback").len(), 1);
     assert!(decisions(&p, "escalate").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn another_finding_at_the_place_of_a_disputed_one_goes_back() {
+    for marked in [true, false] {
+        let (mut p, unit, ctx, finding, _a) = found(14).await;
+        give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+        let note = asks_again(&p, &finding);
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, finding.place.seq - 2);
+        let other = answer(&p, &note, "other", NEON, "findings");
+        assert_eq!(other.place.seq, finding.place.seq);
+        give(&ctx, &other).await;
+        give(&ctx, &other).await;
+        let backs = all(&p, "note.sendback");
+        assert_eq!((backs.len(), asks(&p).len()), (2, 2), "{marked}");
+        assert!(text(&backs[1]).contains("other: `src/a.rs:3`"), "{marked}");
+        assert!(!text(&backs[1]).contains("finding-1"), "{marked}");
+        // The head has had its one dispute.
+        give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+        assert_eq!((asks(&p).len(), waits(&p)), (2, 1), "{marked}");
+        assert_eq!(all(&p, "note.sendback").len(), 2, "{marked}");
+        assert!(asked(&p).is_empty(), "{marked}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_ready_of_an_earlier_evt_disputes_no_finding_of_todays() {
+    let (mut p, unit, ctx, _) = setup_route(14, true, false).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    upgrade(&p, 90);
+    let old = kept(&p, said(&p, "ready-old", HEAD, WORDS));
+    remake(&p);
+    upgrade(&p, 51);
+    let finding = answer(&p, &asks(&p)[0], "finding-1", NEON, "findings");
+    assert!(finding.place.seq < old.place.seq);
+    give(&ctx, &finding).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    give(&ctx, &old).await;
+    assert_eq!((asks(&p).len(), waits(&p)), (1, 1));
+    // A Ready of today's EVT does.
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    asks_again(&p, &finding);
+    assert_eq!(waits(&p), 1);
+    assert_eq!(all(&p, "note.sendback").len(), 1);
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }

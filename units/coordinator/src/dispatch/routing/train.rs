@@ -39,21 +39,24 @@ impl Member {
     }
 
     fn entry<'a>(&'a self, row: &'a Row, suffix: &Remaining) -> Option<&'a str> {
-        let after = suffix.after;
+        let after = At {
+            seq: suffix.after,
+            origin: Some(Origin::of(suffix.created)),
+        };
         let now = row.review.visit()?;
         if row.work.ended
             || row.task.issue != self.task()
             || now.pr != self.pr
             || now.head != self.head
             || !now.holds(after)
-            || now.after > after
-            || now.ready_after > after
-            || row.closing.started > after
+            || now.after.newer(&after)
+            || now.ready_after.newer(&after)
+            || row.closing.started > suffix.after
         {
             return None;
         }
         row.routing
-            .train_entry(&now, suffix.created, after, self.request.as_deref())
+            .train_entry(&now, suffix.created, suffix.after, self.request.as_deref())
     }
 }
 
