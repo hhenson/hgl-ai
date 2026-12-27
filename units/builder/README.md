@@ -719,7 +719,8 @@ person (hgl-ai#6162):
 - A builder that never gave a sign, or whose sign holds, loses nothing. One that was
   told to stop renews its withdrawn sign while its last builds run, also at once when the
   waits change. That sign says for how long they are its own (`keeps_secs`, as long as
-  `waits.alive_for`). After a handover it does so too, unless the new builder gives signs.
+  `waits.alive_for`). After a handover it does so too, except while a sign of the new
+  builder holds. A builder that stops also counts the builds that another one here finishes.
 - The new build of a `fresh` that was saved and not submitted waits for its builder.
 - Update all builders together: one from before this rule does not know that a build it
   had can be another's when it comes back.

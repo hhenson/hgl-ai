@@ -213,11 +213,14 @@ async fn the_wish_to_end_a_build_stays_until_its_end_is_written() {
     assert!(!next.end_asked(h, FIRST).await.unwrap());
 }
 
-/// The old builder lets such a build go, and could not free the checkout that it had.
+/// The old builder lets such a build go, could not free the checkout that it had, and goes on
+/// with another one. Tree does not answer at first.
 #[tokio::test(start_paused = true)]
 async fn the_checkout_of_a_build_that_moved_to_a_peer_is_freed_once_it_is_let_go() {
-    let site = Site::new(LINT).await;
-    site.list_build();
+    let mut site = Site::new(LINT).await;
+    let none = tokio::sync::mpsc::unbounded_channel().1;
+    let mut armed = std::mem::replace(&mut site.armed, none);
+    site.script.tree.lock().unwrap().list = None;
     let (h, next) = (site.h.as_ref(), &site.worker);
     let old = crate::live::Live::new(&next.lane.cfg.root);
     assert!(old.take(FIRST).unwrap());
@@ -230,6 +233,11 @@ async fn the_checkout_of_a_build_that_moved_to_a_peer_is_freed_once_it_is_let_go
     let freed = async {
         let mut finished = next.finished.subscribe();
         old.release(FIRST);
+        while armed.recv().await.unwrap() != RETRY {}
+        // Its place stays taken until tree has said what is left.
+        assert_eq!(next.slots.available_permits(), 0);
+        site.list_build();
+        site.clock.advance(RETRY);
         while next.held_beside(FIRST) || next.slots.available_permits() == 0 {
             finished.changed().await.unwrap();
         }

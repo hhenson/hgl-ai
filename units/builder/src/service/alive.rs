@@ -124,23 +124,35 @@ async fn withdrawn(h: &dyn Hub, host: &str, owner: i64, keeps: Duration) -> Resu
     owner::post_own(h, &name(host), owner, sign).await
 }
 
-/// [`withdrawn`], again while builds still run here. The sign of a later start says that the
-/// host is not away, so it stays. If that one was withdrawn too, its builder may be gone
-/// already, and the builds here are still the host's own.
-async fn still_ending(h: &dyn Hub, host: &str, owner: i64, keeps: Duration) -> Result<()> {
+/// [`withdrawn`], again while builds still run here. The sign of a later start stays while it
+/// holds: for how long that is. Once it does not, its builder may be gone, and the builds
+/// here are still the host's own.
+async fn still_ending(
+    h: &dyn Hub,
+    host: &str,
+    owner: i64,
+    keeps: Duration,
+) -> Result<Option<Duration>> {
     let last = h.doc_get(&name(host)).await?;
-    let later = last.filter(|d| d.value["owner"].as_i64().is_some_and(|o| o > owner));
-    match later {
-        Some(d) if d.value["holds_secs"] != 0 => Ok(()),
-        Some(mut d) => {
-            d.value["keeps_secs"] = keeps.as_secs().into();
-            match h.doc_update(&d.name, d.value, d.revision).await {
-                // The host has given another sign.
-                Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-                Err(e) => Err(e.into()),
-            }
+    let later = last.and_then(|d| Some((d.value["owner"].as_i64()?, d)));
+    let Some((later, d)) = later.filter(|(later, _)| *later > owner) else {
+        withdrawn(h, host, owner, keeps).await?;
+        return Ok(None);
+    };
+    if d.value["holds_secs"] != 0 {
+        let now = hub_now(h, host).await?;
+        let seen = seen(h, host, now).await?;
+        if let Some(until) = seen.until.filter(|_| seen.answers) {
+            let left = (until - now).to_std().unwrap_or_default();
+            return Ok(Some(left.max(Duration::from_secs(1))));
         }
-        None => withdrawn(h, host, owner, keeps).await,
+    }
+    let sign = json!({"host":host,"owner":later,"holds_secs":0,"runs":false,
+        "keeps_secs":keeps.as_secs()});
+    match h.doc_update(&d.name, sign, d.revision).await {
+        // The host has given another sign.
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -282,9 +294,10 @@ impl Worker {
         Ok(())
     }
 
-    /// For how long a withdrawn sign says that the builds here are this builder's.
+    /// For how long a withdrawn sign says that the builds here are this host's: its own, and
+    /// those that another builder still finishes.
     fn keeps(&self, waits: &Waits) -> Duration {
-        if self.active.lock().unwrap().is_empty() {
+        if self.active.lock().unwrap().is_empty() && !self.any_beside() {
             return Duration::ZERO;
         }
         waits.alive_for
@@ -292,8 +305,13 @@ impl Worker {
 
     /// After the withdrawal, while builds still run here: withdraw the sign anew each time,
     /// so that no peer takes over these builds. A change of the waits does so at once, as the
-    /// last sign may not last until a later one. Never returns.
-    async fn beats_while_ending(&self, h: &dyn Hub, changes: &mut watch::Receiver<Shown>) {
+    /// last sign may not last until a later one. `at_once`: so does the first. Never returns.
+    async fn beats_while_ending(
+        &self,
+        h: &dyn Hub,
+        changes: &mut watch::Receiver<Shown>,
+        mut at_once: bool,
+    ) {
         let clock = h.clock();
         loop {
             // Not the interval in force: a change can have come just after the withdrawal.
@@ -305,9 +323,11 @@ impl Worker {
                 }
             };
             let due = clock.now() + every;
-            tokio::select! {
-                () = clock.until(due) => {}
-                _ = changes.changed() => {}
+            if !std::mem::take(&mut at_once) {
+                tokio::select! {
+                    () = clock.until(due) => {}
+                    _ = changes.changed() => {}
+                }
             }
             let mut signs = self.signs.lock().await;
             let waits = self.lane.cfg.waits.get();
@@ -317,7 +337,7 @@ impl Worker {
                 continue;
             }
             signs.every = match still_ending(h, &self.lane.cfg.host, signs.owner, keeps).await {
-                Ok(()) => next,
+                Ok(left) => left.map_or(next, |left| left.min(next)),
                 Err(error) => {
                     tracing::warn!(%error, "cannot say that builds still run here");
                     // The sign that the hub has was made for the former interval.
@@ -330,9 +350,8 @@ impl Worker {
     /// For a builder that has handed over: its owner task gives no sign any more. The first
     /// one comes at once, as the last of that task can be old.
     pub(super) async fn beats_after_handover(&self, h: &dyn Hub) {
-        self.signs.lock().await.every = Duration::ZERO;
         let mut changes = self.lane.cfg.waits.changes();
-        self.beats_while_ending(h, &mut changes).await;
+        self.beats_while_ending(h, &mut changes, true).await;
     }
 
     pub(super) async fn beat(&self, h: &dyn Hub) -> Result<()> {
@@ -360,7 +379,9 @@ impl Worker {
             tokio::select! {
                 biased;
                 () = opened => {}
-                () = self.beats_while_ending(h, &mut changes) => unreachable!("goes on for ever"),
+                () = self.beats_while_ending(h, &mut changes, false) => {
+                    unreachable!("goes on for ever")
+                }
             }
             if let Err(error) = self.beat(h).await {
                 tracing::warn!(%error, "cannot give a sign of life");

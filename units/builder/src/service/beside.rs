@@ -93,6 +93,11 @@ impl Worker {
         self.beside.builds.lock().unwrap().contains(id)
     }
 
+    /// Whether another process of this host runs any build.
+    pub(super) fn any_beside(&self) -> bool {
+        !self.beside.builds.lock().unwrap().is_empty()
+    }
+
     /// Whether a build in [`Worker::held_beside`] is still looked at once it is free.
     pub(super) fn follows_beside(&self) -> bool {
         !self.beside.left.load(SeqCst)
@@ -186,11 +191,16 @@ impl Worker {
     /// Some of its commands and checkouts belong to no build that it still held.
     async fn follow_process(&self, h: &Bus, process: String) -> Result<()> {
         self.end_left(h.as_ref(), &process).await?;
-        while let Err(error) = self.free_left(h.as_ref()).await {
-            tracing::warn!(%error, "cannot free the checkouts of another builder yet");
-            self.kept_pause(h.as_ref()).await;
-        }
+        self.sweep_left(h.as_ref()).await;
         Ok(())
+    }
+
+    /// [`Worker::free_left`], again until tree and the hub have said what is left.
+    async fn sweep_left(&self, h: &dyn Hub) {
+        while let Err(error) = self.free_left(h).await {
+            tracing::warn!(%error, "cannot free the checkouts of another builder yet");
+            self.kept_pause(h).await;
+        }
     }
 
     async fn follow_build(&self, h: &Bus, held: Held, place: queue::Hold) -> Result<()> {
@@ -274,9 +284,10 @@ impl Worker {
             return Ok(());
         };
         if d.value["host"] != self.lane.cfg.host {
-            // A peer took it over, but not the checkout that it had here.
+            // A peer took it over, but not the checkout that it had here. Its place is let go
+            // after this, and the process that had it can go on for hours.
             if had(&d.value, &self.lane.cfg.host) {
-                self.free_left(h.as_ref()).await?;
+                self.sweep_left(h.as_ref()).await;
             }
             return Ok(());
         }
