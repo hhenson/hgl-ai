@@ -3,7 +3,8 @@
 //! Every waiting step asks for it at every look at the pool, under the pool's lock. A pass
 //! over the host's processes for each running step at each question took all the time
 //! there was (hgl-ai#6298: about 400,000 reads a second, and a step of 0.4 GB waited 20
-//! minutes beside 100 GB free). So one reading serves every question of the next [`FRESH`].
+//! minutes beside 100 GB free). So one reading keeps steps waiting for the next [`FRESH`].
+//! A step starts only on a reading taken for it.
 use super::capacity::Capacity;
 use crate::container::{NONCE_ENV, valid_nonce};
 use std::collections::HashMap;
@@ -49,6 +50,11 @@ impl Readings {
 
     pub fn by(pass: fn() -> Bytes) -> Self {
         Self { pass, last: None }
+    }
+
+    /// The next question takes a reading of its own.
+    pub fn renew(&mut self) {
+        self.last = None;
     }
 
     pub fn get(
