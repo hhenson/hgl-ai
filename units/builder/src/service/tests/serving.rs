@@ -642,7 +642,17 @@ async fn a_step_reserves_what_the_records_show_after_a_start() {
     fs::remove_file(site.worker.lane.cfg.root.join("ledger/.peaks")).unwrap();
     site.worker = Worker::new(Lane::new(site.worker.lane.cfg.clone()).await.unwrap());
     site.worker.shows.send_replace(Some(1));
-    site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+    let mut foreign = site.saved(FIRST).await;
+    foreign["id"] = THIRD.into();
+    foreign["host"] = "another-host".into();
+    let name = key(THIRD);
+    site.h.doc_create(&name, foreign).await.unwrap();
+    let read = site.memory.gate(&format!("get:{name}"));
+    tokio::select! {
+        biased;
+        () = read.reached() => panic!("startup read a historical build by key"),
+        result = site.worker.reconcile_runs(site.h.clone()) => result.unwrap(),
+    }
     let mut fresh = site.ask(SECOND);
     fresh["replaces"] = FIRST.into();
     site.worker.submit(site.h.clone(), fresh).await.unwrap();
