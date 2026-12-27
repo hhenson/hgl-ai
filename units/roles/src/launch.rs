@@ -8,6 +8,7 @@ use crate::{
     job::Job,
     limits::{Limits, RUN_POLL_MS, TURN_GIB},
     note_send::TurnHandler,
+    prompt_line::PromptLine,
     redact::{redact, single_line},
     soft_limit,
 };
@@ -23,7 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::Command,
     sync::mpsc,
 };
@@ -599,6 +600,7 @@ pub async fn launch(
         binding.path(),
     )?;
     let endpoint = Endpoint::bind().await?;
+    let (mut line, stdin) = PromptLine::new()?;
     cmd.env("HGL_AI_SEAT", j.serves())
         .env("HGL_AI_ROLE", &j.role)
         .env("HGL_AI_TASK_DIR", dir)
@@ -609,7 +611,7 @@ pub async fn launch(
         )
         .env(ENDPOINT_ENV, endpoint.address())
         .env(TOKEN_ENV, endpoint.token())
-        .stdin(Stdio::piped())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -639,7 +641,6 @@ pub async fn launch(
     let mut child = child.context("launching capped adaptor")?;
     run.cap_spawned = true;
     let pid = child.id().unwrap() as i32;
-    let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let mut cap_result = Value::Null;
@@ -660,25 +661,24 @@ pub async fn launch(
     let marks = &marked;
     let turn = async {
         let write = async move {
-            // A recovery has to know the adaptor before it can have anything to do.
+            // A recovery has to know the adaptor before that can have anything to do. If this
+            // role ends first, the adaptor gets no end of its prompt, and starts nothing.
             let recorded = given.recorded(pid, adaptor, poll, over).await;
             let recorded = recorded.inspect_err(|e| {
                 tracing::error!("the run is stopped before its prompt: {e:#}");
                 stop();
             })?;
             if recorded {
-                stdin.write_all(prompt.as_bytes()).await?;
-                stdin.flush().await?;
+                line.write(&prompt).await?;
             }
-            // The adaptor has all of the prompt, and starts no model before its end, which is
-            // when `stdin` closes. Only now can a model be shown the merge.
+            // The adaptor has all of the prompt, and starts no model before its end.
+            // Only now can a model be shown the merge.
             if j.writes() {
                 let mark = handler.trees.mark_merge(dir, (true, false));
                 marks.set(Some(mark.inspect_err(|_| stop())?));
             }
-            drop(stdin);
             ensure!(recorded, "the run ended before it had its prompt");
-            anyhow::Ok(())
+            line.end().await
         };
         let seat = lines(stdout, |line| run.seat_line(line));
         let cap = lines(stderr, |line| {

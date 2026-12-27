@@ -367,21 +367,23 @@ mod tests {
         other.kill().await.unwrap();
     }
 
-    /// The realtime limit of this process, lowered to `max` first.
+    /// The hard realtime limit of this process.
     #[cfg(target_os = "linux")]
-    fn realtime(max: Option<u64>) -> libc::rlimit {
+    fn realtime() -> u64 {
         let mut limit = libc::rlimit {
-            rlim_cur: max.unwrap_or(0),
-            rlim_max: max.unwrap_or(0),
+            rlim_cur: 0,
+            rlim_max: 0,
         };
-        // SAFETY: both calls only read or write the struct.
-        unsafe {
-            if max.is_some() {
-                assert_eq!(libc::setrlimit(libc::RLIMIT_RTTIME, &limit), 0);
-            }
-            assert_eq!(libc::getrlimit(libc::RLIMIT_RTTIME, &mut limit), 0);
-        }
-        limit
+        // SAFETY: getrlimit only writes the struct.
+        let got = unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut limit) };
+        assert_eq!(got, 0);
+        limit.rlim_max
+    }
+
+    /// A finite limit that this account may set, also where it has one already.
+    #[cfg(target_os = "linux")]
+    fn finite() -> u64 {
+        realtime().min(1000)
     }
 
     /// An account with a hard limit gets no mark. The writer is as in the case below.
@@ -392,7 +394,13 @@ mod tests {
             return;
         }
         // This process is alone, so no other case has the limit.
-        realtime(Some(1000));
+        let limit = libc::rlimit {
+            rlim_cur: finite(),
+            rlim_max: finite(),
+        };
+        // SAFETY: setrlimit only reads the struct.
+        let set = unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &limit) };
+        assert_eq!(set, 0);
         let dir = tempfile::tempdir().unwrap();
         let runs = lock(&dir);
         let mut writer = Writer::start_as(&runs, r#"setsid env -i "$(command -v cat)""#).await;
@@ -416,11 +424,11 @@ mod tests {
         if !alone("a_writer_that_only_its_mark_ties_to_the_run_is_ended") {
             return;
         }
-        assert_eq!(
-            realtime(None).rlim_max,
-            libc::RLIM_INFINITY,
-            "this case needs an account without a hard RLIMIT_RTTIME"
-        );
+        if realtime() != libc::RLIM_INFINITY {
+            // The case above has what holds for such an account.
+            eprintln!("not run: this account has a hard RLIMIT_RTTIME, so a run gets no mark");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let runs = lock(&dir);
         for refused in [true, false] {
@@ -454,8 +462,9 @@ mod tests {
         let runs = lock(&dir);
         let known = runs.path.with_extension("known");
         for during in [true, false] {
-            let cat = r#"setsid prlimit --rttime=1000:1000 env -i "$(command -v cat)""#;
-            let mut writer = Writer::start_as(&runs, cat).await;
+            let max = finite();
+            let cat = format!(r#"setsid prlimit --rttime={max}:{max} env -i "$(command -v cat)""#);
+            let mut writer = Writer::start_as(&runs, &cat).await;
             let limits = std::fs::read(format!("/proc/{}/limits", writer.pid)).unwrap();
             assert!(!mark::has(
                 &limits,

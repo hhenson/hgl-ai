@@ -332,18 +332,14 @@ impl Given {
         poll: Duration,
         ended: &std::cell::Cell<bool>,
     ) -> Result<bool> {
-        /// Looks that may fail in a row, and those for an adaptor whose program has another
-        /// name than its command.
+        /// Looks that may fail in a row.
         const TRIES: u32 = 20;
-        let (mut failed, mut unnamed) = (0, 0);
+        let mut failed = 0;
         let mut wait = poll;
         while !ended.get() {
-            match self.look(cap, adaptor, unnamed >= TRIES) {
-                Ok(ties::Begun::Adaptor(_)) => return Ok(true),
-                Ok(begun) => {
-                    failed = 0;
-                    unnamed += u32::from(matches!(begun, ties::Begun::Session(_)));
-                }
+            match self.look(cap, adaptor) {
+                Ok(true) => return Ok(true),
+                Ok(false) => failed = 0,
                 Err(e) if failed >= TRIES => {
                     return Err(e.context("the processes of the run are not recorded"));
                 }
@@ -356,21 +352,14 @@ impl Given {
         Ok(false)
     }
 
-    /// [`ties::Begun::Adaptor`] once it is recorded, or with `any` the session of cap's
-    /// command in its place.
+    /// Whether the adaptor is there and recorded.
     #[cfg(target_os = "linux")]
-    fn look(&self, cap: i32, adaptor: &str, any: bool) -> Result<ties::Begun> {
-        use ties::Begun;
-        let begun = ties::begun(cap, adaptor, &|path: &std::path::Path| std::fs::read(path))?;
-        let proc = match begun {
-            Begun::Adaptor(proc) => proc,
-            Begun::Session(proc) if any => proc,
-            begun => return Ok(begun),
-        };
-        if self.record()?.contains_key(&proc) {
-            return Ok(Begun::Adaptor(proc));
-        }
-        Ok(Begun::No)
+    fn look(&self, cap: i32, adaptor: &str) -> Result<bool> {
+        let read = |path: &std::path::Path| std::fs::read(path);
+        Ok(match ties::adaptor(cap, adaptor, &read)? {
+            Some(proc) => self.record()?.contains_key(&proc),
+            None => false,
+        })
     }
 
     /// Record which processes the run has now.
@@ -601,11 +590,7 @@ mod imp {
             let members: Vec<Proc> = found.keys().copied().collect();
             let tied = known.extend(path, members.into_iter(), rest, &read)?;
             let live = |(_, bound): &(Proc, Bound)| !bound.gone() && !bound.exited();
-            found.extend(tied.procs.into_iter().filter(live));
-            // Those that are known end first. Then this one holds the checkout.
-            if tied.unsure && found.is_empty() {
-                anyhow::bail!("in-use");
-            }
+            found.extend(tied.into_iter().filter(live));
         }
         Ok(found)
     }

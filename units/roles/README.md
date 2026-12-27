@@ -40,11 +40,14 @@ refuses the environment of a process, that alone is no evidence
 `.run.known` has each process found to be of the run, by number and start
 time. It is written whole, before the adaptor gets its prompt and at each look
 of a recovery, before any signal. The role holds the prompt back until the
-adaptor is recorded, so no model has a task before that. A process is tied by
-that record, by a known one that it descends from or that leads its group or
-session, or by the slice that the run's cap made. Where only the number of a
-known process that is gone ties it, the checkout is `in-use` and it gets no
-signal. For a run that nobody has looked at yet each process also inherits a
+adaptor is recorded, so no model has a task before that. If the role dies
+first, the adaptor's read of its prompt fails, and it starts nothing: its
+stdin is a socket that has an end only once the prompt is whole. A process is
+tied by that record, by a known one that it descends from or that leads its
+group or session, or by the slice that the run's cap made. The number of a
+known one that is gone counts until half of `pid_max` processes began since:
+up to there no other process can have had it. Later it is no evidence.
+For a run that nobody has looked at yet each process also inherits a
 mark, made from the run ID: a hard `RLIMIT_RTTIME` so high that it limits
 nothing. A soft limit stays as it is, and an account that has a hard limit
 gets no mark. To have no mark is no evidence. Recovery clears the run ID
