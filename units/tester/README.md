@@ -151,16 +151,17 @@ queued ones again. Independent runs of one task can use separate places
 at once. A lock protects changes to the shared parent directory. Updates to
 a run record must match its revision.
 
-The concurrency test for hgl-ai#6248 holds 13 synthetic runs of one task
-at their first scheduling decision. The table gives the expected counts
-for simultaneous arrivals of distinct units. These counts cannot tell how
-much of the queue time in hgl-ai#5974 would have been saved.
+In the synthetic replay for hgl-ai#6248, 13 different units of one task
+arrive together. Each occupies one place for one tick. The old task lock
+admits one run at a time. The new queue fills the free places. The test
+`queue_times_with_and_without_the_task_lock` sums the time each run waits
+to start. Live performance is measured after deployment.
 
-| Host places | Started under the old task lock | Started now | Still queued now |
-| ---: | ---: | ---: | ---: |
-| 1 | 1 | 1 | 12 |
-| 2 | 1 | 2 | 11 |
-| 13 | 1 | 13 | 0 |
+| Free places | Immediate starts before | Immediate starts after | Total wait before (ticks) | Total wait after (ticks) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 1 | 78 | 78 |
+| 2 | 1 | 2 | 78 | 36 |
+| 13 | 1 | 13 | 78 | 0 |
 
 A gate's run that is still `queued` when a newer gate build passes for the same pull
 request, unit, platform and processor ends as not run (hgl-ai#4606). Its reason starts

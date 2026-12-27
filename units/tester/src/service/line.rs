@@ -206,7 +206,7 @@ fn queue_times_with_and_without_the_task_lock() {
     // be acquired before joining the host line and lasted until completion.
     fn waits(slots: u32, trace: &[(u64, u64)], task_lock: bool) -> Vec<u64> {
         let mut line = Line::new(slots);
-        let mut ends = HashMap::new();
+        let mut ends = HashMap::<String, u64>::new();
         let mut previous_end = 0;
         let mut waits = Vec::new();
         for (n, &(arrival, duration)) in trace.iter().enumerate() {
@@ -241,6 +241,20 @@ fn queue_times_with_and_without_the_task_lock() {
     assert_eq!(waits(2, &trace, true), [0, 8, 10, 0]);
     assert_eq!(waits(2, &trace, false), [0, 0, 2, 0]);
     assert_eq!(waits(1, &trace, true), waits(1, &trace, false));
+
+    // Synthetic replay: thirteen distinct units arrive together and each
+    // occupies a place for one tick. Compare at identical host capacity.
+    let trace = [(0, 1); 13];
+    for (slots, total) in [(1, 78), (2, 36), (13, 0)] {
+        let before = waits(slots, &trace, true);
+        let after = waits(slots, &trace, false);
+        for (n, (&old, &new)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(old, n as u64);
+            assert_eq!(new, n as u64 / u64::from(slots));
+        }
+        assert_eq!(before.iter().sum::<u64>(), 78);
+        assert_eq!(after.iter().sum::<u64>(), total);
+    }
 }
 
 #[test]

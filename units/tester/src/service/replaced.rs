@@ -211,9 +211,8 @@ mod tests {
         plan::event(p.connect("tester").as_ref(), "test-a", id, &m, &m.body).unwrap()
     }
 
-    /// #5974 had thirteen runs of one task. With no other task present,
-    /// one place models the old task semaphore. Replay the same arrivals
-    /// with spare places, holding every decision before any run can finish.
+    /// Hold each of thirteen synthetic runs at its first scheduling
+    /// decision so no place can be reused before all units arrive.
     #[tokio::test(start_paused = true)]
     async fn thirteen_units_of_one_task_can_fill_the_available_places() -> Result<()> {
         let e = Examples::new();
