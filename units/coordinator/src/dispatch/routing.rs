@@ -15,6 +15,7 @@ use crate::{
     tuning::Tuning,
     unrun::Limits,
 };
+use futures::future::BoxFuture;
 use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -255,6 +256,12 @@ struct Intent {
     // The EVT place of the architect's objection that a send-back is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     objection: Option<u64>,
+    // The EVT place of the designer's edits that a send-back has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edits: Option<u64>,
+    // The note has less than the whole of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    excerpt: bool,
     // The note has none of its text, so no Ready can dispute it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     untold: bool,
@@ -343,6 +350,8 @@ impl Intent {
             conflict: None,
             clash: None,
             objection: None,
+            edits: None,
+            excerpt: false,
             untold: false,
             stamp: None,
             answered: None,
@@ -944,7 +953,7 @@ impl Handling<'_> {
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let routed = async {
             loop {
-                if let ControlFlow::Break(later) = self.routed(hub, task, trigger).await? {
+                if let ControlFlow::Break(later) = self.boxed_routed(hub, task, trigger).await? {
                     return Ok(later);
                 }
             }
@@ -990,6 +999,18 @@ impl Handling<'_> {
             self.see_held(hub, j, rev, trigger).await?;
         }
         Ok(j.row.held)
+    }
+
+    /// [`Self::routed`] on the heap. A debug build makes a future on the stack before
+    /// it moves it there. In a call of its own that room is free again before the
+    /// future runs, which it is not where an async function boxes it.
+    fn boxed_routed<'b>(
+        &'b self,
+        hub: &'b dyn Hub,
+        task: &'b Task,
+        trigger: u64,
+    ) -> BoxFuture<'b, Result<ControlFlow<Option<Later>>>> {
+        Box::pin(self.routed(hub, task, trigger))
     }
 
     /// Gives when to try the land ask again, if it waits for the lander, or that
@@ -1189,6 +1210,12 @@ impl Handling<'_> {
                 return Ok(ControlFlow::Continue(()));
             };
             let read = read.as_ref();
+            // The author has a send-back from before the designer's turn was
+            // over. One more has the edits, with all that still stands.
+            let edits = read.and_then(contract_read::Gate::edits);
+            if edits.is_some_and(|e| j.row.routing.lacks(e)) {
+                sendback = None;
+            }
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
             let signer = control(&rules, "architect");
@@ -1288,12 +1315,16 @@ impl Handling<'_> {
                 let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(o.place());
                 let told = withheld.as_ref().filter(undisputed);
                 objections.extend(told.map(Withheld::objection));
+                let raised = sendback::Raised {
+                    objections: &objections,
+                    edits,
+                };
                 // The implementor that takes over must leave the reviewer
                 // that may still be bound independent. Settle that bind first.
                 if let Some(order) = &j.row.routing.review
                     && !order.sent
                     && order.step().is_some()
-                    && sendback::starts(&j.row, c, &pool, &objections, (known, newer))
+                    && sendback::starts(&j.row, c, &pool, raised, (known, newer))
                 {
                     let order = order.clone();
                     self.supplant(hub, &mut j, &order).await?;
@@ -1309,14 +1340,16 @@ impl Handling<'_> {
                     &j.row,
                     c,
                     &pool,
-                    &objections,
+                    raised,
                     entry,
                     &tuning,
                 )
                 .await?;
                 // An objection that the author cannot answer, sent alone, would
                 // keep the reviewer from the answer to a dispute. It waits.
-                let alone = objections.len() == 1 && j.row.faults(entry).is_empty();
+                let alone = objections.len() == 1
+                    && raised.edits.is_none()
+                    && j.row.faults(entry).is_empty();
                 if dispute.is_some() && alone {
                     sendback = sendback.filter(|back| !back.untold);
                 }
