@@ -3,7 +3,7 @@
 //! own mark, so no clock of a builder counts.
 use super::*;
 use crate::waits::{Shown, Waits};
-use hgl_ai_kit::clock::Time;
+use hgl_ai_kit::{Revisions, clock::Time};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -147,6 +147,8 @@ async fn still_ending(
             return Ok(Some(left.max(Duration::from_secs(1))));
         }
     }
+    // Never for a shorter time: that builder can still end builds of its own.
+    let keeps = keeps.max(lasts(&d.value, "keeps_secs"));
     let sign = json!({"host":host,"owner":later,"holds_secs":0,"runs":false,
         "keeps_secs":keeps.as_secs()});
     match h.doc_update(&d.name, sign, d.revision).await {
@@ -154,6 +156,33 @@ async fn still_ending(
         Ok(_) | Err(HubError::Conflict { .. }) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Wait for a sign of a later start that can end before the next look, by waits that this
+/// builder does not know: for how long it lasts. One that covers the builds here for as long
+/// as this builder's own would, as after [`still_ending`], is none.
+async fn other_sign(given: &mut Option<Revisions>, owner: i64, keeps: Duration) -> Duration {
+    loop {
+        let Some(signs) = given.as_mut() else {
+            return std::future::pending().await;
+        };
+        let Some(Ok(d)) = signs.next().await else {
+            // Watched again after the next look.
+            *given = None;
+            continue;
+        };
+        let (holds, kept) = (lasts(&d.value, "holds_secs"), lasts(&d.value, "keeps_secs"));
+        let later = d.value["owner"].as_i64().is_some_and(|o| o > owner);
+        if later && (!holds.is_zero() || kept < keeps) {
+            return holds.max(kept);
+        }
+    }
+}
+
+/// The time `k` of a sign.
+fn lasts(sign: &Value, k: &str) -> Duration {
+    let secs = Duration::from_secs(sign[k].as_u64().unwrap_or(0));
+    secs.min(crate::waits::MOST_ALIVE_FOR)
 }
 
 /// The hub's time now, from a write by the builder of `here`.
@@ -214,18 +243,14 @@ pub(super) async fn seen(h: &dyn Hub, host: &str, now: Time) -> Result<Seen> {
             refuses: false,
         });
     };
-    let lasts = |k: &str| {
-        let secs = Duration::from_secs(sign.value[k].as_u64().unwrap_or(0));
-        secs.min(crate::waits::MOST_ALIVE_FOR)
-    };
-    let holds = lasts("holds_secs");
+    let holds = lasts(&sign.value, "holds_secs");
     let until = sign.created + holds;
     // A withdrawal never holds, even if it was written after the scan that gave us `now`.
     let answers = !holds.is_zero() && now < until;
     Ok(Seen {
         last: Some(sign.created),
         until: Some(until),
-        keeps: Some(until.max(sign.created + lasts("keeps_secs"))),
+        keeps: Some(until.max(sign.created + lasts(&sign.value, "keeps_secs"))),
         answers,
         runs: answers && sign.value["runs"] == true,
         refuses: sign.value["refuses"] == true,
@@ -305,28 +330,41 @@ impl Worker {
 
     /// After the withdrawal, while builds still run here: withdraw the sign anew each time,
     /// so that no peer takes over these builds. A change of the waits does so at once, as the
-    /// last sign may not last until a later one. `at_once`: so does the first. Never returns.
+    /// last sign may not last until a later one. Never returns. `handed`: another builder may
+    /// give signs of this host by now, and the first look comes at once.
     async fn beats_while_ending(
         &self,
         h: &dyn Hub,
         changes: &mut watch::Receiver<Shown>,
-        mut at_once: bool,
+        handed: bool,
     ) {
         let clock = h.clock();
+        let (mut given, mut at_once) = (None, handed);
         loop {
             // Not the interval in force: a change can have come just after the withdrawal.
-            let every = {
+            let (owner, every) = {
                 let signs = self.signs.lock().await;
-                match signs.withdrawn {
+                let every = match signs.withdrawn {
                     true => signs.every,
                     false => self.lane.cfg.waits.get().alive_every,
-                }
+                };
+                (signs.owner, every)
             };
+            // Before the look, so that no sign after it is missed.
+            if handed && given.is_none() && h.host().is_some() {
+                given = h.doc_watch(&name(&self.lane.cfg.host)).await.ok();
+            }
+            let keeps = self.keeps(&self.lane.cfg.waits.get());
             let due = clock.now() + every;
             if !std::mem::take(&mut at_once) {
                 tokio::select! {
                     () = clock.until(due) => {}
                     _ = changes.changed() => {}
+                    lasts = other_sign(&mut given, owner, keeps) => {
+                        // Also for the next try, if this look fails.
+                        let mut signs = self.signs.lock().await;
+                        signs.every = signs.every.min(lasts.max(Duration::from_secs(1)));
+                    }
                 }
             }
             let mut signs = self.signs.lock().await;

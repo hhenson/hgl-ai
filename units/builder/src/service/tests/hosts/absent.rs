@@ -813,6 +813,52 @@ async fn a_next_builder_that_stops_leaves_no_gap_for_the_builds_of_the_old_one()
     }
 }
 
+/// The next builder reads shorter waits just after the old one has looked, which knows nothing
+/// of them. Then it is killed, or it stops.
+#[tokio::test(start_paused = true)]
+async fn a_shorter_sign_of_the_next_builder_leaves_no_gap_for_the_builds_of_the_old_one() {
+    for stops in [false, true] {
+        let (memory, clock) = fleet();
+        let site = handed_over(&memory, &clock).await;
+        let h = site.h.as_ref();
+        let mut cfg = site.worker.lane.cfg.clone();
+        cfg.waits = Default::default();
+        let next = Worker::new(Lane::for_shell(cfg).await.unwrap());
+        next.signs.lock().await.owner = 1;
+        let _beside = next.look_beside(h).await.unwrap();
+        next.admit();
+        next.beat(h).await.unwrap();
+        let finish = site.worker.finish_held(h);
+        tokio::pin!(finish);
+        assert!(finish.as_mut().now_or_never().is_none());
+
+        let second = chrono::Duration::seconds(1);
+        clock.advance(second);
+        next.lane.cfg.waits.set(Waits {
+            alive_every: std::time::Duration::from_secs(1),
+            alive_for: std::time::Duration::from_secs(2),
+            ..Waits::default()
+        });
+        next.beat(h).await.unwrap();
+        if stops {
+            next.withdraw(h).await.unwrap();
+        }
+        let peer = memory.connect("builder.host-b");
+        let grace = std::time::Duration::from_secs(5);
+        for _ in 0..12 {
+            assert!(finish.as_mut().now_or_never().is_none());
+            clock.advance(second);
+            let gone = alive::is_absent(&peer, MAC, LINUX, grace).await;
+            assert!(!gone.unwrap(), "{stops} {}", clock.now());
+        }
+        let sign = doc(h, SIGN).await;
+        assert_eq!(
+            (&sign["owner"], &sign["keeps_secs"]),
+            (&json!(1), &json!(120))
+        );
+    }
+}
+
 /// The builds here must still be ended and waited for meanwhile.
 #[tokio::test(start_paused = true)]
 async fn a_first_sign_after_a_handover_that_fails_is_given_after_an_interval() {

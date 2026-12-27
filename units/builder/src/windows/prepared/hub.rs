@@ -2,9 +2,11 @@
 use super::{BuilderRoot, Directory, Inspect, Source, fetch, inspect, start};
 use crate::windows_hub::{self, Backend};
 use anyhow::{Context, Result, ensure};
+use futures::future::Either;
 use hgl_ai_kit::{
     UtcClock,
     hub::nats::NatsHub,
+    service::scm,
     settings::{self, HubSettings},
     way,
 };
@@ -115,18 +117,37 @@ impl Backend for Native {
     }
 }
 
-pub fn serve() -> Result<()> {
+fn progress() {
+    if let Err(error) = scm::progress() {
+        tracing::warn!(%error, "cannot report builder progress to SCM");
+    }
+}
+
+pub fn serve(stop: Option<scm::Stop>) -> Result<()> {
     let path = settings::process_path()?;
     let cfg: Settings = settings::load_from(&path, "builder")?;
     let server: HubSettings = settings::load_from(&path, "hub")?;
     let root = Arc::new(BuilderRoot::open(&cfg.root)?);
     let backend = Native::new(std::env::current_exe()?, root.clone(), cfg.source.as_ref())?;
     tokio::runtime::Runtime::new()?.block_on(async {
-        let mut handover = tokio::signal::windows::ctrl_break()?;
-        let mut interrupt = tokio::signal::windows::ctrl_c()?;
+        let stop = match stop {
+            Some(stop) => Either::Left(async move { stop.recv().await }),
+            None => {
+                let mut handover = tokio::signal::windows::ctrl_break()?;
+                let mut interrupt = tokio::signal::windows::ctrl_c()?;
+                Either::Right(async move {
+                    tokio::select! {
+                        _ = handover.recv() => (),
+                        _ = interrupt.recv() => (),
+                    }
+                })
+            }
+        };
+        progress();
         let hub =
             NatsHub::connect(&server.url, &server.credential_path()?, Arc::new(UtcClock)).await?;
-        let (mut service, worker) = windows_hub::start(
+        progress();
+        let (service, worker) = windows_hub::start(
             Arc::new(hub),
             &cfg.host,
             &cfg.repo,
@@ -143,27 +164,7 @@ pub fn serve() -> Result<()> {
             let lock = root.root.lock("builder.lock", true);
             drop(send.send(lock));
         })?;
-        let _lead = tokio::select! {
-            held=lead=>held??.context("missing builder lock")?,
-            _=handover.recv()=>return Ok(service.stop().await?),
-            _=interrupt.recv()=>return Ok(service.stop().await?),
-            _=service.wait(|_|false)=>return Ok(service.join().await?),
-        };
-        let drain = worker.handover();
-        let mut jobs = tokio::spawn(worker.run());
-        let joined = tokio::select! {
-            _=handover.recv()=>false,
-            _=interrupt.recv()=>false,
-            _=service.wait(|_|false)=>true,
-            result=&mut jobs=>{ service.stop().await?; return result?; }
-        };
-        drain();
-        jobs.await??;
-        if joined {
-            service.join().await?;
-        } else {
-            service.stop().await?;
-        }
-        Ok(())
+        let lock = async { lead.await??.context("missing builder lock") };
+        worker.serve(service, lock, stop, progress).await
     })
 }

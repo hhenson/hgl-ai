@@ -142,6 +142,14 @@ Start the replacement alongside the old service. Standby answers health
 and published reads. Ctrl+Break to the old service group drains its current
 build and leaves queued IDs for the replacement.
 
+For Windows Service Control Manager (SCM), use
+`hgl-ai-builder.exe builder serve --service` in each own-process entry.
+A and B share the builder account, `HGL_AI_HOST_FILE` and root. Both report
+running once healthy, including standby. Check the instance ID from `up`
+against health to identify the active builder. Stop or preshutdown drains
+like Ctrl+Break. The old builder holds `builder.lock` through drain. Set
+`[kit] scm_stop_hint` to cover the longest build left to finish.
+
 ## Running
 
 `hgl-ai-builder builder serve` reads the kit's hub settings and

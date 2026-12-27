@@ -45,6 +45,7 @@ resources [HOST]                            the step figures in force, and what 
 recipe FILE                                 read a tests.toml
 health                                      check the settings of this host
 serve                                       be this host's tester
+serve --service                             run under the Windows service control manager
 A worker reads the logs of its own task alone.";
 /// `test override` alone. `skip` and `unskip` are the kit's.
 const WAYS: &str = "\
@@ -114,27 +115,59 @@ impl Command for Test {
         } else if cmd == "resources" {
             parse_resources_args(args)?;
         }
-        // Before all waits: a roll can replace the file meanwhile.
-        let program = (cmd == "serve").then(crate::exec::own::running);
-        tokio::runtime::Runtime::new()?.block_on(async {
-            let Some(program) = program else {
-                // In a turn this is the turn's relay, and no setting is read.
-                let hub = command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?))
-                    .await?;
-                return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
-            };
-            let program = program.context("cannot open the tester's own program")?;
+        if cmd == "serve" {
+            #[cfg(windows)]
+            if args == ["--service"] {
+                // The kit has parsed --host-file. Dispatch on the main thread,
+                // before creating a runtime or opening a connection.
+                hgl_ai_kit::service::scm::dispatch(|stop| {
+                    run_tester(settings::process_path()?, || Ok(service_stop(stop.recv())))
+                        .map(drop)
+                })?;
+                return Ok(Done::new(Value::Null, ""));
+            }
             ensure!(args.is_empty(), "unexpected arguments");
-            let path = ctx.host_file()?;
-            let config: HubSettings = settings::load_from(&path, "hub")?;
-            let credential = config.credential_path()?;
-            let hub = NatsHub::connect(&config.url, &credential, Arc::new(UtcClock)).await?;
-            let mut cfg: Settings = settings::load_from(&path, "tester")?;
-            cfg.host_file = Some(path);
-            serve(Arc::new(hub), program, cfg, stops()?).await
+            return run_tester(ctx.host_file()?, stops);
+        }
+        tokio::runtime::Runtime::new()?.block_on(async {
+            // In a turn this is the turn's relay, and no setting is read.
+            let hub =
+                command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?)).await?;
+            client(hub.as_ref(), cmd, args, ctx.request.clone()).await
         })
     }
 }
+
+fn run_tester<S: Stream<Item = ()> + Unpin>(
+    path: std::path::PathBuf,
+    stops: impl FnOnce() -> Result<S>,
+) -> Result<Done> {
+    // Before all waits: a roll can replace the file meanwhile.
+    let program = crate::exec::own::running().context("cannot open the tester's own program")?;
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let config: HubSettings = settings::load_from(&path, "hub")?;
+        let credential = config.credential_path()?;
+        let hub = NatsHub::connect(&config.url, &credential, Arc::new(UtcClock)).await?;
+        let mut cfg: Settings = settings::load_from(&path, "tester")?;
+        cfg.host_file = Some(path);
+        progress();
+        serve(Arc::new(hub), program, cfg, stops()?).await
+    })
+}
+
+/// Only the console has a second signal that can cut a drain short.
+#[cfg(any(windows, test))]
+pub(crate) fn service_stop(stop: impl Future<Output = ()>) -> impl Stream<Item = ()> + Unpin {
+    Box::pin(stream::once(stop))
+}
+
+fn progress() {
+    #[cfg(windows)]
+    if let Err(error) = hgl_ai_kit::service::scm::progress() {
+        tracing::warn!(%error, "cannot report tester progress to SCM");
+    }
+}
+
 fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
@@ -204,6 +237,7 @@ pub async fn serve_lane(
             let (hub, open) = worker.standby(h.clone())?;
             (hub, Some(open))
         };
+        progress();
         let mut service =
             Tester::service(hub).boot(way::boot().context("cannot read boot")?, Some(&host));
         // The kit reads the id itself only where the unit gives no boot.
@@ -214,21 +248,21 @@ pub async fn serve_lane(
             .start(Tester::new(contracts, worker.clone()))
             .await?;
         if let Some(open) = open {
-            let take = async {
-                lock = Some(FileLock::wait(path).await?);
-                tracing::info!("the other tester has ended: taking work");
-                begin(&worker, &h).await
-            };
             let begun = tokio::select! {
-                begun = take => begun,
+                biased;
                 _ = running.wait(|_| false) => return Ok(running.join().await?),
-                Some(()) = stops.next() => return Ok(running.stop().await?),
+                begun = take_over(&worker, &h, &mut stops, &mut lock, FileLock::wait(path)) => begun,
             };
-            if begun.is_err() {
-                let _ = running.stop().await;
-                return begun;
+            match begun {
+                Ok(true) => {
+                    open.send_replace(true);
+                }
+                Ok(false) => return Ok(running.stop().await?),
+                Err(error) => {
+                    let _ = running.stop().await;
+                    return Err(error);
+                }
             }
-            open.send_replace(true);
         }
         tokio::select! {
             // Closing the runner's status channel wakes this wait.
@@ -242,16 +276,54 @@ pub async fn serve_lane(
     // including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
     drop(lock);
+    progress();
     served?;
     display(json!({"stopped":true}))
 }
+
+/// A stop can arrive inside the poll that returns the lock or finishes
+/// recovery. Recheck after each, before writing figures or opening dispatch.
+pub(crate) async fn take_over(
+    worker: &Worker,
+    h: &Arc<dyn Hub>,
+    stops: &mut (impl Stream<Item = ()> + Unpin),
+    lock: &mut Option<FileLock>,
+    grant: impl Future<Output = std::io::Result<FileLock>>,
+) -> Result<bool> {
+    use futures::FutureExt;
+    let stop = next_stop(stops);
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        guard = grant => *lock = Some(guard?),
+    }
+    let activate = tokio::select! {
+        biased;
+        () = &mut stop => return Ok(false),
+        ready = prepare(worker, h) => ready?,
+    };
+    if stop.now_or_never().is_some() {
+        return Ok(false);
+    }
+    activate();
+    tracing::info!("the other tester has ended: taking work");
+    Ok(true)
+}
+
+pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+    let activate = prepare(worker, h).await?;
+    activate();
+    Ok(())
+}
+
 /// Take work, with `tester.lock` held. The step figures come first, however long the hub
 /// takes to give them, so that no queued run starts under those of the host file alone.
-pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+async fn prepare<'a>(worker: &'a Worker, h: &Arc<dyn Hub>) -> Result<impl FnOnce() + 'a> {
     // Before the host's row is written, which may be another host's.
     worker.check_identity(h.as_ref())?;
     worker.follow_figures(h.clone()).await;
-    worker.start(h.clone()).await
+    worker.prepare(h.clone()).await
 }
 /// Take no more messages and begin no more runs, and wait for those that run.
 async fn finish(
@@ -261,15 +333,12 @@ async fn finish(
 ) -> Result<()> {
     worker.quiesce();
     tracing::info!("stopping: no new test starts, a second signal ends those that run");
-    let again = async {
-        if stops.next().await.is_none() {
-            std::future::pending().await
-        }
-    };
+    let again = next_stop(stops);
     tokio::pin!(again);
     let Some(stopped) = running.stop_unless(&mut again).await else {
         return Ok(());
     };
+    progress();
     // Say so now: the exit waits for the runs.
     if let Err(error) = &stopped {
         tracing::error!(%error, "the service failed as it stopped");
@@ -285,6 +354,30 @@ async fn finish(
     }
     Ok(stopped?)
 }
+
+async fn next_stop(stops: &mut (impl Stream<Item = ()> + Unpin)) {
+    if stops.next().await.is_none() {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_second_console_signal_can_force_a_stop() {
+    use futures::FutureExt;
+
+    let stop = tokio::sync::Notify::new();
+    let mut service = service_stop(stop.notified());
+    assert!(futures::poll!(service.next()).is_pending());
+    stop.notify_one();
+    assert_eq!(service.next().await, Some(()));
+    stop.notify_one();
+    assert!(next_stop(&mut service).now_or_never().is_none());
+
+    let mut console = stream::iter([(), ()]);
+    assert_eq!(console.next().await, Some(()));
+    assert!(next_stop(&mut console).now_or_never().is_some());
+}
+
 fn override_id(value: &str) -> Result<&str> {
     ensure!(hgl_ai_kit::hub::is_id(value), "invalid request id");
     Ok(value)
@@ -981,6 +1074,7 @@ fn help_reads_no_host_file_and_no_relay() {
             "resources [HOST]",
             "log RUN [--step STEP]",
             "again RUN",
+            "serve --service",
         ] {
             assert!(done.text.contains(command), "{}", done.text);
         }
