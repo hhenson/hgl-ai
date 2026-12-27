@@ -28,7 +28,13 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn has_tool(&self, _: &str) -> Result<bool, HostError> {
         Ok(true)
     }
-    fn tool_blocked(&self, tool: &str, _: &Path, _: &Cancel) -> Option<String> {
+    fn tool_blocked(
+        &self,
+        tool: &str,
+        _: &[(String, String)],
+        _: &Path,
+        _: &Cancel,
+    ) -> Option<String> {
         if tool == "stopped-while-probing" {
             // Scheduling runs on the test's thread: the stop lands during the probe.
             STOP_IN_PROBE.take().expect("armed by the test").cancel();
@@ -1179,6 +1185,26 @@ fn a_blocked_tool_leaves_its_step_not_run_and_the_rest_run() {
         Some("needs tool:sandboxed: denied here")
     );
     assert!(result.steps[0].log.is_none());
+}
+
+/// hgl-ai#6124: a step names its compiler in `CC` or `CXX` and in no need. A value for all
+/// steps says nothing of one.
+#[test]
+fn a_blocked_compiler_that_a_step_names_leaves_the_step_not_run() {
+    let recipe = "repo='fixture'\nenv={CXX='sandboxed'}\n\
+                  [[step]]\nname='compiles'\nrun='true'\nenv={CC='sandboxed'}\n\
+                  [[step]]\nname='other'\nrun='true'\n";
+    let build = Build::from_recipe(Recipe::parse(recipe).unwrap());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(step.name, "other");
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&result), [StepStatus::NotRun, StepStatus::Pass]);
+    assert_eq!(
+        result.steps[0].reason.as_deref(),
+        Some("needs CC=sandboxed: denied here")
+    );
 }
 
 #[test]
