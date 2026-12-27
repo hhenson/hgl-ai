@@ -286,6 +286,8 @@ async fn a_build_takes_no_place_again_once_its_builder_stops() {
     let h = site.h.as_ref();
     let (_, busy) = follower_behind_a_failed_leader(&site).await;
     lose.store(true, std::sync::atomic::Ordering::SeqCst);
+    let none = tokio::sync::mpsc::unbounded_channel().1;
+    let mut armed = std::mem::replace(&mut site.armed, none);
     let landing = site.worker.cleanup.lock().await;
     let mut task = no_owner_task();
     let mut handing = Box::pin(site.worker.hand_over(h, &mut task));
@@ -293,7 +295,10 @@ async fn a_build_takes_no_place_again_once_its_builder_stops() {
     drop(busy);
     let retry = crate::waits::Waits::default().result_retry;
     let retry = chrono::Duration::from_std(retry).unwrap();
-    while site.armed.recv().await.unwrap() != retry {}
+    tokio::select! {
+        () = async { while armed.recv().await.unwrap() != retry {} } => {}
+        row = site.ended(SECOND) => panic!("ended and not queued again: {row}"),
+    }
     assert!(!lose.load(std::sync::atomic::Ordering::SeqCst));
     site.clock.advance(chrono::Duration::hours(1));
     site.worker.drained().await;

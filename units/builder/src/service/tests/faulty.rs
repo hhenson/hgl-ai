@@ -168,6 +168,10 @@ impl Hub for Faulty {
         let done = self.hub.doc_update(name, value.clone(), revision);
         self.call("put", name, &value, done).await
     }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        let done = self.hub.doc_delete(name, revision);
+        self.call("delete", name, &Value::Null, done).await
+    }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }

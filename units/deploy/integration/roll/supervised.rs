@@ -33,7 +33,9 @@ fn a_verb_and_its_children_end_with_the_caller() {
     // Nobody writes to this one, so its readers stay.
     let (never, _writer) = std::io::pipe().unwrap();
     let ran = std::thread::spawn(move || {
-        let mut command = shell("cat <&2 & echo up; cat <&2");
+        // The child signals readiness itself. After that the shell only waits,
+        // so cancellation cannot race the creation of another process.
+        let mut command = shell("(printf 'up\\n'; read -r line <&2) & wait");
         command.stdout(Stdio::from(held)).stderr(Stdio::from(never));
         run(peer, &mut command).unwrap()
     });
