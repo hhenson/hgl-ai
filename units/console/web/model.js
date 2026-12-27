@@ -1067,7 +1067,7 @@ export function story(rows, reviews, now, current = null) {
 // ---- Health ---------------------------------------------------------------------------
 
 const PURPOSES = {
-  iterate: "to try a change",
+  iterate: "TEST",
   ready: "for a review",
   gate: "to land",
   custom: "as asked by a role",
