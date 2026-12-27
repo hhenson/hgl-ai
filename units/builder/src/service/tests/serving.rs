@@ -1341,6 +1341,227 @@ async fn wait_for_checkout(before_registration: bool) {
     site.worker.drained().await;
 }
 
+/// #5993. The writer of an expired build may never end. Its checkout stays reserved, but a
+/// queued build of the change does not hold the landing line behind it for good.
+#[tokio::test(start_paused = true)]
+async fn a_checkout_that_is_never_freed_ends_the_builds_that_wait_for_it() {
+    const FOURTH: &str = "20261218-163500-4c2a22";
+    let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let make = site.hold_make().await;
+    site.submit(SECOND).await;
+    site.worker.slots.asked().await;
+    // The wait behind a build that still runs does not count.
+    site.clock.advance(chrono::Duration::minutes(15));
+    assert_eq!(site.ended(FIRST).await["status"], "not-run");
+    let limit = std::time::Duration::from_secs(20 * 60);
+    site.worker.lane.cfg.waits.set(crate::waits::Waits {
+        build_limit: limit,
+        ..Default::default()
+    });
+    let whole = chrono::Duration::from_std(limit).unwrap();
+    while site.armed.recv().await.unwrap() != whole {}
+    assert_eq!(site.saved(SECOND).await["status"], "queued");
+
+    site.clock.advance(whole);
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    // The coordinator asks again for a host fault, not for a build that was ended.
+    assert!(row["not_run_cause"].is_null(), "{row}");
+    let reason = row["reason"].as_str().unwrap();
+    assert!(reason.contains(FIRST) && reason.contains("1200s"), "{row}");
+    // Another try does not wait as long again.
+    site.submit(THIRD).await;
+    assert_eq!(site.ended(THIRD).await["status"], "not-run");
+    site.worker.drained().await;
+    assert!(site.worker.kept.has(FIRST));
+    assert!(site.script.tree.lock().unwrap().events.is_empty());
+    let told = |id: &str| {
+        let stored = site.memory.stored();
+        let of = |s: &&hgl_ai_kit::hub::memory::Stored| {
+            s.subject == "evt.builder.not_run" && s.decode().unwrap().body["id"] == id
+        };
+        stored.iter().filter(of).count()
+    };
+    assert_eq!([told(FIRST), told(SECOND), told(THIRD)], [1, 1, 1]);
+
+    drop(make);
+    let rows = site.h.doc_watch(&key(FIRST)).await.unwrap();
+    let mut free =
+        rows.filter(|row| std::future::ready(row.as_ref().unwrap().value["taking_tree"].is_null()));
+    free.next().await.unwrap().unwrap();
+    site.submit(FOURTH).await;
+    assert_eq!(site.ended(FOURTH).await["status"], "pass");
+    site.worker.drained().await;
+}
+
+/// FIRST has expired, and its writer keeps the checkout until the sender is dropped.
+async fn expired(site: &Site) -> mpsc::Sender<()> {
+    site.list_build();
+    let make = site.hold_make().await;
+    site.clock.advance(chrono::Duration::minutes(15));
+    assert_eq!(site.ended(FIRST).await["status"], "not-run");
+    make
+}
+
+/// The hub never answers the write that says what the build waits for.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_queue_report_holds_up_neither_the_deadline_nor_an_end() {
+    for end in [false, true] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        let make = expired(&site).await;
+        let report = site.memory.gate(&format!("put:{}", key(SECOND)));
+        site.submit(SECOND).await;
+        report.reached().await;
+        let row = if end {
+            let ended = site.worker.end(site.h.as_ref(), SECOND).await;
+            ended.unwrap().value
+        } else {
+            site.clock.advance(chrono::Duration::minutes(15));
+            site.ended(SECOND).await
+        };
+        assert_eq!(row["status"], "not-run", "{row}");
+        if end {
+            assert_eq!(row["not_run_cause"], "ended", "{row}");
+        } else {
+            assert!(row["reason"].as_str().unwrap().contains(FIRST), "{row}");
+        }
+        site.worker.drained().await;
+        drop(make);
+    }
+}
+
+/// The same, but the checkout comes free. The build reads its record again and runs.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_queue_report_does_not_hold_up_a_free_checkout() {
+    let mut site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let make = expired(&site).await;
+    let report = site.memory.gate(&format!("put:{}", key(SECOND)));
+    site.submit(SECOND).await;
+    report.reached().await;
+    while site.armed.try_recv().is_ok() {}
+    drop(make);
+    let retry = crate::waits::Waits::default().owner_retry;
+    let retry = chrono::Duration::from_std(retry).unwrap();
+    while site.armed.recv().await.unwrap() != retry {}
+    site.clock.advance(retry);
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
+}
+
+/// The waiter sees the free slot first. Then the holder is kept, and the hub does not take
+/// its event, so its job does not end.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_learns_of_a_kept_checkout_before_its_build_is_published() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.list_build();
+    let make = site.hold_make().await;
+    site.submit(SECOND).await;
+    site.worker.slots.asked().await;
+    let save = site.memory.gate(&format!("put:{}", key(FIRST)));
+    let publish = site.memory.gate("publish:evt.builder.not_run");
+    site.clock.advance(chrono::Duration::minutes(15));
+    save.reached().await;
+    assert_eq!(site.worker.slots.available_permits(), 1);
+    // Let the waiter look at the line without the slot.
+    tokio::task::yield_now().await;
+    save.open();
+    publish.reached().await;
+    assert!(site.worker.kept.has(FIRST));
+    assert!(site.worker.active.lock().unwrap().contains_key(FIRST));
+    site.clock.advance(chrono::Duration::minutes(15));
+    let row = site.ended(SECOND).await;
+    assert_eq!(row["status"], "not-run", "{row}");
+    assert!(row["reason"].as_str().unwrap().contains(FIRST), "{row}");
+    publish.open();
+    site.worker.drained().await;
+    drop(make);
+}
+
+/// A former process has stated the end of its build, before this start or after it, and
+/// still holds it for a writer. Or it lets the build go, with or without a stated end, and
+/// this builder cannot read the record. The deadline counts, but nothing is freed.
+#[tokio::test(start_paused = true)]
+async fn a_checkout_that_a_former_process_never_frees_ends_the_builds_that_wait_for_it() {
+    use hgl_ai_kit::Clock as _;
+    for (before, after, lets_go) in [
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+        (false, false, true),
+    ] {
+        let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+        site.list_build();
+        let (h, next) = (site.h.as_ref(), &site.worker);
+        let former = crate::live::Live::new(&next.lane.cfg.root);
+        assert!(former.take(FIRST).unwrap());
+        let mut r = site.ask(FIRST);
+        r["status"] = "running".into();
+        r["taking_tree"] = true.into();
+        h.doc_create(&key(FIRST), r).await.unwrap();
+        let end = async || {
+            let mut d = get(h, FIRST).await.unwrap();
+            d.value["status"] = "not-run".into();
+            d.value["reason"] = "build limit".into();
+            d.value["ended_at"] = utc_stamp(site.clock.now()).into();
+            d.value["published"] = true.into();
+            h.doc_update(&d.name, d.value, d.revision).await.unwrap();
+        };
+        if before {
+            end().await;
+        }
+        let beside = next.look_beside(h).await.unwrap();
+        next.reconcile_runs(site.h.clone()).await.unwrap();
+        let waits = async {
+            site.submit(SECOND).await;
+            next.slots.asked().await;
+            if after {
+                // A build that still runs there has a limit of its own.
+                site.clock.advance(chrono::Duration::hours(1));
+                end().await;
+                let mut ended = next.beside.ended();
+                ended.wait_for(|e| e.contains_key(FIRST)).await.unwrap();
+                assert_eq!(site.saved(SECOND).await["status"], "queued");
+            }
+            let mut finished = next.finished.subscribe();
+            let mut read = None;
+            if lets_go {
+                let held = site.memory.gate(&format!("get:{}", key(FIRST)));
+                former.release(FIRST);
+                held.reached().await;
+                read = Some(held);
+            }
+            site.clock.advance(chrono::Duration::minutes(15));
+            let row = site.ended(SECOND).await;
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert!(row["reason"].as_str().unwrap().contains(FIRST), "{row}");
+            assert_eq!(next.held_beside(FIRST), !lets_go);
+            assert!(!next.kept.has(FIRST));
+            assert_eq!(next.slots.available_permits(), 0);
+            assert_eq!(site.saved(FIRST).await["taking_tree"], true);
+            assert!(site.script.tree.lock().unwrap().events.is_empty());
+
+            // Once that process lets it go, this one frees the checkout.
+            match read {
+                Some(held) => held.open(),
+                None => former.release(FIRST),
+            }
+            while next.held_beside(FIRST) || next.slots.available_permits() == 0 {
+                finished.changed().await.unwrap();
+            }
+            assert!(site.saved(FIRST).await["taking_tree"].is_null());
+            site.submit(THIRD).await;
+            assert_eq!(site.ended(THIRD).await["status"], "pass");
+        };
+        tokio::select! {
+            ended = next.follow_beside(&site.h, beside) => panic!("{ended:?}"),
+            () = waits => {}
+        }
+        next.drained().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_new_recipe_keeps_the_units_longer_limit_until_its_first_pass() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;

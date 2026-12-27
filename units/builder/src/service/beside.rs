@@ -5,6 +5,7 @@
 use super::*;
 use crate::live::{self, Held};
 use futures::{future::BoxFuture, stream::FuturesUnordered};
+use hgl_ai_kit::clock::Time;
 use std::sync::atomic::Ordering::SeqCst;
 
 /// What this builder knows of the others.
@@ -12,6 +13,9 @@ use std::sync::atomic::Ordering::SeqCst;
 pub(super) struct Known {
     /// The builds that they run, each until this builder may look at it.
     builds: Mutex<BTreeSet<String>>,
+    /// When those of them ended whose record says so, or whose process let them go, each
+    /// until its place here is free. This gives no right to free its checkout.
+    ended: tokio::sync::watch::Sender<BTreeMap<String, Time>>,
     /// One at a time ends what a process left.
     pub(super) leaving: Arc<tokio::sync::Mutex<()>>,
     /// Nobody here follows them any more.
@@ -19,6 +23,22 @@ pub(super) struct Known {
     /// How often this builder has begun to wait for the end of a process.
     #[cfg(test)]
     pub(super) waits: tokio::sync::watch::Sender<usize>,
+}
+
+impl Known {
+    fn note(&self, r: &Value) {
+        let Some(id) = r["id"].as_str() else { return };
+        let at = r["ended_at"].as_str().and_then(crate::parse_stamp);
+        let at = at.filter(|_| !pending(r));
+        self.ended.send_if_modified(|ended| match at {
+            Some(at) => ended.insert(id.into(), at) != Some(at),
+            None => ended.remove(id).is_some(),
+        });
+    }
+
+    pub(super) fn ended(&self) -> tokio::sync::watch::Receiver<BTreeMap<String, Time>> {
+        self.ended.subscribe()
+    }
 }
 
 /// What the others held as this builder started. They take no new build, as this one has
@@ -113,6 +133,9 @@ impl Worker {
                 .unwrap()
                 .insert(held.build.clone());
             let row = h.doc_get(&key(&held.build)).await?;
+            if let Some(d) = &row {
+                self.beside.note(&d.value);
+            }
             let place = self.slots.beside_build(
                 row.as_ref().map(|d| queue::tree(&d.value)),
                 &held.build,
@@ -160,18 +183,46 @@ impl Worker {
 
     async fn follow_build(&self, h: &Bus, held: Held, place: queue::Hold) -> Result<()> {
         let id = held.build.clone();
-        let freed = self.freed(h.as_ref(), held).await;
+        let freed = tokio::select! {
+            biased;
+            freed = self.freed(h.as_ref(), held) => freed,
+            () = self.follow_record(h.as_ref(), &id) => unreachable!("it is followed for ever"),
+        };
         if freed.is_err() {
             // Before `place` is dropped: that build may still run.
             self.slots.close();
         }
         freed?;
         self.beside.builds.lock().unwrap().remove(&id);
+        // `place` still has the checkout, and what follows can take for ever. So the deadline
+        // of those that wait for it goes on until then, also if the record names no end.
+        let ended = &self.beside.ended;
+        let now = h.clock().now();
+        ended.send_modify(|ended| {
+            ended.entry(id.clone()).or_insert(now);
+        });
         let settled = self.settle_released(h, &id).await;
         drop(place);
+        ended.send_modify(|ended| {
+            ended.remove(&id);
+        });
         // An `end` can wait for it.
         self.finished.send_replace(());
         settled
+    }
+
+    /// Note when the other builder ends the build `id`, however long it holds it after that.
+    /// Only the deadline of those that wait for the checkout needs it, so a fault of the hub
+    /// ends nothing here.
+    async fn follow_record(&self, h: &dyn Hub, id: &str) {
+        loop {
+            if let Ok(mut rows) = h.doc_watch(&key(id)).await {
+                while let Some(Ok(d)) = rows.next().await {
+                    self.beside.note(&d.value);
+                }
+            }
+            self.result_pause(h).await;
+        }
     }
 
     /// Wait until no process and no command of one has the build `held`.
