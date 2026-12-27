@@ -49,6 +49,8 @@ impl std::fmt::Debug for Script {
 #[derive(Default)]
 pub(crate) struct Tree {
     pub checkout: Value,
+    pub makes: Vec<Value>,
+    pub busy: usize,
     pub list: Option<Value>,
     pub removed: Vec<String>,
     /// Step exit markers and tree free requests, in order.
@@ -92,7 +94,14 @@ impl Script {
         let mut tree = self.tree.lock().unwrap();
         let value = match cmd {
             "list" => tree.list.clone().context("tree list failed")?,
-            "make" => tree.checkout.clone(),
+            "make" => {
+                tree.makes.push(input.unwrap());
+                if tree.busy > 0 {
+                    tree.busy -= 1;
+                    return Ok((Some(1), json!({"code":"in-use"})));
+                }
+                tree.checkout.clone()
+            }
             "free" => {
                 let request = input.unwrap();
                 let response = json!({"key":request["key"],"freed":true});

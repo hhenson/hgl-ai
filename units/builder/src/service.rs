@@ -1852,6 +1852,8 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "away",
         "package_present",
         "landing",
+        "landing_seq",
+        "superseded_by",
         "fingerprint",
         "replaced",
         "replacement",
@@ -2418,10 +2420,12 @@ impl Worker {
                     let body = json!({"repo":repo,"id":id,"unit":name,"head":main,"purpose":"artifact","platform":os,"arch":if arch=="arm64"{"aarch64"}else{arch}});
                     let asked = json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}});
                     if h.host().is_some() {
-                        self.place_artifact(h.clone(), &id, issue, asked).await?;
+                        self.place_artifact(h.clone(), &id, issue, asked, m.place.seq)
+                            .await?;
                     } else {
                         let mut r = self.initial(h.as_ref(), &id, asked);
                         r["landing"] = issue.into();
+                        r["landing_seq"] = m.place.seq.into();
                         self.submit(h.clone(), r).await?;
                     }
                     builds.push(id);
@@ -2497,13 +2501,15 @@ impl Worker {
                 };
                 let admin = self.admin.clone();
                 let (of, name) = (repo.clone(), unit.clone());
-                // Wait for no build here: the service takes one request at a
-                // time, so the `end` of that build would wait behind this one.
-                let _guard = self.slots.try_main().context(
-                    "a build has or waits for the main tree: `hgl-ai build list` shows it. Activate \
-                     again after it, or end it with `hgl-ai build override end BUILD --reason TEXT`",
-                )?;
-                tokio::task::spawn_blocking(move || admin.refresh(&of, &name)).await??;
+                let guard = self
+                    .slots
+                    .try_activation()
+                    .context("another recipe activation is still running")?;
+                tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    admin.refresh(&of, &name)
+                })
+                .await??;
                 if h.host().is_some() {
                     self.share_placements(h.as_ref(), Some(&unit)).await?;
                 }

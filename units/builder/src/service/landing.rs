@@ -42,6 +42,42 @@ fn unsubmitted<'a>(r: &'a Value, rows: &[Value]) -> Option<&'a Value> {
     (!submitted).then_some(next)
 }
 
+/// Compare original landing deliveries, never the issue numbers, build ID
+/// suffixes or the order in which builders happened to resume their queues.
+pub(super) fn newer<'a>(r: &Value, rows: impl Iterator<Item = &'a Value>) -> Option<&'a str> {
+    // Before landing_seq was recorded, only the second of the event
+    // survives in next_id. Never break a tie by its random-looking suffix.
+    let stamp = r["id"].as_str()?.get(..15)?;
+    let later = |next: &Value| match (r["landing_seq"].as_u64(), next["landing_seq"].as_u64()) {
+        (Some(a), Some(b)) => b > a,
+        _ => next["id"]
+            .as_str()
+            .and_then(|id| id.get(..15))
+            .is_some_and(|t| t > stamp),
+    };
+    if r["purpose"] != "artifact"
+        || !r["landing"].is_u64()
+        || !r["retry_of"].is_null()
+        || !r["replaces"].is_null()
+    {
+        return None;
+    }
+    rows.filter(|next| {
+        next["purpose"] == "artifact"
+            && next["landing"].is_u64()
+            && next["repo"] == r["repo"]
+            && next["unit"] == r["unit"]
+            && next["platform"] == r["platform"]
+            && next["arch"] == r["arch"]
+            && next["retry_of"].is_null()
+            && next["replaces"].is_null()
+            && later(next)
+            && next["status"] != "not-run"
+    })
+    .max_by_key(|next| next["landing_seq"].as_u64())
+    .and_then(|next| next["id"].as_str())
+}
+
 impl Worker {
     // A queued build or a claim has no checkout version yet. Its head
     // may still identify that version through a snapshot or Git history.
@@ -320,6 +356,7 @@ impl Worker {
         id: &str,
         issue: u64,
         asked: Value,
+        seq: u64,
     ) -> Result<()> {
         let name = claim_doc(id);
         if h.doc_get(&name).await?.is_none() {
@@ -334,7 +371,7 @@ impl Worker {
                     .await?
             };
             let candidate = json!({"host":selected.as_ref().unwrap_or(&self.lane.cfg.host),
-                "unsupported":selected.is_none(), "asked":asked, "landing":issue});
+                "unsupported":selected.is_none(), "asked":asked, "landing":issue, "landing_seq":seq});
             match h.doc_create(&name, candidate).await {
                 Ok(_) | Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
@@ -484,6 +521,9 @@ impl Worker {
             }
             let mut r = self.initial(h.as_ref(), id, asked.clone());
             r["landing"] = issue.into();
+            if let Some(seq) = claim.value.get("landing_seq") {
+                r["landing_seq"] = seq.clone();
+            }
             let unavailable = claim.value["unsupported"] == true;
             if unavailable {
                 self.end_unsupported(h.as_ref(), &mut r).await?;
@@ -677,6 +717,9 @@ impl Worker {
             // It ended while its builders were away, or its builder is gone since. Once all
             // that could still run it are retired, no retry can use the place.
             let r = &build.value;
+            if r["status"] == "not-run" && r["superseded_by"].is_string() {
+                continue;
+            }
             let left = r["away"].is_string()
                 || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?;
             let over = left && !self.can_retry(h, r).await?;
