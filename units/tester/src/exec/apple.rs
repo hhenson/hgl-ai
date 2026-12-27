@@ -91,19 +91,9 @@ fn selected() -> std::io::Result<Vec<u8>> {
 }
 
 /// What this tester knows of the host's tools.
+#[derive(Default)]
 pub struct Host {
-    /// Only a Mac has them.
-    wanted: bool,
     found: Mutex<Option<Result<Tools, String>>>,
-}
-
-impl Default for Host {
-    fn default() -> Self {
-        Self {
-            wanted: cfg!(target_os = "macos"),
-            found: Mutex::default(),
-        }
-    }
 }
 
 impl Host {
@@ -111,7 +101,6 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn with(found: Result<Tools, String>) -> Self {
         Self {
-            wanted: true,
             found: Mutex::new(Some(found)),
         }
     }
@@ -120,7 +109,14 @@ impl Host {
     /// they are still there, so another choice of `xcode-select` counts from the next start,
     /// and so do tools where there were none.
     pub fn tools(&self) -> Option<Result<Tools, String>> {
-        self.wanted.then(|| self.look(find))
+        // Only a Mac is asked. A test can have an answer elsewhere.
+        let known = || {
+            self.found
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        };
+        (cfg!(target_os = "macos") || known()).then(|| self.look(find))
     }
 
     fn look(&self, find: impl FnOnce() -> Result<Tools, String>) -> Result<Tools, String> {

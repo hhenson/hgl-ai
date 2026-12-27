@@ -224,10 +224,34 @@ cap)
         sed -e 's/"status":0/"status":1/;s/"command_status":0/"command_status":1/;s/"started":true/"started":false/' -f not-started cap-record >&2
         exit 1
     fi
-    while [ "$1" != -- ]; do shift; done
+    record=
+    while [ "$1" != -- ]; do
+        if [ "$1" = --slice-record ]; then record=$2; fi
+        shift
+    done
     shift
     code=0
-    "$@" || code=$?
+    if [ -n "$record" ] && [ -d cgroup ]; then
+        # Play the slice of the run: the group of its command, which no kernel fills.
+        slice=app-hgl_ai_cap_$$_0_1.slice
+        group=cgroup/$slice
+        mkdir -p "$group"
+        echo "populated 1" >"$group/cgroup.events"
+        : >"$group/cgroup.kill"
+        printf '{"slice":"%s","cgroup":"/%s","boot_id":"%s"}\n' "$slice" "$slice" \
+            "$(cat /proc/sys/kernel/random/boot_id)" >"$record"
+        if [ -f supervisors-die ]; then
+            # The command goes on alone, and says itself when the slice is empty.
+            rm supervisors-die
+            kill -9 "$PPID"
+            HIDDEN=$group "$@" &
+            kill -9 $$
+        fi
+        sh -c 'echo $$ >"$1/cgroup.procs"; shift; exec "$@"' sh "$group" "$@" || code=$?
+        echo "populated 0" >"$group/cgroup.events"
+    else
+        "$@" || code=$?
+    fi
     if [ -f cap-reply ]; then
         cat cap-reply >&2
         exit "$code"
@@ -290,12 +314,34 @@ hgl-ai note send --kind ready --headline Sooner. --to controller --body done --j
             &format!("{text}\n{finish}"),
         );
     }
+    /// From here on cap records a slice in groups that the fixture plays. The program reads
+    /// the kernel's groups alone, so [`role_helper`] plays the role.
+    fn groups(&self) {
+        if !cfg!(target_os = "linux") || self.root.join("cgroup").exists() {
+            return;
+        }
+        fs::create_dir(self.root.join("cgroup")).unwrap();
+        fs::write(self.root.join("cgroup/cgroup.controllers"), "").unwrap();
+        // The harness writes to stdout before the test: only the role gets the real one.
+        let text = format!(
+            r#"{ROLE}="$(printf '%s\n' "$@")"
+export {ROLE}
+exec '{}' --exact role_helper --nocapture 3>&1 >/dev/null"#,
+            std::env::current_exe().unwrap().display()
+        );
+        script(&self.root.join("bin/role-helper"), &text);
+    }
+    fn role(&self) -> PathBuf {
+        let helper = self.root.join("bin/role-helper");
+        if helper.exists() { helper } else { program() }
+    }
     fn command(&self, req: &Value) -> Command {
         fs::write(self.root.join("request"), req.to_string()).unwrap();
-        let mut cmd = Command::new(program());
+        let mut cmd = Command::new(self.role());
         cmd.args(["roles", "turn", "--request", "request", "--json"])
             .current_dir(&self.root)
             .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("HGL_AI_TEST_CGROUPS", self.root.join("cgroup"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HGL_AI_HUB_CREDENTIAL", "must-not-be-inherited")
@@ -381,6 +427,35 @@ hgl-ai note send --kind ready --headline Sooner. --to controller --body done --j
                 .is_empty()
         );
     }
+}
+
+const ROLE: &str = "HGL_AI_TEST_ROLE";
+
+/// Not a test: where [`ROLE`] has arguments, one a line, the program's `main` with the groups
+/// that `HGL_AI_TEST_CGROUPS` names. Its stdout is descriptor 3.
+#[test]
+fn role_helper() {
+    use std::os::fd::AsFd as _;
+    let Ok(args) = std::env::var(ROLE) else {
+        return;
+    };
+    // SAFETY: both calls change only this process's own descriptors.
+    assert!(unsafe { libc::dup2(3, 1) == 1 && libc::close(3) == 0 });
+    let stdin = std::io::stdin();
+    let cmd = hgl_ai_roles::Roles {
+        env: std::env::vars_os().filter(|(key, _)| key != ROLE).collect(),
+        input_fd: Some(stdin.as_fd()),
+    };
+    let args: Vec<String> = args.lines().map(String::from).collect();
+    let code = hgl_ai_roles::health::run_args(
+        &cmd,
+        &args,
+        hgl_ai_kit::command::parse,
+        &mut stdin.lock(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    );
+    std::process::exit(code);
 }
 
 /// An outstanding ask whose id looks like a build's.
@@ -735,19 +810,24 @@ impl Fixture {
     /// Kill the role of `j` while its run goes on, and leave that run a last edit to make
     /// when it is told to end.
     fn orphan(&self, j: &Value) {
+        self.groups();
         self.orphaned(self.command(j));
     }
 
+    /// The same for `role`, which was made after [`Fixture::groups`]: both turns have to read
+    /// the same groups.
     fn orphaned(&self, mut role: Command) {
+        assert_eq!(role.get_program(), self.role());
         for name in ["started", "never"] {
             self.fifo(name);
         }
         self.adaptor(
-            r#"trap 'echo last >>"$9/file"; echo ended >run-ended; exit 1' TERM
+            r#"trap 'kill "$!" || :; echo last >>"$9/file"; echo ended >run-ended; exit 1' TERM
 # Its role's pipes are gone: a word on stderr would kill the shell before its trap.
 exec 2>/dev/null
+cat never &
 echo up >started
-cat never || :"#,
+wait"#,
         );
         let mut role = role
             .stdin(Stdio::null())
@@ -788,6 +868,107 @@ fn a_run_that_outlived_its_role_ends_before_its_work_is_committed() {
         );
         assert_eq!(f.run.runs().len(), usize::from(!alone));
     }
+}
+
+/// The role and cap die before the adaptor says anything. What it leaves has a session of its
+/// own, no lock, no environment and no parent of the run.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hidden_child_of_a_run_without_supervisors_ends_before_its_work_is_committed() {
+    let f = Fixture::new();
+    f.groups();
+    for name in ["started", "never"] {
+        f.fifo(name);
+    }
+    fs::write(f.root.join("supervisors-die"), "").unwrap();
+    script(
+        &f.root.join("bin/seat-claude"),
+        r#"if [ "$1" = where ]; then exec location/program "$@"; fi
+exec setsid env -i PATH="$PATH" bash -c '
+trap "kill \$!; echo last >>\"$1/file\"; echo populated 0 >\"$2/cgroup.events\"; exit" TERM
+for fd in /proc/$$/fd/*; do
+    fd=${fd##*/}
+    if [ "$fd" -gt 2 ]; then eval "exec $fd>&-"; fi
+done
+exec </dev/null >/dev/null 2>&1
+echo $$ >"$2/cgroup.procs"
+cat never &
+echo up >started
+wait' bash "$9" "$HIDDEN""#,
+    );
+    let mut j = assign();
+    let mut role = f
+        .command(&j)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let up = fs::read_to_string(f.root.join("started")).unwrap();
+    assert_eq!(up, "up\n");
+    assert!(!role.wait().unwrap().success());
+    f.adaptor("exec run/program \"$@\"");
+    j["owed"] = json!({"turn":"evt-killed"});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["owed_end"]["pushed"], true, "{r}");
+    let owed = r["owed_end"]["head"].as_str().unwrap();
+    let file = f.git.run(&f.src, ["show", &format!("{owed}:file")]);
+    assert_eq!(file.unwrap(), "last\n");
+    assert_eq!(f.run.runs().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+const CLOSED: &str = "HGL_AI_TEST_CLOSED";
+
+/// Not a test: where [`CLOSED`] is set, a process that no other of its user may read, as
+/// `ssh-agent` is. It ends with its stdin.
+#[cfg(target_os = "linux")]
+#[test]
+fn closed_helper() {
+    if std::env::var_os(CLOSED).is_none() {
+        return;
+    }
+    // SAFETY: prctl changes only this process.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
+    std::io::stderr().write_all(b"closed\n").unwrap();
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+}
+
+/// hgl-ai#6097: it is younger than the run that is left, so its age does not clear it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_turn_starts_while_an_unrelated_process_cannot_be_read() {
+    let f = Fixture::new();
+    let mut j = assign();
+    f.orphan(&j);
+    let mut other = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "closed_helper"])
+        .env(CLOSED, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    let mut stderr = BufReader::new(other.stderr.take().unwrap());
+    stderr.read_line(&mut said).unwrap();
+    assert_eq!(said, "closed\n");
+    // Readable, it would prove nothing. So this fails for root, or with CAP_SYS_PTRACE.
+    let denied = fs::read(format!("/proc/{}/environ", other.id()))
+        .expect_err("this case needs an account that may not read a closed process");
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+    j["owed"] = json!({"turn":"evt-killed"});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["owed_end"]["pushed"], true, "{r}");
+    assert_eq!(f.run.runs().len(), 1);
+    // It was not taken for a process of the run.
+    assert!(other.try_wait().unwrap().is_none());
+    drop(other.stdin.take());
+    assert!(other.wait().unwrap().success());
 }
 
 #[test]
