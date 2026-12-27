@@ -25,9 +25,8 @@ pub struct Whole {
 impl Whole {
     pub(super) fn bind_proof(&self, inputs: &mut Value, base: Option<&str>, id: &str) {
         let mut proof = json!({"base_sha":base,"compared":self.compared});
-        if self.compared.is_none()
-            || base.is_some_and(|base| Some(base) != self.compared.as_deref())
-        {
+        let compared = self.compared.as_deref();
+        if compared.is_none() || (base.is_some() && base != compared) {
             proof["unshared"] = id.into();
         }
         inputs["repository_proof"] = proof;
@@ -335,9 +334,8 @@ arch = ["aarch64"]
     }
 
     fn plain(name: &str) -> String {
-        format!(
-            "repo='demo'\n[[step]]\nname='{name}'\nrun='true'\non=['nightly','pull-request']\n"
-        )
+        let step = "repo='demo'\n[[step]]\nname='STEP'\nrun='true'\non=['nightly','pull-request']\n";
+        step.replace("STEP", name)
     }
 
     #[tokio::test(start_paused = true)]
