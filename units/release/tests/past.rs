@@ -884,7 +884,9 @@ async fn a_completed_version_step_does_not_hide_a_move_of_the_base_tag() {
     let first = bench.world.land("hgraph", "First (#4)", &[]);
     let middle = bench.world.land("hgraph", "Middle (#5)", &[]);
     let last = bench.world.land("hgraph", "Last (#6)", &[]);
-    bench.world.publish("hgraph", "0.9.42", &middle, bench.now());
+    bench
+        .world
+        .publish("hgraph", "0.9.42", &middle, bench.now());
     let run = bench.prepare("hgraph", "ask-1").await;
     assert_eq!(landings(&run), [&last]);
     assert_eq!(step(&run, "version")["state"], "done");
@@ -996,7 +998,9 @@ async fn a_word_and_a_start_beside_each_other_do_not_both_count() {
         let row = "doc.release.landing.hgraph.3";
         let index = "doc.release.asked.hgraph.800";
         let asked = json!({ "commit": second, "issue": 800 });
-        hub.doc_create(row, json!({ "asked": asked })).await.unwrap();
+        hub.doc_create(row, json!({ "asked": asked }))
+            .await
+            .unwrap();
         hub.doc_create(index, json!({ "row": row })).await.unwrap();
         let wrong = word("say-1", 1, &second, "0.9.41");
         assert_eq!(says(&bench, &wrong).await, Ok(()));

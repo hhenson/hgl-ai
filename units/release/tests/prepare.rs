@@ -143,7 +143,10 @@ async fn a_saved_invalid_version_cannot_admit_an_older_cut() {
     bench.preparer().advance_all().await;
     let run = bench.run(repo).await;
     assert!(run["commit"].is_null());
-    assert_eq!(run["stop"]["command"], "hgl-ai release withdraw hgl-compiler");
+    assert_eq!(
+        run["stop"]["command"],
+        "hgl-ai release withdraw hgl-compiler"
+    );
 }
 
 /// v2 tagged a commit that only GitHub has. Its tree is a landing's.
