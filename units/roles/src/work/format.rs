@@ -269,14 +269,16 @@ pub(super) fn recover(
         None
     };
     if let Some(at) = &archived {
-        report(
-            &mut rec.pending_format_archives,
+        let notice = crate::redact::single_line(
             &format!(
-                "rustfmt kept the original of {} at {} because its worktree slot could not be restored",
+                "rustfmt kept the original of {} at {}",
                 whole(&saved.path),
                 at.display()
             ),
+            usize::MAX,
         );
+        tracing::warn!("{notice}");
+        rec.pending_format_archives.push(notice);
     }
     rec.formatting = None;
     write_work(dir, rec)?;
@@ -298,14 +300,61 @@ fn archive_original(
     Ok(path)
 }
 
+const DIAGNOSTIC_LIMIT: usize = 2048;
+
+/// Earlier journals stored the rendered notices as one string.
+pub(super) fn read_archive_notices<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Notices(Vec<String>),
+        Rendered(String),
+    }
+    Ok(match Stored::deserialize(input)? {
+        Stored::Notices(notices) => notices,
+        Stored::Rendered(text) => text.lines().map(str::to_owned).collect(),
+    })
+}
+
+/// Move only whole notices into the selected head's bounded diagnostics.
+pub(super) fn render_diagnostics(notices: &mut Vec<String>, errors: String) -> String {
+    let mut rendered = String::new();
+    notices.retain(|notice| {
+        if rendered.len() + usize::from(!rendered.is_empty()) + notice.len() > DIAGNOSTIC_LIMIT {
+            return true;
+        }
+        if !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        rendered.push_str(notice);
+        false
+    });
+    if rendered.is_empty() {
+        return errors;
+    }
+    if !errors.is_empty() && rendered.len() < DIAGNOSTIC_LIMIT {
+        rendered.push('\n');
+        rendered.push_str(&crate::redact::cut(
+            errors,
+            DIAGNOSTIC_LIMIT - rendered.len(),
+        ));
+    }
+    rendered
+}
+
 fn report(errors: &mut String, reason: &str) {
     tracing::warn!("{reason}");
     // The Ready request carries a bounded diagnosis, independent of the prompt's full file list.
-    if errors.len() < 2048 {
+    if errors.len() < DIAGNOSTIC_LIMIT {
         if !errors.is_empty() {
             errors.push('\n');
         }
-        errors.push_str(&crate::redact::single_line(reason, 2048 - errors.len()));
+        errors.push_str(&crate::redact::single_line(
+            reason,
+            DIAGNOSTIC_LIMIT - errors.len(),
+        ));
     }
 }
 
@@ -472,4 +521,16 @@ fn selects_rust_sources_outside_fixture_directories() {
     ] {
         assert!(!rust_source(Path::new(path)), "{path}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ready_budget_leaves_complete_archive_notices_pending() {
+    let first = format!("{} archive-one", "a".repeat(1500));
+    let second = format!("{} archive-two", "b".repeat(1000));
+    let mut notices = vec![first.clone(), second.clone()];
+    assert_eq!(render_diagnostics(&mut notices, String::new()), first);
+    assert_eq!(notices.as_slice(), std::slice::from_ref(&second));
+    assert_eq!(render_diagnostics(&mut notices, String::new()), second);
+    assert!(notices.is_empty());
 }

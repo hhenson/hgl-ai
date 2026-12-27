@@ -2216,7 +2216,7 @@ exec run/program "$@""#,
     let journal = read(&work);
     assert!(journal.get("formatting").is_none());
     assert!(
-        journal["pending_format_archives"]
+        journal["pending_format_archives"][0]
             .as_str()
             .unwrap()
             .contains(&saved_name)

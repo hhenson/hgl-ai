@@ -120,8 +120,12 @@ pub struct WorkRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     format_errors: Option<(String, String)>,
     /// Archived originals to report once a round end selects a commit.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pending_format_archives: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "format::read_archive_notices"
+    )]
+    pending_format_archives: Vec<String>,
     /// Original moved aside while placing a formatted file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     formatting: Option<format::Recovery>,
@@ -1157,14 +1161,7 @@ impl Trees {
                 archived_err = Some(e);
             }
         }
-        if !rec.pending_format_archives.is_empty() {
-            let archives = std::mem::take(&mut rec.pending_format_archives);
-            format_errors = if format_errors.is_empty() {
-                archives
-            } else {
-                crate::redact::cut(format!("{archives}\n{format_errors}"), 2048)
-            };
-        }
+        format_errors = format::render_diagnostics(&mut rec.pending_format_archives, format_errors);
         if !format_errors.is_empty() {
             rec.format_errors = Some((head.clone(), format_errors));
         }
