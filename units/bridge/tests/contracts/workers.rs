@@ -1609,6 +1609,86 @@ async fn two_readers(control: &str, control_first: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn review_effort_stays_with_its_binding_and_turn_across_handover() {
+    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
+    let mut w = W::new().await;
+    let mut rules = worker_rules();
+    let offers = rules["mix"][1]["models"].as_array_mut().unwrap();
+    offers[0]["effort"] = json!("high");
+    offers.push(json!({"model":"model-a","accounts":["login"],"effort":"xhigh"}));
+    w.h.change(rules.clone()).await;
+
+    let running = w.start().await;
+    let mut high = here("review", 1);
+    high["effort"] = json!("high");
+    assert_eq!(w.ask(high.clone()).await["state"], "done");
+    assert_eq!(w.h.doc(REVIEW).await["bindings"][0]["effort"], "high");
+    let mut changed = high.clone();
+    changed["effort"] = json!("xhigh");
+    assert_eq!(w.ask(changed).await["state"], "refused");
+    assert_eq!(w.ask(here("review", 1)).await["state"], "refused");
+    running.stop().await.unwrap();
+
+    // The saved binding stands when its offer disappears before a restart.
+    rules["mix"][1]["models"].as_array_mut().unwrap().remove(0);
+    w.h.change(rules).await;
+    let running = w.start().await;
+    assert_eq!(w.ask(high).await["state"], "done");
+    w.roles.answer(1, quiet());
+    let note = Draft::new(
+        "note.review",
+        json!({"text":"Review asked.","review":{"round":1}}),
+    )
+    .id("look-with-effort")
+    .about(kit::About {
+        pr: Some(40),
+        head: Some(H1.into()),
+        ..demo()
+    });
+    let coordinator = w.h.p.connect("coordinator");
+    let place = coordinator
+        .send_note_to(&worker("review"), note)
+        .await
+        .unwrap()
+        .place;
+    w.h.ack(&place).await;
+    assert_eq!(w.roles.runs()[0]["binding"]["effort"], "high");
+    assert_eq!(w.turns("started")[0].body["effort"], "high");
+    assert_eq!(w.turns("ended")[0].body["effort"], "high");
+
+    let (second, _) = w.second().await;
+    let omitted = there("review", 2);
+    assert_eq!(w.ask(omitted.clone()).await["state"], "done");
+    assert_eq!(w.ask(omitted.clone()).await["state"], "done");
+    let mut added = omitted;
+    added["effort"] = json!("high");
+    assert_eq!(w.ask(added).await["state"], "refused");
+    let doc = w.h.doc(REVIEW).await;
+    assert_eq!(doc["bindings"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["bindings"][0]["effort"], "high");
+    assert!(doc["bindings"][1].get("effort").is_none());
+    assert_eq!(doc["turns"][0]["body"]["effort"], "high");
+    w.h.until(|hub| {
+        messages(hub, "evt.bridge.seat")
+            .iter()
+            .any(|e| e.body["state"] == "bound" && e.body["binding"]["number"] == 2)
+    })
+    .await;
+    let bound = w.seats("bound");
+    let event = |number: u64| {
+        bound
+            .iter()
+            .find(|b| b["binding"]["number"] == number)
+            .unwrap()
+    };
+    assert_eq!(event(1)["effort"], "high");
+    assert!(event(2).get("effort").is_none());
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_bound_statement_lost_before_a_bind_to_another_host_is_made_there() {
     lost_bound_statement(false).await;
 }

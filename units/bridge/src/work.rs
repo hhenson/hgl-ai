@@ -135,7 +135,7 @@ pub(super) fn config(
         };
         if role == "pin" {
             ensure!(
-                ["account", "model", "session"]
+                ["account", "model", "effort", "session"]
                     .iter()
                     .all(|key| bound.get(*key).is_none()),
                 "a pin worker's binding is of its host alone"
@@ -153,6 +153,9 @@ pub(super) fn config(
             binding["family"] =
                 family(rules, &binding["model"]).context("the binding's model has no family")?;
             binding["runtime"] = account["runtime"].clone();
+            if let Some(effort) = bound.get("effort") {
+                binding["effort"] = effort.clone();
+            }
         }
         seat::role(role).into()
     };
@@ -1871,6 +1874,7 @@ mod tests {
         let cfg = config("worker.impl.demo.12", &value, &rules(), None).unwrap();
         assert_eq!(cfg.binding["family"], "gpt");
         assert_eq!(cfg.binding["runtime"], "codex");
+        assert!(cfg.binding.get("effort").is_none());
         let mut unknown = rules();
         unknown["models"] = json!({});
         assert!(config("worker.impl.demo.12", &value, &unknown, None).is_err());
