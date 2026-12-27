@@ -115,6 +115,8 @@ pub(super) struct Decision {
     /// The earlier main of each, if it was not on the staged one.
     bases: Vec<Option<Base>>,
     pub read: Option<contract_read::Read>,
+    /// Whether it rests on the architect's sign-off.
+    bar: bool,
     settings: String,
     questions: Questions,
     risk: risk::At,
@@ -216,7 +218,7 @@ impl Decision {
     /// another time, and the receiver refuses.
     pub(super) async fn before(&self, hub: &dyn Hub) -> Result<Vec<Before>> {
         let mut before = Vec::new();
-        for kind in history::kinds(self.read.is_some()) {
+        for kind in history::kinds(self.read.is_some(), self.bar) {
             before.push(Before {
                 at: hub.stream_state(kind).await?,
                 revision: None,
@@ -699,6 +701,9 @@ impl Gate<'_> {
             let unread = anyhow::anyhow!("the labels of the pull request are unknown");
             st.take::<()>(7, Err(unread));
         }
+        let bar = tier
+            .as_ref()
+            .is_some_and(|(tier, _)| tier.bar == Some(crate::tier::Bar::Architect));
         let merge = async {
             ensure!(
                 remote.verify_target(target, mark, stage).await? == staged.merge,
@@ -733,6 +738,7 @@ impl Gate<'_> {
             passes,
             bases,
             read,
+            bar,
             settings,
             questions,
             risk,

@@ -1217,10 +1217,14 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   the latest original at this PR and head to report zero. A PR read's
   unresolved total cannot establish that the blocking count is zero.
 - The architect bar requires an eligible signoff at this head in addition
-  to the clean review. As in `crates/gh/src/gate/owner_questions.rs`,
-  check current labels and read `doc.owner.thread.*` on each dispatch
-  check. The label default is `needs-owner`. An empty replacement leaves
-  the thread check in force.
+  to the clean review. A later `evt.roles.blocked` of an architect that names this head
+  withdraws every earlier one, whichever seat of the role sent either (#6080). Line 3 then
+  `fails` and names the objection, and the ask waits for a new signoff. It counts from a
+  revoked bridge too. The withdrawn signer's family stays excluded where a stage excludes
+  `signers`. The attempt binds that kind under this bar. As in
+  `crates/gh/src/gate/owner_questions.rs`, check current labels and read
+  `doc.owner.thread.*` on each dispatch check. The label default is `needs-owner`.
+  An empty replacement leaves the thread check in force.
 
 ## Not carried
 
