@@ -1591,7 +1591,7 @@ enum Admitted {
 /// One revision arbitrates the decision for a fingerprint. Follow only
 /// the work record, even when the statement that led here was reused.
 #[cfg(test)]
-pub(crate) async fn admit_work(
+async fn admit_work(
     h: &dyn Hub,
     r: &Value,
     name: &str,
