@@ -1830,22 +1830,24 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
         {"repo":"demo","unit":"demo","head":head,"base":main,"purpose":"gate"}}});
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
     let (_, h) = hub();
+    let h = h.as_ref();
+    let name = key(FIRST);
     for (stored, answers) in [(old, false), (old_pins, false), (current.clone(), true)] {
         let mut proof = record(FIRST, "pass");
         proof["ready_key"] = stored.into();
-        owner::replace(h.as_ref(), &key(FIRST), proof).await.unwrap();
-        let answer = w.ready_gate(h.as_ref(), &gate).await.unwrap();
+        owner::replace(h, &name, proof).await.unwrap();
+        let answer = w.ready_gate(h, &gate).await.unwrap();
         assert_eq!(answer.is_some(), answers);
     }
     // Older Ready passes could reuse an iterate build under the same fingerprint.
     let mut test = record(FIRST, "pass");
     test["purpose"] = "iterate".into();
-    owner::replace(h.as_ref(), &key(FIRST), test).await.unwrap();
+    owner::replace(h, &name, test).await.unwrap();
     let mut proof = record(THIRD, "pass");
     proof["ready_key"] = current.into();
     proof["reused"] = json!({"from":FIRST,"host":"host-a","how":"pass"});
     h.doc_create(&key(THIRD), proof).await.unwrap();
-    assert!(w.ready_gate(h.as_ref(), &gate).await.unwrap().is_none());
+    assert!(w.ready_gate(h, &gate).await.unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]
