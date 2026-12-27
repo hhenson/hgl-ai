@@ -33,7 +33,7 @@ impl Base {
     }
 }
 
-/// The main that a gate is asked for on. It is saved before the request leaves.
+/// The main that a gate is asked for on. Gates with live admission are saved after dispatch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AskedOn {
     /// The request of the ask.
@@ -44,7 +44,7 @@ pub struct AskedOn {
     /// The requests of the asks under it, if `main` is a staged merge of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<String>,
-    /// True only while a dispatched fresh wide request timed out without a reply or build
+    /// True only while a dispatched fresh request timed out without a reply or build
     /// record yet (e.g. still in builder admission). Inactive for ordering until promoted
     /// once a build record appears, preserving its original dispatch position ahead of later
     /// asks.
@@ -86,17 +86,21 @@ fn plans(unit: &str, path: &str) -> bool {
     below.is_some_and(|below| below.split('/').nth(1) == Some(unit))
 }
 
+/// The unit that judges every other. Its gate runs the changed checks over the whole tree
+/// (hgl-ai#5722), so a pass is of that tree alone (hgl-ai#6035).
+const CHECKS: &str = "checks";
+
 /// Whether this path is known to be no input of the unit's gate. `units/checks` judges
-/// every unit.
+/// every unit, and each path is an input of its own gate.
 fn spares(unit: &str, path: &str) -> bool {
-    if plans(unit, path) {
+    if unit == CHECKS || plans(unit, path) {
         return false;
     }
     let mut parts = path.splitn(3, '/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some("design" | "docs"), Some(_), _) => true,
         (Some("units"), Some(other), Some(_)) => {
-            other != unit && other != "checks" && !reads(unit).contains(&other)
+            other != unit && other != CHECKS && !reads(unit).contains(&other)
         }
         _ => false,
     }
@@ -261,9 +265,33 @@ mod tests {
             ("tree", "recipes/a.toml", false),
             ("tree", "ci/a", false),
             ("tree", "new", false),
+            // Its own gate reads the whole tree.
+            ("checks", "units/checks/src/change.rs", false),
+            ("checks", "units/tree/src/lib.rs", false),
+            (
+                "checks",
+                "units/builder/plans/hgl-ai/cap/recipe.toml",
+                false,
+            ),
+            ("checks", "docs/roles.md", false),
+            ("checks", "design/v3/5-build-and-change.md", false),
+            ("checks", "kit/src/lib.rs", false),
+            ("checks", "new", false),
         ] {
             assert_eq!(spares(unit, path), spared, "{unit} {path}");
         }
+    }
+
+    /// Two commits of one tree differ in no path. So the gate of the checks can still stand
+    /// on those ahead, and counts once they have landed as other merges.
+    #[test]
+    fn any_path_voids_a_gate_of_the_checks_and_the_same_tree_does_not() {
+        let paths = |all: &[&str]| all.iter().map(|path| path.to_string()).collect();
+        assert!(!voided_by("checks", &paths(&[])));
+        for path in ["units/tree/a", "docs/a", "units/checks/a"] {
+            assert!(voided_by("checks", &paths(&[path])), "{path}");
+        }
+        assert!(!voided_by("tree", &paths(&["units/cap/a", "docs/a"])));
     }
 
     #[test]

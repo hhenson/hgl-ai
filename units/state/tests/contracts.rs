@@ -82,22 +82,13 @@ fn release_tests_run_every_packed_program_with_stable_options() {
     };
     assert_eq!(
         lines(include_str!("../tests.toml")),
-        [
-            "tests/hgl_ai_state",
-            "tests/unit",
-            "tests/contracts",
-            "tests/integration"
-        ]
+        ["tests/hgl_ai_state", "tests/unit", "tests/contracts"]
     );
-    // The integration tier starts the program that the same step built.
     let compile = lines(include_str!("../recipe.toml")).pop().unwrap();
     assert_eq!(compile, "sh pack.sh");
     let pack = include_str!("../pack.sh");
-    for option in [
-        "build --release --bins",
-        "build test --no-run",
-        "--features integration",
-    ] {
+    assert!(!pack.contains("integration"));
+    for option in ["build --release --bins", "build test --no-run"] {
         assert!(pack.contains(option), "pack.sh: no {option}");
     }
 }

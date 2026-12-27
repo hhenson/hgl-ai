@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.coordinator.alert, a change in what needs attention (#5874). New in v3. Level: the task's. One opening per cause and scope, then one recovery with the same opening ID. Reuse the event ID on replay. A later recurrence gets a new opening ID. This event reports only and never starts work.",
+  "type": "object",
+  "required": ["cause", "opening", "state"],
+  "properties": {
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"},
+    "schedule": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$"},
+    "issue": {"type": "integer", "minimum": 1},
+    "question": {"type": "string", "pattern": "^q-[0-9a-f]{8}$"},
+    "opening": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$", "description": "Envelope ID of the opening alert."},
+    "state": {"enum": ["open", "recovered"]}
+  },
+  "oneOf": [
+    {
+      "required": ["repo", "schedule"],
+      "properties": {
+        "issue": {"enum": []},
+        "question": {"enum": []},
+        "cause": {"enum": ["never_started", "failed", "overdue", "repository", "rule", "seat", "evidence"]}
+      }
+    },
+    {
+      "description": "A schedule has one tick even when several repositories use it.",
+      "required": ["schedule"],
+      "properties": {
+        "repo": {"enum": []}, "issue": {"enum": []}, "question": {"enum": []},
+        "cause": {"enum": ["missing_tick", "schedule"]}
+      }
+    },
+    {
+      "description": "A pause or full task limit is one fleet cause however many tasks it holds.",
+      "properties": {
+        "repo": {"enum": []}, "issue": {"enum": []}, "schedule": {"enum": []}, "question": {"enum": []},
+        "cause": {"const": "pause"}
+      }
+    },
+    {
+      "description": "Capacity in the fleet or, with repo, a repository's limit.",
+      "properties": {
+        "issue": {"enum": []}, "schedule": {"enum": []}, "question": {"enum": []},
+        "cause": {"const": "capacity"}
+      }
+    },
+    {
+      "required": ["question"],
+      "properties": {
+        "repo": {"enum": []}, "issue": {"enum": []}, "schedule": {"enum": []},
+        "cause": {"const": "owner_question"}
+      }
+    },
+    {
+      "required": ["repo", "issue"],
+      "properties": {
+        "schedule": {"enum": []}, "question": {"enum": []},
+        "cause": {"const": "progress"}
+      }
+    }
+  ]
+}

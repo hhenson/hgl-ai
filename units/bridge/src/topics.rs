@@ -269,10 +269,18 @@ pub(super) async fn settle_parent(
         return Ok(over);
     }
     let journal = dispatch::journal(bus, &doc.name, &doc.value).await?;
-    if dispatch::publishing(&bus.senders, &doc.value, &journal, msg) {
+    let mut scoped;
+    let selectors = if work::closes(msg) {
+        scoped = doc.value.clone();
+        replies::scope_waits(bus, &mut scoped).await?;
+        &scoped
+    } else {
+        &doc.value
+    };
+    if dispatch::publishing(&bus.senders, selectors, &journal, msg) {
         return Ok(Settled::Later);
     }
-    let mut ids = dispatch::closed(&doc.value, msg);
+    let mut ids = dispatch::closed(selectors, msg);
     match replies::admit(bus, (&doc.name, &doc.value), None, msg).await? {
         Some(Some(found)) => {
             if let Some(ids) = ids.as_array_mut() {

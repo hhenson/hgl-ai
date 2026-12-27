@@ -1,0 +1,29 @@
+{
+  "v": 2,
+  "receiver": "454349e422f05297191ead13e21d3db5",
+  "nonce": "train-1",
+  "land": {
+    "by": "rules",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "tree": "ffffffffffffffffffffffffffffffffffffffff",
+    "members": [
+      {
+        "pr": 12,
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "visit": "1111111111111111111111111111111111111111111111111111111111111111",
+        "merge": "cccccccccccccccccccccccccccccccccccccccc",
+        "issues": [7],
+        "facts": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      {
+        "pr": 14,
+        "head": "dddddddddddddddddddddddddddddddddddddddd",
+        "visit": "3333333333333333333333333333333333333333333333333333333333333333",
+        "merge": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "issues": [],
+        "facts": "4444444444444444444444444444444444444444444444444444444444444444"
+      }
+    ]
+  }
+}

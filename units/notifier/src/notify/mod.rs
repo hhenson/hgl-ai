@@ -220,5 +220,8 @@ fn one_line(s: &str) -> String {
         .collect()
 }
 
-#[cfg(test)]
-mod tests;
+crate::integration_items! {
+    #[cfg(all(test, feature = "integration"))]
+    #[path = "../../integration/notify.rs"]
+    mod tests;
+}

@@ -627,7 +627,7 @@ impl Proofs {
         task: &Task,
         c: &Candidate,
         history: &crate::review::History,
-        pool: &crate::Pool<'_>,
+        (rules, snapshot): (&crate::Rules, &crate::Snapshot),
         settings: &LandingSettings,
         main: Option<&str>,
         carry: Option<u64>,
@@ -636,7 +636,6 @@ impl Proofs {
         if self.conflict {
             return Err("conflicting review evidence".into());
         }
-        let rules = pool.rules;
         let contributors = history.writers.contributors()?;
         let after = history.evidence_after();
         let visit = history.visit();
@@ -751,8 +750,7 @@ impl Proofs {
                 continue;
             };
             let b = &request.binding;
-            if pool
-                .snapshot
+            if snapshot
                 .workers
                 .get(&request.worker)
                 .is_none_or(|h| h.cleared || h.written.get(&b.number) != Some(b))
@@ -846,6 +844,20 @@ impl Proofs {
 }
 
 impl Checked<'_> {
+    /// A clean receipt for one of these requests that the current policy takes.
+    pub fn clean_for(&self, notes: &[u64], rules: &crate::Rules, tuning: &Tuning) -> bool {
+        !self.conflict
+            && self.receipts.iter().any(|r| {
+                r.carry == Carry::Exact
+                    && r.verdict == "clean"
+                    && self.credit.contains(&r.seq)
+                    && self.past.iter().any(|s| {
+                        s.seq == r.seq && s.request.is_some_and(|seq| notes.contains(&seq))
+                    })
+                    && takes(rules.review.as_ref(), &self.change, r, tuning)
+            })
+    }
+
     /// The `main` in the checkout of the newest review that counts here and
     /// came after this place. It proves nothing of `main` now.
     pub fn checkout_main(&self, after: u64) -> Option<String> {

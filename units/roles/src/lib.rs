@@ -1,4 +1,3 @@
-//! One turn, including the work left by an interrupted turn.
 use hgl_ai_kit::clock::{Clock, UtcClock, utc_stamp};
 use hgl_ai_kit::redact;
 use std::ffi::OsStr;
@@ -386,3 +385,5 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         }
     }
 }
+
+include!("../../../ci/v3-unit.rs");

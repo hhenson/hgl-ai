@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "evt-fence-missing-turn",
+    "kind": "evt.bridge.fence",
+    "v": 1,
+    "time": "20261219T130900Z",
+    "sender": "bridge.host-b",
+    "about": {
+      "repo": "demo",
+      "issue": 24
+    }
+  },
+  "body": {
+    "tail": 412
+  }
+}

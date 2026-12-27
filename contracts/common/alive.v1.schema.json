@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "alive.v1: the value of `doc.<unit>.alive.<host>`: that a service of the unit runs on that host (hgl-ai#3880, hgl-ai#3889). The kit writes it at the start and again every `every_s` seconds. A service has stopped, or cannot reach the hub, where `at` is older than three times `every_s`. `<host>` stands in the key in key-token.v1's form. No event tells of it: a service that has died sends none. New: v2 has no such record.",
+  "description": "alive.v1: the value of `doc.<unit>.alive.<host>`: that a service of the unit runs on that host (hgl-ai#3880, hgl-ai#3889). The kit writes it at the start and again every `every_s` seconds. A service has stopped, or cannot reach the hub, where `at` is older than `silent_after` times `every_s`. `<host>` stands in the key in key-token.v1's form. No event tells of it: a service that has died sends none. New: v2 has no such record.",
   "properties": {
     "unit": {
       "type": "string",
@@ -39,6 +39,11 @@
       "type": "integer",
       "minimum": 1,
       "description": "How many seconds lie between two writes, by the setting in force."
+    },
+    "silent_after": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added (hgl-ai#5200): the service is silent where `at` is older than so many times `every_s`, by the setting `[kit] silent_after` in force (default 3). Readers use 3 when absent."
     }
   },
   "required": [

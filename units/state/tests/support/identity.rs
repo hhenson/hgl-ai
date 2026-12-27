@@ -1,0 +1,168 @@
+//! Work and questions that outlive a PR link, and late review identity.
+use super::*;
+
+#[tokio::test]
+async fn pr_only_run_ends_on_the_task_that_displayed_it_before_sendback() {
+    let head = "b".repeat(40);
+    let about = json!({"repo":"demo","pr":40,"head":head});
+    let mut start = example("evt.tester.run.v1", "gate-release-started");
+    let mut progress = example("evt.tester.progress.v1", "suite-ends");
+    let mut end = example("evt.tester.run.v1", "custom-ended");
+    for event in [&mut start, &mut progress, &mut end] {
+        event["env"]["about"] = about.clone();
+        event["body"].as_object_mut().unwrap().remove("task");
+    }
+    progress["body"]["work"]["id"] = start["body"]["run"].clone();
+    end["body"]["run"] = start["body"]["run"].clone();
+    end["body"]["kind"] = json!("release");
+    end["body"]["counts"] = json!({"passed":1,"failed":0});
+    end["body"]["passed"] = json!(true);
+    let mut pass = example("evt.tester.verdict.v1", "gate-pass");
+    pass["env"]["about"] = about;
+    pass["body"]["repo"] = json!("demo");
+    pass["body"]["head"] = json!(head);
+    pass["body"]["build"] = start["body"]["build"].clone();
+    pass["body"]["id"] = start["body"]["run"].clone();
+    let mut sendback = decision("sendback", 115924);
+    sendback["env"]["about"] = demo_landing()["env"]["about"].clone();
+    for show_progress in [false, true] {
+        let mut events = vec![ready(40, &head), start.clone()];
+        if show_progress {
+            events.push(progress.clone());
+        }
+        let before = events.len() - 1;
+        events.extend([sendback.clone(), end.clone(), pass.clone(), demo_landing()]);
+        let states = replay_steps(&events).await;
+        let old = "doc.state.task.demo.17";
+        let new = "doc.state.task.demo.12";
+        assert_eq!(states[before][old]["state"]["name"], "TESTING");
+        assert_eq!(states[before][old].get("progress").is_some(), show_progress);
+        for state in &states[before + 2..=before + 3] {
+            assert_eq!(state[old]["state"]["name"], "QUEUED");
+            assert!(state[old].get("progress").is_none());
+            assert!(state[old].get("pr").is_none());
+            assert_eq!(state[new]["slot"]["seq"], 115924);
+            assert_eq!(state[new]["pr"]["number"], 40);
+        }
+        assert_eq!(states.last().unwrap()[new]["state"]["name"], "DONE");
+    }
+}
+
+#[tokio::test]
+async fn retry_retires_only_the_wait_identified_by_its_run() {
+    let stop = headless_test();
+    let mut progress = example("evt.tester.progress.v1", "suite-ends");
+    progress["body"]["work"]["id"] = stop["body"]["id"].clone();
+    let mut pass = example("evt.tester.verdict.v1", "gate-pass");
+    pass["env"]["about"] = stop["env"]["about"].clone();
+    pass["body"].as_object_mut().unwrap().remove("head");
+    pass["body"]["build"] = stop["body"]["build"].clone();
+    pass["body"]["retry_of"] = stop["body"]["id"].clone();
+    let mut other = stop.clone();
+    other["env"]["about"] = json!({"repo":"hgl-ai","issue":12,"pr":2421});
+    other["body"]["id"] = json!("20261218-172241-4b5c6e");
+    for (a, b) in [(&stop, &pass), (&pass, &stop)] {
+        let states = replay_steps(&[other.clone(), progress.clone(), a.clone(), b.clone()]).await;
+        let task = "doc.state.task.hgl-ai.2448";
+        if a == &stop {
+            assert_eq!(states[2][task]["state"]["for"], "test");
+        }
+        assert_eq!(states[3][task]["state"]["name"], "QUEUED");
+        assert!(states[3][task].get("waits").is_none());
+        assert_eq!(
+            states[3]["doc.state.task.hgl-ai.12"]["state"]["for"],
+            "test"
+        );
+        assert!(!states[3].contains_key("doc.state.pr.hgl-ai.2420"));
+    }
+}
+
+#[tokio::test]
+async fn question_answer_still_matches_after_close() {
+    let head = "a".repeat(40);
+    for with_pr in [false, true] {
+        let mut blocked = example("evt.roles.blocked.v1", "blocked");
+        let mut answer = example("evt.owner.answer.v1", "accept");
+        blocked["env"]["about"]["ask"] = answer["body"]["id"].clone();
+        answer["env"]["about"] = json!({"repo":"demo","issue":12});
+        if with_pr {
+            answer["env"]["about"]["pr"] = json!(18);
+        }
+        let mut wrong = answer.clone();
+        wrong["body"]["id"] = json!("q-0123abce");
+        let states = replay_steps(&[
+            ready_for(12, &head),
+            blocked,
+            close_at(&head),
+            wrong,
+            answer,
+        ])
+        .await;
+        let key = "doc.state.task.demo.12";
+        for state in &states[2..=3] {
+            assert_eq!(state[key]["state"]["for"], "owner");
+        }
+        assert_eq!(states[4][key]["state"]["name"], "QUEUED");
+        assert!(states[4][key].get("pr").is_none());
+        assert!(states[4][key].get("waits").is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_reply_and_its_edits_follow_the_review_even_when_it_arrives_last() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let review = example("evt.forge.review.v1", "changes-with-text");
+    let reply = example("evt.forge.comment.v1", "reply");
+    let edit = example("evt.forge.comment.v1", "edited-reply");
+    let mut delete = example("evt.forge.comment.v1", "deleted");
+    delete["env"]["about"] = json!({"repo":"demo","pr":18});
+    delete["body"]["number"] = json!(18);
+    delete["body"]["comment"] = json!(503);
+    for (pushed, delayed) in [(false, false), (true, false), (true, true)] {
+        for edit_first in [false, true] {
+            let mut events = vec![ready_for(17, &a)];
+            if pushed {
+                events.extend([
+                    forge_pr_at("synchronized", &b),
+                    ready_for(12, &b),
+                    close_at(&b),
+                ]);
+                if !delayed {
+                    events.push(review.clone());
+                }
+            } else {
+                let mut landing = demo_landing();
+                landing["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":a});
+                events.extend([review.clone(), landing]);
+            }
+            if edit_first {
+                events.extend([edit.clone(), reply.clone()]);
+            } else {
+                events.extend([reply.clone(), edit.clone()]);
+            }
+            if delayed {
+                events.push(review.clone());
+            }
+            events.push(delete.clone());
+            let states = replay_steps(&events).await;
+            let last = states.len() - 1;
+            let key = "doc.state.thread.demo.17";
+            let findings = &states[last - 1][key]["reviews"][0]["findings"];
+            assert_eq!(findings.as_array().unwrap().len(), 1);
+            assert_eq!(findings[0]["id"], 503);
+            assert_eq!(findings[0]["body"], edit["body"]["body"]);
+            assert_eq!(findings[0]["author"], "alex");
+            assert_eq!(findings[0]["thread"], "502");
+            assert!(states[last][key]["reviews"][0].get("findings").is_none());
+            for state in &states[last - 1..] {
+                let pr = &state["doc.state.pr.demo.18"];
+                assert_eq!(pr["task"]["issue"], 12);
+                assert_eq!(pr["closed"], true);
+                if let Some(thread) = state.get("doc.state.thread.demo.12") {
+                    assert!(thread.get("comments").is_none());
+                    assert!(thread.get("reviews").is_none());
+                }
+            }
+        }
+    }
+}

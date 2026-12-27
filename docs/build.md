@@ -155,9 +155,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   nightly and release builds or on request with
   `hgl-ai build run --steps test-schedule`. It also lists each
   recipe command separately because a package build can resolve different
-  dependency features. Test steps must run on all triggers and cover their
-  packages or the focused paths recorded in the audit. The release override
-  test must appear in its release build. Empty filters and unscheduled cases
+  dependency features. The default workspace and web tests run on every trigger.
+  The v2 integration steps run nightly, before releases, or when named with `--steps`.
+  The audit checks the trigger rules and each test step's package or focused paths.
+  The release override test must appear in its release build. Empty filters and unscheduled cases
   fail discovery. Ignored default tests need an explicit `--ignored` selection
   or a manual exclusion. Run `cargo run --locked -p hgl-ai-ci -- test-schedule`
   for discovery alone.

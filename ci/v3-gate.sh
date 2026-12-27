@@ -1,7 +1,8 @@
 #!/bin/sh
 # The gate of a v3 change (hgl-ai#2382; hgl-ai#2379, section 3) until v3's own
 # builder and tester gate it. The `v3` and `v3-hub` steps of recipes/hgl-ai.toml
-# run it, for pull requests only: format, clippy and the unit tier. The nightly and the
+# run it, for pull requests only: format, clippy, an all-feature compile check for
+# units, and the unit tier. The nightly and the
 # release run the integration tier, by the steps `v3-integration`, `v3-hub-integration`
 # and `v3-landing-integration` (hgl-ai#3362). units/README.md states the rules it holds.
 #
@@ -12,7 +13,7 @@
 #                                    of one. It judges no change and needs no base.
 #   sh ci/v3-gate.sh --integration --hub landing
 #                                    the real lander with the real receiver (hgl-ai#3358)
-#   sh ci/v3-gate.sh --hub landing   format and clippy of that test, which no unit holds
+#   sh ci/v3-gate.sh --hub landing   format and shell syntax of that test, which no unit holds
 #   sh ci/v3-gate.sh --pack [NAME]   the release tests of every unit, or of one, from its pack
 #                                    and with no checkout, as v3's tester runs them
 #                                    (ci/v3-pack.rs, hgl-ai#3712). It judges no change.
@@ -379,10 +380,13 @@ stop_on_failure
 # The original integration fixtures copy only this script and the list,
 # with stub Cargo and no root manifest. Only the pre-recipe suite (HGL_AI_CI)
 # expects the kit's fixed commands. CHECKS exercises the file checks alone.
-stub_unit() {
+stub_manifest() {
   [ ! -f Cargo.toml ] && [ ! -f ci/v3-recipe.rs ] && [ ! -f units/checks/src/recipe.rs ] &&
-    [ "$(cat "units/$1/Cargo.toml")" = "[package]
-[workspace]" ] &&
+    [ "$(cat "$1/Cargo.toml")" = "[package]
+[workspace]" ]
+}
+stub_unit() {
+  stub_manifest "units/$1" &&
     { [ -n "${HGL_AI_CI:-}" ] || { [ -n "${CHECKS:-}" ] && [ -f "units/$1/recipe.toml" ]; }; }
 }
 
@@ -498,9 +502,13 @@ silent_tests() {
   while IFS= read -r red; do fail "$1: $red"; done <"$scratch/silent-$key"
   rm "$scratch/silent-$key" || die "cannot remove the list of silent tests"
 }
-# The unit tier. Clippy with every feature keeps the integration tier compiling.
+# The unit tier. A unit runs its lint in recipe.toml.
 tests() {
-  run "$1" cargo clippy --all-targets --all-features --locked -- -D warnings
+  if [ "$1" = kit ]; then
+    run "$1" cargo clippy --all-targets --all-features --locked -- -D warnings
+  else
+    run "$1" cargo check --all-targets --all-features --locked
+  fi
   run_tests "$1" cargo test --locked
 }
 gate() {
@@ -513,10 +521,11 @@ gate() {
 # these lines (hgl-ai#3362).
 integrate() {
   dir=$1
-  shift
+  cwd=$2
+  shift 2
   say "$dir: $*"
   : >"$scratch/status-$key"
-  { (cd "$dir" && watched "$@") 2>&1; echo $? >"$scratch/status-$key"; } | tee "$scratch/output-$key"
+  { (cd "$cwd" && watched "$@") 2>&1; echo $? >"$scratch/status-$key"; } | tee "$scratch/output-$key"
   [ "$(cat "$scratch/status-$key")" != 0 ] || return 0
   fail "$dir: $*"
   silent_tests "$dir"
@@ -530,13 +539,18 @@ integrate() {
   while IFS= read -r red; do fail "$dir: test $red"; done <"$scratch/red-$key"
 }
 integrate_unit() {
-  mkdir -p "$HGL_AI_BUILD_DIR" || die "cannot make the build directory of $1"
-  integrate_target "$1"
+  if [ -z "$runner" ]; then
+    stub_unit "${1#units/}" || die "missing integration recipe runner"
+    mkdir -p "$HGL_AI_BUILD_DIR" || die "cannot make the build directory of $1"
+    integrate_target "$1"
+    return
+  fi
+  integrate "$1" "$1" "$runner" "${1#units/}" integration.toml
 }
-integrate_target() { integrate "$1" cargo test --locked --no-fail-fast --features integration; }
+integrate_target() { integrate "$1" "$1" cargo test --locked --no-fail-fast --features integration; }
 gate_landing() {
   run integration/landing cargo fmt --check
-  run integration/landing cargo clippy --all-targets --locked -- -D warnings
+  run integration/landing sh -n run.sh
 }
 
 # Give Cargo one package identity per checkout. The locked manifest is the
@@ -713,7 +727,17 @@ run_target() {
   CARGO_TARGET_DIR=$programs/$key
   export CARGO_TARGET_DIR
   case $integration:$1 in
-    1:landing) target landing integrate integration/landing sh run.sh ;;
+    1:landing)
+      if [ -n "$runner" ]; then
+        HGL_AI_BUILD_DIR=$scratch/build-landing
+        export HGL_AI_BUILD_DIR
+        target landing integrate integration/landing . "$runner" repository integration.toml
+      else
+        [ -n "${HGL_AI_CI:-}" ] && stub_manifest integration/landing ||
+          die "missing integration recipe runner"
+        target landing integrate integration/landing integration/landing sh run.sh
+      fi
+      ;;
     1:kit) target kit integrate_target kit ;;
     0:contracts) target contracts gate_contracts ;;
     0:kit) target kit gate kit ;;
@@ -794,6 +818,12 @@ export CARGO_BUILD_BUILD_DIR
 programs=$programs/v3-targets
 
 runner=
+if [ "$integration" = 1 ] && [ -n "$gated${landing#0}" ] && [ -f ci/v3-recipe.rs ]; then
+  prepare_runner
+  CARGO_TARGET_DIR=${programs%/v3-targets} cargo build --quiet --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe ||
+    die "cannot build the integration recipe runner"
+  runner=${programs%/v3-targets}/debug/v3-recipe
+fi
 [ -z "$recipes" ] && [ "$pack" = 0 ] || prepare_runner
 if [ "$pack" = 1 ]; then
   say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"

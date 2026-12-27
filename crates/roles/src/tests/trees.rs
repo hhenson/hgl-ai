@@ -1,5 +1,156 @@
 use super::*;
 
+fn salvage_service(h: &H) -> Arc<Service> {
+    Service::new(
+        trees_of(&h.cfg, h.git.clone()),
+        Deps {
+            closed: Arc::new(|_: &str, _: u64, _: bool| None),
+            pr: h.prs.clone(),
+            title: h.title.clone(),
+            pulls: h.pulls.clone(),
+            ready: h.ready.clone(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn salvage_replays_an_empty_task_directory_once_and_preserves_a_replacement() {
+    use hgl_ai_bus::{Bus, power::DisplacedTree};
+    use serde_json::json;
+
+    let h = harness();
+    let hub = hgl_ai_test_hub::TestHub::start();
+    let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+    bus.provision().await.unwrap();
+    let bridge = h.bridge(&h.cfg, bus);
+    let bus = bridge.bus();
+    let roles = salvage_service(&h);
+    let seat = seat("w1");
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 42,
+    };
+    let what = hgl_ai_tree::Create::Implement {
+        title: "Task 42".into(),
+        base: None,
+    };
+    let create = |seq| {
+        roles
+            .trees
+            .create_for(&seat, &task, &what, seq, &|| None)
+            .unwrap()
+    };
+    let old = create(1);
+    let generation = DisplacedTree::from(&old.record);
+    let key = old.record.key();
+    bus.tree_put(&old.record).await.unwrap();
+    // A released journal needs no active lease.
+    let journal = serde_json::from_value(json!({
+        "member": {"bridge": {
+            "host": h.cfg.host, "bridge": {"id":"machine.first","pid":1,"upgrading":false},
+            "seats":[{"seat":seat,"role":"implementor","runtime":"codex","family":"gpt","model":"worker"}],
+            "memcap_gb":1,"work_root_free_gb":1,"updated_at":"now"
+        }},
+        "claims":[{"name":"seat.w1","identity":1,"record":{"holder":"old","acquired_at":"then","token":"old"}}],
+        "power":{"state":"sleeping","since":1,"grace_until":2},
+        "grace_secs":1,"released":true,"recovery":[generation]
+    })).unwrap();
+    bus.power_save("power.first", &journal, 0).await.unwrap();
+    let replay = async || {
+        let pending = bus.power_salvage(&h.cfg.host, "machine", &seat).await?;
+        for (entry, tree) in &pending {
+            roles.salvage(&bridge, &seat, tree).await?;
+            bus.power_salvaged(entry, tree).await?;
+        }
+        Ok::<_, hgl_ai_bus::BusError>(pending.len())
+    };
+
+    let work = old.dir.join("src/work");
+    std::fs::write(&work, "unsaved work").unwrap();
+    std::fs::remove_file(old.dir.join(hgl_ai_tree::TASK_FILE)).unwrap();
+    assert!(replay().await.is_err());
+    assert_eq!(std::fs::read_to_string(&work).unwrap(), "unsaved work");
+    assert_eq!(
+        bus.tree_entry(&key).await.unwrap().unwrap().record,
+        old.record
+    );
+    assert_eq!(
+        bus.power_salvage(&h.cfg.host, "machine", &seat)
+            .await
+            .unwrap(),
+        [("power.first".into(), generation.clone())]
+    );
+
+    // Save the work, then recreate the state just before the final rmdir.
+    hgl_ai_tree::write_task(&old.dir, &old.file).unwrap();
+    roles.salvage(&bridge, &seat, &generation).await.unwrap();
+    std::fs::create_dir(&old.dir).unwrap();
+    let patches = || {
+        std::fs::read_dir(roles.trees.layout().salvage_dir())
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let saved = patches();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].contains("+unsaved work"));
+    assert_eq!(replay().await.unwrap(), 1);
+    let (entry, revision) = bus.state_last("power.first").await.unwrap();
+    assert!(entry.is_none());
+    assert_eq!(replay().await.unwrap(), 0);
+    assert_eq!(bus.state_last("power.first").await.unwrap().1, revision);
+    assert!(bus.tree_entry(&key).await.unwrap().is_none());
+    assert_eq!(patches(), saved);
+
+    // The same interrupted removal may instead be replayed after reuse.
+    let newer = create(2);
+    bus.tree_put(&newer.record).await.unwrap();
+    std::fs::write(&work, "new work").unwrap();
+    bus.power_save("power.first", &journal, revision)
+        .await
+        .unwrap();
+    assert_eq!(replay().await.unwrap(), 1);
+    assert!(bus.state_get("power.first").await.unwrap().is_none());
+    assert_eq!(hgl_ai_tree::read_task(&old.dir).unwrap(), newer.file);
+    assert_eq!(std::fs::read_to_string(work).unwrap(), "new work");
+    assert_eq!(
+        bus.tree_entry(&key).await.unwrap().unwrap().record,
+        newer.record
+    );
+    assert_eq!(patches(), saved);
+}
+
+#[tokio::test]
+async fn salvage_accepts_only_an_empty_unmarked_regular_review() {
+    let h = harness();
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let roles = salvage_service(&h);
+    let seat = seat("r1");
+    let tree = hgl_ai_bus::power::DisplacedTree {
+        seat: seat.clone(),
+        task: TaskKey {
+            repo: "demo".into(),
+            issue: 42,
+        },
+        review: true,
+        created_at: "20261215T010203Z".into(),
+        seq: Some(1),
+        handoff_seq: None,
+    };
+    let dir = roles
+        .trees
+        .layout()
+        .task_dir(&seat, &tree.task, true)
+        .unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let leftover = dir.join("unknown");
+    std::fs::write(&leftover, "keep").unwrap();
+    assert!(roles.salvage(&bridge, &seat, &tree).await.is_err());
+    std::fs::remove_file(leftover).unwrap();
+    roles.salvage(&bridge, &seat, &tree).await.unwrap();
+    roles.salvage(&bridge, &seat, &tree).await.unwrap();
+}
+
 #[tokio::test]
 async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     use hgl_ai_build::store;
@@ -10,7 +161,8 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     let hub = hgl_ai_test_hub::TestHub::start();
     let bus = Bus::connect_url(hub.url(), None).await.unwrap();
     bus.provision().await.unwrap();
-    let trees = trees_of(&h.cfg, h.git.clone());
+    let roles = salvage_service(&h);
+    let trees = &roles.trees;
     let seat = seat("w1");
     let task = TaskKey {
         repo: "demo".into(),
@@ -58,16 +210,6 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     std::fs::write(log(&proved).join("pid"), i32::MAX.to_string()).unwrap();
     let bridge = h.bridge(&h.cfg, bus);
     let bus = bridge.bus();
-    let roles = Service::new(
-        trees,
-        Deps {
-            closed: Arc::new(|_: &str, _: u64, _: bool| None),
-            pr: h.prs.clone(),
-            title: h.title.clone(),
-            pulls: h.pulls.clone(),
-            ready: h.ready.clone(),
-        },
-    );
     // Confinement alone accepts an in-root link. Salvage must not take
     // the target seat's lock for a displaced record under another name.
     let alias = Seat::new("w2").unwrap();
@@ -658,21 +800,29 @@ async fn wide_review_waits_for_a_valid_coordinator_before_start_or_replay() {
     }
 }
 
+fn wide_review_request(h: &H, damage: &str) -> (u64, Note) {
+    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+    h.script(
+        "claude",
+        &format!("{damage}\ncat '{}'", fixture("claude-ok.jsonl")),
+    );
+    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+    let mut request = note(
+        Kind::Review,
+        "r1",
+        issue,
+        "[coord] Wide Astra review of five Sol-only landings in demo",
+    );
+    request.sender = seat("coord");
+    request.head = Some(head.trim().to_owned());
+    (issue, request)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
     for journal_blocked in [true, false] {
         let h = harness();
-        let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
-        h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
-        let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
-        let mut request = note(
-            Kind::Review,
-            "r1",
-            issue,
-            "[coord] Wide Astra review of five Sol-only landings in demo",
-        );
-        request.sender = seat("coord");
-        request.head = Some(head.trim().to_owned());
+        let (issue, request) = wide_review_request(&h, "");
         let journal = h.root.join("data/bridge/cleanup/r1.json");
         let obstruction = journal.with_extension("json.tmp");
         if journal_blocked {
@@ -722,6 +872,42 @@ async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_requests_a_rescan_on_live_journal_overflow() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(150);
+    let (issue, request) = wide_review_request(&h, "");
+
+    // A legacy oversized receipt occupies the journal through the live
+    // completion. The startup scan has no local audit to recover yet.
+    let path = h.root.join("data/bridge/cleanup/r1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut journal = serde_json::json!({"owed":[], "receipts":[
+        {"task":{"repo":"demo","issue":91},"id":"old","body":""}
+    ]});
+    let free = (16 << 20) - serde_json::to_vec(&journal).unwrap().len();
+    journal["receipts"][0]["body"] = "x".repeat(free).into();
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    h.bus.fail_sends(Kind::Done, 1000);
+    let seq = h.bus.push("r1", request);
+    let (tx, j) = h.start(&["r1"]);
+    h.bus
+        .wait_until(|| h.bus.ended("r1", "demo", issue) == Some(seq))
+        .await;
+    let key = format!("build-1.r1.demo-{issue}-review");
+    assert_eq!(h.bus.trees()[&key].assign_done_seq, Some(seq));
+    h.bus.fail_sends(Kind::Done, 0);
+    h.bus
+        .wait_until(|| h.bus.events(seq).contains(&Ev::Ack) && !h.bus.trees().contains_key(&key))
+        .await;
+    stop(tx, j).await;
+    assert_eq!(h.calls("claude").len(), 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+    let reports = h.bus.sent_containing("[truncated]");
+    assert_eq!(reports.len(), 1);
+    hgl_ai_bus::check_note(&reports[0]).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_handover_recovers_completion_without_the_first_hosts_journal() {
     wide_review_handover(AuditFault::End).await;
 }
@@ -746,7 +932,13 @@ async fn wide_review_handover_retries_cleanup_when_the_missing_task_file_returns
     wide_review_handover(AuditFault::MissingTaskFile).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_rescans_after_a_full_journal_drains() {
+    wide_review_handover(AuditFault::Full).await;
+}
+
 enum AuditFault {
+    Full,
     End,
     Journal,
     Both,
@@ -755,9 +947,11 @@ enum AuditFault {
 }
 
 async fn wide_review_handover(fault: AuditFault) {
-    let h = harness();
-    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
-    let journal_blocked = matches!(fault, AuditFault::Journal | AuditFault::Both);
+    let mut h = harness();
+    let journal_blocked = matches!(
+        fault,
+        AuditFault::Journal | AuditFault::Both | AuditFault::Full
+    );
     let end_blocked = matches!(fault, AuditFault::End | AuditFault::Both);
     let unreadable = matches!(fault, AuditFault::TaskFile | AuditFault::MissingTaskFile);
     let damage = match fault {
@@ -767,19 +961,7 @@ async fn wide_review_handover(fault: AuditFault) {
         AuditFault::MissingTaskFile => "mv ../task.json ../saved.json || exit 1",
         _ => "",
     };
-    h.script(
-        "claude",
-        &format!("{damage}\ncat '{}'", fixture("claude-ok.jsonl")),
-    );
-    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
-    let mut review = note(
-        Kind::Review,
-        "r1",
-        issue,
-        "[coord] Wide Astra review of five Sol-only landings in demo",
-    );
-    review.sender = seat("coord");
-    review.head = Some(head.trim().to_owned());
+    let (issue, review) = wide_review_request(&h, damage);
     let key = format!("build-1.r1.demo-{issue}-review");
     let dir = h.work().join(format!("r1/demo-{issue}-review"));
     let journal = h.root.join("data/bridge/cleanup/r1.json");
@@ -843,7 +1025,7 @@ async fn wide_review_handover(fault: AuditFault) {
     h.bus
         .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
         .await;
-    let successor = if matches!(fault, AuditFault::End) {
+    let successor = if matches!(fault, AuditFault::End | AuditFault::Full) {
         stop(tx, j).await;
         None
     } else {
@@ -877,6 +1059,10 @@ async fn wide_review_handover(fault: AuditFault) {
         );
         if journal_blocked {
             std::fs::remove_dir(&obstruction).unwrap();
+        }
+        if matches!(fault, AuditFault::Full) {
+            super::ends::full_cleanup_journal(&journal);
+            h.opts.cleanup_retry = Duration::from_millis(150);
         }
         if unreadable {
             std::fs::rename(dir.join("saved.json"), dir.join("task.json")).unwrap();

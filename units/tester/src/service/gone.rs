@@ -41,6 +41,24 @@ impl Worker {
         }
     }
 
+    /// A routing hint only. A decision to take over needs the hub clock below.
+    pub(super) async fn seen(&self, h: &dyn Hub, host: &str) -> bool {
+        let Ok(name) = Alive::name("tester", host) else {
+            return false;
+        };
+        let Ok(Some(doc)) = h.doc_get(&name).await else {
+            return false;
+        };
+        let Some(at) = doc.value["at"]
+            .as_str()
+            .and_then(hgl_ai_kit::clock::parse_stamp)
+        else {
+            return false;
+        };
+        let every = doc.value["every_s"].as_u64().unwrap_or(0);
+        every > 0 && holds_until(at, every).is_some_and(|end| h.clock().now() <= end)
+    }
+
     /// Whether the kit's sign of life of the tester of `host` still holds.
     async fn answers(&self, h: &dyn Hub, host: &str) -> Result<bool> {
         let name = Alive::name("tester", host).map_err(anyhow::Error::msg)?;

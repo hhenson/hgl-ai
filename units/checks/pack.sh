@@ -7,10 +7,21 @@ trap 'rm -rf "$work"' EXIT
 # The program is the release build. The tests have Cargo's test profile, as the gate's
 # `cargo test` has: optimised, they would hide a stack overflow (hgl-ai#3833).
 build() {
-    cargo "$@" --locked --features integration --message-format=json > "$work/built" ||
+    cargo "$@" --locked --message-format=json > "$work/built" ||
         { cat "$work/built"; exit 1; }
 }
 build build --release --bins
+# The builder supplies the prepared base for gate and Ready builds.
+if [ -n "${HGL_AI_CHECKS_PROOF_BASE:-}" ]; then
+    checks=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "hgl-ai-checks")
+        | .executable // empty' "$work/built")
+    {
+        "$checks" change --base "$HGL_AI_CHECKS_PROOF_BASE"
+        "$checks" contracts --base "$HGL_AI_CHECKS_PROOF_BASE"
+        "$checks" units
+        "$checks" literals
+    } >&2
+fi
 cat "$work/built" > "$work/messages"
 # Without debug data: with it the tests can be larger than the 256 MiB that the builder
 # keeps, and it leaves a larger file out (hgl-ai#3891).

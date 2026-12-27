@@ -38,6 +38,7 @@ fn writer() -> Message {
 }
 
 mod deputy;
+mod objection;
 mod refused;
 mod replay;
 mod revocation;
@@ -1013,6 +1014,45 @@ fn a_writer_family_receipt_is_usable_only_by_a_stage_of_the_matched_rule() {
             assert_eq!(got, want, "{main} {more} {old_main}");
         }
     }
+}
+
+#[test]
+fn a_writer_family_review_on_published_main_reaches_the_stacked_stage() {
+    let mut own = sol_or_astra(53, false, "gpt");
+    own.body["main"] = json!(BASE);
+    own.body["receipt_checkout"]["main"] = json!(BASE);
+    let facts = Checked::check(
+        target(),
+        &[],
+        &[writer(), own],
+        |s| s == BASE,
+        |main| {
+            assert_eq!(main, BASE);
+            MainFact::NotCarried("shared path".into()).published()
+        },
+        |_, _| false,
+    )
+    .unwrap();
+    let text = r#"
+[[rule]]
+id = "r"
+[[rule.path]]
+id = "p"
+[[rule.path.stage]]
+id = "s"
+proof = ["bridge"]
+main = "current"
+train_main = "stacked"
+writer_family_counts = true
+"#;
+    let doc = policy(1, text).above_predecessor();
+    let rule = judge(Ok(&doc), &facts.change, &[]);
+    assert_eq!(
+        facts.usable_by_writer_family(Ok(&doc), &rule, false),
+        BTreeSet::from([53])
+    );
+    let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+    assert!(judged.holds(), "{judged}");
 }
 
 /// #3267: a waiver can let a change land for which no rule is judged.

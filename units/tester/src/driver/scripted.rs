@@ -6,6 +6,7 @@ use crate::build::{BuildStatus, Platform, StepStatus, Summary};
 use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace};
 use crate::recipe::Recipe;
 
+mod after_failure;
 mod failed;
 mod repeats;
 mod scope;
@@ -76,6 +77,19 @@ impl Gate {
             .unwrap()
             .recv()
             .expect("scripted step was never released");
+    }
+}
+
+/// Wait until `cancel` fires after signaling `ready`, then report a stopped step.
+fn wait_until_stopped(ready: &Gate, cancel: &Cancel) -> StepRun {
+    let stop = Gate::new();
+    let tx = stop.tx.clone();
+    let _hook = cancel.hook(move || tx.send(()).unwrap());
+    ready.open();
+    stop.wait();
+    StepRun {
+        stopped: true,
+        ..Default::default()
     }
 }
 
@@ -1515,7 +1529,7 @@ fn a_fence_before_or_during_a_step_returns_a_partial_build_for_redelivery() {
 }
 
 #[test]
-fn a_failed_prerequisites_group_does_not_take_idle_cores() {
+fn a_failed_prerequisites_group_does_not_take_a_worker() {
     let mut host = super::admission::Host::new(12 << 30, 12, false);
     std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
     let mut build = pooled_build(
@@ -1685,17 +1699,7 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
     let attempts = std::sync::atomic::AtomicUsize::new(0);
     let exec = Script(
         |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
-            "busy" => {
-                let stop = Gate::new();
-                let tx = stop.tx.clone();
-                let _hook = cancel.hook(move || tx.send(()).unwrap());
-                started.open();
-                stop.wait();
-                StepRun {
-                    stopped: true,
-                    ..Default::default()
-                }
-            }
+            "busy" => wait_until_stopped(&started, cancel),
             "failure" => {
                 // The retry fails at once: only its final failure stops `busy`.
                 if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -1805,15 +1809,15 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
 }
 
 #[test]
-fn an_oversized_request_refuses_the_recipe_before_any_program_starts() {
+fn a_larger_ceiling_is_clamped_before_the_step_starts() {
     let host = super::admission::Host::new(64 << 30, 8, true);
     let mut build = Build::new(&[("first", &[]), ("second", &[])]);
     build.opts.admission = Some(host.build());
     build.recipe.steps[1].jobs = Some(9);
-    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("started an invalid recipe"));
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
     let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
-    assert_eq!(result.status, BuildStatus::NotRun);
-    assert!(result.reason.unwrap().contains("8 processors"));
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert_eq!(result.steps[1].jobs, Some(8));
 }
 
 #[test]
@@ -1864,6 +1868,7 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
     build.recipe.steps[1].parallel_safe = false;
     for s in &mut build.recipe.steps {
         s.memcap_gb = Some(44);
+        s.jobs = Some(1);
     }
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
         assert_eq!(step.mem_bytes, 44 << 30);
@@ -2010,4 +2015,20 @@ fn host_oom_stops_even_an_iteration_but_a_step_cap_fails_the_head() {
             assert_eq!(s.steps[0].status, StepStatus::Fail);
         }
     }
+}
+
+#[test]
+fn backfill_reports_only_waiters_that_can_run_beside_it() {
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let _time = host.script_clock();
+    let peer = host.build().client(|| {});
+    let held = peer.take(8 << 30, false).unwrap();
+    hgl_ai_kit::testing::admission::backfill(held, |steps, show| {
+        let build = pooled_build(&host, steps);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let result = build.run::<3>(&exec, &Cancel::default(), |s| {
+            show(s.waiting_jobs.keys().cloned().collect());
+        });
+        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    });
 }

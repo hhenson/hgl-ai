@@ -1,0 +1,36 @@
+{
+  "env": {
+    "id": "merged-767ea831f6fb4a5c1fe4a419",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261226T231500Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "pr": 366,
+      "head": "dddddddddddddddddddddddddddddddddddddddd",
+      "issue": 1008
+    }
+  },
+  "body": {
+    "merge": {
+      "merge_commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "resulting_main": "1717171717171717171717171717171717171717",
+      "previous_main": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    "units": [],
+    "mark": "rules",
+    "train_remaining": {
+      "created": "2026-12-20T04:15:30.123456789Z",
+      "after": 4100,
+      "members": [
+        {
+          "pr": 367,
+          "head": "0000000000000000000000000000000000000000",
+          "merge_commit": "1717171717171717171717171717171717171717",
+          "request": "ask-367"
+        }
+      ]
+    }
+  }
+}

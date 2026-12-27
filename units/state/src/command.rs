@@ -1226,6 +1226,15 @@ fn cost_text(figure: &Value) -> Option<String> {
     Some(format!("{cost} {}, {tokens}", text(&figure["currency"])))
 }
 
+fn wait_name(task: &Value) -> &str {
+    let state = &task["state"];
+    if state["paused"] == true {
+        "paused"
+    } else {
+        text(&state["for"])
+    }
+}
+
 /// One line on the task from its own document.
 fn summary(task: &Value) -> String {
     let mut line = format!("{}#{}", text(&task["repo"]), task["issue"]);
@@ -1233,6 +1242,9 @@ fn summary(task: &Value) -> String {
         if let Some(s) = task["state"][field].as_str() {
             line += &format!(" {s}");
         }
+    }
+    if task["state"]["name"] == "WAITING" {
+        line += &format!(" {}", wait_name(task));
     }
     if let Some(pr) = task["pr"]["number"].as_u64() {
         line += &format!(" PR #{pr}");
@@ -1359,7 +1371,7 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
                     t["issue"],
                     text(&t["state"]["name"]),
                     text(&t["state"]["since"]),
-                    text(&t["state"]["for"]),
+                    wait_name(t),
                     if held { " (assign waits)" } else { "" },
                     single_line(&workers, 1024)
                 )?;
