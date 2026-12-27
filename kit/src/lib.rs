@@ -15,11 +15,14 @@ pub mod command;
 pub mod hub;
 pub mod lease;
 pub mod log;
+pub mod powershell;
 pub mod redact;
 pub mod service;
 pub mod settings;
 pub mod testing;
 pub mod way;
+#[cfg(windows)]
+pub mod windows;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
 pub use hub::{

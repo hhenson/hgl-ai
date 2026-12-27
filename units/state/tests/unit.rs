@@ -8716,16 +8716,20 @@ async fn admission_requires_a_trigger_from_this_time_in_the_queue() {
     assert_waits(&get(&c, "task.demo.12").await, "room", "");
 }
 
+fn coordinator_question(trigger: u64) -> Value {
+    let mut question = refused_at("owner", trigger);
+    question["body"]["rule"] = json!("owner-question");
+    question["body"]["reason"] = json!("waiting for q-0123abcd: no worker starts until then");
+    question
+}
+
 #[tokio::test]
 async fn admission_preserves_the_coordinators_owner_question_until_a_new_offer() {
     let (_, c) = context();
     let p = Projector::saving_every(1);
     apply(&p, &c, labelled(&["ready"]), 1).await;
     apply(&p, &c, refused_at("paused", 1), 2).await;
-    let mut question = refused_at("owner", 2);
-    question["body"]["rule"] = json!("owner-question");
-    question["body"]["reason"] = json!("waiting for q-0123abcd: no worker starts until then");
-    apply(&p, &c, question, 3).await;
+    apply(&p, &c, coordinator_question(2), 3).await;
     let restarted = Projector::default();
     apply(&restarted, &c, refused_at("room", 1), 4).await;
     apply(&restarted, &c, labelled(&["needs-owner"]), 5).await;
@@ -8739,6 +8743,91 @@ async fn admission_preserves_the_coordinators_owner_question_until_a_new_offer()
     apply(&restarted, &c, labelled(&["ready"]), 7).await;
     apply(&restarted, &c, refused_at("room", 7), 8).await;
     assert_waits(&get(&c, "task.demo.12").await, "room", "");
+}
+
+#[tokio::test]
+async fn a_refused_automatic_bind_retires_the_older_coordinator_question() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, coordinator_question(1), 2).await;
+    assert_status_word(&c, "owner").await;
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    answer["body"]["id"] = json!("q-0123abcd");
+    apply(&p, &c, answer, 3).await;
+    assert_status_word(&c, "owner").await;
+    apply(&p, &c, bind_refused(3), 4).await;
+    assert_status_word(&c, "QUEUED").await;
+    let restarted = Projector::saving_every(1);
+    apply(&restarted, &c, coordinator_question(1), 5).await;
+    assert_status_word(&c, "QUEUED").await;
+    apply(&restarted, &c, coordinator_question(5), 6).await;
+    apply(&restarted, &c, bind_refused(3), 7).await;
+    assert_status_word(&c, "owner").await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["place"], 6);
+}
+
+#[tokio::test]
+async fn a_delayed_bind_refusal_retires_the_question_across_ready_changes() {
+    for restored in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, labelled(&["ready"]), 1).await;
+        apply(&p, &c, coordinator_question(1), 2).await;
+        let mut answer = example("evt.owner.answer.v1", "accept");
+        answer["env"]["about"] = json!({"repo":"demo","issue":12});
+        answer["body"]["id"] = json!("q-0123abcd");
+        apply(&p, &c, answer, 3).await;
+        apply(&p, &c, labelled(&[]), 4).await;
+        if restored {
+            apply(&p, &c, labelled(&["ready"]), 5).await;
+        }
+        assert_waits(&get(&c, "task.demo.12").await, "owner", "q-0123abcd");
+        apply(&p, &c, bind_refused(3), 6).await;
+        assert!(get(&c, "task.demo.12").await.get("waits").is_none());
+        if !restored {
+            apply(&p, &c, labelled(&["ready"]), 7).await;
+        }
+        assert_status_word(&c, "QUEUED").await;
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_park_records_admission_beside_a_named_block() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, coordinator_question(1), 2).await;
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    answer["body"]["id"] = json!("q-0123abcd");
+    apply(&p, &c, answer.clone(), 3).await;
+    let mut block = park_for("owner");
+    block["env"]["about"]["ask"] = json!("q-1234abcd");
+    apply(&p, &c, block, 4).await;
+    apply(&p, &c, refused_at("room", 3), 5).await;
+    assert_waits(&get(&c, "task.demo.12").await, "owner", "dependency");
+    answer["body"]["id"] = json!("q-1234abcd");
+    apply(&p, &c, answer, 6).await;
+    assert_status_word(&c, "room").await;
+}
+
+#[tokio::test]
+async fn a_refused_automatic_bind_keeps_independent_blocks() {
+    for ask in [None, Some("q-1234abcd")] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, labelled(&["ready"]), 1).await;
+        let mut block = park_for("owner");
+        if let Some(ask) = ask {
+            block["env"]["about"]["ask"] = json!(ask);
+        }
+        apply(&p, &c, block, 2).await;
+        apply(&p, &c, coordinator_question(2), 3).await;
+        apply(&p, &c, bind_refused(3), 4).await;
+        assert_waits(&get(&c, "task.demo.12").await, "owner", "dependency");
+    }
 }
 
 #[tokio::test]
@@ -8803,11 +8892,13 @@ async fn losing_ready_retires_only_admission_waits_even_after_restart() {
     let mut question = park_for("owner");
     question["env"]["about"]["ask"] = json!("q-1234abcd");
     apply(&p, &c, question, 2).await;
-    apply(&p, &c, admission("paused"), 3).await;
+    apply(&p, &c, refused_at("paused", 1), 3).await;
+    assert_status_word(&c, "paused").await;
     apply(&Projector::default(), &c, labelled(&["needs-owner"]), 4).await;
     let task = get(&c, "task.demo.12").await;
     assert_waits(&task, "owner", "dependency");
-    assert_eq!(task["state"]["place"], 2);
+    // Dropping admission reveals the named wait again at this transition.
+    assert_eq!(task["state"]["place"], 4);
     assert!(task.get("queue").is_none());
 }
 

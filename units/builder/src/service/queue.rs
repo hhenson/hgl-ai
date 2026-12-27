@@ -2,6 +2,7 @@
 //! for resume. A successor takes them through startup reconciliation.
 use super::*;
 use crate::{lane::gates::Gate, turn::gates_first};
+use hgl_ai_kit::clock::Time;
 use std::pin::pin;
 use std::sync::Weak;
 use tokio::sync::watch;
@@ -55,6 +56,7 @@ pub(super) struct Held {
     last: u64,
     /// Who waits, by number, so in the order asked.
     line: BTreeMap<u64, (Turn, Ask)>,
+    attached: BTreeMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -101,9 +103,15 @@ impl Held {
     /// The builds that wait, in the order in which they start, with what each waits for.
     /// One whose checkout is in use cannot start, so it changes the order of no other.
     fn order(&self) -> Vec<(u64, For)> {
+        let priority = |turn: Turn, ask: &Ask| match ask {
+            Ask::Build(_, id, ..) if self.attached.contains_key(id) => Turn::Gate,
+            _ => turn,
+        };
         let line = |keep: &dyn Fn(&Ask) -> bool| {
             let kept = self.line.iter().filter(|(_, (_, ask))| keep(ask));
-            gates_first(kept.collect::<Vec<_>>(), |(_, (turn, _))| *turn)
+            gates_first(kept.collect::<Vec<_>>(), |(_, (turn, ask))| {
+                priority(*turn, ask)
+            })
         };
         let can_start = |ask: &Ask| match ask {
             Ask::Build(tree, _, gate, _) => {
@@ -143,7 +151,9 @@ impl Held {
                 && !starts.contains(n)
             {
                 waits.push(tree);
-                same.entry(tree).or_default().push((*n, *turn));
+                same.entry(tree)
+                    .or_default()
+                    .push((*n, priority(*turn, ask)));
             }
         }
         let mut same: BTreeMap<_, _> = same
@@ -284,6 +294,22 @@ impl Asker<'_> {
         (at + 1, order[at].1.clone())
     }
 
+    /// The build that ended last of those with its checkout, and when, if each of them has
+    /// `ended` and none lends it. That of main is left out: nobody asks again for a landed
+    /// artifact that was not run.
+    fn left_by(&self, held: &Held, ended: impl Fn(&str) -> Option<Time>) -> Option<(Time, String)> {
+        let (_, Ask::Build(tree, _, gate, _)) = held.line.get(&self.asked)? else {
+            return None;
+        };
+        tree.as_ref()?;
+        let users = held.trees.get(tree).filter(|users| !users.accepts(gate))?;
+        let mut last = None;
+        for id in users.counts.keys() {
+            last = last.max(Some((ended(id)?, id.clone())));
+        }
+        last
+    }
+
     /// Take what it asks for, if it is the next to start.
     fn take(&self) -> Option<(Option<Hold>, Hold)> {
         let mut got = None;
@@ -339,6 +365,46 @@ impl Asker<'_> {
     }
 }
 
+/// The identity includes the lane. Count gate followers here so that
+/// cancellation restores ordinary priority only when the last one leaves.
+pub(super) struct Attachment<'a> {
+    worker: &'a Worker,
+    id: String,
+}
+
+impl Worker {
+    pub(super) fn attach_gate(&self, id: &str) -> Attachment<'_> {
+        self.slots.0.send_modify(|held| {
+            let n = held.attached.entry(id.into()).or_default();
+            *n += 1;
+            if *n == 1
+                && let Some(pool) = self.lane.pool()
+            {
+                pool.gate_attached(id, true);
+            }
+        });
+        Attachment {
+            worker: self,
+            id: id.into(),
+        }
+    }
+}
+
+impl Drop for Attachment<'_> {
+    fn drop(&mut self) {
+        self.worker.slots.0.send_modify(|held| {
+            let n = held.attached.get_mut(&self.id).expect("counted follower");
+            *n -= 1;
+            if *n == 0 {
+                held.attached.remove(&self.id);
+                if let Some(pool) = self.worker.lane.pool() {
+                    pool.gate_attached(&self.id, false);
+                }
+            }
+        });
+    }
+}
+
 impl Places {
     pub(super) fn new(free: usize) -> Self {
         Self(Arc::new(watch::Sender::new(Held {
@@ -353,6 +419,7 @@ impl Places {
             writers: Default::default(),
             last: 0,
             line: Default::default(),
+            attached: Default::default(),
         })))
     }
 
@@ -667,6 +734,43 @@ impl Worker {
         }
     }
 
+    /// Wait until the checkout has been left unfree for the build limit by builds that have
+    /// ended. Their writer may never end, and the queue has no limit of its own: a gate
+    /// would hold the landing line for good, and nobody would be told.
+    async fn never_freed(&self, h: &dyn Hub, asker: &Asker<'_>) -> anyhow::Error {
+        let mut line = self.slots.changes();
+        // A builder beside this one can hold it too.
+        let (mut kept, mut beside) = (self.kept.added(), self.beside.ended());
+        let (start, budget) = watch::channel(None);
+        let mut limit = pin!(self.limit(h, budget));
+        let mut holder = String::new();
+        loop {
+            let left = {
+                let beside = beside.borrow_and_update();
+                asker.left_by(&line.borrow_and_update(), |id| {
+                    self.kept.since(id).or_else(|| beside.get(id).copied())
+                })
+            };
+            start.send_replace(left.map(|(at, id)| {
+                holder = id;
+                deadline::Budget::from(at)
+            }));
+            tokio::select! {
+                biased;
+                _ = line.changed() => {}
+                _ = kept.changed() => {}
+                _ = beside.changed() => {}
+                after = &mut limit => {
+                    return anyhow::anyhow!(
+                        "builder host fault: the checkout of {holder} is not free {}s after that \
+                         build ended: a command may still write there",
+                        after.as_secs()
+                    );
+                }
+            }
+        }
+    }
+
     /// A promoted follower competes for the same checkout and slot again.
     pub(super) async fn wait_for_build(
         &self,
@@ -682,6 +786,7 @@ impl Worker {
                 biased;
                 taken = asker.taken(cancel) => taken.map(Some),
                 () = stop => Ok(None),
+                error = self.never_freed(h, &asker) => Err(error),
             }
         };
         self.wait_for(h, row, &asker, "", taken).await
@@ -707,12 +812,31 @@ impl Worker {
         let mut line = self.slots.0.subscribe();
         loop {
             let (position, what) = asker.position(&line.borrow_and_update());
-            let stated = self
-                .state(h, row, |r| {
+            let stated = {
+                let mut write = pin!(self.state(h, row, |r| {
                     r["queue_position"] = position.into();
                     r["reason"] = self.wait_reason(what, r, input).into();
-                })
-                .await;
+                }));
+                // The hub may never answer the write, which must not hold up the end.
+                tokio::select! {
+                    biased;
+                    stated = &mut write => stated,
+                    got = &mut end => {
+                        // A build that goes on writes the record next: a write that still
+                        // comes after its look at the revision would end it. So give this
+                        // one a while. If it was dropped, `row` is read again.
+                        if got.is_ok() {
+                            let waits = &self.lane.cfg.waits;
+                            tokio::select! {
+                                biased;
+                                _ = &mut write => {}
+                                () = waits.pause(clock.as_ref(), |w| w.owner_retry) => {}
+                            }
+                        }
+                        return got;
+                    }
+                }
+            };
             tokio::select! {
                 biased;
                 got = &mut end => return got,

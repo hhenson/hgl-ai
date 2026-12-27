@@ -18,14 +18,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg_attr(windows, path = "lane/windows_cleanup.rs")]
 pub(crate) mod cleanup;
 mod followed;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 mod memory_disk;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
@@ -91,6 +93,7 @@ pub struct Lane {
     contracts: Mutex<Contracts>,
     followed: Arc<Followed>,
     /// Looked up at the start, for every run.
+    #[cfg(unix)]
     apple: Arc<crate::exec::apple::Host>,
 }
 
@@ -111,6 +114,11 @@ fn place(e: &serde_json::Error) -> String {
     let kind = format!("{:?}", e.classify()).to_lowercase();
     format!("{kind} error at line {} column {}", e.line(), e.column())
 }
+/// A custom selection from a gate build is still an ordinary run.
+pub(crate) fn landing(r: &Value) -> bool {
+    r["kind"] == "release" && r["purpose"] == "gate"
+}
+
 /// Whether a run is shared work: an artifact, release or nightly run and a
 /// rehearsal are for no task, whatever their build says about its origin. A
 /// custom request for the same artifact is its asker's own.
@@ -325,6 +333,12 @@ async fn fetch(
                 "invalid artifact path"
             );
             let target = dest.join(path);
+            #[cfg(windows)]
+            let _parent = {
+                hgl_ai_kit::windows::validate(Path::new(path))?;
+                hgl_ai_kit::windows::Directory::open(target.parent().unwrap(), true)?
+            };
+            #[cfg(unix)]
             fs::create_dir_all(target.parent().unwrap())?;
             let mut file = fs::File::create_new(&target)?;
             let mut offset = 0u64;
@@ -350,6 +364,7 @@ async fn fetch(
                 offset += data.len() as u64;
                 if offset == size {
                     bytes_left -= size;
+                    #[cfg(unix)]
                     file.set_permissions(fs::Permissions::from_mode(mode as u32))?;
                     break;
                 }
@@ -386,16 +401,24 @@ impl Lane {
         processors: usize,
     ) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
+        #[cfg(windows)]
+        ensure!(cfg!(target_arch = "x86_64"), "tester requires Windows x64");
         // Also without a pool, so that turning it on later cannot stop the start.
         let ram = driver::admission::physical_memory()?;
         let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
+        #[cfg(unix)]
         let apple = Arc::new(crate::exec::apple::Host::default());
+        #[cfg(unix)]
         apple.tools();
+        #[cfg(unix)]
         if let Some(check) = apple.check() {
             tracing::info!(check = %check.line(), "compiler of the steps");
         }
+        #[cfg(windows)]
+        let _pin = hgl_ai_kit::windows::Directory::open(&cfg.root, true)?;
+        #[cfg(unix)]
         fs::create_dir_all(&cfg.root)?;
         let root = cfg.root.canonicalize()?;
         let scratch = scratch::Scratch::new(&cfg, &root);
@@ -421,6 +444,7 @@ impl Lane {
             launcher: Launcher::recorded(records, method),
             task_dirs: Mutex::default(),
             followed,
+            #[cfg(unix)]
             apple,
             roots,
             scratch,
@@ -531,7 +555,6 @@ impl Lane {
     pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.followed.changes()
     }
-    #[cfg(test)]
     pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
         self.admission.as_ref()
     }
@@ -584,6 +607,7 @@ impl Lane {
         self.figures().rustup_check(|name| std::env::var(name).ok())
     }
     /// Apple's compiler for the steps, on a Mac.
+    #[cfg(unix)]
     pub(crate) fn apple_check(&self) -> Option<hgl_ai_kit::Check> {
         self.apple.check()
     }
@@ -740,15 +764,24 @@ impl Lane {
             self.cfg.root.join("logs")
         };
         let making = self.task_dirs.lock().unwrap();
+        #[cfg(windows)]
+        let _pin = hgl_ai_kit::windows::Directory::open(&root, true)?;
+        #[cfg(unix)]
         fs::create_dir_all(&root)?;
         ensure!(
             root.symlink_metadata()?.is_dir(),
             "invalid output directory"
         );
+        #[cfg(windows)]
+        let dir = _pin.path().join(id);
+        #[cfg(unix)]
         let dir = root.canonicalize()?.join(id);
         fs::create_dir(&dir)?;
         drop(making);
         let index = self.cfg.root.join("index");
+        #[cfg(windows)]
+        let _index = hgl_ai_kit::windows::Directory::open(&index, true)?;
+        #[cfg(unix)]
         fs::create_dir_all(&index)?;
         // A recovering owner must see either a complete directory name or
         // no index. The run record already identifies the task.
@@ -880,12 +913,16 @@ impl Lane {
         let under_test = self.under_test(h, r).await?;
         let place = self.place(id)?;
         let base = place.as_ref().map_or(&dir, |place| &place.dir);
+        #[cfg(windows)]
+        let _pin = hgl_ai_kit::windows::Directory::open(base, false)?;
         let root = base.join("work");
         let tmp = base.join("scratch");
         let out = base.join("output");
         let mut inputs = BTreeMap::new();
         fetch(h, &b, &root, &mut inputs, cancel, self).await?;
         let pack = root.join("artifacts/pack");
+        #[cfg(windows)]
+        let pack_pin = hgl_ai_kit::windows::Directory::open(&pack, false)?;
         let mut env = vec![
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
             ("HGL_AI_RUN_ID".into(), id.into()),
@@ -903,6 +940,8 @@ impl Lane {
         // declared paths of additional outputs alongside tests/ and bin/.
         let artifacts = pack.join("artifacts");
         fs::create_dir(&artifacts)?;
+        #[cfg(windows)]
+        let _outputs = hgl_ai_kit::windows::Directory::open(&artifacts, false)?;
         for entry in fs::read_dir(root.join("artifacts"))? {
             let entry = entry?;
             if entry.file_name() != "pack" {
@@ -919,10 +958,18 @@ impl Lane {
                     .collect();
             }
         }
+        #[cfg(windows)]
+        let _recipe = pack_pin.read("tests.toml")?;
         let text =
             crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
         let mut recipe = Recipe::parse(&text)?;
         check_owner(&recipe, r)?;
+        #[cfg(windows)]
+        for step in &recipe.steps {
+            // Names also become step log and report filenames.
+            hgl_ai_kit::windows::validate(Path::new(&step.name))?;
+            hgl_ai_kit::windows::validate(Path::new(&step.cwd))?;
+        }
         self.check_jobs(&recipe)?;
         let only = crate::plan::selectors(r)?;
         let mut build_only = BTreeSet::new();
@@ -930,12 +977,20 @@ impl Lane {
             for name in names {
                 if !recipe.steps.iter().any(|s| &s.name == name) {
                     ensure!(
-                        crate::recipe::name_ok(name) && pack.join("tests").join(name).is_file(),
+                        crate::recipe::name_ok(name)
+                            && (pack.join("tests").join(name).is_file()
+                                || (cfg!(windows)
+                                    && pack.join("tests").join(format!("{name}.exe")).is_file())),
                         "missing packed test"
                     );
-                    recipe.steps.push(serde_json::from_value(
-                        json!({"name":name,"run":format!("tests/{name}")}),
-                    )?);
+                    let run = if cfg!(windows) {
+                        format!("./tests/{name}")
+                    } else {
+                        format!("tests/{name}")
+                    };
+                    recipe
+                        .steps
+                        .push(serde_json::from_value(json!({"name":name,"run":run}))?);
                     build_only.insert(name.clone());
                 }
             }
@@ -976,7 +1031,10 @@ impl Lane {
         let after_failure = Some(self.after_failure(r));
         let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
         let opts = driver::Options {
-            admission: self.admission.as_ref().map(|h| h.build()),
+            admission: self
+                .admission
+                .as_ref()
+                .map(|h| h.build().for_gate(landing(r))),
             serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
             release: r["kind"] == "release",
@@ -1018,6 +1076,7 @@ impl Lane {
             inputs,
             sdk: self.cfg.sdk.clone(),
             rustup_home,
+            #[cfg(unix)]
             apple: self.apple.clone(),
             states: Default::default(),
         };
@@ -1414,9 +1473,23 @@ fn a_prune_that_was_cut_short_is_finished_by_the_next() {
     // A file in the way ends it before the directory goes: the lock file is gone by then,
     // and the marker still names the run.
     fs::write(&pruned, b"").unwrap();
+    // Windows can replace a regular file on rename unless an open
+    // handle denies delete sharing.
+    #[cfg(windows)]
+    let blocker = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&pruned)
+            .unwrap()
+    };
     prune_logs(root.path(), 0);
-    assert!(dir.join("published").is_file() && !index.exists());
+    assert!(dir.join("published").is_file());
+    assert!(!index.exists());
     assert!(!live.dir().join(id).exists());
+    #[cfg(windows)]
+    drop(blocker);
     fs::remove_file(&pruned).unwrap();
     prune_logs(root.path(), 0);
     assert!(!dir.exists() && !pruned.exists() && !live.dir().join(id).exists());

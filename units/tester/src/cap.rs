@@ -68,6 +68,8 @@ pub fn format_duration(d: Duration) -> String {
 /// How the memory cap is enforced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
+    #[cfg(windows)]
+    Job,
     /// A systemd user scope: one cgroup limit for the whole tree (Linux).
     Scope,
     /// A per-process address-space limit and a sampled watchdog over the tree.
