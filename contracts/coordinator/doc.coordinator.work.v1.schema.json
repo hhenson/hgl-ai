@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.coordinator.work, the coordinator's last independent check of doc.rules.expected_work (#5874). New in v3. One row per expectation. Readers check freshness and coverage against current rules. A missing, stale or incomplete report never implies success.",
+  "type": "object",
+  "required": ["checked_at", "rules_revision", "jobs"],
+  "properties": {
+    "checked_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+    "rules_revision": {"type": "integer", "minimum": 0},
+    "jobs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["repo", "schedule", "due", "state", "missing_tick"],
+        "properties": {
+          "repo": {"type": "string", "pattern": "^[a-z0-9_-][a-z0-9._-]{0,99}$"},
+          "schedule": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_=-]{0,63}$"},
+          "due": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "Expected slot being checked, or first_due before the first slot."
+          },
+          "missing_tick": {
+            "type": "boolean",
+            "description": "No matching automatic tick observed by the deadline. Independent of pass status, manual ticks and scheduler heartbeat."
+          },
+          "state": {
+            "enum": ["off", "not_due", "never_started", "running", "failed", "overdue", "completed"],
+            "description": "Off only by explicit setting. Never started when due without a first start. Overdue after a start or an earlier pass without a timely result for this slot. Failed requires evidence of failure."
+          },
+          "problem": {
+            "enum": ["repository", "rule", "seat", "schedule", "evidence"],
+            "description": "Missing or invalid input. Report even before the first deadline. No such row is healthy."
+          },
+          "started_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+          "ended_at": {"type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$"},
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "For this pass only. New issues at triage start or items the daily job processed. Zero is a measured count."
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {"state": {"const": "completed"}, "problem": {"enum": []}},
+            "required": ["started_at", "ended_at", "count"]
+          },
+          {
+            "properties": {"state": {"const": "off"}, "missing_tick": {"const": false}, "problem": {"enum": []}}
+          },
+          {
+            "properties": {"state": {"enum": ["not_due", "never_started", "running", "failed", "overdue"]}}
+          }
+        ]
+      }
+    }
+  }
+}

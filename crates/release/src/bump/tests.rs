@@ -393,9 +393,12 @@ fn workspace_members() -> BTreeSet<String> {
     names
 }
 
+mod supersession;
+
+const SEMVER_RELEASE: &str = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='VERSION'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'";
+
 #[tokio::test]
 async fn tier_one_requires_only_the_exact_version_edits_and_file_modes() {
-    let config = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='VERSION'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'";
     let branch = format!("release-bump/tool/1.2.4/{MAIN}");
     for (new_mode, new_content, extra, allowed) in [
         ("100644", "1.2.4\n", false, true),
@@ -411,7 +414,7 @@ async fn tier_one_requires_only_the_exact_version_edits_and_file_modes() {
             .to_string()
         };
         let gh = FakeGh::default()
-            .on("contents/release.toml", &file(config))
+            .on("contents/release.toml", &file(SEMVER_RELEASE))
             .on(&format!("git/trees/{MAIN}"), &tree("100644", MAIN, false))
             .on(
                 &format!("git/trees/{NEW_MAIN}"),

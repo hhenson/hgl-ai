@@ -6,6 +6,9 @@ rust-version = "1.89"
 license = "MIT"
 publish = false
 
+[lib]
+path = "src/root.rs"
+
 [workspace]
 
 [features]
@@ -34,3 +37,13 @@ toml = "0.8"
 [build-dependencies]
 serde_json = "1"
 toml = "0.8"
+
+[[test]]
+name = "integration"
+path = "integration/integration.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_engine"
+path = "integration/engine.rs"
+required-features = ["integration"]

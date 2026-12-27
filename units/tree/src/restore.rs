@@ -33,6 +33,65 @@ impl Trees {
         self.advertised(src, &self.remote.clone_url_for(repo), Some(branch))
     }
 
+    /// A tag that peels to a commit does not name the requested commit itself.
+    pub(crate) fn commit_object(&self, clone: &Path, id: &str) -> Result<bool> {
+        let kind = self
+            .git
+            .output(clone, ["--no-replace-objects", "cat-file", "-t", id])?;
+        Ok(kind.ok && kind.stdout.trim() == "commit")
+    }
+
+    /// A train tip has no branch. Take both names from one advertisement and
+    /// fetch those object ids without creating refs in the shared clone.
+    pub(crate) fn take_staged_head(
+        &self,
+        clone: &Path,
+        repo: &str,
+        head: &str,
+        base: &str,
+    ) -> Result<()> {
+        let url = self.remote.clone_url_for(repo);
+        let staged = format!("refs/landing/ahead/{head}");
+        let main = "refs/heads/main";
+        let listed = self
+            .git
+            .run(clone, ["ls-remote", "--refs", "--", &url, main, &staged])
+            .map_err(|_| blocked("could not list the staged head on the forge"))?;
+        // ls-remote also matches the tail of a longer name.
+        let advertised = |name: &str| {
+            listed.lines().find_map(|line| {
+                let (id, full) = line.split_once('\t')?;
+                (full == name && check_head(id).is_ok()).then_some(id)
+            })
+        };
+        if advertised(&staged) != Some(head) {
+            return Err(blocked("requested head is neither pushed nor staged"));
+        }
+        let main = advertised(main).ok_or_else(|| blocked("main is missing on the forge"))?;
+        self.fetch_commits(clone, &url, &[head.to_owned(), main.to_owned()])
+            .map_err(|_| blocked("could not fetch the staged head and main"))?;
+        if !self.commit_object(clone, head)? || !self.commit_object(clone, base)? {
+            return Err(blocked("expected a staged commit and a base commit"));
+        }
+        for tip in [main, head] {
+            if !self.git.check(
+                clone,
+                [
+                    "--no-replace-objects",
+                    "merge-base",
+                    "--is-ancestor",
+                    base,
+                    tip,
+                ],
+            )? {
+                return Err(blocked(
+                    "gate base must be on main and ancestral to the staged head",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// [`Trees::pushed_heads`] of the repository at `url`, an address or a remote's name.
     /// Without a `branch`, its tags too.
     pub(crate) fn advertised(

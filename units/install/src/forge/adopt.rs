@@ -392,7 +392,7 @@ data_dir = "/var/lib/forgejo"
     }
 
     fn rendered() -> &'static str {
-        include_str!("../../tests/integration/forge.ini")
+        include_str!("../../integration/live/forge.ini")
     }
 
     fn writable_paths(text: &str, s: &ForgeServer) -> Vec<String> {

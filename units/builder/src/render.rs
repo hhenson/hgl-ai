@@ -123,23 +123,12 @@ pub(crate) fn waiting(w: &AdmissionWait) -> String {
         .map_or("MemAvailable not read".into(), |b| {
             format!("MemAvailable allows {}", size(b))
         });
-    let cores = w.idle_cores.map_or("idle cores not measured".into(), |n| {
-        format!("{n} idle cores")
-    });
-    let free = w
-        .free_jobs
-        .map(|n| format!(", {n} jobs free"))
-        .unwrap_or_default();
     format!(
-        "waiting: step {} asks {}{}, held by {}{free}{ahead}; {pool}; {available}; {cores}",
+        "waiting: step {} asks {}{}, held by {}{ahead}; {pool}; {available}",
         cut(&w.step, 60),
         size(w.request_bytes),
         w.jobs.map(|n| format!(" and {n} jobs")).unwrap_or_default(),
-        if w.free_jobs.is_some() {
-            "processors in use"
-        } else {
-            w.reason.as_str()
-        },
+        w.reason.as_str(),
     )
 }
 
@@ -196,6 +185,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             o.push_str("  cold: from scratch, without using the change's warm slot\n");
         }
         None => {}
+    }
+    if let Some(reason) = &s.slot_reason {
+        let _ = writeln!(o, "  build slot: {}", clean(reason, 160));
     }
     if s.worktree {
         o.push_str(
@@ -438,12 +430,12 @@ const SPEED_COLUMNS: [(&str, bool); 6] = [
 
 const RESOURCE_COLUMNS: [(&str, bool); 9] = [
     ("HOST", false),
+    ("SLOTS", true),
+    ("USED", true),
+    ("WAITING", true),
+    ("CPUS/STEP", true),
+    ("LOAD 1M", true),
     ("POOL", true),
-    ("RESERVE", true),
-    ("PARALLEL", true),
-    ("JOBS_SET", true),
-    ("SDK_JOBS", true),
-    ("ARTIFACTS", true),
     ("REV", false),
     ("STATUS", false),
 ];
@@ -507,64 +499,26 @@ pub fn resources(rows: &[Value]) -> String {
                 .and_then(|m| m.get("pool_bytes"))
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), size);
-            let res = fig("step_reserve_gib")
-                .and_then(number_unit_g)
-                .unwrap_or_else(|| "-".into());
-            let par = fig("step_max_parallel")
-                .and_then(Value::as_u64)
-                .map_or_else(|| "-".into(), limit_or_unlimited);
-            let jobs = fig("step_jobs")
-                .and_then(Value::as_u64)
-                .map_or_else(|| "-".into(), |n| n.to_string());
-            let sdk = fig("step_sdk_jobs")
-                .and_then(Value::as_u64)
-                .map_or_else(|| "-".into(), limit_or_unlimited);
-            let art = fig("step_artifacts_mib")
-                .and_then(Value::as_u64)
-                .map_or_else(|| "-".into(), mib_or_unlimited);
+            let number = |v: Option<&Value>| {
+                v.and_then(Value::as_u64)
+                    .map_or_else(|| "-".into(), |n| n.to_string())
+            };
+            let slots = number(fig("slots"));
+            let used = number(row.get("used"));
+            let waiting = number(row.get("waiting"));
+            let jobs = number(fig("step_jobs"));
+            let load = row["load"]
+                .as_f64()
+                .map_or_else(|| "-".into(), |n| format!("{n:.2}"));
             let rev = in_force
                 .and_then(|m| m.get("rules_revision"))
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".into(), |r| format!("r{r}"));
             let status = resource_status(row, in_force.is_some());
-            [host, pool, res, par, jobs, sdk, art, rev, status]
+            [host, slots, used, waiting, jobs, load, pool, rev, status]
         })
         .collect();
-    let mut table = format_table(&RESOURCE_COLUMNS, &cells);
-    for row in rows {
-        if let Some(jobs) = row["in_force"]["figures"]["jobs_by_step"].as_object() {
-            let host = row["host"].as_str().unwrap_or("-");
-            let _ = writeln!(
-                table,
-                "{host}: jobs_by_step {}",
-                Value::Object(jobs.clone())
-            );
-        }
-    }
-    table
-}
-
-fn number_unit_g(v: &Value) -> Option<String> {
-    if let Some(n) = v.as_u64() {
-        return Some(format!("{n}G"));
-    }
-    v.as_f64().map(|n| format!("{n}G"))
-}
-
-fn limit_or_unlimited(n: u64) -> String {
-    if n == 0 {
-        "unlimited".into()
-    } else {
-        n.to_string()
-    }
-}
-
-fn mib_or_unlimited(n: u64) -> String {
-    if n == 0 {
-        "unlimited".into()
-    } else {
-        format!("{n}M")
-    }
+    format_table(&RESOURCE_COLUMNS, &cells)
 }
 
 fn resource_status(row: &Value, has_in_force: bool) -> String {
@@ -712,6 +666,20 @@ fn asked_body(row: &Value) -> Option<&Value> {
         .and_then(|src| src.get("body"))
 }
 
+/// Compute elapsed time at the reader. A quiet build has no progress writes.
+pub(crate) fn progress_age(row: &mut Value, now: hgl_ai_kit::clock::Time) {
+    if row["status"] == "running"
+        && let Some(last) = row["progress_at"]
+            .as_str()
+            .and_then(hgl_ai_kit::clock::parse_stamp)
+    {
+        let minutes = (now - last).num_minutes();
+        if minutes >= 1 {
+            row["progress"] = format!("no progress for {minutes} min").into();
+        }
+    }
+}
+
 /// Concise human-readable summary for `hgl-ai build status BUILD`.
 pub fn status(row: &Value) -> String {
     let mut out = String::new();
@@ -719,6 +687,12 @@ pub fn status(row: &Value) -> String {
     let raw_status = opt_str(row, "status");
     let state = raw_status.map_or_else(|| "UNKNOWN".into(), |s| clean(s, 40).to_ascii_uppercase());
     let mut qualifiers = Vec::new();
+    if let Some(phase) = opt_str(row, "phase") {
+        qualifiers.push(clean(phase, 40));
+    }
+    if let Some(progress) = opt_str(row, "progress") {
+        qualifiers.push(clean(progress, 80));
+    }
     if let Some(cause) = opt_str(row, "not_run_cause") {
         qualifiers.push(clean(cause, 60));
     }
@@ -862,6 +836,9 @@ fn status_meta(out: &mut String, row: &Value, raw_status: Option<&str>) {
     let mut details = Vec::new();
     if let Some(slot) = opt_str(row, "slot") {
         details.push(format!("slot {}", clean(slot, 40)));
+    }
+    if let Some(reason) = opt_str(row, "slot_reason") {
+        details.push(clean(reason, 160));
     }
     if let Some(rev) = row.get("recipe_rev").and_then(Value::as_u64) {
         details.push(format!("recipe r{rev}"));
@@ -1370,44 +1347,39 @@ mod tests {
             "admission": {
                 "step": "fmt", "reason": "backfill", "request_bytes": G / 8,
                 "ahead_bytes": 24 * G, "pool_bytes": 159 * G, "charged_bytes": 150 * G,
-                "resident_bytes": 48 * G, "available_bytes": 62 * G, "idle_cores": 77
+                "resident_bytes": 48 * G, "available_bytes": 62 * G
             }
         }))
         .unwrap();
         let line = "  waiting: step fmt asks 128M, held by backfill block behind an earlier 24G \
-                    request; pool charged 150G of 159G (48G resident); MemAvailable allows 62G; \
-                    77 idle cores\n";
+                    request; pool charged 150G of 159G (48G resident); MemAvailable allows 62G\n";
         assert!(super::render(&s).contains(line), "{}", super::render(&s));
         let w = s.admission.as_mut().unwrap();
         (w.reason, w.jobs, w.ahead_bytes) = (crate::build::AdmissionBlock::Paused, Some(12), None);
-        w.free_jobs = Some(2);
         w.other_jobs.insert("lint".into(), 4);
         w.held_jobs.insert("peer/compile".into(), 8);
         let wire = serde_json::to_value(&*w).unwrap();
         assert_eq!(wire["reason"], "paused");
-        assert_eq!(wire["free_jobs"], 2);
-        assert!(super::render(&s).contains("12 jobs, held by processors in use"));
+        assert!(super::render(&s).contains("12 jobs, held by admission paused"));
         assert!(super::render(&s).contains("step lint asks for 4 jobs"));
         assert!(super::render(&s).contains("peer/compile holds 8 jobs"));
         s.admission.as_mut().unwrap().held_jobs.clear();
         s.admission.as_mut().unwrap().other_jobs.clear();
         s.admission.as_mut().unwrap().jobs = None;
-        s.admission.as_mut().unwrap().free_jobs = None;
-        // A macOS pool: no MemAvailable, a fixed CPU share, no cgroup RSS.
+        // A macOS pool: no MemAvailable, no cgroup RSS.
         let w = s.admission.as_mut().unwrap();
         (w.reason, w.ahead_bytes) = (crate::build::AdmissionBlock::MemoryPool, None);
         (w.resident_bytes, w.unread_steps) = (None, 2);
-        (w.available_bytes, w.idle_cores) = (None, None);
+        w.available_bytes = None;
         let line = "  waiting: step fmt asks 128M, held by memory pool; pool charged 150G of 159G \
-                    (RSS not read, 2 steps unread); MemAvailable not read; idle cores not \
-                    measured\n";
+                    (RSS not read, 2 steps unread); MemAvailable not read\n";
         assert!(super::render(&s).contains(line), "{}", super::render(&s));
         // A failed gate or sample: no figures from an earlier or empty check.
         let w = s.admission.as_mut().unwrap();
         (w.reason, w.charged_bytes, w.unread_steps) =
             (crate::build::AdmissionBlock::Paused, None, 0);
         let line = "  waiting: step fmt asks 128M, held by admission paused; pool of 159G, no \
-                    fresh check; MemAvailable not read; idle cores not measured\n";
+                    fresh check; MemAvailable not read\n";
         assert!(super::render(&s).contains(line), "{}", super::render(&s));
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(
@@ -1467,7 +1439,7 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
                 "../../../contracts/builder/doc.builder.resources.v1.examples/ok/no-pool.json"
             )),
             json!({
-                "host": "build-4",
+                "host": "build-4", "used": 3,"waiting":1,"load":2.75,
                 "owner": 3,
                 "in_force": {
                     "figures": {
@@ -1475,7 +1447,7 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
                         "step_max_parallel": 0,
                         "step_jobs": 2,
                         "jobs_by_step": {"test": 8},
-                        "step_sdk_jobs": 0,
+                        "slots": 2,
                         "step_artifacts_mib": 0
                     },
                     "pool_bytes": 64u64 << 30,
@@ -1488,15 +1460,21 @@ demo/tester/macos-aarch64      1  2m05s  2m05s  2m05s  -
                 "retry": "30s"
             }),
         ];
-        let want = "\
-HOST     POOL  RESERVE   PARALLEL  JOBS_SET   SDK_JOBS  ARTIFACTS  REV   STATUS
-build-1     -        -          -         -          -          -  -     refused: the step pool cannot be read
-build-2  116G      12G          8         -          4       256M  r812  refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour
-build-3     -        -          -         -          -       256M  -     ok
-build-4   64G    12.5G  unlimited         2  unlimited  unlimited  r9    ok
-build-4: jobs_by_step {\"test\":8}
-";
-        assert_eq!(super::resources(&rows), want);
+        let text = super::resources(&rows);
+        let cells: Vec<_> = text
+            .lines()
+            .skip(1)
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                "build-1 - - - - - - - refused: the step pool cannot be read",
+                "build-2 - - - - - 116G r812 refused (r815): step_reserve_gib leaves no memory for steps; unknown: step_colour",
+                "build-3 - - - - - - - ok",
+                "build-4 2 3 1 2 2.75 64G r9 ok",
+            ]
+        );
     }
 
     #[test]
@@ -1879,6 +1857,7 @@ alive_every     30s
 alive_for       2m
 artifact_copy   1m
 artifact_retry  5s
+build_limit     0s
 cap_grace       25s
 fault_known     7d
 fetch_main      10m

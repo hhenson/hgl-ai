@@ -2491,6 +2491,12 @@ async fn the_signs_of_life_of_every_unit_are_read() {
         async move {
             let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
             let value = doc.ok_or("none")?.value;
+            // Alive ignores the optional multiplier until the kit adopts it (#5229).
+            if let Some(beats) = value.get("silent_after")
+                && beats.as_u64().is_none_or(|n| n == 0)
+            {
+                return Err("silent_after must be a positive integer".into());
+            }
             let sign: hgl_ai_kit::Alive =
                 serde_json::from_value(value).map_err(|e| e.to_string())?;
             let at = hgl_ai_kit::clock::parse_stamp(&sign.at).is_some();

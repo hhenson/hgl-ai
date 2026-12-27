@@ -8,6 +8,9 @@ publish = false
 
 [workspace]
 
+[features]
+integration = []
+
 [dev-dependencies]
 hgl-ai-kit = { path = "../../kit" }
 futures = "0.3"
@@ -24,5 +27,6 @@ tokio = { version = "1", features = ["rt", "macros", "process", "net", "io-util"
 large_futures = "deny"
 
 [[test]]
-name = "landing"
+name = "integration_landing"
 path = "tests/landing.rs"
+required-features = ["integration"]

@@ -15,7 +15,7 @@ mod whole;
 use crate::{
     Recipe,
     admit::{Identity, LaneFacts},
-    build::{BuildStatus, Platform, Summary},
+    build::{BuildStatus, Platform, SlotUse, Summary},
     driver::{self, Meta, Options},
     exec::{
         Cancel, CargoPaths, Executor, Workspace,
@@ -807,6 +807,15 @@ impl Lane {
     }
 
     pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
+        let (ws, key, _, _) = self.take_slot(record, cancel)?;
+        Ok((ws, key))
+    }
+
+    fn take_slot(
+        &self,
+        record: &Value,
+        cancel: &Cancel,
+    ) -> Result<(Workspace, String, SlotUse, Option<String>)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -916,11 +925,7 @@ impl Lane {
         let cold = request::asked_body(&record["asked"])["cold"] == true
             || request::asked_body(&record["asked"])["measurement"] == true
             || record["replaces"].is_string();
-        let build = if cold {
-            format!("{dir}/build/{id}")
-        } else {
-            format!("{dir}/build")
-        };
+        let (build, slot, slot_reason) = self.select_build_slot(&dir, id, cold)?;
         let tmp = format!("{dir}/tmp/{id}");
         self.prepare_tree(&build, &tmp)?;
         let ws = Workspace {
@@ -936,7 +941,7 @@ impl Lane {
             .lock()
             .unwrap()
             .insert(id.into(), ws.clone());
-        Ok((ws, expected))
+        Ok((ws, expected, slot, slot_reason))
     }
 
     pub(crate) fn version(&self, src: &str, dir: &str) -> Result<String> {
@@ -986,6 +991,13 @@ impl Lane {
                 .unwrap()
                 .push(json!({"plan":1,"full":full}));
         }
+        // Older checks passes did not run compile with the trusted proof input.
+        if driver::checks_unit(b["repo"].as_str().unwrap_or_default(), b["unit"].as_str()) {
+            input
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"checks_proof":1}));
+        }
         Some(hex::encode(Sha256::digest(input.to_string())))
     }
 
@@ -1014,16 +1026,15 @@ impl Lane {
         ]))
     }
 
-    pub(crate) fn processors(&self) -> Result<usize> {
-        self.site_processors
-            .context("execution site processor count unavailable")
+    pub(crate) fn processors(&self) -> usize {
+        self.site_processors.unwrap_or(usize::MAX)
     }
 
     fn check_jobs(&self, recipe: &Recipe) -> Result<()> {
         if let Some(host) = &self.admission {
             host.check_jobs(recipe, self.exec.platform())
         } else {
-            let processors = self.processors()?;
+            let processors = self.processors();
             self.serial_jobs.read().unwrap().check_recipe(
                 recipe,
                 self.exec.platform(),
@@ -1066,14 +1077,10 @@ impl Lane {
         // An older builder accepted what a request is refused for now.
         request::check_tests(b)
             .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
-        let (mut ws, tree_key) = self.take(record, cancel)?;
-        let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
+        let (mut ws, tree_key, slot, slot_reason) = self.take_slot(record, cancel)?;
         let mut meta = Meta {
-            slot: Some(if cold {
-                crate::build::SlotUse::Cold
-            } else {
-                crate::build::SlotUse::Warm
-            }),
+            slot: Some(slot),
+            slot_reason,
             builder_job: true,
             id: id.into(),
             repo: repo.into(),
@@ -1240,6 +1247,11 @@ impl Lane {
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
         let planning = compare::planning(b, purpose)?;
+        if let Some(base) = driver::checks_proof_base(&recipe, &ws, &planning, meta.builder_job)
+            .map_err(anyhow::Error::msg)?
+        {
+            inputs["checks_proof_base"] = base.into();
+        }
         if let Some(c) = compare::comparison(&recipe, &ws, id) {
             inputs["compare"] = c;
         }
@@ -1283,7 +1295,8 @@ impl Lane {
         if let Some(commit) = &stamp {
             env.push((driver::STAMP_ENV.into(), commit.clone()));
         }
-        if cold {
+        // An explicitly isolated run also bypasses shared build caches.
+        if slot == SlotUse::Cold && meta.slot_reason.is_none() {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
         if custom {
@@ -1321,14 +1334,16 @@ impl Lane {
             without.is_none_or(|n| n == "pack" || recipe.steps.iter().any(|s| s.name == n)),
             "unknown omitted step"
         );
-        if self.admission.is_none() {
-            let processors = self.processors()?;
-            self.serial_jobs
-                .read()
-                .unwrap()
+        let serial_sdk_jobs = if self.admission.is_none() {
+            let processors = self.processors();
+            let rules = self.serial_jobs.read().unwrap();
+            rules
                 .set_jobs(&mut recipe, platform, &self.arch, processors)
                 .map_err(anyhow::Error::msg)?;
-        }
+            Some(rules.jobs.min(processors))
+        } else {
+            None
+        };
         let cxx_active = cxx_active(
             purpose,
             !pins.is_empty(),
@@ -1337,6 +1352,7 @@ impl Lane {
             only.as_deref(),
         );
         let opts = Options {
+            serial_sdk_jobs,
             left_out,
             without: without.map(str::to_owned),
             // Explicit steps are no implicit iteration; strict guards still need a base.
@@ -1430,6 +1446,16 @@ impl Lane {
         cancel: &Cancel,
         progress: &mut dyn FnMut(&Summary),
     ) -> Result<Summary> {
+        self.execute_with_progress(job, cancel, &mut |s, _| progress(s))
+    }
+
+    /// The builder packs even when a recipe step already used the name `pack`.
+    pub(crate) fn execute_with_progress(
+        &self,
+        job: &Prepared,
+        cancel: &Cancel,
+        progress: &mut dyn FnMut(&Summary, bool),
+    ) -> Result<Summary> {
         let mut start = driver::start(
             &job.meta,
             self.exec.as_ref(),
@@ -1439,7 +1465,7 @@ impl Lane {
         let synthetic = !job.recipe.steps.iter().any(|s| s.name == "pack");
         let total = (job.recipe.steps.len() + usize::from(synthetic)) as u32;
         start.total_steps = None;
-        progress(&start);
+        progress(&start, false);
         // The packing below is a step that runs, also where the plan left out the
         // recipe's own `pack`.
         let without = job.opts.without.as_deref() == Some("pack");
@@ -1460,14 +1486,14 @@ impl Lane {
             &job.meta,
             &job.opts,
             cancel,
-            &mut |s| progress(&counted(s)),
+            &mut |s| progress(&counted(s), false),
         );
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
             let last = counted(&summary);
             // For the readers of its logs. The record can miss this one: the error has it too.
-            progress(&last);
+            progress(&last, false);
             return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
@@ -1495,7 +1521,7 @@ impl Lane {
                 .into(),
             );
             summary.steps.push(row);
-            progress(&running(&summary));
+            progress(&running(&summary), false);
         } else if summary.status == BuildStatus::Pass
             && !without
             && !summary
@@ -1504,14 +1530,14 @@ impl Lane {
                 .any(|s| s.name == "pack" && s.status == crate::build::StepStatus::Skipped)
         {
             let adds = !summary.steps.iter().any(|s| s.name == "pack");
+            let mut start = running(&summary);
             if adds {
-                let mut start = running(&summary);
                 start.steps.push(crate::build::StepSummary::new(
                     "pack",
                     crate::build::StepStatus::Running,
                 ));
-                progress(&start);
             }
+            progress(&start, true);
             if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel) {
                 // Its own files and copies are the builder's, not the change's.
                 let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
@@ -1532,7 +1558,7 @@ impl Lane {
                 summary.total_steps = Some(summary.steps.len() as u32);
             }
             if adds {
-                progress(&running(&summary));
+                progress(&running(&summary), false);
             }
         }
         if let Some(candidate) = cxx_candidate {

@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use hgl_ai_config::CommitIdentity;
 use serde::{Deserialize, Serialize};
 
+use super::port::BoxFuture;
 use super::store::LeaseIdentity;
 pub use crate::forge::git::{GitAuth, GitEndpoint};
 use crate::forge::git::{GitWorkspace, parse_ls_remote_head};
@@ -51,14 +52,23 @@ pub struct MergeCommitInfo {
 
 /// Isolated bare Git workspace used to fetch fork/public histories and build commit `R`.
 pub struct ReleaseWorkspace {
+    #[cfg(not(test))]
     inner: GitWorkspace,
+    #[cfg(test)]
+    inner: trailer_tests::Workspace,
 }
+
+#[cfg(test)]
+mod trailer_tests;
 
 impl ReleaseWorkspace {
     /// Create and initialize a fresh bare repository inside `$TMPDIR`.
     pub async fn new() -> Result<Self> {
         Ok(Self {
+            #[cfg(not(test))]
             inner: GitWorkspace::new().await?,
+            #[cfg(test)]
+            inner: trailer_tests::Workspace::Real(GitWorkspace::new().await?),
         })
     }
 
@@ -264,61 +274,43 @@ impl ReleaseWorkspace {
     /// returning `Ok(None)` when `.gitmodules` does not exist, `Ok(Some(map))` mapping
     /// `submodule_path -> url`, or an error when `.gitmodules` is malformed (FORGE-8).
     pub async fn read_gitmodules(&self, commit: &str) -> Result<Option<BTreeMap<String, String>>> {
-        let spec = format!("{commit}:.gitmodules");
-        let exists = self.run_raw(&["cat-file", "-e", &spec], None, None).await?;
-        if !exists.status.success() {
-            return Ok(None);
-        }
-        let size_out = self
-            .run_checked(&["cat-file", "-s", &spec], None, None)
-            .await?;
-        let size: usize = size_out
-            .trim()
-            .parse()
-            .map_err(|_| invalid("FORGE-8: could not read .gitmodules size"))?;
-        if size > MAX_GITMODULES_BYTES {
-            return Err(invalid("FORGE-8: .gitmodules exceeds size limit"));
-        }
-        let out = self
-            .run_raw(
-                &[
-                    "config",
-                    "--blob",
-                    &spec,
-                    "--null",
-                    "--get-regexp",
-                    r"^submodule\..*\.(path|url)$",
-                ],
-                None,
-                None,
-            )
-            .await?;
-        match out.status.code() {
-            Some(0) => parse_git_config_null_submodules(&out.stdout).map(Some),
-            Some(1) => Ok(Some(BTreeMap::new())),
-            _ => Err(invalid("FORGE-8: malformed .gitmodules")),
-        }
+        let mut workspace = self;
+        read_gitmodules(commit, &mut workspace, |workspace, args| {
+            Box::pin(async move {
+                let out = workspace.run_raw(args, None, None).await?;
+                out.status
+                    .success()
+                    .then_some(out.stdout)
+                    .ok_or_else(|| invalid(format!("git {} failed", args[0])))
+            })
+        })
+        .await
     }
 
-    /// Extract all `Fork-Commit` trailer values from `commit` using Git's trailer parser.
+    /// Extract all `Fork-Commit` values, including empty ones so callers can
+    /// distinguish a missing trailer from a malformed or duplicate trailer.
     pub async fn fork_commit_trailers(&self, commit: &str) -> Result<Vec<String>> {
         let out = self
             .run_checked(
                 &[
                     "log",
                     "-1",
-                    "--format=%(trailers:key=Fork-Commit,valueonly,unfold)",
+                    "--format=%(trailers:key=Fork-Commit,unfold)",
                     commit,
                 ],
                 None,
                 None,
             )
             .await?;
+        // Keep the key until after discarding Git's blank log terminator.
         Ok(out
             .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                line.split_once(':')
+                    .map_or("", |(_, value)| value.trim())
+                    .to_owned()
+            })
             .collect())
     }
 
@@ -826,32 +818,205 @@ impl ReleaseWorkspace {
     }
 }
 
-/// Parse NUL-delimited output of `git config --null --get-regexp '^submodule\..*\.(path|url)$'`
-/// into a map of `submodule_path -> url`.
-fn parse_git_config_null_submodules(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
-    let mut entries: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
-    for record in bytes.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let text = std::str::from_utf8(record)
-            .map_err(|_| invalid("FORGE-8: .gitmodules contains non-UTF-8 entry"))?;
-        let Some((key, val)) = text.split_once('\n') else {
+#[cfg(test)]
+mod pin_metadata_tests {
+    use super::*;
+
+    const TREE: &[&str] = &[
+        "ls-tree",
+        "--name-only",
+        "-z",
+        "app-tip",
+        "--",
+        ".gitmodules",
+    ];
+    const SIZE: &[&str] = &["cat-file", "-s", "app-tip:.gitmodules"];
+    const CONFIG: &[&str] = &[
+        "config",
+        "--blob",
+        "app-tip:.gitmodules",
+        "--null",
+        "--list",
+    ];
+    const PRESENT: &[u8] = b".gitmodules\0";
+
+    type GitReply<'a> = std::result::Result<&'a [u8], &'static str>;
+
+    async fn scripted_read(
+        steps: &[(&[&str], GitReply<'_>)],
+    ) -> Result<Option<BTreeMap<String, String>>> {
+        let mut steps = steps.iter();
+        let result = read_gitmodules("app-tip", &mut steps, |steps, args| {
+            Box::pin(async move {
+                let (expected, reply) = steps.next().expect("unexpected Git command");
+                assert_eq!(args, *expected);
+                reply.map(<[u8]>::to_vec).map_err(invalid)
+            })
+        })
+        .await;
+        assert!(steps.next().is_none(), "script has unused Git commands");
+        result
+    }
+
+    #[tokio::test]
+    async fn refuses_conflicting_mappings_in_either_order() {
+        let fleet = "https://fleet.invalid/dep.git";
+        let external = "https://example.invalid/unrelated.git";
+        for (first, second) in [(fleet, external), (external, fleet)] {
+            for config in [
+                format!(
+                    "submodule.a.path\ndeps/dep\0submodule.a.url\n{first}\0\
+                     submodule.z.path\ndeps/dep\0submodule.z.url\n{second}\0"
+                ),
+                format!(
+                    "submodule.a.path\ndeps/dep\0submodule.a.url\n{first}\0submodule.a.url\n{second}\0"
+                ),
+                format!(
+                    "submodule.a.path\ndeps/dep\0submodule.a.path\nother\0submodule.a.url\n{first}\0"
+                ),
+            ] {
+                let err = scripted_read(&[
+                    (TREE, Ok(PRESENT)),
+                    (SIZE, Ok(b"150\n")),
+                    (CONFIG, Ok(config.as_bytes())),
+                ])
+                .await
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("conflicting pin metadata"),
+                    "{err}"
+                );
+            }
+        }
+
+        let canonical = format!("submodule.a.path\ndeps/dep\0submodule.a.url\n{fleet}\0");
+        let repeated =
+            format!("{canonical}{canonical}submodule.z.path\ndeps/dep\0submodule.z.url\n{fleet}\0");
+        for config in [canonical, repeated] {
+            let pins = scripted_read(&[
+                (TREE, Ok(PRESENT)),
+                (SIZE, Ok(b"150\n")),
+                (CONFIG, Ok(config.as_bytes())),
+            ])
+            .await
+            .unwrap();
+            assert_eq!(
+                pins,
+                Some(BTreeMap::from([("deps/dep".into(), fleet.into())]))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_successful_empty_tree_lookup_proves_absence() {
+        for steps in [
+            &[(TREE, Err("cannot read tree"))][..],
+            &[(TREE, Ok(PRESENT)), (SIZE, Err("I/O error"))],
+            &[
+                (TREE, Ok(PRESENT)),
+                (SIZE, Ok(b"150\n")),
+                (CONFIG, Err("I/O error")),
+            ],
+        ] {
+            let err = scripted_read(steps).await.unwrap_err();
+            assert!(
+                err.to_string().contains("incomplete pin inventory"),
+                "{err}"
+            );
+        }
+
+        assert_eq!(scripted_read(&[(TREE, Ok(b""))]).await.unwrap(), None);
+        assert_eq!(
+            scripted_read(&[(TREE, Ok(PRESENT)), (SIZE, Ok(b"0\n")), (CONFIG, Ok(b""))])
+                .await
+                .unwrap(),
+            Some(BTreeMap::new())
+        );
+    }
+}
+
+async fn read_gitmodules<Context>(
+    commit: &str,
+    ctx: &mut Context,
+    git: impl for<'a> Fn(&'a mut Context, &'a [&'a str]) -> BoxFuture<'a, Result<Vec<u8>>>,
+) -> Result<Option<BTreeMap<String, String>>> {
+    // A tree lookup can prove absence even when a listed blob cannot be read.
+    let entry = git(
+        ctx,
+        &["ls-tree", "--name-only", "-z", commit, "--", ".gitmodules"],
+    )
+    .await
+    .map_err(|_| invalid("FORGE-8: incomplete pin inventory — could not list .gitmodules"))?;
+    match entry.as_slice() {
+        b"" => return Ok(None),
+        b".gitmodules\0" => {}
+        _ => {
+            return Err(invalid(
+                "FORGE-8: incomplete pin inventory — unexpected .gitmodules tree entry",
+            ));
+        }
+    }
+
+    let spec = format!("{commit}:.gitmodules");
+    let size_error =
+        || invalid("FORGE-8: incomplete pin inventory — could not read .gitmodules size");
+    let size = git(ctx, &["cat-file", "-s", &spec])
+        .await
+        .map_err(|_| size_error())?;
+    let size = std::str::from_utf8(&size)
+        .ok()
+        .and_then(|size| size.trim().parse::<usize>().ok())
+        .ok_or_else(size_error)?;
+    if size > MAX_GITMODULES_BYTES {
+        return Err(invalid("FORGE-8: .gitmodules exceeds size limit"));
+    }
+    let config = git(ctx, &["config", "--blob", &spec, "--null", "--list"])
+        .await
+        .map_err(|_| {
+            invalid("FORGE-8: incomplete pin inventory — unreadable or malformed .gitmodules")
+        })?;
+    parse_git_config_null_submodules(&config).map(Some)
+}
+
+/// Parse NUL-delimited `git config --null --list` output into `submodule_path -> url`.
+fn parse_git_config_null_submodules(config: &[u8]) -> Result<BTreeMap<String, String>> {
+    let mut entries: BTreeMap<&str, (Option<&str>, Option<&str>)> = BTreeMap::new();
+    for record in config.split(|b| *b == 0) {
+        let mut fields = record.splitn(2, |b| *b == b'\n');
+        let key = fields.next().unwrap_or_default();
+        let Some(rest) = key.strip_prefix(b"submodule.") else {
             continue;
         };
-        let Some(rest) = key.strip_prefix("submodule.") else {
+        let (name, is_path) = if let Some(name) = rest.strip_suffix(b".path") {
+            (name, true)
+        } else if let Some(name) = rest.strip_suffix(b".url") {
+            (name, false)
+        } else {
             continue;
         };
-        if let Some(name) = rest.strip_suffix(".path") {
-            entries.entry(name.to_string()).or_default().0 = Some(val.to_string());
-        } else if let Some(name) = rest.strip_suffix(".url") {
-            entries.entry(name.to_string()).or_default().1 = Some(val.to_string());
+        let utf8_error = |_| invalid("FORGE-8: .gitmodules contains non-UTF-8 entry");
+        let name = std::str::from_utf8(name).map_err(utf8_error)?;
+        let val = std::str::from_utf8(fields.next().unwrap_or_default()).map_err(utf8_error)?;
+        let (path, url) = entries.entry(name).or_default();
+        let field = if is_path { path } else { url };
+        if field.replace(val).is_some_and(|previous| previous != val) {
+            return Err(invalid(
+                "FORGE-8: conflicting pin metadata in .gitmodules — repeated path or URL key",
+            ));
         }
     }
     let mut by_path = BTreeMap::new();
     for (path, url) in entries.into_values() {
-        if let (Some(p), Some(u)) = (path, url)
-            && !p.is_empty()
-            && !u.is_empty()
+        if let (Some(path), Some(url)) = (path, url)
+            && !path.is_empty()
+            && !url.is_empty()
+            && by_path
+                .insert(path.to_owned(), url.to_owned())
+                .is_some_and(|previous| previous != url)
         {
-            by_path.insert(p, u);
+            return Err(invalid(
+                "FORGE-8: conflicting pin metadata in .gitmodules — different URLs for the same path",
+            ));
         }
     }
     Ok(by_path)

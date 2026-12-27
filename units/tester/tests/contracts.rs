@@ -182,6 +182,8 @@ async fn build_documents() {
                     let mut contracts = contracts.lock().unwrap();
                     let contract = if name.starts_with("doc.rules.") {
                         "doc.rules.v2"
+                    } else if name.starts_with("doc.bridge.load.") {
+                        "doc.bridge.load.v1"
                     } else {
                         "doc.lander.cancel.v1"
                     };
@@ -218,103 +220,4 @@ fn recipe() {
 fn commands() {
     let e = examples::Examples::new();
     contract::command(&e.roots(), &e.manifest(), &hgl_ai_tester::cli::Test).assert_clean()
-}
-
-/// The real program, without the relay of the turn that these tests may run in.
-#[cfg(feature = "integration")]
-fn installed() -> std::process::Command {
-    let exe = std::path::Path::new("bin/hgl-ai-tester");
-    let exe = if exe.is_file() {
-        exe
-    } else {
-        std::path::Path::new(env!("CARGO_BIN_EXE_hgl-ai-tester"))
-    };
-    let mut program = std::process::Command::new(exe);
-    program
-        .env_remove("HGL_AI_RELAY")
-        .env_remove("HGL_AI_NOTE_TOKEN");
-    program
-}
-
-#[cfg(feature = "integration")]
-#[test]
-fn installed_program_helps_without_a_host_file_or_a_relay() {
-    let dir = tempfile::tempdir().unwrap();
-    for flag in ["--help", "-h"] {
-        let out = installed()
-            .args(["test", flag])
-            .env("HGL_AI_HOST_FILE", dir.path().join("missing.toml"))
-            .env("HGL_AI_RELAY", "nothing")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert!(text.contains("log RUN [--step STEP]"), "{text}");
-    }
-}
-
-#[cfg(feature = "integration")]
-#[test]
-fn installed_program_reads_a_unit_recipe() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("tests.toml");
-    std::fs::write(&file, include_str!("../tests.toml")).unwrap();
-    let out = installed()
-        .args(["test", "recipe"])
-        .arg(file)
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let recipe: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(recipe["unit"], "tester");
-    let steps = recipe["step"].as_array().unwrap();
-    let names: Vec<_> = steps
-        .iter()
-        .map(|step| step["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "engine",
-            "contracts",
-            "parsers",
-            "hub",
-            "integration-library"
-        ]
-    );
-    assert_eq!(steps[0]["run"], "tests/hgl_ai_tester --skip integration::");
-    assert_eq!(steps[4]["run"], "tests/hgl_ai_tester integration::");
-
-    // The installed release pack also contains the integration-enabled library harness.
-    if std::path::Path::new("bin/hgl-ai-tester").is_file() {
-        let list = |run: &str| {
-            let mut words = run.split_whitespace();
-            let out = std::process::Command::new(words.next().unwrap())
-                .args(words)
-                .arg("--list")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{run}: {out:?}");
-            String::from_utf8(out.stdout)
-                .unwrap()
-                .lines()
-                .filter_map(|line| line.strip_suffix(": test"))
-                .map(str::to_owned)
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        let all = list("tests/hgl_ai_tester");
-        let engine = list(steps[0]["run"].as_str().unwrap());
-        let integration = list(steps[4]["run"].as_str().unwrap());
-        assert!(!engine.is_empty());
-        assert!(!integration.is_empty());
-        assert!(engine.is_disjoint(&integration));
-        assert_eq!(
-            engine
-                .union(&integration)
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>(),
-            all
-        );
-    }
 }

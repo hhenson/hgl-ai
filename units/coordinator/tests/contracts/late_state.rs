@@ -225,6 +225,45 @@ async fn both_timer_refusals_are_parked_after_a_failed_wake() {
     refused_step(Cut::TwoTimers).await;
 }
 
+#[tokio::test]
+async fn a_refused_cross_host_takeover_renews_the_consumed_wake() {
+    for cut in [false, true] {
+        let (p, unit, ctx, folded) = behind().await;
+        let ask = request("ov-1", 2385, assign());
+        let bind = unanswered(&p, &ctx, &ask).await;
+        catch_up(&p, &ctx, folded).await;
+
+        let count = bind_requests(&p).len();
+        let takeover = request(
+            "ov-2",
+            2385,
+            json!({"step":"assign","account":"codex-b","model":"other","over":true}),
+        );
+        if cut {
+            p.hub.cut("evt.coordinator.decision", 0);
+        }
+        let (result, ()) = tokio::join!(
+            take(&ctx, &takeover),
+            super::step::makes_void(&p, &bind, count),
+        );
+        let why = refusal(result);
+        assert!(why.contains("the mix gives no other on codex-b"), "{why}");
+        assert_eq!(refusal(take(&ctx, &takeover).await), why);
+        assert!(assigned(&p).is_empty());
+        let found = wakes(&p);
+        assert_eq!(found.len(), 2, "{cut}");
+
+        let answering = p.answer_requests(&unit).await;
+        for _ in 0..2 {
+            assert_eq!(dispatch().handle(&ctx, &found[1]).await, Handled::Done);
+            assert_eq!(assigned(&p), [2385]);
+        }
+        assert_eq!(wakes(&p).len(), 2);
+        assert_eq!(waits(&ctx).await, json!([]));
+        assert!(answering.findings().is_empty());
+    }
+}
+
 async fn behind() -> (Player, UnitToml, Ctx, Value) {
     let (p, unit, ctx, m, mut doc) = early().await;
     let folded = std::mem::replace(&mut doc["folded"], json!({"place":0,"id":"opened"}));

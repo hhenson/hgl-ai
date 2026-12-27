@@ -30,6 +30,11 @@ pub struct Deps {
 
 pub struct Service {
     #[cfg(test)]
+    pub(crate) turns: Option<(
+        tokio::sync::mpsc::UnboundedSender<crate::tests::ScriptedTurn>,
+        crate::fake::FakeBus,
+    )>,
+    #[cfg(test)]
     pub(crate) launcher: Option<crate::tests::Launcher>,
     pub(crate) trees: Arc<Trees>,
     pub(crate) deps: Deps,
@@ -52,6 +57,8 @@ impl Service {
         land_check: Option<Arc<dyn crate::LandCheck>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(test)]
+            turns: None,
             #[cfg(test)]
             launcher: None,
             trees: Arc::new(trees),
@@ -132,6 +139,18 @@ impl<B: BusApi> RoleService<B> for Service {
 
     fn read_removal(&self, dir: &Path) -> Option<TaskFile> {
         hgl_ai_tree::read_task_or_removing(dir).ok()
+    }
+
+    fn removal_remainder(&self, dir: &Path) -> bool {
+        // A broken link or unreadable entry is not evidence of deletion.
+        dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && ["src", hgl_ai_tree::TASK_FILE, hgl_ai_tree::REMOVING_FILE]
+                .iter()
+                .all(|name| {
+                    dir.join(name)
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
     }
 
     fn task_dir_name(&self, task: &TaskKey, review: bool) -> String {
@@ -221,6 +240,20 @@ impl<B: BusApi> RoleService<B> for Service {
 
     fn turn<'a>(&'a self, host: &'a Bridge<B>, job: Job) -> BoxFuture<'a, TurnOut> {
         async move {
+            #[cfg(test)]
+            if let Some((turns, bus)) = &self.turns {
+                let binding_idx = job.binding_idx;
+                let seat = job.seat.name().clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                turns.send((job, tx)).unwrap();
+                let outcome = rx.await.unwrap();
+                bus.record_shutdown(&seat, crate::fake::ShutdownEvent::TurnExited);
+                return TurnOut {
+                    outcome,
+                    binding_idx,
+                    audit_tree: None,
+                };
+            }
             turn::Execution {
                 #[cfg(test)]
                 launcher: self.launcher.as_ref(),

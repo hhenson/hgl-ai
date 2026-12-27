@@ -8,7 +8,7 @@ use crate::build::{AdmissionWait, BuildStatus, HOST_OOM, StepStatus, StepSummary
 use crate::utc_now_stamp;
 
 use super::Driven;
-use super::admission::{BuildAdmission, Client, Permit};
+use super::admission::{Admission, BuildAdmission, Client, Permit};
 use super::figures::Rules;
 use super::step::{Completion, StepContext};
 use crate::exec::{Cancel, HostError, StepSpec};
@@ -206,15 +206,16 @@ impl<'a> Schedule<'a> {
         false
     }
 
-    /// Whether the step that this look refused can still start beside step `index`: other
-    /// group, and a free place in `width`.
-    fn still_waits(&self, index: usize, running: usize, width: usize) -> bool {
-        let group = self.slots[index].group();
-        running + 1 < width
-            && self.waiting.as_ref().is_some_and(|w| {
-                let mut slots = self.slots.iter();
-                slots.any(|s| s.step.name == w.step && s.group() != group)
-            })
+    fn report_waits(&mut self, waits: &[(usize, super::admission::Blocked)], client: &Client) {
+        if let Some((&(index, first), rest)) = waits.split_first() {
+            let mut wait = first.report(&self.slots[index].step.name);
+            wait.held_jobs = client.holders();
+            wait.other_jobs = rest
+                .iter()
+                .filter_map(|(j, why)| Some((self.slots[*j].step.name.clone(), why.jobs?)))
+                .collect();
+            self.waiting = Some(wait);
+        }
     }
 
     fn dispatch(&mut self, index: usize, permit: Option<Permit>) -> Dispatch {
@@ -284,6 +285,7 @@ impl<'a> Schedule<'a> {
             groups.push(slot.group());
         }
         let mut blocked = false;
+        let mut waits: Vec<(usize, super::admission::Blocked)> = Vec::new();
         let mut earlier_pending = false;
         for i in 0..self.slots.len() {
             let slot = &self.slots[i];
@@ -319,27 +321,21 @@ impl<'a> Schedule<'a> {
                 return Ok(self.dispatch(i, None));
             };
             match client.admit_ready(i, &ctx.opts.measured_as, step, width) {
-                Ok(Some(permit)) => {
+                Ok(Admission::Start(permit)) => {
                     // The start's snapshot shows an earlier step that waits on (hgl-ai#3247).
-                    if !self.still_waits(i, running, width) {
-                        self.waiting = None;
+                    if running + 1 < width {
+                        let group = self.slots[i].group();
+                        waits.retain(|(j, _)| self.slots[*j].group() != group);
+                        self.report_waits(&waits, client);
                     }
                     self.wait_changed(&policy.host.rules());
                     return Ok(self.dispatch(i, Some(permit)));
                 }
-                Ok(None) if policy.width() != width => return Err(Idle::Retry),
-                Ok(None) => {
+                Ok(Admission::Retry) => return Err(Idle::Retry),
+                Ok(Admission::Wait) => {
                     blocked = true;
                     if let Some(why) = client.blocked() {
-                        if let Some(first) = &mut self.waiting {
-                            if let Some(jobs) = why.jobs {
-                                first.other_jobs.insert(step.name.clone(), jobs);
-                            }
-                        } else {
-                            let mut wait = why.report(&step.name);
-                            wait.held_jobs = client.holders();
-                            self.waiting = Some(wait);
-                        }
+                        waits.push((i, why));
                     }
                 }
                 Err(HostError::Unreachable(reason)) => {
@@ -366,10 +362,14 @@ impl<'a> Schedule<'a> {
                 break;
             }
         }
-        if blocked {
-            return Err(Idle::Wait);
+        if let Some((_, client)) = admission {
+            self.report_waits(&waits, client);
         }
-        Err(if running == 0 { Idle::Done } else { Idle::Wait })
+        Err(if blocked || running > 0 {
+            Idle::Wait
+        } else {
+            Idle::Done
+        })
     }
 
     fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
@@ -522,7 +522,7 @@ pub(super) fn run(
             .is_some_and(|a| a.host.polls_ledger());
         let poll = || {
             let rules = ctx.opts.admission.as_ref().map(|a| a.host.rules());
-            rules.map_or_else(Default::default, |r| r.times).poll
+            rules.map_or(std::time::Duration::from_secs(1), |r| r.poll)
         };
         let mut running = 0;
         loop {
@@ -548,9 +548,6 @@ pub(super) fn run(
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
                                     if let Some((policy, _)) = admission {
                                         policy.host.retry_waiter();
-                                        if running > 0 {
-                                            policy.host.refresh_capacity();
-                                        }
                                     }
                                     None
                                 }
@@ -621,10 +618,13 @@ pub(super) fn run(
                 }
             } else {
                 let tx = tx.clone();
+                let stop = crate::exec::build_stop();
                 scope.spawn(move || {
                     let done = catch_unwind(AssertUnwindSafe(|| {
-                        ctx.execute(step, spec, st, child, || {
-                            let _ = tx.send(Some(WorkerEvent::Retrying));
+                        crate::exec::BUILD_STOP.sync_scope(stop, || {
+                            ctx.execute(step, spec, st, child, || {
+                                let _ = tx.send(Some(WorkerEvent::Retrying));
+                            })
                         })
                     }));
                     // Only reuse this worker's capacity after the coordinator
@@ -682,11 +682,10 @@ mod tests {
         .unwrap();
         let mut state = Schedule::new(Vec::new(), summary, Instant::now());
         let mut rules = Rules::of(64 << 30);
-        let look = |state: &mut Schedule<'_>, rules: &Rules, pool: u64, charged, cores| {
+        let look = |state: &mut Schedule<'_>, rules: &Rules, pool: u64, charged| {
             state.waiting = Some(AdmissionWait {
                 other_jobs: Default::default(),
                 held_jobs: Default::default(),
-                free_jobs: None,
                 step: "large".into(),
                 reason: crate::build::AdmissionBlock::MemoryPool,
                 request_bytes: 32 << 30,
@@ -696,14 +695,13 @@ mod tests {
                 resident_bytes: None,
                 unread_steps: 0,
                 available_bytes: None,
-                idle_cores: Some(cores),
                 jobs: None,
             });
             state.wait_changed(rules)
         };
         const G: u64 = 1 << 30;
         for (gib, changed) in [(40, true), (40, false), (36, true)] {
-            assert_eq!(look(&mut state, &rules, gib, 16 * G, 20), changed, "{gib}");
+            assert_eq!(look(&mut state, &rules, gib, 16 * G), changed, "{gib}");
         }
         assert_eq!(
             state.summary.admission.as_ref().unwrap().pool_bytes,
@@ -711,16 +709,13 @@ mod tests {
         );
         // hgl-ai#3240: how far the other figures move first is a setting, and the next
         // look has it.
-        assert!(!look(&mut state, &rules, 36, 19 * G, 5));
+        assert!(!look(&mut state, &rules, 36, 19 * G));
         rules.report_bytes = 3 * G;
-        assert!(look(&mut state, &rules, 36, 19 * G, 20));
-        rules.report_cores = 15;
-        assert!(look(&mut state, &rules, 36, 19 * G, 5));
+        assert!(look(&mut state, &rules, 36, 19 * G));
         // With 0 each move counts, and a look at which nothing moved writes nothing.
-        (rules.report_bytes, rules.report_cores) = (0, 0);
-        assert!(!look(&mut state, &rules, 36, 19 * G, 5));
-        assert!(look(&mut state, &rules, 36, 19 * G + 1, 5));
-        assert!(look(&mut state, &rules, 36, 19 * G + 1, 6));
-        assert!(!look(&mut state, &rules, 36, 19 * G + 1, 6));
+        rules.report_bytes = 0;
+        assert!(!look(&mut state, &rules, 36, 19 * G));
+        assert!(look(&mut state, &rules, 36, 19 * G + 1));
+        assert!(!look(&mut state, &rules, 36, 19 * G + 1));
     }
 }

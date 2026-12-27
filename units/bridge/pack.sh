@@ -14,7 +14,7 @@ mkdir -p "$dir/tests"
 # The service is the release build. The tests have Cargo's test profile, as the gate's
 # `cargo test` has: optimised, they would hide a stack overflow (hgl-ai#3833).
 build() {
-    cargo "$@" --locked --features integration --message-format=json > "$work/built" ||
+    cargo "$@" --locked --message-format=json > "$work/built" ||
         { cat "$work/built"; exit 1; }
 }
 build build --release --bins
@@ -36,7 +36,7 @@ while read -r kind name test program; do
         test/*/true) cp "$program" "$dir/tests/$name" ;;
     esac
 done
-for name in hgl-ai-bridge tests/lib tests/contracts tests/integration; do
+for name in hgl-ai-bridge tests/lib tests/contracts; do
     test -x "$dir/$name"
 done
 cp "$dir/hgl-ai-bridge" "$out/"

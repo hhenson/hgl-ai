@@ -73,7 +73,7 @@ pub(crate) fn term_then_kill<P>(
     let first = loop {
         match members() {
             Ok(first) => break first,
-            Err(e) if pace.elapsed().saturating_sub(since) >= crate::SHELL_GRACE => return Err(e),
+            Err(e) if pace.elapsed().saturating_sub(since) >= crate::REPORT_GRACE => return Err(e),
             Err(_) => pace.pause(),
         }
     };
@@ -95,7 +95,7 @@ pub(crate) fn term_then_kill<P>(
 }
 
 /// KILL to the members until none is left. Whether any was sent. The first list that
-/// succeeds may take [`crate::SHELL_GRACE`], and so may the members after the first KILL.
+/// succeeds may take [`crate::REPORT_GRACE`], and so may the members after the first KILL.
 pub(crate) fn kill<P>(
     mut members: impl FnMut() -> io::Result<Vec<P>>,
     mut signal: impl FnMut(&P, libc::c_int),
@@ -105,7 +105,7 @@ pub(crate) fn kill<P>(
     let mut killed = false;
     loop {
         let left = members();
-        let over = pace.elapsed().saturating_sub(since) >= crate::SHELL_GRACE;
+        let over = pace.elapsed().saturating_sub(since) >= crate::REPORT_GRACE;
         match left {
             Ok(left) if left.is_empty() => return Ok(killed),
             Ok(_) if over && killed => {
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn a_member_first_listed_when_the_time_is_over_is_killed_and_must_go() {
-        let failures = crate::SHELL_GRACE.as_millis() / crate::POLL.as_millis();
+        let failures = crate::REPORT_GRACE.as_millis() / crate::POLL.as_millis();
         let mut script = vec![LIVE];
         script.extend((0..failures).map(|_| FAILED));
         script.push(LIVE);

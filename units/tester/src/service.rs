@@ -421,8 +421,11 @@ mod line;
 mod nightly;
 mod progress;
 mod publish;
-#[cfg(all(test, feature = "integration"))]
-mod recovery_tests;
+crate::integration_items! {
+    #[cfg(all(test, feature = "integration"))]
+    #[path = "../integration/recovery_tests.rs"]
+    mod recovery_tests;
+}
 mod replaced;
 mod request;
 pub(crate) mod resources;
@@ -544,7 +547,6 @@ impl KeyLocks {
 pub struct Worker {
     pub(crate) lane: Arc<Lane>,
     active: Active,
-    slots: Arc<tokio::sync::Semaphore>,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     tasks: KeyLocks,
     queues: KeyLocks,
@@ -590,14 +592,17 @@ async fn announce(h: &dyn Hub, mut r: Value) -> Result<()> {
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
-        let slots = lane.cfg.resources.concurrency.max(1) as usize;
+        let slots = lane
+            .cfg
+            .resources
+            .slots
+            .unwrap_or(lane.cfg.resources.concurrency.max(1));
         Self {
             lane: Arc::new(lane),
             active: Default::default(),
             tasks: Default::default(),
             queues: Default::default(),
-            line: Arc::new(tokio::sync::watch::channel(Default::default()).0),
-            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
             startup: Default::default(),
             discovery: Default::default(),
@@ -1021,10 +1026,9 @@ impl Worker {
         if lock.is_some() {
             turn.step(line::At::Place);
         }
-        let _slot = self.wait_for(h.as_ref(), id, &self.slots, cancel).await?;
+        self.wait_for_place(h.as_ref(), &turn, cancel).await?;
         // The newer build can be known before its event has ended this run.
         replaced::check(h.as_ref(), r, &b).await?;
-        turn.step(line::At::Runs);
         ensure!(!cancel.is_cancelled(), "ended");
         begun.store(true, Ordering::Relaxed);
         let Some(d) = self.begin(h.as_ref(), id).await? else {
@@ -1424,8 +1428,7 @@ impl Worker {
         let b = &m.body;
         match m.env.kind.as_str() {
             "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
-                // Every tester is given it. One that can run it takes it, and
-                // the first of those to save the run is its owner.
+                // Each eligible tester gets the event. The first create fixes its owner.
                 if !self.claims(h, b) {
                     return Ok(());
                 }
@@ -1438,7 +1441,14 @@ impl Worker {
                 }
                 // `unskip` gives the event once, so a lost answer is no refusal.
                 retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
-                self.submit(h, r.clone()).await?;
+                if h.host().is_some()
+                    && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
+                    && !self.owns(&saved.value)
+                {
+                    Self::check_replay(&saved.value, &r)?;
+                } else {
+                    self.submit(h, r.clone()).await?;
+                }
                 retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
@@ -1818,74 +1828,7 @@ mod tests {
         assert!(p.hub.stored().is_empty());
     }
 
-    #[cfg(feature = "integration")]
-    #[tokio::test]
-    async fn closure_fences_all_launches_before_joining_and_releases_intake() {
-        let examples = Examples::new();
-        let p = Player::new(&examples.roots()).unwrap();
-        let h = p.connect("tester");
-        let root = tempfile::tempdir().unwrap();
-        let cfg = serde_json::from_value(json!({"host":"test-a","root":root.path()})).unwrap();
-        let worker = Worker::new(Lane::new(cfg).unwrap());
-        let mut signal = Vec::new();
-        let mut done = Vec::new();
-        let ids = ["20261218-111111-111111", "20261218-111111-222222"];
-        for id in ids {
-            let run = json!({"id":id,"host":"test-a","repo":"demo","about":{"issue":12},"kind":"release","status":"running"});
-            h.doc_create(&key(id), run).await.unwrap();
-            let cancel = Cancel::default();
-            let called = Arc::new(tokio::sync::Notify::new());
-            let wake = called.clone();
-            signal.push((called, cancel.hook(move || wake.notify_one())));
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            worker
-                .active
-                .lock()
-                .unwrap()
-                .insert(id.into(), (cancel, rx));
-            done.push(tx);
-        }
-        let mut close = p
-            .contracts
-            .examples("evt.coordinator.decision.v2")
-            .unwrap()
-            .0
-            .into_iter()
-            .find(|e| e.file.ends_with("assign.json"))
-            .unwrap()
-            .value;
-        close["env"]["about"] = json!({"repo":"demo","issue":12});
-        close["body"]["action"] = "closed".into();
-        let m = Message::decode(
-            &serde_json::to_vec(&close).unwrap(),
-            hgl_ai_kit::Place::new("examples", 1),
-        )
-        .unwrap();
-        let w = worker.clone();
-        let bus = h.clone();
-        let cleanup = tokio::spawn(async move { w.handle(bus.as_ref(), &m).await });
-        for (called, _) in &signal {
-            called.notified().await;
-        }
-        let late = json!({"repo":"demo","about":{"issue":12}});
-        assert!(
-            worker
-                .check_open(h.as_ref(), &late, &Cancel::default())
-                .await
-                .is_err()
-        );
-        let unrelated = json!({"id":"20261218-111111-333333","status":"queued","host":"test-a","repo":"demo","about":{"issue":13}});
-        worker.submit(h.as_ref(), unrelated).await.unwrap();
-        for tx in done {
-            tx.send_replace(true);
-        }
-        cleanup.await.unwrap().unwrap();
-        for id in ids {
-            let doc = get(h.as_ref(), id).await.unwrap();
-            assert_eq!(doc.value["status"], "not-run");
-            assert_eq!(doc.value["gone"], true);
-        }
-    }
+    crate::integration_items!("src_service_tests.rs");
 
     #[tokio::test(start_paused = true)]
     async fn restart_finishes_only_missing_sends_and_ends_interrupted_runs() {

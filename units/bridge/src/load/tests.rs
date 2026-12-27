@@ -4,7 +4,11 @@ use super::{
     *,
 };
 use kit::testing::player::{PLAYED_HOST, Player};
-use std::time::Duration;
+use std::{
+    future::Future,
+    task::{Context, Waker},
+    time::Duration,
+};
 
 const NAME: &str = "doc.bridge.load.played-host";
 
@@ -160,6 +164,7 @@ struct Disk {
     id: &'static str,
     used: u64,
     looks: u64,
+    counters: Option<(u64, Device)>,
     /// A look at it ends once the test drops the other end.
     hangs: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
     asked: Arc<tokio::sync::Notify>,
@@ -189,6 +194,7 @@ impl Play {
             id,
             used,
             looks: 0,
+            counters: None,
             hangs: None,
             asked: Default::default(),
             answered: Default::default(),
@@ -229,8 +235,8 @@ impl Machine for Play {
         }
     }
 
-    /// At its look `n` a disk has moved `n` times its use, and had work for 3 s of
-    /// each 30 s.
+    /// By default, at look `n` a disk has moved `n` times its use and had work
+    /// for 3 s of each 30 s.
     fn volume(&self, path: &Path) -> Option<Volume> {
         let (is, hangs) = {
             let mut disks = self.1.lock().unwrap();
@@ -240,13 +246,16 @@ impl Machine for Play {
             // Each look has a thread of its own.
             LOOK.set(Some(Ends(disk.answered.clone())));
             let n = disk.looks;
-            let device = Device {
-                busy_ms: Some(3000 * n),
-                bytes: 30 * disk.used * n,
-            };
+            let (seconds, device) = disk.counters.unwrap_or((
+                30 * n,
+                Device {
+                    busy_ms: Some(3000 * n),
+                    bytes: 30 * disk.used * n,
+                },
+            ));
             let is = Volume {
                 id: disk.id.into(),
-                taken: Duration::from_secs(30 * n),
+                taken: Duration::from_secs(seconds),
                 room: Room {
                     used: disk.used,
                     total: 1000,
@@ -267,6 +276,7 @@ impl Machine for Play {
 struct Varz {
     answer: Mutex<Option<Result<Value, &'static str>>>,
     asked: tokio::sync::Notify,
+    gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl Varz {
@@ -285,7 +295,11 @@ impl Port for Varz {
     async fn varz(&self, monitor: std::net::SocketAddr, _: u32) -> Result<Vec<u8>> {
         assert_eq!(monitor.to_string(), "127.0.0.1:8323");
         let answer = self.answer.lock().unwrap().clone();
+        let gate = self.gate.lock().unwrap().take();
         self.asked.notify_one();
+        if let Some(gate) = gate {
+            gate.await?;
+        }
         match answer {
             Some(Ok(varz)) => Ok(varz.to_string().into()),
             Some(Err(why)) => anyhow::bail!(why),
@@ -539,6 +553,59 @@ async fn a_monitor_port_that_does_not_answer_holds_up_no_document() {
     assert!(health.starts_with("ok"), "{health}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_queued_monitor_reply_past_the_deadline_is_left_out() {
+    for delay in [4, 6] {
+        let t = T::new(&hub_host(60, 85));
+        t.port.uses(70);
+        let load = t.start();
+        let (store, _) = t.store(&load, "20261218T120910Z").await;
+        assert_eq!(store["level"], "warn");
+        t.port.asked.notified().await;
+
+        let (release, gate) = tokio::sync::oneshot::channel();
+        *t.port.gate.lock().unwrap() = Some(gate);
+        t.advance(30);
+        t.port.asked.notified().await;
+        // Both the timer and the reply can be ready before the sampler runs.
+        t.advance(delay);
+        release.send(()).unwrap();
+
+        let mut shown = load.shown.0.subscribe();
+        let second = shown
+            .wait_for(|state| {
+                state
+                    .written
+                    .as_deref()
+                    .is_some_and(|stamp| stamp != "20261218T120910Z")
+            })
+            .await
+            .unwrap()
+            .written
+            .clone()
+            .unwrap();
+        let doc = t.written(&second).await;
+        assert_eq!(doc["now"]["load_1"], 2.0);
+        let health = load.check().line();
+        if delay == 6 {
+            assert!(doc.get("hub_store").is_none(), "{doc}");
+            assert!(
+                health.contains("monitor port: no answer in 5 s"),
+                "{health}"
+            );
+        } else {
+            assert_eq!(doc["hub_store"]["level"], "warn");
+            assert!(health.starts_with("ok"), "{health}");
+        }
+
+        t.port.uses(1);
+        t.advance(30 - delay);
+        let (store, health) = t.store(&load, "20261218T121010Z").await;
+        assert_eq!(store["level"], "ok");
+        assert!(health.starts_with("ok"), "{health}");
+    }
+}
+
 fn two_volumes(first: &str, second: &str) -> String {
     format!(
         "[tree]\nwork_root = '/work'\n[load]\nvolumes = [\n\
@@ -595,6 +662,128 @@ async fn each_volume_has_its_own_figures_and_its_own_past() {
     );
 }
 
+#[test]
+fn a_change_of_diagnostic_does_not_start_another_outage() {
+    let disk = serde_json::from_value::<volumes::Named>(json!({"name":"builds","path":"/builds"}))
+        .unwrap();
+    let mut state = State::default();
+    let mut warnings = Vec::new();
+    let mut sample = |why: Option<&str>| {
+        let missing = why
+            .into_iter()
+            .map(|why| (disk.clone(), why.to_owned()))
+            .collect();
+        state.record_volumes(std::slice::from_ref(&disk), missing, |line| {
+            warnings.push(line.to_owned())
+        });
+        assert_eq!(state.missing.first().map(|(_, line)| line.as_str()), why);
+    };
+    sample(Some("5 seconds"));
+    sample(Some("3 seconds"));
+    sample(Some("absent"));
+    sample(None);
+    sample(Some("absent"));
+    assert_eq!(warnings, ["5 seconds", "absent"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_queued_volume_reply_is_judged_by_when_it_finished() {
+    let disks = [("/", "a", "system"), ("/builds", "b", "builds")];
+    for (first, second) in [(0, 1), (1, 0)] {
+        for first_at in [4, 6] {
+            let t = T::new(&two_volumes("/", "/builds"));
+            let mut gates = disks.map(|(path, id, _)| {
+                t.machine.has(path, id, 100);
+                let (release, gate) = std::sync::mpsc::channel();
+                let answered = t.machine.with(path, |disk| {
+                    disk.hangs = Some(Arc::new(Mutex::new(gate)));
+                    disk.answered.clone()
+                });
+                (Some(release), answered)
+            });
+            let named = volumes::read(&t.dir.path().join("host.toml")).unwrap();
+            let clock = t.bus.hub.clock();
+            let machine: Arc<dyn Machine> = t.machine.clone();
+            let mut volumes = volumes::Volumes::default();
+            let mut sample = std::pin::pin!(volumes.sample(&named, None, &machine, &clock, 5));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(sample.as_mut().poll(&mut cx).is_pending());
+
+            t.advance(first_at);
+            drop(gates[first].0.take());
+            gates[first].1.notified().await;
+            if first_at == 4 {
+                t.advance(2);
+            }
+            // Resume after the deadline with one reply queued and its peer pending.
+            let seen = sample.await;
+            let (_, _, first_name) = disks[first];
+            let (second_path, _, second_name) = disks[second];
+            let missing = |name, path| format!("the volume {name}: {path} gave no answer in 5 s");
+            if first_at == 4 {
+                assert_eq!(seen.volumes.len(), 1);
+                assert_eq!(seen.volumes[0].0, first_name);
+                assert_eq!(
+                    seen.missing,
+                    [(named[second].clone(), missing(second_name, second_path))]
+                );
+            } else {
+                assert!(seen.volumes.is_empty());
+                assert_eq!(
+                    seen.missing,
+                    named
+                        .iter()
+                        .cloned()
+                        .zip(disks.map(|(path, _, name)| missing(name, path)))
+                        .collect::<Vec<_>>()
+                );
+            }
+            drop(gates[second].0.take());
+            gates[second].1.notified().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_work_root_reply_is_judged_by_when_it_finished() {
+    for finished_at in [4, 6] {
+        let t = T::new("[tree]\nwork_root = '/work'\n");
+        t.machine.has("/work", "a", 100);
+        let (release, gate) = std::sync::mpsc::channel();
+        let answered = t.machine.with("/work", |disk| {
+            disk.hangs = Some(Arc::new(Mutex::new(gate)));
+            disk.answered.clone()
+        });
+        let machine: Arc<dyn Machine> = t.machine.clone();
+        let clock = t.bus.hub.clock();
+        let mut volumes = volumes::Volumes::default();
+        let work = Some(Path::new("/work"));
+        let mut sample = std::pin::pin!(volumes.sample(&[], work, &machine, &clock, 5));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sample.as_mut().poll(&mut cx).is_pending());
+
+        t.advance(finished_at);
+        drop(release);
+        answered.notified().await;
+        // Both the queued reply and the deadline are ready when collection resumes.
+        t.advance(6 - finished_at);
+        let seen = sample.await;
+        let now = figures(None, &reading(1).with_work(seen.work));
+        if finished_at == 4 {
+            assert_eq!(now["disk_used_bytes"], 100);
+            assert_eq!(now["disk_total_bytes"], 1000);
+            assert!(seen.work_error.is_none());
+        } else {
+            assert!(!now.contains_key("disk_used_bytes"));
+            assert!(!now.contains_key("disk_total_bytes"));
+            assert_eq!(
+                seen.work_error.as_deref(),
+                Some("the work root /work gave no answer in 5 s")
+            );
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
     let t = T::new(&two_volumes("/", "/builds"));
@@ -630,7 +819,7 @@ async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
         health.starts_with("warn") && health.contains(why),
         "{health}"
     );
-    assert_eq!(shown.borrow().missing, [why]);
+    assert_eq!(shown.borrow().missing[0].1, why);
 
     // Not asked again while it hangs, and the next sample waits for nothing.
     t.advance(25);
@@ -679,6 +868,102 @@ async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
         health.contains("the volume builds: /builds is not there or cannot be read"),
         "{health}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_volume_sample_breaks_the_counter_baseline() {
+    for times_out in [false, true] {
+        let t = T::new(
+            "[tree]\nwork_root = '/work'\n[load]\nvolumes = [{name = 'builds', path = '/builds'}]\n",
+        );
+        t.tuning.set(
+            Tuning {
+                load_history_every_s: 60,
+                ..Default::default()
+            },
+            None,
+        );
+        // The return sample lands on a history boundary, before the next idle sample.
+        let first = "20261218T120900Z";
+        t.p.clock.set(time(first));
+        let path = "/builds";
+        let counters = |disk: &mut Disk, seconds, bytes, busy_ms| {
+            disk.counters = Some((
+                seconds,
+                Device {
+                    bytes,
+                    busy_ms: Some(busy_ms),
+                },
+            ));
+        };
+        t.machine.has(path, "b", 400);
+        let (asked, answered) = t.machine.with(path, |disk| {
+            counters(disk, 0, 0, 0);
+            (disk.asked.clone(), disk.answered.clone())
+        });
+        let load = t.start();
+        t.volumes(&load, first).await;
+        asked.notified().await;
+        answered.notified().await;
+
+        if times_out {
+            let (release, hangs) = std::sync::mpsc::channel();
+            t.machine.with(path, |disk| {
+                counters(disk, 30, 6000, 12000);
+                disk.hangs = Some(Arc::new(Mutex::new(hangs)));
+            });
+            t.advance(30);
+            asked.notified().await;
+            t.advance(5);
+            let mut shown = load.shown.0.subscribe();
+            shown
+                .wait_for(|state| {
+                    state.written.as_deref().is_some_and(|stamp| stamp != first)
+                        && state
+                            .missing
+                            .iter()
+                            .any(|(_, why)| why.contains("gave no answer in 5 s"))
+                })
+                .await
+                .unwrap();
+            t.machine.with(path, |disk| disk.hangs = None);
+            drop(release);
+            answered.notified().await;
+        } else {
+            t.machine.1.lock().unwrap().retain(|disk| disk.path != path);
+            t.advance(30);
+            let (volumes, health) = t.volumes(&load, "20261218T120930Z").await;
+            assert_eq!(volumes, Value::Null);
+            assert!(
+                health.contains("is not there or cannot be read"),
+                "{health}"
+            );
+            t.machine.has(path, "b", 400);
+        }
+
+        t.machine.with(path, |disk| counters(disk, 60, 6000, 12000));
+        t.advance(if times_out { 25 } else { 30 });
+        let returned = "20261218T121000Z";
+        t.volumes(&load, returned).await;
+        let doc = t.written(returned).await;
+        assert_eq!(
+            doc["now"]["volumes"],
+            json!([{"name": "builds", "used_bytes": 400, "total_bytes": 1000}])
+        );
+        assert_eq!(
+            doc["history"].as_array().unwrap().last().unwrap()["volumes"],
+            json!([{"name": "builds", "used_bytes": 400}])
+        );
+
+        t.machine.with(path, |disk| counters(disk, 90, 6000, 12000));
+        t.advance(30);
+        let (volumes, _) = t.volumes(&load, "20261218T121030Z").await;
+        assert_eq!(
+            volumes,
+            json!([{"name": "builds", "used_bytes": 400, "total_bytes": 1000,
+                "bytes_per_s": 0, "busy_pct": 0.0}])
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -846,9 +1131,9 @@ async fn the_work_directory_and_whole_volume_answer_independently_at_one_path() 
             answered.notified().await;
             t.advance(6);
         };
-        let (first, ()) = tokio::join!(sampler.sample(&named, work, &machine, &*clock, 5), expire);
+        let (first, ()) = tokio::join!(sampler.sample(&named, work, &machine, &clock, 5), expire);
         t.advance(24);
-        let second = sampler.sample(&named, work, &machine, &*clock, 5).await;
+        let second = sampler.sample(&named, work, &machine, &clock, 5).await;
         for seen in [first, second] {
             if work_stalls {
                 assert!(seen.work_error.unwrap().contains("gave no answer"));
@@ -858,7 +1143,7 @@ async fn the_work_directory_and_whole_volume_answer_independently_at_one_path() 
             } else {
                 assert!(seen.work_error.is_none());
                 assert_eq!(seen.work.disk.unwrap().used, 300);
-                assert!(seen.missing[0].contains("gave no answer"));
+                assert!(seen.missing[0].1.contains("gave no answer"));
                 assert!(seen.volumes.is_empty());
             }
         }

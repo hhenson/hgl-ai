@@ -1,7 +1,7 @@
 //! The volumes that the host file names (hgl-ai#4118). Each is read on a thread
 //! of its own: one that does not answer holds up no other, nor a stop, and is not
 //! asked again before it has answered.
-use super::{Figures, figure, moved, system::*};
+use super::{Figures, Time, figure, moved, system::*};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Clock, settings};
 use serde::Deserialize;
@@ -87,9 +87,10 @@ enum Reply {
     Volume(Volume),
     Work(Work),
     Missing,
+    Late,
 }
 
-type Answer = oneshot::Receiver<Reply>;
+type Answer = oneshot::Receiver<(Time, Reply)>;
 
 /// What a sample found.
 #[derive(Default)]
@@ -99,7 +100,7 @@ pub struct Seen {
     /// The figures of each, by name.
     pub volumes: Vec<(String, Figures)>,
     /// Why others have none.
-    pub missing: Vec<String>,
+    pub missing: Vec<(Named, String)>,
 }
 
 #[derive(Default)]
@@ -116,7 +117,7 @@ impl Volumes {
         all: &[Named],
         work: Option<&Path>,
         machine: &Arc<dyn Machine>,
-        clock: &dyn Clock,
+        clock: &Arc<dyn Clock>,
         wait_s: u32,
     ) -> Seen {
         self.last.retain(|named, _| all.contains(named));
@@ -143,7 +144,7 @@ impl Volumes {
         loop {
             while self.pending.len() + active.len() < MAX_PENDING && clock.now() < until {
                 let Some(probe) = queue.next() else { break };
-                let asked = ask(machine.clone(), probe.clone());
+                let asked = ask(machine.clone(), probe.clone(), clock.clone());
                 active.push((probe, asked));
             }
             if active.is_empty() {
@@ -156,15 +157,21 @@ impl Volumes {
                 () = clock.until(until) => break,
             };
             let (probe, _) = active.swap_remove(index);
-            replies.insert(probe, answer.unwrap_or(Reply::Missing));
+            // A queued reply can have finished on either side of the deadline.
+            let reply = match answer {
+                Ok((at, reply)) if at < until => reply,
+                Ok(_) => Reply::Late,
+                Err(_) => Reply::Missing,
+            };
+            replies.insert(probe, reply);
         }
         self.pending.extend(active);
 
         let mut seen = Seen::default();
-        let why = |probe: &Probe, answered: bool| {
-            if self.pending.contains_key(probe) {
+        let why = |probe: &Probe, reply: Option<&Reply>| {
+            if self.pending.contains_key(probe) || matches!(reply, Some(Reply::Late)) {
                 format!("gave no answer in {wait_s} s")
-            } else if answered {
+            } else if reply.is_some() {
                 "is not there or cannot be read".into()
             } else if self.pending.len() == MAX_PENDING {
                 "could not be checked while too many reads are pending".into()
@@ -176,7 +183,7 @@ impl Volumes {
             match replies.remove(&probe) {
                 Some(Reply::Work(disk)) => seen.work = disk,
                 other => {
-                    let reason = why(&probe, other.is_some());
+                    let reason = why(&probe, other.as_ref());
                     seen.work_error = Some(format!("the work root {} {reason}", path.display()));
                 }
             }
@@ -186,10 +193,11 @@ impl Volumes {
             let Named { name, path } = named;
             let probe = Probe::Volume(path.clone());
             let Some(Reply::Volume(is)) = replies.get(&probe) else {
-                let reason = why(&probe, replies.contains_key(&probe));
+                self.last.remove(named);
+                let reason = why(&probe, replies.get(&probe));
                 let path = path.display();
                 seen.missing
-                    .push(format!("the volume {name}: {path} {reason}"));
+                    .push((named.clone(), format!("the volume {name}: {path} {reason}")));
                 continue;
             };
             // Of two paths on one volume, the first.
@@ -204,7 +212,7 @@ impl Volumes {
     }
 }
 
-fn ask(machine: Arc<dyn Machine>, probe: Probe) -> Answer {
+fn ask(machine: Arc<dyn Machine>, probe: Probe, clock: Arc<dyn Clock>) -> Answer {
     let (answer, asked) = oneshot::channel();
     // Not on the runtime's threads: it ends only once each of those has.
     let look = move || {
@@ -212,7 +220,7 @@ fn ask(machine: Arc<dyn Machine>, probe: Probe) -> Answer {
             Probe::Volume(path) => machine.volume(&path).map_or(Reply::Missing, Reply::Volume),
             Probe::Work(path) => Reply::Work(machine.work(&path)),
         };
-        drop(answer.send(reply));
+        drop(answer.send((clock.now(), reply)));
     };
     if let Err(error) = std::thread::Builder::new()
         .name("volume".into())
@@ -243,7 +251,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_deadline_can_pass_before_dispatch_with_slots_free() {
         // Set the deadline at 5 s, dispatch the named read at 3 s and
-        // reach the work directory at 6 s, regardless of worker scheduling.
+        // reach the work directory no earlier than 6 s.
         struct Steps(hgl_ai_kit::ScriptedClock);
 
         #[async_trait::async_trait]
@@ -259,7 +267,7 @@ mod tests {
             }
         }
 
-        let clock = Steps(hgl_ai_kit::ScriptedClock::at_epoch());
+        let clock: Arc<dyn Clock> = Arc::new(Steps(hgl_ai_kit::ScriptedClock::at_epoch()));
         let machine: Arc<dyn Machine> = Arc::new(super::super::tests::Play::default());
         let named = [Named {
             name: "system".into(),
@@ -286,7 +294,8 @@ mod tests {
                 .insert(Probe::Volume(format!("/old-{n}").into()), recv);
             held.push(send);
         }
-        let clock = hgl_ai_kit::ScriptedClock::at_epoch();
+        let scripted = hgl_ai_kit::ScriptedClock::at_epoch();
+        let clock: Arc<dyn Clock> = Arc::new(scripted.clone());
         let play = Arc::new(super::super::tests::Play::default());
         play.has("/", "system", 100);
         let machine: Arc<dyn Machine> = play;
@@ -308,7 +317,7 @@ mod tests {
             assert!(seen.work_error.is_none());
             assert_eq!(seen.work.disk.unwrap().used, 70);
             assert_eq!(volumes.pending.len(), MAX_PENDING - 1);
-            clock.advance(chrono::Duration::seconds(30));
+            scripted.advance(chrono::Duration::seconds(30));
         }
 
         drop(held);

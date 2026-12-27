@@ -18,8 +18,6 @@ pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
 pub(crate) mod figures;
 pub mod known;
-#[cfg(target_os = "macos")]
-mod mac_cpu;
 pub(crate) mod peaks;
 #[cfg(test)]
 mod reserve;
@@ -51,6 +49,7 @@ pub struct Meta {
     pub recipe_rev: Option<u64>,
     /// A builder job's start, warm or cold (hgl-ai#1065).
     pub slot: Option<crate::build::SlotUse>,
+    pub slot_reason: Option<String>,
     /// A worktree build (hgl-ai#1321): a snapshot of a role's worktree, no verdict.
     pub worktree: bool,
     pub reoffered_from: Option<String>,
@@ -79,6 +78,8 @@ pub struct CxxOrigin {
 pub struct Options {
     pub cxx_origin: Option<CxxOrigin>,
     pub sdk_authority: SdkAuthority,
+    /// The site's step ceiling when the lane runs without a memory pool.
+    pub serial_sdk_jobs: Option<usize>,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
     /// The builds whose measured peaks count for the steps of this one ([`peaks::scope`]).
@@ -168,6 +169,30 @@ pub(crate) fn comparison_base<'a>(
     base.filter(|s| crate::check_head(s).is_ok())
 }
 
+pub(crate) fn checks_unit(repo: &str, unit: Option<&str>) -> bool {
+    repo == crate::unit::HOME && unit == Some("checks")
+}
+
+pub(crate) fn checks_proof_base<'a>(
+    recipe: &Recipe,
+    ws: &'a Workspace,
+    opts: &Options,
+    builder_job: bool,
+) -> Result<Option<&'a str>, &'static str> {
+    if builder_job
+        && (opts.gate || opts.ready || opts.gate_rerun)
+        && checks_unit(&recipe.repo, recipe.unit.as_deref())
+    {
+        ws.base_sha
+            .as_deref()
+            .filter(|sha| crate::check_head(sha).is_ok())
+            .map(Some)
+            .ok_or("checks proof has no prepared comparison base")
+    } else {
+        Ok(None)
+    }
+}
+
 /// Resolve each declared repository through the builder's checkout configuration.
 pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<String, String> {
     recipe
@@ -201,6 +226,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         reused: None,
         builder_job: meta.builder_job,
         slot: meta.slot,
+        slot_reason: meta.slot_reason.clone(),
         worktree: meta.worktree,
         reoffered_from: meta.reoffered_from.clone(),
         queued_ms: meta.queued_ms,
@@ -796,17 +822,26 @@ fn drive_inner<const WIDTH: usize>(
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
     let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    let checks_proof_base = match checks_proof_base(recipe, ws, opts, meta.builder_job) {
+        Ok(base) => base,
+        Err(why) => {
+            return Driven {
+                summary: not_run(s, why),
+                unreachable: false,
+            };
+        }
+    };
     let mut serial;
     let mut recipe = recipe;
     let checked = match &opts.admission {
         Some(policy) => policy.host.check_jobs(recipe, exec.platform()),
-        None if exec.kind() == "local" => {
+        None if exec.kind() == "local" && opts.serial_sdk_jobs.is_none() => {
             serial = recipe.clone();
             let result = figures::Rules::of(0).set_jobs(
                 &mut serial,
                 exec.platform(),
                 std::env::consts::ARCH,
-                std::thread::available_parallelism().map_or(1, usize::from),
+                std::thread::available_parallelism().map_or(usize::MAX, usize::from),
             );
             recipe = &serial;
             result
@@ -1183,6 +1218,7 @@ fn drive_inner<const WIDTH: usize>(
         changed,
         cargo_root,
         scratch_root,
+        checks_proof_base,
     };
     let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
     let tree = context.tree;
