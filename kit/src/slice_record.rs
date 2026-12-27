@@ -98,9 +98,8 @@ impl SliceRecord {
 
     /// Read a regular file without following links in any component.
     pub fn read(path: &Path) -> io::Result<Self> {
-        Self::read_optional(path)?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "the slice record is empty")
-        })
+        Self::read_optional(path)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the slice record is empty"))
     }
 
     /// A zero-byte file is the pre-launch marker. A missing file is an I/O error
@@ -179,7 +178,10 @@ pub fn group_gone(error: &io::Error) -> bool {
 /// Read the current population from an already opened events file.
 pub fn populated(mut events: &File) -> io::Result<bool> {
     let mut text = String::new();
-    match events.rewind().and_then(|()| events.read_to_string(&mut text)) {
+    match events
+        .rewind()
+        .and_then(|()| events.read_to_string(&mut text))
+    {
         Ok(_) => {
             let empty = text.lines().any(|line| line == "populated 0");
             let full = text.lines().any(|line| line == "populated 1");
@@ -304,7 +306,10 @@ mod tests {
             (NAME, "/app.slice"),
             (NAME, &GROUP[1..]),
             (NAME, outside.as_str()),
-            ("bad name-hgl_ai_cap_1.slice", "/bad name-hgl_ai_cap_1.slice"),
+            (
+                "bad name-hgl_ai_cap_1.slice",
+                "/bad name-hgl_ai_cap_1.slice",
+            ),
         ] {
             let json = serde_json::json!({"slice": slice, "cgroup": cgroup, "boot_id": "this"});
             assert!(serde_json::from_value::<SliceRecord>(json).is_err());
@@ -318,7 +323,10 @@ mod tests {
         let record = record();
         let state = || record.state_in(root, Some("this"));
         assert!(matches!(state(), SliceState::Unknown(_)));
-        assert!(matches!(record.state_in(root, None), SliceState::Unknown(_)));
+        assert!(matches!(
+            record.state_in(root, None),
+            SliceState::Unknown(_)
+        ));
         assert_eq!(record.state_in(root, Some("another")), SliceState::Empty);
         fs::write(root.join("cgroup.controllers"), "").unwrap();
         assert_eq!(state(), SliceState::Empty);
