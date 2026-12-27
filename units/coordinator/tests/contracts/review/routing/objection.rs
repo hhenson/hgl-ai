@@ -358,7 +358,13 @@ async fn a_restart_at_any_write_of_a_disputed_objection_asks_once() {
 #[tokio::test]
 async fn long_findings_leave_room_for_the_objection_that_a_ready_disputes() {
     let long = format!("{WHY}\n{}", "More of the objection.\n".repeat(400));
-    for (name, why) in [("short", WHY), ("long", long.as_str())] {
+    // More blanks before the reason than a quote has room for.
+    let late = format!("{}{WHY}", " \n".repeat(10_000));
+    for (name, why) in [
+        ("short", WHY),
+        ("long", long.as_str()),
+        ("late", late.as_str()),
+    ] {
         let file = HostFile::new(&format!("objection-{name}"));
         file.set("sendback_note_bytes = 4096");
         let (p, unit, ctx, _) = setup_route(14, true, true).await;
@@ -403,7 +409,35 @@ async fn long_findings_leave_room_for_the_objection_that_a_ready_disputes() {
         let signoffs = requests(&p);
         assert_eq!(signoffs.len(), 2, "{name}");
         assert!(!text(&signoffs[0]).contains(&at(&objection)), "{name}");
-        assert!(text(&signoffs[1]).contains(&at(&objection)), "{name}");
+        for part in [at(&objection).as_str(), "breaks the agreed design"] {
+            assert!(text(&signoffs[1]).contains(part), "{name} {part}");
+        }
         assert_eq!(all(&p, "note.sendback").len(), 1, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_objection_with_no_text_is_not_disputed_and_waits_for_a_new_head_or_a_signoff() {
+    for (name, why) in [("blank", " \n\t "), ("hidden", "\u{200b}")] {
+        let (mut p, unit, ctx, _a) = reviewed().await;
+        let mut objection = against("objection-1");
+        objection.body["text"] = json!(why);
+        inject(&p, &mut objection);
+        give(&ctx, &objection).await;
+        let (_, note) = sent_back(&p, ["note", "decision"]);
+        for part in [at(&objection).as_str(), "It has no text to show"] {
+            assert!(text(&note).contains(part), "{name} {part}: {}", text(&note));
+        }
+        give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+        assert_eq!((requests(&p).len(), waits(&p)), (1, 1), "{name}");
+        assert_eq!(all(&p, "note.sendback").len(), 1, "{name}");
+        assert!(asked(&p).is_empty(), "{name}");
+        // Once it is signed away, the next Ready ends the send-back.
+        give(&ctx, &signs(&p, "signed")).await;
+        give(&ctx, &said(&p, "ready-3", HEAD, WORDS)).await;
+        assert_eq!((requests(&p).len(), waits(&p)), (1, 1), "{name}");
+        assert_eq!(asked(&p).len(), 1, "{name}");
+        assert_eq!(all(&p, "note.sendback").len(), 1, "{name}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }

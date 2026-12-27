@@ -952,9 +952,11 @@ new head enters review again.
 
 The objection comes first in the send-back's note, in up to half of
 `sendback_note_bytes`, so that long findings do not push it out. Only the objection
-that the note states can be disputed. A later one, also
-after other findings were sent back, goes to the author at the next Ready there, and
-only a Ready after that disputes it. If the architect signs without being asked, that
+that the note states can be disputed: some of its own text has to be there, and a
+heading or the notice of a cut is not enough. So one with no text waits for a new
+head, or for the architect's signoff. A later one, also after other findings were
+sent back, goes to the author at the next Ready there, and only a Ready after that
+disputes it. If the architect signs without being asked, that
 signoff counts, but a send-back that is out stays until the next Ready or head. A
 signoff that the lander does not count leaves the objection standing, so the next
 request names it too.

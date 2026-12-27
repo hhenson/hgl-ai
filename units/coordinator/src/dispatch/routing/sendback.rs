@@ -10,7 +10,7 @@ use crate::{
     allowance::Offered,
     dispatch::step::note_open,
     proof::{ARCHITECT, Objection},
-    redact::quoted,
+    redact::{QUOTE_CUT, quoted},
     refusal::{Conflicted, Fault, Refusal},
 };
 use hgl_ai_kit::{Place, hub};
@@ -169,16 +169,17 @@ pub(super) fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
     out + &tail
 }
 
-/// Whether the note states some of what the item with this head says, and not
-/// only that it was cut.
-fn states(note: &str, head: &str) -> bool {
-    note.split_once(head).is_some_and(|(_, said)| {
-        let cut = said.strip_suffix(CUT);
-        cut.is_none_or(|kept| kept.contains(|c: char| c != '>' && !c.is_whitespace()))
-    })
+/// A quote through the first character that a reader sees, if it has any of
+/// its text. The notice that it was cut is none of it.
+fn opening(quote: &str) -> Option<&str> {
+    let said = quote.strip_suffix(QUOTE_CUT).unwrap_or(quote);
+    let unseen = |c: char| matches!(c, '>' | '\u{fffd}') || c.is_whitespace();
+    let (at, c) = said.char_indices().find(|&(_, c)| !unseen(c))?;
+    Some(&said[..at + c.len_utf8()])
 }
 
-/// The note, and the EVT place of the architect's objection that it states.
+/// The note, and whether it states some of the architect's objection, if there
+/// is one.
 async fn text(
     hub: &dyn Hub,
     task: &Task,
@@ -187,14 +188,14 @@ async fn text(
     objections: &[Objection],
     faults: &[(Refusal, Fault)],
     tuning: &Tuning,
-) -> Result<(String, Option<u64>)> {
+) -> Result<(String, bool)> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
     let max = tuning.sendback_note_bytes;
     let mut note = format!(
         "[coord] Sendback {}#{} at {}: {what}.\n",
         task.repo, c.pr, c.head
     );
-    let mut stated = None;
+    let mut told = false;
     let mut items = Vec::new();
     for o in objections {
         // The saved receipt keeps one bounded line. Give the author the whole
@@ -208,8 +209,14 @@ async fn text(
         };
         let signs = o.role == ARCHITECT;
         let said = field(if signs { "text" } else { "evidence" });
-        let evidence = shown(said.unwrap_or(&o.summary));
-        let mut parts = vec![format!("\n{evidence}")];
+        // Blanks before the text would use up its bound.
+        let evidence = shown(said.unwrap_or(&o.summary).trim_start());
+        let opening = opening(&evidence);
+        let mut parts = vec![if signs && opening.is_none() {
+            "\nIt has no text to show, so a Ready at this head does not dispute it.\n".to_owned()
+        } else {
+            format!("\n{evidence}")
+        }];
         if let Some(limits) = field("limitations") {
             parts.push(format!("\nLimitations:\n\n{}", shown(limits)));
         }
@@ -232,7 +239,7 @@ async fn text(
             // It comes first, in up to half of the note: a Ready disputes only
             // what the author was told, however long the findings are.
             note = fit(note, std::slice::from_ref(&item), max / 2);
-            stated = stated.or(states(&note, &item.head).then_some(o.seq));
+            told = opening.is_some_and(|text| note.contains(&format!("{}\n{text}", item.head)));
         } else {
             items.push(item);
         }
@@ -255,7 +262,7 @@ async fn text(
             parts: vec![format!("\n{}", quoted(&r.line, usize::MAX))],
         });
     }
-    Ok((fit(note, &items, max), stated))
+    Ok((fit(note, &items, max), told))
 }
 
 /// Whether this visit's faults start an implementor for a pin update. `entry`
@@ -337,9 +344,11 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        let (note, stated) = text(by.0, &row.task, c, &what, objections, &faults, tuning).await?;
+        let (note, told) = text(by.0, &row.task, c, &what, objections, &faults, tuning).await?;
         intent.text = Some(note);
-        intent.objection = stated;
+        let mut signs = objections.iter().filter(|o| o.role == ARCHITECT);
+        intent.objection = signs.next().map(|o| o.seq);
+        intent.untold = intent.objection.is_some() && !told;
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
             intent.conflict = r.main.clone();
@@ -740,5 +749,20 @@ impl Handling<'_> {
             hub.publish(decision).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quote_opens_with_its_text_and_not_with_the_notice_of_its_cut() {
+        let late = format!("{}why", " ".repeat(64));
+        for none in ["", " \n\t\n", "\u{200b}", late.as_str()] {
+            assert_eq!(opening(&quoted(none, 64)), None, "{none:?}");
+        }
+        assert_eq!(opening(&quoted("\n why", 64)), Some("> \n>  w"));
+        assert_eq!(opening(&quoted(&"é".repeat(64), 64)), Some("> é"));
     }
 }

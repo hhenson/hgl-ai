@@ -118,12 +118,15 @@ impl Row {
             .filter(|_| c.assessment.bar == Some(Bar::Architect))
             .map(Withheld::place);
         let sent = self.routing.sendback.as_ref();
+        let untold = sent.is_some_and(|order| order.intent.untold);
         let sent = sent.and_then(|order| order.intent.objection);
-        if let Some(at) = sent.filter(|_| sent == live) {
+        if let Some(at) = sent.filter(|_| sent == live && !untold) {
             found.entry(ARCHITECT).or_default().insert(at);
         }
         // Without findings the objection was signed away or has a newer one.
-        let last = found.values().flatten().copied().max().or(sent)?;
+        // One that stands and was not told keeps its send-back.
+        let over = sent.filter(|_| sent != live);
+        let last = found.values().flatten().copied().max().or(over)?;
         // One that was sent before the findings came disputes none of them.
         let claims = self.routing.repeated.iter().map(|(ready, _)| *ready);
         let ready = claims.filter(|ready| *ready > last).min()?;
@@ -230,7 +233,7 @@ pub(super) async fn objected(hub: &dyn Hub, o: &Withheld, tuning: &Tuning) -> Re
     let item = Item {
         seq: o.place(),
         head,
-        parts: vec![quoted(text.unwrap_or(o.text()), usize::MAX)],
+        parts: vec![quoted(text.unwrap_or(o.text()).trim_start(), usize::MAX)],
     };
     Ok(fit(String::new(), &[item], room))
 }

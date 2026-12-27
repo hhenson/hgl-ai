@@ -251,9 +251,12 @@ struct Intent {
     // What that rests on, where the forge alone states it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clash: Option<sendback::Clash>,
-    // The EVT place of the architect's objection that a send-back's note has.
+    // The EVT place of the architect's objection that a send-back is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     objection: Option<u64>,
+    // The note has none of its text, so no Ready can dispute it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    untold: bool,
     stamp: Option<Value>,
     answered: Option<u64>,
     // The author's words that go with a later round's request. A second Ready
@@ -339,6 +342,7 @@ impl Intent {
             conflict: None,
             clash: None,
             objection: None,
+            untold: false,
             stamp: None,
             answered: None,
             words: None,

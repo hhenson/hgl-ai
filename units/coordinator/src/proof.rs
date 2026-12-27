@@ -87,7 +87,8 @@ impl Withheld {
             repo,
             pr: about.pr,
             head: about.head.clone().filter(|h| commit(h))?,
-            text: line(m.body["text"].as_str().unwrap_or_default()),
+            // Blanks before the text would use up its bound.
+            text: line(m.body["text"].as_str().unwrap_or_default().trim_start()),
         };
         Some((task, said))
     }
