@@ -3,6 +3,34 @@
 These are fragments for review. No service loads them here. Keep the other
 repositories, stricter rules, overrides and revocations in the installed files.
 
+## Activation blocked
+
+Keep Core on v2 with `followed = true` and v3 intake closed. Do not install
+[rules.json](rules.json) or start handover until both checks below pass.
+
+**Reviewer effort (hgl-ai#2948).** The contracts landed. The coordinator
+still ignores `mix` effort for unbound reviewers. Every fresh Core review
+escalates before either Astra or Carbon binds. The bridge also omits worker
+effort, so the lander rejects the resulting receipts for missing
+`receipt_effort`. Keep the `high` and `xhigh` selectors on both paths.
+
+**Operator** — Require #2948 worker effort support to land in both
+[`units/coordinator`](../../units/coordinator) and [`units/bridge`](../../units/bridge).
+With those builds, rehearse a Claude-authored Core PR in isolation. Start
+with a fresh, unbound Astra worker, then repeat with Astra unavailable
+and a fresh Carbon worker. Trace the selected `mix` effort through
+`req.bridge.bind`, the stored binding, `evt.bridge.seat`, the worker's
+`--effort` and `receipt_effort` on `evt.roles.receipt.v2`. Record lander
+acceptance for each binding and head. A pre-bound seat or synthetic receipt
+cannot prove this. Verify both fixes are deployed before activation.
+
+**Core recipe (hgl_core#766).** Core's `compiler` paths miss two inputs of
+`core-run-output`. Add `scripts/check_run_output.py` and
+`tests/core_conformance/run_output.json` in Core. Check each change alone
+selects both steps and both `hgl.tar` and `sdk.tar` reach the Linux tester.
+Ready uses main's root recipe with the candidate's revisions for matching
+Git dependencies and the candidate's root test plan.
+
 ## Before handover
 
 1. **Operator** — Save the current policy, settings and rules revision. Keep
@@ -28,13 +56,6 @@ repositories, stricter rules, overrides and revocations in the installed files.
    g++-15 and `hgraph-deps`. Check that the compiler's `spec/hgl_core`
    gitlink agrees with the recipe's Core pin. Advance the language spec
    gitlink through a reviewed Core PR after the spec lands.
-
-**Check hgl_core#766 first.** Core's `compiler` paths miss two inputs of
-`core-run-output`. Add `scripts/check_run_output.py` and
-`tests/core_conformance/run_output.json` in Core. Check each change alone
-selects both steps and both `hgl.tar` and `sdk.tar` reach the Linux tester.
-Ready uses main's root recipe with the candidate's revisions for matching
-Git dependencies and the candidate's root test plan.
 
 ## Review and landing
 
@@ -67,7 +88,8 @@ separately. The [lander](../../units/lander/README.md) checks
    extended repository list. On each builder run
    `hgl-ai build recipe activate repository --repo hgl_core --host HOST`.
    Check doctor, worker access, `followed`, `ready` and `start-labels`.
-4. **Owner** — Set Core alone to `followed = false` in the reviewed policy
+4. **Owner** — Confirm [both activation checks](#activation-blocked) passed.
+   Set Core alone to `followed = false` in the reviewed policy
    and run `install landing FILE --policy`. The v3 lander now owns automated
    main pushes. Workers push only task branches.
 5. **Operator** — Verify doctor and release one issue with `ready`, `v3`,
