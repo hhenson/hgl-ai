@@ -277,7 +277,7 @@ fn in_force(records: Vec<Value>) -> Option<Value> {
     let (replaces, retried) = (named("replaces"), named("retry_of"));
     let over = |d: &Value| {
         replaced(d).is_some_and(|by| ids.contains(by))
-            || replaces.contains(d["reused"]["from"].as_str().unwrap_or(id_of(d)))
+            || replaces.contains(producer(d))
             || retried.contains(id_of(d))
     };
     let rank = |d: &Value| {
@@ -295,6 +295,11 @@ fn in_force(records: Vec<Value>) -> Option<Value> {
 
 fn id_of(d: &Value) -> &str {
     d["id"].as_str().unwrap_or_default()
+}
+
+/// The execution that did the work. Reuse points directly to the original.
+fn producer(d: &Value) -> &str {
+    d["reused"]["from"].as_str().unwrap_or(id_of(d))
 }
 
 /// Whether an event is of a release of a whole repository, as this unit asks for them.
@@ -464,7 +469,10 @@ async fn same_tests(hub: &dyn Hub, run: &Value, made: &Value, build: &Value) -> 
     let Some(source) = record(hub, BUILD, id).await? else {
         return Ok(false);
     };
-    if !tested(made, &source)
+    // Tester admission keys on the execution that supplied the artifacts.
+    // Independent builds can have identical inputs and still produce different files.
+    if producer(build) != producer(&source)
+        || !tested(made, &source)
         || !same_build(build, &source)
         || source["test_plan"] != build["test_plan"]
         || replaced(&source).is_some()

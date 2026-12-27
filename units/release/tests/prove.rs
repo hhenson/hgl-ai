@@ -448,7 +448,9 @@ async fn reuse_needs_an_independent_original_of_the_same_work() {
         "different tree",
         "different version",
         "different tests",
-        "equivalent",
+        "independent builds",
+        "source reuses linux",
+        "linux reuses source",
     ] {
         let case = Case::new().await;
         let run = case.prepare().await;
@@ -468,12 +470,20 @@ async fn reuse_needs_an_independent_original_of_the_same_work() {
                 let original = |b: &mut Value| {
                     b["asked"]["request"]["body"]["id"] = json!(id);
                     match source {
+                        "independent builds" | "linux reuses source" | "replaced maker" => {}
+                        _ => b["reused"] = reused(&linux, "build-a"),
+                    }
+                    match source {
                         "different tree" => b["tree"] = json!(head(91)),
                         "different version" => b["version"] = json!(head(92)),
                         _ => {}
                     }
                 };
                 case.fleet.built(&id, original).await;
+                if source == "linux reuses source" {
+                    let stated = |b: &mut Value| b["reused"] = reused(&id, "build-a");
+                    case.fleet.built(&linux, stated).await;
+                }
                 let tests = |t: &mut Value| match source {
                     "missing build" => {
                         t["build"] = json!("20270101-000000-00000b");
@@ -498,7 +508,7 @@ async fn reuse_needs_an_independent_original_of_the_same_work() {
         case.fleet.change_run(&own, update).await;
         let run = case.look().await;
         let expected = match source {
-            "equivalent" => "passed",
+            "source reuses linux" | "linux reuses source" => "passed",
             _ => "failed",
         };
         assert_eq!(row(&run, "linux-x86_64")["state"], expected, "{source}");
