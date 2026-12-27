@@ -1,0 +1,6 @@
+{
+  "why": "the event has another merge than the member",
+  "in": "evt.lander.landed.v1",
+  "at": "/body/merge/merge_commit",
+  "value": "9999999999999999999999999999999999999999"
+}

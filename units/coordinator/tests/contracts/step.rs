@@ -777,6 +777,8 @@ async fn late_refusal(cut: bool) {
     assert_eq!(dispatch().handle(&ctx, &again).await, Handled::Done);
     let mut told = sent(&p, "evt.coordinator.decision");
     told.retain(|m| m.body["reason"] == "bind refused: tree in use");
+    assert_eq!(told[0].body["rule"], "queue-assign");
+    assert_eq!(told[1].body["rule"], "queue-bind-refused");
     let told: Vec<_> = told.iter().map(|m| m.env.about.as_ref()).collect();
     let told: Vec<_> = told.iter().map(|a| a.unwrap().issue.unwrap()).collect();
     // The step's own task, then the first of those that wait.

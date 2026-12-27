@@ -197,12 +197,12 @@
         },
         "waiver": {
           "type": "object",
-          "description": "Added (hgl-ai#6024). Only on a member of a train that landed by `waive-gate` (override.lander.v4). Publish one event for each member in order, only after the whole push is confirmed, with the merge's own event ID. `request`, `by`, `reason` (on one line), `unmet` and this field are the same on each. `unmet` has one row: item 5, `gate`, `missing`, whose record names what was waived. Refuse any other row (reader check): nothing else was set aside. The reviews that did hold are in the document, since an override has no `review`. A retry finds these events and adds only those that are missing. It proves no build and no test: deploy keeps its own checks. Absent: a single override.",
+          "description": "Added (hgl-ai#6024). Only on a member of a train that landed by `waive-gate` (override.lander.v4). Publish one event for each member in order, only after the whole push is confirmed, with the merge's own event ID. `request`, `by`, `reason` (on one line), `unmet` and this field are the same on each. `reason` has each run of white space as one space and none at its ends. `unmet` has one row: item 5, `gate`, `missing`. Refuse any other row (reader check): nothing else was set aside. Its record is `waived: ` and the entries of `item.gate` in order, each `UNIT PLATFORM lacks build` or `UNIT PLATFORM lacks tests`, with `, ` between them. Where that is over 512 characters, it has as many whole entries from the first as fit with `, and N more` after them, N being the number left out. The document has them all. The reviews that did hold are in the document, since an override has no `review`. doc.lander.waiver.v1 lists the checks of this event against it. A retry finds these events and adds only those that are missing. It proves no build and no test: deploy keeps its own checks. Absent: a single override.",
           "properties": {
             "document": {
               "type": "string",
-              "pattern": "^doc\\.lander\\.waiver\\.[A-Za-z0-9_-]{1,300}\\.[A-Za-z0-9_-]{1,160}$",
-              "description": "The saved decision, doc.lander.waiver.<repo>.<request>. Its last part is `request`."
+              "pattern": "^doc\\.lander\\.waiver\\.([A-Za-z0-9-]|_5f|_2e){1,100}\\.[A-Za-z0-9_-]{1,160}\\.[1-9][0-9]{0,8}$",
+              "description": "The saved decision of one push, doc.lander.waiver.<repo>.<request>.<attempt>, with `<repo>` in key-token.v1: `hgl_std` is `hgl_5fstd`. In this event it is the push that landed."
             },
             "sha256": {
               "type": "string",

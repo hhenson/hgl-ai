@@ -45,7 +45,7 @@
           "type": "object",
           "properties": {
             "request": {
-              "description": "The `waive-gate` request's ID. The same on each attempt for it.",
+              "description": "The `waive-gate` request's ID. The same on each push for it.",
               "type": "string",
               "pattern": "^[A-Za-z0-9_-]{1,160}$"
             },
@@ -67,9 +67,8 @@
               "$ref": "doc.lander.waiver.v1.schema.json#/properties/item/properties/gate"
             },
             "decision": {
-              "description": "The digest of doc.lander.waiver.<repo>.<request>, saved before this push.",
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+              "description": "The document saved for this push, and its digest. Never that of an earlier push.",
+              "$ref": "evt.lander.landed.v1.schema.json#/properties/override/properties/waiver"
             }
           },
           "required": [

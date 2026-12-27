@@ -1,12 +1,18 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Level: the task's. doc.lander.waiver.<repo>.<request> (hgl-ai#6024): the train decision behind one `waive-gate` (override.lander.v4), with the reviews that it landed on. `<repo>` is in key-token.v1 and `<request>` is the request's ID as it stands. The lander creates it once, before the first push, and never changes or removes it. Its digest is the SHA-256 of the value as compact JSON in UTF-8, the keys of every object sorted by code point (as `cut.item` of override-record.v1).\n\nCross-record checks, before each push and before each event. Any difference refuses, and no record is mended from another:\n1. Request, this document and `land.waiver` of landing-attempt.v3 agree on the request ID, the actor and the reason. The actor is the request's `env.sender` as the hub authenticated it, and the landing settings name it. `item` here equals the request's.\n2. `base`, `tip` and `tree` of the attempt's `land`, and `pr`, `head` and `visit` of its members in order, equal `item`. `merge` of each member equals `members` here. `plan` and `gate` equal `item`, and `evidence.settings` equals `plan.settings`.\n3. `decision` of the attempt and `sha256` of each landed event equal this document's digest.\n4. On confirmed landing there is one evt.lander.landed.v1 for each member, in order, by the rules of `override.waiver` there.\n\nEach file in `doc.lander.waiver.v1.examples/cross/` breaks one of these. `in` names a contract whose `ok/waive-gate.json` (for the landed event `ok/waiver-first.json`) is changed: the value at the JSON pointer `at` becomes `value`. The changed record still passes its own schema. With the other records unchanged a reader must refuse the set.",
+  "description": "Level: the task's. doc.lander.waiver.<repo>.<request>.<attempt> (hgl-ai#6024): the train decision behind one push for a `waive-gate` (override.lander.v4), with the reviews that the push rests on. `<repo>` is in key-token.v1, `<request>` is the request's ID as it stands and `<attempt>` counts the pushes for it from 1. The lander creates it before that push, and never changes or removes it. The next number is made only once the push before it is known to have missed, and only with the same request and `item`. Its reviews are judged again and can differ, as after a change of the rules. So each push has the reviews that it was judged on, and the events name the one that landed. Its digest is the SHA-256 of the value as compact JSON in UTF-8, the keys of every object sorted by code point (as `cut.item` of override-record.v1).\n\nCross-record checks, before each push and before each event. Any difference refuses, and no record is mended from another:\n1. The request and this document agree on the request ID, the actor, the reason, the thread (equal, or absent in both) and `item`. The actor is the request's `env.sender` as the hub authenticated it, and the landing settings name it. `land.waiver` of landing-attempt.v3 has the same request ID, actor, reason, `plan` and `gate`.\n2. `base`, `tip` and `tree` of the attempt's `land`, and `pr`, `head` and `visit` of its members in order, equal `item`. `merge` of each member equals `members` here. `evidence.settings` equals `plan.settings`.\n3. `revision` of every review here equals `after` of the attempt's bound on `$KV.doc_rules.rules`.\n4. `land.waiver.decision` of the attempt, and `override.waiver` of each landed event, name this document. The name is the one that `item.repo`, `request` and `attempt` here give, and `sha256` is this document's digest.\n5. On confirmed landing there is one evt.lander.landed.v1 for each member, in order. Its `env.about` has `item.repo` and the member's `pr` and `head`. `merge_commit` is the member's `merge`, `previous_main` the merge before it (for the first member `item.base`), and `resulting_main` is `item.tip`. `override` has the request ID and the actor from here, and the reason and the one `unmet` row in the form that the event's contract gives.\n\nEach file in `doc.lander.waiver.v1.examples/cross/` breaks one of these. `in` names a contract whose `ok/waive-gate.json` (for the landed event `ok/waiver-first.json`) is changed: the value at the JSON pointer `at` becomes `value`. The changed record still passes its own schema. With the other records unchanged a reader must refuse the set.",
   "type": "object",
   "properties": {
     "request": {
       "description": "The override request's ID, as in the key.",
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "attempt": {
+      "description": "Which push for the request this is, as in the key.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 999999999
     },
     "by": {
       "description": "The authenticated sender of the request.",
@@ -293,6 +299,7 @@
   },
   "required": [
     "request",
+    "attempt",
     "by",
     "reason",
     "item",

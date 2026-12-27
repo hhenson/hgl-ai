@@ -3,6 +3,7 @@
   "by": "operator",
   "reason": "the linux builder is away; build 20261227-050000-ab12cd ran by hand on this tree, and its record cannot be read",
   "thread": "q-1a2b3c4d",
+  "attempt": 1,
   "item": {
     "repo": "demo",
     "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

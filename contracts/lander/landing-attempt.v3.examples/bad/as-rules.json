@@ -170,7 +170,10 @@
           "build": "20261222-120000-ab0001"
         }
       ],
-      "decision": "491d3809849c32f83163bd90a1490f699c086e794bed77df9b677d3b16cebc91"
+      "decision": {
+        "document": "doc.lander.waiver.demo.ov-20261227-001.1",
+        "sha256": "177f4798a7a8f8065eacf8954cbde9a5d987e3cd46ba4b6b3998134b0bdca619"
+      }
     }
   }
 }

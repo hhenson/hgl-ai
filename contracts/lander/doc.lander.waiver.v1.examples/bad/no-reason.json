@@ -2,6 +2,7 @@
   "request": "ov-20261227-001",
   "by": "operator",
   "thread": "q-1a2b3c4d",
+  "attempt": 1,
   "item": {
     "repo": "demo",
     "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

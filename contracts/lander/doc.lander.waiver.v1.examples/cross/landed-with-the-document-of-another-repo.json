@@ -1,0 +1,6 @@
+{
+  "why": "the event names a document of another repository",
+  "in": "evt.lander.landed.v1",
+  "at": "/body/override/waiver/document",
+  "value": "doc.lander.waiver.other.ov-20261227-001.1"
+}
