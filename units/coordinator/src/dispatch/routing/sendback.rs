@@ -584,7 +584,7 @@ impl Handling<'_> {
         self.reading.restore(hub, &task, &mut snapshot).await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
-        snapshot.waiting_accounts = waiting;
+        snapshot.waiting_offers = waiting;
         let pool = Pool {
             rules,
             snapshot: &snapshot,

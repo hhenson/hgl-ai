@@ -468,6 +468,8 @@ struct Plan {
     pick: Result<(Intent, bool), Refusal>,
     /// What usage holds back, if no reviewer can be picked.
     spent: BTreeSet<Offered>,
+    /// Refused stage offers waiting on an allowance, keyed by worker role.
+    waiting: BTreeMap<String, BTreeSet<Offered>>,
 }
 
 impl Row {
@@ -748,7 +750,7 @@ impl Handling<'_> {
         self.reading.restore(hub, &task, &mut snapshot).await?;
         let usage = self.reading.usage(hub).await?;
         let (signed_out, waiting) = allowance::state(hub).await?;
-        snapshot.waiting_accounts = waiting;
+        snapshot.waiting_offers = waiting;
         let now = hub.clock().now();
         let doc = PolicyDoc::read(hub).await.map_err(anyhow::Error::msg)?;
         ensure!(doc.revision() == revision.0, "rules changed during review");
@@ -784,6 +786,7 @@ impl Handling<'_> {
         let held = Held::No;
         let judgement = judge_held(Ok(&doc), &facts, &[], &tuning, &held);
         let row = &j.row;
+        let mut stage_waits = BTreeMap::new();
         let pick = alternatives_for(
             &doc,
             &facts,
@@ -795,18 +798,23 @@ impl Handling<'_> {
                 let w = task.worker(&stage.role(index));
                 let seat = w.seat();
                 let key = seat.key()?;
-                let b = pool.pick_reviewer(&w, landed.class.complexity, |b| {
-                    let model = b.model.as_deref().ok_or("no reviewer model")?;
-                    let family = pool.rules.family(model)?;
-                    b.account.as_ref().ok_or("no reviewer account")?;
-                    // Also where the stage would take the writer's family.
-                    if landed.writers.contains(family) {
-                        return Err(format!("{family} wrote the change"));
-                    }
-                    let prospective =
-                        row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
-                    refuses(&prospective).map_or(Ok(()), Err)
-                })?;
+                let b = pool.pick_reviewer_waiting(
+                    &w,
+                    landed.class.complexity,
+                    &mut stage_waits,
+                    |b| {
+                        let model = b.model.as_deref().ok_or("no reviewer model")?;
+                        let family = pool.rules.family(model)?;
+                        b.account.as_ref().ok_or("no reviewer account")?;
+                        // Also where the stage would take the writer's family.
+                        if landed.writers.contains(family) {
+                            return Err(format!("{family} wrote the change"));
+                        }
+                        let prospective =
+                            row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
+                        refuses(&prospective).map_or(Ok(()), Err)
+                    },
+                )?;
                 let reason = format!(
                     "landed without a review: path {} stage {}",
                     path.id, stage.id
@@ -819,9 +827,9 @@ impl Handling<'_> {
                 Ok(ask)
             },
         );
-        let spent = match &pick {
-            Ok(_) => BTreeSet::new(),
-            Err(_) => rules.spent(&usage, &signed_out, now),
+        let (spent, waiting) = match &pick {
+            Ok(_) => (BTreeSet::new(), BTreeMap::new()),
+            Err(_) => (rules.spent(&usage, &signed_out, now), stage_waits),
         };
         let pick = pick.map(|ask| {
             let bind = ask.reviewer.as_ref().is_some_and(|(w, b)| {
@@ -835,6 +843,7 @@ impl Handling<'_> {
             change,
             pick,
             spent,
+            waiting,
         })
     }
 
@@ -1052,7 +1061,12 @@ impl Handling<'_> {
                 Err(why) => {
                     let bytes = self.tuning.get().escalation_bytes;
                     let want = Intent::refused(&plan.change, &plan.rules, why, bytes);
-                    let new = j.row.routing.await_usage(at, plan.spent);
+                    let waiting = if matches!(want.waits, Some(For::Room | For::Allowance)) {
+                        plan.waiting
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let new = j.row.routing.await_usage(at, plan.spent, waiting);
                     let old = j.row.routing.review.as_ref();
                     let old = old.filter(|o| o.matches(&want, Some(plan.revision)));
                     let done = match old.map(|o| o.sent) {

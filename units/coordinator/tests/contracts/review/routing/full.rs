@@ -497,3 +497,121 @@ async fn a_waiting_review_lets_disjoint_tasks_start_and_wins_first_claim_on_rese
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }
+
+/// #6139: dispatch records only a waiting task's own refused stage offers in
+/// `doc.coordinator.allowances`, and preserves that claim across the
+/// reset-to-bind interval without leaking unrelated exhausted models.
+#[tokio::test]
+async fn dispatch_preserves_only_refused_review_offers_through_reset() {
+    let (mut p, unit, ctx, m) = asking(false, |_| ()).await;
+    add_account(&p, &ctx, "codex-b", "codex-c").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+        r["dispatch_hold"]["holds"] = json!([]);
+        r["accounts"]["claude-a"]
+            .as_object_mut()
+            .unwrap()
+            .remove("models");
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+        r["accounts"]["codex-c"]["workers"] = json!(1);
+        r["mix"] = json!([
+            {"role":"review","class":"complex","models":[{"model":NEON,"accounts":["codex-b"]}]},
+            {"role":"review","class":"simple","models":[{"model":CARBON,"accounts":["codex-c"]}]},
+            {"role":"impl","class":"complex","models":[{"model":"model-a","accounts":["claude-a"]}]},
+            {"role":"impl","class":"standard","models":[{"model":"model-a","accounts":["claude-b"]}]},
+            {"role":"review","class":"standard","models":[
+                {"model":NEON,"accounts":["codex-b"]},
+                {"model":NEON,"accounts":["codex-c"]}
+            ]}
+        ]);
+    })
+    .await;
+    let now = ctx.hub.clock().now();
+    let hour = chrono::Duration::hours(1);
+    for (login, scope, hours) in [("codex-b", NEON, 1), ("codex-c", CARBON, 2)] {
+        let (key, _) = reading(&ctx, login).await;
+        revise(&p, "usage", &key, |r| {
+            r["exhaustion"] = json!([{"scope":scope,"window":"week",
+                "observed_at":hgl_ai_kit::clock::utc_stamp(now),
+                "resets_at":hgl_ai_kit::clock::utc_stamp(now + hour * hours)}]);
+        })
+        .await;
+    }
+    let answering = p.answer_requests(&unit).await;
+
+    // demo#12 parks waiting for (codex-b, NEON). Dispatch writes both spent
+    // offers for wakes, but records only demo#12's own refused review offer in
+    // `waiting`.
+    waits(&p, &ctx, &m, "allowance").await;
+    let doc = ctx.hub.doc_get("doc.coordinator.allowances").await.unwrap();
+    let doc = doc.unwrap();
+    let waits_list = doc.value["waits"].as_array().unwrap();
+    let wait = waits_list.iter().find(|w| w["issue"] == 12).unwrap();
+    assert_eq!(
+        wait["waiting"],
+        json!({"review": [{"account": "codex-b", "model": NEON}]}),
+        "{wait}"
+    );
+    assert_eq!(wait["spent"].as_array().unwrap().len(), 2, "{wait}");
+
+    // demo#77 starts on claude-b (review fits on codex-c while codex-b is spent).
+    let mut second = queued(&p, 30, 77).await;
+    second.body["names"] = json!(["complexity:standard", "ready", "risk:sensitive", "tooling"]);
+    give(&ctx, &second).await;
+    assert_eq!(crate::room::assigned(&p), [77]);
+    let impl_bind = all(&p, "req.bridge.bind")
+        .into_iter()
+        .rfind(|b| b.body["worker"]["issue"] == 77)
+        .unwrap();
+    bridge_wrote(&p, &impl_bind).await;
+
+    let mut wrote = writer(0);
+    wrote.body["family"] = json!("gpt");
+    wrote.body["id"] = json!("20261220T090000Z-w77");
+    for key in ["seat", "task"] {
+        wrote.body[key]["issue"] = json!(77);
+    }
+    wrote.env.about = None;
+    let mut unlabelled = pr(0, "unlabelled", HEAD, None);
+    let mut opened = pr(0, "opened-with-files", HEAD, Some(77));
+    let mut main = pr(0, "read", HEAD, Some(77));
+    for ev in [&mut unlabelled, &mut opened, &mut main] {
+        ev.env.about.as_mut().unwrap().pr = Some(41);
+    }
+    for (n, ev) in [&mut wrote, &mut unlabelled, &mut opened, &mut main]
+        .into_iter()
+        .enumerate()
+    {
+        ev.env.id = format!("77-{n}");
+        inject(&p, ev);
+        give(&ctx, ev).await;
+    }
+
+    // Virtual time passes codex-b's reset before demo#12's wake is delivered.
+    // demo#77 prefers codex-b over codex-c, yet keeps codex-b free for demo#12
+    // from the dispatch-produced allowances document and binds on codex-c.
+    p.clock.advance(hour);
+    let mut ready_77 = ready(0, HEAD, Some(41));
+    ready_77.env.about.as_mut().unwrap().issue = Some(77);
+    ready_77.body = json!({"text": "Ready"});
+    ready_77.env.id = "77-ready".into();
+    inject(&p, &mut ready_77);
+    give(&ctx, &ready_77).await;
+    let rev_77 = all(&p, "req.bridge.bind")
+        .into_iter()
+        .rfind(|b| b.body["worker"]["issue"] == 77 && b.body["worker"]["role"] == "review")
+        .unwrap();
+    assert_eq!(rev_77.body["account"], "codex-c");
+    bridge_wrote(&p, &rev_77).await;
+
+    // Delivering demo#12's reset wake now binds its review to codex-b.
+    let wake = resets(&p, &ctx).await.remove(0);
+    give(&ctx, &wake).await;
+    let rev_12 = all(&p, "req.bridge.bind")
+        .into_iter()
+        .rfind(|b| b.body["worker"]["issue"] == 12 && b.body["worker"]["role"] == "review")
+        .unwrap();
+    assert_eq!(rev_12.body["account"], "codex-b");
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}

@@ -1765,18 +1765,32 @@ fn an_older_task_keeps_first_claim_on_the_accounts_it_waits_for() {
     assert_eq!(ok.binding.host, "e");
 }
 
+fn spend(f: &mut Fixture, idx: usize, scope: &str) {
+    let raw = json!([{"scope":scope,"resets_at":"20261215T000000Z"}]);
+    f.usage[idx].exhaustion = serde_json::from_value(raw).unwrap();
+}
+
+fn wait_offer(f: &mut Fixture, issue: u64, role: &str, account: &str, model: &str) {
+    f.snapshot
+        .waiting_offers
+        .entry(task(issue))
+        .or_default()
+        .entry(role.into())
+        .or_default()
+        .insert(Offered {
+            account: account.into(),
+            model: model.into(),
+        });
+}
+
 #[test]
 fn a_subsequent_review_pick_preserves_an_older_tasks_waiting_claim_through_reset() {
     for reset_before_bind in [false, true] {
         let mut f = five_accounts(2);
         f.bound(1, "impl", "a", "balanced");
         f.bound(1, "review", "c", "frontier");
-        f.usage[1].exhaustion =
-            serde_json::from_value(json!([{"scope":"final","resets_at":"20261215T000000Z"}]))
-                .unwrap();
-        f.snapshot
-            .waiting_accounts
-            .insert(task(1), BTreeSet::from(["b".into()]));
+        spend(&mut f, 1, "final");
+        wait_offer(&mut f, 1, "review-final", "b", "final");
         // Task 2 prefers b (usable for frontier) over e for its review.
         add_complex_pair(&mut f, "d", "b");
         f.rules
@@ -1823,6 +1837,97 @@ fn a_subsequent_review_pick_preserves_an_older_tasks_waiting_claim_through_reset
 }
 
 #[test]
+fn a_subsequent_review_pick_preserves_a_joint_placement_through_reset() {
+    let mut f = five_accounts(1);
+    // Task 1 has both stages unbound: fixed review on b and flexible final on
+    // b or d (one slot each), with only d spent for final.
+    f.rules.mix[1].models[0].accounts = vec!["b".into()];
+    f.rules.mix[2].models[0].accounts = vec!["b".into(), "d".into()];
+    f.bound(1, "impl", "a", "balanced");
+    spend(&mut f, 3, "final");
+    wait_offer(&mut f, 1, "review-final", "d", "final");
+
+    // Task 2 starts on c and its review prefers d (on frontier) over free e.
+    add_complex_pair(&mut f, "c", "d");
+    f.rules
+        .mix
+        .last_mut()
+        .unwrap()
+        .models
+        .push(serde_json::from_value(offer("frontier", &["e"])).unwrap());
+    let start = f
+        .pool()
+        .recommend(
+            &task(2).worker("impl"),
+            Complexity::Complex,
+            Request::Bind,
+            None,
+        )
+        .unwrap();
+    assert_eq!(start.binding.host, "c");
+    f.bound(2, "impl", "c", "balanced");
+    f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+
+    // d resets while both of task 1's review stages are still unbound. Task 2
+    // must keep task 1's joint (b, d) placement intact and pick e.
+    f.usage[3].exhaustion.clear();
+    let review = f
+        .pool()
+        .recommend(
+            &task(2).worker("review"),
+            Complexity::Complex,
+            Request::Bind,
+            None,
+        )
+        .unwrap();
+    assert_eq!(review.binding.host, "e");
+    f.bound(2, "review", "e", "frontier");
+    f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+
+    let first = f.select(1, "review").unwrap();
+    assert_eq!(first.host, "b");
+    f.bound(1, "review", "b", "frontier");
+    let final_review = f.select(1, "review-final").unwrap();
+    assert_eq!(final_review.host, "d");
+}
+
+#[test]
+fn an_unrelated_exhausted_model_does_not_divert_another_tasks_review() {
+    let mut f = five_accounts(1);
+    f.limit("e", 1);
+    // Task 1 waits on b for review-final; its review is usable on e, while an
+    // unrelated model on e is exhausted.
+    f.rules.mix[1].models[0].accounts = vec!["e".into()];
+    f.bound(1, "impl", "a", "balanced");
+    spend(&mut f, 1, "final");
+    spend(&mut f, 4, "final");
+    wait_offer(&mut f, 1, "review-final", "b", "final");
+
+    // Task 2 prefers e (usable for frontier) over c. Because task 1 never
+    // waited for e, task 2 takes its preferred e.
+    add_complex_pair(&mut f, "d", "e");
+    f.rules
+        .mix
+        .last_mut()
+        .unwrap()
+        .models
+        .push(serde_json::from_value(offer("frontier", &["c"])).unwrap());
+    f.bound(2, "impl", "d", "balanced");
+    f.snapshot.tasks.get_mut(&task(2)).unwrap().class = Some(Complexity::Complex);
+
+    let review = f
+        .pool()
+        .recommend(
+            &task(2).worker("review"),
+            Complexity::Complex,
+            Request::Bind,
+            None,
+        )
+        .unwrap();
+    assert_eq!(review.binding.host, "e");
+}
+
+#[test]
 fn a_jointly_displaced_stage_keeps_its_claim_on_its_waiting_alternative() {
     // Cover both orders: flexible stage after fixed stage, and flexible stage
     // sorting before the fixed stage (`review-final` before `review`).
@@ -1838,9 +1943,7 @@ fn a_jointly_displaced_stage_keeps_its_claim_on_its_waiting_alternative() {
             f.rules.mix[1].models[0].accounts = vec!["b".into(), "d".into()];
         }
         f.bound(1, "impl", "a", "balanced");
-        f.usage[3].exhaustion =
-            serde_json::from_value(json!([{"scope":scope,"resets_at":"20261215T000000Z"}]))
-                .unwrap();
+        spend(&mut f, 3, scope);
         add_complex_pair(&mut f, "d", "e");
         let why = f
             .pool()

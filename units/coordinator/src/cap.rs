@@ -96,9 +96,9 @@ pub struct Snapshot {
     pub task_prs: BTreeMap<Task, u64>,
     /// What usage held back at the last pick, if that alone could be short.
     pub(crate) spent: BTreeSet<crate::allowance::Offered>,
-    /// Accounts each task is on record as waiting for an allowance on, kept
-    /// until its review or start binds (allowance.rs).
-    pub waiting_accounts: BTreeMap<Task, BTreeSet<String>>,
+    /// Refused stage offers each task is on record as waiting for an allowance
+    /// on, keyed by worker role and kept until its review binds (allowance.rs).
+    pub waiting_offers: BTreeMap<Task, BTreeMap<String, BTreeSet<crate::allowance::Offered>>>,
     /// The tasks with a worker that an open question to the owner holds,
     /// whoever asked it (question.rs).
     pub(crate) asked: BTreeSet<Task>,
@@ -373,13 +373,21 @@ impl Snapshot {
         self.tasks.get(task).is_some_and(|w| w.ended)
     }
 
-    pub(crate) fn waits_for_any(&self, task: &Task, options: &[Binding]) -> bool {
-        let Some(accounts) = self.waiting_accounts.get(task) else {
+    pub(crate) fn waits_for_any(&self, stage: &Worker, options: &[Binding]) -> bool {
+        let Some(offers) = self
+            .waiting_offers
+            .get(&stage.task)
+            .and_then(|roles| roles.get(&stage.role))
+        else {
             return false;
         };
-        options
-            .iter()
-            .any(|b| b.account.as_deref().is_some_and(|a| accounts.contains(a)))
+        options.iter().any(|b| {
+            let (Some(account), Some(model)) = (&b.account, &b.model) else {
+                return false;
+            };
+            let matches = |o: &crate::Offered| o.account == *account && o.model == *model;
+            offers.iter().any(matches)
+        })
     }
 }
 
