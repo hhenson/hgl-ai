@@ -349,32 +349,97 @@ mod tests {
                     .all(|c| c.level == hgl_ai_kit::Level::Ok)
             );
         }
-        // Even a complete reader set with outstanding pulls cannot prove
-        // that a stopped local service or an unverified remote one is live.
+        // Outstanding pulls can remain after a worker goes away. The remote
+        // build-only host has no bridge credential in this layout.
         let mut pulls = Vec::new();
         for host in &hosts {
             let name = format!("req_builder~{host}");
             pulls.push(waiting_pull(js, &req, &name, format!("_req.builder.{host}.health")).await?);
         }
+        let clock = hgl_ai_kit::ScriptedClock::at_epoch();
+        let operator = hub.connect("operator", Arc::new(clock.clone())).await?;
+        let builder = hub.connect("builder.two", Arc::new(clock.clone())).await?;
+        let key = "doc.builder.alive.two";
+        let at = hgl_ai_kit::clock::utc_stamp(hgl_ai_kit::Clock::now(&clock));
+        let heartbeat = serde_json::json!({
+            "unit": "builder", "host": "two", "version": "test", "id": "worker",
+            "started_at": at, "at": at, "every_s": 10
+        });
+        let revision = builder.doc_create(key, heartbeat.clone()).await?;
+        clock.set(
+            operator
+                .doc_get(key)
+                .await?
+                .context("missing heartbeat")?
+                .created
+                + std::time::Duration::from_secs(31),
+        );
+        let mut config = config;
+        config.intermittent_hosts.push("two".into());
         let checks =
             crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| {
                 Local::Stopped
             })
             .await?;
-        for (name, reason) in [
-            ("req_builder~one", "worker inactive"),
-            ("req_builder~two", "remote worker liveness unverified"),
+        use hgl_ai_kit::Level;
+        for (name, reason, level) in [
+            ("req_builder~one", "worker inactive", Level::Fail),
+            ("req_builder~two", "remote worker away", Level::Warn),
         ] {
             assert!(
-                checks.iter().any(|c| c.name == name
-                    && c.level == hgl_ai_kit::Level::Fail
-                    && c.detail.contains(reason)),
+                checks
+                    .iter()
+                    .any(|c| c.name == name && c.level == level && c.detail.contains(reason)),
                 "{checks:?}"
             );
         }
         assert_eq!(
             js.get_stream(REQUESTS).await?.cached_info().state.messages,
             0
+        );
+        builder.doc_update(key, heartbeat, revision).await?;
+        clock.set(
+            operator
+                .doc_get(key)
+                .await?
+                .context("missing heartbeat")?
+                .created,
+        );
+        let doctor =
+            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| {
+                Local::Stopped
+            });
+        tokio::pin!(doctor);
+        let delivery = tokio::select! {
+            out = &mut doctor => anyhow::bail!("skipped the returning worker: {:?}", out?),
+            d = pulls[1].try_next() => d?.context("missing health request")?,
+        };
+        let request = hgl_ai_kit::Message::decode(
+            &delivery.payload,
+            hgl_ai_kit::Place::new(REQUESTS, delivery.info().unwrap().stream_sequence),
+        )
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(request.env.kind, "req.builder.health");
+        let value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/common/health.v1.examples/ok/a-failed-check.json"
+        ))?;
+        builder
+            .answer(
+                &request,
+                serde_json::json!({"id": request.env.id, "state": "done", "value": value}),
+            )
+            .await?;
+        delivery.double_ack().await.unwrap();
+        let checks = doctor.await?;
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "two builder" && c.level == Level::Ok)
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.name == "two builder forge" && c.level == Level::Fail)
         );
         drop(pulls);
         assert_eq!(kv.get("keep").await?, Some("work".into()));

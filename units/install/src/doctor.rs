@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Answer, Check, Draft, Hub, UtcClock,
+    Alive, Answer, Check, Draft, Hub, UtcClock,
     hub::nats::NatsHub,
     testing::{layout::Layout, schema::Schemas},
 };
@@ -414,6 +414,59 @@ async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Che
     Ok(checks)
 }
 
+/// Gate a remote health ask on the worker's own heartbeat. The hub timestamps
+/// the write, so the worker's clock does not affect the result.
+async fn remote_worker(
+    client: &dyn Hub,
+    unit: &str,
+    host: &str,
+    reader: &str,
+    intermittent: bool,
+) -> Result<Option<Check>> {
+    let key = Alive::name(unit, host).map_err(anyhow::Error::msg)?;
+    let beat = client.doc_get(&key).await?;
+    let lifetime = beat.as_ref().and_then(|doc| {
+        if !crate::reader::accepts("alive.v1", &doc.value)
+            || doc.value["unit"] != unit
+            || doc.value["host"] != host
+        {
+            return None;
+        }
+        let beats = match doc.value.get("silent_after") {
+            Some(value) => value.as_u64()?,
+            None => 3,
+        };
+        let seconds = doc.value["every_s"].as_u64()?.checked_mul(beats)?;
+        (seconds > 0).then(|| Duration::from_secs(seconds))
+    });
+    let Some((beat, lifetime)) = beat.zip(lifetime) else {
+        return Ok(Some(Check::fail(
+            reader,
+            "missing or invalid remote worker heartbeat, health skipped",
+            "check the worker service on its host",
+        )));
+    };
+    let age = (client.clock().now() - beat.created).to_std();
+    Ok(match age {
+        Ok(age) if age <= lifetime => None,
+        Ok(_) if intermittent => Some(Check::warn(
+            reader,
+            "remote worker away: heartbeat expired, health skipped",
+            "check again when the host is back",
+        )),
+        Ok(_) => Some(Check::fail(
+            reader,
+            "remote worker heartbeat expired, health skipped",
+            "check the worker service on its host",
+        )),
+        Err(_) => Some(Check::fail(
+            reader,
+            "remote worker heartbeat is dated in the future, health skipped",
+            "check the hub clock",
+        )),
+    })
+}
+
 pub(crate) async fn service_checks(
     req: &async_nats::jetstream::stream::Stream,
     client: &dyn Hub,
@@ -493,16 +546,20 @@ pub(crate) async fn service_checks(
                     reader.push('~');
                     reader.push_str(target);
                 }
-                // Local systemd cannot attest to the process on another host.
                 if u.per_host && target != &s.host {
-                    checks.push(Check::fail(
-                        reader,
-                        "remote worker liveness unverified, health skipped",
-                        "verify the service on its host",
-                    ));
-                    continue;
-                }
-                if local(&u.unit) != Local::Running {
+                    if let Some(check) = remote_worker(
+                        client,
+                        &u.unit,
+                        target,
+                        &reader,
+                        s.intermittent_hosts.contains(target),
+                    )
+                    .await?
+                    {
+                        checks.push(check);
+                        continue;
+                    }
+                } else if local(&u.unit) != Local::Running {
                     checks.push(Check::fail(
                         reader,
                         "worker inactive or manager unavailable, health skipped",
@@ -702,7 +759,11 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {
                 unreachable = crate::offline(&e);
-                checks.push(unavailable("hub"));
+                checks.push(Check::fail(
+                    "hub",
+                    "hub unavailable or unreadable during service checks",
+                    "verify hub access and run doctor again",
+                ));
             }
         }
     } else {
@@ -905,6 +966,56 @@ mod tests {
         assert_eq!(why.to_string(), "no health report within 7 s");
         assert!(why.is::<Silent>());
     }
+    #[tokio::test]
+    async fn build_only_worker_expires_and_returns_by_its_own_heartbeat() -> Result<()> {
+        use hgl_ai_kit::{Clock, Level, clock::utc_stamp, hub::memory::MemoryHub};
+
+        let (hub, clock) = MemoryHub::scripted();
+        let host = "build-only";
+        hub.unit("operator", "operator", false);
+        let operator = hub.connect("operator");
+
+        for unit in requests::WORKERS {
+            hub.unit(unit, unit, true);
+            let worker = hub.connect(&format!("{unit}.{host}"));
+            let key = Alive::name(unit, host).map_err(anyhow::Error::msg)?;
+            let reader = format!("req_{unit}~{host}");
+            let check = |intermittent| remote_worker(&operator, unit, host, &reader, intermittent);
+            assert_eq!(check(true).await?.unwrap().level, Level::Fail);
+
+            let at = utc_stamp(clock.now());
+            let mut heartbeat = serde_json::json!({
+                "unit": unit, "host": host, "version": "test", "id": "worker",
+                "started_at": at, "at": at, "every_s": 10, "silent_after": 2
+            });
+            let revision = worker.doc_create(&key, heartbeat.clone()).await?;
+            let written = clock.now();
+            clock.set(written + Duration::from_secs(20));
+            assert!(check(true).await?.is_none());
+            clock.set(written + Duration::from_secs(21));
+            let away = check(true).await?.unwrap();
+            assert_eq!(away.level, Level::Warn);
+            assert!(away.detail.contains("away"));
+            assert_eq!(check(false).await?.unwrap().level, Level::Fail);
+
+            heartbeat["at"] = utc_stamp(clock.now()).into();
+            let revision = worker.doc_update(&key, heartbeat.clone(), revision).await?;
+            assert!(check(true).await?.is_none());
+            heartbeat["host"] = "other".into();
+            worker.doc_update(&key, heartbeat, revision).await?;
+            assert_eq!(check(true).await?.unwrap().level, Level::Fail);
+        }
+        hub.reads("operator", &[]);
+        let unreadable = remote_worker(&operator, "builder", host, "req_builder~build-only", true)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            unreadable.downcast_ref::<hgl_ai_kit::HubError>(),
+            Some(hgl_ai_kit::HubError::Denied { .. })
+        ));
+        Ok(())
+    }
+
     #[test]
     fn doctor_shows_the_limits_in_force_and_what_one_ended() {
         let own = Limits {
