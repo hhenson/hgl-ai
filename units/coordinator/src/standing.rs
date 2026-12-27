@@ -282,10 +282,7 @@ impl Pool<'_> {
             // One model is enough, so the one that works again first counts.
             let first = closed.iter().min_by_key(|a| a.rank(self.now));
             let first = first.filter(|_| !open);
-            let guards = models
-                .keys()
-                .flat_map(|m| policy.guards(login, &account.runtime, m));
-            let read = reading(login, account, guards, self.usage);
+            let read = reading(login, account, policy, self.usage);
             let state = AccountState {
                 host: account.host.clone(),
                 runtime: account.runtime.clone(),

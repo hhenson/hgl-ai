@@ -1349,7 +1349,64 @@ fn only_a_current_reading_of_the_guarded_runtime_and_account_counts() {
     assert!(f.select(1, "impl").is_err());
     f.usage[0].login = Some("a".into());
     f.usage[0].host = "a".into();
+    let mut matching = record("b", "b", 50., NOW, NOW);
+    matching.place = 2;
+    f.usage.push(matching);
     assert!(f.select(1, "impl").is_err());
+    let state = json!(f.pool().accounts());
+    assert_eq!(state["a"]["cause"], "unread");
+    assert!(state["a"].get("usage").is_none());
+}
+
+#[test]
+fn all_guards_of_a_login_must_agree_before_sharing_a_reading() {
+    let mut f = cause::alone(&["a"]);
+    f.rules.mix[0]
+        .models
+        .push(serde_json::from_value(offer("frontier", &["a"])).unwrap());
+    f.usage = vec![record("b", "b", 50., NOW, NOW)];
+    let guard = |model, age| {
+        json!({
+            "runtime":"codex","profile":"a","model":model,"max_age_s":age,
+            "limits":[{"scope":"all","window":"week"}]
+        })
+    };
+    let mut first = guard("balanced", 1800);
+    first["account"] = json!("0123456789ab");
+    let mut other = guard("frontier", 60);
+    other["account"] = json!("bbbbbbbbbbbb");
+    for second in [&other, &guard("balanced", 60)] {
+        f.rules.usage_dispatch = serde_json::from_value(json!({
+            "guards":{"first":first,"second":second}
+        }))
+        .unwrap();
+        for elapsed in [0, 61] {
+            let mut pool = f.pool();
+            pool.now += chrono::Duration::seconds(elapsed);
+            assert!(
+                pool.recommend(&task(1).worker("impl"), CLASS, Request::Bind, None)
+                    .is_err()
+            );
+            let state = json!(pool.accounts());
+            assert_eq!(state["a"]["cause"], "unread");
+            assert!(state["a"].get("usage").is_none());
+        }
+    }
+    // Identity is shared, but each model keeps its own age limit.
+    other["account"] = first["account"].clone();
+    f.rules.usage_dispatch = serde_json::from_value(json!({
+        "guards":{"first":first,"second":other}
+    }))
+    .unwrap();
+    let mut pool = f.pool();
+    pool.now += chrono::Duration::seconds(61);
+    let state = json!(pool.accounts());
+    assert_eq!(state["a"]["usage"], "codex.0123456789ab");
+    assert_eq!(state["a"]["models"]["balanced"]["open"], true);
+    assert_eq!(
+        state["a"]["models"]["frontier"]["detail"],
+        "usage reading is stale"
+    );
 }
 
 #[test]

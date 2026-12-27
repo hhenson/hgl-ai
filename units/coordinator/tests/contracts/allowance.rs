@@ -461,6 +461,45 @@ async fn a_quota_end_spends_only_the_login_on_the_host_of_the_turn() {
 }
 
 #[tokio::test]
+async fn a_shared_reading_must_follow_the_target_logins_quota_end() {
+    let (p, unit, ctx, m) = quota_end("host-a").await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["usage_dispatch"] = json!({"guards":{"b":{
+            "runtime":"claude","profile":"claude-b","model":"claude-opus-5-5",
+            "account":"000000000001","max_age_s":1800,
+            "limits":[{"scope":"all","window":"week"}]
+        }}});
+    })
+    .await;
+    let key = "doc.usage.account.claude.000000000001";
+    let ended = ctx.hub.clock().now();
+    let second = chrono::Duration::seconds(1);
+    for at in [ended - second, ended, ended + second] {
+        p.clock.set(at.max(ended));
+        revise(&p, "usage", key, |r| {
+            r["host"] = json!("host-z");
+            r["login"] = json!("other");
+            r["observed_at"] = json!(utc_stamp(at));
+            r["collected_at"] = json!(utc_stamp(at));
+        })
+        .await;
+        if at < ended {
+            assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+            assert_eq!(binds(&p), 0);
+            assert_eq!(waiting(&ctx).await.len(), 1);
+        } else {
+            hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+            assert_eq!(resets(&p).len(), usize::from(at > ended));
+        }
+    }
+    let wake = resets(&p).remove(0);
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_reading_one_second_ahead_wakes_the_task_without_another_write() {
     let (p, unit, ctx, m) = quota_end("host-a").await;
     let answering = p.answer_requests(&unit).await;

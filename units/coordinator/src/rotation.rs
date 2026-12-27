@@ -17,6 +17,8 @@ pub struct UsageRecord {
     pub collected_at: String,
     pub replaced_by: Option<String>,
     pub limit_reached: Option<String>,
+    #[serde(skip)]
+    pub(crate) cutoffs: Option<std::sync::Arc<crate::allowance::Cutoffs>>,
     pub buckets: Vec<Bucket>,
     #[serde(default)]
     pub exhaustion: Vec<Exhaustion>,
@@ -80,16 +82,24 @@ fn used(buckets: impl Iterator<Item = f64>) -> Result<f64, Refusal> {
 
 /// Prefer the login's own reading. Another host can have written the
 /// vendor account's only document, but only a guard can identify it.
-pub(crate) fn reading<'a, 'g>(
+pub(crate) fn reading<'a>(
     login: &str,
     account: &Account,
-    guards: impl Iterator<Item = &'g Guard>,
+    policy: &Policy,
     records: &'a [UsageRecord],
 ) -> Option<&'a UsageRecord> {
-    let mut named = guards.map(|g| g.account.as_str()).filter(|a| !a.is_empty());
-    let vendor = named.next();
-    if named.any(|a| Some(a) != vendor) {
-        return None;
+    // The bridge checks identity across all models before applying the
+    // requested model's limits. An unnamed guard requires a local reading.
+    let mut vendor = None;
+    let mut local_only = false;
+    for guard in policy.login_guards(login, &account.runtime) {
+        if guard.account.is_empty() {
+            local_only = true;
+        } else if vendor.is_some_and(|v| v != guard.account) {
+            return None;
+        } else {
+            vendor = Some(guard.account.as_str());
+        }
     }
     let local = |r: &UsageRecord| {
         r.host == account.host
@@ -99,7 +109,7 @@ pub(crate) fn reading<'a, 'g>(
     records
         .iter()
         .filter(|r| r.runtime == account.runtime && r.replaced_by.is_none())
-        .filter(|r| local(r) || Some(r.account.as_str()) == vendor)
+        .filter(|r| local(r) || (!local_only && Some(r.account.as_str()) == vendor))
         .max_by_key(|r| {
             (
                 local(r),
@@ -189,15 +199,15 @@ impl Policy {
         turns
     }
 
-    pub(crate) fn guards(
-        &self,
-        login: &str,
-        runtime: &str,
-        model: &str,
-    ) -> impl Iterator<Item = &Guard> {
+    fn login_guards(&self, login: &str, runtime: &str) -> impl Iterator<Item = &Guard> {
         self.guards
             .values()
-            .filter(move |g| g.profile == login && g.runtime == runtime && g.model == model)
+            .filter(move |g| g.profile == login && g.runtime == runtime)
+    }
+
+    fn guards(&self, login: &str, runtime: &str, model: &str) -> impl Iterator<Item = &Guard> {
+        self.login_guards(login, runtime)
+            .filter(move |g| g.model == model)
     }
 
     /// The rules' own stop figure of each window, the lowest where two guards
@@ -229,8 +239,7 @@ impl Policy {
         records: &[UsageRecord],
         now: Time,
     ) -> Result<f64, Vec<Against>> {
-        let guards = self.guards(login, &account.runtime, model);
-        let Some(record) = reading(login, account, guards, records) else {
+        let Some(record) = reading(login, account, self, records) else {
             return Err(vec![Against::new(Cause::Unread, "no collected usage")]);
         };
         let stale = || Against::new(Cause::Unread, STALE);
@@ -335,7 +344,12 @@ impl Policy {
             }
             Err(why) => found.push(why.clone().into()),
         }
-        if record.limit_reached.is_some() {
+        if record.limit_reached.is_some()
+            || record
+                .cutoffs
+                .as_ref()
+                .is_some_and(|c| c.spent(&account.host, login, collected))
+        {
             // The vendor names no window. It is the spent one that the reading
             // shows, if any, and is refused before what a guard says.
             let shown = found.iter().position(Against::is_spent);

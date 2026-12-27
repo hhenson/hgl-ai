@@ -265,6 +265,25 @@ async fn a_turn_that_ran_out_closes_its_account() {
     assert_eq!(next["accounts"]["claude-a"]["cause"], "spent", "{next}");
 }
 
+#[tokio::test]
+async fn a_legacy_quota_end_also_applies_to_a_shared_reading() {
+    let (p, _, ctx, _) = open().await;
+    revise(&p, "usage", READING, |r| {
+        r["host"] = json!("host-b");
+        r["login"] = json!("other");
+    })
+    .await;
+    let ended = utc_stamp(ctx.hub.clock().now());
+    let list = json!({"waits":[],"ran_out":{"claude-a":ended}});
+    ctx.hub
+        .doc_create("doc.coordinator.allowances", list)
+        .await
+        .unwrap();
+    let _watching = start(&ctx);
+    let doc = written(&p, 1).await;
+    assert_eq!(doc["accounts"]["claude-a"]["cause"], "spent", "{doc}");
+}
+
 /// The figures stay good, and another host's login of the name does not count.
 #[tokio::test]
 async fn a_login_that_is_signed_out_closes_its_account_until_the_sign_in() {
