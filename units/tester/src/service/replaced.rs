@@ -12,15 +12,12 @@ use sha2::{Digest, Sha256};
 
 /// What two gate builds have in common if the newer one replaces the other. A run that
 /// somebody asked for by hand, by `again` or `fresh`, is not replaced.
-/// A tester's automatic retry after withholding a result has no `retry_request`
-/// and follows the same supersession rules as the original gate.
 fn gate(r: &Value) -> Option<[&Value; 5]> {
     let pr = &r["about"]["pr"];
     let is = r["kind"] == "release"
         && r["purpose"] == "gate"
         && pr.is_u64()
-        && (r["retry_of"].is_null()
-            || (r["automatic_retry"] == true && r["retry_request"].is_null()))
+        && r["retry_of"].is_null()
         && r["replaces"].is_null();
     is.then(|| [&r["repo"], pr, &r["unit"], &r["platform"], &r["arch"]])
 }
@@ -261,7 +258,7 @@ mod tests {
         successor.recover(h.as_ref(), OLD).await?;
 
         let rows = records(h.as_ref()).await?;
-        let retries: Vec<_> = rows.iter().filter(|r| r["retry_of"] == OLD).collect();
+        let retries: Vec<_> = rows.iter().filter(|r| r["withheld_gate"] == OLD).collect();
         assert_eq!(retries.len(), 1);
         let retry = retries[0];
         assert_ne!(retry["id"], occupied);
@@ -269,7 +266,8 @@ mod tests {
         assert_eq!(retry["build"], build);
         assert_eq!(retry["asked"], gate["asked"]);
         assert_eq!(retry["status"], "queued");
-        assert_eq!(retry["automatic_retry"], true);
+        assert!(retry["automatic_retry"].is_null());
+        assert!(retry["retry_of"].is_null());
         assert!(retry["reused"].is_null());
         let saved = get(h.as_ref(), OLD).await?.value;
         assert_eq!(saved["status"], "pass");

@@ -55,8 +55,9 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
     for offset in 0..(1 << 24) {
         let next = format!("{stamp}-{:06x}", (hash + offset) & 0xffffff);
         let mut retry = plan::repeat(h, &worker.lane.cfg.host, &next, r);
-        retry["retry_of"] = id.into();
-        retry["automatic_retry"] = true.into();
+        // This is work from the original build event. The private link identifies
+        // recovery without using the stamps reserved for an explicit again request.
+        retry["withheld_gate"] = id.into();
         Worker::check_submission(&retry)?;
         let reserved = worker.intake.lock().await;
         ensure!(!reserved.contains(&next), "gate retry id is reserved");
@@ -64,10 +65,7 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
             Ok(_) => true,
             Err(HubError::Conflict { .. }) => {
                 let saved = get(h, &next).await?.value;
-                if saved["retry_of"] != id
-                    || saved["automatic_retry"] != true
-                    || !saved["retry_request"].is_null()
-                {
+                if saved["withheld_gate"] != id {
                     continue;
                 }
                 Worker::check_replay(&saved, &retry)?;
