@@ -61,10 +61,10 @@ pub(super) async fn check(h: &dyn Hub, r: &Value, build: &Value) -> Result<()> {
 
 /// End the run `id` if it is still queued. This write and the one that starts the run
 /// exclude each other. Made twice, it changes nothing more.
-async fn end_queued(h: &dyn Hub, id: &str, why: &str) -> Result<Doc> {
+async fn end_queued(owner: &Worker, h: &dyn Hub, id: &str, why: &str) -> Result<Doc> {
     let stop = cancel::reason(h, &get(h, id).await?.value).await?;
     amend(h, id, |r| {
-        let waits = r["status"] == "queued";
+        let waits = owner.current(r) && r["status"] == "queued";
         if waits {
             line::clear(r);
             not_run(
@@ -140,15 +140,15 @@ impl Worker {
                 && let Some(build) = self.sound_build(h, &old).await?
                 && let Some(why) = why(h, &old, &build).await?
             {
-                self.drop_queued(h, &id, &why).await?;
+                self.for_run(&old).drop_queued(h, &id, &why).await?;
             }
         }
         Ok(())
     }
 
     async fn drop_queued(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
-        let d = retry_unreachable(h, id, || end_queued(h, id, why)).await?;
-        if d.value["status"] != "not-run" {
+        let d = retry_unreachable(h, id, || end_queued(self, h, id, why)).await?;
+        if !self.current(&d.value) || d.value["status"] != "not-run" {
             return Ok(());
         }
         tracing::info!(%id, %why, "a run that waited is dropped");
@@ -280,8 +280,10 @@ mod tests {
         source["status"] = "pass".into();
         h.doc_create(&key(leader), source).await?;
         gate["status"] = "pass".into();
+        gate["claims"] = json!([{"host":"test-b"}]);
         gate["reused"] = json!({"from":leader,"host":"test-b","how":"pass"});
         h.doc_create(&key(OLD), gate.clone()).await?;
+        let w = w.for_run(&gate);
 
         p.hub.cut("evt.tester.verdict", 0);
         assert!(w.recover(h.as_ref(), OLD).await.is_err());
@@ -339,7 +341,7 @@ mod tests {
         assert_eq!(get(h.as_ref(), &occupied).await?.value, run);
 
         // The gate must skip the occupied ID without claiming its pending write.
-        w.recover(h.as_ref(), OLD).await?;
+        w.for_run(&gate).recover(h.as_ref(), OLD).await?;
         assert_eq!(get(h.as_ref(), &occupied).await?.value, run);
         let ended = close_and_reopen(&p, &w, cut.as_ref(), &occupied).await?;
         let resumed = w.restore_binding(h.as_ref(), binding, &known, None).await?;
@@ -380,15 +382,35 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn recovery_queues_the_gate_when_its_reused_run_was_replaced() -> Result<()> {
+        for replay in [false, true] {
+            transferred_gate_retry(replay).await?;
+        }
+        Ok(())
+    }
+
+    async fn transferred_gate_retry(replay: bool) -> Result<()> {
         let e = Examples::new();
         let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
         let h = p.connect("tester");
         let dir = tempfile::tempdir()?;
-        let (gate, occupied) = withheld_gate(&p, &worker(dir.path())).await?;
-        let successor = worker(dir.path());
-        let mut intake = Intake::starting();
-        intake.reserved.insert(occupied.clone());
-        *successor.intake.lock().await = intake;
+        let w = worker(dir.path());
+        w.start(h.clone()).await?;
+        w.finish_discovery().await;
+        let (gate, occupied) = withheld_gate(&p, &w).await?;
+        let w = w.for_run(&gate);
+        let successor = if replay {
+            let restoring = worker(dir.path()).for_run(&gate);
+            *restoring.intake.lock().await = Intake::starting();
+            restoring
+        } else {
+            w.clone()
+        };
+        successor
+            .intake
+            .lock()
+            .await
+            .reserved
+            .insert(occupied.clone());
         let err = successor.recover(h.as_ref(), OLD).await.unwrap_err();
         assert_eq!(err.to_string(), "gate retry id is reserved");
         assert!(h.doc_get(&key(&occupied)).await?.is_none());
@@ -396,11 +418,26 @@ mod tests {
         let other = plan::repeat(h.as_ref(), "test-b", &occupied, &gate);
         h.doc_create(&key(&occupied), other.clone()).await?;
 
+        // Give the live job a deterministic stopping point before it fetches output.
+        let newer = run(
+            &p,
+            "20261219-101502-cccccc",
+            "20261219-090500-cccccc",
+            "20261219T091000Z",
+        )
+        .await;
+        w.note_gate(h.as_ref(), &newer).await?;
+
         // Lose the final write after the retry has been queued, then take over again.
         p.hub.cut(&key(OLD), 0);
         assert!(successor.recover(h.as_ref(), OLD).await.is_err());
+        if replay {
+            // Replay during startup must not add a second dispatch.
+            p.hub.cut(&key(OLD), 0);
+            assert!(successor.recover(h.as_ref(), OLD).await.is_err());
+        }
         assert_ne!(get(h.as_ref(), OLD).await?.value["published"], true);
-        successor.recover(h.as_ref(), OLD).await?;
+        w.drained().await;
 
         let rows = records(h.as_ref()).await?;
         let retries: Vec<_> = rows.iter().filter(|r| r["withheld_gate"] == OLD).collect();
@@ -410,27 +447,35 @@ mod tests {
         assert_eq!(get(h.as_ref(), &occupied).await?.value, other);
         assert_eq!(retry["build"], gate["build"]);
         assert_eq!(retry["asked"], gate["asked"]);
-        assert_eq!(retry["status"], "queued");
-        // Creation and replay during startup leave one dispatch and one
-        // task entry for closure, even though the initial scan missed it.
-        {
+        assert!(retry["claims"].is_null());
+        assert_eq!(retry["status"], if replay { "queued" } else { "not-run" });
+        // Startup must retain the retry's own generation and its task entry
+        // even though the initial scan missed it.
+        if replay {
             let intake = successor.intake.lock().await;
             let id = field(retry, "id")?;
             let name = task(retry).unwrap().to_string();
             let queued = intake.starting.as_ref().unwrap();
             assert_eq!(queued.len(), 1);
-            assert!(queued.contains(id));
+            assert_eq!(queued.get(id), Some(&0));
             assert!(intake.by_task.as_ref().unwrap()[&name].contains(id));
         }
         assert!(retry["automatic_retry"].is_null());
         assert!(retry["retry_of"].is_null());
         assert!(retry["reused"].is_null());
+        w.recover(h.as_ref(), OLD).await?;
+        w.drained().await;
+        let ended = get(h.as_ref(), field(retry, "id")?).await?.value;
+        assert_eq!(ended["status"], "not-run", "{ended}");
+        w.shutdown().await;
         let saved = get(h.as_ref(), OLD).await?.value;
         assert_eq!(saved["status"], "pass");
         assert_eq!(saved["published"], true);
         assert_ne!(saved["sent_verdict"], true);
-        assert_eq!(p.hub.stored().len(), 1);
-        assert_eq!(p.hub.stored()[0].decode().unwrap().body["event"], "ended");
+        let sent = p.hub.stored();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].decode().unwrap().body["event"], "ended");
+        assert_eq!(sent[1].decode().unwrap().env.kind, "evt.tester.not_run");
         Ok(())
     }
 

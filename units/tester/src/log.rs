@@ -68,9 +68,16 @@ pub fn saved_redacted(
     bytes: Option<&str>,
 ) -> anyhow::Result<Vec<u8>> {
     let error = anyhow::Error::msg::<String>;
-    let parent = dir.parent().context("no log parent")?;
+    let run = if dir.ends_with(id) {
+        dir
+    } else {
+        dir.parent().context("no run directory")?
+    };
+    anyhow::ensure!(run.ends_with(id), "invalid log directory");
+    let parent = run.parent().context("no log parent")?;
     let root = open_dir(parent).map_err(|e| error(e.to_string()))?;
-    let dir = below(&root, Path::new(id)).map_err(|e| error(e.to_string()))?;
+    let relative = dir.strip_prefix(parent)?;
+    let dir = below(&root, relative).map_err(|e| error(e.to_string()))?;
     // A range that no log can have is told, whatever is left of the log.
     let gone = |why| match byte_range(bytes, 0) {
         Err(e) => error(e),

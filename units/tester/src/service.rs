@@ -7,7 +7,7 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -172,9 +172,14 @@ async fn amend(
 }
 
 /// A step of the job itself. It stops when the run already has an outcome.
-async fn advance(h: &dyn Hub, id: &str, change: impl Fn(&mut Value)) -> Result<Doc> {
+async fn advance(
+    h: &dyn Hub,
+    id: &str,
+    claim: (&str, usize),
+    change: impl Fn(&mut Value),
+) -> Result<Doc> {
     amend(h, id, |r| {
-        ensure!(pending(r), "ended");
+        ensure!(pending(r) && rescue::claim(r) == claim, "ended");
         change(r);
         Ok(true)
     })
@@ -182,8 +187,14 @@ async fn advance(h: &dyn Hub, id: &str, change: impl Fn(&mut Value)) -> Result<D
 }
 
 async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
+    visible_after(h, name, None).await
+}
+
+// A transfer starts with a visible row. Only a later revision can settle it.
+async fn visible_after(h: &dyn Hub, name: &str, previous: Option<Revision>) -> Result<Doc> {
+    let visible = |doc: &Doc| !doc.is_deleted() && Some(doc.revision) > previous;
     // A renewal can use a committed row even at the pull consumer limit.
-    if let Some(doc) = h.doc_get(name).await? {
+    if let Some(doc) = h.doc_get(name).await?.filter(visible) {
         return Ok(doc);
     }
     // Watch setup can spend seconds waiting for a consumer slot. Keep
@@ -192,12 +203,14 @@ async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
         let rows = h.doc_watch(name).await;
         // A concurrent create can be skipped during setup or land just
         // before setup fails. Only the row proves the writer's result.
-        if let Ok(Some(doc)) = h.doc_get(name).await {
+        if let Ok(Some(doc)) = h.doc_get(name).await
+            && visible(&doc)
+        {
             return Some(doc);
         }
         if let Ok(mut rows) = rows {
             while let Some(Ok(doc)) = rows.next().await {
-                if !doc.is_deleted() {
+                if visible(&doc) {
                     return Some(doc);
                 }
             }
@@ -212,8 +225,7 @@ async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
         std::future::pending(),
         || async {
             match h.doc_get(name).await {
-                Ok(None) => Ok(None),
-                Ok(Some(doc)) => Ok(Some(Ok(doc))),
+                Ok(doc) => Ok(doc.filter(visible).map(Ok)),
                 Err(e @ HubError::Unreachable { .. }) => Err(e.into()),
                 Err(e) => Ok(Some(Err(e.into()))),
             }
@@ -418,6 +430,7 @@ crate::integration_items! {
 }
 mod replaced;
 mod request;
+mod rescue;
 pub(crate) mod resources;
 mod standby;
 
@@ -532,47 +545,47 @@ impl KeyLocks {
     }
 }
 
+struct Cleanup {
+    job: tokio::task::JoinHandle<()>,
+    changed: tokio::sync::watch::Sender<()>,
+}
+
 #[derive(Default)]
 struct Intake {
     // A replacement owns its id from the leader write through creation,
     // including any interval where the write's outcome is unknown.
     reserved: BTreeSet<String>,
-    // Registered before the create. A hub can expose the row before the
-    // writer gets its reply, or lose that reply altogether.
-    creating: HashMap<String, BTreeSet<String>>,
+    // Task and run ID to the revision before a transfer, or None for a create.
+    // The hub can expose a write before its reply, or lose the reply altogether.
+    creating: HashMap<String, BTreeMap<String, Option<Revision>>>,
     // Only local runs with output still to retire. None until startup.
     by_task: Option<HashMap<String, BTreeSet<String>>>,
     // Recovery can queue a gate retry after the single history read.
-    starting: Option<BTreeSet<String>>,
+    starting: Option<BTreeMap<String, usize>>,
 }
 
 impl Intake {
     fn starting() -> Self {
         Self {
             by_task: Some(HashMap::new()),
-            starting: Some(BTreeSet::new()),
+            starting: Some(BTreeMap::new()),
             ..Self::default()
         }
     }
 
-    fn remove(index: &mut HashMap<String, BTreeSet<String>>, name: &str, id: &str) -> bool {
-        let Some(ids) = index.get_mut(name) else {
+    fn finish_create(&mut self, name: &str, id: &str) -> bool {
+        let Some(ids) = self.creating.get_mut(name) else {
             return false;
         };
-        let present = ids.remove(id);
+        let present = ids.remove(id).is_some();
         if ids.is_empty() {
-            index.remove(name);
+            self.creating.remove(name);
         }
         present
     }
 
-    fn finish_create(&mut self, name: &str, id: &str) -> bool {
-        Self::remove(&mut self.creating, name, id)
-    }
-
     fn remember(&mut self, r: &Value) {
         if let Some(index) = &mut self.by_task
-            && r["gone"] != true
             && let Some(t) = task(r)
             && let Some(id) = r["id"].as_str()
         {
@@ -581,21 +594,31 @@ impl Intake {
     }
 
     fn forget(&mut self, task: &str, id: &str) {
-        if let Some(index) = &mut self.by_task {
-            Self::remove(index, task, id);
+        if let Some(index) = &mut self.by_task
+            && let Some(ids) = index.get_mut(task)
+        {
+            ids.remove(id);
+            if ids.is_empty() {
+                index.remove(task);
+            }
         }
     }
 }
 
 #[derive(Clone)]
 pub struct Worker {
+    // Fixed on the clone doing a job, including its delayed outcome retries.
+    generation: usize,
+    rescue: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) lane: Arc<Lane>,
     active: Active,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     queues: KeyLocks,
     intake: Arc<tokio::sync::Mutex<Intake>>,
-    // Held by blocking startup work, which can outlive the start future.
-    startup: Arc<tokio::sync::Mutex<()>>,
+    // Serialize closure and watch cleanup. A blocking removal or startup
+    // takeover can outlive its caller, so shutdown also waits on this lock.
+    root_cleanup: Arc<tokio::sync::Mutex<()>>,
+    cleanups: Arc<Mutex<HashMap<String, Cleanup>>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     binding_reads: Arc<tokio::sync::Semaphore>,
     binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
@@ -638,12 +661,15 @@ impl Worker {
             .slots
             .unwrap_or(lane.cfg.resources.concurrency.max(1));
         Self {
+            generation: 0,
+            rescue: Default::default(),
             lane: Arc::new(lane),
             active: Default::default(),
             queues: Default::default(),
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
-            startup: Default::default(),
+            root_cleanup: Default::default(),
+            cleanups: Default::default(),
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             binding_retries: Default::default(),
@@ -664,7 +690,7 @@ impl Worker {
     pub(crate) async fn prepare(&self, h: Bus) -> Result<impl FnOnce() + '_> {
         self.check_identity(h.as_ref())?;
         let lane = self.lane.clone();
-        let held = self.startup.clone().lock_owned().await;
+        let held = self.root_cleanup.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _held = held;
             #[cfg(unix)]
@@ -712,15 +738,21 @@ impl Worker {
         *self.intake.lock().await = intake;
         for r in &mut rows {
             if !self.owns(r) {
+                if self.former(r)
+                    && task(r).is_some()
+                    && let Some(id) = r["id"].as_str()
+                {
+                    self.schedule_cleanup(&h, id);
+                }
                 continue;
             }
             let Ok(id) = field(r, "id") else { continue };
             if r["status"] == "queued" || r["published"] == true {
                 continue;
             }
-            if let Err(e) = self.recover(h.as_ref(), id).await {
+            if let Err(e) = self.for_run(r).recover(h.as_ref(), id).await {
                 tracing::warn!(%id,%e,"run needs recovery");
-                self.retry(h.clone(), id.into(), Recovery::Run);
+                self.for_run(r).retry(h.clone(), id.into(), Recovery::Run);
             }
             // A saved result can add measurements that were absent at the crash.
             if r["status"] == "running" {
@@ -740,9 +772,21 @@ impl Worker {
         })
     }
 
-    fn resume(&self, h: Bus, queued: BTreeSet<String>, known: BTreeSet<String>) {
-        for id in queued {
-            self.dispatch(id);
+    fn resume(&self, h: Bus, queued: BTreeMap<String, usize>, known: BTreeSet<String>) {
+        for (id, generation) in queued {
+            Self {
+                generation,
+                ..self.clone()
+            }
+            .dispatch(id);
+        }
+
+        if h.host().is_some() {
+            let worker = self.clone();
+            let bus = h.clone();
+            *self.rescue.lock().unwrap() = Some(tokio::spawn(async move {
+                worker.watch_claims(&bus).await;
+            }));
         }
         // Discovery can wait on historical documents. The kit must be
         // able to serve requests while this worker fills gaps in the queue.
@@ -759,6 +803,9 @@ impl Worker {
     }
     async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
         let r = get(h, id).await?.value;
+        if !self.current(&r) || r["status"] == "queued" {
+            return Ok(());
+        }
         if pending(&r) {
             let lane = self.lane.clone();
             let result = tokio::task::spawn_blocking(move || lane.saved_result(&r))
@@ -871,6 +918,18 @@ impl Worker {
         for (cancel, _) in self.active.lock().unwrap().values() {
             cancel.cancel()
         }
+        let rescue = self.rescue.lock().unwrap().take();
+        if let Some(task) = rescue {
+            task.abort();
+            let _ = task.await;
+        }
+        // No watch can schedule more cleanup. Cancel drains and backoff waits
+        // before the root lock below fences any removal already on a blocking thread.
+        let cleanups = std::mem::take(&mut *self.cleanups.lock().unwrap());
+        for cleanup in cleanups.into_values() {
+            cleanup.job.abort();
+            let _ = cleanup.job.await;
+        }
         self.finish_discovery().await;
         let mut retries = std::mem::take(&mut *self.binding_retries.lock().unwrap());
         while let Some(result) = retries.join_next().await {
@@ -883,9 +942,9 @@ impl Worker {
         if let Some(following) = self.figures.lock().unwrap().take() {
             following.abort();
         }
-        if self.startup.try_lock().is_err() {
-            tracing::info!("the exit waits for startup takeover and scratch cleanup");
-            drop(self.startup.lock().await);
+        if self.root_cleanup.try_lock().is_err() {
+            tracing::info!("the exit waits for takeover or output cleanup");
+            drop(self.root_cleanup.lock().await);
         }
     }
     /// The error in full goes to this host's log. Others get it without paths.
@@ -952,6 +1011,19 @@ impl Worker {
     }
 
     async fn queue(&self, h: &dyn Hub, r: Value, delivery: bool) -> Result<Reply> {
+        self.queue_for(h, r, delivery, None).await
+    }
+
+    async fn queue_for(
+        &self,
+        h: &dyn Hub,
+        mut r: Value,
+        delivery: bool,
+        night: Option<&str>,
+    ) -> Result<Reply> {
+        if let Some(name) = night {
+            r["night_pending"] = name.into();
+        }
         let (id, _) = Self::check_submission(&r)?;
         self.queue_checked(h, &r, id, delivery).await
     }
@@ -983,7 +1055,7 @@ impl Worker {
                 !intake.reserved.contains(id) || plan::is_replacement(r),
                 "replacement id reserved"
             );
-            self.begin_create(&mut intake, id, r)
+            self.begin_write(&mut intake, id, r, None)
         };
         let old;
         let saved = match h.doc_create(&key(id), r.clone()).await {
@@ -1017,14 +1089,20 @@ impl Worker {
 
     // The caller holds the per-ID permit through registration. Leave the
     // entry for closure to reconcile if the outcome of the write is unknown.
-    fn begin_create(&self, intake: &mut Intake, id: &str, r: &Value) -> Option<String> {
+    fn begin_write(
+        &self,
+        intake: &mut Intake,
+        id: &str,
+        r: &Value,
+        previous: Option<Revision>,
+    ) -> Option<String> {
         let name = task(r).filter(|_| self.owns(r))?.to_string();
         let ids = intake.creating.entry(name.clone()).or_default();
-        ids.insert(id.into());
+        ids.insert(id.into(), previous);
         Some(name)
     }
 
-    // Call only after creation or a verified replay. Closure may already
+    // Call only after a committed write or a verified replay. Closure may already
     // have taken responsibility for the row before the reply arrived.
     fn register_create(
         &self,
@@ -1038,16 +1116,20 @@ impl Worker {
         }
     }
 
-    fn register(&self, intake: &mut Intake, id: &str, saved: &Value) {
-        if !self.owns(saved) {
-            return;
+    fn track_output(&self, intake: &mut Intake, row: &Value) {
+        // A remote owner's gone flag says nothing about our earlier attempt.
+        if (self.owns(row) && row["gone"] != true) || self.former(row) {
+            intake.remember(row);
         }
-        intake.remember(saved);
-        if saved["status"] == "queued" {
+    }
+
+    fn register(&self, intake: &mut Intake, id: &str, saved: &Value) {
+        self.track_output(intake, saved);
+        if self.owns(saved) && saved["status"] == "queued" && saved["night_pending"].is_null() {
             if let Some(starting) = &mut intake.starting {
-                starting.insert(id.into());
+                starting.insert(id.into(), rescue::claim(saved).1);
             } else {
-                self.dispatch(id.into());
+                self.for_run(saved).dispatch(id.into());
             }
         }
     }
@@ -1104,7 +1186,10 @@ impl Worker {
     /// `begun` is set before the record says that the run runs.
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
-        if d.value["status"] != "queued" || !self.owns(&d.value) {
+        if d.value["status"] != "queued"
+            || !d.value["night_pending"].is_null()
+            || !self.current(&d.value)
+        {
             return Ok(());
         }
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
@@ -1130,7 +1215,10 @@ impl Worker {
         );
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b)?;
-            d = advance(h.as_ref(), id, |r| r["fingerprint"] = name.clone().into()).await?;
+            d = advance(h.as_ref(), id, self.claim(), |r| {
+                r["fingerprint"] = name.clone().into();
+            })
+            .await?;
             if let Some((leader, how)) =
                 admission::admit(self, h.as_ref(), &d.value, &name, cancel).await?
             {
@@ -1164,7 +1252,7 @@ impl Worker {
                 let record = r.clone();
                 // Before any filesystem work: after a crash the record alone tells
                 // that this run can have output.
-                advance(h.as_ref(), id, |r| r["taking"] = true.into()).await?;
+                advance(h.as_ref(), id, self.claim(), |r| r["taking"] = true.into()).await?;
                 self.check_open(h.as_ref(), r, cancel).await?;
                 let guard = cancel.clone();
                 let dir = tokio::task::spawn_blocking(move || {
@@ -1176,10 +1264,10 @@ impl Worker {
                     let (send, updates) = tokio::sync::watch::channel(Value::Null);
                     let job = line::beside(
                         self.lane.prepare(h.as_ref(), r, dir, cancel, send),
-                        progress::fetching(h.as_ref(), id, updates),
+                        progress::fetching(h.as_ref(), id, self.claim(), updates),
                     )
                     .await?;
-                    advance(h.as_ref(), id, |r| {
+                    advance(h.as_ref(), id, self.claim(), |r| {
                         r.as_object_mut().unwrap().remove("fetching");
                         r["recipe_rev"] = json!(job.meta.recipe_rev);
                         r["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
@@ -1204,7 +1292,7 @@ impl Worker {
     async fn begin(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
         let mut started = false;
         let d = amend(h, id, |r| {
-            started = r["status"] == "queued";
+            started = self.current(r) && r["status"] == "queued";
             if started {
                 line::clear(r);
                 r["status"] = "running".into();
@@ -1217,8 +1305,11 @@ impl Worker {
         if !started {
             return Ok(None);
         }
+        if d.value["sent_start"] == true {
+            return Ok(Some(d));
+        }
         publish::started(h, &d.value).await?;
-        let d = advance(h, id, |r| r["sent_start"] = true.into()).await?;
+        let d = advance(h, id, self.claim(), |r| r["sent_start"] = true.into()).await?;
         Ok(Some(d))
     }
 
@@ -1253,7 +1344,7 @@ impl Worker {
         let d = get(h, id).await?;
         let mut r = d.value;
         // Only its owner knows how a run ended.
-        if !pending(&r) || !self.owns(&r) {
+        if !pending(&r) || !self.current(&r) {
             return Ok(true);
         }
         // What it tested can be replaced since it was read, also while the tester was down.
@@ -1369,7 +1460,7 @@ impl Worker {
     async fn complete(&self, h: &dyn Hub, id: &str) -> Result<()> {
         // Closure and recovery can complete the same run at the same time.
         let r = get(h, id).await?.value;
-        if r["published"] == true || !self.owns(&r) {
+        if pending(&r) || r["published"] == true || !self.owns(&r) {
             return Ok(());
         }
         if r["taking"] == true {
@@ -1388,16 +1479,104 @@ impl Worker {
         }
         Ok(())
     }
-    async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    fn former(&self, r: &Value) -> bool {
+        !self.owns(r)
+            && r["claims"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| self.owns(row)))
+    }
+
+    // Keep one retry loop per run across watch reconnects. A failed removal
+    // or a job still draining must not hold up discovery of unrelated claims.
+    fn schedule_cleanup(&self, h: &Bus, id: &str) {
+        let mut jobs = self.cleanups.lock().unwrap();
+        if *self.stop.borrow() {
+            return;
+        }
+        if let Some(cleanup) = jobs.get(id) {
+            // A closure can arrive after the startup read found the task open.
+            cleanup.changed.send_replace(());
+            return;
+        }
+        let worker = self.clone();
+        let h = h.clone();
+        let id = id.to_owned();
+        let key = id.clone();
+        let (changed, mut updates) = tokio::sync::watch::channel(());
+        let job = tokio::spawn(async move {
+            loop {
+                updates.mark_unchanged();
+                worker.clean_with_retry(h.as_ref(), &id).await;
+                // Check and unregister under the same lock as scheduling.
+                let mut jobs = worker.cleanups.lock().unwrap();
+                if !updates.has_changed().unwrap_or(false) {
+                    jobs.remove(&id);
+                    return;
+                }
+            }
+        });
+        jobs.insert(key, Cleanup { job, changed });
+    }
+
+    async fn clean_with_retry(&self, h: &dyn Hub, id: &str) {
+        let attempt = || async {
+            if let Some(row) = h.doc_get(&key(id)).await? {
+                ensure!(row.value["id"] == id, "run key mismatch");
+                self.clean_former(h, &row.value).await?;
+            }
+            Ok(Some(()))
+        };
+        if let Err(e) = attempt().await {
+            tracing::warn!(%id, %e, "former run needs cleanup");
+            let clock = h.clock();
+            let start = clock.now();
+            retry_on_clock(clock, start, id, std::future::pending(), attempt).await;
+        }
+    }
+
+    // A closed run stays closed even after another assignment of its task.
+    // Only its own directory and index belong to the former attempt.
+    async fn clean_former(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        if self.former(r)
+            && let Some(t) = task(r)
+            && (r["gone"] == true || r["closed"] == true || closing::is_closed(h, &t).await?)
+        {
+            let id = field(r, "id")?;
+            self.stop_local(id).await;
+            let name = t.to_string();
+            self.remove_local(t, vec![id.into()]).await?;
+            self.intake.lock().await.forget(&name, id);
+        }
+        Ok(())
+    }
+
+    async fn remove_local(&self, task: Value, ids: Vec<String>) -> Result<()> {
+        let held = self.root_cleanup.clone().lock_owned().await;
+        ensure!(!self.lane.launcher.fenced(), RECOVERY);
+        let lane = self.lane.clone();
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            lane.remove(&task, &ids)
+        })
+        .await?
+    }
+
+    async fn stop_local(&self, id: &str) {
         let active = self.active.lock().unwrap().get(id).cloned();
         if let Some((cancel, mut done)) = active {
             cancel.cancel();
             let _ = done.wait_for(|v| *v).await;
         }
+    }
+
+    async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        self.stop_local(id).await;
         let d = get(h, id).await?;
         ensure!(self.owns(&d.value), "only the owner can end a run");
         if pending(&d.value) {
-            self.finish(h, id, &Err(anyhow::anyhow!("ended"))).await?;
+            self.for_run(&d.value)
+                .finish(h, id, &Err(anyhow::anyhow!("ended")))
+                .await?;
             return get(h, id).await;
         }
         Ok(d)
@@ -1628,8 +1807,14 @@ impl Worker {
                     hook();
                 }
                 tombstone?;
+                let mut owned = Vec::new();
                 for id in &ids {
+                    self.stop_local(id).await;
+                    if !self.owns(&get(h, id).await?.value) {
+                        continue;
+                    }
                     let d = self.end(h, id).await?;
+                    owned.push(id.clone());
                     if d.value["taking"] == true
                         && d.value["freed"] != true
                         && d.value["published"] != true
@@ -1639,25 +1824,22 @@ impl Worker {
                 }
                 // Before the output goes: once the task is open again, this alone tells a
                 // run of its former life from one that has no output yet.
-                for id in &ids {
+                for id in &owned {
                     publish::mark(h, id, "closed").await?;
                 }
                 if !ids.is_empty() {
-                    ensure!(!self.lane.launcher.fenced(), RECOVERY);
-                    let lane = self.lane.clone();
-                    let ids = tokio::task::spawn_blocking(move || {
-                        lane.remove(&t, &ids)?;
-                        Ok::<_, anyhow::Error>(ids)
-                    })
-                    .await??;
-                    for id in ids {
+                    self.remove_local(t, ids.clone()).await?;
+                    for id in owned {
                         amend(h, &id, |r| {
                             r["gone"] = true.into();
                             r["kept"] = false.into();
                             Ok(true)
                         })
                         .await?;
-                        self.intake.lock().await.forget(&name, &id);
+                    }
+                    let mut intake = self.intake.lock().await;
+                    for id in ids {
+                        intake.forget(&name, &id);
                     }
                 }
             }
