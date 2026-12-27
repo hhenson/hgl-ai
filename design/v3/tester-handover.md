@@ -8,10 +8,11 @@ finishes**, as for the builder (#4955, #6205).
 
 ## One tester takes work
 
-Start with #6265. Stop wins even against a simultaneous grant. Leave
-waiters queued. Cancel fetches, finish their directory writes and return
-those runs to the queue under the same IDs. Runs that began testing
-continue through their remaining steps with their own program (#6190).
+Keep #6265's stop rule. Stop wins even against a simultaneous grant.
+Leave waiters queued. Cancel fetches, remove partial files and return
+those runs under the same IDs without a second start event. The successor
+resolves uncertain returns from their markers alongside other work.
+Runs past preparation finish with their own program (#6190).
 
 Stop the kit, discovery, nightly work and resource reports. Before
 releasing `tester.lock`, settle outstanding claims and wait for blocking
@@ -42,11 +43,11 @@ Task cleanup waits for release.
 - Before admitting work, count each old execution against the live slot
   limit and reserve its task. With one place the next run waits. With two,
   another task can start. A follower waits for its leader without a place.
-- Count both testers' grants in the shared ledger. Under the ledger lock,
-  only the oldest tester with a waiting step decides each grant (#6308).
-  It ignores younger queues. Even a successor's gate or small step waits.
-  Once the predecessor has no waiter, the successor can grant what fits
-  while old steps run.
+- Count both testers' grants under the shared ledger lock. Use #6308
+  for step order. For ordinary work the predecessor decides until it
+  has no waiter. Then the successor can grant what fits while old steps
+  run. Gate priority stays with the pool. Report which step holds up
+  a grant and how much memory is free.
 - Share the scratch mount and deduct its memory once from the host pool.
   Each run keeps its own directory and socket addresses. Mount setup and
   sweeping all scratch wait for exclusive use. Changes to scratch settings
