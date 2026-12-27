@@ -81,7 +81,8 @@ pub(super) struct Signs {
     withdrawn: bool,
 }
 
-/// `runs`: whether it can run a build now. One that cannot still answers for its own.
+/// [`give`], by a builder that can make a new checkout.
+#[cfg(test)]
 pub(super) async fn beat(
     h: &dyn Hub,
     host: &str,
@@ -92,7 +93,8 @@ pub(super) async fn beat(
     give(h, host, owner, holds, runs, false).await
 }
 
-/// [`beat`], with `refuses`: a former command keeps it from making a new checkout.
+/// `runs`: whether it can run a build now. One that cannot still answers for its own.
+/// `refuses`: a former command keeps it from making a new checkout.
 pub(super) async fn give(
     h: &dyn Hub,
     host: &str,
