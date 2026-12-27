@@ -27,10 +27,21 @@ pub(super) fn socket() -> Option<OsString> {
     OF_PROCESS.get_or_init(read).clone()
 }
 
-/// Keep the socket for this process alone: no program that it starts gets the name.
-pub(crate) fn take_socket() {
-    if socket().is_some() {
-        // SAFETY: a program's `main` calls this first, before any other thread starts.
+/// Keep the service manager's socket out of an environment for children.
+pub(crate) fn omit_socket(env: &mut std::collections::BTreeMap<OsString, OsString>) {
+    let _ = socket();
+    env.remove(OsStr::new(SOCKET));
+}
+
+/// Save the service manager's socket and remove it from the process environment.
+/// Call this first in a custom `main` that uses [crate::command::parse_process].
+///
+/// # Safety
+/// Call before starting any other thread, as required by [std::env::remove_var].
+pub unsafe fn take_socket() {
+    let _ = socket();
+    if std::env::var_os(SOCKET).is_some() {
+        // SAFETY: the caller guarantees single-threaded startup.
         unsafe { std::env::remove_var(SOCKET) };
     }
 }

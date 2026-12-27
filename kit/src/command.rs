@@ -267,11 +267,14 @@ pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
 }
 
 /// Like [parse], with the process environment that [main] gives the command.
+/// Omits `NOTIFY_SOCKET` from [Ctx::env]. To remove it from the process environment
+/// too, call [crate::service::take_socket] at single-threaded startup.
 /// Give it the full request stream. For `--request -` it reads up to
 /// [MAX_REQUEST_BYTES] plus one byte to detect overflow.
 pub fn parse_process(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
     let mut ctx = parse(args, stdin)?;
     ctx.env = std::env::vars_os().collect();
+    crate::service::omit_socket(&mut ctx.env);
     if let Some(path) = &ctx.host_file {
         settings::name_process_path(path);
     }
@@ -393,19 +396,20 @@ fn health(cmd: &dyn Command, ctx: &Ctx) -> anyhow::Result<Done> {
 /// output. Call it before the program starts a thread: it takes `NOTIFY_SOCKET` out of the
 /// environment, so that only this process's service speaks to systemd.
 pub fn main(cmd: &dyn Command) -> std::process::ExitCode {
-    crate::service::take_socket();
+    // SAFETY: this entry point runs before the program starts any other thread.
+    unsafe { crate::service::take_socket() };
     crate::log::init("warn");
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut stdin = io::stdin().lock();
+    // Other threads of a serving command may use any of the three streams.
+    let mut stdin = io::stdin();
     let parsed = parse_process(&args, &mut stdin);
-    // Neither output is locked: a command that serves runs until its process stops, and a
-    // log line of any other thread would wait for the lock all that time (hgl-ai#3740).
+    // Let run_parsed distinguish a closed pipeline mid-command from a failed final result.
     let code = run_parsed(
         cmd,
         &args,
         parsed,
         &mut stdin,
-        &mut stdout(),
+        &mut raw_stdout(),
         &mut io::stderr(),
     );
     std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))

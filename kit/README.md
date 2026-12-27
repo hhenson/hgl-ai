@@ -186,6 +186,10 @@ never calls this.
 | A request to one host, and any other call | Refused, with nothing sent. |
 | No endpoint | `Unreachable`, exit code 10. |
 
+The command checks the request deadline before connecting and again before sending.
+It reads at most 7 MiB plus 64 KiB per reply line, the bridge's request limit. An
+oversized reply leaves the outcome of a send unknown.
+
 `testing::relay::PlayedRelay` is that endpoint in front of a hub in memory. Give a command
 its `env()` as `ctx.env`; `exchanges()` has the lines, in the contract's form.
 
@@ -211,11 +215,11 @@ note. So a unit that writes notes and asks for an event that may not be out yet,
 note that it sent, needs the read of the notes. If it consumes none, a row gives it:
 `target = { kind = "stream", stream = "NOTE" }`, `access = "r"`.
 
-The hub in memory holds a unit to the same reads once `Player::limit_reads` gives it a
-`unit.toml`. Of the rows that `MemoryHub::rights` took it counts those that give each read of
-what they name: a `stream` of `EVT` or `NOTE`, and `keys` with `>`. Any other read row, as
-`by-sequence`, gives some reads on NATS and none in memory. One of `stream-info` or `canary`
-gives the hub's right, but no mark: the kit's client still refuses it.
+Once `Player::limit_reads` gives a unit a `unit.toml`, the hub in memory adds the
+reads from `MemoryHub::rights`. A `stream` of `EVT` or `NOTE` and `keys` with `>`
+give all reads of those names. Narrower rows count by operation. On both hubs
+`stream-info` gives the stream's state alone. A `canary` gives the bucket's state,
+the current value of a key and its value at a revision, without a reader.
 
 ## The contracts in the program
 
@@ -278,8 +282,8 @@ ready_every = "5s"   # the default; from 1s to 60s
   until someone mends it does not stay up under `Type=notify`, and its own way out is not
   served for longer than that.
 - `command::main` takes `NOTIFY_SOCKET` out of the environment, so no program that the
-  service starts has it. A program with a `main` of its own passes it on; systemd drops what
-  such a child sends (`NotifyAccess=main`, the default of `Type=notify`).
+  service starts has it. A custom `main` can call `unsafe { service::take_socket() }`
+  before starting any other thread.
 - `Service::notify_socket` gives a test its own socket.
 - A program that runs without a `Service`, such as deploy's agent, awaits
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
@@ -326,7 +330,9 @@ stop_for = "60s"   # the default; from 1s to 3600s
 - What the program runs beside `join` goes on until `join` returns.
 - A program that listens for SIGTERM itself, since it also stops for another reason, calls
   `stop_in_time` at the signal: the same stop, with `stop_for` (hgl-ai#5062). `stop` has no
-  limit, and `stop_unless` has the program's own. None of the three listens. One that only
+  limit, and `stop_unless` has the program's own. To begin a stop without a limit and
+  start `stop_for` if SIGTERM arrives during it, pass the signal future to
+  `stop_in_time_on`. Only `join` installs a listener. One that only
   awaits `Running::wait` is ended by the signal at once.
 - Where a former process still holds a message, as where it was killed, or the hub gave one
   to its last pull after its end, the check `messages` of health warns: `waits for a message
@@ -341,9 +347,9 @@ The kit's test programs run from a pack with no checkout, which may be read-only
 
 | In the pack | |
 | --- | --- |
-| `tests/<program>` | `hgl_ai_kit`, `contracts`, `harness`, `sample_unit`; with the feature `integration` also `nats` and `proc`, and more tests in `hgl_ai_kit`. The contracts alone need `contracts`. |
+| `tests/<program>` | `hgl_ai_kit`, `contracts`, `harness`, `sample_unit`. The `integration` feature adds `command_main`, `nats`, `proc` and more tests in `hgl_ai_kit`. The contracts alone need `contracts`. |
 | `contracts/` | The tree's, whole. |
-| `kit/tests/fixtures/`, `kit/tests/sample_unit/unit.toml` | At those paths, for each program but `proc`, which reads none of the data. |
+| `kit/tests/fixtures/`, `kit/tests/sample_unit/unit.toml` | At those paths for each program except `command_main` and `proc`, which read none of the data. |
 
 A program in a directory `tests` reads the pack around it, and never the checkout that
 built it. It refuses a pack in which a JSON or TOML file of these is missing, changed since
@@ -461,7 +467,8 @@ For a command that supplies its own streams or maps parse errors by verb, call
 `command::parse_process(args, stdin)`, map the result and pass it along with
 the arguments and streams to `command::run_parsed`. Wrapping a parse error in
 `WithValue` gives exit 1 and a result, even for a missing flag value.
-`parse_process` fills `ctx.env` as `command::main` does. For tests,
+`parse_process` omits `NOTIFY_SOCKET` from `ctx.env` and leaves the process environment
+unchanged. Give a child `env_clear().envs(&ctx.env)`. For tests,
 `command::parse` leaves `ctx.env` empty.
 
 Give `parse_process` the full request stream. It checks `--request -` against
