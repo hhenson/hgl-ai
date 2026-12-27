@@ -1525,7 +1525,8 @@ fn macos_session_steps_overlap_until_the_pool_is_full() {
                 assert_eq!(admission.step, names[2]);
                 assert_eq!(admission.reason, "memory-pool");
                 assert_eq!(admission.request_bytes, 8 << 30);
-                assert_eq!(admission.available_bytes, Some(0));
+                assert_eq!(admission.available_bytes, None);
+                assert_eq!(admission.pool_free_bytes, Some(0));
                 tick(7);
                 waited_for_memory = true;
                 release_sdk.open();
