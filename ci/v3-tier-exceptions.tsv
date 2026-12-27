@@ -14,5 +14,6 @@ units/tester/src/exec/launch.rs	let plain = launch.tag(&Command::new("git"));	In
 units/tester/src/exec/launch.rs	.tag(&Command::new("git"))	Inspects command tags and environment without starting a child.
 units/builder/plans/hgl-ai/kit/recipe.toml	cargo clippy --all-targets --all-features --locked -- -D warnings	Reviewed kit plan follows the existing kit programs. The owner excluded kit changes from #5807.
 units/builder/plans/hgl-ai/kit/recipe.toml	cargo build --release --locked --tests --features integration --message-format=json	Reviewed kit plan follows the existing kit programs. The owner excluded kit changes from #5807.
+units/builder/plans/hgl-ai/kit/tests.toml	tests/command_main	Reviewed kit plan follows the existing kit programs. Five short child processes, no server and no clock.
 units/builder/plans/hgl-ai/kit/tests.toml	tests/nats	Reviewed kit plan follows the existing kit programs. The owner excluded kit changes from #5807.
 units/builder/plans/hgl-ai/kit/tests.toml	tests/proc	Reviewed kit plan follows the existing kit programs. The owner excluded kit changes from #5807.
