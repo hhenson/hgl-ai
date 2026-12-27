@@ -605,12 +605,6 @@ impl Intake {
     }
 }
 
-#[derive(Default)]
-struct JobState {
-    confirmed_queued: AtomicBool,
-    begun: AtomicBool,
-}
-
 #[derive(Clone, Copy)]
 enum ReturnCheck {
     Restore,
@@ -755,10 +749,17 @@ impl Worker {
         for r in &mut rows {
             if !self.owns(r) {
                 if self.former(r)
-                    && task(r).is_some()
-                    && let Some(id) = r["id"].as_str()
+                    && let Ok(id) = field(r, "id")
+                    && crate::build::check_build_id(id).is_ok()
                 {
-                    self.schedule_cleanup(&h, id);
+                    // A transfer may have outlasted our last return write.
+                    // Shared runs have no task cleanup to remove the marker.
+                    if let Err(e) = self.retire_return(id) {
+                        tracing::warn!(%id, %e, "could not retire former queue return");
+                    }
+                    if task(r).is_some() {
+                        self.schedule_cleanup(&h, id);
+                    }
                 }
                 continue;
             }
@@ -1174,23 +1175,24 @@ impl Worker {
             return;
         }
         self.activate(id, |worker, h, id, cancel| async move {
-            let state = JobState::default();
-            let job = worker.run_job(h.clone(), &id, &cancel, &state);
-            match worker.unless_quiet(&state.begun, job).await {
+            let begun = AtomicBool::new(false);
+            let job = worker.run_job(h.clone(), &id, &cancel, &begun);
+            match worker.unless_quiet(&begun, job).await {
                 None => {
                     // Registration already saw a queued row. Count it even
                     // if the first job read stalled, then check for a later
                     // settlement or transfer without holding up the drain.
                     worker.count_queued(&id);
-                    if !state.confirmed_queued.load(Ordering::Relaxed) {
-                        worker.follow_return(h, id, ReturnCheck::Registration);
-                    }
                 }
                 Some(Err(e)) => {
                     tracing::warn!(%id,%e,"test run needs recovery");
-                    worker.finish_job(h, &id, Err(e)).await;
+                    return worker.finish_job(h, &id, Err(e)).await;
                 }
                 Some(Ok(())) => {}
+            }
+            // Includes returns from admission, reuse and interrupted fetches.
+            if worker.line.borrow().returned.contains(&id) {
+                worker.follow_return(h, id, ReturnCheck::Registration);
             }
         });
     }
@@ -1235,7 +1237,7 @@ impl Worker {
         Ok(b)
     }
     /// Set `begun` before the record says that the run runs.
-    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, state: &JobState) -> Result<()> {
+    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
         // We are registered in active. If end already looked there, wait
         // for its settlement before reading the queue. Otherwise it sees
         // us and can cancel us even while we wait for this permit.
@@ -1253,7 +1255,6 @@ impl Worker {
         {
             return Ok(());
         }
-        state.confirmed_queued.store(true, Ordering::Relaxed);
         // Retire the previous attempt before this one can become running.
         self.retire_return(id)?;
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
@@ -1288,7 +1289,7 @@ impl Worker {
             {
                 replaced::check(h.as_ref(), &d.value, &b).await?;
                 // Only the answer starts it: until then it waited for the leader.
-                state.begun.store(true, Ordering::Relaxed);
+                begun.store(true, Ordering::Relaxed);
                 let Some(d) = self.begin(h.as_ref(), id, None).await? else {
                     return Ok(());
                 };
@@ -1307,7 +1308,7 @@ impl Worker {
                 // The newer build can be known before its event has ended this run.
                 replaced::check(h.as_ref(), r, &b).await?;
                 ensure!(!cancel.is_cancelled(), "ended");
-                state.begun.store(true, Ordering::Relaxed);
+                begun.store(true, Ordering::Relaxed);
                 let Some(d) = self.begin(h.as_ref(), id, Some(&mut turn)).await? else {
                     return Ok(());
                 };
@@ -1391,6 +1392,32 @@ impl Worker {
         });
     }
 
+    fn still_queued(&self, row: &Value) -> bool {
+        self.current(row) && row["status"] == "queued" && row["night_pending"].is_null()
+    }
+
+    // Shutdown sets stop before releasing the root. Hold the read guard
+    // through removal so a late observer cannot unlink a successor's marker.
+    fn retire_observed(&self, id: &str) -> Result<()> {
+        let stopped = self.stop.borrow();
+        if !*stopped {
+            self.retire_return(id)?;
+        }
+        Ok(())
+    }
+
+    // The ordinary claim watch ends at quiesce. This watch only removes
+    // waiters. Its initial value covers transfers since the preceding read.
+    async fn watch_return(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        let mut changes = h.doc_watch(&key(id)).await?;
+        while let Some(change) = changes.next().await {
+            if !self.still_queued(&change?.value) {
+                return self.retire_observed(id);
+            }
+        }
+        bail!("queue return watch ended")
+    }
+
     // Only the successor writes. Observers hold no place, never join
     // the drain and can drop a pending hub request at shutdown.
     fn follow_return(&self, h: Bus, id: String, check_for: ReturnCheck) {
@@ -1404,35 +1431,29 @@ impl Worker {
                 } else {
                     get(h.as_ref(), &id).await?
                 };
-                if matches!(check_for, ReturnCheck::Registration) {
-                    // Only remove here. A stale read must never undo end's
-                    // removal of this ID while the request was in flight.
-                    if !worker.current(&saved.value)
-                        || saved.value["status"] != "queued"
-                        || !saved.value["night_pending"].is_null()
+                if !worker.still_queued(&saved.value) {
+                    if matches!(check_for, ReturnCheck::PendingWrite)
+                        && worker.current(&saved.value)
+                        && saved.value["status"] == "running"
                     {
-                        let line = &worker.line;
-                        line.send_if_modified(|line| line.returned.remove(&id));
-                    }
-                    return Ok(Some(()));
-                }
-                if worker.current(&saved.value) {
-                    if saved.value["status"] == "queued" {
-                        if restore {
-                            // Startup already indexed this run. Order only
-                            // its dispatch with closure, never the hub write.
-                            let _intake = worker.intake.lock().await;
-                            if !*worker.quiet.borrow() {
-                                worker.dispatch(id.clone());
-                                return Ok(Some(()));
-                            }
-                        }
-                        worker.count_return(&id);
-                    } else if !restore && saved.value["status"] == "running" {
                         // The timed-out write may still commit.
                         return Ok(None);
                     }
+                    worker.retire_observed(&id)?;
+                    return Ok(Some(()));
                 }
+                if restore {
+                    // Order dispatch with closure, never the slow hub write.
+                    let _intake = worker.intake.lock().await;
+                    if !*worker.quiet.borrow() {
+                        worker.dispatch(id.clone());
+                        return Ok(Some(()));
+                    }
+                }
+                if !matches!(check_for, ReturnCheck::Registration) {
+                    worker.count_return(&id);
+                }
+                worker.watch_return(h.as_ref(), &id).await?;
                 Ok(Some(()))
             };
             let follow = async {
@@ -1518,6 +1539,7 @@ impl Worker {
             }
         };
         if !self.current(&saved.value) {
+            self.retire_return(id)?;
             return Ok(());
         }
         if saved.value["status"] == "running" && cancel.is_cancelled() {

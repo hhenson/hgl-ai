@@ -73,9 +73,10 @@ directories out: `checks` takes the second over (`literals`) and the first stays
 ## The rest of the repository
 
 In v3 the unit `repository` (`contracts/README.md`) gates paths outside `units/`, `kit/`
-and `contracts/`. The root `recipe.toml` checks test separation, deployment literals
-and structure. The root `tests.toml` runs the regression tests of the separation
-check. The landing rehearsal belongs to the root `integration.toml`.
+and `contracts/`. The root `recipe.toml` checks test separation, the context layer
+`AGENTS.md`, deployment literals and structure. The root `tests.toml` runs the regression
+tests of the separation check. The landing rehearsal belongs to the root
+`integration.toml`.
 The owner's landing settings, `units.repository.paths`, list what it covers, and v3
 refuses every other path (hgl-ai#3546, hgl-ai#3591):
 

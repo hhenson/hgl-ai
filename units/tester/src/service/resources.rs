@@ -753,7 +753,8 @@ mod tests {
         });
         h.doc_create(&key(id), row).await.unwrap();
         // Let registration see the queued row before blocking the job.
-        let activate = w.prepare(site.h.clone()).await.unwrap();
+        let cut = crate::cut::Cut::new(site.h.clone());
+        let activate = w.prepare(cut.clone()).await.unwrap();
         let point = if first_read {
             format!("get:{}", key(id))
         } else {
@@ -772,7 +773,25 @@ mod tests {
         assert_eq!(get(h, id).await.unwrap().value["status"], "queued");
         check_idle_interval(&site, &mut figures).await;
         if let Some(check) = observer {
+            // Transfer only after the observer has accepted a successful
+            // local read and consumed the current value of its new watch.
+            let changes = h.doc_watch(&key(id)).await.unwrap();
+            let seen = Arc::new(tokio::sync::Notify::new());
+            let signal = seen.clone();
+            cut.give_watch(changes.inspect(move |_| signal.notify_one()).boxed());
             check.open();
+            seen.notified().await;
+            let mut line = w.line.subscribe();
+            let mut d = get(h, id).await.unwrap();
+            d.value["host"] = "test-b".into();
+            d.value["claims"] = json!([{"host":"test-a"}]);
+            h.doc_update(&d.name, d.value, d.revision).await.unwrap();
+            line.changed().await.unwrap();
+            figures.show(h).await;
+            let row = site.row().await;
+            assert_eq!(row["used"], 1);
+            assert_eq!(row["waiting"], 0);
+            assert!(row["idle_since"].is_null());
         }
         drop(long);
         w.shutdown().await;
@@ -849,6 +868,55 @@ mod tests {
         assert_eq!(row["waiting"], 1);
         assert_eq!(row["used"], 0);
         assert!(row["idle_since"].is_string());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_finishing_a_shared_run_leaves_no_local_return_marker() {
+        for offline in [false, true] {
+            let site = Site::new();
+            let w = site.start();
+            let id = "20261218-181500-000025";
+            let name = key(id);
+            let row = json!({
+                "id":id,"host":"test-a","kind":"release","purpose":"artifact",
+                "status":"running","taking":true,"about":{"issue":12}
+            });
+            assert!(lane::shared(&row));
+            assert!(task(&row).is_none());
+            let dir = w.lane.take(&row).unwrap();
+            let h = site.h.as_ref();
+            let revision = h.doc_create(&name, row.clone()).await.unwrap();
+            let cut = crate::cut::Cut::new(site.h.clone());
+            let finish = |r: &mut Value| {
+                r["host"] = "test-b".into();
+                r["claims"] = json!([{"host":"test-a"}]);
+                r["status"] = "pass".into();
+                r["published"] = true.into();
+            };
+            if offline {
+                *cut.offline.lock().unwrap() = Some(name.clone());
+            } else {
+                cut.compete(&name, 0, finish);
+            }
+            w.quiesce();
+            let cancel = Cancel::default();
+            w.give_back(cut, id, dir, &cancel).await.unwrap();
+            w.shutdown().await;
+            let marker = w.return_marker(id);
+            if offline {
+                assert!(marker.exists());
+                let mut settled = row;
+                finish(&mut settled);
+                h.doc_update(&name, settled, revision).await.unwrap();
+                let next = site.start();
+                next.start(site.h.clone()).await.unwrap();
+                next.shutdown().await;
+            }
+            assert!(!marker.exists());
+            let saved = get(h, id).await.unwrap().value;
+            assert_eq!(saved["host"], "test-b");
+            assert_eq!(saved["status"], "pass");
+        }
     }
 
     #[tokio::test(start_paused = true)]
