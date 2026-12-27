@@ -199,7 +199,7 @@ Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940).
 
-`serve` holds `builder.lock` in its `root` until its last build has ended. It sends
+`serve` holds `builder.lock` in its `root` for as long as it takes work. It sends
 its `up` and answers `health` at once (#5257): while it holds `builder.lock` and reads
 the working copies and state, its `starting` check says `reads the working copies`, it
 gives any other request back and takes no event, and its `executor` check replaces that
@@ -207,8 +207,8 @@ once startup finishes and it takes work. Another
 `serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
 whose `standby` check says so, and touches nothing of the lane. It gives any other
 request back, for the other builder or for itself later, and takes no event. Once the
-other has ended, however it ended, the standby takes the lock and starts as any `serve`
-does: it reports `starting` while it ends the commands that were left and reads the
+other takes no more work, or has ended in any way, the standby takes the lock and starts as
+any `serve` does: it reports `starting` while it ends the commands that were left and reads the
 working copies, and then runs the builds that are still
 queued (#3229). A signal ends a standby at once. A standby reads its waits again as any
 builder does, with the last good ones for a bad table, but shows none on the hub.
@@ -231,12 +231,36 @@ is gone without letting the file go, it first ends the commands that were left. 
 both have the same roots, so no build starts until those commands are ended. If one is not
 proven gone and may write there, the builder also waits for its running builds and then takes
 new roots. A builder that loses its hold on the owner document starts no build any more while
-others finish theirs. For now
-`builder.lock` keeps two builders from running builds at once, so this waits for the second
-part of #4955.
+others finish theirs.
 
-From the signal until its last build ends the host starts no other build. So **the
-builder must not roll by itself** until the new one can build meanwhile (#4955).
+So **the new builder builds while the old one finishes** (#4955). After a stop or a handover
+the old one lets `builder.lock` go once it answers no request any more, no queued build can
+still start in it, and its work on landings, artifacts and left checkouts has stopped. From
+then on it works only for the builds whose files it holds, and a new owner document cancels
+none of them. Until then it does, as such an owner has another `root` or another machine.
+One that takes the record of such a build still ends it.
+After a second signal the old one does not wait to get that far: if a build is still between
+the queue and its start, or a landing or the end of a build that no job has is under way, it
+keeps the lock until it exits. In no case does it let the lock go while a removal of a checkout
+or a recipe activation still works in one.
+`resources.concurrency` counts the builds of both, so a host with one place starts its next
+build only when the old one's has ended. A build of the old one that waited for another's
+result and gets none goes back to the queue for the new one.
+
+The new builder answers for the old one's builds. It reads their logs and artifacts from the
+`root`. For an `end` it writes `doc.builder.end.<build>` and waits: the old builder watches
+that document, ends the build and writes its result. If the build went back to the queue
+meanwhile, the new one ends it. Whoever ends the build deletes the document after that. A
+queued build with such a document ends in place of its start, and a start deletes those of
+builds that have ended.
+
+- **With `remote` set the builder must not roll by itself.** The remote obeys only the newest
+  start, so the old builder keeps `builder.lock` until its last build has ended. From the
+  signal until then the host starts no other build.
+- **Roll to a version from before #4955 only when nothing runs on the host.** Such a builder
+  does not know the files in `live`, and ends the builds that a newer one still finishes as
+  not run. A roll that the helper takes back before the old builder got its signal is no such
+  case: that one still has `builder.lock`.
 
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
@@ -725,7 +749,8 @@ person (hgl-ai#6162):
 - A builder that never gave a sign, or whose sign holds, loses nothing. One that was
   told to stop renews its withdrawn sign while its last builds run, also at once when the
   waits change. That sign says for how long they are its own (`keeps_secs`, as long as
-  `waits.alive_for`).
+  `waits.alive_for`). After a handover it does so too, except while a sign of the new
+  builder holds. A builder that stops also counts the builds that another one here finishes.
 - The new build of a `fresh` that was saved and not submitted waits for its builder.
 - Update all builders together: one from before this rule does not know that a build it
   had can be another's when it comes back.
@@ -1251,6 +1276,6 @@ Linux only, as `usage` has no macOS build. It needs
 that `tests.toml` does not name. The same target builds the kit and the
 contracts of this tree by their plans and runs each suite from its pack, with
 the checkout gone.
-`serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll,
-and stops it by real signals (#4090). It runs on Linux only: its cap double says that
-it used a scope, which macOS does not have.
+`serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll and
+three for a second one, and stops it by real signals (#4090, #4955). It runs on Linux and
+macOS under a cap double, so it shows nothing of a Seatbelt profile.

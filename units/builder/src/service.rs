@@ -32,6 +32,7 @@ mod deadline;
 pub(crate) use alive::stand_in;
 mod fault;
 mod gone;
+mod handover;
 mod inventory;
 mod landing;
 pub(crate) use landing::{CLAIMS, claim_doc};
@@ -438,6 +439,9 @@ pub struct Worker {
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
+    /// Shared by the threads that work on a checkout for no build. See
+    /// [`Worker::on_checkout`].
+    checkouts: Arc<tokio::sync::RwLock<()>>,
     kept: Arc<owner::Kept>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
@@ -451,6 +455,11 @@ pub struct Worker {
     ending: Cancel,
     /// A successor owns the lane: its records are no longer this worker's to write.
     fenced: Cancel,
+    /// Another builder of this host may take work: only the builds whose files this one
+    /// holds are still its own.
+    handed: Arc<std::sync::atomic::AtomicBool>,
+    /// How many builds are between the queue and their start. See [`Worker::claim_as`].
+    claiming: Arc<tokio::sync::watch::Sender<usize>>,
     /// The revision of the owner document that this worker wrote, 0 before it did. The
     /// pending records that it took have it as `owner`.
     generation: Arc<std::sync::atomic::AtomicU64>,
@@ -487,6 +496,7 @@ impl Worker {
             retry_landing: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
+            checkouts: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
@@ -494,6 +504,8 @@ impl Worker {
             shutdown: Cancel::default(),
             ending: Cancel::default(),
             fenced: Cancel::default(),
+            handed: Default::default(),
+            claiming: Default::default(),
             generation: Default::default(),
             own: Default::default(),
         }
@@ -579,7 +591,9 @@ impl Worker {
         let h = self.own.lock().unwrap().clone().unwrap_or(h);
         let cancel = Cancel::default();
         let mut active = self.active.lock().unwrap();
-        if active.contains_key(&id) {
+        // Looked at with `active` held: see `Worker::claimed`. The build stays queued for the
+        // next start.
+        if self.shutdown.is_cancelled() || active.contains_key(&id) {
             return;
         }
         active.insert(id.clone(), cancel.clone());
@@ -616,6 +630,9 @@ impl Worker {
                 tracing::warn!(%id, "build left to the successor");
                 worker.leave(h.as_ref(), &id).await;
                 worker.forget_moved(h.as_ref(), &id).await;
+            } else if worker.handed_over() {
+                // Before the build's file is let go.
+                worker.end_obeyed(h.as_ref(), &id).await;
             }
         });
     }
@@ -919,9 +936,17 @@ impl Worker {
         Ok(QueuedAgain.into())
     }
     async fn run_queued(&self, h: Bus, id: &str, cancel: &Cancel, asked: u64) -> Result<()> {
-        let Some(mut d) = self.take_queued(h.as_ref(), id, cancel).await? else {
+        let Some((mut d, end_asked)) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        if end_asked {
+            // Its end was asked for while another builder had it, which gave it back. The
+            // record first: whoever finds the wish ends the build.
+            self.conclude(h.as_ref(), d, Some("ended")).await?;
+            return self
+                .insist(h.as_ref(), id, || self.forget_end(h.as_ref(), id))
+                .await;
+        }
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             return self.conclude(h.as_ref(), d, Some(&reason)).await;
         }
@@ -1134,16 +1159,20 @@ impl Worker {
                             &mut row,
                             asked,
                             cancel,
-                            self.slots.closed(),
+                            self.none_starts(),
                             None,
                         )
                         .await?;
+                    // A stop can have come as the place was given, or comes in the next lines.
+                    let both = both.filter(|_| !self.starts_none());
                     if both.is_some() {
                         deadline::resume(h.as_ref(), suspended.take());
                     }
                     self.settle_done(h.as_ref(), id, &mut row).await?;
                     waits_no_more(&mut d.value);
-                    let Some(both) = both else {
+                    let Some(both) = both.filter(|_| !self.starts_none()) else {
+                        // Its limit must not end a build that is the next builder's.
+                        deadline::queued();
                         // No place is given here any more. The next start takes it from the
                         // queue. What closed the places can be a hub that is away. The
                         // checkout went with the place, so a fault of tree must not end it.
@@ -1364,6 +1393,7 @@ impl Worker {
             }
         }
         drop(history);
+        self.forget_ends(h.as_ref()).await?;
         self.submit_later(&h, later).await?;
         self.free_kept(h.as_ref(), None).await;
         if h.host().is_some() {
@@ -2302,11 +2332,18 @@ impl Worker {
             r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
         };
         for r in rows.iter().filter(own).filter(|v| pending(v)) {
-            self.stop(h, field(r, "id")?).await?;
+            let id = field(r, "id")?;
+            // The caller tries again.
+            ensure!(
+                !self.not_followed_yet(id),
+                "another process of this host still runs the build {id}"
+            );
+            self.stop(h, id).await?;
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         let lane = self.lane.clone();
-        tokio::task::spawn_blocking(move || lane.remove_ended_place(&place)).await??;
+        self.on_checkout(move || lane.remove_ended_place(&place))
+            .await?;
         self.drop_task_outputs(h, repo, issue).await
     }
     async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
@@ -2515,11 +2552,11 @@ impl Worker {
                     .slots
                     .try_activation()
                     .context("another recipe activation is still running")?;
-                tokio::task::spawn_blocking(move || {
+                self.on_checkout(move || {
                     let _guard = guard;
                     admin.refresh(&of, &name)
                 })
-                .await??;
+                .await?;
                 if h.host().is_some() {
                     self.share_placements(h.as_ref(), Some(&unit)).await?;
                 }

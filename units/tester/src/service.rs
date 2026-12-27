@@ -1449,8 +1449,14 @@ impl Worker {
                 Err(e) => result = Err(e),
             }
         }
+        let queued = result.as_ref().is_ok_and(|d| d.value["status"] == "queued");
         if let Some(turn) = turn {
-            turn.queued = result.as_ref().is_ok_and(|d| d.value["status"] == "queued");
+            turn.queued = queued;
+        } else if queued && *self.quiet.borrow() {
+            // Reusing a leader's result takes no Turn. A stop during
+            // the read leaves this run for the next holder.
+            self.line
+                .send_if_modified(|line| line.returned.insert(id.to_owned()));
         }
         let d = result?;
         if !started {

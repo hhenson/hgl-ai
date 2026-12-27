@@ -106,6 +106,11 @@ impl Kept {
         self.0.lock().unwrap().contains_key(id)
     }
 
+    /// Leave all others to the next builder.
+    pub(super) fn only(&self, own: impl Fn(&str) -> bool) {
+        self.0.lock().unwrap().retain(|id, _| own(id));
+    }
+
     /// Changes after a build was added.
     pub(super) fn added(&self) -> tokio::sync::watch::Receiver<()> {
         self.1.subscribe()
@@ -192,6 +197,16 @@ impl Worker {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Another owner has the lane: end all that runs here, and write nothing of it.
+    pub(super) fn fence(&self) {
+        // Before the cancels: a cancelled build must find that its record now belongs to
+        // the successor.
+        self.fenced.cancel();
+        for c in self.active.lock().unwrap().values() {
+            c.cancel();
+        }
+    }
+
     /// Whether no other worker has taken the lane since this one did.
     pub(super) async fn leads(&self, h: &dyn Hub) -> Result<bool> {
         if self.fenced.is_cancelled() {
@@ -257,14 +272,15 @@ impl Worker {
         Ok(d)
     }
 
-    /// Take the queued record of build `id`. `None`: it is not this worker's to start. An
-    /// error of the hub says nothing of an accepted build, which waits for the next try.
+    /// Take the queued record of build `id`, and whether its end is asked for. `None`: it is
+    /// not this worker's to start. An error of the hub says nothing of an accepted build,
+    /// which waits for the next try.
     pub(super) async fn take_queued(
         &self,
         h: &dyn Hub,
         id: &str,
         cancel: &Cancel,
-    ) -> Result<Option<Doc>> {
+    ) -> Result<Option<(Doc, bool)>> {
         loop {
             let error = match self.claim_queued(h, id).await {
                 Err(error) if error.is::<HubError>() => error,
@@ -280,7 +296,7 @@ impl Worker {
         }
     }
 
-    async fn claim_queued(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+    async fn claim_queued(&self, h: &dyn Hub, id: &str) -> Result<Option<(Doc, bool)>> {
         if !self.leads(h).await? {
             return Ok(None);
         }
@@ -293,7 +309,11 @@ impl Worker {
         // Only the job itself takes its record. Another write to it here would make the
         // job's next one fail.
         let d = self.claim_record(h, d).await?;
-        Ok(queued(&d).then_some(d))
+        if !queued(&d) {
+            return Ok(None);
+        }
+        let end_asked = self.end_asked(h, id).await?;
+        Ok(Some((d, end_asked)))
     }
 
     /// Start the queued builds that an earlier owner still accepted after this one had
@@ -375,7 +395,8 @@ impl Worker {
             .filter(|(_, task)| task.is_none())
             .map(|(repo, _)| repo.clone());
         let lane = self.lane.clone();
-        if !all && main.is_none() {
+        // The shells are the next builder's too.
+        if !all && main.is_none() || self.handed_over() {
             return;
         }
         let rest = self.cleanup_attempt(h, async {
@@ -699,12 +720,7 @@ impl Worker {
             let fence = async {
                 while let Some(changed) = ownership.next().await {
                     if changed?.revision.0 != generation {
-                        // Before the cancels: a cancelled build must find that its
-                        // record now belongs to the successor.
-                        worker.fenced.cancel();
-                        for c in worker.active.lock().unwrap().values() {
-                            c.cancel();
-                        }
+                        worker.fence();
                         bail!("successor took over")
                     }
                 }

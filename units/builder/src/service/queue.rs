@@ -675,6 +675,13 @@ impl Places {
         true
     }
 
+    /// Wait until no recovery sweep works on a checkout.
+    pub(super) async fn swept(&self) {
+        let mut changed = self.0.subscribe();
+        let swept = changed.wait_for(|held| !held.writers.values().any(|sweep| *sweep));
+        swept.await.map(drop).expect("places alive");
+    }
+
     pub(super) async fn writer_done(&self, id: &str) {
         let mut changed = self.0.subscribe();
         changed
@@ -906,7 +913,7 @@ impl Worker {
     }
 
     /// Wait for [`Worker::starts_none`].
-    async fn none_starts(&self) {
+    pub(super) async fn none_starts(&self) {
         tokio::select! {
             () = self.closed() => {}
             () = self.slots.closed() => {}
@@ -968,6 +975,8 @@ impl Worker {
         let turn = turn(&d.value);
         let mut peer_turn = None;
         let mut row = Row::of(d);
+        // Before the first look at `starts_none`: see `Worker::claimed`.
+        let _claiming = handover::Claiming::new(self);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
             if self.starts_none() {

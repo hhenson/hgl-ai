@@ -721,6 +721,13 @@ mod tests {
         w.quiesce();
         w.drained().await;
         assert_eq!(get(h, id).await.unwrap().value["status"], "queued");
+        check_idle_interval(&site, &mut figures).await;
+        drop(long);
+        w.shutdown().await;
+    }
+
+    async fn check_idle_interval(site: &Site, figures: &mut Following) {
+        let h = site.h.as_ref();
         let since = utc_stamp(site.clock.now());
         figures.show(h).await;
         site.clock.advance(chrono::Duration::seconds(180));
@@ -730,8 +737,48 @@ mod tests {
         assert_eq!(row["waiting"], 1);
         assert_eq!(row["queue_stall_seconds"], 180);
         assert_eq!(row["idle_since"], since);
-        drop(long);
-        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_reuse_counts_only_a_still_queued_run() {
+        for ended in [false, true] {
+            let site = Site::new();
+            site.file("slots=2");
+            let w = site.start();
+            let h = site.h.as_ref();
+            let mut figures = Following::new(&w);
+            figures.take(h, None).await.unwrap();
+            let mut long = w.enter("long");
+            long.acquire(&Cancel::default()).await.unwrap();
+            long.queued = false;
+
+            let id = "20261218-181500-000023";
+            let mut row = json!({"id":id,"host":"test-a","status":"queued"});
+            if ended {
+                not_run(&mut row, "ended", Some("ended"));
+            }
+            h.doc_create(&key(id), row.clone()).await.unwrap();
+            let read = site.memory.gate(&format!("get:{}", key(id)));
+            // A leader has answered. The follower enters begin without a place.
+            let begin = w.begin(h, id, None);
+            tokio::pin!(begin);
+            tokio::select! {
+                () = read.reached() => {}
+                _ = &mut begin => panic!("begin finished before the run read"),
+            }
+            w.quiesce();
+            read.open();
+            assert!(begin.await.unwrap().is_none());
+            assert_eq!(get(h, id).await.unwrap().value, row);
+            if ended {
+                figures.show(h).await;
+                let shown = site.row().await;
+                assert_eq!(shown["waiting"], 0);
+                assert!(shown["idle_since"].is_null());
+            } else {
+                check_idle_interval(&site, &mut figures).await;
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

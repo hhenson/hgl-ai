@@ -3190,6 +3190,9 @@ impl Unit for Dispatch {
     }
     async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
         self.tuning.refresh();
+        if req.env.kind == crate::ready_placement::REQUEST {
+            return crate::ready_placement::answer(req, self.tuning.get());
+        }
         if req.env.kind == "req.coordinator.review" {
             return Box::pin(Handling::new(self).take_review(ctx.hub.as_ref(), req)).await;
         }

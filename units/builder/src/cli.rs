@@ -234,7 +234,7 @@ async fn clear_handover(h: &dyn Hub, key: &str) -> Result<()> {
 }
 /// Serve until the first of `stops`, a handover or a failure, and then until the last
 /// build that runs has ended. While another builder has `builder.lock`, this one is a
-/// standby.
+/// standby. The lock goes as soon as only the builds that run are left.
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
     cfg: Settings,
@@ -276,7 +276,7 @@ pub(crate) async fn serve(
                 Some(lock) => lock,
                 None => {
                     let lock = standby::lock(path).await?;
-                    tracing::info!("the other builder has ended: taking work");
+                    tracing::info!("builder.lock is free: taking work");
                     unit.starting();
                     clear_handover(h.as_ref(), &key).await?;
                     lock
@@ -300,7 +300,7 @@ pub(crate) async fn serve(
             Some(()) = stops.next() => Ok(None),
         }
     };
-    let (_lock, lane) = match begun {
+    let (lock, lane) = match begun {
         Ok(Some(begun)) => begun,
         // No build runs yet.
         other => {
@@ -313,6 +313,9 @@ pub(crate) async fn serve(
             return display(json!({"stopped":true}));
         }
     };
+    // A remote obeys only the newest start, so there the lock stays until the last build ends.
+    let local = lane.cfg.remote.is_none();
+    let mut lock = Some(lock);
     let worker = Worker::new(lane);
     // From here on a start can run builds, so a stop waits for it and for them.
     let obeying = tokio::spawn(obey(worker.clone(), stops));
@@ -365,6 +368,9 @@ pub(crate) async fn serve(
         Ok(())
     }
     .await;
+    // A handover or a failure is no signal, and requests can take long to end. A build that
+    // needs a place again goes back to the queue from now on.
+    worker.close();
     // Without a finished start this builder has given no sign of life.
     if owning.is_some()
         && let Err(error) = worker.withdraw(h.as_ref()).await
@@ -385,7 +391,28 @@ pub(crate) async fn serve(
     }
     tracing::info!("no request is taken any more: exiting after the running builds");
     worker.quiesce();
-    worker.drained().await;
+    // After a start that failed the lock stays: it may have left more than its builds.
+    if let Some(ownership) = &mut owning
+        && local
+        && worker.hand_over(h.as_ref(), ownership).await
+    {
+        // Last of all: the next builder starts at once.
+        drop(lock.take());
+        tracing::info!("builder.lock is free: another builder takes work");
+        worker.finish_held(h.as_ref()).await;
+    } else {
+        tokio::select! {
+            biased;
+            () = worker.drained() => {}
+            () = worker.ended_running() => {
+                // It can be at the end of a build that waits for the hub.
+                if let Some(ownership) = &owning {
+                    ownership.abort();
+                }
+                worker.drained().await;
+            }
+        }
+    }
     worker.share_peaks(h.as_ref()).await;
     if let Some(ownership) = owning
         && !ownership.is_finished()
