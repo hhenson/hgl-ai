@@ -538,3 +538,113 @@ async fn a_step_binds_no_worker_to_a_login_that_is_signed_out() {
     assert!(why.contains("signed-out"), "{why}");
     assert_eq!(binds(&p), 0);
 }
+
+/// #6139: an active task waiting for an account at its limit does not stop a
+/// new task on disjoint accounts, while keeping the first claim on the account
+/// it waits for.
+#[tokio::test]
+async fn a_task_waiting_for_an_account_does_not_block_disjoint_starts() {
+    let (mut p, unit, ctx, m) = setup().await;
+    let now = ctx.hub.clock().now();
+    let mut usage =
+        example("usage/doc.usage.account.v1.examples/ok/v3-login-under-a-second-user.json");
+    usage["runtime"] = json!("agy");
+    usage["account"] = json!("0000000000aa");
+    usage["host"] = json!("host-c");
+    usage["login"] = json!("gemini-a");
+    usage["user"] = json!("hgl");
+    usage["observed_at"] = json!(utc_stamp(now));
+    usage["collected_at"] = json!(utc_stamp(now));
+    p.connect("usage")
+        .doc_create("doc.usage.account.agy.0000000000aa", usage)
+        .await
+        .unwrap();
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+        r["dispatch_hold"]["holds"] = json!([]);
+        r["models"]["gemini-4-neon"] = json!({"family":"gemini"});
+        r["accounts"]["claude-a"]
+            .as_object_mut()
+            .unwrap()
+            .remove("models");
+        // Designer control seat holds 1 slot on codex-b; workers = 2 leaves
+        // exactly 1 task slot on codex-b.
+        r["accounts"]["codex-b"]["workers"] = json!(2);
+        r["accounts"]["gemini-a"] = json!({
+            "host":"host-c","user":"hgl","runtime":"agy","plan":"pro","workers":2
+        });
+        r["mix"] = json!([
+            {"role":"impl","class":"complex","models":[{"model":"claude-opus-5-5","accounts":["claude-a"]}]},
+            {"role":"review-final","class":"complex","models":[{"model":"gpt-6.2-sol","accounts":["codex-b"]}]},
+            {"role":"impl","class":"standard","models":[{"model":"claude-opus-5-5","accounts":["claude-b"]}]},
+            {"role":"review-final","class":"standard","models":[{"model":"gemini-4-neon","accounts":["gemini-a"]}]}
+        ]);
+    })
+    .await;
+    let answering = p.answer_requests(&unit).await;
+
+    // Task 2385 (complex: claude-a + codex-b) starts first.
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+
+    // codex-b hits its limit for 1 hour of virtual time.
+    readings(&p, &ctx, |r| {
+        if r["login"] == "codex-b" {
+            r["exhaustion"] = json!([{"scope":"all","window":"week",
+                "observed_at":utc_stamp(now),"resets_at":utc_stamp(now + HOUR)}]);
+        }
+    })
+    .await;
+
+    // Task 77 (standard: claude-b + gemini-a) uses disjoint accounts and starts.
+    let mut disjoint = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    disjoint.body["names"] = json!(["complexity:standard", "ready", "risk:ordinary", "tooling"]);
+    assert_eq!(dispatch().handle(&ctx, &disjoint).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 77]);
+
+    // Task 66 (complex: needs codex-b too) parks for allowance with its own
+    // reason, not task 2385's.
+    let overlapping = label(&p, &m, 3, ("hgl-ai", 66)).await;
+    assert_eq!(dispatch().handle(&ctx, &overlapping).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 77]);
+    let park_for = |p: &Player, issue: u64| {
+        p.hub
+            .stored()
+            .into_iter()
+            .map(|s| s.decode().unwrap())
+            .rfind(|m| {
+                m.body["action"] == "park"
+                    && m.env.about.as_ref().and_then(|a| a.issue) == Some(issue)
+            })
+            .unwrap()
+    };
+    let park = park_for(&p, 66);
+    assert_eq!(park.body["for"], "allowance");
+    let why = park.body["reason"].as_str().unwrap();
+    assert!(why.contains("hgl-ai#66 review-final"), "{why}");
+    assert!(!why.contains("hgl-ai#2385"), "{why}");
+
+    // Virtual time passes the reset: codex-b is usable again, but task 2385
+    // keeps the first claim on codex-b's single task slot so task 66 stays
+    // held for task 2385 rather than starving it.
+    let wake = reset(&p, &ctx, async {
+        p.clock.advance(HOUR);
+    })
+    .await;
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 77]);
+    let held = park_for(&p, 66);
+    assert_eq!(held.body["for"], "room");
+    let why = held.body["reason"].as_str().unwrap();
+    assert!(
+        why.contains("hgl-ai#66 review-final") && why.contains("held for hgl-ai#2385 review-final"),
+        "{why}"
+    );
+
+    // Once task 2385 ends, codex-b is free and task 66 starts.
+    let done = end(&m, 50, true);
+    assert_eq!(dispatch().handle(&ctx, &done).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 77, 66]);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}

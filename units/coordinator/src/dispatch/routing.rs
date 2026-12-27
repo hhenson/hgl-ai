@@ -577,6 +577,7 @@ fn plan_item(
     read: Option<&contract_read::Gate>,
     // Set to whether the review asked for is the last of its path.
     last: &mut bool,
+    waiting: &mut BTreeMap<String, BTreeSet<crate::allowance::Offered>>,
 ) -> Result<Option<Intent>, Why> {
     if checked.conflict {
         return Err("conflicting evidence for review request".into());
@@ -610,6 +611,8 @@ fn plan_item(
         return Ok(read.reason(c, pool.rules, &tuning));
     }
     let mut waits = false;
+    let mut stage_waits = BTreeMap::new();
+    let mut allowance_wait = false;
     alternatives_for(
         doc,
         &checked.change,
@@ -634,14 +637,20 @@ fn plan_item(
             let w = row.task.worker(&row_stage.role(index));
             let seat = w.seat();
             let key = seat.key()?;
-            let b = pool.pick_reviewer(&w, c.class.complexity, |b| {
-                let model = b.model.as_deref().ok_or("no reviewer model")?;
-                let family = pool.rules.family(model)?;
-                b.account.as_ref().ok_or("no reviewer account")?;
-                let prospective =
-                    row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
-                refuses(&prospective).map_or(Ok(()), Err)
-            })?;
+            let b = pool.pick_reviewer_waiting(
+                &w,
+                c.class.complexity,
+                &mut stage_waits,
+                &mut allowance_wait,
+                |b| {
+                    let model = b.model.as_deref().ok_or("no reviewer model")?;
+                    let family = pool.rules.family(model)?;
+                    b.account.as_ref().ok_or("no reviewer account")?;
+                    let prospective =
+                        row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
+                    refuses(&prospective).map_or(Ok(()), Err)
+                },
+            )?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
             let family = b.model.as_deref().map(|m| pool.rules.family(m));
             if let Some(Ok(family)) = family
@@ -667,6 +676,11 @@ fn plan_item(
             return Ok(read.reason(c, pool.rules, &tuning));
         }
         let mut pass = Intent::refused(c, pool.rules, why, tuning.escalation_bytes);
+        if allowance_wait && matches!(pass.waits, Some(For::Room | For::Allowance)) {
+            for (role, offers) in stage_waits {
+                waiting.entry(role).or_default().extend(offers);
+            }
+        }
         pass.missing = Some(Missing {
             rule: rule.clone(),
             path: path.clone(),
@@ -1131,6 +1145,7 @@ impl Handling<'_> {
         let mut early = false;
         // What usage holds back, while a request waits that ran out of it.
         let mut spent = BTreeSet::new();
+        let mut waiting_offers = BTreeMap::new();
         // The reviewers that this is no first round for, and the place of the
         // Ready that a review asked for now is for.
         let mut known_reviewers = BTreeSet::new();
@@ -1202,7 +1217,8 @@ impl Handling<'_> {
             snapshot.tasks.insert(task.clone(), work);
             self.reading.restore(hub, task, &mut snapshot).await?;
             let usage = self.reading.usage(hub).await?;
-            let signed_out = allowance::signed_out(hub).await?;
+            let (signed_out, waiting) = allowance::state(hub).await?;
+            snapshot.waiting_offers = waiting;
             // List waits using the same instant at which the picker saw the limit.
             let now = hub.clock().now();
             if j.row.routing.quota.is_some() {
@@ -1408,9 +1424,18 @@ impl Handling<'_> {
                     }
                     let open = facts.open_finding;
                     let next = match &doc {
-                        Some(doc) => {
-                            plan_item(&j.row, c, doc, &facts, &pool, base, tuning, read, &mut last)?
-                        }
+                        Some(doc) => plan_item(
+                            &j.row,
+                            c,
+                            doc,
+                            &facts,
+                            &pool,
+                            base,
+                            tuning,
+                            read,
+                            &mut last,
+                            &mut waiting_offers,
+                        )?,
                         // No review is due, but contradictions stop the ask.
                         None if facts.conflict => {
                             return Err("conflicting evidence for landing".into());
@@ -1461,8 +1486,9 @@ impl Handling<'_> {
             let refused = |i: &Intent| i.waits.is_some() || i.missing.is_some();
             if ![&review, &sendback].into_iter().flatten().any(refused) {
                 spent.clear();
+                waiting_offers.clear();
             }
-            if j.row.routing.await_usage(trigger, spent) {
+            if j.row.routing.await_usage(trigger, spent, waiting_offers) {
                 rev = j.save(hub, Some(rev)).await?;
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;

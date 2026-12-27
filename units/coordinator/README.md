@@ -12,7 +12,11 @@ The kit runs the service. The host file supplies `[coordinator.hub]`,
 The rules supply the mix, model families and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct
-worker. Admission requires room for all reviews at once. For work in
+worker. Admission requires room for the new task's own writer and reviews
+without taking an account slot claimed by an older active task (including
+accounts an older task waits for), so a task waiting for an account holds only
+work that needs the same account; when held for another task, the refusal names
+what the task waits for and which task holds it (#6139). For work in
 hand, the picker counts how many tasks can land by fitting each task's
 remaining reviews together and releasing its slots on landing. It takes
 the first candidate in preference order that maximizes this count and

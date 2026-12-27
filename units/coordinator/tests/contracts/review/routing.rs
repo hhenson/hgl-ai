@@ -1102,6 +1102,37 @@ async fn bridge_wrote(p: &Player, request: &Message) {
         .unwrap();
 }
 
+/// Deliver the writer turn and pull-request events for a task, returning its
+/// Ready event separately so callers can advance time before delivery.
+async fn prepare_pr(p: &Player, ctx: &Ctx, issue: u64, pull: u64) -> Message {
+    let mut wrote = writer(0);
+    wrote.body["family"] = json!("gpt");
+    wrote.body["id"] = json!(format!("20261220T090000Z-w{issue}"));
+    for key in ["seat", "task"] {
+        wrote.body[key]["issue"] = json!(issue);
+    }
+    wrote.env.about = None;
+    let mut unlabelled = pr(0, "unlabelled", HEAD, None);
+    let mut opened = pr(0, "opened-with-files", HEAD, Some(issue));
+    let mut main = pr(0, "read", HEAD, Some(issue));
+    for m in [&mut unlabelled, &mut opened, &mut main] {
+        m.env.about.as_mut().unwrap().pr = Some(pull);
+    }
+    for (n, m) in [&mut wrote, &mut unlabelled, &mut opened, &mut main]
+        .into_iter()
+        .enumerate()
+    {
+        m.env.id = format!("{issue}-{n}");
+        inject(p, m);
+        landing::give(ctx, m).await;
+    }
+    let mut asks = ready(0, HEAD, Some(pull));
+    asks.env.about.as_mut().unwrap().issue = Some(issue);
+    asks.body = json!({"text": "Ready"});
+    asks.env.id = format!("{issue}-4");
+    asks
+}
+
 #[tokio::test]
 async fn findings_wait_for_a_new_head_then_stamp_scope_and_reuse_the_worker() {
     next_round(true).await;
