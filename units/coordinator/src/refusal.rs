@@ -2,7 +2,7 @@
 //! this head is the author's to correct. Never read authority from the line.
 use crate::{
     evt::{At, Origin},
-    lander::{Answer, What},
+    lander::{ANSWERS, Answer, What},
     redact::single_line,
     review::Visit,
 };
@@ -220,11 +220,13 @@ impl Refusals {
 
     /// Find the EVT of each status that an earlier version saved without it.
     pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
-        for (request, a) in &mut self.heard {
-            if a.origin.is_none() {
-                let is = |m: &Message| m.body["request"] == **request;
-                a.origin = Some(Origin::of_answer(hub, a.seq, is).await?);
-            }
+        for a in self.heard.values_mut().filter(|a| a.origin.is_none()) {
+            let same = |m: &Message| {
+                let there = crate::lander::read(m).ok().flatten();
+                there.is_some_and(|there| there == *a)
+            };
+            let found = Origin::of_place(hub, &ANSWERS, a.seq, same).await?;
+            a.origin = Some(found);
         }
         Ok(())
     }

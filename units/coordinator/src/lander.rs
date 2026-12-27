@@ -14,6 +14,9 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The kinds of the lander's answers that keep an ask in its queue.
+pub(crate) const ANSWERS: [&str; 2] = ["evt.lander.status", "evt.lander.refused"];
+
 /// One statement about the ask for a pull request at a head. The lander can
 /// omit the task, so a reader finds it by repository and pull request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

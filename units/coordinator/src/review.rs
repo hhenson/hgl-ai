@@ -3,6 +3,7 @@
 use crate::{
     Assessment, LandingSettings, Requirement, Rules, Task,
     events::Landing,
+    evt::{At, Origin},
     pull::{Current, Observation, Pull},
     writers::Writers,
 };
@@ -114,6 +115,9 @@ impl Visit {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Ready {
     at: u64,
+    /// The EVT that `at` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     pr: Option<u64>,
     topic: Option<(String, String)>,
 }
@@ -511,7 +515,34 @@ impl History {
         Ok(Ok(first || changed || moved))
     }
 
-    pub fn ready(&mut self, m: &Message) -> Result<bool, &'static str> {
+    /// Find the EVT of each Ready that an earlier version saved without it.
+    pub async fn date(&mut self, hub: &dyn Hub) -> anyhow::Result<()> {
+        for (head, claims) in &mut self.ready {
+            for r in claims.iter_mut().filter(|r| r.origin.is_none()) {
+                let same = |m: &Message| {
+                    let about = m.env.about.as_ref();
+                    about.is_some_and(|a| a.head.as_ref() == Some(head) && a.pr == r.pr)
+                };
+                let found = Origin::of_place(hub, &["evt.roles.ready"], r.at, same).await?;
+                r.origin = Some(found);
+            }
+        }
+        Ok(())
+    }
+
+    /// The place of the Ready at this head that was selected, with its EVT.
+    pub fn ready_place(&self, head: &str, seq: u64) -> At {
+        let claims = self.ready.get(head).into_iter().flatten();
+        let places = claims.filter(|r| r.at == seq).map(|r| At {
+            seq,
+            origin: r.origin,
+        });
+        places
+            .reduce(At::or_newer)
+            .unwrap_or(At { seq, origin: None })
+    }
+
+    pub fn ready(&mut self, m: &Message, origin: Origin) -> Result<bool, &'static str> {
         let about = m.env.about.as_ref().unwrap();
         let head = about.head.as_ref().unwrap();
         if !self.seen.insert(m.env.id.clone()) {
@@ -528,11 +559,25 @@ impl History {
             .iter_mut()
             .find(|r| r.pr == about.pr && r.topic == topic)
         {
-            claim.at = claim.at.max(m.place.seq);
+            let (old, new) = (
+                At {
+                    seq: claim.at,
+                    origin: claim.origin,
+                },
+                At {
+                    seq: m.place.seq,
+                    origin: Some(origin),
+                },
+            );
+            // The visit goes by the places alone. The EVT is of the one kept.
+            if new.seq > old.seq || (new.seq == old.seq && new.newer(&old)) {
+                (claim.at, claim.origin) = (new.seq, new.origin);
+            }
         } else {
             claims.push(Ready {
                 pr: about.pr,
                 at: m.place.seq,
+                origin: Some(origin),
                 topic,
             });
         }

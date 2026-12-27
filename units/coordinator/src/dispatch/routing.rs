@@ -867,15 +867,21 @@ impl Handling<'_> {
                     if let Ok(Fact::Receipt(t, seen)) = fact(&m)
                         && t == *task
                     {
-                        found.push((m.env.id, *seen));
+                        found.push((m, *seen));
                     }
                 })
                 .await?;
+            // They are judged at once, so they need their EVT now.
+            let mut dated = Vec::new();
+            for (m, mut seen) in found {
+                seen.origin = Some(crate::evt::Origin::read(hub, &m).await?);
+                dated.push((m.env.id, seen));
+            }
             j.row.proofs.folded(
                 next.from,
                 next.cutoff,
                 gap,
-                found,
+                dated,
                 tuning.round_evidence_bytes,
             );
             changed = true;
@@ -1402,7 +1408,7 @@ impl Handling<'_> {
             .map(|(c, (evidence, newest))| Ask {
                 change: c,
                 evidence,
-                newest: newest.or_newer(j.row.ready_place(c.ready_at)),
+                newest: newest.or_newer(j.row.review.ready_place(&c.head, c.ready_at)),
                 rules: rules_doc.revision,
                 main,
                 known,

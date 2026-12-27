@@ -9,7 +9,7 @@ use crate::{
     again::Later,
     events::AskedBy,
     evt::{At, Origin},
-    lander::{Answer as Said, Review, Signoff, What},
+    lander::{ANSWERS, Answer as Said, Review, Signoff, What},
     proof::Checked,
     refusal::{Refusal, Refusals},
     review::Visit,
@@ -95,6 +95,36 @@ struct Origins {
     unsigned: Option<Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signoff: Option<Origin>,
+}
+
+/// An answer of the lander that EVT holds.
+enum Word {
+    Status(Said),
+    Refused(Refusal),
+}
+
+impl Word {
+    fn request(&self) -> Option<&str> {
+        match self {
+            Self::Status(a) => a.request.as_deref(),
+            Self::Refused(r) => Some(&r.request),
+        }
+    }
+
+    /// Whether it finds no review that counts.
+    fn denies(&self) -> bool {
+        match self {
+            Self::Status(a) => {
+                matches!(a.what, What::Status(Review::Missing | Review::Wrote(_), _))
+            }
+            Self::Refused(r) => r.failure == "review",
+        }
+    }
+
+    /// Whether it finds no signoff that counts.
+    fn unsigned(&self) -> bool {
+        matches!(self, Self::Status(a) if matches!(a.what, What::Status(_, Signoff::Missing)))
+    }
 }
 
 /// The gate of this head that was not run. Nothing runs for the change until
@@ -219,23 +249,86 @@ impl Land {
 
     /// Find the EVT of each place that an earlier version saved without it.
     async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
-        let is = |m: &Message| {
-            let about = m.env.about.as_ref();
-            about.is_some_and(|a| a.pr == Some(self.pr) && a.head.as_ref() == Some(&self.head))
+        let o = &self.origins;
+        // A denial and a signoff that did not count can be of the step before,
+        // whose request is not known here.
+        let origins = Origins {
+            status: self
+                .origin(hub, self.status.0, o.status, |w| self.says(w))
+                .await?,
+            denied: self
+                .origin(hub, self.denied_at, o.denied, Word::denies)
+                .await?,
+            missing: self
+                .origin(hub, self.missing.unwrap_or(0), o.missing, |w| {
+                    matches!(w, Word::Status(..)) && self.names(w.request()) && w.denies()
+                })
+                .await?,
+            unsigned: self
+                .origin(hub, self.unsigned.unwrap_or(0), o.unsigned, |w| {
+                    self.names(w.request()) && w.unsigned()
+                })
+                .await?,
+            signoff: self
+                .origin(hub, self.signoff_after, o.signoff, Word::unsigned)
+                .await?,
         };
-        let o = &mut self.origins;
-        for (seq, origin) in [
-            (self.status.0, &mut o.status),
-            (self.denied_at, &mut o.denied),
-            (self.missing.unwrap_or(0), &mut o.missing),
-            (self.unsigned.unwrap_or(0), &mut o.unsigned),
-            (self.signoff_after, &mut o.signoff),
-        ] {
-            if seq > 0 && origin.is_none() {
-                *origin = Some(Origin::of_answer(hub, seq, is).await?);
-            }
-        }
+        self.origins = origins;
         Ok(())
+    }
+
+    /// The EVT of this place, if it is `known` or EVT holds the same word there.
+    async fn origin(
+        &self,
+        hub: &dyn Hub,
+        seq: u64,
+        known: Option<Origin>,
+        same: impl Fn(&Word) -> bool,
+    ) -> Result<Option<Origin>> {
+        if seq == 0 || known.is_some() {
+            return Ok(known);
+        }
+        let is = |m: &Message| self.word(m).is_some_and(|w| same(&w));
+        let found = Origin::of_place(hub, &ANSWERS, seq, is).await?;
+        Ok(Some(found))
+    }
+
+    /// What this event says of the step's head.
+    fn word(&self, m: &Message) -> Option<Word> {
+        if let Ok(r) = Refusal::read(m) {
+            return (r.pr == self.pr && r.head == self.head).then_some(Word::Refused(r));
+        }
+        let a = crate::lander::read(m).ok()??;
+        (a.pr == self.pr && a.head.as_ref() == Some(&self.head)).then_some(Word::Status(a))
+    }
+
+    /// Whether the step holds what this answer says, as its newest status.
+    fn says(&self, w: &Word) -> bool {
+        if !self.names(w.request()) {
+            return false;
+        }
+        let a = match w {
+            Word::Refused(r) => return r.retry && w.denies() && self.denied_at >= r.seq,
+            Word::Status(a) => a,
+        };
+        let What::Status(review, signoff) = &a.what else {
+            return false;
+        };
+        let missing = self.missing == Some(a.seq);
+        let chain = self.status.1.as_ref();
+        let reviewed = match review {
+            Review::Holds => self.missing.is_none() && chain.is_none() && self.denied_at == 0,
+            Review::Unjudged => self.missing.is_none() && chain.is_none(),
+            Review::Breaks(at) => chain == Some(at),
+            Review::Missing => missing,
+            Review::Wrote(wrote) => missing && wrote.iter().all(|f| self.wrote.contains(f)),
+        };
+        reviewed
+            && match signoff {
+                Signoff::Holds => self.unsigned.is_none() && self.signoff_after == 0,
+                Signoff::Unjudged => self.unsigned.is_none(),
+                Signoff::Missing => self.unsigned == Some(a.seq),
+            }
     }
 
     fn answered(&mut self, a: &Said) {

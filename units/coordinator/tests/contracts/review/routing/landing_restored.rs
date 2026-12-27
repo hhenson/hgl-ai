@@ -43,7 +43,7 @@ async fn unmark(ctx: &Ctx) {
     fn strip(v: &mut Value) {
         match v {
             Value::Object(o) => {
-                for key in ["origin", "origins", "readied"] {
+                for key in ["origin", "origins"] {
                     o.remove(key);
                 }
                 o.values_mut().for_each(strip);
@@ -284,11 +284,11 @@ async fn a_signoff_counts_against_the_landers_word_of_its_own_evt() {
         m.body["evidence"] = json!("Read again at this head.");
         m
     };
-    // The old signoff is above the fresh word, or the old word is above the
-    // fresh signoff.
-    for high in [true, false] {
+    // The old signoff is above the fresh word, also at the place of the next
+    // signoff, or the old word is above the fresh signoff.
+    for (first, high) in [(81, true), (55, true), (45, false)] {
         let (mut p, unit, ctx, _a) = console_asked().await;
-        give(&ctx, &arch(if high { 81 } else { 45 }, HEAD)).await;
+        give(&ctx, &arch(first, HEAD)).await;
         assert_eq!(notes(&p), 1, "{high}");
         if high {
             remake(&p);
@@ -299,7 +299,13 @@ async fn a_signoff_counts_against_the_landers_word_of_its_own_evt() {
         }
         assert_eq!((notes(&p), told(&p).len()), (2, 0), "{high}");
         assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
-        give(&ctx, &again(54)).await;
+        // A copy of the old signoff is no new one.
+        let mut copy = arch(54, HEAD);
+        copy.env.id = "copied".into();
+        give(&ctx, &copy).await;
+        assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
+        assert_eq!((notes(&p), told(&p).len()), (2, 0), "{high}");
+        give(&ctx, &again(55)).await;
         assert!(standing(&ctx).await["routing"]["signoff"].is_null());
         assert_eq!((notes(&p), told(&p).len()), (2, 0), "{high}");
         keeps_contracts(&mut p, &unit);
@@ -330,5 +336,114 @@ async fn a_late_or_repeated_refusal_does_not_take_a_newer_status_back() {
             m.place.seq
         );
     }
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn another_answer_at_the_place_of_an_unmarked_one_counts() {
+    // The step holds the old status, or takes it up with its entry later.
+    for adopted in [false, true] {
+        let (mut p, unit, ctx, _a) = if adopted {
+            console_asked().await
+        } else {
+            queued(carries).await
+        };
+        let main = if adopted { MAIN } else { LATER };
+        let said = |receipt: &str| {
+            let m = stands(91, main, receipt);
+            if adopted {
+                names(m, "console-ask")
+            } else {
+                re(&p, m)
+            }
+        };
+        give(&ctx, &said("holds")).await;
+        unmark(&ctx).await;
+        let mut missing = said("missing");
+        missing.env.id = "fresh-missing".into();
+        if adopted {
+            missing.body["review"] = json!({"wrote":["independent"]});
+        }
+        remake(&p);
+        upgrade(&p, 89);
+        inject(&p, &mut missing);
+        assert_eq!(missing.place.seq, 91);
+        // Another event loads the row first.
+        give(&ctx, &changed(60)).await;
+        give(&ctx, &missing).await;
+        if adopted {
+            assert_eq!(asks(&p).len(), 1);
+            give(&ctx, &arch(92, HEAD)).await;
+        }
+        let step = land(&ctx).await;
+        assert_eq!(
+            (&step["status"], &step["denied_at"], &step["missing"]),
+            (&json!([91, null]), &json!(91), &json!(91)),
+            "{adopted}"
+        );
+        assert_eq!(asks(&p).len(), 2, "{adopted}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_copied_review_is_as_old_as_its_original() {
+    let (mut p, unit, ctx, _a) = queued_at(carries, 81).await;
+    remake(&p);
+    give(&ctx, &re(&p, stands(53, LATER, "missing"))).await;
+    assert_eq!(asks(&p).len(), 2);
+    let mut copy = receipt(&asks(&p)[0], 54, NEON, "clean");
+    copy.env.id = "copied".into();
+    give(&ctx, &copy).await;
+    assert!(!standing(&ctx).await["routing"]["review"].is_null());
+    // The new review comes at the place that the old one had.
+    let mut fresh = receipt(&asks(&p)[1], 81, NEON, "clean");
+    fresh.env.id = "fresh".into();
+    give(&ctx, &fresh).await;
+    let row = standing(&ctx).await;
+    assert!(row["routing"]["review"].is_null());
+    assert_eq!(row["proofs"]["conflict"], false);
+    assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_signoff_found_in_the_history_counts_at_once() {
+    let (mut p, unit, ctx, _a) = console_asked().await;
+    give(&ctx, &arch(45, HEAD)).await;
+    let missing = names(entries::signs(91, "missing"), "console-ask");
+    give(&ctx, &missing).await;
+    assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
+    remake(&p);
+    upgrade(&p, 52);
+    let mut signed = arch(0, HEAD);
+    signed.env.id = "signed-again".into();
+    signed.body["evidence"] = json!("Read again at this head.");
+    inject(&p, &mut signed);
+    // Another bridge's answer needs the history that holds the signoff.
+    let mut answer = receipt(&asks(&p)[0], 0, NEON, "clean");
+    answer.env.id = "answered-again".into();
+    answer.body["evidence"] = json!("Another reading");
+    inject(&p, &mut answer);
+    let d = originals::revoke("bridge.host-b", signed.place.seq);
+    assert_eq!(d.handle(&ctx, &answer).await, Handled::Done);
+    let row = standing(&ctx).await;
+    assert!(row["proofs"]["seen"]["signed-again"]["origin"]["created"].is_string());
+    assert!(row["routing"]["signoff"].is_null());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_older_ready_that_comes_late_hides_no_disagreement() {
+    let (mut p, unit, ctx, _a) = queued_at(|_| (), 81).await;
+    for seq in [80, 70] {
+        give(&ctx, &ready(seq, HEAD, Some(40))).await;
+    }
+    assert_eq!((asked(&p).len(), told(&p).len()), (1, 0));
+    remake(&p);
+    give(&ctx, &re(&p, stands(53, MAIN, "missing"))).await;
+    let said = told(&p);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("the lander finds no review"), "{said:?}");
     keeps_contracts(&mut p, &unit);
 }

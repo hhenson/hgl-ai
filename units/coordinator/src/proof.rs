@@ -3,7 +3,7 @@
 use crate::{
     Binding, Candidate, LandingSettings, Task, Worker,
     events::commit,
-    evt::{At, Origin},
+    evt::{At, Origin, in_order},
     redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
     review_judge::{possible, takes},
@@ -353,6 +353,8 @@ impl Seen {
 pub(crate) struct Checked<'a> {
     pub change: Change,
     pub receipts: Vec<Receipt>,
+    /// What each of them was read from. A place can be of two EVTs.
+    sources: Vec<&'a Seen>,
     pub signed: bool,
     /// A signoff at this head earns no credit, since EVT lost a place that
     /// could hold an earlier copy.
@@ -367,8 +369,8 @@ pub(crate) struct Checked<'a> {
     /// The newest of those places, across an EVT that was remade.
     pub newest: At,
     past: Vec<&'a Seen>,
-    /// Places of the receipts whose reviewer's family may review this change.
-    credit: BTreeSet<u64>,
+    /// The receipts whose reviewer's family may review this change.
+    credit: Vec<&'a Seen>,
     requests: &'a BTreeMap<u64, Request>,
 }
 
@@ -410,7 +412,9 @@ impl Proofs {
             }
             (old.seq, old.origin) = (first.seq, first.origin);
         } else {
-            self.conflict |= self.seen.values().any(|s| s.seq == seen.seq);
+            // Two EVTs can each give the same place.
+            let same = |s: &Seen| s.seq == seen.seq && s.at().origins(&seen.at()).is_eq();
+            self.conflict |= self.seen.values().any(same);
             self.seen.insert(id.into(), seen);
         }
     }
@@ -668,7 +672,7 @@ impl Proofs {
         let after = history.evidence_after();
         let visit = history.visit();
         let mut past = Vec::new();
-        let mut receipts = Vec::new();
+        let mut given = Vec::new();
         let mut objections = Vec::new();
         let mut signers = BTreeSet::new();
         let mut answered = BTreeMap::new();
@@ -707,9 +711,8 @@ impl Proofs {
             },
             carry: how,
         };
-        let mut proofs: Vec<_> = self.seen.iter().collect();
-        proofs.sort_by_key(|(_, s)| s.seq);
-        for (id, s) in proofs {
+        // The first copy of an original counts, also across a remade EVT.
+        for (id, s) in in_order(&self.seen, |(_, s)| s.at()) {
             if s.pr != c.pr {
                 continue;
             }
@@ -802,9 +805,9 @@ impl Proofs {
                 objections.push(s);
             }
             newest = newest.or_newer(s.at());
-            receipts.push(receipt(s, key, Carry::Exact));
+            given.push((receipt(s, key, Carry::Exact), s));
         }
-        let evidence = receipts.iter().map(|r| r.seq).max().unwrap_or(0);
+        let evidence = given.iter().map(|(r, _)| r.seq).max().unwrap_or(0);
         let found_here = last_finding;
         let mut found_before = None;
         if let Some(after) = carry
@@ -819,10 +822,11 @@ impl Proofs {
                 .filter(|s| s.head == old.head && s.at().newer(&after))
             {
                 let key = s.reviewer.as_ref().ok_or("missing reviewer")?.key()?;
-                receipts.push(receipt(s, key, Carry::Merge));
+                given.push((receipt(s, key, Carry::Merge), *s));
             }
-            receipts.sort_by_key(|r| r.seq);
+            given = in_order(given, |(_, s)| s.at());
         }
+        let (receipts, sources): (Vec<_>, Vec<_>) = given.into_iter().unzip();
         let signed = signed_at > 0;
         let change = Change {
             repo: Fact::Known(task.repo.clone()),
@@ -848,7 +852,7 @@ impl Proofs {
                     policy.writers_in_role(rules, role, &s.family, &s.model) == Some(true)
                 })
         };
-        let credit: BTreeSet<_> = past.iter().filter(|s| earns(s)).map(|s| s.seq).collect();
+        let credit = past.iter().copied().filter(|s| earns(s)).collect();
         // Only a review that the lander would count answers a finding (#3537),
         // and one of the earlier head says nothing of one at this head (#3314).
         let policy = rules.review.as_ref();
@@ -864,6 +868,7 @@ impl Proofs {
         Ok(Checked {
             change,
             receipts,
+            sources,
             signed,
             signoff_unproved,
             objections,
@@ -882,13 +887,11 @@ impl Checked<'_> {
     /// A clean receipt for one of these requests that the current policy takes.
     pub fn clean_for(&self, notes: &[u64], rules: &crate::Rules, tuning: &Tuning) -> bool {
         !self.conflict
-            && self.receipts.iter().any(|r| {
+            && self.receipts.iter().zip(&self.sources).any(|(r, s)| {
                 r.carry == Carry::Exact
                     && r.verdict == "clean"
-                    && self.credit.contains(&r.seq)
-                    && self.past.iter().any(|s| {
-                        s.seq == r.seq && s.request.is_some_and(|seq| notes.contains(&seq))
-                    })
+                    && self.credit.contains(s)
+                    && s.request.is_some_and(|seq| notes.contains(&seq))
                     && takes(rules.review.as_ref(), &self.change, r, tuning)
             })
     }
@@ -896,12 +899,8 @@ impl Checked<'_> {
     /// The `main` in the checkout of the newest review that counts here and
     /// came after this place. It proves nothing of `main` now.
     pub fn checkout_main(&self, after: At) -> Option<String> {
-        let counts = |s: &&&Seen| {
-            s.at().newer(&after)
-                && self.credit.contains(&s.seq)
-                && self.receipts.iter().any(|r| r.seq == s.seq)
-        };
-        let seen = self.past.iter().filter(counts);
+        let counts = |s: &&&Seen| s.at().newer(&after) && self.credit.contains(*s);
+        let seen = self.sources.iter().filter(counts);
         let newest = seen.reduce(|a, b| if b.at().newer(&a.at()) { b } else { a })?;
         Some(newest.main.clone())
     }

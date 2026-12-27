@@ -188,9 +188,6 @@ struct Row {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended_asks: BTreeMap<String, BTreeSet<String>>,
     label_id: Option<String>,
-    // The place of the last Ready, and the EVT that it is of.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    readied: Option<(u64, crate::evt::Origin)>,
     pending: Option<Step>,
     deferred: Option<Waiting>,
     // Refused for want of room, held by `start_labels`, or of a repository
@@ -338,7 +335,6 @@ impl Row {
             closing: Default::default(),
             ended_asks: BTreeMap::new(),
             label_id: None,
-            readied: None,
             pending: None,
             deferred: None,
             wants_room: false,
@@ -375,16 +371,8 @@ impl Row {
     async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
         self.refusals.date(hub).await?;
         self.proofs.date(hub).await?;
+        self.review.date(hub).await?;
         self.routing.date(hub).await
-    }
-
-    /// The place of this Ready, with its EVT where that is known.
-    fn ready_place(&self, seq: u64) -> crate::evt::At {
-        let readied = self.readied.filter(|(at, _)| *at == seq);
-        crate::evt::At {
-            seq,
-            origin: readied.map(|(_, origin)| origin),
-        }
     }
 
     /// State reads the same events and can be behind. That ends by itself, so
@@ -2554,7 +2542,8 @@ impl Handling<'_> {
                 false
             }
             Fact::Ready(_) => {
-                match row.review.ready(m) {
+                let origin = crate::evt::Origin::read(hub, m).await?;
+                match row.review.ready(m, origin) {
                     Err(why) => {
                         journal.save(hub, revision).await?;
                         return Ok(Handled::Refused(why.into()));
@@ -2562,7 +2551,6 @@ impl Handling<'_> {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
-                row.readied = Some((trigger, crate::evt::Origin::read(hub, m).await?));
                 if let Some(order) = self.told_before(hub, row, m).await? {
                     row.routing.repeated.push((trigger, order));
                 }

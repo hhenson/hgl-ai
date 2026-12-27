@@ -42,14 +42,19 @@ impl Origin {
     };
 
     /// The origin of a place that an earlier version saved without one. It is
-    /// of today's EVT only if that still holds what `is` tells to be the
-    /// lander's answer there.
-    pub async fn of_answer(hub: &dyn Hub, seq: u64, is: impl Fn(&Message) -> bool) -> Result<Self> {
+    /// of today's EVT only if that holds an event of these kinds there which
+    /// `is` tells to say the same. Another event can have taken the place.
+    pub async fn of_place(
+        hub: &dyn Hub,
+        kinds: &[&str],
+        seq: u64,
+        is: impl Fn(&Message) -> bool,
+    ) -> Result<Self> {
         let state = hub.stream_state("evt.forge.pr").await?;
         if seq == 0 || seq > state.last {
             return Ok(Self::GONE);
         }
-        let filters = ["evt.lander.status", "evt.lander.refused"].map(str::to_owned);
+        let filters: Vec<_> = kinds.iter().map(|k| (*k).to_owned()).collect();
         let (after, at) = (Place::new(EVENTS, seq - 1), Place::new(EVENTS, seq));
         Ok(match hub.event_next(&filters, &after, &at).await? {
             EventStep::Event(m) if is(&m) => Self {
@@ -60,7 +65,7 @@ impl Origin {
         })
     }
 
-    /// The same for the event with this ID.
+    /// The same for the event with this ID, which no other event has.
     pub async fn of_event(hub: &dyn Hub, seq: u64, id: &str) -> Result<Self> {
         match hub.fetch(id).await? {
             Some(m) if m.place == Place::new(EVENTS, seq) => Self::read(hub, &m).await,
@@ -120,6 +125,18 @@ impl At {
     pub fn or_newer(self, other: Self) -> Self {
         if other.newer(&self) { other } else { self }
     }
+}
+
+/// These in the order of their places, across an EVT that was remade. Those of
+/// one place keep their order.
+pub(crate) fn in_order<T>(items: impl IntoIterator<Item = T>, at: impl Fn(&T) -> At) -> Vec<T> {
+    let mut found: Vec<T> = Vec::new();
+    for item in items {
+        let place = at(&item);
+        let before = found.iter().rposition(|f| !at(f).newer(&place));
+        found.insert(before.map_or(0, |i| i + 1), item);
+    }
+    found
 }
 
 /// Read every EVT place after `after` through `through`, in order, with
@@ -191,6 +208,19 @@ mod tests {
         // The same message again.
         let again = at(91, None, Some(50));
         assert!(!again.newer(&saved) && !saved.newer(&again));
+    }
+
+    #[test]
+    fn places_are_put_in_order_across_evts() {
+        let given = [
+            at(54, Some(100), Some(120)),
+            at(81, Some(0), Some(50)),
+            at(52, Some(100), Some(110)),
+            at(7, Some(0), Some(10)),
+            at(90, None, None),
+        ];
+        let found: Vec<_> = in_order(given, |a| *a).iter().map(|a| a.seq).collect();
+        assert_eq!(found, [90, 7, 81, 52, 54]);
     }
 
     #[test]
