@@ -1321,10 +1321,7 @@ async fn a_landing_that_comes_again_does_not_wait_for_a_slow_close() {
 async fn a_landing_settles_extra_issues_once_and_keeps_its_own_task_open() {
     for lose_at in [2, 3] {
         let mut rig = Rig::bound().await;
-        rig.pull(|pull| {
-            let marker = pull["body"].as_str().unwrap().lines().last().unwrap();
-            pull["body"] = json!(format!("Part of #12\nAlso settles #41, #43\n\n{marker}"));
-        });
+        ready_extras(&rig, "Part of #12\nAlso settles #41, #43").await;
         rig.forge(|f| {
             let mut closed = issue(43);
             closed["state"] = json!("closed");
@@ -1333,6 +1330,9 @@ async fn a_landing_settles_extra_issues_once_and_keeps_its_own_task_open() {
             f.write_answers = vec![None];
         });
         assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
+        if lose_at == 3 {
+            rig.forge(|f| f.extra_issues.get_mut(&41).unwrap()["state"] = json!("open"));
+        }
         rig.restart().await;
         assert_eq!(
             rig.written(),
@@ -1340,7 +1340,10 @@ async fn a_landing_settles_extra_issues_once_and_keeps_its_own_task_open() {
         );
         assert_eq!(rig.states(), ["closed", "open"]);
         rig.forge(|f| {
-            assert_eq!(f.extra_issues[&41]["state"], "closed");
+            assert_eq!(
+                f.extra_issues[&41]["state"],
+                if lose_at == 3 { "open" } else { "closed" }
+            );
             let comments = f.extra_comments[&41].as_array().unwrap();
             assert_eq!(comments.len(), 1);
             let text = comments[0]["body"].as_str().unwrap();
@@ -1358,10 +1361,7 @@ async fn a_landing_settles_extra_issues_once_and_keeps_its_own_task_open() {
 #[tokio::test(start_paused = true)]
 async fn a_restart_resumes_remaining_issues_after_one_was_reopened() {
     let mut rig = Rig::bound().await;
-    rig.pull(|pull| {
-        let marker = pull["body"].as_str().unwrap().lines().last().unwrap();
-        pull["body"] = json!(format!("Closes #12\nAlso settles #41, #43\n\n{marker}"));
-    });
+    ready_extras(&rig, "Also settles #41, #43").await;
     rig.forge(|f| {
         f.plain = 4;
         f.write_answers = vec![Some(403)];
@@ -1380,18 +1380,43 @@ async fn a_restart_resumes_remaining_issues_after_one_was_reopened() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_foreign_reference_in_the_landed_description_is_refused() {
+async fn landing_uses_the_accepted_ready_after_description_edits_and_branch_moves() {
+    for head in [HEAD, NEXT] {
+        let rig = Rig::bound().await;
+        ready_extras(&rig, "Also settles #41").await;
+        rig.pull(|pull| {
+            let marker = pull["body"].as_str().unwrap().lines().last().unwrap();
+            pull["body"] = json!(format!(
+                "Closes #12\nAlso settles #43, other/repo#44\n\n{marker}"
+            ));
+            pull["head"]["sha"] = json!(head);
+        });
+        rig.hear(event(Some(12))).await;
+        rig.forge(|f| {
+            assert_eq!(f.extra_issues[&41]["state"], "closed");
+            assert!(!f.extra_issues.contains_key(&43));
+        });
+        assert_eq!(rig.states(), ["closed", "closed"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_that_disappears_after_ready_does_not_hold_other_closures() {
     let rig = Rig::bound().await;
-    rig.pull(|pull| {
-        let marker = pull["body"].as_str().unwrap().lines().last().unwrap();
-        pull["body"] = json!(format!(
-            "Closes #12\nAlso settles #41, other/repo#43\n\n{marker}"
-        ));
+    ready_extras(&rig, "Also settles #41, #43").await;
+    rig.forge(|f| {
+        f.extra_issues
+            .insert(41, json!({"number":41,"pull_request":{}}));
     });
     rig.hear(event(Some(12))).await;
-    assert!(
-        rig.trouble()
-            .contains("only issue numbers from this repository")
-    );
-    assert!(rig.written().is_empty());
+    rig.forge(|f| assert_eq!(f.extra_issues[&43]["state"], "closed"));
+    assert_eq!(rig.states(), ["closed", "closed"]);
+}
+
+async fn ready_extras(rig: &Rig, text: &str) {
+    let mut ready = ready_note(&rig.ingress);
+    ready.env.id = "extra-settlement".into();
+    ready.body["text"] = json!(text);
+    assert_eq!(apply(&rig.ingress, &ready).await, Handled::Done);
+    rig.forge(|f| f.written.clear());
 }

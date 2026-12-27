@@ -1601,6 +1601,9 @@ async fn publish(
         .observations(repo, Delivery::PullLabel, &payload, None, vec![snapshot])
         .await
         .map_err(|e| failed(e, "the labels and review threads", &work.branch))?;
+    if let Some(block) = closing.as_deref() {
+        closing::save(hub, name, number, head, &request, block).await?;
+    }
     if let Some(held) = held {
         held.writing().await?;
     }

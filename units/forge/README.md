@@ -508,9 +508,10 @@ landed commit and the head, and closes it. It closes the task's issue only if th
 pull request says that it closes it: the last thing that the forge recorded on the
 issue about this pull request is a closing reference. The pull request that the
 adaptor makes says `Closes #N` by default.
-For the landed head, the adaptor also closes the open issues in the generated
-`Also settles` line. It comments on each with the pull request and merge, and
-records each result so retries can resume. Already closed issues are left alone.
+The adaptor also closes the open issues validated by an accepted Ready for the
+landed head. It comments on each with the pull request and merge, and records
+each result so retries can resume. The issue timeline confirms a close when its
+reply was lost. Already closed issues are left alone.
 
 An edit of the title or the text needs no new Ready: `pull-request-edited` then
 states `base_changed` as false, and the comparison stands. After a change of the base

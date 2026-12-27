@@ -8,8 +8,16 @@ async fn ready_updates_the_generated_closing_block() {
             "Closes #12\nAlso settles #41, #43",
         ),
         ("Refs #12", "Part of #12"),
+        (
+            "Closes https://forge.example/Owner/demo/issues/41",
+            "Closes #12\nAlso settles #41",
+        ),
         ("Part of #12\nCloses #41", "Part of #12\nAlso settles #41"),
         ("Ready.", "Closes #12"),
+        (
+            "Ready.\n\n<!-- hidden\nCloses #404\n-->\n    Closes #404",
+            "Closes #12",
+        ),
         ("Ready.\n\n```text\nCloses #404\n```", "Closes #12"),
     ] {
         let (bus, _) = MemoryHub::scripted();
@@ -46,6 +54,10 @@ async fn ready_updates_the_generated_closing_block() {
 async fn invalid_closing_targets_are_refused_to_the_worker_before_creating_a_pr() {
     for (line, reason) in [
         ("Closes #404", "#404 is not an issue in demo"),
+        (
+            "Closes https://forge.example/other/repo/issues/41",
+            "must name issues in this repository",
+        ),
         (
             "Closes other/repo#41",
             "must name issues in this repository",

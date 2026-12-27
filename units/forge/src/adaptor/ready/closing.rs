@@ -1,6 +1,7 @@
 //! Closing directives in the author's Ready text and the corresponding PR edit.
 use super::{Cause, Held, Intent, Ready, Refusal, Result, Stop, To, retry, shown, unread};
 use crate::{MAX_JSON, http::Method};
+use hgl_ai_kit::Hub;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -17,7 +18,16 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
     let part = format!("Part of #{issue}");
     let mut closes = Vec::new();
     let mut fence = None;
+    let mut comment = false;
     for line in text.lines() {
+        if fence.is_none() && (comment || line.contains("<!--")) {
+            let mut rest = line;
+            while let Some((_, tail)) = rest.split_once(if comment { "-->" } else { "<!--" }) {
+                comment = !comment;
+                rest = tail;
+            }
+            continue;
+        }
         let trimmed = line.trim();
         let first = trimmed.as_bytes().first().copied();
         if let Some(mark @ (b'`' | b'~')) = first {
@@ -41,7 +51,8 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
             closes.push(part.clone());
         } else if line.starts_with(ALSO_SETTLES)
             || line.strip_prefix("Closes ").is_some_and(|target| {
-                target.split_whitespace().count() == 1 && target.contains('#')
+                target.split_whitespace().count() == 1
+                    && (target.contains('#') || target.contains("://"))
             })
         {
             closes.push(line.to_owned());
@@ -50,9 +61,9 @@ pub(super) fn lines(text: &str, issue: u64) -> Option<Vec<String>> {
     (!closes.is_empty()).then_some(closes)
 }
 
-pub(in crate::adaptor) const ALSO_SETTLES: &str = "Also settles ";
+const ALSO_SETTLES: &str = "Also settles ";
 
-pub(in crate::adaptor) fn issue_number(reference: &str) -> Option<u64> {
+fn issue_number(reference: &str) -> Option<u64> {
     reference
         .strip_prefix('#')
         .filter(|n| n.bytes().all(|byte| byte.is_ascii_digit()))
@@ -65,6 +76,32 @@ fn worker(cause: Cause, why: String) -> Stop {
 }
 
 impl Ready<'_> {
+    fn local_issue(&self, reference: &str) -> Option<u64> {
+        if let Some(number) = issue_number(reference) {
+            return Some(number);
+        }
+        let base = self
+            .repo
+            .api_base
+            .trim_end_matches('/')
+            .strip_suffix("/api/v1")?;
+        let base = url::Url::parse(base).ok()?;
+        let url = url::Url::parse(reference).ok()?;
+        if url.origin() != base.origin() {
+            return None;
+        }
+        let (path, number) = url.path().trim_end_matches('/').rsplit_once('/')?;
+        let issues = format!(
+            "{}/{}/issues",
+            base.path().trim_end_matches('/'),
+            self.repo.full(&self.work.repo)
+        );
+        if !path.eq_ignore_ascii_case(&issues) {
+            return None;
+        }
+        issue_number(&format!("#{number}"))
+    }
+
     pub(super) async fn closing_block(&self) -> Result<Option<String>> {
         let Some(lines) = &self.work.closing else {
             return Ok(None);
@@ -86,7 +123,7 @@ impl Ready<'_> {
                 .trim_end();
             let target = target.strip_suffix('.').unwrap_or(target);
             for reference in target.split(',').map(str::trim) {
-                let Some(number) = issue_number(reference) else {
+                let Some(number) = self.local_issue(reference) else {
                     return Err(worker(
                         Cause::Closed,
                         format!(
@@ -216,4 +253,80 @@ impl Intent {
             updated,
         )))
     }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(in crate::adaptor) struct Settlement {
+    request: String,
+    pub(in crate::adaptor) keep_open: bool,
+    pub(in crate::adaptor) issues: Vec<u64>,
+}
+
+fn settlement_key(repo: &str, pr: u64, head: &str) -> String {
+    format!(
+        "doc.forge.ready-settlement.{}",
+        super::digest(&(repo, pr, head))
+    )
+}
+
+pub(super) async fn save(
+    hub: &dyn Hub,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    request: &str,
+    block: &str,
+) -> Result<()> {
+    let key = settlement_key(repo, pr, head);
+    let saved = hub.doc_get(&key).await.map_err(|_| super::hub_away())?;
+    let mut entries: Vec<Settlement> = match &saved {
+        Some(doc) => serde_json::from_value(doc.value.clone()).map_err(|_| super::hub_away())?,
+        None => Vec::new(),
+    };
+    if entries.iter().any(|entry| entry.request == request) {
+        return Ok(());
+    }
+    let issues = block
+        .lines()
+        .nth(1)
+        .and_then(|line| line.strip_prefix(ALSO_SETTLES))
+        .into_iter()
+        .flat_map(|line| line.split(", "))
+        .filter_map(issue_number)
+        .collect();
+    entries.push(Settlement {
+        request: request.into(),
+        keep_open: block.starts_with("Part of #"),
+        issues,
+    });
+    match saved {
+        Some(doc) => hub.doc_update(&key, json!(entries), doc.revision).await,
+        None => hub.doc_create(&key, json!(entries)).await,
+    }
+    .map_err(|_| super::hub_away())?;
+    Ok(())
+}
+
+pub(in crate::adaptor) async fn accepted(
+    hub: &dyn Hub,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> std::result::Result<Option<Settlement>, String> {
+    let key = settlement_key(repo, pr, head);
+    let unread = || "the accepted Ready settlement could not be read".to_owned();
+    let Some(doc) = hub.doc_get(&key).await.map_err(|_| unread())? else {
+        return Ok(None);
+    };
+    let entries: Vec<Settlement> = serde_json::from_value(doc.value).map_err(|_| unread())?;
+    let cursor = super::record::key(repo, pr);
+    for entry in entries.into_iter().rev() {
+        if super::record::recorded(hub, &[&cursor], &entry.request)
+            .await
+            .map_err(|_| unread())?
+        {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
 }

@@ -651,34 +651,7 @@ async fn close(
         return Err("the forge answered with another pull request".into());
     }
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
-    let body = pull["body"].as_str().unwrap_or_default();
-    let mut lines = body.lines();
-    let first = lines.next();
-    let keeps_open = landed
-        .issue
-        .is_some_and(|issue| first.is_some_and(|line| line == format!("Part of #{issue}")));
-    let mut extra = BTreeSet::new();
-    if head == landed.head
-        && (keeps_open
-            || landed
-                .issue
-                .is_some_and(|issue| first.is_some_and(|line| line == format!("Closes #{issue}"))))
-        && let Some(references) = lines
-            .next()
-            .and_then(|line| line.strip_prefix(ready::closing::ALSO_SETTLES))
-        && body
-            .lines()
-            .any(|line| line.starts_with("<!-- forge-task-") && line.ends_with(" -->"))
-    {
-        for reference in references.split(',').map(str::trim) {
-            let issue = ready::closing::issue_number(reference).ok_or_else(|| {
-                "the Also settles line must use only issue numbers from this repository".to_owned()
-            })?;
-            if Some(issue) != landed.issue {
-                extra.insert(issue);
-            }
-        }
-    }
+    let settlement = ready::closing::accepted(hub, &landed.repo, landed.pr, &landed.head).await;
     // One that the forge shows as merged has the commit already, but no mark of an override.
     if !pull["merged"].as_bool().ok_or(PULL)? || landed.by_override().is_some() {
         comment(repo, &api, writer, main, landed, head, held.as_deref_mut()).await?;
@@ -687,13 +660,36 @@ async fn close(
         let what = format!("#{}", landed.pr);
         shut(repo, &path, &what, held.as_deref_mut()).await?;
     }
-    for issue in extra {
-        settle_extra(hub, repo, writer, landed, issue, held.as_deref_mut()).await?;
+    let mut extra_failure = None;
+    let mut keeps_open = false;
+    if let Some(settlement) = settlement? {
+        keeps_open = settlement.keep_open;
+        for issue in settlement.issues {
+            if let Err(why) =
+                settle_extra(hub, repo, writer, landed, issue, held.as_deref_mut()).await
+            {
+                extra_failure.get_or_insert(why);
+            }
+        }
     }
+    let task = close_task(repo, landed, keeps_open, held).await?;
+    match extra_failure {
+        Some(why) => Err(why),
+        None => Ok(task),
+    }
+}
+
+async fn close_task(
+    repo: &ForgejoForge,
+    landed: &Landed,
+    keeps_open: bool,
+    held: Option<&mut ready::Held<'_>>,
+) -> Result<Task, String> {
     let Some(issue) = landed.issue else {
         return Ok(Task::Left);
     };
     const ISSUE: &str = "the issue could not be read";
+    let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/issues/{issue}");
     let row = repo.get_opt("issue", &path, MAX_JSON).await;
     let Some(row) = row.map_err(|_| ISSUE)? else {
@@ -733,7 +729,8 @@ async fn settle_extra(
 ) -> Result<(), String> {
     let mark = digest(&(&landed.repo, landed.pr, &landed.merge, issue));
     let key = format!("doc.forge.landing-issue.{mark}");
-    if hub.doc_get(&key).await.map_err(|_| HUB)?.is_some() {
+    let saved = hub.doc_get(&key).await.map_err(|_| HUB)?;
+    if saved.as_ref().is_some_and(|doc| doc.value == true) {
         return Ok(());
     }
     let api = repo.repo_api(&repo.repo).map_err(|err| err.to_string())?;
@@ -744,27 +741,65 @@ async fn settle_extra(
         .map_err(|_| format!("issue #{issue} could not be read"))?;
     let Some(row) = row.filter(|row| row["number"] == issue && row["pull_request"].is_null())
     else {
-        return Err(format!("#{issue} is not an issue in {}", landed.repo));
+        tracing::warn!(pr=%landed.name(), issue, "the Ready's target is no longer an issue in this repository");
+        return finish_extra(hub, &key, saved.map(|doc| doc.revision)).await;
     };
-    if is_open(&row).ok_or_else(|| format!("issue #{issue} has no readable state"))? {
-        let text = format!(
-            "Settled by pull request #{} in merge {}.",
-            landed.pr, landed.merge
-        );
-        let marker = format!("<!-- forge-settled-{mark} -->");
-        comment_once(
-            repo,
-            &api,
-            writer,
-            issue,
-            &text,
-            &marker,
-            held.as_deref_mut(),
-        )
-        .await?;
-        shut(repo, &path, &format!("issue #{issue}"), held).await?;
+    if !is_open(&row).ok_or_else(|| format!("issue #{issue} has no readable state"))? {
+        return finish_extra(hub, &key, saved.map(|doc| doc.revision)).await;
     }
-    hub.doc_create(&key, json!(true)).await.map_err(|_| HUB)?;
+
+    // A successful PATCH can lose its reply. The forge's close action remains
+    // in the issue timeline even if someone reopens it before our next attempt.
+    let timeline = repo
+        .timeline(&path)
+        .await
+        .map_err(|_| format!("the timeline of issue #{issue} could not be read"))?;
+    let last_close = timeline
+        .iter()
+        .filter(|row| row["type"] == "close" && row["user"]["id"] == writer)
+        .try_fold(0, |last, row| row["id"].as_u64().map(|id| last.max(id)))
+        .ok_or_else(|| format!("issue #{issue} has an unreadable close action"))?;
+    let revision = if let Some(doc) = saved {
+        let before = doc.value.as_u64().ok_or(HUB)?;
+        if last_close > before {
+            return finish_extra(hub, &key, Some(doc.revision)).await;
+        }
+        doc.revision
+    } else {
+        hub.doc_create(&key, json!(last_close))
+            .await
+            .map_err(|_| HUB)?
+    };
+
+    let text = format!(
+        "Settled by pull request #{} in merge {}.",
+        landed.pr, landed.merge
+    );
+    let marker = format!("<!-- forge-settled-{mark} -->");
+    comment_once(
+        repo,
+        &api,
+        writer,
+        issue,
+        &text,
+        &marker,
+        held.as_deref_mut(),
+    )
+    .await?;
+    shut(repo, &path, &format!("issue #{issue}"), held).await?;
+    finish_extra(hub, &key, Some(revision)).await
+}
+
+async fn finish_extra(
+    hub: &dyn Hub,
+    key: &str,
+    revision: Option<hgl_ai_kit::Revision>,
+) -> Result<(), String> {
+    match revision {
+        Some(revision) => hub.doc_update(key, json!(true), revision).await,
+        None => hub.doc_create(key, json!(true)).await,
+    }
+    .map_err(|_| HUB)?;
     Ok(())
 }
 

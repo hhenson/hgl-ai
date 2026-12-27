@@ -143,6 +143,7 @@ struct Forge {
     written: Vec<String>,
     extra_issues: std::collections::BTreeMap<u64, Value>,
     extra_comments: std::collections::BTreeMap<u64, Value>,
+    extra_timeline: std::collections::BTreeMap<u64, Value>,
     write_answers: Vec<Option<u16>>,
     /// So many of them are done first, each with its answer.
     plain: usize,
@@ -207,6 +208,7 @@ impl Default for Forge {
             written: vec![],
             extra_issues: Default::default(),
             extra_comments: Default::default(),
+            extra_timeline: Default::default(),
             write_answers: vec![],
             plain: 0,
             change: None,
@@ -295,6 +297,17 @@ impl Forge {
             };
             row["state"] = json!("closed");
             row["closed_at"] = json!(DATE);
+            if matches!(number, 41 | 43) {
+                let rows = self
+                    .extra_timeline
+                    .entry(number)
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .unwrap();
+                rows.push(
+                    json!({"id": 100 + rows.len(), "type":"close", "user":{"id":self.actor}}),
+                );
+            }
             let open = self.open_items.as_array_mut().unwrap();
             open.retain(|row| row["number"] != number);
         }
@@ -443,7 +456,10 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         }
         let head = f.head;
         if let Some((item, query)) = path.split_once("/timeline?") {
+            let empty = json!([]);
             let rows = match item {
+                "issues/41" => f.extra_timeline.get(&41).unwrap_or(&empty),
+                "issues/43" => f.extra_timeline.get(&43).unwrap_or(&empty),
                 "issues/12" => &f.issue_timeline,
                 "issues/40" if f.timeline_unavailable => return Ok(Reply::new(503, "")),
                 "issues/40" => &f.timeline,
