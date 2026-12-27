@@ -229,6 +229,14 @@ impl History {
         })
     }
 
+    /// A conflicting head read retains the prior visit until a distinct push.
+    pub fn awaits_push(&self) -> bool {
+        self.pull
+            .as_ref()
+            .filter(|p| !p.closed)
+            .is_some_and(|p| p.current().awaiting_push)
+    }
+
     /// The open PR's visit, if the forge says that its head does not merge with
     /// `main`, and the EVT place that says so. It says the same of any draft.
     pub fn unmergeable(&self) -> Option<(Visit, u64)> {

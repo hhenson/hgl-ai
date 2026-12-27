@@ -1,5 +1,6 @@
 //! The test harness: the hub suite, the schema check, the players and the contract tests.
 
+pub mod admission;
 mod built;
 pub mod command_player;
 pub mod contract;

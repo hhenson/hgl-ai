@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "evt-5245-0002",
+    "kind": "evt.roles.question",
+    "v": 1,
+    "time": "20261225T080100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "c-39470001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "type": "message",
+    "title": "demo#12 needs a decision on the release date",
+    "issue": "demo#12",
+    "text": "The release date is still open. Is Friday too late?",
+    "links": [
+      {
+        "to": "demo#12"
+      }
+    ],
+    "note": "note-5245-0002"
+  }
+}

@@ -383,7 +383,19 @@ impl<'a> Schedule<'a> {
                 return Ok(self.dispatch(i, None));
             };
             match client.admit_ready(i, &ctx.opts.measured_as, step) {
-                Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
+                Ok(Some(permit)) => {
+                    let group = self.slots[i].group();
+                    self.summary.waiting_jobs.retain(|name, _| {
+                        running + 1 < width
+                            && self.slots[..i]
+                                .iter()
+                                .any(|s| s.step.name == *name && s.group() != group)
+                    });
+                    if self.summary.waiting_jobs.is_empty() {
+                        self.summary.held_jobs.clear();
+                    }
+                    return Ok(self.dispatch(i, Some(permit)));
+                }
                 Ok(None) => {
                     blocked = true;
                     if let Ok(jobs) = policy.host.jobs(step) {
@@ -643,9 +655,6 @@ pub(super) fn run(
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 if let Some((policy, _)) = admission {
                                     policy.host.retry_waiter();
-                                    if running > 0 {
-                                        policy.host.refresh_capacity();
-                                    }
                                 }
                                 (None, None)
                             }

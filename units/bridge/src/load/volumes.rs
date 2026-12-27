@@ -100,7 +100,7 @@ pub struct Seen {
     /// The figures of each, by name.
     pub volumes: Vec<(String, Figures)>,
     /// Why others have none.
-    pub missing: Vec<String>,
+    pub missing: Vec<(Named, String)>,
 }
 
 #[derive(Default)]
@@ -197,7 +197,7 @@ impl Volumes {
                 let reason = why(&probe, replies.get(&probe));
                 let path = path.display();
                 seen.missing
-                    .push(format!("the volume {name}: {path} {reason}"));
+                    .push((named.clone(), format!("the volume {name}: {path} {reason}")));
                 continue;
             };
             // Of two paths on one volume, the first.

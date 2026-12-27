@@ -149,7 +149,7 @@ to the resolver file even when the system keeps it outside `/etc`.
 
 On Linux a sandboxed run, in every profile, can signal only its own processes and those
 of a sandbox inside it (hgl-ai#3067). A signal to any other process of the account, cap
-and the shell of its scope included, fails with `EPERM`, so a `pkill` by pattern in one
+and its scope reporter included, fails with `EPERM`, so a `pkill` by pattern in one
 turn leaves the other turns alone. Cap itself still signals the whole tree. The macOS
 profiles allow a signal to the same sandbox only. A run with no sandbox has no such limit.
 
@@ -226,6 +226,13 @@ live host file itself (it stays readable only if another grant such as `--cwd` o
 `--readable` covers its directory), so replacing `host.toml` atomically never breaks
 a running turn. Snapshotting requires a regular file of at most 4 MiB and refuses
 to start if the snapshot directory (under `TMPDIR`) overlaps any writable grant.
+
+On macOS, roles can set `HGL_AI_RUN_GROUPS` to the absolute path of the
+task’s `.run.groups` file. Cap checks the sibling `.run.lock` against
+`HGL_AI_RUN` and takes `.run.register` exclusively without waiting. Before
+exec, the new session leader adds its group alongside the supervisor’s.
+A busy lock, stale record or failed update stops the launch. The command
+receives no groups variable or sandbox grant for the record.
 
 macOS uses Seatbelt and a per-run process marker. The child gets private
 scratch and, except for `seat-agy run`, a temporary home. Seat adaptors receive the granted

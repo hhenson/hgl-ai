@@ -185,7 +185,10 @@ pub struct ReleaseAttempt {
     /// Message of `R` as built in step 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// When the candidate branch was first seen at `R` on the public repository (FORGE-9).
+    /// Start of the create-only candidate push, journalled before sending (FORGE-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_push_at: Option<String>,
+    /// When the candidate branch was first seen at `R` on the public repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_seen_at: Option<String>,
     /// Why the attempt failed (FORGE-9), once `state` is `failed`.

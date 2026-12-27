@@ -423,7 +423,11 @@ pub struct Worker {
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
-        let slots = lane.cfg.resources.concurrency.max(1) as usize;
+        let slots = lane
+            .cfg
+            .resources
+            .slots
+            .unwrap_or(lane.cfg.resources.concurrency.max(1)) as usize;
         let lane = Arc::new(lane);
         Self {
             live: Arc::new(crate::live::Live::new(&lane.cfg.root)),

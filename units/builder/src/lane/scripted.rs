@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+pub(crate) const PROCESSORS: usize = 2;
 pub(crate) const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TREE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const RECIPE: &str = "dddddddddddddddddddddddddddddddddddddddd";
@@ -22,6 +23,8 @@ type Run = dyn Fn(&Workspace, &StepSpec, &Path, &Cancel) -> StepRun + Send + Syn
 #[derive(Default)]
 pub(crate) struct Script {
     pub recipe: String,
+    pub unit: Option<&'static str>,
+    pub ready_base: Option<&'static str>,
     pub tree: Mutex<Tree>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -51,6 +54,14 @@ pub(crate) struct Tree {
 }
 
 impl Script {
+    pub(super) fn unit(&self) -> &str {
+        self.unit.unwrap_or("demo")
+    }
+
+    pub(super) fn changed_path(&self) -> String {
+        format!("units/{}/change", self.unit())
+    }
+
     pub(super) fn command(
         &self,
         cmd: &str,
@@ -117,6 +128,14 @@ impl Executor for Script {
         Ok(true)
     }
     fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
+        let unit = self.unit();
+        let dir = crate::unit::dir(unit);
+        let recipe = format!("{dir}/recipe.toml");
+        let recipe_suffix = format!(":{recipe}");
+        let head_recipe = format!("HEAD:{recipe}");
+        let unit_tree = format!("040000 tree {unit}\t{dir}");
+        let change = format!("A\0{}\0", self.changed_path());
+        let pack_files = format!("100644 blob tests\t{dir}/tests.toml");
         let text = match args {
             ["show", "HEAD:units/release/release.toml"] => {
                 if let Some(wait) = self.release.lock().unwrap().take() {
@@ -134,19 +153,35 @@ impl Executor for Script {
             ] => &format!("{HEAD} {TREE}"),
             ["rev-parse", "HEAD"] | ["log", ..] => HEAD,
             ["rev-parse", "HEAD^{tree}"] | ["--no-replace-objects", "write-tree"] => TREE,
-            ["rev-parse", "origin/main"] | ["--no-replace-objects", "merge-base", ..] => MAIN,
-            ["rev-parse", path] if path.ends_with(":units/demo/recipe.toml") => RECIPE,
-            ["cat-file", "blob", RECIPE] | ["show", "HEAD:units/demo/recipe.toml"] => &self.recipe,
-            ["--literal-pathspecs", "ls-tree", _, "--", "units/demo"] => {
-                "040000 tree demo\tunits/demo"
+            ["rev-parse", "origin/main"] => MAIN,
+            ["--no-replace-objects", "merge-base", ..] => self.ready_base.unwrap_or(MAIN),
+            ["merge-base", "--is-ancestor", MAIN, HEAD]
+                if self.ready_base.is_some_and(|base| base != MAIN) =>
+            {
+                return Ok(Out {
+                    code: Some(1),
+                    ..Default::default()
+                });
             }
-            ["--no-replace-objects", "diff-tree", ..] => "A\0units/demo/change\0",
+            [
+                "--no-replace-objects",
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                _,
+                HEAD,
+            ] => TREE,
+            ["rev-parse", path] if path.ends_with(&recipe_suffix) => RECIPE,
+            ["cat-file", "blob", RECIPE] => &self.recipe,
+            ["show", path] if *path == head_recipe => &self.recipe,
+            ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
+            ["--no-replace-objects", "diff-tree", ..] => &change,
             ["ls-tree", "-r", "HEAD", ..] => {
                 let wait = self.pack.lock().unwrap().take();
                 if let Some(wait) = wait {
                     wait();
                 }
-                "100644 blob tests\tunits/demo/tests.toml"
+                &pack_files
             }
             ["fetch" | "merge-base", ..]
             | [

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "note.wake: unit notifier's, to the deputy: an event that a row of `wakes` in doc.rules names. New in v3 (hgl-ai#3983). It is information and no assignment. The deputy answers in a thread, by a message whose `note` is this note's id; the event goes to the owner whatever it says. Checks that the schema cannot state: the sender is unit notifier, and env.to is the deputy.",
+  "description": "note.wake: unit notifier's, to the deputy: an event that a row of `wakes` in doc.rules names. New in v3 (hgl-ai#3983). It is information and no assignment. The deputy answers in a thread, by a message whose `note` is this note's id; the event goes to the owner whatever it says. Checks that the schema cannot state: the sender is unit notifier, and env.to is the deputy. The notifier copies the event's thread into `env.about.ask` where it has one. Otherwise it writes `c-` followed by the first eight lowercase hex digits of SHA-256 over `wake:` followed immediately by the subject from `units/notifier/src/item.rs` (`subject`), in UTF-8. Events with the same subject then share a conversation. It copies `env.about.repo` and `env.about.issue` when known. Readers still accept earlier wakes without `env.about.ask`.",
   "type": "object",
   "required": [
     "event",
@@ -8,7 +8,7 @@
   ],
   "properties": {
     "event": {
-      "description": "The event that woke it: the first, where several were gathered.",
+      "description": "The first event gathered. Require `title` and `link` each to contain a non-whitespace character and no CR or LF (reader check).",
       "type": "object",
       "required": [
         "kind",
@@ -40,7 +40,7 @@
       }
     },
     "more": {
-      "description": "How many other events of the same subject were gathered into this wake. Absent: none.",
+      "description": "How many other events of the same subject were gathered into this wake. Require a positive count (reader check). Omit for none.",
       "type": "integer",
       "minimum": 0
     },

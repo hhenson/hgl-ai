@@ -1,0 +1,7 @@
+{
+  "args": [
+    "pending",
+    "--limit=0"
+  ],
+  "exit": 1
+}
