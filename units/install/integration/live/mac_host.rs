@@ -309,10 +309,16 @@ sudo)
             if [ "$4" = '#460' ]; then
                 services=$root/Library/fixture-v3/build/services
                 mkdir -p "$services"
-                cp "$root/builder.toml" "$root/tester.toml" "$services/"
+                cut=
+                if [ -f "$state/fail-stage" ]; then cut=$(cat "$state/fail-stage"); fi
+                [ "$cut" != services ] || exit 1
+                for worker in builder tester; do
+                    file=$services/$worker.toml
+                    [ -f "$file" ] || cp "$root/$worker.toml" "$file"
+                    [ "$cut" != "$worker" ] || exit 1
+                done
             elif [ -f "$state/fail-deploy" ]; then exit 1
-            fi
-            [ ! -f "$state/fail-stage" ] || exit 1 ;;
+            fi ;;
         *'exec tar'*) cat >/dev/null ;;
         *'install mac-build-check'*)
             if [ -f "$state/age" ]; then echo stale > "$root/retired.json"; fi
@@ -706,7 +712,7 @@ esac
     write(&tag, &ours);
     fs::remove_file(partial).unwrap();
     let stage_error = root.join("state/fail-stage");
-    write(&stage_error, "");
+    write(&stage_error, "tester");
     run("--apply", "STOPPED at build role");
     untouched();
     assert!(root.join("state/_v3build").exists());
@@ -755,7 +761,6 @@ esac
         fs::read_to_string(archive.join("build/kept")).unwrap(),
         "work"
     );
-    fs::remove_file(stage_error).unwrap();
     let corrected = render(&plan.replace(&sha("fixture"), &sha("corrected")), &deploy);
     ok(&corrected);
     let corrected = played(&String::from_utf8(corrected.stdout).unwrap());
@@ -763,15 +768,53 @@ esac
         write(&root.join(name), "corrected");
     }
     executable("mac.sh", &corrected);
+    // Replay each publication boundary. Stop the next attempt one write later.
+    let tester = services.join("tester.toml");
+    let host = parent.join("build/host.toml");
+    write(&stage_error, "services");
+    run("--apply", "STOPPED at build role");
+    assert!(services.is_dir() && !published.exists() && !tester.exists());
+    run("--check", "DONE: read-only");
+    assert!(!published.exists() && !tester.exists());
+    let saved_dir = parent.join("build/saved");
+    fs::rename(&services, &saved_dir).unwrap();
+    symlink(&saved_dir, &services).unwrap();
+    run("--check", "STOPPED at installed worker settings");
+    fs::remove_file(&services).unwrap();
+    fs::rename(saved_dir, &services).unwrap();
+    write(&stage_error, "builder");
+    run("--apply", "STOPPED at build role");
+    assert_eq!(fs::read_to_string(&published).unwrap(), pin);
+    assert!(!tester.exists() && !host.exists() && !parent.join("build.staged").exists());
+    untouched();
+    write(&published, "changed");
+    for mode in ["--check", "--apply"] {
+        run(mode, "STOPPED at installed worker settings");
+        assert_eq!(fs::read_to_string(&published).unwrap(), "changed");
+        assert!(!tester.exists());
+        untouched();
+    }
+    fs::remove_file(&published).unwrap();
+    symlink(root.join("builder.toml"), &published).unwrap();
+    run("--check", "STOPPED at installed worker settings");
+    fs::remove_file(&published).unwrap();
+    write(&published, &pin);
+    write(&host, "saved");
+    run("--check", "STOPPED at installed worker settings");
+    fs::remove_file(host).unwrap();
+    run("--check", "DONE: read-only");
+    assert!(!tester.exists());
+    fs::remove_file(stage_error).unwrap();
     let deploy_error = root.join("state/fail-deploy");
     write(&deploy_error, "");
     run("--apply", "STOPPED at deploy role");
     untouched();
     assert!(parent.join("build.staged").exists() && !parent.join("deploy.staged").exists());
+    assert_eq!(fs::read_to_string(&published).unwrap(), pin);
     fs::remove_file(deploy_error).unwrap();
     let restage = root.join("state/restage");
-    let tester = services.join("tester.toml");
     let reviewed = fs::read_to_string(root.join("tester.toml")).unwrap();
+    assert_eq!(fs::read_to_string(&tester).unwrap(), reviewed);
     write(&restage, "");
     run("--apply", "STOPPED at install and verify");
     untouched();

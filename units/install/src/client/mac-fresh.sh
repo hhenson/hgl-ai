@@ -389,18 +389,24 @@ done
 pairs definitions
 # Read as the build role. Only digests of the exact stage output reach root.
 check_workers() (
+    dir=$parent/build/services
+    [ ! -L "$dir" ] && [ -d "$dir" ] || exit 1
     for worker in builder tester; do
+        path=$dir/$worker.toml
+        if [ "${1:-}" = partial ] && ! exists "$path"; then continue; fi
+        [ ! -L "$path" ] && [ -f "$path" ] || exit 1
         case "$worker" in builder) hash=@BUILDER_CONFIG@ ;; tester) hash=@TESTER_CONFIG@ ;; esac
-        actual=$(sudo -n -H -u '#@BUILD_UID@' /usr/bin/env -i /bin/cat "$parent/build/services/$worker.toml" | shasum -a 256)
+        actual=$(sudo -n -H -u '#@BUILD_UID@' /usr/bin/env -i /bin/cat "$path" | shasum -a 256)
         [ "${actual%% *}" = "$hash" ] || exit 1
     done
 )
 step='installed worker settings'
 lock_homes
-# Stage can publish before the marker. Never replace an unreviewed pin
-# after retiring the old daemon, even if the previous stage was cut short.
-if exists "$parent/build.staged" || exists "$parent/build/services" || exists "$parent/build/host.toml"; then
+# Stage publishes the worker files one at a time before saving host.toml.
+if exists "$parent/build.staged" || exists "$parent/build/host.toml"; then
     check_workers
+elif exists "$parent/build/services"; then
+    check_workers partial
 fi
 if [ "$prepared" = yes ]; then pairs check; fi
 step='fixed shares'
