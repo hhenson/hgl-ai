@@ -2,12 +2,10 @@
 //! for the steps of the pool.
 
 /// How a build stands in a line, by its purpose.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Turn {
     /// The lander waits for it: it goes before every ordinary build.
     Gate,
-    /// A worker's build. Retained for ledger compatibility.
-    Yields,
     /// In the order in which it asked.
     #[default]
     Asked,
@@ -17,13 +15,8 @@ impl Turn {
     pub fn of(purpose: &str) -> Self {
         match purpose {
             "gate" => Self::Gate,
-            "iterate" | "custom" | "ready" => Self::Yields,
             _ => Self::Asked,
         }
-    }
-
-    pub fn is_asked(&self) -> bool {
-        *self == Self::Asked
     }
 }
 

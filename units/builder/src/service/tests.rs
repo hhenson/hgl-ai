@@ -1229,11 +1229,17 @@ async fn a_gate_whose_checkout_is_in_use_holds_up_no_other_build() {
     let places = queue::Places::new(2);
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
-    let first = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
+    let first = places
+        .both(1, Turn::of("ready"), task(1), &end)
+        .await
+        .unwrap();
     let mut gate = Box::pin(places.both(2, Turn::Gate, task(1), &end));
     assert!(gate.as_mut().now_or_never().is_none());
     assert!(places.asked().now_or_never().is_some());
-    let other = places.both(3, Turn::Yields, task(2), &end).await.unwrap();
+    let other = places
+        .both(3, Turn::of("ready"), task(2), &end)
+        .await
+        .unwrap();
     drop(other);
     drop(first);
     assert!(gate.await.is_ok());
@@ -1245,9 +1251,12 @@ async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
     let places = queue::Places::new(2);
     let end = Cancel::default();
     let task = |n: u64| Some(("demo".to_owned(), n));
-    let running = places.both(1, Turn::Yields, task(1), &end).await.unwrap();
+    let running = places
+        .both(1, Turn::of("ready"), task(1), &end)
+        .await
+        .unwrap();
     let busy = places.acquire().await.unwrap();
-    let mut iterate = Box::pin(places.both(2, Turn::Yields, task(2), &end));
+    let mut iterate = Box::pin(places.both(2, Turn::of("iterate"), task(2), &end));
     let mut artifact = Box::pin(places.both(3, Turn::Asked, None, &end));
     let mut gate = Box::pin(places.both(4, Turn::Gate, task(1), &end));
     assert!(iterate.as_mut().now_or_never().is_none());
