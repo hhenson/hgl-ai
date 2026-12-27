@@ -59,8 +59,8 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
         // recovery without using the stamps reserved for an explicit again request.
         retry["withheld_gate"] = id.into();
         Worker::check_submission(&retry)?;
-        let reserved = worker.intake.lock().await;
-        let saved = if reserved.contains(&next) {
+        let mut intake = worker.intake.lock().await;
+        let saved = if intake.reserved.contains(&next) {
             // A peer can have taken the ID before a local replacement committed.
             h.doc_get(&key(&next))
                 .await?
@@ -68,7 +68,7 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
         } else {
             match h.doc_create(&key(&next), retry.clone()).await {
                 Ok(_) => {
-                    worker.dispatch(next);
+                    worker.register(&mut intake, &next, &retry);
                     return Ok(());
                 }
                 Err(HubError::Conflict { .. }) => get(h, &next).await?,
@@ -80,9 +80,7 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
             continue;
         }
         Worker::check_replay(&saved, &retry)?;
-        if saved["status"] == "queued" && worker.owns(&saved) {
-            worker.dispatch(next);
-        }
+        worker.register(&mut intake, &next, &saved);
         return Ok(());
     }
     bail!("gate retry id space exhausted")

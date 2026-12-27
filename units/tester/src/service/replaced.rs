@@ -303,7 +303,9 @@ mod tests {
         let hash = crate::lane::digest(format!("{OLD}:withheld-gate").as_bytes());
         let occupied = format!("20261219-101502-{:06x}", hash & 0xffffff);
         let successor = worker(dir.path());
-        successor.intake.lock().await.insert(occupied.clone());
+        let mut intake = Intake::starting();
+        intake.reserved.insert(occupied.clone());
+        *successor.intake.lock().await = intake;
         let err = successor.recover(h.as_ref(), OLD).await.unwrap_err();
         assert_eq!(err.to_string(), "gate retry id is reserved");
         assert!(h.doc_get(&key(&occupied)).await?.is_none());
@@ -326,6 +328,17 @@ mod tests {
         assert_eq!(retry["build"], build);
         assert_eq!(retry["asked"], gate["asked"]);
         assert_eq!(retry["status"], "queued");
+        // Creation and replay during startup leave one dispatch and one
+        // task entry for closure, even though the initial scan missed it.
+        {
+            let intake = successor.intake.lock().await;
+            let id = field(retry, "id")?;
+            let name = task(retry).unwrap().to_string();
+            let queued = intake.starting.as_ref().unwrap();
+            assert_eq!(queued.len(), 1);
+            assert!(queued.contains(id));
+            assert!(intake.by_task.as_ref().unwrap()[&name].contains(id));
+        }
         assert!(retry["automatic_retry"].is_null());
         assert!(retry["retry_of"].is_null());
         assert!(retry["reused"].is_null());

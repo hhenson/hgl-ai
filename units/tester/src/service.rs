@@ -544,9 +544,19 @@ struct Intake {
     creating: HashMap<String, BTreeSet<String>>,
     // Only local runs with output still to retire. None until startup.
     by_task: Option<HashMap<String, BTreeSet<String>>>,
+    // Recovery can queue a gate retry after the single history read.
+    starting: Option<BTreeSet<String>>,
 }
 
 impl Intake {
+    fn starting() -> Self {
+        Self {
+            by_task: Some(HashMap::new()),
+            starting: Some(BTreeSet::new()),
+            ..Self::default()
+        }
+    }
+
     fn remove(index: &mut HashMap<String, BTreeSet<String>>, name: &str, id: &str) -> bool {
         let Some(ids) = index.get_mut(name) else {
             return false;
@@ -669,15 +679,30 @@ impl Worker {
             tracing::warn!(%e, "could not remove the lock files of ended runs");
         }
         let mut rows = records(h.as_ref()).await?;
-        let mut intake = Intake {
-            by_task: Some(HashMap::new()),
-            ..Intake::default()
-        };
+        let mut intake = Intake::starting();
+        let known: BTreeSet<_> = rows
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(str::to_owned))
+            .collect();
+        // Reserve promised replacements before recovery can create gate retries.
+        let mut missing = Vec::new();
+        for r in &rows {
+            if let Ok(id) = field(r, "id") {
+                self.register(&mut intake, id, r);
+            }
+            let run = &r["replacement"];
+            if self.owns(run) {
+                let next = field(run, "id")?;
+                if !known.contains(next) && intake.reserved.insert(next.into()) {
+                    missing.push((next.to_owned(), run.clone()));
+                }
+            }
+        }
+        *self.intake.lock().await = intake;
         for r in &mut rows {
             if !self.owns(r) {
                 continue;
             }
-            intake.remember(r);
             let Ok(id) = field(r, "id") else { continue };
             if r["status"] == "queued" || r["published"] == true {
                 continue;
@@ -691,32 +716,17 @@ impl Worker {
                 *r = get(h.as_ref(), id).await?.value;
             }
         }
-        // A peer's verdict can promise a replacement here. Reserve missing
-        // successors before dispatch, and submit them once dispatch is live.
-        let known: BTreeSet<_> = rows
-            .iter()
-            .filter_map(|r| r["id"].as_str().map(str::to_owned))
-            .collect();
-        let mut missing = Vec::new();
-        for r in &rows {
-            let run = &r["replacement"];
-            if self.owns(run) {
-                let next = field(run, "id")?;
-                if !known.contains(next) && intake.reserved.insert(next.into()) {
-                    missing.push((next, run));
-                }
-            }
-        }
-        *self.intake.lock().await = intake;
         self.lane.learn(&rows);
-        *self.serving.lock().unwrap() = Some(h.clone());
+        let queued = {
+            let mut intake = self.intake.lock().await;
+            *self.serving.lock().unwrap() = Some(h.clone());
+            intake.starting.take().unwrap()
+        };
         for (next, run) in missing {
-            self.submit_replacement(h.clone(), next, run.clone()).await;
+            self.submit_replacement(h.clone(), &next, run).await;
         }
-        for r in &rows {
-            if self.owns(r) && r["status"] == "queued" {
-                self.dispatch(field(r, "id")?.into())
-            }
+        for id in queued {
+            self.dispatch(id);
         }
         // Discovery can wait on historical documents. The kit must be
         // able to serve requests while this worker fills gaps in the queue.
@@ -982,14 +992,24 @@ impl Worker {
         // Closure may already have taken responsibility for this row. A
         // delayed acknowledgement must not restore it after reassignment.
         let mine = creating.is_none_or(|name| intake.finish_create(&name, id));
-        if mine && self.owns(saved) {
-            intake.remember(saved);
-            if saved["status"] == "queued" {
-                self.dispatch(id.into());
-            }
+        if mine {
+            self.register(&mut intake, id, saved);
         }
         intake.reserved.remove(id);
         Ok(reply)
+    }
+    fn register(&self, intake: &mut Intake, id: &str, saved: &Value) {
+        if !self.owns(saved) {
+            return;
+        }
+        intake.remember(saved);
+        if saved["status"] == "queued" {
+            if let Some(starting) = &mut intake.starting {
+                starting.insert(id.into());
+            } else {
+                self.dispatch(id.into());
+            }
+        }
     }
     fn dispatch(&self, id: String) {
         self.activate(id, |worker, h, id, cancel| async move {
