@@ -15,6 +15,7 @@ use crate::{
     tuning::Tuning,
     unrun::Limits,
 };
+use futures::future::BoxFuture;
 use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -952,7 +953,7 @@ impl Handling<'_> {
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let routed = async {
             loop {
-                if let ControlFlow::Break(later) = self.routed(hub, task, trigger).await? {
+                if let ControlFlow::Break(later) = self.boxed_routed(hub, task, trigger).await? {
                     return Ok(later);
                 }
             }
@@ -998,6 +999,18 @@ impl Handling<'_> {
             self.see_held(hub, j, rev, trigger).await?;
         }
         Ok(j.row.held)
+    }
+
+    /// [`Self::routed`] on the heap. A debug build makes a future on the stack before
+    /// it moves it there. In a call of its own that room is free again before the
+    /// future runs, which it is not where an async function boxes it.
+    fn boxed_routed<'b>(
+        &'b self,
+        hub: &'b dyn Hub,
+        task: &'b Task,
+        trigger: u64,
+    ) -> BoxFuture<'b, Result<ControlFlow<Option<Later>>>> {
+        Box::pin(self.routed(hub, task, trigger))
     }
 
     /// Gives when to try the land ask again, if it waits for the lander, or that
