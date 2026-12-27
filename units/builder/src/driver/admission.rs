@@ -43,6 +43,7 @@ struct State {
     running: BTreeMap<u64, Running>,
     // Each ready step keeps its place across backfills, even within one build.
     queue: VecDeque<Waiting>,
+    attached: std::collections::BTreeSet<String>,
     // Time already spent eligible, saved across group and width changes.
     paused: BTreeMap<(u64, usize), WaitTime>,
     waiter_dirty: bool,
@@ -439,6 +440,14 @@ struct Protection {
 const MAX_POOL_BYTES: u64 = (u32::MAX as u64) << 30;
 
 impl State {
+    fn priority(&self, run: &str, turn: Turn) -> Turn {
+        if self.attached.contains(run) {
+            Turn::Gate
+        } else {
+            turn
+        }
+    }
+
     fn refresh_waiters(&mut self, rules: &Rules, processors: usize) {
         for w in &mut self.queue {
             let Some(need) = &w.ask.need else { continue };
@@ -482,7 +491,7 @@ impl State {
     // A later join only affects peers if it expires before every earlier
     // join. Keep each such deadline paired with its own FIFO timestamp.
     fn protection(&self, bound: Duration) -> Option<Protection> {
-        let places: Vec<_> = self.queue.iter().map(|w| w.place(bound)).collect();
+        let places: Vec<_> = self.queue.iter().map(|w| w.place(bound, self)).collect();
         let mut pairs = places.iter().map(|p| (p.since, p.deadline));
         let head = pairs.next()?;
         let mut earliest = head.1;
@@ -521,6 +530,7 @@ impl WaitTime {
 }
 
 struct Waiting {
+    run: String,
     key: (u64, usize),
     ask: Ask,
     turn: Turn,
@@ -531,7 +541,7 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn place(&self, bound: Duration) -> Place {
+    fn place(&self, bound: Duration, state: &State) -> Place {
         let remaining = bound.saturating_sub(self.prior.queued);
         Place {
             since: self.since,
@@ -541,7 +551,7 @@ impl Waiting {
                     .saturating_add(bound.saturating_mul(2).saturating_sub(self.prior.queued)),
             ),
             ask: self.ask.clone(),
-            turn: self.turn,
+            turn: state.priority(&self.run, self.turn),
             order: None,
         }
     }
@@ -1434,8 +1444,25 @@ impl Host {
         state.notify();
     }
 
+    /// The first gate attaches or the last one leaves. Re-publish the
+    /// existing queue under the ledger gate, preserving its FIFO times.
+    pub(crate) fn gate_attached(&self, run: &str, attached: bool) {
+        let mut state = self.state.lock().unwrap();
+        if attached {
+            state.attached.insert(run.to_owned());
+        } else {
+            state.attached.remove(run);
+        }
+        if state.queue.iter().any(|w| w.run == run) {
+            state.waiter_dirty = true;
+            self.publish_dirty_waiter(&mut state);
+            state.notify();
+        }
+    }
+
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
         BuildAdmission {
+            run: String::new(),
             host: self.clone(),
             turn: Turn::default(),
         }
@@ -1446,6 +1473,7 @@ impl Host {
 /// proxy/container lanes have no policy and remain sequential.
 #[derive(Clone)]
 pub struct BuildAdmission {
+    run: String,
     pub(super) host: Arc<Host>,
     turn: Turn,
 }
@@ -1460,6 +1488,11 @@ impl std::fmt::Debug for BuildAdmission {
 }
 
 impl BuildAdmission {
+    pub(crate) fn for_run(mut self, id: &str) -> Self {
+        self.run = id.to_owned();
+        self
+    }
+
     /// Its steps wait as a build of `turn` does.
     pub(crate) fn of(self, turn: Turn) -> Self {
         Self { turn, ..self }
@@ -1549,7 +1582,7 @@ impl BuildAdmission {
         let wake: Wake = Arc::new(wake);
         state.builds.insert(id, wake.clone());
         Client {
-            run: String::new(),
+            run: self.run.clone(),
             holders: Mutex::default(),
             host: self.host.clone(),
             turn: self.turn,
@@ -1867,6 +1900,7 @@ impl Client {
                 waiter.ask = ask;
             } else if queue {
                 state.queue.push_back(Waiting {
+                    run: self.run.clone(),
                     key,
                     ask,
                     turn: self.turn,
@@ -1941,7 +1975,11 @@ impl Client {
         if !ask.fits(minimum, view, free.bytes, &rules) {
             return refused(view.refuses(minimum), minimum, None);
         }
-        let mut mine = state.queue.iter().map(|w| (w.key, w.place(rules.backfill)));
+        let turn = state.priority(&self.run, self.turn);
+        let mut mine = state
+            .queue
+            .iter()
+            .map(|w| (w.key, w.place(rules.backfill, state)));
         let before = mine.by_ref().take_while(|(k, _)| *k != key);
         let mut line: Vec<_> = before.map(|(_, p)| (own, p)).chain(earlier).collect();
         let mut later: Vec<_> = mine.map(|(_, p)| (own, p)).chain(others).collect();
@@ -1951,7 +1989,7 @@ impl Client {
         let mut all: Vec<_> = line.into_iter().map(Some).collect();
         all.push(None);
         all.extend(later.into_iter().map(Some));
-        let line = gates_first(all, |w| w.as_ref().map_or(self.turn, |(_, p)| p.turn));
+        let line = gates_first(all, |w| w.as_ref().map_or(turn, |(_, p)| p.turn));
         let line = line.into_iter().map_while(|w| w);
         let behind = |(path, ahead): (_, u64), request| {
             if path == own {
@@ -1978,11 +2016,11 @@ impl Client {
             if path != own
                 && place.order.is_none()
                 && place.turn == Turn::Gate
-                && self.turn == Turn::Gate
+                && turn == Turn::Gate
             {
                 continue;
             }
-            if place.turn == Turn::Gate && self.turn != Turn::Gate {
+            if place.turn == Turn::Gate && turn != Turn::Gate {
                 if !ask.small || place.ask.fits(minimum, view, free.bytes, &rules) {
                     return behind((path, minimum), bytes);
                 }
@@ -3732,6 +3770,30 @@ mod tests {
             drop(grant);
             assert!(run(&ordinary).is_some());
         }
+    }
+
+    #[test]
+    fn a_gate_attachment_promotes_queued_and_future_steps_until_it_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(Mutex::new(0));
+        let ([a, b], at) = sharing_pools(dir.path(), &free, (0, 0));
+        let first = a.build().client(|| {});
+        let ready = b.build().of(Turn::Yields).for_run("ready");
+        let leader = ready.client(|| {});
+        let work = step("jobs=8\nmemory_per_job_mib=1024");
+        let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
+        at(1);
+        assert!(ask(&first).is_none());
+        at(122);
+        assert!(ask(&leader).is_none());
+        b.gate_attached("ready", true);
+        *free.lock().unwrap() = 8 << 30;
+        assert!(ask(&first).is_none());
+        assert!(ask(&leader).is_some());
+        assert!(ask(&ready.client(|| {})).is_some());
+        b.gate_attached("ready", false);
+        assert!(ask(&leader).is_none());
+        assert!(ask(&first).is_some());
     }
 
     #[test]
