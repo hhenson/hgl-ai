@@ -4,7 +4,7 @@
 //! A place orders the events of one EVT alone. `At` also orders them across an
 //! EVT that was deleted and made again, whose places start anew.
 use anyhow::Result;
-use futures::StreamExt;
+use futures::{StreamExt, future::BoxFuture};
 use hgl_ai_kit::{EventStep, Hub, Message, Place, Time, hub::EVENTS};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -211,13 +211,15 @@ pub(crate) fn ranks(places: impl IntoIterator<Item = At>) -> Vec<(At, u64)> {
 
 /// The event at this place, unless its EVT is known to have gone. Another event
 /// can have taken the place since.
-pub(crate) async fn event_at(hub: &dyn Hub, at: At) -> Result<Option<Message>> {
-    if let Some(origin) = at.origin
-        && origin.created != Origin::today(hub).await?.created
-    {
-        return Ok(None);
-    }
-    Ok(hub.read_at(&Place::new(EVENTS, at.seq)).await?)
+pub(crate) fn event_at(hub: &dyn Hub, at: At) -> BoxFuture<'_, Result<Option<Message>>> {
+    Box::pin(async move {
+        if let Some(origin) = at.origin
+            && origin.created != Origin::today(hub).await?.created
+        {
+            return Ok(None);
+        }
+        Ok(hub.read_at(&Place::new(EVENTS, at.seq)).await?)
+    })
 }
 
 /// Read every EVT place after `after` through `through`, in order, with

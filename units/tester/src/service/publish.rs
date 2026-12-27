@@ -92,7 +92,7 @@ pub(super) async fn mark(h: &dyn Hub, id: &str, flag: &str) -> Result<()> {
     .await
     .map(drop)
 }
-pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
+pub(super) async fn settle(worker: &Worker, h: &dyn Hub, r: &Value) -> Result<()> {
     if r["published"] == true {
         return Ok(());
     }
@@ -118,6 +118,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "kept",
         "retry_request",
         "automatic_retry",
+        "withheld_gate",
         "flakes",
         "sent_end",
         "sent_verdict",
@@ -163,7 +164,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         .await?;
     } else {
         if r["kind"] == "release" && r["sent_verdict"] != true {
-            if in_force::withheld(h, r).await? {
+            if in_force::withheld(worker, h, r).await? {
                 return Ok(());
             }
             let mut verdict = body.clone();
@@ -178,7 +179,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         }
         if let Some(asker) = &asker {
             // Again, as the verdict can be from before a stop.
-            if in_force::withheld(h, r).await? {
+            if in_force::withheld(worker, h, r).await? {
                 return Ok(());
             }
             // The events alone tell how a retry follows the earlier runs (hgl-ai#2887).

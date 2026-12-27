@@ -889,7 +889,7 @@ impl Handling<'_> {
                     if found.task.as_ref() != Some(task) {
                         continue;
                     }
-                    self.fold_one(hub, &m, found.fact, task.clone(), found.staged, true)
+                    self.boxed_fold_one(hub, &m, found.fact, task.clone(), found.staged, true)
                         .await?;
                     let (mut j, rev) = load().await?;
                     // A later opening has read the rest again itself.

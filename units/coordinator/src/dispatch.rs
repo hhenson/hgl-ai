@@ -140,17 +140,20 @@ impl<'a> Handling<'a> {
     }
 
     /// The place of what a step is made for, with its EVT. An `unskip` gives a
-    /// message of an EVT that has gone. Anything else is of today's.
-    async fn place_of(&self, hub: &dyn Hub, seq: u64) -> Result<At> {
-        let given = self.given.lock().unwrap().clone();
-        let given = given.filter(|m| m.place == Place::new(EVENTS, seq));
-        let origin = match given {
-            Some(m) => Origin::read(hub, &m).await?,
-            None => Origin::today(hub).await?,
-        };
-        Ok(At {
-            seq,
-            origin: Some(origin),
+    /// message of an EVT that has gone. Anything else is of today's. On the heap,
+    /// as `boxed_routed` in `routing.rs`, and so are the row's reads below.
+    fn place_of<'b>(&'b self, hub: &'b dyn Hub, seq: u64) -> BoxFuture<'b, Result<At>> {
+        Box::pin(async move {
+            let given = self.given.lock().unwrap().clone();
+            let given = given.filter(|m| m.place == Place::new(EVENTS, seq));
+            let origin = match given {
+                Some(m) => Origin::read(hub, &m).await?,
+                None => Origin::today(hub).await?,
+            };
+            Ok(At {
+                seq,
+                origin: Some(origin),
+            })
         })
     }
 }
@@ -415,13 +418,15 @@ impl Row {
 
     /// Find the EVT of each place that an earlier version saved without it,
     /// where a step compares it with one that came later.
-    async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
-        self.review.date(hub, &self.task).await?;
-        let own = self.routing.own_ask(hub, &self.review).await?;
-        self.refusals.date(hub, own).await?;
-        self.proofs.date(hub, &self.task, &self.review).await?;
-        let (said, history, proofs) = (&self.refusals, &self.review, &self.proofs);
-        self.routing.date(hub, said, history, proofs).await
+    fn date<'b>(&'b mut self, hub: &'b dyn Hub) -> BoxFuture<'b, Result<()>> {
+        Box::pin(async move {
+            self.review.date(hub, &self.task).await?;
+            let own = self.routing.own_ask(hub, &self.review).await?;
+            self.refusals.date(hub, own).await?;
+            self.proofs.date(hub, &self.task, &self.review).await?;
+            let (said, history, proofs) = (&self.refusals, &self.review, &self.proofs);
+            self.routing.date(hub, said, history, proofs).await
+        })
     }
 
     /// State reads the same events and can be behind. That ends by itself, so
@@ -585,53 +590,55 @@ impl Row {
 
 impl Journal {
     // Only a fold passes its trigger, since only a fold always saves.
-    async fn load(
-        hub: &dyn Hub,
-        reading: &Reading,
-        task: &Task,
+    fn load<'b>(
+        hub: &'b dyn Hub,
+        reading: &'b Reading,
+        task: &'b Task,
         trigger: Option<u64>,
         history_reads: usize,
-    ) -> Result<(Self, Option<Revision>)> {
-        let loaded;
-        let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
-            Some((mut journal, revision)) => {
-                loaded = reading.loaded(hub, Some((revision, &journal.row))).await?;
-                if journal.row.task != *task {
-                    journal.row.archive(hub, revision).await?;
-                    journal.row = Row::read(hub, task).await?;
+    ) -> BoxFuture<'b, Result<(Self, Option<Revision>)>> {
+        Box::pin(async move {
+            let loaded;
+            let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
+                Some((mut journal, revision)) => {
+                    loaded = reading.loaded(hub, Some((revision, &journal.row))).await?;
+                    if journal.row.task != *task {
+                        journal.row.archive(hub, revision).await?;
+                        journal.row = Row::read(hub, task).await?;
+                    }
+                    (journal, Some(revision))
                 }
-                (journal, Some(revision))
-            }
-            None => {
-                loaded = reading.loaded(hub, None).await?;
-                let row = Row::read(hub, task).await?;
-                (
-                    Self {
-                        reservations: Vec::new(),
-                        reserved_asks: Vec::new(),
-                        row,
-                        reading: Reading::default(),
-                        loaded: 0,
-                        judged: None,
-                        held_by: None,
-                    },
-                    None,
-                )
-            }
-        };
-        journal.reading = reading.clone();
-        journal.loaded = loaded;
-        journal.row.date(hub).await?;
-        // A stop after saving a refusal leaves its timer or the next request
-        // to publish the wake before anything can replace the wait.
-        journal.row.renew_wait(hub).await?;
-        journal
-            .row
-            .review
-            .writers
-            .recover(hub, task, trigger, history_reads)
-            .await?;
-        Ok((journal, revision))
+                None => {
+                    loaded = reading.loaded(hub, None).await?;
+                    let row = Row::read(hub, task).await?;
+                    (
+                        Self {
+                            reservations: Vec::new(),
+                            reserved_asks: Vec::new(),
+                            row,
+                            reading: Reading::default(),
+                            loaded: 0,
+                            judged: None,
+                            held_by: None,
+                        },
+                        None,
+                    )
+                }
+            };
+            journal.reading = reading.clone();
+            journal.loaded = loaded;
+            journal.row.date(hub).await?;
+            // A stop after saving a refusal leaves its timer or the next request
+            // to publish the wake before anything can replace the wait.
+            journal.row.renew_wait(hub).await?;
+            journal
+                .row
+                .review
+                .writers
+                .recover(hub, task, trigger, history_reads)
+                .await?;
+            Ok((journal, revision))
+        })
     }
 
     async fn save(&self, hub: &dyn Hub, rev: Option<Revision>) -> Result<Revision> {
@@ -2608,8 +2615,8 @@ impl Handling<'_> {
         task: Task,
         initial: Option<crate::pull::Staged>,
     ) -> Result<Handled> {
-        let folded = self.fold_one(hub, m, fact, task.clone(), initial, false);
-        match Box::pin(folded).await {
+        let folded = self.boxed_fold_one(hub, m, fact, task.clone(), initial, false);
+        match folded.await {
             // A reopened issue waits for the bind of its earlier lifetime.
             Err(e) => {
                 self.bind_later(hub, &task, m.place.seq, e).await?;
@@ -2617,6 +2624,19 @@ impl Handling<'_> {
             }
             done => done,
         }
+    }
+
+    /// [`Self::fold_one`] on the heap. A replay holds one inside another.
+    fn boxed_fold_one<'b>(
+        &'b self,
+        hub: &'b dyn Hub,
+        m: &'b Message,
+        fact: Fact,
+        task: Task,
+        initial: Option<crate::pull::Staged>,
+        replay: bool,
+    ) -> BoxFuture<'b, Result<Handled>> {
+        Box::pin(self.fold_one(hub, m, fact, task, initial, replay))
     }
 
     /// With `replay`, of a lifetime that began before this event, only change

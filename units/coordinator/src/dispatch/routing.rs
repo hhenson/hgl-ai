@@ -313,7 +313,7 @@ struct Intent {
     conflict: Option<String>,
     // What that rests on, where the forge alone states it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    clash: Option<sendback::Clash>,
+    clash: Option<Box<sendback::Clash>>,
     // The EVT place of the architect's objection that a send-back is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     objection: Option<u64>,

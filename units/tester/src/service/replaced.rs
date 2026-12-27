@@ -207,6 +207,83 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn recovery_queues_the_gate_when_its_reused_run_was_replaced() -> Result<()> {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir()?;
+        let w = worker(dir.path());
+        let build = "20261219-090500-aaaaaa";
+        let ready = "20261219-090500-bbbbbb";
+        let leader = "20261219-101502-bbbbbb";
+        let mut gate = run(&p, OLD, build, "20261219T090000Z").await;
+        let mut source = run(&p, leader, ready, "20261219T090000Z").await;
+        let builder = p.connect("builder");
+        let name = format!("{}{build}", lane::BUILDS);
+        let mut gate_build = builder.doc_get(&name).await?.unwrap();
+        gate_build.value["reused"] = json!({"from":ready,"host":"host-a","how":"pass"});
+        builder
+            .doc_update(&name, gate_build.value, gate_build.revision)
+            .await?;
+        source["purpose"] = "ready".into();
+        source["host"] = "test-b".into();
+        source["status"] = "pass".into();
+        h.doc_create(&key(leader), source).await?;
+        gate["status"] = "pass".into();
+        gate["reused"] = json!({"from":leader,"host":"test-b","how":"pass"});
+        h.doc_create(&key(OLD), gate.clone()).await?;
+
+        p.hub.cut("evt.tester.verdict", 0);
+        assert!(w.recover(h.as_ref(), OLD).await.is_err());
+        let saved = get(h.as_ref(), OLD).await?.value;
+        assert_eq!(saved["sent_end"], true);
+        assert_ne!(saved["published"], true);
+
+        amend(h.as_ref(), leader, |r| {
+            r["replaced"] = json!({"by":"20261219-102000-cccccc","override":"fresh-ready"});
+            Ok(true)
+        })
+        .await?;
+
+        let hash = crate::lane::digest(format!("{OLD}:withheld-gate").as_bytes());
+        let occupied = format!("20261219-101502-{:06x}", hash & 0xffffff);
+        let successor = worker(dir.path());
+        successor.intake.lock().await.insert(occupied.clone());
+        let err = successor.recover(h.as_ref(), OLD).await.unwrap_err();
+        assert_eq!(err.to_string(), "gate retry id is reserved");
+        assert!(h.doc_get(&key(&occupied)).await?.is_none());
+
+        let other = plan::repeat(h.as_ref(), "test-b", &occupied, &gate);
+        h.doc_create(&key(&occupied), other.clone()).await?;
+
+        // Lose the final write after the retry has been queued, then take over again.
+        p.hub.cut(&key(OLD), 0);
+        assert!(successor.recover(h.as_ref(), OLD).await.is_err());
+        assert_ne!(get(h.as_ref(), OLD).await?.value["published"], true);
+        successor.recover(h.as_ref(), OLD).await?;
+
+        let rows = records(h.as_ref()).await?;
+        let retries: Vec<_> = rows.iter().filter(|r| r["withheld_gate"] == OLD).collect();
+        assert_eq!(retries.len(), 1);
+        let retry = retries[0];
+        assert_ne!(retry["id"], occupied);
+        assert_eq!(get(h.as_ref(), &occupied).await?.value, other);
+        assert_eq!(retry["build"], build);
+        assert_eq!(retry["asked"], gate["asked"]);
+        assert_eq!(retry["status"], "queued");
+        assert!(retry["automatic_retry"].is_null());
+        assert!(retry["retry_of"].is_null());
+        assert!(retry["reused"].is_null());
+        let saved = get(h.as_ref(), OLD).await?.value;
+        assert_eq!(saved["status"], "pass");
+        assert_eq!(saved["published"], true);
+        assert_ne!(saved["sent_verdict"], true);
+        assert_eq!(p.hub.stored().len(), 1);
+        assert_eq!(p.hub.stored()[0].decode().unwrap().body["event"], "ended");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_late_pass_of_a_failed_gate_never_starts_tests() -> Result<()> {
         let e = Examples::new();
         let p = Player::new(&e.roots()).unwrap();

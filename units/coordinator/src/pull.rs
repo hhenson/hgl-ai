@@ -9,6 +9,7 @@ use crate::{
     refusal::Refusals,
 };
 use anyhow::{Context, Result, bail, ensure};
+use futures::future::BoxFuture;
 use hgl_ai_kit::{Hub, Message, hub::is_repo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -566,49 +567,56 @@ impl Pull {
         self.timeline.insert(at.seq, stamp);
     }
 
-    pub async fn apply(&mut self, hub: &dyn Hub, o: &Observation) -> Result<bool> {
-        self.date(hub, &o.repo).await?;
-        if !self.seen.insert(o.id.clone()) {
-            return Ok(false);
-        }
-        if self.merged.is_some() {
-            return Ok(self.after_close(o));
-        }
-        self.number = o.number;
-        if matches!(o.change, Change::Close { .. }) {
-            // A reopening can come before the close that it follows.
-            let stamps = self.stamps().into_iter();
-            let opened: Vec<_> = stamps
-                .filter(|(_, s)| s.opens())
-                .map(|(at, _)| at)
-                .collect();
-            for at in opened {
-                self.mark(at, true);
+    /// On the heap: a replay folds a PR deep inside the steps of a delivery.
+    pub fn apply<'b>(
+        &'b mut self,
+        hub: &'b dyn Hub,
+        o: &'b Observation,
+    ) -> BoxFuture<'b, Result<bool>> {
+        Box::pin(async move {
+            self.date(hub, &o.repo).await?;
+            if !self.seen.insert(o.id.clone()) {
+                return Ok(false);
             }
-            self.after_close(o);
-            self.settle(hub, &o.repo, None).await?;
-            return Ok(true);
-        }
-        if self.closed || !self.states.is_empty() {
-            self.after_close(o);
-        }
-        if let Change::Labels(names) = &o.change {
-            self.risk_high |= crate::tier::has_label(names, "risk-high");
-        }
-        self.stamp(
-            o.at(),
-            Stamp {
-                origin: o.origin,
-                head: o.head.clone(),
-                issue: o.issue,
-                change: o.change.clone(),
-                text_only: o.text_only,
-                mergeable: o.mergeable,
-                source: (o.indexed && o.files.is_some()).then(|| o.id.clone()),
-            },
-        );
-        self.settle(hub, &o.repo, Some(o)).await?;
-        Ok(true)
+            if self.merged.is_some() {
+                return Ok(self.after_close(o));
+            }
+            self.number = o.number;
+            if matches!(o.change, Change::Close { .. }) {
+                // A reopening can come before the close that it follows.
+                let stamps = self.stamps().into_iter();
+                let opened: Vec<_> = stamps
+                    .filter(|(_, s)| s.opens())
+                    .map(|(at, _)| at)
+                    .collect();
+                for at in opened {
+                    self.mark(at, true);
+                }
+                self.after_close(o);
+                self.settle(hub, &o.repo, None).await?;
+                return Ok(true);
+            }
+            if self.closed || !self.states.is_empty() {
+                self.after_close(o);
+            }
+            if let Change::Labels(names) = &o.change {
+                self.risk_high |= crate::tier::has_label(names, "risk-high");
+            }
+            self.stamp(
+                o.at(),
+                Stamp {
+                    origin: o.origin,
+                    head: o.head.clone(),
+                    issue: o.issue,
+                    change: o.change.clone(),
+                    text_only: o.text_only,
+                    mergeable: o.mergeable,
+                    source: (o.indexed && o.files.is_some()).then(|| o.id.clone()),
+                },
+            );
+            self.settle(hub, &o.repo, Some(o)).await?;
+            Ok(true)
+        })
     }
 
     /// Whether it is closed now, and the paths that it needs. An opening
