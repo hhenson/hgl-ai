@@ -496,9 +496,12 @@ show slots, slots in use, waiting, CPUs per step and load. JSON includes
 overrides. Waiting steps pick up the change. Running steps keep their count through completion. Without
 a pool, the tester resolves counts when it prepares the recipe.
 Gate runs take the next free place before ordinary runs. Their ready steps
-also go first in the pool, even across handover. A custom selection from a
-gate build remains ordinary. `test status` shows the first waiting step,
-the memory requested and available, or the earlier request holding it up.
+also go first within each pool. During handover ordinary steps in a new
+pool wait while an earlier live pool has a queued step. Gates can start
+as soon as memory is free. Both pools count running reservations under
+the pool lock. A custom selection from a gate build remains ordinary.
+`test status` shows the first waiting step, the memory requested and
+available, or the earlier request holding it up.
 
 ## The memory that a step reserves
 
@@ -629,10 +632,17 @@ two count for nothing, and all is as before.
 
 ## Windows x64
 
-Use `hgl-ai-tester test serve` with a private tester root and the hub
-settings for its host. Start the replacement from a separate installation.
-Its health shows standby until the current tester drains and releases
-`tester.lock`. Send Ctrl+Break to the old process group to start the drain.
+Use `hgl-ai-tester test serve` in a console or register
+`hgl-ai-tester.exe test serve --service --host-file FILE` as an
+own-process [Windows service](../../kit/README.md#windows-services).
+Use absolute paths. Both slots use the same tester account, host settings,
+hub identity and private root, with a separate versioned program per slot.
+
+Running includes healthy standby. Check the instance ID in `up` and health.
+Stop or preshutdown starts one drain, like the first console Ctrl+Break.
+Set `[kit] scm_stop_hint` to cover the longest run and publication gap.
+The old tester keeps `tester.lock` through cleanup. The replacement takes
+work after recovery and drops the `standby` check.
 
 Use trusted packs. Each step runs in its own copy, with prerequisite
 outputs and no checkout. Use `run.windows` for Windows PowerShell and

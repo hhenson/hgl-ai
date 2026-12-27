@@ -292,6 +292,83 @@ async fn a_pair_hands_sixteen_pending_reads_to_the_next_slot() {
     assert!(events(&p, "evt.tester.not_run").is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn standby_stop_before_or_during_grant_skips_takeover() {
+    use crate::lock::FileLock;
+    for before in [true, false] {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        let h = p.connect("tester");
+        let stop = tokio::sync::Notify::new();
+        if before {
+            stop.notify_one();
+        }
+        let path = dir.path().join("tester.lock");
+        let grant = async {
+            assert!(!before, "polled a grant with stop already ready");
+            let guard = FileLock::lock(&path)?;
+            stop.notify_one();
+            Ok(guard)
+        };
+        let mut lock = None;
+        let mut stops = crate::cli::service_stop(stop.notified());
+        let active = crate::cli::take_over(&w, &h, &mut stops, &mut lock, grant)
+            .await
+            .unwrap();
+        assert!(!active && w.at_work().is_empty());
+        assert!(
+            h.doc_get("doc.tester.resources.test-a")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        w.shutdown().await;
+        drop(lock);
+        assert!(FileLock::try_lock(&path).unwrap().is_some());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_in_last_recovery_read_leaves_work_queued() {
+    for standby in [false, true] {
+        stop_during_recovery(standby).await;
+    }
+}
+
+async fn stop_during_recovery(standby: bool) {
+    use crate::lock::FileLock;
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let w = worker(dir.path());
+    let h = cut::Cut::new(p.connect("tester"));
+    let key = format!("doc.tester.run.{GATE_RUN}");
+    let row = json!({"id":GATE_RUN,"host":"test-a","status":"queued"});
+    h.doc_create(&key, row.clone()).await.unwrap();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    *h.stop_on_read.lock().unwrap() = Some((key.clone(), stop.clone()));
+    let mut lock = None;
+    let path = dir.path().join("tester.lock");
+    let hub: Arc<dyn Hub> = h.clone();
+    let active = if standby {
+        let mut stops = crate::cli::service_stop(stop.notified());
+        let grant = async { FileLock::lock(&path) };
+        crate::cli::take_over(&w, &hub, &mut stops, &mut lock, grant).await
+    } else {
+        lock = Some(FileLock::lock(&path).unwrap());
+        crate::cli::begin_unless_stopped(&w, &hub, stop.notified()).await
+    }
+    .unwrap();
+    assert!(lock.is_some());
+    assert!(h.stop_on_read.lock().unwrap().is_none());
+    assert!(w.at_work().is_empty(), "dispatched {:?}", w.at_work());
+    assert!(!active);
+    w.shutdown().await;
+    assert_eq!(h.doc_get(&key).await.unwrap().unwrap().value, row);
+}
+
 /// One run runs, one waits for its place and one for its result. After the
 /// stop the first finishes, and the next start has the two others.
 #[tokio::test]
@@ -412,6 +489,79 @@ async fn serve_ends_with_its_run_or_at_the_second_signal() {
         }
         server.abort();
     }
+}
+
+/// A service stop must wait even for publication. The standby shares the
+/// root and consumer, so recovery must not issue the old verdict again.
+#[tokio::test]
+async fn service_roll_publishes_once_then_the_standby_runs_the_next_build() {
+    use crate::cli::{serve_lane, service_stop};
+    use tokio::sync::Notify;
+
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let h = p.connect("tester");
+    let slot = |stop: Arc<Notify>| {
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
+        serve_lane(
+            h.clone(),
+            cfg,
+            service_stop(stop.notified_owned()),
+            Lane::new,
+        )
+    };
+    let stop = Arc::new(Notify::new());
+    let old = slot(stop.clone());
+    tokio::pin!(old);
+    let publishing = p.hub.gate("publish:evt.tester.verdict");
+    p.give_raw("evt.builder.built.v1", &built).unwrap();
+    tokio::select! {
+        () = publishing.reached() => {}
+        ended = &mut old => panic!("old tester ended early: {ended:?}"),
+    }
+    let end = Arc::new(Notify::new());
+    let new = tokio::spawn(slot(end.clone()));
+    p.hub
+        .until(|_| events(&p, "evt.tester.up").len() == 2)
+        .await;
+    stop.notify_one();
+    assert!(futures::poll!(&mut old).is_pending());
+    assert!(
+        crate::lock::FileLock::try_lock(&dir.path().join("tester.lock"))
+            .unwrap()
+            .is_none()
+    );
+    publishing.open();
+    old.await.unwrap();
+    assert_eq!(events(&p, "evt.tester.verdict")[0].body["id"], GATE_RUN);
+
+    let next = another(&p, &built, "20261219-090503-ab12cd", |b| {
+        b["purpose"] = "artifact".into();
+        b["base_sha"] = b["head"].clone();
+        b["version"] = b["head"].clone();
+    })
+    .await;
+    p.give_raw("evt.builder.built.v1", &next).unwrap();
+    p.hub
+        .until(|_| events(&p, "evt.tester.verdict").len() >= 2)
+        .await;
+    end.notify_one();
+    new.await.unwrap().unwrap();
+    let verdicts = events(&p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(verdicts[1].body["build"], next["body"]["id"]);
+    assert!(verdicts.iter().all(|m| m.body["status"] == "pass"));
+    assert_eq!(
+        p.hub
+            .sent_calls()
+            .iter()
+            .filter(|(s, _)| s == "evt.tester.verdict")
+            .count(),
+        2
+    );
+    server.abort();
 }
 
 /// hgl-ai#4642: a stop while the start waits for the cap of a former tester. The next

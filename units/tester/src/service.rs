@@ -656,6 +656,14 @@ impl Worker {
         }
     }
     pub async fn start(&self, h: Bus) -> Result<()> {
+        let activate = self.prepare(h).await?;
+        activate();
+        Ok(())
+    }
+
+    /// Keep recovered runs (including newly created replacements) queued until
+    /// the caller commits to serving. Dropping the activation leaves them queued.
+    pub(crate) async fn prepare(&self, h: Bus) -> Result<impl FnOnce() + '_> {
         self.check_identity(h.as_ref())?;
         let lane = self.lane.clone();
         let held = self.startup.clone().lock_owned().await;
@@ -730,17 +738,25 @@ impl Worker {
             }
         }
         self.lane.learn(&rows);
-        // A first stop can drop startup at any await. Keep replacements in
-        // the startup queue until all submissions have returned, so there
-        // is no active job to cancel if startup is interrupted.
         for (next, run) in missing {
             self.submit_replacement(h.clone(), &next, run).await;
         }
-        let queued = {
-            let mut intake = self.intake.lock().await;
+        let mut intake = self.intake.lock().await;
+        Ok(move || {
             *self.serving.lock().unwrap() = Some(h.clone());
-            intake.starting.take().unwrap()
-        };
+            let queued = intake.starting.take().unwrap();
+            drop(intake);
+            self.resume(h, queued, known, returns);
+        })
+    }
+
+    fn resume(
+        &self,
+        h: Bus,
+        queued: BTreeSet<String>,
+        known: BTreeSet<String>,
+        returns: Vec<String>,
+    ) {
         for id in queued {
             self.dispatch(id);
         }
@@ -760,7 +776,6 @@ impl Worker {
             };
             tokio::join!(worker.restore_requests(&h, Arc::new(known)), nights);
         }));
-        Ok(())
     }
     async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
         let r = get(h, id).await?.value;
