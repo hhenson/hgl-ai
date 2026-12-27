@@ -822,7 +822,7 @@ mod tests {
         assert!(row["idle_since"].is_string());
 
         let mut end = get(h, id).await.unwrap();
-        end.value["status"] = "not_run".into();
+        not_run(&mut end.value, "ended", Some("ended"));
         end.value["published"] = true.into();
         h.doc_update(&name, end.value, end.revision).await.unwrap();
         w.complete(h, id).await.unwrap();

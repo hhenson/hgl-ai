@@ -537,6 +537,7 @@ pub struct Worker {
     active: Active,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     queues: KeyLocks,
+    ending: KeyLocks,
     // A replacement owns its id from the leader write through creation,
     // including any interval where the write's outcome is unknown.
     // Startup restores these reservations from the leaders before serving.
@@ -588,6 +589,7 @@ impl Worker {
             lane: Arc::new(lane),
             active: Default::default(),
             queues: Default::default(),
+            ending: Default::default(),
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
             startup: Default::default(),
@@ -986,6 +988,14 @@ impl Worker {
     }
     /// `begun` is set before the record says that the run runs.
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
+        // We are registered in active. If end already looked there, wait
+        // for its settlement before reading the queue. Otherwise it sees
+        // us and can cancel us even while we wait for this permit.
+        tokio::select! {
+            biased;
+            () = cancelled(cancel) => return Ok(()),
+            permit = self.ending.get(id.into()).acquire_owned() => drop(permit?),
+        }
         let mut d = get(h.as_ref(), id).await?;
         if d.value["status"] != "queued" || !self.owns(&d.value) {
             return Ok(());
@@ -1457,6 +1467,9 @@ impl Worker {
         Ok(())
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        // A late dispatch (including a restored fetch) cannot pass the
+        // start check between this lookup and the terminal write.
+        let _ending = self.ending.get(id.into()).acquire_owned().await?;
         let active = self.active.lock().unwrap().get(id).cloned();
         if let Some((cancel, mut done)) = active {
             cancel.cancel();

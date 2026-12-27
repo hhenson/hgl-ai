@@ -40,6 +40,84 @@ async fn stop_during_service_start_reconciles_a_lost_return_to_the_queue() {
     assert!(events(&p, "evt.tester.not_run").is_empty());
 }
 
+#[tokio::test]
+async fn ending_a_restored_run_fences_dispatch_or_stops_its_step() {
+    let e = Examples::new();
+    for end_first in [true, false] {
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut gate = Gate::new();
+        let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
+        let (built, server) = pack_with(&p, own).await;
+        let h = p.connect("tester");
+        let seed = worker(dir.path());
+        let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), seed);
+        let ctx = Ctx {
+            unit: "tester".into(),
+            hub: h.clone(),
+        };
+        assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
+
+        // The previous holder removed the partial files but its queue
+        // update never reached the hub.
+        let name = format!("doc.tester.run.{GATE_RUN}");
+        let mut d = h.doc_get(&name).await.unwrap().unwrap();
+        d.value["status"] = "running".into();
+        d.value["taking"] = true.into();
+        h.doc_update(&name, d.value, d.revision).await.unwrap();
+        let index = dir.path().join("index");
+        std::fs::create_dir_all(&index).unwrap();
+        let marker = index.join(format!("{GATE_RUN}.return"));
+        std::fs::write(&marker, b"").unwrap();
+        let restore = p.hub.gate(&format!("put:{name}"));
+        let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
+        restore.reached().await;
+        let mut rows = h.doc_watch(&name).await.unwrap();
+        let mut ov = fixture(&p, "override.tester.v2", "end.json");
+        ov["body"]["item"]["id"] = GATE_RUN.into();
+        let reply = if end_first {
+            // Let named read the run. Hold end's read after it looked
+            // for a job, then allow the restore to register one.
+            let read = format!("get:{name}");
+            p.hub.gate(&read).open();
+            let settling = p.hub.gate(&read);
+            let before = p.hub.replies().len();
+            let place = p.give_raw("override.tester.v2", &ov).unwrap();
+            settling.reached().await;
+            assert!(w.at_work().is_empty());
+            restore.open();
+            until(&mut rows, |r| r["status"] == "queued").await;
+            assert_eq!(w.at_work(), [GATE_RUN]);
+            assert!(marker.exists(), "dispatch entered the run during end");
+            settling.open();
+            let reply = answer(&p, &mut service, &ov, before, place).await;
+            w.drained().await;
+            assert!(events(&p, "req.builder.artifact").is_empty());
+            reply
+        } else {
+            restore.open();
+            gate.reached(until(&mut rows, |r| r["published"] == true))
+                .await;
+            let cancel = w.run_cancel(GATE_RUN);
+            let reply = ask(&mut p, &mut service, "override.tester.v2", &ov).await;
+            assert!(cancel.is_cancelled());
+            assert!(w.at_work().is_empty());
+            reply
+        };
+        assert_eq!(reply, Reply::done());
+        let ended = h.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(ended["status"], "not-run");
+        assert_eq!(ended["reason"], "ended");
+        if !end_first {
+            assert_eq!(ended["steps"][0]["status"], "stopped");
+        }
+        assert!(!marker.exists());
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+    }
+}
+
 /// Only the second slot can get the files. A stalled queue update must
 /// not delay the other runs, and all sixteen ids must get verdicts.
 #[tokio::test]
