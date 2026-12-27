@@ -40,8 +40,8 @@ async fn stop_during_service_start_reconciles_a_lost_return_to_the_queue() {
     assert!(events(&p, "evt.tester.not_run").is_empty());
 }
 
-/// No builder reply or clock advance releases the first slot. Only the second
-/// slot can get the files, and the original sixteen ids must all get verdicts.
+/// Only the second slot can get the files. A stalled queue update must
+/// not delay the other runs, and all sixteen ids must get verdicts.
 #[tokio::test]
 async fn a_pair_hands_sixteen_pending_reads_to_the_next_slot() {
     let e = Examples::new();
@@ -122,15 +122,24 @@ async fn a_pair_hands_sixteen_pending_reads_to_the_next_slot() {
 
     let mut record = h.doc_watch(&format!("doc.tester.run.{id}")).await.unwrap();
     drop(reads);
+    // Hold a different run's return through both attempts at ownership.
+    let stalled = runs[1]["id"].as_str().unwrap();
+    let put = format!("put:doc.tester.run.{stalled}");
+    let outgoing = p.hub.gate(&put);
+    let incoming = p.hub.gate(&put);
     let before = std::time::Instant::now();
     stop.unbounded_send(()).unwrap();
+    outgoing.reached().await;
+    p.clock.advance(chrono::Duration::seconds(5));
     first.await.unwrap().unwrap();
+    incoming.reached().await;
     let server = builder(&p, files).await;
     // A pipe from inside the successor's packed program proves a real step
     // has started. Compare the entire pause with that step's recipe budget.
     gate.reached(until(&mut record, |r| r["published"] == true))
         .await;
     let pause = before.elapsed();
+    incoming.open();
     gate.open();
     // test-sleeps: exception: #6265 measures the real pause after the step signals its start.
     assert!(pause < step, "handover took {pause:?}, step limit {step:?}");

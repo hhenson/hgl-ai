@@ -426,7 +426,6 @@ enum Recovery {
     BindingList(Arc<BTreeSet<String>>),
     Binding(Arc<BTreeSet<String>>, Option<Revision>),
     Run,
-    Return,
     Finish(Box<Result<Summary>>),
     Replacement(Value),
 }
@@ -625,6 +624,7 @@ impl Worker {
             tracing::warn!(%e, "could not remove the lock files of ended runs");
         }
         let rows = records(h.as_ref()).await?;
+        let mut returns = Vec::new();
         for r in &rows {
             let Ok(id) = field(r, "id") else { continue };
             if self.owns(r)
@@ -632,10 +632,7 @@ impl Worker {
                 && crate::build::check_build_id(id).is_ok()
                 && self.return_marker(id).try_exists()?
             {
-                if let Err(e) = self.restore_return(h.as_ref(), id).await {
-                    tracing::warn!(%id, %e, "queue return needs recovery");
-                    self.retry(h.clone(), id.into(), Recovery::Return);
-                }
+                returns.push(id.to_owned());
             } else if self.owns(r)
                 && r["status"] != "queued"
                 && let Err(e) = self.recover(h.as_ref(), id).await
@@ -658,6 +655,10 @@ impl Worker {
             if self.owns(&r) && r["status"] == "queued" {
                 self.dispatch(field(&r, "id")?.into())
             }
+        }
+        // A blocked queue write must not delay unrelated runs or startup.
+        for id in returns {
+            self.follow_return(h.clone(), id, true);
         }
         // Discovery can wait on historical documents. The kit must be
         // able to serve requests while this worker fills gaps in the queue.
@@ -712,7 +713,6 @@ impl Worker {
                                 .await;
                         }
                         Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
-                        Recovery::Return => worker.restore_return(h.as_ref(), &id).await,
                         Recovery::Run => worker.recover(h.as_ref(), &id).await,
                         Recovery::Replacement(run) => {
                             worker.submit(h.as_ref(), run.clone()).await.map(|_| ())
@@ -991,11 +991,7 @@ impl Worker {
             return Ok(());
         }
         // Retire the previous attempt before this one can become running.
-        if let Err(e) = std::fs::remove_file(self.return_marker(id))
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e.into());
-        }
+        self.retire_return(id)?;
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             bail!(reason);
         }
@@ -1070,7 +1066,7 @@ impl Worker {
                     result = self.lane.prepare(h.as_ref(), r, dir.clone(), cancel) => Some(result),
                 };
                 let Some(prepared) = prepared.filter(|_| !*self.quiet.borrow()) else {
-                    return self.give_back(h.as_ref(), id, dir, cancel).await;
+                    return self.give_back(h.clone(), id, dir, cancel).await;
                 };
                 let result = async {
                     let job = prepared?;
@@ -1098,12 +1094,63 @@ impl Worker {
         index.join(format!("{id}.return"))
     }
 
-    async fn restore_return(&self, h: &dyn Hub, id: &str) -> Result<()> {
-        let saved = self.requeue(h, id, None).await?;
-        if saved.value["status"] == "queued" {
-            self.dispatch(id.to_owned());
+    fn retire_return(&self, id: &str) -> Result<()> {
+        if let Err(e) = std::fs::remove_file(self.return_marker(id))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
         }
+        self.line.send_if_modified(|line| line.returned.remove(id));
         Ok(())
+    }
+
+    fn count_return(&self, id: &str) {
+        self.line.send_if_modified(|line| {
+            // An end may have retired the marker since the queue read.
+            self.return_marker(id).exists() && line.returned.insert(id.to_owned())
+        });
+    }
+
+    // The successor may restore a marked run. The draining holder only
+    // observes the outcome of its last write. Neither task holds a place
+    // or joins the drain, and a stop can drop even a pending hub request.
+    fn follow_return(&self, h: Bus, id: String, restore: bool) {
+        let worker = self.clone();
+        let mut stop = self.stop.subscribe();
+        tokio::spawn(async move {
+            let check = || async {
+                let saved = if restore {
+                    worker.requeue(h.as_ref(), &id, None).await?
+                } else {
+                    get(h.as_ref(), &id).await?
+                };
+                if worker.owns(&saved.value) {
+                    if saved.value["status"] == "queued" {
+                        if restore && !*worker.quiet.borrow() {
+                            worker.dispatch(id.clone());
+                        } else {
+                            worker.count_return(&id);
+                        }
+                    } else if !restore && saved.value["status"] == "running" {
+                        // The timed-out write may still commit.
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(()))
+            };
+            let follow = async {
+                if !matches!(check().await, Ok(Some(()))) {
+                    let clock = h.clock();
+                    let start = clock.now();
+                    retry_on_clock(clock, start, &id, std::future::pending(), check).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => {}
+                () = follow => {}
+            }
+        });
     }
 
     async fn requeue(&self, h: &dyn Hub, id: &str, cancel: Option<&Cancel>) -> Result<Doc> {
@@ -1126,7 +1173,7 @@ impl Worker {
     /// cancellation or terminal write must never be undone by a hand-over.
     async fn give_back(
         &self,
-        h: &dyn Hub,
+        h: Bus,
         id: &str,
         dir: std::path::PathBuf,
         cancel: &Cancel,
@@ -1146,7 +1193,7 @@ impl Worker {
         let until = clock.now() + chrono::Duration::seconds(5);
         let attempts = async {
             for _ in 0..2 {
-                let result = self.requeue(h, id, Some(cancel)).await;
+                let result = self.requeue(h.as_ref(), id, Some(cancel)).await;
                 let retry = result.as_ref().is_err_and(|e| {
                     matches!(
                         e.downcast_ref::<HubError>(),
@@ -1157,7 +1204,7 @@ impl Worker {
                     return result;
                 }
             }
-            self.requeue(h, id, Some(cancel)).await
+            self.requeue(h.as_ref(), id, Some(cancel)).await
         };
         let result = tokio::select! {
             biased;
@@ -1168,6 +1215,7 @@ impl Worker {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(%id, %e, "leaving queue return for the next tester");
+                self.follow_return(h.clone(), id.to_owned(), false);
                 return Ok(());
             }
         };
@@ -1175,7 +1223,9 @@ impl Worker {
             bail!("ended");
         }
         if saved.value["status"] == "queued" {
-            self.line.send_modify(|line| line.returned += 1);
+            self.count_return(id);
+        } else if !pending(&saved.value) {
+            self.retire_return(id)?;
         }
         Ok(())
     }
@@ -1379,7 +1429,15 @@ impl Worker {
     async fn complete(&self, h: &dyn Hub, id: &str) -> Result<()> {
         // Closure and recovery can complete the same run at the same time.
         let r = get(h, id).await?.value;
-        if r["published"] == true || !self.owns(&r) {
+        if !self.owns(&r) {
+            return Ok(());
+        }
+        if !pending(&r)
+            && let Err(e) = self.retire_return(id)
+        {
+            tracing::warn!(%id, %e, "could not retire queue return");
+        }
+        if r["published"] == true {
             return Ok(());
         }
         if r["taking"] == true {

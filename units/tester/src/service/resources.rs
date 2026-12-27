@@ -389,7 +389,7 @@ impl Following {
     fn row(&self) -> Value {
         let line = self.line.borrow();
         let (used, waiting) = line.counts();
-        let waiting = waiting + line.returned;
+        let waiting = waiting + line.returned.len();
         let mut row = json!({
             "used":used, "waiting":waiting, "host":self.lane.cfg.host,
             "in_force":self.good, "refused":self.refused, "unknown":self.unknown,
@@ -726,17 +726,20 @@ mod tests {
         let cut = crate::cut::Cut::new(site.h.clone());
         *cut.offline.lock().unwrap() = Some(key(id));
         w.quiesce();
-        w.give_back(cut.as_ref(), id, dir, &Cancel::default())
-            .await
-            .unwrap();
+        let cancel = Cancel::default();
+        w.give_back(cut, id, dir, &cancel).await.unwrap();
         assert_eq!(get(h, id).await.unwrap().value["status"], "running");
+        w.shutdown().await;
+        let mut changes = h.doc_watch(&key(id)).await.unwrap();
+        let before = changes.next().await.unwrap().unwrap();
+        assert_eq!(before.value["status"], "running");
         let next = site.start();
         assert!(next.return_marker(id).exists());
         // Keep the returned record visible through the startup scan.
         next.quiesce();
         next.start(site.h.clone()).await.unwrap();
+        let saved = changes.next().await.unwrap().unwrap().value;
         next.shutdown().await;
-        let saved = get(h, id).await.unwrap().value;
         assert_eq!(saved["status"], "queued");
         assert!(saved["taking"].is_null());
     }
@@ -753,7 +756,7 @@ mod tests {
         let gate = site.memory.gate(&format!("put:{}", key(id)));
         w.quiesce();
         let cancel = Cancel::default();
-        let returning = w.give_back(h, id, dir, &cancel);
+        let returning = w.give_back(site.h.clone(), id, dir, &cancel);
         tokio::pin!(returning);
         tokio::select! {
             _ = gate.reached() => {}
@@ -761,8 +764,71 @@ mod tests {
         }
         site.clock.advance(chrono::Duration::seconds(5));
         returning.await.unwrap();
+        w.shutdown().await;
         assert!(w.return_marker(id).exists());
         assert_eq!(get(h, id).await.unwrap().value["status"], "running");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_return_is_counted_when_reads_resume_during_drain() {
+        let mut site = Site::new();
+        site.file("slots=2");
+        let w = site.start();
+        let mut figures = Following::new(&w);
+        let h = site.h.as_ref();
+        figures.take(h, None).await.unwrap();
+        let cancel = Cancel::default();
+        let mut long = w.enter("long", None);
+        long.acquire(&cancel).await.unwrap();
+        long.queued = false;
+
+        let id = "20261218-181500-000021";
+        let mut fetch = w.enter(id, None);
+        fetch.acquire(&cancel).await.unwrap();
+        fetch.queued = false;
+        let row = json!({"id":id,"host":"test-a","status":"running","taking":true});
+        let dir = w.lane.take(&row).unwrap();
+        let name = key(id);
+        h.doc_create(&name, row).await.unwrap();
+        let cut = crate::cut::Cut::new(site.h.clone());
+        cut.lose_update_and_readback(&name);
+        let wrote = site.memory.gate(&format!("wrote:{name}"));
+        w.quiesce();
+        let returning = w.give_back(cut.clone(), id, dir, &cancel);
+        tokio::pin!(returning);
+        tokio::select! {
+            _ = wrote.reached() => {}
+            _ = &mut returning => panic!("no return write"),
+        }
+        *cut.offline.lock().unwrap() = Some(name.clone());
+        wrote.open();
+        returning.await.unwrap();
+        drop(fetch);
+        assert_eq!(get(h, id).await.unwrap().value["status"], "queued");
+        assert_eq!(figures.row()["waiting"], 0);
+
+        // Both the outgoing deadline and the background retry have armed.
+        let deadline = site.waits.recv().await.unwrap();
+        assert_eq!(deadline, chrono::Duration::seconds(5));
+        let retry = site.waits.recv().await.unwrap();
+        let mut line = w.line.subscribe();
+        *cut.offline.lock().unwrap() = None;
+        site.clock.advance(retry);
+        line.changed().await.unwrap();
+        figures.show(h).await;
+        let row = site.row().await;
+        assert_eq!(row["used"], 1);
+        assert_eq!(row["waiting"], 1);
+        assert!(row["idle_since"].is_string());
+
+        let mut end = get(h, id).await.unwrap();
+        end.value["status"] = "not_run".into();
+        end.value["published"] = true.into();
+        h.doc_update(&name, end.value, end.revision).await.unwrap();
+        w.complete(h, id).await.unwrap();
+        assert!(!w.return_marker(id).exists());
+        assert_eq!(figures.row()["waiting"], 0);
+        drop(long);
     }
 
     #[tokio::test(start_paused = true)]

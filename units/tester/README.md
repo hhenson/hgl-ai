@@ -233,7 +233,10 @@ over, as where a launch record proves nothing, ends with the error.
 When a fetch stops before its first step, the tester removes partial files
 and marks the run for return in the host index. It allows up to five seconds
 for the queue update. If the hub stays unavailable, the next lock holder
-uses the marker to return the run without publishing a verdict.
+uses the marker to return the run without publishing a verdict. It starts
+other queued work without waiting for that update. While steps drain, the
+outgoing slot rechecks uncertain writes and counts each confirmed return
+once. A new attempt or a final outcome clears the marker.
 
 During hand-over, `test resources` and `test status RUN` show the outgoing
 process ID and the run IDs it still holds. When an older tester reports only

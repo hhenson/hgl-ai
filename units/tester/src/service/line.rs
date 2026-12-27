@@ -29,7 +29,7 @@ pub(super) struct Line {
     entries: Vec<Entry>,
     slots: u32,
     pub(super) draining: bool,
-    pub(super) returned: usize,
+    pub(super) returned: BTreeSet<String>,
     pub(super) starts: u64,
 }
 
@@ -198,7 +198,7 @@ impl Drop for Turn {
     fn drop(&mut self) {
         self.line.send_modify(|line| {
             if line.draining && self.queued {
-                line.returned += 1;
+                line.returned.insert(self.id.clone());
             }
             line.leave(&self.id);
         });

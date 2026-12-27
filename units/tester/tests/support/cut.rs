@@ -190,9 +190,6 @@ impl Hub for Cut {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
-        if self.offline.lock().unwrap().as_deref() == Some(name) {
-            return Err(lost());
-        }
         if self
             .unreadable
             .lock()
@@ -210,6 +207,9 @@ impl Hub for Cut {
             .is_some()
         {
             self.read_failed.notify_one();
+            return Err(lost());
+        }
+        if self.offline.lock().unwrap().as_deref() == Some(name) {
             return Err(lost());
         }
         let doc = self.hub.doc_get(name).await?;
