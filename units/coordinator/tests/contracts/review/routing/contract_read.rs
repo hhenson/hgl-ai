@@ -332,7 +332,7 @@ async fn edits_go_to_the_author_whole_and_a_second_refusal_to_a_person() {
     let note = requests(&p).remove(0);
     upgrade(&p, 20);
     // Longer than the reason of a decision can be.
-    let long = "the bound is written out again. ".repeat(60);
+    let long = "the bound is written out again. ".repeat(10_000);
     let edits =
         format!("[claude] (designer) Three edits.\n1. `a.json:1` {long}\n2. b\n3. the third");
     let edits = says(&p, &note, "edits-1", &edits);
@@ -429,7 +429,7 @@ async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
         give(&ctx, &m).await;
         let note = requests(&p).remove(0);
         upgrade(&p, 20);
-        let long = "1. an edit of the text.\n".repeat(400);
+        let long = "1\n".repeat(230_000);
         let edits = match case {
             "gone" => word(&note, 41, true),
             _ => says(&p, &note, "edits-1", &long),
@@ -457,7 +457,7 @@ async fn a_round_that_did_not_reach_the_author_whole_is_not_counted() {
             } else {
                 "EVT no longer has"
             };
-            assert!(text.contains(sign), "{case}: {text}");
+            assert!(text.contains(sign), "{case}");
         }
         pushed(&ctx, at + 2).await;
         let again = requests(&p).pop().unwrap();
@@ -570,6 +570,9 @@ async fn a_read_that_could_not_be_made_goes_to_a_person() {
         assert_eq!(shown.len(), 1, "{name}: {shown:?}");
         for part in [format!("EVT {} has", word.place.seq).as_str(), shows] {
             assert!(shown[0].contains(part), "{name}: {shown:?}");
+        }
+        if name == "short" {
+            assert!(shown[0].starts_with("Excerpt: "), "{shown:?}");
         }
         assert!(all(&p, "note.sendback").is_empty() && asks(&p).is_empty());
         assert!(answering.findings().is_empty());

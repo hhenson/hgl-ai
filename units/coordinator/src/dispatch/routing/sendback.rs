@@ -199,7 +199,7 @@ async fn text(
     tuning: &Tuning,
 ) -> Result<(String, bool, bool)> {
     let shown = |s: &str| quoted(s, tuning.sendback_evidence_bytes);
-    let max = tuning.sendback_note_bytes;
+    let mut max = tuning.sendback_note_bytes;
     let mut note = format!(
         "[coord] Sendback {}#{} at {}: {what}.\n",
         task.repo, c.pr, c.head
@@ -287,19 +287,24 @@ async fn text(
             head += "EVT no longer has the text. This is how it began, and more can be missing:\n";
         }
         let part = format!("\n{}", quoted(said.unwrap_or(&e.summary), usize::MAX));
+        let need = |i: &Item| {
+            let parts = i.parts.iter().map(|p| encoded(p));
+            encoded(&i.head) + encoded(CUT) + parts.sum::<usize>()
+        };
         let item = Item {
             seq: e.seq,
             head,
             parts: vec![part.clone()],
         };
-        // It goes before the others, which leave it no room if they are long.
-        // They keep what they need, up to a quarter of the note.
-        let need = |i: &Item| {
-            let parts = i.parts.iter().map(|p| encoded(p));
-            encoded(&i.head) + encoded(CUT) + parts.sum::<usize>()
-        };
-        let others = items.iter().map(need).sum::<usize>();
-        note = fit(note, &[item], max - others.min(max / 4));
+        let others = items.iter().map(need).sum::<usize>().min(max / 4);
+        // The ordinary evidence budget yields to the designer's full text.
+        // Leave room for both the transport envelope and the worker's turn.
+        const TEXT_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
+        let required = encoded(&note) + need(&item) + others;
+        if required <= TEXT_LIMIT {
+            max = max.max(required);
+        }
+        note = fit(note, &[item], max - others);
         excerpt = said.is_none() || !note.ends_with(&part);
     }
     Ok((fit(note, &items, max), told, excerpt))
