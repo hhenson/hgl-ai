@@ -104,21 +104,26 @@ pub fn prepare(login: &Path, b: &Binding) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Open and read a regular file without following symlinks or blocking on a FIFO,
-/// bounded to at most `limit` bytes.
-pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
+/// Open a regular file as `options` say, without following a link in its place or
+/// blocking on a FIFO.
+fn open_regular(path: &Path, options: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let file = std::fs::OpenOptions::new()
-        .read(true)
+    let file = options
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
+    if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("expected a regular file"));
     }
-    if meta.len() > limit {
+    Ok(file)
+}
+
+/// Read a regular file ([`open_regular`]), bounded to at most `limit` bytes.
+pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let file = open_regular(path, std::fs::OpenOptions::new().read(true))?;
+    if file.metadata()?.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("over {limit} bytes"),
@@ -186,9 +191,24 @@ fn current(dir: &Path, session: &str) -> Option<Tag> {
     read_tag(dir).filter(|t| t.name == session || t.id == session)
 }
 
-/// Whether `session` (a name or an id) was forgotten under this binding.
-pub fn forgotten(login: &Path, b: &Binding, session: &str) -> bool {
-    std::fs::read_to_string(forgotten_mark(login, b)).is_ok_and(|t| t.lines().any(|l| l == session))
+/// The text of a forgotten mark, from a regular file alone. `None`: there is no mark.
+fn read_mark(mark: &Path) -> std::io::Result<Option<String>> {
+    let file = match open_regular(mark, std::fs::OpenOptions::new().read(true)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    std::io::read_to_string(file).map(Some)
+}
+
+/// Whether `session` (a name or an id) was forgotten under this binding. A mark that is no
+/// regular file is an error. One that may not be read says nothing: a run's sandbox can
+/// deny it.
+fn forgotten(login: &Path, b: &Binding, session: &str) -> Result<bool, Refusal> {
+    match read_mark(&forgotten_mark(login, b)) {
+        Ok(text) => Ok(text.is_some_and(|t| t.lines().any(|l| l == session))),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+        Err(e) => Err(Refusal::io("the forgotten mark", e)),
+    }
 }
 
 /// The session file of `id` in the binding's directory, in any project directory; an
@@ -225,7 +245,7 @@ pub fn resume(
     cwd: &Path,
 ) -> Result<String, Refusal> {
     let tag = current(dir, resume);
-    if tag.is_none() && forgotten(login, b, resume) {
+    if tag.is_none() && forgotten(login, b, resume)? {
         return Err(Refusal::new("forgotten", "the session was forgotten"));
     }
     let id = tag.map_or_else(|| resume.to_string(), |t| t.id);
@@ -257,13 +277,13 @@ pub struct Exported {
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let dir = binding_dir(login, b);
     let none = || Refusal::new("no-session", "no such session in this binding");
-    let tag = current(&dir, session).ok_or_else(|| {
-        if forgotten(login, b, session) {
-            Refusal::new("forgotten", "the session was forgotten")
-        } else {
-            none()
+    let tag = match current(&dir, session) {
+        Some(tag) => tag,
+        None if forgotten(login, b, session)? => {
+            return Err(Refusal::new("forgotten", "the session was forgotten"));
         }
-    })?;
+        None => return Err(none()),
+    };
     let file = find(&dir, &tag.id).ok_or_else(none)?;
     let bytes = read_bounded(&file).map_err(|e| Refusal::io("reading the session", e))?;
     let mut f =
@@ -382,6 +402,9 @@ pub fn import(
         }
     };
     let encoded_tag = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
+    // A mark that cannot be cleared below refuses the import before it changes anything.
+    let mark = forgotten_mark(login, b);
+    read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))?;
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
     // One copy of a session in a binding: an older one, in any project, is replaced.
     for old in copies(&dir, &tag.id) {
@@ -393,8 +416,7 @@ pub fn import(
         .map_err(|e| Refusal::io("writing the session", e))?;
     save(&dir.join(TAG), &encoded_tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
     // A new copy is not a forgotten one.
-    let mark = forgotten_mark(login, b);
-    if let Ok(text) = std::fs::read_to_string(&mark) {
+    if let Some(text) = read_mark(&mark).map_err(|e| Refusal::io("the forgotten mark", e))? {
         let kept: String = text
             .lines()
             .filter(|l| *l != tag.name && *l != tag.id)
@@ -535,10 +557,7 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> std::io::Result<
         private_dir(parent)?;
     }
     if let Some(tag) = &tag {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&mark)?;
+        let mut f = open_regular(&mark, std::fs::OpenOptions::new().create(true).append(true))?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
     keep(login, b, &dir, now)?;
@@ -847,7 +866,7 @@ mod tests {
         import(login, &one, &bundle, Level::Full, m, "2.1.0", m).unwrap();
         assert_eq!(copies(&dir, "id-1").len(), 1, "{:?}", copies(&dir, "id-1"));
         // The import cleared the name it holds again; forgetting it again marks it.
-        assert!(!forgotten(login, &one, &session_name(m, "impl-demo#12")));
+        assert!(!forgotten(login, &one, &session_name(m, "impl-demo#12")).unwrap());
         assert!(forget(login, &one, at(1)).unwrap());
         let mark = std::fs::read_to_string(forgotten_mark(login, &one)).unwrap();
         assert!(mark.ends_with('\n'));
@@ -855,8 +874,82 @@ mod tests {
             mark.lines().collect::<Vec<_>>(),
             [session_name(m, "impl-demo#12").as_str(), "id-1"]
         );
-        assert!(forgotten(login, &one, "id-1"));
-        assert!(forgotten(login, &one, &session_name(m, "impl-demo#12")));
+        assert!(forgotten(login, &one, "id-1").unwrap());
+        assert!(forgotten(login, &one, &session_name(m, "impl-demo#12")).unwrap());
+    }
+
+    /// hgl-ai#6108: a link, a FIFO or a directory in place of the forgotten mark is refused
+    /// by every command that uses the mark, at once and with nothing changed.
+    #[test]
+    fn a_substituted_forgotten_mark_is_refused_and_changes_nothing() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, symlink};
+
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let (one, new) = (binding(1), binding(2));
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-1", "m");
+        let bundle = std::fs::read(find(&dir, "id-1").unwrap()).unwrap();
+        let out = login.join("bundle");
+        let load = |b: &Binding| import(login, b, &bundle, Level::Full, "m", "1", "m");
+        let refused = |what: &str| {
+            let no_code = |e: Refusal| {
+                assert_eq!(e.code, None, "{what}");
+                assert!(e.error.starts_with("the forgotten mark:"), "{what}: {e:?}");
+            };
+            no_code(resume(login, &one, &dir, "old", Path::new("/w/src")).unwrap_err());
+            no_code(export(login, &one, "old", &out).unwrap_err());
+            no_code(load(&new).unwrap_err());
+            assert!(!binding_dir(login, &new).exists(), "{what}");
+            assert!(forget(login, &one, at(0)).is_err(), "{what}");
+            assert!(find(&dir, "id-1").is_some(), "{what}");
+        };
+        let marks = [forgotten_mark(login, &one), forgotten_mark(login, &new)];
+        private_dir(marks[0].parent().unwrap()).unwrap();
+
+        let other = login.join("other");
+        marks.iter().for_each(|m| symlink(&other, m).unwrap());
+        refused("a link to nothing");
+        assert!(!other.exists());
+        std::fs::write(&other, "old\nid-1\n").unwrap();
+        refused("a link to a file");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "old\nid-1\n");
+        for mark in &marks {
+            std::fs::remove_file(mark).unwrap();
+            let raw = std::ffi::CString::new(mark.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `raw` is a live NUL-terminated path in the test's temporary directory.
+            assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        }
+        refused("a FIFO");
+        // With a reader the append's open succeeds: the kind of file alone refuses it.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&marks[0])
+            .unwrap();
+        refused("a FIFO with a reader");
+        drop(reader);
+        for mark in &marks {
+            std::fs::remove_file(mark).unwrap();
+            std::fs::create_dir(mark).unwrap();
+        }
+        refused("a directory");
+        marks.iter().for_each(|m| std::fs::remove_dir(m).unwrap());
+
+        // No mark: an import makes none. A regular one loses that session's lines alone.
+        let tag = load(&new).unwrap();
+        assert!(!marks[1].exists());
+        let lines = format!("first\n{}\n{}\nlast\n", tag.name, tag.id);
+        std::fs::write(&marks[1], lines).unwrap();
+        load(&new).unwrap();
+        let text = |m: &Path| std::fs::read_to_string(m).unwrap();
+        assert_eq!(text(&marks[1]), "first\nlast\n");
+        // `forget` adds to the lines that are there.
+        std::fs::write(&marks[0], "first\n").unwrap();
+        assert!(forget(login, &one, at(0)).unwrap());
+        let name = session_name("m", "impl-demo#12");
+        assert_eq!(text(&marks[0]), format!("first\n{name}\nid-1\n"));
     }
 
     /// Review r26 6 and 7: a refused import leaves no binding directory, and a replay

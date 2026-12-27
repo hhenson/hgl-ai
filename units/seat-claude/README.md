@@ -57,7 +57,9 @@ Ask `where` for a binding's directory rather than building the path by hand. It 
 `<seat parts>.<number>` in lowercase, with a `~<mask>` hex suffix recording uppercase
 positions when the repository name contains uppercase letters so case-insensitive storage
 keeps mixed-case bindings distinct (#2769). `forget` records forgotten sessions at
-`<login>/sessions/.forgotten/<key>` under the same key. Prior session directories and
+`<login>/sessions/.forgotten/<key>` under the same key. A link, a FIFO or a directory in
+place of that file is refused by a command that has to open it, and no session changes
+(hgl-ai#6108). Prior session directories and
 forgotten marks created under mixed-case names without `~<mask>` are not migrated: they
 stay separate from the new `~<mask>` mixed-case paths, but on case-insensitive storage an
 unsuffixed legacy mixed-case entry (such as `worker.impl.Demo.12.2`) aliases the
