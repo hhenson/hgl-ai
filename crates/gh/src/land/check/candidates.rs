@@ -403,7 +403,14 @@ impl Checkout {
             {
                 let out = history::run(
                     self.dir.path(),
-                    &["rev-list", &c.head, "--not", &self.main, "--"],
+                    &[
+                        "rev-list",
+                        "--topo-order",
+                        &c.head,
+                        "--not",
+                        &self.main,
+                        "--",
+                    ],
                     None,
                 )
                 .await?;

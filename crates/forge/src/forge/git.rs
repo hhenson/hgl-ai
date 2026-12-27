@@ -383,7 +383,11 @@ impl GitWorkspace {
         hgl_ai_proto::check_head(head)?;
         let range = format!("{base}..{head}");
         let raw = self
-            .run_checked(&["log", "-z", "--format=%H%n%B", &range], None, None)
+            .run_checked(
+                &["log", "--topo-order", "-z", "--format=%H%n%B", &range],
+                None,
+                None,
+            )
             .await?;
         let mut out = Vec::new();
         for record in raw.split('\0') {
@@ -464,6 +468,9 @@ impl GitWorkspace {
                 "credential.helper=",
                 "-c",
                 "commit.gpgSign=false",
+                // With it `--topo-order` walks a range right whatever the dates (#6227).
+                "-c",
+                "fetch.writeCommitGraph=true",
             ])
             .env_remove("GIT_DIR")
             .env_remove("GIT_COMMON_DIR")
@@ -797,6 +804,9 @@ fn isolated_command(
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(path)
         .arg("--git-dir=.")
+        // A fetch inherits the host's configuration. With `false` there Git writes no
+        // commit graph, and says so only in a warning (#6227).
+        .args(["-c", "core.commitGraph=true"])
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
