@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const GONE: &str = "this piece was taken, or its asker's wait has ended: ask with a new id";
+const LATE: &str = "late: received after its until";
 const CLEANUP: &str = "doc.builder.taken-artifact.";
+const RESERVE: &str = "doc.builder.taken-artifact.reserve.";
 
 type Ask = (String, String); // Sender and request ID.
 type Job = (String, String, String); // Shard, ask, inbox.
@@ -45,7 +47,7 @@ pub(super) struct Replies {
     pub(super) freed: tokio::sync::watch::Sender<u64>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Marker {
     until: Time,
     forget_after: Time,
@@ -56,6 +58,8 @@ struct Pending {
     host: String,
     until: Time,
     target: ReplyTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registered_at: Option<Time>,
 }
 
 impl Pending {
@@ -64,6 +68,7 @@ impl Pending {
             host: host.to_owned(),
             until: request.env.until.expect("a tracked reply has a deadline"),
             target: request.reply_target()?,
+            registered_at: None,
         })
     }
 
@@ -119,10 +124,13 @@ impl Cleanup {
             || self.pending.contains_key(subject)
     }
 
-    fn keep(&self, now: Time) -> bool {
+    fn keep(&self, now: Time, reserve: bool) -> bool {
         !self.active.is_empty()
             || !self.pending.is_empty()
-            || self.closed.as_ref().is_some_and(|m| m.forget_after > now)
+            || self
+                .closed
+                .as_ref()
+                .is_some_and(|m| reserve || m.forget_after > now)
     }
 
     fn close(&mut self, until: Option<Time>, skew: std::time::Duration, now: Time) -> bool {
@@ -161,10 +169,11 @@ fn keep_newest(inboxes: &mut BTreeMap<String, Pending>, saved: Pending) -> bool 
     true
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Take {
     until: Option<Time>,
     inboxes: BTreeMap<String, Pending>,
+    marker: Option<Marker>,
 }
 
 impl Take {
@@ -172,6 +181,7 @@ impl Take {
         Self {
             until: Some(saved.until),
             inboxes: [(saved.subject().to_owned(), saved)].into(),
+            marker: None,
         }
     }
 
@@ -261,7 +271,7 @@ fn gone_key((sender, id): &Ask) -> (String, String) {
 
 fn reserve_shard(name: &str) -> String {
     format!(
-        "{CLEANUP}reserve.{}",
+        "{RESERVE}{}",
         name.strip_prefix(CLEANUP).expect("a cleanup shard")
     )
 }
@@ -311,7 +321,7 @@ async fn edit_shard_with<T>(
     loop {
         let (revision, mut shard) = load_gone(hub, name).await.map_err(EditFailure::Read)?;
         let now = clock.now();
-        shard.retain(|_, entry| entry.keep(now));
+        shard.retain(|_, entry| entry.keep(now, name.starts_with(RESERVE)));
         let (changed, output) = edit(&mut shard, now);
         if !changed {
             return Ok(output);
@@ -394,10 +404,9 @@ impl Worker {
         .await
     }
 
-    async fn remember(&self, h: &Bus, request: &Message, ask: &Ask) -> hub::Result<bool> {
-        let saved = Pending::new(&self.lane.cfg.host, request)?;
+    async fn remember(&self, h: &Bus, request: &Message, ask: &Ask) -> hub::Result<Option<Reply>> {
+        let mut saved = Pending::new(&self.lane.cfg.host, request)?;
         let (name, key) = gone_key(ask);
-        let mut refused = false;
         // A cancellation or lost acknowledgement can leave a committed active inbox.
         let mut registration = Registration {
             worker: self,
@@ -407,22 +416,30 @@ impl Worker {
             prior: None,
             confirmed: false,
         };
-        edit_shard(h.as_ref(), &name, |shard, now| {
+        let refusal = edit_shard_with(h.as_ref(), &name, |shard, now| {
             let entry = shard.entry(key.clone()).or_default();
-            refused = saved.until <= now || entry.closed(saved.subject(), now);
-            if refused {
+            let refusal = if saved.until <= now {
+                Some(Reply::refused(LATE))
+            } else if entry.closed(saved.subject(), now) {
+                Some(Reply::refused(GONE))
+            } else {
+                None
+            };
+            if refusal.is_some() {
                 registration.saved = None;
                 registration.prior = None;
-                return false;
+                return (false, refusal);
             }
+            saved.registered_at = Some(now);
             registration.prior = entry.active.get(saved.subject()).cloned();
             let changed = keep_newest(&mut entry.active, saved.clone());
             registration.saved = Some(entry.active[saved.subject()].clone());
-            changed
+            (changed, None)
         })
-        .await?;
+        .await
+        .map_err(EditFailure::error)?;
         registration.confirmed = true;
-        Ok(refused)
+        Ok(refusal)
     }
 
     fn track(&self, h: &Bus, ask: Ask, saved: Pending, confirmed: bool) {
@@ -524,6 +541,7 @@ impl Worker {
                 Take {
                     until,
                     inboxes: entry.pending.clone(),
+                    marker: entry.closed.clone(),
                 },
             )
         })
@@ -552,8 +570,8 @@ impl Worker {
                 .is_some_and(|entry| covered.include(entry))
             {
                 write.settled();
-                self.queue_taken(hub, &ask, &reserve, &key, saved);
-                self.reconcile_primary(hub.clone(), ask, primary, key, covered);
+                self.queue_taken(hub, &ask, &reserve, &key, saved.clone());
+                self.reconcile_primary(hub.clone(), ask, primary, key, saved);
                 return Ok(());
             }
         }
@@ -571,22 +589,39 @@ impl Worker {
             return Ok(None);
         };
         if until <= now {
-            return Ok(Some(Reply::refused(GONE)));
+            return Ok(Some(Reply::refused(LATE)));
         }
-        if !reserve.is_some_and(|entry| entry.reserved(subject, now)) {
+        let Some(entry) = reserve else {
             return Ok(None);
-        }
+        };
 
         let (primary, key) = gone_key(ask);
         let reserve = reserve_shard(&primary);
+        if !entry.reserved(subject, now) {
+            let Some(marker) = &entry.closed else {
+                return Ok(None);
+            };
+            let covered = Take {
+                until: Some(marker.until),
+                marker: Some(marker.clone()),
+                ..Take::default()
+            };
+            let repaired = self
+                .repair_reserve(hub, ask, &primary, &key, &covered)
+                .await
+                .map_err(journal_retry)?;
+            return Ok(repaired
+                .filter(|until| *until > now)
+                .map(|_| Reply::refused(GONE)));
+        }
         let mut write = ReserveWrite::new(self, hub, &reserve, &key);
         let covered = Take::one(Pending::new(&self.lane.cfg.host, request)?);
         // A registration can commit after the take's final primary read. Keep
         // this inbox protected even if its own primary answer never checkpoints.
         let saved = write.save(&covered).await?;
         write.settled();
-        self.queue_taken(hub, ask, &reserve, &key, saved);
-        self.reconcile_primary(hub.clone(), ask.clone(), primary, key, covered);
+        self.queue_taken(hub, ask, &reserve, &key, saved.clone());
+        self.reconcile_primary(hub.clone(), ask.clone(), primary, key, saved);
         Ok(Some(Reply::refused(GONE)))
     }
 
@@ -596,6 +631,7 @@ impl Worker {
         name: &str,
         key: &str,
         covered: &Take,
+        finalizing: bool,
     ) -> hub::Result<Take> {
         let skew = self.lane.cfg.waits.get().reply_kept;
         edit_shard_with(hub, name, |shard, now| {
@@ -604,41 +640,92 @@ impl Worker {
                 ..Default::default()
             };
             let Some(entry) = shard.get_mut(key) else {
-                return (false, repair);
+                return (finalizing, repair);
             };
-            let mut changed = false;
-            for (subject, saved) in &covered.inboxes {
-                if entry.active.get(subject) == Some(saved) {
-                    entry.active.remove(subject);
-                    keep_newest(&mut entry.pending, saved.clone());
-                    changed = true;
+            let applies = |subject: &String, saved: &Pending| {
+                covered.inboxes.get(subject) == Some(saved)
+                    || covered.marker.as_ref().is_some_and(|marker| {
+                        saved
+                            .registered_at
+                            .is_none_or(|time| time < marker.forget_after)
+                    })
+            };
+            let mut changed = finalizing;
+            entry.active.retain(|subject, saved| {
+                if !applies(subject, saved) {
+                    return true;
                 }
-                if entry.pending.get(subject) == Some(saved) {
-                    repair.inboxes.insert(subject.clone(), saved.clone());
-                }
+                keep_newest(&mut entry.pending, saved.clone());
+                changed = true;
+                false
+            });
+            for (subject, saved) in entry
+                .pending
+                .iter()
+                .filter(|(subject, saved)| applies(subject, saved))
+            {
+                repair.until = repair.until.max(Some(saved.until));
+                repair.inboxes.insert(subject.clone(), saved.clone());
             }
+            let until = repair.until;
             if !repair.inboxes.is_empty() {
-                changed |= entry.close(covered.until, skew, now);
+                changed |= entry.close(until, skew, now);
             }
+            repair.until = until.max(entry.closed.as_ref().map(|marker| marker.until));
             (changed, repair)
         })
         .await
         .map_err(EditFailure::error)
     }
 
+    async fn repair_reserve(
+        &self,
+        hub: &Bus,
+        ask: &Ask,
+        primary: &str,
+        key: &str,
+        covered: &Take,
+    ) -> hub::Result<Option<Time>> {
+        // After grace, fence primary writes still using an older revision before
+        // allowing the reserve marker to be removed.
+        let expired = covered
+            .marker
+            .as_ref()
+            .filter(|m| m.forget_after <= hub.clock().now());
+        let taken = self
+            .repair_take(hub.as_ref(), primary, key, covered, expired.is_some())
+            .await?;
+        let until = taken.until;
+        self.queue_taken(hub, ask, primary, key, taken);
+        if let Some(marker) = expired {
+            edit_shard(hub.as_ref(), &reserve_shard(primary), |shard, _| {
+                let Some(entry) = shard.get_mut(key) else {
+                    return false;
+                };
+                if entry.closed.as_ref() != Some(marker) {
+                    return false;
+                }
+                entry.closed = None;
+                if entry.pending.is_empty() && entry.active.is_empty() {
+                    shard.remove(key);
+                }
+                true
+            })
+            .await?;
+        }
+        Ok(until)
+    }
+
     fn reconcile_primary(&self, hub: Bus, ask: Ask, name: String, key: String, covered: Take) {
         let worker = self.clone();
         tokio::spawn(async move {
-            let recover = async {
+            let repair = || async {
                 loop {
                     match worker
-                        .repair_take(hub.as_ref(), &name, &key, &covered)
+                        .repair_reserve(&hub, &ask, &name, &key, &covered)
                         .await
                     {
-                        Ok(taken) => {
-                            worker.queue_taken(&hub, &ask, &name, &key, taken);
-                            return;
-                        }
+                        Ok(_) => return,
                         Err(error) => {
                             tracing::warn!(%error, "cannot yet reconcile the primary cleanup shard");
                             worker.result_pause(hub.as_ref()).await;
@@ -646,11 +733,34 @@ impl Worker {
                     }
                 }
             };
+            let recover = async {
+                let clock = hub.clock();
+                let grace = covered.marker.as_ref().map(|marker| marker.forget_after);
+                let after_repair = grace.filter(|until| *until > clock.now());
+                repair().await;
+                if let Some(until) = after_repair {
+                    clock.until(until).await;
+                    repair().await;
+                }
+            };
             tokio::select! {
                 () = cancelled(&worker.shutdown) => {}
                 () = recover => {}
             }
         });
+    }
+
+    pub(super) async fn late_piece(&self, hub: &Bus, request: &Message) -> Result<Reply> {
+        self.check_identity(hub.as_ref())?;
+        let deadline = self.reply_deadline(hub.as_ref(), request);
+        let clock = hub.clock();
+        tokio::select! {
+            () = clock.until(deadline) => Err(journal_retry(HubError::Invalid("artifact journal deadline reached".into())).into()),
+            taken = self.piece_taken(hub, request) => {
+                taken?;
+                Ok(Reply::refused(LATE))
+            }
+        }
     }
 
     pub(super) async fn piece_asked(&self, h: &Bus, m: &Message) -> Result<Option<Reply>> {
@@ -675,7 +785,7 @@ impl Worker {
         self.piece_taken(h, m).await?;
         let clock = h.clock();
         if until <= clock.now() {
-            return Ok(Some(Reply::refused(GONE)));
+            return Ok(Some(Reply::refused(LATE)));
         }
         let ask = ask_of(m);
         let (name, key) = gone_key(&ask);
@@ -705,9 +815,11 @@ impl Worker {
             || shard
                 .get(&key)
                 .is_some_and(|entry| entry.closed(subject, now))
-            || self.remember(h, m, &ask).await.map_err(journal_retry)?
         {
             return Ok(Some(Reply::refused(GONE)));
+        }
+        if let Some(reply) = self.remember(h, m, &ask).await.map_err(journal_retry)? {
+            return Ok(Some(reply));
         }
         // The initial lookup can precede a reserve take. A registration must
         // pass this check after its primary write before it can read the file.
@@ -728,6 +840,14 @@ impl Worker {
         let id = &request.env.id;
         if request.env.kind != "req.builder.artifact" || request.env.until.is_none() {
             return hub.answer(request, reply.body(id)).await;
+        }
+        if reply.reason.as_deref() == Some(LATE) {
+            let clock = hub.clock();
+            let deadline = self.reply_deadline(hub.as_ref(), request);
+            return tokio::select! {
+                () = clock.until(deadline) => Err(journal_retry(HubError::Invalid("late artifact reply did not settle in time".into()))),
+                result = hub.answer_if_empty(request, reply.body(id)) => result,
+            };
         }
         let ask = ask_of(request);
         let tracked = {
@@ -965,9 +1085,25 @@ impl Worker {
         };
         for (key, entry) in shard {
             if let Some((sender, id)) = key.split_once('/') {
+                let ask = (sender.to_owned(), id.to_owned());
+                if let Some(suffix) = name.strip_prefix(RESERVE)
+                    && let Some(marker) = entry.closed
+                {
+                    self.reconcile_primary(
+                        h.clone(),
+                        ask.clone(),
+                        format!("{CLEANUP}{suffix}"),
+                        key.clone(),
+                        Take {
+                            until: Some(marker.until),
+                            inboxes: entry.pending.clone(),
+                            marker: Some(marker),
+                        },
+                    );
+                }
                 for saved in entry.active.into_values() {
                     if saved.host == self.lane.cfg.host {
-                        self.track(h, (sender.to_owned(), id.to_owned()), saved, true);
+                        self.track(h, ask.clone(), saved, true);
                     }
                 }
             }
@@ -1083,7 +1219,7 @@ async fn save_due(worker: &Worker, ask: Ask, inbox: Inbox, taken: bool) {
         let checkpoint = async {
             if let Some(covered) = &covered {
                 let repaired = worker
-                    .repair_take(inbox.hub.as_ref(), &name, &key, covered)
+                    .repair_take(inbox.hub.as_ref(), &name, &key, covered, false)
                     .await?;
                 if !repaired.inboxes.is_empty() {
                     worker.queue_taken(&inbox.hub, &ask, &name, &key, repaired);
@@ -1335,6 +1471,15 @@ mod tests {
         let fixture = take_fixture_with_sweep(seconds, start_sweep).await;
         fixture.delivery.ack().await.unwrap();
         fixture
+    }
+
+    async fn two_inboxes() -> (TakeFixture, Message) {
+        let mut site = acknowledged_piece(60, false).await;
+        let until = site.clock.now() + chrono::Duration::seconds(600);
+        let (second, delivery) =
+            ask_a(&site.memory, &site.hub, &site.reader, &mut site.asks, until).await;
+        delivery.ack().await.unwrap();
+        (site, second)
     }
 
     async fn start(hub: Bus, unit: impl Unit) -> hgl_ai_kit::Running {
@@ -1950,7 +2095,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn local_and_successor_lookups_share_closure_after_a_short_wait_expires() {
+    async fn an_expired_inbox_does_not_close_the_other_inboxes_of_its_ask() {
         let (memory, clock) = MemoryHub::scripted();
         let (memory, hub) = on(memory);
         let root = tempfile::tempdir().unwrap();
@@ -1963,31 +2108,30 @@ mod tests {
         assert_eq!(serve(&reader, &hub, &a).await.state, State::Done);
         expect_data(answer).await;
         delivery.ack().await.unwrap();
-        // The worker that closes the shorter inbox has a view of the longer wait.
-        // The original reader keeps its own active entry throughout.
-        let closing_worker = worker(root.path()).await;
+        // Another worker already knows the long wait when it sees an expired inbox.
+        let peer = worker(root.path()).await;
         assert_eq!(
-            closing_worker.request(hub.clone(), &a).await.unwrap().state,
+            peer.request(hub.clone(), &a).await.unwrap().state,
             State::Done
         );
         let (answer, b) = ask(&memory, "a", None, short).await;
         let delivery = asks.next().await.unwrap().unwrap();
         let lookup = memory.gate(&format!("get:{}", key(FIRST)));
-        let serving = serve(&closing_worker, &hub, &b);
+        let serving = serve(&peer, &hub, &b);
         let mut serving = std::pin::pin!(serving);
         assert!(futures::poll!(&mut serving).is_pending());
         lookup.reached().await;
         clock.set(short + chrono::Duration::seconds(1));
         lookup.open();
-        assert_eq!(serving.await, Reply::refused(GONE));
+        assert_eq!(serving.await, Reply::refused(LATE));
         answer.await.unwrap();
         delivery.ack().await.unwrap();
         let successor = worker(root.path()).await;
         for worker in [&reader, &successor] {
             let (answer, request) = ask(&memory, "a", None, long).await;
             let delivery = asks.next().await.unwrap().unwrap();
-            assert_eq!(serve(worker, &hub, &request).await, Reply::refused(GONE));
-            assert!(matches!(answer.await.unwrap(), Answer::Reply(_)));
+            assert_eq!(serve(worker, &hub, &request).await.state, State::Done);
+            expect_data(answer).await;
             delivery.ack().await.unwrap();
         }
         assert_eq!(states(&memory, &a), [State::Done]);
@@ -1995,45 +2139,28 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn each_inbox_is_cleaned_at_its_own_expiry() {
-        let (memory, clock) = MemoryHub::scripted();
-        let (memory, hub) = on(memory);
-        let root = tempfile::tempdir().unwrap();
-        let reader = log_fixture(root.path(), hub.as_ref(), b"").await;
         // Drive the sweep directly to observe the journal before the replacement runs.
-        reader.replies.pieces.lock().unwrap().swept = true;
-        let mut asks = hub.requests("builder").await.unwrap();
-        let short = clock.now() + chrono::Duration::seconds(60);
-        let long = clock.now() + chrono::Duration::seconds(600);
-        let mut requests = Vec::new();
-        for until in [short, long] {
-            let (answer, request) = ask(&memory, "a", None, until).await;
-            let delivery = asks.next().await.unwrap().unwrap();
-            assert_eq!(serve(&reader, &hub, &request).await.state, State::Done);
-            expect_data(answer).await;
-            delivery.ack().await.unwrap();
-            requests.push(request);
-        }
-        let grace = reader.lane.cfg.waits.get().reply_kept;
-        let mut freed = reader.replies.freed.subscribe();
-        let sweeping = sweep(&reader, hub.clock());
-        let mut sweeping = std::pin::pin!(sweeping);
-        clock.set(short + grace);
+        let (site, second) = two_inboxes().await;
+        let grace = site.reader.lane.cfg.waits.get().reply_kept;
+        let mut freed = site.reader.replies.freed.subscribe();
+        let mut sweeping = std::pin::pin!(sweep(&site.reader, site.hub.clock()));
+        site.clock.set(site.a.env.until.unwrap() + grace);
         assert!(futures::poll!(&mut sweeping).is_pending());
-        let (name, key) = gone_key(&ask_of(&requests[0]));
-        let (_, shard) = load_gone(hub.as_ref(), &name).await.unwrap();
+        let (name, key) = gone_key(&ask_of(&site.a));
+        let (_, shard) = load_gone(site.hub.as_ref(), &name).await.unwrap();
         assert_eq!(shard[&key].pending.len(), 1);
         assert!(
             shard[&key]
                 .pending
-                .contains_key(requests[0].env.reply.as_ref().unwrap())
+                .contains_key(site.a.env.reply.as_ref().unwrap())
         );
         freed.wait_for(|n| *n == 1).await.unwrap();
-        expect_gone(&memory, &requests[0]);
-        assert_eq!(states(&memory, &requests[1]), [State::Done]);
-        clock.set(long + grace);
+        expect_gone(&site.memory, &site.a);
+        assert_eq!(states(&site.memory, &second), [State::Done]);
+        site.clock.set(second.env.until.unwrap() + grace);
         assert!(futures::poll!(&mut sweeping).is_ready());
         freed.wait_for(|n| *n == 2).await.unwrap();
-        expect_gone(&memory, &requests[1]);
+        expect_gone(&site.memory, &second);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2111,19 +2238,15 @@ mod tests {
         expect_gone(&memory, &asked);
     }
 
-    async fn held_replay_checkpoint(crossed: bool) {
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_checkpoint_cannot_hold_the_serial_runner() {
         let (memory, clock) = MemoryHub::scripted();
         let (memory, hub) = on(memory);
         let root = tempfile::tempdir().unwrap();
         let reader = log_fixture(root.path(), hub.as_ref(), b"").await;
         let mut asks = hub.requests("builder").await.unwrap();
-        let short = clock.now() + chrono::Duration::seconds(60);
         let long = clock.now() + chrono::Duration::seconds(600);
-        let first = if crossed {
-            ask_a(&memory, &hub, &reader, &mut asks, long).await.1
-        } else {
-            taken(&memory, &hub, &reader, &mut asks, long, long).await
-        };
+        let first = taken(&memory, &hub, &reader, &mut asks, long, long).await;
         let request = first.message.as_ref().unwrap().clone();
         let (shard, _) = gone_key(&ask_of(&request));
         let (armed, checkpoint) = tokio::sync::oneshot::channel();
@@ -2134,7 +2257,7 @@ mod tests {
             move |call, name, _| {
                 if call == "get"
                     && name == shard
-                    && seen.fetch_add(1, Ordering::AcqRel) == usize::from(!crossed)
+                    && seen.fetch_add(1, Ordering::AcqRel) == 1
                     && let Some(armed) = armed.lock().unwrap().take()
                 {
                     armed.send(memory.gate(&format!("get:{shard}"))).ok();
@@ -2147,16 +2270,7 @@ mod tests {
             Builder::new(Contracts::built().unwrap(), reader.clone()),
         )
         .await;
-        if crossed {
-            first.ack().await.unwrap();
-            let lookup = memory.gate(&format!("get:{}", key(FIRST)));
-            let (_answer, _) = ask(&memory, "a", None, short).await;
-            lookup.reached().await;
-            clock.set(short);
-            lookup.open();
-        } else {
-            drop(first);
-        }
+        drop(first);
         let held = checkpoint.await.unwrap();
         held.reached().await;
         let deadline = clock.now() + reader.lane.cfg.waits.get().result_retry;
@@ -2174,13 +2288,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_replay_checkpoint_cannot_hold_the_serial_runner() {
-        held_replay_checkpoint(false).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_short_inbox_cannot_hold_the_runner_at_its_checkpoint() {
-        held_replay_checkpoint(true).await;
+    async fn the_short_inbox_cannot_hold_the_runner_at_its_late_reply() {
+        let site = acknowledged_piece(600, false).await;
+        let short = site.clock.now() + chrono::Duration::seconds(60);
+        let lookup = site.memory.gate(&format!("get:{}", key(FIRST)));
+        let running = start(
+            site.hub.clone(),
+            Builder::new(Contracts::built().unwrap(), site.reader.clone()),
+        )
+        .await;
+        let (_answer, request) = ask(&site.memory, "a", None, short).await;
+        lookup.reached().await;
+        let held = site
+            .memory
+            .gate(&format!("answer:{}", request.env.reply.as_ref().unwrap()));
+        site.clock.set(short);
+        lookup.open();
+        held.reached().await;
+        site.clock
+            .set(short + site.reader.lane.cfg.waits.get().result_retry);
+        let (answer, _) = ask(
+            &site.memory,
+            "fresh",
+            None,
+            short + chrono::Duration::seconds(120),
+        )
+        .await;
+        expect_data(answer).await;
+        assert!(running.status().deferred.contains(&request.env.id));
+        running.stop().await.unwrap();
     }
 
     fn pending_is_empty(memory: &MemoryHub, shard: &str, key: &str) -> bool {
@@ -2198,34 +2334,34 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_replay_during_journal_removal_requeues_cleanup() {
-        let TakeFixture {
-            memory,
-            hub,
-            reader,
-            mut asks,
-            a,
-            delivery,
-            root: _root,
-            ..
-        } = take_fixture(600).await;
-        let first = memory.gate(&format!("answer:{}", a.env.reply.as_ref().unwrap()));
-        take_a(&memory, &hub, &reader, &mut asks, a.env.until.unwrap()).await;
+        let mut site = take_fixture(600).await;
+        let first = site
+            .memory
+            .gate(&format!("answer:{}", site.a.env.reply.as_ref().unwrap()));
+        take_a(
+            &site.memory,
+            &site.hub,
+            &site.reader,
+            &mut site.asks,
+            site.a.env.until.unwrap(),
+        )
+        .await;
         first.reached().await;
-        let (shard, key) = gone_key(&ask_of(&a));
-        let removal = memory.gate(&format!("wrote:{shard}"));
+        let (shard, key) = gone_key(&ask_of(&site.a));
+        let removal = site.memory.gate(&format!("wrote:{shard}"));
         first.open();
         removal.reached().await;
-        assert!(pending_is_empty(&memory, &shard, &key));
-        drop(delivery);
-        let replay = asks.next().await.unwrap().unwrap();
+        assert!(pending_is_empty(&site.memory, &shard, &key));
+        drop(site.delivery);
+        let replay = site.asks.next().await.unwrap().unwrap();
         assert_eq!(
-            serve(&reader, &hub, replay.message.as_ref().unwrap()).await,
+            serve(&site.reader, &site.hub, replay.message.as_ref().unwrap()).await,
             Reply::refused(GONE)
         );
         replay.ack().await.unwrap();
-        assert!(!pending_is_empty(&memory, &shard, &key));
+        assert!(!pending_is_empty(&site.memory, &shard, &key));
         assert!(
-            reader
+            site.reader
                 .replies
                 .cleaning
                 .lock()
@@ -2234,7 +2370,9 @@ mod tests {
                 .any(Option::is_some)
         );
         removal.open();
-        memory.until(|m| pending_is_empty(m, &shard, &key)).await;
+        site.memory
+            .until(|m| pending_is_empty(m, &shard, &key))
+            .await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -2248,90 +2386,76 @@ mod tests {
     }
 
     async fn lost_take_acknowledgement(lost_reserve: bool) {
-        let TakeFixture {
-            memory,
-            hub,
-            reader,
-            mut asks,
-            a,
-            delivery: _delivery,
-            root: _root,
-            ..
-        } = take_fixture(600).await;
-        let until = a.env.until.unwrap();
-        let (primary, key) = gone_key(&ask_of(&a));
+        let mut site = take_fixture(600).await;
+        let until = site.a.env.until.unwrap();
+        let (primary, key) = gone_key(&ask_of(&site.a));
         let reserve = reserve_shard(&primary);
-        let (answer, b) = ask(&memory, "b", Some("a"), until).await;
-        let taking = asks.next().await.unwrap().unwrap();
+        let (answer, b) = ask(&site.memory, "b", Some("a"), until).await;
+        let taking = site.asks.next().await.unwrap().unwrap();
         let faulty = if lost_reserve {
-            let away = Faulty::at(&hub, "put", &primary, Fault::Away, 1);
+            let away = Faulty::at(&site.hub, "put", &primary, Fault::Away, 1);
             Faulty::at(&away, "create", &reserve, Fault::Lost, 1)
         } else {
-            Faulty::at(&hub, "put", &primary, Fault::Lost, 1)
+            Faulty::at(&site.hub, "put", &primary, Fault::Lost, 1)
         };
-        let mut freed = reader.replies.freed.subscribe();
-        let reserve_answer =
-            lost_reserve.then(|| memory.gate(&format!("answer:{}", a.env.reply.as_ref().unwrap())));
+        let mut freed = site.reader.replies.freed.subscribe();
+        let reserve_answer = lost_reserve.then(|| {
+            site.memory
+                .gate(&format!("answer:{}", site.a.env.reply.as_ref().unwrap()))
+        });
         if let Some(held) = reserve_answer {
-            let primary_write = memory.gate(&format!("put:{primary}"));
+            let primary_write = site.memory.gate(&format!("put:{primary}"));
             assert!(
-                reader
+                site.reader
                     .request(faulty, &b)
                     .await
                     .unwrap_err()
                     .is::<HubError>()
             );
             assert!(
-                reader.replies.cleaning.lock().unwrap().contains_key(&(
+                site.reader.replies.cleaning.lock().unwrap().contains_key(&(
                     reserve.clone(),
                     key.clone(),
-                    a.env.reply.clone().unwrap()
+                    site.a.env.reply.clone().unwrap()
                 )),
                 "the committed reserve has no cleanup job"
             );
             held.reached().await;
             held.open();
             freed.wait_for(|n| *n == 1).await.unwrap();
-            assert!(pending_is_empty(&memory, &reserve, &key));
+            assert!(pending_is_empty(&site.memory, &reserve, &key));
             primary_write.open();
-            finish_take(&hub, &reader, &b, taking, answer).await;
+            finish_take(&site.hub, &site.reader, &b, taking, answer).await;
         } else {
-            finish_take(&faulty, &reader, &b, taking, answer).await;
+            finish_take(&faulty, &site.reader, &b, taking, answer).await;
         }
         freed.wait_for(|n| *n == 2).await.unwrap();
-        assert!(pending_is_empty(&memory, &primary, &key));
-        assert!(pending_is_empty(&memory, &reserve, &key));
+        assert!(pending_is_empty(&site.memory, &primary, &key));
+        assert!(pending_is_empty(&site.memory, &reserve, &key));
     }
 
     #[tokio::test(start_paused = true)]
     async fn reserve_take_recovers_an_inbox_registered_after_the_primary_read() {
-        let site = acknowledged_piece(60, true).await;
-        let TakeFixture {
-            memory,
-            clock,
-            hub,
-            root,
-            reader,
-            mut asks,
-            a,
-            ..
-        } = site;
-        let short = a.env.until.unwrap();
-        let long = clock.now() + chrono::Duration::seconds(600);
-        let (primary, _) = gone_key(&ask_of(&a));
-        let taking = worker(root.path()).await;
-        let faulty = Faulty::at(&hub, "put", &primary, Fault::Away, 1);
-        let (answer, b) = ask(&memory, "b", Some("a"), long).await;
-        let carrier = asks.next().await.unwrap().unwrap();
-        let snapshot = memory.gate(&format!("get:{primary}"));
+        let mut site = acknowledged_piece(60, true).await;
+        let short = site.a.env.until.unwrap();
+        let long = site.clock.now() + chrono::Duration::seconds(600);
+        let (primary, _) = gone_key(&ask_of(&site.a));
+        let taking = worker(site.root.path()).await;
+        let faulty = Faulty::at(&site.hub, "put", &primary, Fault::Away, 1);
+        let (answer, b) = ask(&site.memory, "b", Some("a"), long).await;
+        let carrier = site.asks.next().await.unwrap().unwrap();
+        let snapshot = site.memory.gate(&format!("get:{primary}"));
         let mut serve_b = std::pin::pin!(finish_take(&faulty, &taking, &b, carrier, answer));
         assert!(futures::poll!(&mut serve_b).is_pending());
         snapshot.reached().await;
-        let (concurrent, delivery) = ask_a(&memory, &hub, &reader, &mut asks, long).await;
+        let (concurrent, delivery) =
+            ask_a(&site.memory, &site.hub, &site.reader, &mut site.asks, long).await;
         delivery.ack().await.unwrap();
-        let repair = memory.gate(&format!("put:{primary}"));
-        let short_answer = memory.gate(&format!("answer:{}", a.env.reply.as_ref().unwrap()));
-        let long_answer = memory.gate(&format!(
+        let repair = site.memory.gate(&format!("put:{primary}"));
+        let short_answer = site
+            .memory
+            .gate(&format!("answer:{}", site.a.env.reply.as_ref().unwrap()));
+        let long_answer = site.memory.gate(&format!(
             "answer:{}",
             concurrent.env.reply.as_ref().unwrap()
         ));
@@ -2340,29 +2464,29 @@ mod tests {
         repair.reached().await;
         short_answer.reached().await;
         taking.quiesce();
-        reader.quiesce();
+        site.reader.quiesce();
 
-        let successor = worker(root.path()).await;
-        successor.resume_piece_cleanup(hub.clone());
-        memory
-            .until(|m| states(m, &a).last() == Some(&State::Refused))
+        let successor = worker(site.root.path()).await;
+        successor.resume_piece_cleanup(site.hub.clone());
+        site.memory
+            .until(|m| states(m, &site.a).last() == Some(&State::Refused))
             .await;
-        clock.set(short + chrono::Duration::seconds(1));
-        std::fs::remove_file(piece_file(root.path())).unwrap();
-        let (answer, reissued) = ask(&memory, "a", None, long).await;
-        let delivery = asks.next().await.unwrap().unwrap();
+        site.clock.set(short + chrono::Duration::seconds(1));
+        std::fs::remove_file(piece_file(site.root.path())).unwrap();
+        let (answer, reissued) = ask(&site.memory, "a", None, long).await;
+        let delivery = site.asks.next().await.unwrap().unwrap();
         assert_eq!(
-            serve(&successor, &hub, &reissued).await,
+            serve(&successor, &site.hub, &reissued).await,
             Reply::refused(GONE)
         );
         delivery.ack().await.unwrap();
         assert!(matches!(answer.await.unwrap(), Answer::Reply(_)));
         long_answer.open();
-        memory
+        site.memory
             .until(|m| states(m, &concurrent).last() == Some(&State::Refused))
             .await;
-        expect_gone(&memory, &a);
-        expect_gone(&memory, &concurrent);
+        expect_gone(&site.memory, &site.a);
+        expect_gone(&site.memory, &concurrent);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2476,15 +2600,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_grace_window_reserve_take_covers_a_registration_after_verification() {
-        a_registration_after_reserve_verification(true).await;
+        a_registration_after_reserve_verification(true, false).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_in_time_reserve_take_protects_a_registration_if_its_answer_is_deferred() {
-        a_registration_after_reserve_verification(false).await;
+        a_registration_after_reserve_verification(false, false).await;
     }
 
-    async fn a_registration_after_reserve_verification(in_grace: bool) {
+    #[tokio::test(start_paused = true)]
+    async fn restart_recovers_a_registration_that_could_not_read_the_reserve_again() {
+        a_registration_after_reserve_verification(false, true).await;
+    }
+
+    async fn a_registration_after_reserve_verification(in_grace: bool, fault_after_commit: bool) {
         let mut site = acknowledged_piece(60, false).await;
         let short = site.a.env.until.unwrap();
         let grace = site.reader.lane.cfg.waits.get().reply_kept;
@@ -2492,11 +2621,24 @@ mod tests {
             site.clock.set(short + chrono::Duration::seconds(1));
         }
         let long = site.clock.now() + chrono::Duration::seconds(600);
-        let (primary, _) = gone_key(&ask_of(&site.a));
+        let (primary, key) = gone_key(&ask_of(&site.a));
+        let reserve = reserve_shard(&primary);
+        let registration_hub = if fault_after_commit {
+            let reserve = reserve.clone();
+            let read = AtomicBool::new(false);
+            Faulty::picked(&site.hub, move |call, name, _| {
+                if call == "get" && name == reserve && read.swap(true, Ordering::AcqRel) {
+                    return Fault::Away;
+                }
+                Fault::No
+            })
+        } else {
+            site.hub.clone()
+        };
         let (answer, later) = ask(&site.memory, "a", None, long).await;
         let delivery = site.asks.next().await.unwrap().unwrap();
         let registration = site.memory.gate(&format!("put:{primary}"));
-        let mut registering = std::pin::pin!(site.reader.request(site.hub.clone(), &later));
+        let mut registering = std::pin::pin!(site.reader.request(registration_hub, &later));
         assert!(futures::poll!(&mut registering).is_pending());
         registration.reached().await;
         let taking = worker(site.root.path()).await;
@@ -2509,14 +2651,26 @@ mod tests {
             .memory
             .gate(&format!("answer:{}", later.env.reply.as_ref().unwrap()));
         registration.open();
-        assert_eq!(registering.await.unwrap(), Reply::refused(GONE));
-        let faulty = Faulty::at(&site.hub, "get", &primary, Fault::Away, 1);
-        assert!(
-            site.reader
-                .answer_piece(&faulty, &later, Reply::refused(GONE))
-                .await
-                .is_err()
-        );
+        if fault_after_commit {
+            assert!(is_away(&registering.await.unwrap_err()));
+            let (_, shard) = load_gone(site.hub.as_ref(), &primary).await.unwrap();
+            assert!(
+                shard[&key]
+                    .active
+                    .contains_key(later.env.reply.as_ref().unwrap())
+            );
+            let (_, shard) = load_gone(site.hub.as_ref(), &reserve).await.unwrap();
+            assert_eq!(shard[&key].closed.as_ref().unwrap().until, short);
+        } else {
+            assert_eq!(registering.await.unwrap(), Reply::refused(GONE));
+            let faulty = Faulty::at(&site.hub, "get", &primary, Fault::Away, 1);
+            assert!(
+                site.reader
+                    .answer_piece(&faulty, &later, Reply::refused(GONE))
+                    .await
+                    .is_err()
+            );
+        }
         site.reader.quiesce();
         taking.quiesce();
 
@@ -2527,6 +2681,12 @@ mod tests {
         let replay = site.asks.next().await.unwrap().unwrap();
         assert_eq!(replay.place(), &later.place);
         replacement.open();
+        if fault_after_commit {
+            successor.resume_piece_cleanup(site.hub.clone());
+            site.memory
+                .until(|m| states(m, &later).last() == Some(&State::Refused))
+                .await;
+        }
         assert_eq!(
             successor
                 .request(site.hub.clone(), replay.message.as_ref().unwrap())
@@ -2611,44 +2771,35 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_renewal_is_no_longer_due_once_the_older_reply_is_pending() {
-        let TakeFixture {
-            memory,
-            clock,
-            hub,
-            root: _root,
-            reader,
-            mut asks,
-            a,
-            delivery,
-        } = take_fixture_with_sweep(850, false).await;
-        delivery.ack().await.unwrap();
-        let original_until = a.env.until.unwrap();
-        let (name, key) = gone_key(&ask_of(&a));
-        let renewal = renew_inbox(&memory, &mut asks, &a, &clock).await;
+        let mut site = acknowledged_piece(850, false).await;
+        let original_until = site.a.env.until.unwrap();
+        let (name, key) = gone_key(&ask_of(&site.a));
+        let renewal = renew_inbox(&site.memory, &mut site.asks, &site.a, &site.clock).await;
         let renewed = renewal.message.as_ref().unwrap();
-        let faulty = Faulty::at(&hub, "put", &name, Fault::Away, 1);
+        let faulty = Faulty::at(&site.hub, "put", &name, Fault::Away, 1);
         assert!(
-            reader
+            site.reader
                 .request(faulty, renewed)
                 .await
                 .unwrap_err()
                 .is::<HubError>()
         );
-        let subject = a.env.reply.as_ref().unwrap();
-        let held = memory.gate(&format!("answer:{subject}"));
+        let subject = site.a.env.reply.as_ref().unwrap();
+        let held = site.memory.gate(&format!("answer:{subject}"));
         take_a(
-            &memory,
-            &hub,
-            &reader,
-            &mut asks,
+            &site.memory,
+            &site.hub,
+            &site.reader,
+            &mut site.asks,
             renewed.env.until.unwrap(),
         )
         .await;
         held.reached().await;
-        let (_, shard) = load_gone(hub.as_ref(), &name).await.unwrap();
+        let (_, shard) = load_gone(site.hub.as_ref(), &name).await.unwrap();
         assert_eq!(shard[&key].pending[subject].until, original_until);
-        let ask = ask_of(&a);
-        let local = reader
+        let ask = ask_of(&site.a);
+        let local = site
+            .reader
             .replies
             .pieces
             .lock()
@@ -2659,10 +2810,11 @@ mod tests {
             .cloned();
         if let Some(inbox) = local {
             assert_eq!(inbox.saved.until, renewed.env.until.unwrap());
-            save_due(&reader, ask.clone(), inbox, true).await;
+            save_due(&site.reader, ask.clone(), inbox, true).await;
         }
         assert!(
-            !reader
+            !site
+                .reader
                 .replies
                 .pieces
                 .lock()
@@ -2672,56 +2824,65 @@ mod tests {
                 .is_some_and(|piece| piece.inboxes.contains_key(subject))
         );
         held.open();
-        memory.until(|m| pending_is_empty(m, &name, &key)).await;
-        expect_gone(&memory, &a);
+        site.memory
+            .until(|m| pending_is_empty(m, &name, &key))
+            .await;
+        expect_gone(&site.memory, &site.a);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_reused_subject_protects_the_renewed_wait_across_takeover() {
-        let TakeFixture {
-            memory,
-            clock,
-            hub,
-            root,
-            reader,
-            mut asks,
-            a,
-            delivery,
-        } = take_fixture(850).await;
-        delivery.ack().await.unwrap();
-        let original_until = a.env.until.unwrap();
-        let renewed = renew_inbox(&memory, &mut asks, &a, &clock).await;
+        let mut site = acknowledged_piece(850, true).await;
+        let original_until = site.a.env.until.unwrap();
+        let renewed = renew_inbox(&site.memory, &mut site.asks, &site.a, &site.clock).await;
         let place = renewed.place().clone();
         let updated = renewed.message.as_ref().unwrap();
         let renewed_until = updated.env.until.unwrap();
-        assert_eq!(serve(&reader, &hub, updated).await.state, State::Done);
-        clock.advance(chrono::Duration::seconds(10));
-        take_a(&memory, &hub, &reader, &mut asks, renewed_until).await;
-        let mut freed = reader.replies.freed.subscribe();
+        assert_eq!(
+            serve(&site.reader, &site.hub, updated).await.state,
+            State::Done
+        );
+        site.clock.advance(chrono::Duration::seconds(10));
+        take_a(
+            &site.memory,
+            &site.hub,
+            &site.reader,
+            &mut site.asks,
+            renewed_until,
+        )
+        .await;
+        let mut freed = site.reader.replies.freed.subscribe();
         freed.wait_for(|n| *n == 1).await.unwrap();
 
-        clock.set(original_until + chrono::Duration::seconds(100));
-        std::fs::remove_file(piece_file(root.path())).unwrap();
-        memory.redeliver(&place);
-        let first_replay = asks.next().await.unwrap().unwrap();
+        site.clock
+            .set(original_until + chrono::Duration::seconds(100));
+        std::fs::remove_file(piece_file(site.root.path())).unwrap();
+        site.memory.redeliver(&place);
+        let first_replay = site.asks.next().await.unwrap().unwrap();
         assert_eq!(first_replay.place(), &place);
         assert_eq!(
-            serve(&reader, &hub, first_replay.message.as_ref().unwrap()).await,
+            serve(
+                &site.reader,
+                &site.hub,
+                first_replay.message.as_ref().unwrap()
+            )
+            .await,
             Reply::refused(GONE)
         );
-        expect_gone(&memory, updated);
-        reader.quiesce();
-        clock.set(original_until + chrono::Duration::seconds(450));
-        let successor = worker(root.path()).await;
-        memory.redeliver(&place);
-        let replay = asks.next().await.unwrap().unwrap();
+        expect_gone(&site.memory, updated);
+        site.reader.quiesce();
+        site.clock
+            .set(original_until + chrono::Duration::seconds(450));
+        let successor = worker(site.root.path()).await;
+        site.memory.redeliver(&place);
+        let replay = site.asks.next().await.unwrap().unwrap();
         assert_eq!(replay.place(), &place);
         assert_eq!(
-            serve(&successor, &hub, replay.message.as_ref().unwrap()).await,
+            serve(&successor, &site.hub, replay.message.as_ref().unwrap()).await,
             Reply::refused(GONE)
         );
         replay.ack().await.unwrap();
-        expect_gone(&memory, updated);
+        expect_gone(&site.memory, updated);
     }
 
     async fn renew_inbox(
@@ -2749,40 +2910,33 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_take_includes_inboxes_that_recovery_has_not_loaded() {
-        let TakeFixture {
-            memory,
-            clock,
-            hub,
-            root,
-            reader,
-            mut asks,
-            a,
-            delivery,
-        } = take_fixture(600).await;
-        delivery.ack().await.unwrap();
-        reader.quiesce();
-        let successor = worker(root.path()).await;
-        let long = a.env.until.unwrap();
-        let short = clock.now() + chrono::Duration::seconds(60);
-        let (primary, key) = gone_key(&ask_of(&a));
-        let recovery = memory.gate(&format!("get:{primary}"));
-        successor.resume_piece_cleanup(hub.clone());
+        let mut site = acknowledged_piece(600, true).await;
+        site.reader.quiesce();
+        let successor = worker(site.root.path()).await;
+        let long = site.a.env.until.unwrap();
+        let short = site.clock.now() + chrono::Duration::seconds(60);
+        let (primary, key) = gone_key(&ask_of(&site.a));
+        let recovery = site.memory.gate(&format!("get:{primary}"));
+        successor.resume_piece_cleanup(site.hub.clone());
         recovery.reached().await;
-        let (second, delivery) = ask_a(&memory, &hub, &successor, &mut asks, short).await;
+        let (second, delivery) =
+            ask_a(&site.memory, &site.hub, &successor, &mut site.asks, short).await;
         delivery.ack().await.unwrap();
-        let (answer, b) = ask(&memory, "b", Some("a"), long).await;
-        let carrier = asks.next().await.unwrap().unwrap();
-        let faulty = Faulty::at(&hub, "get", &primary, Fault::Away, 1);
+        let (answer, b) = ask(&site.memory, "b", Some("a"), long).await;
+        let carrier = site.asks.next().await.unwrap().unwrap();
+        let faulty = Faulty::at(&site.hub, "get", &primary, Fault::Away, 1);
         let mut concurrent = None;
         match successor.request(faulty, &b).await {
             Err(error) if error.is::<HubError>() => {
-                let held = memory.gate(&format!("put:{primary}"));
-                let mut retry = std::pin::pin!(finish_take(&hub, &successor, &b, carrier, answer));
+                let held = site.memory.gate(&format!("put:{primary}"));
+                let mut retry =
+                    std::pin::pin!(finish_take(&site.hub, &successor, &b, carrier, answer));
                 assert!(futures::poll!(&mut retry).is_pending());
                 held.reached().await;
-                let registrar = worker(root.path()).await;
-                let middle = clock.now() + chrono::Duration::seconds(300);
-                let (request, delivery) = ask_a(&memory, &hub, &registrar, &mut asks, middle).await;
+                let registrar = worker(site.root.path()).await;
+                let middle = site.clock.now() + chrono::Duration::seconds(300);
+                let (request, delivery) =
+                    ask_a(&site.memory, &site.hub, &registrar, &mut site.asks, middle).await;
                 delivery.ack().await.unwrap();
                 concurrent = Some(request);
                 held.open();
@@ -2791,28 +2945,31 @@ mod tests {
             result => {
                 let reply = result.unwrap();
                 assert_eq!(reply.state, State::Done);
-                successor.answer_piece(&hub, &b, reply).await.unwrap();
+                successor.answer_piece(&site.hub, &b, reply).await.unwrap();
                 expect_data(answer).await;
                 carrier.ack().await.unwrap();
             }
         }
-        let (_, shard) = load_gone(hub.as_ref(), &primary).await.unwrap();
+        let (_, shard) = load_gone(site.hub.as_ref(), &primary).await.unwrap();
         assert_eq!(shard[&key].closed.as_ref().unwrap().until, long);
         let mut freed = successor.replies.freed.subscribe();
         freed
             .wait_for(|n| *n == 2 + u64::from(concurrent.is_some()))
             .await
             .unwrap();
-        expect_gone(&memory, &a);
-        expect_gone(&memory, &second);
+        expect_gone(&site.memory, &site.a);
+        expect_gone(&site.memory, &second);
         if let Some(concurrent) = concurrent {
-            expect_gone(&memory, &concurrent);
+            expect_gone(&site.memory, &concurrent);
         }
-        clock.set(short + chrono::Duration::seconds(1));
-        std::fs::remove_file(piece_file(root.path())).unwrap();
-        let (answer, third) = ask(&memory, "a", None, long).await;
-        let delivery = asks.next().await.unwrap().unwrap();
-        assert_eq!(serve(&successor, &hub, &third).await, Reply::refused(GONE));
+        site.clock.set(short + chrono::Duration::seconds(1));
+        std::fs::remove_file(piece_file(site.root.path())).unwrap();
+        let (answer, third) = ask(&site.memory, "a", None, long).await;
+        let delivery = site.asks.next().await.unwrap().unwrap();
+        assert_eq!(
+            serve(&successor, &site.hub, &third).await,
+            Reply::refused(GONE)
+        );
         delivery.ack().await.unwrap();
         assert!(matches!(answer.await.unwrap(), Answer::Reply(_)));
         recovery.open();
@@ -2876,85 +3033,76 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_held_replay_publication_cannot_hold_the_serial_runner() {
-        let TakeFixture {
-            memory,
-            clock,
-            hub,
-            reader,
-            mut asks,
-            a,
-            delivery,
-            root: _root,
-        } = take_fixture(60).await;
-        let until = a.env.until.unwrap();
-        take_a(&memory, &hub, &reader, &mut asks, until).await;
-        let mut freed = reader.replies.freed.subscribe();
+        let mut site = take_fixture(60).await;
+        let until = site.a.env.until.unwrap();
+        take_a(&site.memory, &site.hub, &site.reader, &mut site.asks, until).await;
+        let mut freed = site.reader.replies.freed.subscribe();
         freed.wait_for(|n| *n == 1).await.unwrap();
-        let held = memory.gate(&format!("answer:{}", a.env.reply.as_ref().unwrap()));
-        let mut answer = std::pin::pin!(reader.answer_piece(&hub, &a, Reply::refused(GONE)));
+        let held = site
+            .memory
+            .gate(&format!("answer:{}", site.a.env.reply.as_ref().unwrap()));
+        let mut answer = std::pin::pin!(site.reader.answer_piece(
+            &site.hub,
+            &site.a,
+            Reply::refused(GONE)
+        ));
         assert!(futures::poll!(&mut answer).is_pending());
         held.reached().await;
         let (fresh, next) = ask(
-            &memory,
+            &site.memory,
             "fresh",
             None,
             until + chrono::Duration::seconds(60),
         )
         .await;
-        clock.set(until + reader.lane.cfg.waits.get().result_retry);
+        site.clock
+            .set(until + site.reader.lane.cfg.waits.get().result_retry);
         assert!(matches!(
             futures::poll!(&mut answer),
             std::task::Poll::Ready(Err(HubError::Unreachable { .. }))
         ));
-        let next_delivery = asks.next().await.unwrap().unwrap();
+        let next_delivery = site.asks.next().await.unwrap().unwrap();
         assert_eq!(next_delivery.place(), &next.place);
-        assert_eq!(serve(&reader, &hub, &next).await.state, State::Done);
+        assert_eq!(
+            serve(&site.reader, &site.hub, &next).await.state,
+            State::Done
+        );
         expect_data(fresh).await;
         next_delivery.ack().await.unwrap();
-        let (name, key) = gone_key(&ask_of(&a));
-        memory.until(|m| pending_is_empty(m, &name, &key)).await;
+        let (name, key) = gone_key(&ask_of(&site.a));
+        site.memory
+            .until(|m| pending_is_empty(m, &name, &key))
+            .await;
         held.open();
-        delivery.ack().await.unwrap();
+        site.delivery.ack().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_held_checkpoint_does_not_delay_another_inbox_of_the_same_ask() {
-        let (memory, clock) = MemoryHub::scripted();
-        let (memory, hub) = on(memory);
-        let root = tempfile::tempdir().unwrap();
-        let reader = log_fixture(root.path(), hub.as_ref(), b"").await;
-        reader.replies.pieces.lock().unwrap().swept = true;
-        let mut asks = hub.requests("builder").await.unwrap();
-        let short = clock.now() + chrono::Duration::seconds(60);
-        let long = clock.now() + chrono::Duration::seconds(600);
-        let (a, first) = ask_a(&memory, &hub, &reader, &mut asks, short).await;
-        first.ack().await.unwrap();
-        let (b, second) = ask_a(&memory, &hub, &reader, &mut asks, long).await;
-        second.ack().await.unwrap();
-        let (shard, _) = gone_key(&ask_of(&a));
-        let checkpoint = memory.gate(&format!("put:{shard}"));
-        let grace = reader.lane.cfg.waits.get().reply_kept;
-        let mut sweeping = std::pin::pin!(sweep(&reader, hub.clock()));
-        clock.set(short + grace);
+        let (site, second) = two_inboxes().await;
+        let (shard, key) = gone_key(&ask_of(&site.a));
+        let checkpoint = site.memory.gate(&format!("put:{shard}"));
+        let grace = site.reader.lane.cfg.waits.get().reply_kept;
+        let mut sweeping = std::pin::pin!(sweep(&site.reader, site.hub.clock()));
+        site.clock.set(site.a.env.until.unwrap() + grace);
         assert!(futures::poll!(&mut sweeping).is_pending());
         checkpoint.reached().await;
-        clock.set(long + grace);
+        site.clock.set(second.env.until.unwrap() + grace);
         assert!(futures::poll!(&mut sweeping).is_pending());
-        let (_, key) = gone_key(&ask_of(&b));
-        let (_, journal) = load_gone(hub.as_ref(), &shard).await.unwrap();
+        let (_, journal) = load_gone(site.hub.as_ref(), &shard).await.unwrap();
         assert!(
             journal[&key]
                 .pending
-                .contains_key(b.env.reply.as_ref().unwrap())
+                .contains_key(second.env.reply.as_ref().unwrap())
         );
-        let mut freed = reader.replies.freed.subscribe();
+        let mut freed = site.reader.replies.freed.subscribe();
         freed.wait_for(|n| *n == 1).await.unwrap();
-        assert_eq!(states(&memory, &a), [State::Done]);
-        expect_gone(&memory, &b);
+        assert_eq!(states(&site.memory, &site.a), [State::Done]);
+        expect_gone(&site.memory, &second);
         checkpoint.open();
         sweeping.await;
         freed.wait_for(|n| *n == 2).await.unwrap();
-        expect_gone(&memory, &a);
+        expect_gone(&site.memory, &site.a);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2993,6 +3141,117 @@ mod tests {
         freed.wait_for(|n| *n == 1).await.unwrap();
         expect_gone(&memory, &a);
         running.stop().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_already_late_carrier_takes_the_previous_inbox_without_its_build() {
+        let site = acknowledged_piece(600, false).await;
+        let until = site.clock.now() + chrono::Duration::seconds(60);
+        let body = json!({"id":"20261218-163500-ffffff","step":"artifacts/check/report","bytes":"0-6","taken":"a"});
+        let (_answer, carrier) = ask_body(&site.memory, "b", body, until).await;
+        site.clock.set(until + chrono::Duration::seconds(1));
+        let mut running = start(
+            site.hub.clone(),
+            Builder::new(Contracts::built().unwrap(), site.reader.clone()),
+        )
+        .await;
+        running.wait(|s| s.answered.contains(&carrier.env.id)).await;
+        assert_taken(&site).await;
+        let mut freed = site.reader.replies.freed.subscribe();
+        freed.wait_for(|count| *count == 1).await.unwrap();
+        expect_gone(&site.memory, &site.a);
+        let kept = site
+            .memory
+            .take_reply(carrier.env.reply.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(Reply::of(&kept.body).unwrap().1, Reply::refused(LATE));
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_already_late_carrier_preserves_a_renewed_reply() {
+        let mut site = acknowledged_piece(2000, false).await;
+        let until = site.clock.now() + chrono::Duration::seconds(850);
+        let (_answer, carrier) = ask(&site.memory, "b", Some("a"), until).await;
+        site.asks
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .ack()
+            .await
+            .unwrap();
+        // JetStream reuses the subject after its deduplication window.
+        site.clock.set(until - chrono::Duration::seconds(200));
+        let mut renewed = carrier.clone();
+        renewed.env.until = Some(until + chrono::Duration::seconds(850));
+        renewed.body.as_object_mut().unwrap().remove("taken");
+        site.memory.inject("req.builder.artifact", renewed.encode());
+        let delivery = site.asks.next().await.unwrap().unwrap();
+        let renewed = delivery.message.as_ref().unwrap();
+        assert_eq!(
+            serve(&site.reader, &site.hub, renewed).await.state,
+            State::Done
+        );
+        delivery.ack().await.unwrap();
+        site.clock.set(until + chrono::Duration::seconds(1));
+        let old = site.memory.inject("req.builder.artifact", carrier.encode());
+        let unit = standby::Late::new(true);
+        unit.begin(Builder::new(
+            Contracts::built().unwrap(),
+            site.reader.clone(),
+        ));
+        let mut running = start(site.hub.clone(), unit).await;
+        running.wait(|s| s.settled.contains(&old)).await;
+        assert_live_renewal(&site, renewed).await;
+        assert_taken(&site).await;
+        running.stop().await.unwrap();
+    }
+
+    async fn assert_taken(site: &TakeFixture) {
+        let (shard, key) = gone_key(&ask_of(&site.a));
+        let (_, journal) = load_gone(site.hub.as_ref(), &shard).await.unwrap();
+        assert_eq!(
+            Some(journal[&key].closed.as_ref().unwrap().until),
+            site.a.env.until
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delivery_crossing_its_deadline_preserves_a_renewed_reply() {
+        let mut site = acknowledged_piece(850, false).await;
+        let renewal = renew_inbox(&site.memory, &mut site.asks, &site.a, &site.clock).await;
+        let renewed = renewal.message.as_ref().unwrap();
+        assert_eq!(
+            serve(&site.reader, &site.hub, renewed).await.state,
+            State::Done
+        );
+        renewal.ack().await.unwrap();
+        let lookup = site.memory.gate(&format!("get:{}", key(FIRST)));
+        let old = site.memory.inject("req.builder.artifact", site.a.encode());
+        let mut running = start(
+            site.hub.clone(),
+            Builder::new(Contracts::built().unwrap(), site.reader.clone()),
+        )
+        .await;
+        lookup.reached().await;
+        site.clock.set(site.a.env.until.unwrap());
+        lookup.open();
+        running.wait(|s| s.settled.contains(&old)).await;
+        assert_live_renewal(&site, renewed).await;
+        running.stop().await.unwrap();
+    }
+
+    async fn assert_live_renewal(site: &TakeFixture, renewed: &Message) {
+        let subject = renewed.env.reply.as_ref().unwrap();
+        let kept = site.memory.take_reply(subject).unwrap();
+        let (_, reply) = Reply::of(&kept.body).unwrap();
+        assert_eq!(reply.state, State::Done);
+        assert_eq!(reply.value.unwrap()["data"], STANDARD.encode("report"));
+        let (primary, key) = gone_key(&ask_of(renewed));
+        let (_, journal) = load_gone(site.hub.as_ref(), &primary).await.unwrap();
+        assert!(journal[&key].closed.is_none());
+        assert_eq!(Some(journal[&key].active[subject].until), renewed.env.until);
     }
 
     #[tokio::test(start_paused = true)]

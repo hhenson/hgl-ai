@@ -308,6 +308,14 @@ impl Unit for Builder {
         ctx: &Ctx,
         m: &Message,
     ) -> hgl_ai_kit::hub::Result<Option<String>> {
+        // The journal is shared. A late take does not need its carrier's build.
+        if m.env
+            .until
+            .is_some_and(|until| until <= ctx.hub.clock().now())
+            && self.late_request(m).is_some()
+        {
+            return Ok(None);
+        }
         // Bad asks must reach request() for a refusal. A hub read failure,
         // however, must leave the shared delivery unclaimed for retry.
         if self.check(m).is_err() {
@@ -349,7 +357,16 @@ impl Unit for Builder {
     ) -> hgl_ai_kit::hub::Result<bool> {
         let reply =
             if m.env.kind == "req.builder.artifact" && reply.state == hgl_ai_kit::State::Accepted {
-                match self.jobs.request(ctx.hub.clone(), m).await {
+                let served = if m
+                    .env
+                    .until
+                    .is_some_and(|until| until <= ctx.hub.clock().now())
+                {
+                    self.jobs.late_piece(&ctx.hub, m).await
+                } else {
+                    self.jobs.request(ctx.hub.clone(), m).await
+                };
+                match served {
                     Ok(reply) => reply,
                     Err(error) if is_away(&error) => return Ok(false),
                     Err(error) => Reply::refused(error.to_string()),
