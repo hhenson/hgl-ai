@@ -14,7 +14,8 @@
 //! be made, and a refusal after the author has answered an earlier one.
 use super::*;
 use crate::{events::Said, review_judge::Held};
-use regex::Regex;
+use hgl_ai_kit::{Place, hub};
+use regex::{Captures, Regex};
 use std::sync::LazyLock;
 
 // The lander finds the request by this rule, whatever the change touches.
@@ -29,6 +30,11 @@ static UNREAD: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("unread pattern")
 });
+
+/// One escape of [`single_line`]. A backslash of the text itself is doubled there,
+/// so that the letter after it is no escape.
+static ESCAPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\(u\{[0-9a-f]+\}|.)").expect("escape pattern"));
 
 /// How a reason begins that rests on the designer's text. The place comes first,
 /// since a reason is cut.
@@ -71,18 +77,33 @@ struct Word {
     sender: String,
     text: String,
     /// Whether the whole text says that the change could not be read. Rows from
-    /// before #6151 do not have it.
+    /// before #6151 do not have it until [`Word::classify`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unread: Option<bool>,
 }
 
 impl Word {
-    fn unread(&self) -> bool {
-        self.unread.unwrap_or_else(|| {
-            // Only the bounded line is left, which has its line ends written out.
-            let text = self.text.replace(r"\r", "\n").replace(r"\n", "\n");
-            UNREAD.is_match(&text.replace(r"\t", "\t"))
-        })
+    /// Judge an objection of an older row by its event, or where EVT no longer
+    /// has that by the bounded line that is left. False if it was judged before.
+    async fn classify(&mut self, hub: &dyn Hub) -> Result<bool> {
+        if self.unread.is_some() {
+            return Ok(false);
+        }
+        let source = hub.read_at(&Place::new(hub::EVENTS, self.seq)).await?;
+        let source = source.filter(|m| m.env.id == self.id);
+        let whole = source.as_ref().and_then(|m| m.body["text"].as_str());
+        self.unread = Some(whole.map_or_else(|| self.line_unread(), |t| UNREAD.is_match(t)));
+        Ok(true)
+    }
+
+    fn line_unread(&self) -> bool {
+        let text = ESCAPE.replace_all(&self.text, |found: &Captures<'_>| match &found[1] {
+            "n" | "r" => "\n".to_owned(),
+            "t" => "\t".to_owned(),
+            c @ ("\\" | "'" | "\"") => c.to_owned(),
+            _ => " ".to_owned(),
+        });
+        UNREAD.is_match(&text)
     }
 }
 
@@ -268,7 +289,7 @@ impl Read {
                         .into(),
                 );
             }
-            if o.unread() {
+            if o.unread == Some(true) {
                 return refused(format!("the designer could not read this {what}"));
             }
             if self.again {
@@ -473,10 +494,14 @@ impl Handling<'_> {
         }
         let newest = j.row.proofs.last_request();
         let read = j.row.routing.read.as_mut().context("missing read")?;
+        let judged = match &mut read.objection {
+            Some(objection) => objection.classify(hub).await?,
+            None => false,
+        };
         let before = read.through;
         let gate = read.judge(&self.landing, subject(c), newest);
         read.through = gate.through();
-        if read.through != before {
+        if judged || read.through != before {
             *rev = j.save(hub, Some(*rev)).await?;
         }
         Ok(ControlFlow::Break(Some(gate)))
@@ -557,7 +582,7 @@ mod tests {
             "[claude]\r\ncould not read it",
         ] {
             assert!(UNREAD.is_match(unread), "{unread:?}");
-            assert!(old(unread).unread(), "{unread:?}");
+            assert!(old(unread).line_unread(), "{unread:?}");
         }
         for edits in [
             "",
@@ -565,21 +590,12 @@ mod tests {
             "1. `a.json:1` says bytes.\nCould not read the card.",
             "a.json:1: a v1 reader could not read this field",
             "could not reading",
+            // The text itself has a backslash there, and no line end.
+            r"\ncould not read",
+            r"\tcould not read",
         ] {
             assert!(!UNREAD.is_match(edits), "{edits:?}");
-            assert!(!old(edits).unread(), "{edits:?}");
+            assert!(!old(edits).line_unread(), "{edits:?}");
         }
-        // The text itself has a backslash there, and no line end.
-        assert!(!UNREAD.is_match(r"\ncould not read"));
-    }
-
-    #[test]
-    fn what_the_whole_text_said_counts_before_the_line_that_is_left() {
-        let mut word = old("could not read");
-        word.unread = Some(false);
-        assert!(!word.unread());
-        word = old("1. an edit");
-        word.unread = Some(true);
-        assert!(word.unread());
     }
 }

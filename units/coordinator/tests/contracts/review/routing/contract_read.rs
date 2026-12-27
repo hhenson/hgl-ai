@@ -577,6 +577,49 @@ async fn a_read_that_could_not_be_made_goes_to_a_person() {
     }
 }
 
+/// A row from before #6151 has no mark on the objection. Its event decides, and
+/// the kept line only where EVT does not have that.
+#[tokio::test]
+async fn an_objection_of_an_older_row_is_judged_by_its_event() {
+    let late = format!("{}Could not read it.", " \n".repeat(200));
+    for (name, held, text, line, person) in [
+        ("cut", true, late.as_str(), r" \n \n \n…", true),
+        ("edits", true, "1. an edit", "could not read", false),
+        (
+            "gone",
+            false,
+            "1. an edit",
+            r"[claude]\ncould not read",
+            true,
+        ),
+        ("slash", false, "1. an edit", r"\\ncould not read", false),
+    ] {
+        let (p, unit, ctx, m) = contract(14).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        let note = requests(&p).remove(0);
+        upgrade(&p, 20);
+        let word = match held {
+            true => says(&p, &note, "older-1", text),
+            false => word(&note, 41, true),
+        };
+        give(&ctx, &word).await;
+        revise(&p, "coordinator", "doc.coordinator.pool", |pool| {
+            let kept = &mut pool["row"]["routing"]["read"]["objection"];
+            assert_eq!(kept["id"], json!(word.env.id), "{name}");
+            kept["text"] = json!(line);
+            kept.as_object_mut().unwrap().remove("unread").unwrap();
+        })
+        .await;
+        give(&ctx, &ended(&note, word.place.seq + 1)).await;
+        let shown = reasons(&p, "contract-read");
+        assert_eq!(shown.len(), usize::from(person), "{name}: {shown:?}");
+        let backs = all(&p, "note.sendback").len();
+        assert_eq!(backs, usize::from(!person), "{name}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
 /// Nothing else needs the room that findings would have.
 #[tokio::test]
 async fn edits_alone_can_fill_the_note() {
