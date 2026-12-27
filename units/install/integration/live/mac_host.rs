@@ -126,3 +126,71 @@ fn mac_host_inventory_is_read_only_and_reports_incomplete_reads() {
     );
     assert_eq!(fs::read_dir(jobs).unwrap().count(), 2);
 }
+
+#[test]
+fn mac_budget_reads_the_stage_and_keeps_the_v2_input_private() {
+    let dir = OwnedDir::new("mac-budget").unwrap();
+    let file = dir.path().join("build.toml");
+    let plan = r#"
+host="demo"
+machine="fixture"
+user="_test"
+endpoint="nats://hub.invalid:1234"
+[program."builder.demo"]
+path="b"
+manifest="manifest"
+sha256="unused"
+settings.resources={concurrency=2,step_pool_gib=1}
+[program."tester.demo"]
+path="t"
+manifest="manifest"
+sha256="unused"
+settings.resources={concurrency=1,step_pool_gib=1}
+"#;
+    write(&file, plan);
+    let ask = |share, input| {
+        let args = [
+            "install",
+            "mac-budget",
+            file.to_str().unwrap(),
+            "1",
+            share,
+            "--json",
+        ];
+        let result = run(dir.path(), &args, input);
+        let said = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            !said.contains("PRIVATE") && result.stderr.is_empty(),
+            "{said}"
+        );
+        let json: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(json["ok"], result.status.success());
+        json
+    };
+    let old = "[builder]\nconcurrency=3\nstep_memory_gib=1\nsecret='PRIVATE'";
+    let refused = ask("1", "[builder]\nstep_memory_gib='PRIVATE'");
+    assert_eq!(refused["ok"], false);
+    assert_eq!(ask("0", old)["ok"], false);
+    assert_eq!(ask("1", "")["ok"], false);
+    assert_eq!(ask("1", "PRIVATE = [")["ok"], false);
+    // The real machine can be too small even for this plan. The exact-fit
+    // and refusal boundaries use injected physical memory in the unit tests.
+    let result = ask("1", old);
+    if result["ok"] == true {
+        assert!(
+            result["messages"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("v2 3 places, pool 1 GiB")
+        );
+        assert_eq!(ask("0", "")["ok"], true);
+    } else {
+        assert!(
+            result["error"].as_str().unwrap().contains("need 4 GiB"),
+            "{result}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), plan);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(ask("0", "")["ok"], false);
+}

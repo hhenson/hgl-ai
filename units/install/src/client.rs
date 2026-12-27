@@ -4,6 +4,7 @@ pub(crate) mod build_home;
 mod launch;
 mod load;
 pub(crate) mod mac;
+pub(crate) mod mac_budget;
 mod pins;
 mod program;
 pub(crate) mod single_user;
