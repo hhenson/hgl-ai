@@ -212,6 +212,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.state.host", "doc.state.host.v1"),
         ("doc.state.thread", "doc.state.thread.v2"),
         ("doc.state.seat.control", "doc.state.seat.v2"),
+        ("doc.state.usual", "doc.state.usual.v1"),
         ("doc.deploy.host", "doc.deploy.host.v1"),
         ("doc.rules.alive", "alive.v1"),
         ("doc.bridge.alive", "alive.v1"),
