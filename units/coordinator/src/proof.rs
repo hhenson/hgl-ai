@@ -105,12 +105,20 @@ impl Withheld {
         }
     }
 
-    /// Find its EVT if an earlier version saved it without.
-    pub async fn date(&mut self, hub: &dyn Hub, id: &str) -> anyhow::Result<()> {
+    /// Find its EVT if an earlier version saved it without. An event that names
+    /// a task is the same only if that is the `owner` of this one.
+    pub async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        id: &str,
+        owner: Option<&Task>,
+    ) -> anyhow::Result<()> {
         if self.origin.is_none() {
-            let same = |m: &Message| {
-                let there = Self::read(m).map(|(_, said)| said);
-                m.env.kind == "evt.roles.blocked" && there.is_some_and(|said| self.says(said))
+            let same = |m: &Message| match crate::events::fact(m) {
+                Ok(crate::events::Fact::Withheld(task, said)) => {
+                    task.is_none_or(|t| Some(&t) == owner) && self.says(*said)
+                }
+                _ => false,
             };
             let found = Origin::of_event(hub, self.seq, id, same).await?;
             self.origin = Some(found);
@@ -355,11 +363,19 @@ impl Seen {
             .flatten()
     }
 
-    /// Whether the other one says the same. A very old row has no `original`.
+    /// Whether the other one, as EVT holds it, says the same. A very old row has
+    /// no `original`, so all that it kept has to agree.
     fn says(&self, other: &Self) -> bool {
-        (self.original.is_empty() || self.original == other.original)
-            && (&self.sender, self.target()) == (&other.sender, other.target())
-            && (&self.verdict, &self.reviewer) == (&other.verdict, &other.reviewer)
+        if !self.original.is_empty() {
+            return self.original == other.original;
+        }
+        let mut other = other.clone();
+        (other.seq, other.origin) = (self.seq, self.origin);
+        other.original.clear();
+        // The evidence can be cut, and the row can be older than this field.
+        other.evidence = bound(other.evidence, self.evidence.len());
+        other.signoff_request = self.signoff_request.and(other.signoff_request);
+        *self == other
     }
 
     fn same_original(&self, other: &Seen) -> bool {
@@ -513,11 +529,11 @@ pub(crate) struct Checked<'a> {
 impl Proofs {
     /// Find the EVT of each answer and objection that an earlier version saved
     /// without it.
-    pub async fn date(&mut self, hub: &dyn Hub) -> anyhow::Result<()> {
+    pub async fn date(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
         for (id, s) in &mut self.seen {
             if s.origin.is_none() {
                 let same = |m: &Message| match crate::events::fact(m) {
-                    Ok(crate::events::Fact::Receipt(_, there)) => s.says(&there),
+                    Ok(crate::events::Fact::Receipt(t, there)) => t == *task && s.says(&there),
                     _ => false,
                 };
                 let found = Origin::of_event(hub, s.seq, id, same).await?;
@@ -525,7 +541,7 @@ impl Proofs {
             }
         }
         for (id, o) in &mut self.withheld {
-            o.date(hub, id).await?;
+            o.date(hub, id, Some(task)).await?;
         }
         Ok(())
     }

@@ -370,7 +370,7 @@ impl Row {
     /// where a step compares it with the lander's answers.
     async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
         self.refusals.date(hub).await?;
-        self.proofs.date(hub).await?;
+        self.proofs.date(hub, &self.task).await?;
         self.review.date(hub).await?;
         self.routing.date(hub, &self.refusals).await
     }

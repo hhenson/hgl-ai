@@ -323,7 +323,8 @@ impl Staged {
     pub async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
         self.refusals.date(hub).await?;
         for (id, said) in &mut self.withheld {
-            said.date(hub, id).await?;
+            // It named the pull request alone.
+            said.date(hub, id, None).await?;
         }
         Ok(())
     }

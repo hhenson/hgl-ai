@@ -772,17 +772,43 @@ async fn two_proofs_at_one_place_of_evts_that_have_gone_are_no_conflict() {
 }
 
 #[tokio::test]
-async fn another_review_under_an_old_id_does_not_date_the_unmarked_one() {
-    let (mut p, unit, ctx, _a) = queued_at(carries, 81).await;
-    let mut other = receipt(&asks(&p)[0], 81, NEON, "clean");
-    other.body["evidence"] = json!("Another reading");
-    unmark(&ctx).await;
-    remake(&p);
-    upgrade(&p, 79);
-    inject(&p, &mut other);
-    assert_eq!(other.place.seq, 81);
-    // The old review is older than this word, so a new one is asked for.
-    give(&ctx, &re(&p, stands(53, LATER, "missing"))).await;
-    assert_eq!(asks(&p).len(), 2);
-    keeps_contracts(&mut p, &unit);
+async fn only_the_same_review_under_an_old_id_dates_the_unmarked_one() {
+    // A very old row has no digest of the whole review.
+    let changes: [fn(&mut Message); 4] = [
+        |_| (),
+        |m| m.body["evidence"] = json!("Another reading"),
+        |m| m.body["receipt_checkout"]["request"] = json!(9999),
+        |m| {
+            m.body["main"] = json!(LATER);
+            m.body["receipt_checkout"]["main"] = json!(LATER);
+        },
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        for digest in [true, false] {
+            let (mut p, unit, ctx, _a) = queued_at(carries, 81).await;
+            let mut there = receipt(&asks(&p)[0], 81, NEON, "clean");
+            let id = there.env.id.clone();
+            change(&mut there);
+            unmark(&ctx).await;
+            if !digest {
+                revise(&p, "coordinator", "doc.coordinator.pool", |v| {
+                    let seen = v["row"]["proofs"]["seen"][&id].as_object_mut().unwrap();
+                    assert!(seen.remove("original").is_some());
+                })
+                .await;
+            }
+            remake(&p);
+            upgrade(&p, 79);
+            inject(&p, &mut there);
+            assert_eq!(there.place.seq, 81);
+            // An old review is older than this word, so a new one is asked for.
+            give(&ctx, &re(&p, stands(53, LATER, "missing"))).await;
+            let row = standing(&ctx).await;
+            let origin = &row["proofs"]["seen"][&id]["origin"];
+            assert_eq!(origin["created"].is_string(), n == 0, "{n} {digest}");
+            let want = if n == 0 { 1 } else { 2 };
+            assert_eq!(asks(&p).len(), want, "{n} {digest}");
+            keeps_contracts(&mut p, &unit);
+        }
+    }
 }
