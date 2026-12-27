@@ -1547,44 +1547,7 @@ fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
     Ok(())
 }
 
-/// Expand `$VAR` and `${VAR}` from `env` (others are left as written).
-pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
-    let get = |k: &str| {
-        env.iter()
-            .rev()
-            .find(|(n, _)| n == k)
-            .map(|(_, v)| v.clone())
-    };
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find('$') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        let (name, used) = if let Some(b) = after.strip_prefix('{') {
-            match b.find('}') {
-                Some(e) => (&b[..e], e + 2),
-                None => ("", 0),
-            }
-        } else {
-            let e = after
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(after.len());
-            (&after[..e], e)
-        };
-        match (name.is_empty(), get(name)) {
-            (false, Some(v)) => {
-                out.push_str(&v);
-                rest = &after[used..];
-            }
-            _ => {
-                out.push('$');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
+pub use crate::recipe::expand_vars;
 
 /// `*` and `?` within one path segment.
 pub fn wildcard(pattern: &str, name: &str) -> bool {

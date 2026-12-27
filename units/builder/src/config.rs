@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::time::Duration;
 pub mod lan;
@@ -44,6 +45,7 @@ pub struct Builder {
     #[serde(rename = "step_wait_report_cores", skip_serializing)]
     pub _legacy_step_wait_report_cores: Option<u32>,
 }
+#[cfg(unix)]
 pub fn expand(s: &str) -> std::io::Result<PathBuf> {
     match s.strip_prefix("~/") {
         Some(p) => Ok(crate::cache::service_home()?.join(p)),
