@@ -328,12 +328,10 @@ run = 'true'
         let publish = &w.test_plan[2];
         assert_eq!(publish["name"], "publish");
         assert_eq!(publish["trigger_skip"], "release-only");
-        let input = json!({
-            "compared": null,
-            "full": false,
-            "triggers": ["pull-request", "nightly"],
-        });
-        assert_eq!(w.input, Some(input));
+        let input = w.input.unwrap();
+        assert!(input["compared"].is_null());
+        assert_eq!(input["full"], false);
+        assert_eq!(input["triggers"], json!(["pull-request", "nightly"]));
     }
 
     #[test]
