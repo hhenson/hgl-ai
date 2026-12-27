@@ -207,15 +207,11 @@ fn queue_times_with_and_without_the_task_lock() {
     fn waits(slots: u32, trace: &[(u64, u64)], task_lock: bool) -> Vec<u64> {
         let mut line = Line::new(slots);
         let mut ends = HashMap::<String, u64>::new();
-        let mut previous_end = 0;
+        let mut next_start = 0;
         let mut waits = Vec::new();
         for (n, &(arrival, duration)) in trace.iter().enumerate() {
             let id = n.to_string();
-            let mut start = if task_lock {
-                arrival.max(previous_end)
-            } else {
-                arrival
-            };
+            let mut start = arrival.max(next_start);
             line.entries.push(Entry {
                 id: id.clone(),
                 at: At::Place,
@@ -230,8 +226,11 @@ fn queue_times_with_and_without_the_task_lock() {
                 start = *ends.values().min().unwrap();
             }
             waits.push(start - arrival);
-            previous_end = start + duration;
-            ends.insert(id, previous_end);
+            let end = start + duration;
+            ends.insert(id, end);
+            // FIFO permits simultaneous starts, but once a completion has
+            // freed places the next arrival cannot use them in the past.
+            next_start = if task_lock { end } else { start };
         }
         waits
     }
