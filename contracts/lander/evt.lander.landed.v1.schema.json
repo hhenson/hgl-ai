@@ -125,7 +125,7 @@
         "owner",
         "followed"
       ],
-      "description": "Added (the card): by the landing rules; by req.lander.override merge; a merge by the owner's own hand, which the lander records from evt.forge.pr; or, added (hgl-ai#3109), a merge by another lander on a followed repository (file.lander.landing `followed`), recorded the same way. A reader that counts the owner's own merges does not count a followed one. Absent is rules."
+      "description": "Added (the card): by the landing rules; by req.lander.override `merge`, or `waive-gate`, for each member of the train; a merge by the owner's own hand, which the lander records from evt.forge.pr; or, added (hgl-ai#3109), a merge by another lander on a followed repository (file.lander.landing `followed`), recorded the same way. A reader that counts the owner's own merges does not count a followed one. Absent is rules."
     },
     "override": {
       "type": "object",
@@ -194,6 +194,23 @@
             ]
           },
           "description": "Each prerequisite that did not hold."
+        },
+        "waiver": {
+          "type": "object",
+          "description": "Added (hgl-ai#6024). Only on a member of a train that landed by `waive-gate` (override.lander.v4). Publish one event for each member in order, only after the whole push is confirmed, with the merge's own event ID. `request`, `by`, `reason` (on one line), `unmet` and this field are the same on each. `reason` has each run of white space as one space and none at its ends. `unmet` has one row: item 5, `gate`, `missing`. Refuse any other row (reader check): nothing else was set aside. Its record is `waived: ` and the entries of `item.gate` in order, each `UNIT PLATFORM lacks build` or `UNIT PLATFORM lacks tests`, with `, ` between them. Where that is over 512 characters, it has as many whole entries from the first as fit with `, and N more` after them, N being the number left out. The document has them all. The reviews that did hold are in the document, since an override has no `review`. doc.lander.waiver.v1 lists the checks of this event against it. A retry finds these events and adds only those that are missing. It proves no build and no test: deploy keeps its own checks. Absent: a single override.",
+          "properties": {
+            "document": {
+              "type": "string",
+              "pattern": "^doc\\.lander\\.waiver\\.([A-Za-z0-9-]|_5f|_2e){1,100}\\.[A-Za-z0-9_-]{1,160}\\.[1-9][0-9]{0,8}$",
+              "description": "The saved decision of one push, doc.lander.waiver.<repo>.<request>.<attempt>, with `<repo>` in key-token.v1: `my_repo` is `my_5frepo`. In this event it is the push that landed."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Its digest, as doc.lander.waiver.v1 defines it."
+            }
+          },
+          "required": ["document", "sha256"]
         }
       },
       "required": [
@@ -205,7 +222,7 @@
     },
     "review": {
       "type": "object",
-      "description": "Added (#2607). Only a rules landing that used review records Outcome::Holds for env.about.head on body.merge.previous_main. Recovery emits the same decision saved before the push.",
+      "description": "Added (#2607). Only a rules landing that used review records Outcome::Holds for env.about.head on body.merge.previous_main. Recovery emits the same decision saved before the push. For a member landed by `waive-gate` the reviews are in the document that `override.waiver` names.",
       "properties": {
         "revision": {
           "type": "integer",

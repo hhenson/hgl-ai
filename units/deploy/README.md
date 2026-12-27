@@ -698,10 +698,9 @@ selection of `service/daemon_pair.rs`. Not carried: accounts, homes, logs, login
 ready file, the drain by SIGHUP (launchd's own stop is SIGTERM, which v3 takes) and
 the enabled state of a label, which a restart between two changes could leave on for both.
 
-Not yet seen on a real Mac, so for the operator to check before the first automatic roll:
-sudo's hand-over of the socket and of the locked file, the output of `launchctl print`, `bootout`
-and `kill` of a service that drains for long, `lsof` for a replaced program, a restart of the
-host in a switch, and the guard under launchd.
+Before the first automatic roll, check with root on the Mac that sudo hands over the
+socket and the locked file, the guard works under launchd, and a restart of the host
+during a switch leaves the right slot running.
 
 ### The reboot helper of a Mac
 
@@ -739,7 +738,12 @@ and without a restart of the host. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
 users, with real user managers that see only the test's own units, and with
-scripted managers. This helper test is independent of release selection.
+scripted managers. On macOS the integration target `integration_launchd` needs a
+non-root login with a working `user/UID` launchd domain. It fails explicitly if the
+domain is unavailable. It uses private plists and fresh labels for a roll, a failed
+start, a drain held open by the old worker, and an abandon that kills the rejected
+worker. It checks the replaced executable with `lsof` and unloads both labels on
+exit. Only the fixture names a user domain. The installed helper uses `system`.
 
 `tests.toml` leaves out `tests/helper.rs` and `tests/deploy_deadline.rs`. They
 need rootless Podman, which cannot start in the profile that the tester gives

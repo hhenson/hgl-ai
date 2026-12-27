@@ -415,6 +415,8 @@ pub struct Worker {
     /// A build has met a fault of main to tell.
     faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
+    /// Held by the thread that removes a checkout. See [`Worker::removal`].
+    removing: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
     /// The builds that this process runs, for the others of this host.
     live: Arc<crate::live::Live>,
@@ -467,6 +469,7 @@ impl Worker {
             retry_landing: Default::default(),
             faults: Default::default(),
             cleanup: Default::default(),
+            removing: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
             signs: Default::default(),
@@ -876,9 +879,17 @@ impl Worker {
         Ok(QueuedAgain.into())
     }
     async fn run_queued(&self, h: Bus, id: &str, cancel: &Cancel, asked: u64) -> Result<()> {
-        let Some(mut d) = self.take_queued(h.as_ref(), id, cancel).await? else {
+        let Some((mut d, end_asked)) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
+        if end_asked {
+            // Its end was asked for while another builder had it, which gave it back. The
+            // record first: whoever finds the wish ends the build.
+            self.conclude(h.as_ref(), d, Some("ended")).await?;
+            return self
+                .insist(h.as_ref(), id, || self.forget_end(h.as_ref(), id))
+                .await;
+        }
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             return self.conclude(h.as_ref(), d, Some(&reason)).await;
         }
@@ -1298,6 +1309,7 @@ impl Worker {
                 self.pass_over(h.as_ref(), id, error).await?;
             }
         }
+        self.forget_ends(h.as_ref()).await?;
         self.submit_later(&h, later).await?;
         self.free_kept(h.as_ref(), None).await;
         if h.host().is_some() {
@@ -1352,14 +1364,7 @@ impl Worker {
             }
         }
         let d = self.claim_record(h.as_ref(), d).await?;
-        if d.value["status"] == "queued" && self.end_asked(h.as_ref(), &id).await? {
-            // Its end was asked for while another builder had it, and that one gave it back.
-            // Where an `end` still waits here, that writes it.
-            if self.end_lost(h.as_ref(), &id).await?.is_some() {
-                self.artifact_ended(h.as_ref(), &id).await?;
-            }
-            self.forget_end(h.as_ref(), &id).await?;
-        } else if d.value["status"] == "queued" {
+        if d.value["status"] == "queued" {
             if d.value["unit"] == "release" {
                 later.releases.push(id);
             } else {
@@ -2206,11 +2211,18 @@ impl Worker {
             r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
         };
         for r in rows.iter().filter(own).filter(|v| pending(v)) {
-            self.stop(h, field(r, "id")?).await?;
+            let id = field(r, "id")?;
+            // The caller tries again.
+            ensure!(
+                !self.not_followed_yet(id),
+                "another process of this host still runs the build {id}"
+            );
+            self.stop(h, id).await?;
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         let lane = self.lane.clone();
-        tokio::task::spawn_blocking(move || lane.remove_ended_place(&place)).await??;
+        self.removal(move || lane.remove_ended_place(&place))
+            .await?;
         self.drop_task_outputs(h, repo, issue).await
     }
     async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {

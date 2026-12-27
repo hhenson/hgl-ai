@@ -114,6 +114,9 @@ the old one lets `builder.lock` go once it answers no request any more, no queue
 still start in it, and its work on landings, artifacts and left checkouts has stopped. From
 then on it works only for the builds whose files it holds, and a new owner document cancels
 none of them. Until then it does, as such an owner has another `root` or another machine.
+One that takes the record of such a build still ends it.
+If a second signal comes while a landing is still under way, the old one keeps the lock until
+it exits.
 `resources.concurrency` counts the builds of both, so a host with one place starts its next
 build only when the old one's has ended. A build of the old one that waited for another's
 result and gets none goes back to the queue for the new one.
@@ -121,7 +124,9 @@ result and gets none goes back to the queue for the new one.
 The new builder answers for the old one's builds. It reads their logs and artifacts from the
 `root`. For an `end` it writes `doc.builder.end.<build>` and waits: the old builder watches
 that document, ends the build and writes its result. If the build went back to the queue
-meanwhile, the new one ends it. Whoever ends the build deletes the document.
+meanwhile, the new one ends it. Whoever ends the build deletes the document after that. A
+queued build with such a document ends in place of its start, and a start deletes those of
+builds that have ended.
 
 - **With `remote` set the builder must not roll by itself.** The remote obeys only the newest
   start, so the old builder keeps `builder.lock` until its last build has ended. From the
@@ -1063,5 +1068,5 @@ that `tests.toml` does not name. The same target builds the kit and the
 contracts of this tree by their plans and runs each suite from its pack, with
 the checkout gone.
 `serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll and
-three for a second one, and stops it by real signals (#4090, #4955). It runs on Linux only: its cap double says that
-it used a scope, which macOS does not have.
+three for a second one, and stops it by real signals (#4090, #4955). It runs on Linux and
+macOS under a cap double, so it shows nothing of a Seatbelt profile.

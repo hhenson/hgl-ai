@@ -1,7 +1,7 @@
 //! The built `hgl-ai-builder` on a real hub, stopped by real signals (hgl-ai#4090). Git
 //! is real. The tree and cap programs are fixtures.
 //! Every wait is on an event. The step's own time limit ends one that hangs.
-#![cfg(all(feature = "integration", target_os = "linux"))]
+#![cfg(all(feature = "integration", any(target_os = "linux", target_os = "macos")))]
 use futures::StreamExt;
 use hgl_ai_kit::{
     Answer, Deliveries, Draft, Hub, Reply, State, UtcClock,
@@ -33,8 +33,8 @@ const BUILDS: [&str; 3] = [
 const STEP: &str = "hold";
 /// It has ended, and so has a log, once [`STEP`] runs.
 const FIRST_STEP: &str = "say";
-/// The task that has a checkout of its own.
-const TASK: u64 = 12;
+/// The tasks, each with a checkout of its own.
+const TASKS: [u64; 2] = [12, 13];
 
 /// What a builder says once it waits for the lock, once it has it, and once it has let it go.
 const STANDBY: &str = "standby: another builder has builder.lock";
@@ -119,8 +119,8 @@ struct Site {
     /// Both ends of each, held open: the step reads a line of the one before it ends, and
     /// has written one to the other.
     gate: fs::File,
-    /// The same for the checkout of [`TASK`].
-    task_gate: fs::File,
+    /// The same for the checkout of each of [`TASKS`].
+    task_gates: [fs::File; 2],
     reached: (BufReader<pipe::Receiver>, fs::File),
     operator: NatsHub,
     results: Deliveries,
@@ -146,10 +146,11 @@ impl Site {
             let both = fs::File::options().read(true).write(true).open(&place);
             (place, both.unwrap())
         };
-        let own = root.join(format!("task-{TASK}"));
-        fs::create_dir(&own).unwrap();
         let (_, gate) = fifo("gate");
-        let (_, task_gate) = fifo(&format!("task-{TASK}/gate"));
+        let task_gates = TASKS.map(|task| {
+            fs::create_dir(root.join(format!("task-{task}"))).unwrap();
+            fifo(&format!("task-{task}/gate")).1
+        });
         let (place, reached) = fifo("reached");
         let reader = pipe::OpenOptions::new().open_receiver(place).unwrap();
 
@@ -157,7 +158,7 @@ impl Site {
         let script = format!(
             "root='{}'\n\
              dir=$root\n\
-             case $PWD in \"$root/task-{TASK}\"/*) dir=$root/task-{TASK} ;; esac\n\
+             case $PWD in \"$root\"/task-*/*) dir=${{PWD#\"$root/\"}}; dir=$root/${{dir%%/*}} ;; esac\n\
              cd \"$dir\" || exit 1\n\
              if [ -e pid ] && kill -0 \"$(cat pid)\" 2>/dev/null; then exit 1; fi\n\
              echo $$ >pid\necho up >\"$root/reached\"\nread -r _ <gate\n",
@@ -181,21 +182,23 @@ impl Site {
         git(&src, &["remote", "add", "origin", "."]);
         git(&src, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         let head = git(&src, &["rev-parse", "HEAD"]);
-        let task_src = own.join("src");
-        git(
-            &root,
-            &["clone", src.to_str().unwrap(), task_src.to_str().unwrap()],
-        );
-        git(&task_src, &["remote", "set-url", "origin", "."]);
 
-        // The checkout of main, and that of the task.
+        // The checkout of main, and those of the tasks.
         let support = Path::new("tests/support").canonicalize().unwrap();
         std::os::unix::fs::symlink(support.join("tree"), root.join("tree")).unwrap();
         fs::write(root.join("list.json"), "[]").unwrap();
-        for (of, key, dir) in [
-            (String::new(), "host-a=demo".to_owned(), &root),
-            (format!("-{TASK}"), format!("host-a=demo={TASK}"), &own),
-        ] {
+        let mut places = vec![(String::new(), "host-a=demo".to_owned(), root.clone())];
+        for task in TASKS {
+            let own = root.join(format!("task-{task}"));
+            let task_src = own.join("src");
+            git(
+                &root,
+                &["clone", src.to_str().unwrap(), task_src.to_str().unwrap()],
+            );
+            git(&task_src, &["remote", "set-url", "origin", "."]);
+            places.push((format!("-{task}"), format!("host-a=demo={task}"), own));
+        }
+        for (of, key, dir) in places {
             let made = json!({"key":key,"dir":dir});
             fs::write(root.join(format!("response{of}.json")), made.to_string()).unwrap();
             let freed = json!({"key":key,"freed":true});
@@ -237,7 +240,7 @@ impl Site {
             root,
             head,
             gate,
-            task_gate,
+            task_gates,
             reached: (BufReader::new(reader), reached),
             operator,
             results,
@@ -295,12 +298,12 @@ impl Site {
         assert_eq!(reply.state, State::Accepted, "{reply:?}");
     }
 
-    /// A build of [`TASK`] from scratch, which can run beside one of main. It comes as a
+    /// A build of `task` from scratch, which can run beside one of main. It comes as a
     /// former builder leaves it: in the queue, with a wake.
-    async fn queue_task(&self, id: &str) {
-        let body = json!({"id":id,"repo":"demo","issue":TASK,"unit":"demo","head":self.head,
+    async fn queue_task(&self, id: &str, task: u64) {
+        let body = json!({"id":id,"repo":"demo","issue":task,"unit":"demo","head":self.head,
             "purpose":"ready","cold":true,"measurement":false});
-        let row = json!({"v":1,"id":id,"repo":"demo","issue":TASK,"unit":"demo",
+        let row = json!({"v":1,"id":id,"repo":"demo","issue":task,"unit":"demo",
             "head":self.head,"purpose":"ready","host":"host-a","builder_job":true,
             "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"executor":"local",
             "started_at":"20261219T090500Z","log_dir":"","steps":[],"status":"queued",
@@ -317,8 +320,29 @@ impl Site {
         woke.unwrap();
     }
 
-    fn task_dir(&self) -> PathBuf {
-        self.root.join(format!("task-{TASK}"))
+    fn task_dir(&self, task: u64) -> PathBuf {
+        self.root.join(format!("task-{task}"))
+    }
+
+    /// Which roots the builds write in. A lane that never replaced them has the first ones.
+    fn generation(&self) -> String {
+        match fs::read_to_string(self.root.join("service/generation")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "1".into(),
+            text => text.unwrap().trim().to_owned(),
+        }
+    }
+
+    /// Once the record of the build `id` says that it waits for `what`.
+    async fn waits_for(&self, id: &str, what: &str) {
+        let name = format!("doc.builder.build.{id}");
+        let mut rows = self.operator.doc_watch(&name).await.unwrap();
+        loop {
+            let row = rows.next().await.unwrap().unwrap().value;
+            assert_eq!(row["status"], "queued", "{row}");
+            if row["reason"].as_str().is_some_and(|r| r.contains(what)) {
+                return;
+            }
+        }
     }
 
     /// The new builder stands by, the old one gets the stop signal and lets it take work.
@@ -363,9 +387,10 @@ impl Site {
         self.gate.write_all(b"go\n").unwrap();
     }
 
-    /// Let the step of [`TASK`] go on to its end.
-    fn go_task(&mut self) {
-        self.task_gate.write_all(b"go\n").unwrap();
+    /// Let the step of `task` go on to its end.
+    fn go_task(&mut self, task: u64) {
+        let at = TASKS.iter().position(|t| *t == task).unwrap();
+        self.task_gates[at].write_all(b"go\n").unwrap();
     }
 
     /// The health of the process that came up as `id`, while no other takes requests.
@@ -473,10 +498,10 @@ async fn a_new_builder_builds_while_the_old_one_finishes_and_ends_its_build_when
     site.build(BUILDS[0]).await;
     site.running(BUILDS[0]).await;
     let (new, _) = site.roll(&mut old).await;
-    site.queue_task(BUILDS[1]).await;
+    site.queue_task(BUILDS[1], TASKS[0]).await;
     site.running(BUILDS[1]).await;
     assert!(step_runs(&site.root));
-    site.go_task();
+    site.go_task(TASKS[0]);
     site.passed(BUILDS[1]).await;
     let row = site.row(BUILDS[0]).await;
     assert_eq!(row["status"], "running", "{row}");
@@ -501,14 +526,14 @@ async fn a_start_after_a_kill_leaves_the_build_of_the_old_builder_alone() {
     site.build(BUILDS[0]).await;
     site.running(BUILDS[0]).await;
     let (mut new, _) = site.roll(&mut old).await;
-    site.queue_task(BUILDS[1]).await;
+    site.queue_task(BUILDS[1], TASKS[0]).await;
     site.running(BUILDS[1]).await;
     new.0.kill().unwrap();
     new.0.wait().unwrap();
 
     let (last, _) = site.start().await;
     assert_eq!(site.not_run(BUILDS[1]).await, "builder restarted");
-    assert!(!step_runs(&site.task_dir()));
+    assert!(!step_runs(&site.task_dir(TASKS[0])));
     assert!(step_runs(&site.root));
     site.go();
     site.passed(BUILDS[0]).await;
@@ -525,10 +550,9 @@ async fn a_kill_of_the_old_builder_frees_its_place_and_leaves_the_new_ones_build
     site.build(BUILDS[0]).await;
     site.running(BUILDS[0]).await;
     let (new, _) = site.roll(&mut old).await;
-    site.queue_task(BUILDS[1]).await;
+    site.queue_task(BUILDS[1], TASKS[0]).await;
     site.running(BUILDS[1]).await;
-    let generation = site.root.join("service/generation");
-    let roots = fs::read(&generation).unwrap();
+    let roots = site.generation();
     old.0.kill().unwrap();
     old.0.wait().unwrap();
 
@@ -537,9 +561,9 @@ async fn a_kill_of_the_old_builder_frees_its_place_and_leaves_the_new_ones_build
     // It needs the checkout and the place of the killed one's build.
     site.build(BUILDS[2]).await;
     site.running(BUILDS[2]).await;
-    assert!(step_runs(&site.task_dir()));
-    assert_eq!(fs::read(&generation).unwrap(), roots);
-    site.go_task();
+    assert!(step_runs(&site.task_dir(TASKS[0])));
+    assert_eq!(site.generation(), roots);
+    site.go_task(TASKS[0]);
     site.passed(BUILDS[1]).await;
     site.go();
     site.passed(BUILDS[2]).await;
@@ -555,22 +579,22 @@ async fn the_builds_of_two_old_builders_count_against_the_places_of_the_third() 
     site.build(BUILDS[0]).await;
     site.running(BUILDS[0]).await;
     let (mut second, _) = site.roll(&mut first).await;
-    site.queue_task(BUILDS[1]).await;
+    site.queue_task(BUILDS[1], TASKS[0]).await;
     site.running(BUILDS[1]).await;
     let (third, _) = site.roll(&mut second).await;
-    site.log_of(BUILDS[0]).await;
-    site.build(BUILDS[2]).await;
-    let row = site.row(BUILDS[2]).await;
-    assert_eq!(row["status"], "queued", "{row}");
+    // Its checkout is free: only the places of the other two hold it back.
+    site.queue_task(BUILDS[2], TASKS[1]).await;
+    site.waits_for(BUILDS[2], "waits for one of the 2 places")
+        .await;
     site.go();
     site.passed(BUILDS[0]).await;
     site.ended(first).await;
     site.running(BUILDS[2]).await;
-    assert!(step_runs(&site.task_dir()));
-    site.go_task();
+    assert!(step_runs(&site.task_dir(TASKS[0])));
+    site.go_task(TASKS[0]);
     site.passed(BUILDS[1]).await;
     site.ended(second).await;
-    site.go();
+    site.go_task(TASKS[1]);
     site.passed(BUILDS[2]).await;
     sigterm(&third);
     site.ended(third).await;

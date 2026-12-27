@@ -31,6 +31,7 @@ pub(crate) struct Script {
     pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub pack: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub free: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub freed: tokio::sync::Notify,
     pub run: Mutex<Option<Arc<Run>>>,
     pub kept: AtomicBool,
@@ -81,6 +82,12 @@ impl Script {
         }
         if cmd == "free" {
             let wait = self.free.lock().unwrap().take();
+            if let Some(wait) = wait {
+                wait();
+            }
+        }
+        if cmd == "remove" {
+            let wait = self.remove.lock().unwrap().take();
             if let Some(wait) = wait {
                 wait();
             }

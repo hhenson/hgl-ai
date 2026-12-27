@@ -6,9 +6,11 @@
 use super::*;
 use std::sync::atomic::Ordering::SeqCst;
 
+const ENDS: &str = "doc.builder.end.";
+
 /// The wish of the next builder that the build `id` ends. Whoever ends the build deletes it.
 pub(super) fn end_doc(id: &str) -> String {
-    format!("doc.builder.end.{id}")
+    format!("{ENDS}{id}")
 }
 
 /// Held while a build can still take its file and give it back.
@@ -55,8 +57,9 @@ impl Worker {
     /// Get ready for another builder to take `builder.lock`: afterwards this one works only
     /// for the builds whose files it holds, and a new owner document cancels none of them.
     /// Call it once no request is taken any more. `ownership` is the task of
-    /// [`Worker::start`], and is ended. `false`: another owner has the lane already, which
-    /// has no part in `builder.lock`. The builds are cancelled then, and the lock stays.
+    /// [`Worker::start`]. `false`: the lock stays until the exit. Either another owner has
+    /// the lane already, which has no part in `builder.lock`, and the builds are cancelled
+    /// then. Or a second stop came while a landing was still under way.
     pub(crate) async fn hand_over(
         &self,
         h: &dyn Hub,
@@ -66,9 +69,11 @@ impl Worker {
         self.claimed().await;
         // No landing is between two of its steps while this is held.
         let _landings = tokio::select! {
-            held = self.cleanup.lock() => Some(held),
-            // A second stop does not wait for a hub that is away.
-            () = self.ended_running() => None,
+            biased;
+            held = self.cleanup.lock() => held,
+            // A second stop does not wait for a hub that is away. That landing can still
+            // remove a checkout.
+            () = self.ended_running() => return false,
         };
         if !ownership.is_finished() {
             ownership.abort();
@@ -121,25 +126,44 @@ impl Worker {
         }
     }
 
-    /// Cancel the build `id` once its end is asked for.
+    /// Cancel the build `id` once its end is asked for or it is another owner's.
     async fn follow_end(&self, h: &dyn Hub, id: &str) {
-        let asked = || async {
-            let mut asks = h.doc_watch(&end_doc(id)).await?;
-            loop {
-                let ask = asks.next().await.context("the watch ended")??;
-                // A document that is gone reads as null.
-                if !ask.value.is_null() {
-                    return anyhow::Ok(());
+        let why = loop {
+            match self.end_due(h, id).await {
+                Ok(why) => break why,
+                Err(error) => {
+                    tracing::warn!(%id, %error, "cannot see whether the build is to end");
+                    self.result_pause(h).await;
                 }
             }
         };
-        while let Err(error) = asked().await {
-            tracing::warn!(%id, %error, "cannot see whether the build is to end");
-            self.result_pause(h).await;
-        }
         if let Some(cancel) = self.active.lock().unwrap().get(id) {
-            tracing::info!(%id, "the next builder asks for the end of this build");
+            tracing::info!(%id, why, "this build is to end");
             cancel.cancel();
+        }
+    }
+
+    /// Wait until the build `id` is to end: why.
+    async fn end_due(&self, h: &dyn Hub, id: &str) -> Result<&'static str> {
+        let mut asks = h.doc_watch(&end_doc(id)).await?;
+        // Nobody watches the owner document any more, and a builder with another root or on
+        // another machine still takes the record.
+        let mut records = h.doc_watch(&key(id)).await?;
+        loop {
+            tokio::select! {
+                ask = asks.next() => {
+                    // A document that is gone reads as null.
+                    if !ask.context("the watch ended")??.value.is_null() {
+                        return Ok("the next builder asks for it");
+                    }
+                }
+                record = records.next() => {
+                    let record = record.context("the watch ended")??;
+                    if self.check_owner(&record.value).is_err() {
+                        return Ok("successor took over");
+                    }
+                }
+            }
         }
     }
 
@@ -162,6 +186,23 @@ impl Worker {
                 Ok(()) => break,
                 Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// For a start: forget each wish for a build of this host that has ended. Whoever ended it
+    /// was killed before it did. A queued build ends as its job begins.
+    pub(super) async fn forget_ends(&self, h: &dyn Hub) -> Result<()> {
+        for name in h.doc_keys(ENDS).await? {
+            let id = name.strip_prefix(ENDS).unwrap_or(&name);
+            if self.held_beside(id) {
+                continue;
+            }
+            let build = h.doc_get(&key(id)).await?;
+            let over = |d: Doc| d.value["host"] == self.lane.cfg.host && !pending(&d.value);
+            if build.is_none_or(over) {
+                self.forget_end(h, id).await?;
             }
         }
         Ok(())

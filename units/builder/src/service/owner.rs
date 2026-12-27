@@ -254,14 +254,15 @@ impl Worker {
         Ok(d)
     }
 
-    /// Take the queued record of build `id`. `None`: it is not this worker's to start. An
-    /// error of the hub says nothing of an accepted build, which waits for the next try.
+    /// Take the queued record of build `id`, and whether its end is asked for. `None`: it is
+    /// not this worker's to start. An error of the hub says nothing of an accepted build,
+    /// which waits for the next try.
     pub(super) async fn take_queued(
         &self,
         h: &dyn Hub,
         id: &str,
         cancel: &Cancel,
-    ) -> Result<Option<Doc>> {
+    ) -> Result<Option<(Doc, bool)>> {
         loop {
             let error = match self.claim_queued(h, id).await {
                 Err(error) if error.is::<HubError>() => error,
@@ -277,7 +278,7 @@ impl Worker {
         }
     }
 
-    async fn claim_queued(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+    async fn claim_queued(&self, h: &dyn Hub, id: &str) -> Result<Option<(Doc, bool)>> {
         if !self.leads(h).await? {
             return Ok(None);
         }
@@ -290,7 +291,11 @@ impl Worker {
         // Only the job itself takes its record. Another write to it here would make the
         // job's next one fail.
         let d = self.claim_record(h, d).await?;
-        Ok(queued(&d).then_some(d))
+        if !queued(&d) {
+            return Ok(None);
+        }
+        let end_asked = self.end_asked(h, id).await?;
+        Ok(Some((d, end_asked)))
     }
 
     /// Start the queued builds that an earlier owner still accepted after this one had

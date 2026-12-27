@@ -326,7 +326,54 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         let root = host.commands();
         let unit = root.join("units").join(name);
         let exe = unit.join(format!("bin/hgl-ai-{name}"));
-        if name == "tree" && crate::places::shared(host) {
+        if host.role == Role::Seat && crate::requests::WORKERS.contains(&name) {
+            let program = unit.join("bin").join(name);
+            self.program(program.clone(), p)?;
+            let groups = if name == "builder" {
+                "build|builder"
+            } else {
+                "test"
+            };
+            self.add(
+                exe.clone(),
+                Input::Script(format!(
+                    r#"#!/bin/sh
+set -eu
+# Find the operation as the kit parser does, then pass through the original arguments.
+group_seen=
+file_value=
+operation=--help
+for word do
+    if [ -n "$file_value" ]; then
+        file_value=
+        continue
+    fi
+    case $word in
+        --json|--host-file=*|--request=*) continue ;;
+        --host-file|--request) file_value=$word; continue ;;
+    esac
+    if [ -z "$group_seen" ]; then
+        case $word in
+            {groups}) group_seen=yes; continue ;;
+        esac
+    fi
+    operation=$word
+    break
+done
+if [ -n "$file_value" ]; then
+    echo "$file_value needs a file" >&2
+    exit 2
+fi
+case $operation in
+    status|log) exec {} "$@" ;;
+    help|-h|--help) echo 'Available on this seat: status ID, log ID [--step STEP]' ;;
+    *) echo 'Only status and log are available on this seat' >&2; exit 2 ;;
+esac
+"#,
+                    arg(&program)?
+                )),
+            )?;
+        } else if name == "tree" && crate::places::shared(host) {
             let program = unit.join("bin/tree");
             self.program(program.clone(), p)?;
             self.add(

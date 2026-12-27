@@ -14,6 +14,8 @@ pub(super) struct Known {
     builds: Mutex<BTreeSet<String>>,
     /// One at a time ends what a process left.
     pub(super) leaving: Arc<tokio::sync::Mutex<()>>,
+    /// This builder has begun to follow them: from then on it sees when one lets a build go.
+    followed: std::sync::atomic::AtomicBool,
     /// Nobody here follows them any more.
     left: std::sync::atomic::AtomicBool,
     /// How often this builder has begun to wait for the end of a process.
@@ -76,6 +78,12 @@ impl Worker {
         !self.beside.left.load(SeqCst)
     }
 
+    /// Whether a wait for the build `id` would hold up the start, which follows the others
+    /// only once it is done.
+    pub(super) fn not_followed_yet(&self, id: &str) -> bool {
+        self.held_beside(id) && !self.beside.followed.load(SeqCst)
+    }
+
     /// The commands of the processes that were gone at the look `beside` are ended.
     pub(super) fn forget_gone(&self, beside: &Beside) {
         for process in &beside.gone {
@@ -83,9 +91,11 @@ impl Worker {
         }
     }
 
-    /// Wait until no thread ends what another builder left. Only once nobody follows them.
+    /// Wait until no thread ends what another builder left or removes a checkout. Only once
+    /// nobody follows the others or looks at the landings any more.
     pub(crate) async fn recovery_ended(&self) {
         drop(self.beside.leaving.lock().await);
+        drop(self.removing.lock().await);
     }
 
     /// Look who else is here, and count their builds against the places and the checkouts.
@@ -127,6 +137,7 @@ impl Worker {
 
     /// Take up what the others leave. Returns only with an error.
     pub(super) async fn follow_beside(&self, h: &Bus, beside: Beside) -> Result<()> {
+        self.beside.followed.store(true, SeqCst);
         let mut all = FuturesUnordered::<BoxFuture<'_, Result<()>>>::new();
         let Beside {
             end,

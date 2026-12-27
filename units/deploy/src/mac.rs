@@ -7,9 +7,13 @@
 //! journal with both complete sets before the program changes. Until that transaction is
 //! complete, only `rollback` can repair it.
 mod files;
+#[cfg(any(test, all(feature = "integration", target_os = "macos")))]
+mod fixture;
 pub mod guard;
 mod launchd;
 pub mod reboot;
+#[cfg(all(feature = "integration", target_os = "macos"))]
+pub mod rehearsal;
 pub mod supervise;
 #[cfg(test)]
 mod tests;
@@ -79,6 +83,10 @@ impl Call {
 
 /// What the helper needs of the system besides files.
 trait System {
+    /// Only the unprivileged integration fixture has a login domain.
+    fn domain(&self) -> &str {
+        "system"
+    }
     /// Run a tool of the system by its absolute path, for at most `most`.
     fn run(&self, program: &str, args: &[&str], most: Duration) -> Result<Output>;
     /// Have a tool of the system begin what goes on after its own end. What it prints is not
