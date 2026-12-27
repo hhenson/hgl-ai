@@ -11,6 +11,15 @@ run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- units --rul
 needs = ["tool:cargo", "tool:git"]
 time = "30m"
 
+# AGENTS.md is this project's context layer (units/checks/README.md, "Context layers"). The
+# step has no `paths`: a path that a line names as its record can go with any change.
+[[step]]
+name = "layers"
+platforms = ["linux", "macos"]
+run = "cargo run --locked --manifest-path units/checks/Cargo.toml -- layers --root . AGENTS.md"
+needs = ["tool:cargo"]
+time = "30m"
+
 # v2's guard, with its list ci/deployment-literals.tsv, while it exists: that of
 # units/checks reads contracts/, kit/ and units/ alone.
 [[step]]
