@@ -86,7 +86,8 @@ impl Worker {
             };
             lock = self.intake.lock().await;
             if let Some(row) = row {
-                if lock.creating.get(&name).is_some_and(|ids| ids.contains(&id))
+                if let Some(ids) = lock.creating.get(&name)
+                    && ids.contains(&id)
                     && self.owns(&row.value)
                     && task(&row.value).as_ref() == Some(t)
                 {
