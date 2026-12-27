@@ -768,10 +768,18 @@ mod imp {
 
 /// Whether `pid` is a live process, not a zombie: what the tests check after a reap.
 pub fn alive(pid: i32) -> bool {
+    alive_with(pid, imp::ended)
+}
+
+fn alive_with(pid: i32, ended: fn(i32) -> bool) -> bool {
+    // Zero and negative arguments to kill select groups of processes.
+    if pid <= 0 {
+        return false;
+    }
     // SAFETY: signal 0 checks existence only.
     let answers = unsafe { libc::kill(pid, 0) } == 0;
     // A zombie answers too, until its parent collects it.
-    answers && !imp::ended(pid)
+    answers && !ended(pid)
 }
 
 enum Line {
@@ -875,9 +883,7 @@ pub mod testing {
     /// profile): signal 0, and for a child of this process `waitid`.
     #[cfg(target_os = "macos")]
     pub fn alive_when_lookup_is_denied(pid: i32) -> bool {
-        // SAFETY: signal 0 checks existence only.
-        let answers = unsafe { libc::kill(pid, 0) } == 0;
-        answers && !super::imp::ended_unseen(pid)
+        super::alive_with(pid, super::imp::ended_unseen)
     }
 
     /// A value of `HGL_AI_TURN` unique per process and per call: `reap` kills every
@@ -919,6 +925,15 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_group_is_never_a_live_pid() {
+        for pid in [0, -1, -42, i32::MIN] {
+            assert!(!alive(pid));
+            #[cfg(target_os = "macos")]
+            assert!(!testing::alive_when_lookup_is_denied(pid));
+        }
+    }
 
     const LOGIN: LoginEnv<'static> = LoginEnv {
         exclude: &["LOGIN_DIR", "LOGIN_TOKEN"],
