@@ -155,23 +155,6 @@ impl Asked {
 }
 
 impl Land {
-    pub(super) fn train_entry(
-        &self,
-        now: &Visit,
-        created: Time,
-        after: u64,
-        proved: bool,
-    ) -> Option<&str> {
-        if !self.covers(now) || !self.open() || self.visit > after || self.trigger > after {
-            return None;
-        }
-        let entry = self.entry.as_ref().unwrap_or(&self.request);
-        let seen = self
-            .entry_seen
-            .is_some_and(|(evt, at)| evt == created && at <= after);
-        (proved || entry == &self.request || seen).then_some(entry)
-    }
-
     fn open(&self) -> bool {
         matches!(self.state, Standing::Asking | Standing::Queued)
     }
@@ -655,6 +638,37 @@ impl routing::Routing {
     /// Whether a newer entry than the one this answer ended is in force.
     pub(super) fn replaced(&self, now: &Visit, r: &Refusal) -> bool {
         self.step(Some(now)).is_some_and(|l| l.replaced(r))
+    }
+
+    /// The saved push can prove an operator entry before we see it or
+    /// after it has left the queue. An open step can contradict that proof.
+    pub(super) fn train_entry<'a>(
+        &'a self,
+        now: &Visit,
+        created: Time,
+        after: u64,
+        proved: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let Some(land) = self.step(Some(now)).filter(|l| l.open()) else {
+            return proved;
+        };
+        if land.visit > after || land.trigger > after {
+            return None;
+        }
+        if let Some(id) = proved {
+            return land
+                .entry
+                .as_deref()
+                .is_none_or(|entry| entry == id)
+                .then_some(id);
+        }
+        // Without request proof, an adopted entry must have been seen
+        // on this stream before the push.
+        let entry = land.entry.as_ref().unwrap_or(&land.request);
+        let seen = land
+            .entry_seen
+            .is_some_and(|(evt, at)| evt == created && at <= after);
+        (entry == &land.request || seen).then_some(entry)
     }
 
     /// The land step of this visit.

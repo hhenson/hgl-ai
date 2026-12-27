@@ -605,9 +605,21 @@ impl Pull {
         self.through(u64::MAX)
     }
 
-    /// Reconstruct the visit at a saved EVT bound, before any later
-    /// supplements or moves already folded into this row.
-    pub fn through(&self, through: u64) -> Current<'_> {
+    /// A close at the bound counts even without a later timeline stamp.
+    /// Keep the closed head in current() for a late landing.
+    pub fn open_at(&self, at: u64) -> Option<Current<'_>> {
+        if self
+            .states
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, open)| !open)
+        {
+            return None;
+        }
+        Some(self.through(at))
+    }
+
+    fn through(&self, through: u64) -> Current<'_> {
         let mut c = Current::default();
         let mut retired = BTreeSet::new();
         // A pending visit can have a binding or read even after the read

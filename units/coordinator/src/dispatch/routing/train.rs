@@ -38,7 +38,7 @@ impl Member {
         self.issue.unwrap_or(self.pr)
     }
 
-    fn entry<'a>(&self, row: &'a Row, suffix: &Remaining) -> Option<&'a str> {
+    fn entry<'a>(&'a self, row: &'a Row, suffix: &Remaining) -> Option<&'a str> {
         let after = suffix.after;
         let now = row.review.visit()?;
         if row.work.ended
@@ -47,14 +47,13 @@ impl Member {
             || now.head != self.head
             || !now.holds(after)
             || now.after > after
+            || now.ready_after > after
             || row.closing.started > after
         {
             return None;
         }
         row.routing
-            .land
-            .as_ref()?
-            .train_entry(&now, suffix.created, after, self.request.is_some())
+            .train_entry(&now, suffix.created, after, self.request.as_deref())
     }
 }
 
@@ -104,12 +103,13 @@ impl Pending {
             }
     }
 
-    fn waiting(&self, row: &Row) -> Option<&Member> {
+    fn waiting(&self, row: &Row, listed: Option<&str>) -> Option<&Member> {
         self.remaining.members.iter().find(|n| {
             let Some(Some(entry)) = self.outstanding.get(&n.pr) else {
                 return false;
             };
-            n.entry(row, &self.remaining) == Some(entry.as_str())
+            listed.is_none_or(|id| id == entry)
+                && n.entry(row, &self.remaining) == Some(entry.as_str())
         })
     }
 }
@@ -223,11 +223,7 @@ pub(super) async fn advance(
             return Ok(Advance::Refuse);
         }
         let row = Row::newest(hub, &task).await?;
-        // The queue can first show the proved entry in follow() on
-        // this very delivery. Compare it there, after adoption.
-        let entry = member
-            .entry(&row, &remaining)
-            .map(|id| member.request.as_deref().unwrap_or(id).to_owned());
+        let entry = member.entry(&row, &remaining).map(str::to_owned);
         outstanding.insert(member.pr, entry);
     }
     trains.insert(
@@ -251,15 +247,23 @@ fn read(saved: &Value) -> Result<Trains> {
 
 /// Visit evidence must still be on the same stream. Check the places
 /// between the mark and now, including pushes awaiting delivery here.
-pub(super) async fn defers(hub: &dyn Hub, saved: &Value, row: &Row) -> Result<bool> {
+pub(super) async fn defers(
+    hub: &dyn Hub,
+    saved: &Value,
+    row: &Row,
+    listed: Option<&str>,
+) -> Result<bool> {
     let trains = read(saved)?;
     let Some((member, suffix)) = trains
         .values()
-        .find_map(|t| t.waiting(row).map(|n| (n, &t.remaining)))
+        .find_map(|t| t.waiting(row, listed).map(|n| (n, &t.remaining)))
     else {
         return Ok(false);
     };
-    let push = row.review.push_at(&member.head, suffix.after);
+    let Some(then) = row.review.open_at(&member.head, suffix.after) else {
+        return Ok(false);
+    };
+    let push = then.push;
     let state = hub.stream_state(PR).await?;
     if state.created != suffix.created
         || state.last < saved["landed_at"].as_u64().context("missing train place")?
@@ -280,6 +284,10 @@ pub(super) async fn defers(hub: &dyn Hub, saved: &Value, row: &Row) -> Result<bo
                     && a.repo.as_ref() == Some(&row.task.repo)
                     && a.pr == Some(member.pr)
                     && (a.head.as_ref().is_some_and(|h| h != &member.head)
+                        || matches!(
+                            m.body["kind"].as_str(),
+                            Some("pull-request-closed" | "pull-request-reopened")
+                        )
                         || (m.body["kind"] == "pull-request-synchronized"
                             && push.is_none_or(|id| m.body["push"] != id)))
                 {

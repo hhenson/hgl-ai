@@ -68,13 +68,17 @@ fn first(seq: u64, tip: &str) -> Message {
 }
 
 async fn prefix(p: &Player, ctx: &Ctx, seq: u64) -> Message {
+    prefix_for(p, ctx, seq, &asked(p)[0].env.id).await
+}
+
+async fn prefix_for(p: &Player, ctx: &Ctx, seq: u64, request: &str) -> Message {
     upgrade(p, seq);
     let evt = ctx.hub.stream_state("evt.forge.pr").await.unwrap();
     let mut m = first(seq, LATER);
     m.body["train_remaining"] = json!({
         "created":evt.created, "after":42,
         "members":[{"pr":40,"issue":12,"head":HEAD,"merge_commit":LATER,
-                    "request":asked(p)[0].env.id}]
+                    "request":request}]
     });
     m
 }
@@ -191,7 +195,15 @@ async fn ordinary() -> (Player, UnitToml, Ctx, Answering) {
     ordinary_at(pr(6, "opened-with-files", HEAD, Some(12))).await
 }
 
-async fn ordinary_at(mut open: Message) -> (Player, UnitToml, Ctx, Answering) {
+async fn ordinary_at(open: Message) -> (Player, UnitToml, Ctx, Answering) {
+    let (p, unit, ctx, answering, clean) = before_land(open).await;
+    give(&ctx, &clean).await;
+    assert_eq!(asked(&p).len(), 1);
+    queue(&p, asked(&p).first()).await;
+    (p, unit, ctx, answering)
+}
+
+async fn before_land(mut open: Message) -> (Player, UnitToml, Ctx, Answering, Message) {
     let mut w = writer(3);
     w.body["family"] = json!("gpt");
     let (p, unit, ctx) = setup_unopened(14, true, Some(MAIN), Some(w)).await;
@@ -216,10 +228,8 @@ async fn ordinary_at(mut open: Message) -> (Player, UnitToml, Ctx, Answering) {
     );
     assert!(asked(&p).is_empty());
     let model = reviews[0].body["binding"]["model"].as_str().unwrap();
-    give(&ctx, &receipt(&asks(&p)[0], 41, model, "clean")).await;
-    assert_eq!(asked(&p).len(), 1);
-    queue(&p, asked(&p).first()).await;
-    (p, unit, ctx, answering)
+    let clean = receipt(&asks(&p)[0], 41, model, "clean");
+    (p, unit, ctx, answering, clean)
 }
 
 async fn sensitive() -> (Player, UnitToml, Ctx, Answering) {
@@ -431,6 +441,60 @@ async fn neither_a_new_head_nor_a_return_is_part_of_the_saved_push() {
             assert_eq!(on(&asks(&p)[1]).2.as_deref(), Some(head));
             keeps_contracts(&mut p, &unit);
         }
+    }
+}
+
+#[tokio::test]
+async fn a_pr_closed_at_the_bound_is_not_the_same_visit_after_reopening() {
+    for after in [42, 43] {
+        reopened_before_prefix(42, after).await;
+    }
+}
+
+#[tokio::test]
+async fn reopening_after_the_bound_ends_the_visit_before_a_delayed_prefix() {
+    reopened_before_prefix(44, 42).await;
+}
+
+async fn reopened_before_prefix(close: u64, after: u64) {
+    let (mut p, unit, ctx, _a) = ordinary().await;
+    let mut visit = reopened::visit(44);
+    visit[0] = reopened::closed(close);
+    visit[1].body["files"] = json!(["sensitive/lib.rs"]);
+    for m in visit {
+        give(&ctx, &m).await;
+    }
+    assert_eq!(asks(&p).len(), 1);
+    let mut a = prefix(&p, &ctx, 51).await;
+    a.body["train_remaining"]["after"] = json!(after);
+    give(&ctx, &a).await;
+    assert_eq!(
+        saved(&ctx).await["train"][LATER]["outstanding"]["40"],
+        Value::Null
+    );
+    assert_eq!(asks(&p).len(), 2);
+    assert_eq!(on(&asks(&p)[1]).2.as_deref(), Some(HEAD));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_unfolded_close_breaks_the_wait_but_a_merge_does_not() {
+    for merged in [true, false] {
+        let (mut p, unit, ctx, _a) = ordinary().await;
+        let a = prefix(&p, &ctx, 43).await;
+        give(&ctx, &a).await;
+        let mut event = if merged {
+            pr(46, "merged", HEAD, Some(12))
+        } else {
+            reopened::closed(46)
+        };
+        inject(&p, &mut event);
+        give(&ctx, &changed(48)).await;
+        assert_eq!(asks(&p).len(), if merged { 1 } else { 2 });
+        give(&ctx, &event).await;
+        give(&ctx, &second(49)).await;
+        assert_eq!(decisions(&p, "landed").len(), 2);
+        keeps_contracts(&mut p, &unit);
     }
 }
 
@@ -818,18 +882,82 @@ async fn a_task_alone_cannot_close_a_pending_member() {
 
 #[tokio::test]
 async fn the_proved_entry_can_first_be_seen_while_routing_the_prefix() {
+    proved_console(false, false).await;
+}
+
+#[tokio::test]
+async fn a_proved_console_entry_outlives_a_settled_queue() {
+    proved_console(false, true).await;
+}
+
+#[tokio::test]
+async fn a_proved_console_entry_can_follow_a_dropped_step() {
+    for settled in [false, true] {
+        proved_console(true, settled).await;
+    }
+}
+
+async fn proved_console(dropped_step: bool, settled: bool) {
     let (mut p, unit, ctx, _a) = ordinary().await;
-    let mut entry = asked(&p)[0].clone();
-    entry.env.id = "console".into();
-    queue(&p, Some(&entry)).await;
-    let mut a = prefix(&p, &ctx, 43).await;
-    a.body["train_remaining"]["members"][0]["request"] = json!("console");
+    if dropped_step {
+        queue(&p, None).await;
+        give(&ctx, &re(&p, dropped(42))).await;
+        assert_eq!(standing(&ctx).await["routing"]["land"]["state"], "Dropped");
+    }
+    entries::lists(&p, "console").await;
+    if settled {
+        queue(&p, None).await;
+    }
+    let a = prefix_for(&p, &ctx, 43, "console").await;
     give(&ctx, &a).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(
+        saved(&ctx).await["train"][LATER]["outstanding"]["40"],
+        "console"
+    );
     queue(&p, None).await;
     give(&ctx, &changed(44)).await;
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
     give(&ctx, &second(45)).await;
     keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_proved_console_entry_can_precede_a_land_step() {
+    for (proved, listed, reviews) in [
+        (true, None, 1),
+        (true, Some("console"), 1),
+        (true, Some("replacement"), 2),
+        (false, Some("console"), 2),
+    ] {
+        let open = pr(6, "opened-with-files", HEAD, Some(12));
+        let (mut p, unit, ctx, _a, clean) = before_land(open).await;
+        // Save the receipt, then stop before committing a land step.
+        p.hub.cut("doc.coordinator.pool", 1);
+        assert!(matches!(
+            lands().handle(&ctx, &clean).await,
+            Handled::Stuck(_)
+        ));
+        assert!(standing(&ctx).await["routing"]["land"].is_null());
+        if let Some(id) = listed {
+            entries::lists(&p, id).await;
+        } else {
+            queue(&p, None).await;
+        }
+        let mut a = prefix_for(&p, &ctx, 43, "console").await;
+        if !proved {
+            a.body["train_remaining"]["members"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("request");
+        }
+        give(&ctx, &a).await;
+        give(&ctx, &changed(44)).await;
+        assert!(asked(&p).is_empty());
+        assert_eq!(asks(&p).len(), reviews, "proved={proved} listed={listed:?}");
+        give(&ctx, &second(45)).await;
+        keeps_contracts(&mut p, &unit);
+    }
 }
 
 #[tokio::test]

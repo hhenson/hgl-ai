@@ -1121,7 +1121,7 @@ impl Handling<'_> {
             }
         }
         if let Some(saved) = pending
-            && Box::pin(train::defers(hub, &saved.value, &j.row)).await?
+            && Box::pin(train::defers(hub, &saved.value, &j.row, newer.as_deref())).await?
         {
             return Ok(ControlFlow::Break(None));
         }
