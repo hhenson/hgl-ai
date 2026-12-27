@@ -838,15 +838,23 @@ impl Worker {
         reply: Reply,
     ) -> hub::Result<()> {
         let id = &request.env.id;
-        if request.env.kind != "req.builder.artifact" || request.env.until.is_none() {
+        let Some(until) = request
+            .env
+            .until
+            .filter(|_| request.env.kind == "req.builder.artifact")
+        else {
             return hub.answer(request, reply.body(id)).await;
-        }
-        if reply.reason.as_deref() == Some(LATE) {
-            let clock = hub.clock();
+        };
+        let done = reply.state == hgl_ai_kit::State::Done;
+        let gone = reply.reason.as_deref() == Some(GONE);
+        let clock = hub.clock();
+        // A read can finish after the sweep removes its inbox. A conditional
+        // refusal leaves any renewed reply and the sibling inboxes available.
+        if reply.reason.as_deref() == Some(LATE) || ((done || gone) && until <= clock.now()) {
             let deadline = self.reply_deadline(hub.as_ref(), request);
             return tokio::select! {
                 () = clock.until(deadline) => Err(journal_retry(HubError::Invalid("late artifact reply did not settle in time".into()))),
-                result = hub.answer_if_empty(request, reply.body(id)) => result,
+                result = hub.answer_if_empty(request, Reply::refused(LATE).body(id)) => result,
             };
         }
         let ask = ask_of(request);
@@ -859,17 +867,23 @@ impl Worker {
                 .and_then(|s| pieces.active.get(&ask)?.inboxes.get(s))
                 .is_some_and(|i| i.confirmed && !i.taken)
         };
-        if reply.reason.as_deref() == Some(GONE)
-            || (reply.state == hgl_ai_kit::State::Done && !tracked)
-        {
-            return self.answer_gone(hub, request, &ask).await;
+        if gone || (done && !tracked) {
+            return self.answer_gone(hub, request, &ask, until).await;
         }
         hub.answer_if_empty(request, reply.body(id)).await
     }
 
-    async fn answer_gone(&self, hub: &Bus, request: &Message, ask: &Ask) -> hub::Result<()> {
+    async fn answer_gone(
+        &self,
+        hub: &Bus,
+        request: &Message,
+        ask: &Ask,
+        request_until: Time,
+    ) -> hub::Result<()> {
         let clock = hub.clock();
-        let deadline = self.reply_deadline(hub.as_ref(), request);
+        let deadline = self
+            .reply_deadline(hub.as_ref(), request)
+            .min(request_until);
         let elapsed = || {
             journal_retry(HubError::Invalid(
                 "artifact cleanup did not settle in time".into(),
@@ -877,29 +891,24 @@ impl Worker {
         };
         let until = {
             let pieces = self.replies.pieces.lock().unwrap();
-            request
-                .env
-                .until
+            pieces
+                .active
+                .get(ask)
                 .into_iter()
-                .chain(pieces.active.get(ask).into_iter().flat_map(|p| {
+                .flat_map(|p| {
                     p.inboxes
                         .values()
                         .filter(|i| i.confirmed)
                         .map(|i| i.saved.until)
-                }))
+                })
                 .chain(pieces.gone.get(ask).copied())
-                .max()
-        };
-        let Some(until) = until.filter(|until| *until > clock.now()) else {
-            return tokio::select! {
-                () = clock.until(deadline) => Err(elapsed()),
-                result = hub.answer_if_empty(request, Reply::refused(GONE).body(&request.env.id)) => result,
-            };
+                .fold(request_until, Time::max)
         };
         let (name, key) = gone_key(ask);
         let saved = Pending::new(&self.lane.cfg.host, request)?;
         let job = (name, key, saved.subject().to_owned());
         let checkpoint = tokio::select! {
+            biased;
             () = clock.until(deadline) => Err(elapsed()),
             result = self.checkpoint_at(hub.as_ref(), &job.0, &job.1, Some(until), Some(&saved)) => result,
         };
@@ -1797,64 +1806,50 @@ mod tests {
     }
 
     async fn recover_pending_replacements(first_finished: bool) {
-        let (memory, clock) = MemoryHub::scripted();
-        let (memory, hub) = on(memory);
-        let root = tempfile::tempdir().unwrap();
-        let former = log_fixture(root.path(), hub.as_ref(), b"").await;
-        let mut asks = hub.requests("builder").await.unwrap();
-        let until = clock.now() + chrono::Duration::seconds(60);
-
-        let (answer, first) = ask(&memory, "a", None, until).await;
-        let first_delivery = asks.next().await.unwrap().unwrap();
-        assert_eq!(serve(&former, &hub, &first).await.state, State::Done);
-        expect_data(answer).await;
-        first_delivery.ack().await.unwrap();
-        let (answer, second) = ask(&memory, "a", None, until).await;
-        let second_delivery = asks.next().await.unwrap().unwrap();
-        assert_eq!(serve(&former, &hub, &second).await.state, State::Done);
-        expect_data(answer).await;
-
-        let held = |m: &Message| memory.gate(&format!("answer:{}", m.env.reply.as_ref().unwrap()));
-        let first_gate = (!first_finished).then(|| held(&first));
+        let mut site = acknowledged_piece(60, true).await;
+        let until = site.a.env.until.unwrap();
+        let (second, second_delivery) =
+            ask_a(&site.memory, &site.hub, &site.reader, &mut site.asks, until).await;
+        let held = |m: &Message| {
+            site.memory
+                .gate(&format!("answer:{}", m.env.reply.as_ref().unwrap()))
+        };
+        let first_gate = (!first_finished).then(|| held(&site.a));
         let second_gate = held(&second);
-        let (answer, taking) = ask(&memory, "b", Some("a"), until).await;
-        let taking_delivery = asks.next().await.unwrap().unwrap();
-        assert_eq!(serve(&former, &hub, &taking).await.state, State::Done);
-        expect_data(answer).await;
-        taking_delivery.ack().await.unwrap();
+        take_a(&site.memory, &site.hub, &site.reader, &mut site.asks, until).await;
         second_gate.reached().await;
         if let Some(gate) = first_gate {
             gate.reached().await;
         } else {
-            let mut freed = former.replies.freed.subscribe();
+            let mut freed = site.reader.replies.freed.subscribe();
             freed.wait_for(|n| *n == 1).await.unwrap();
         }
-        let (name, key) = gone_key(&ask_of(&first));
-        let (_, shard) = load_gone(hub.as_ref(), &name).await.unwrap();
+        let (name, key) = gone_key(&ask_of(&site.a));
+        let (_, shard) = load_gone(site.hub.as_ref(), &name).await.unwrap();
         assert_eq!(
             shard[&key].pending.len(),
             if first_finished { 1 } else { 2 }
         );
-        former.quiesce();
-        drop(asks);
-        clock.set(until + chrono::Duration::seconds(1));
-        let successor = worker(root.path()).await;
+        site.reader.quiesce();
+        drop(site.asks);
+        site.clock.set(until + chrono::Duration::seconds(1));
+        let successor = worker(site.root.path()).await;
         let mut running = start(
-            hub.clone(),
+            site.hub.clone(),
             Builder::new(Contracts::built().unwrap(), successor.clone()),
         )
         .await;
-        successor.resume_piece_cleanup(hub);
+        successor.resume_piece_cleanup(site.hub);
         drop(second_delivery);
         running.wait(|s| s.settled.contains(&second.place)).await;
-        memory
+        site.memory
             .until(|m| {
-                states(m, &first).last() == Some(&State::Refused)
+                states(m, &site.a).last() == Some(&State::Refused)
                     && states(m, &second).last() == Some(&State::Refused)
             })
             .await;
-        expect_gone(&memory, &first);
-        expect_gone(&memory, &second);
+        expect_gone(&site.memory, &site.a);
+        expect_gone(&site.memory, &second);
         running.stop().await.unwrap();
     }
 
@@ -2096,45 +2091,73 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_expired_inbox_does_not_close_the_other_inboxes_of_its_ask() {
-        let (memory, clock) = MemoryHub::scripted();
-        let (memory, hub) = on(memory);
-        let root = tempfile::tempdir().unwrap();
-        let reader = log_fixture(root.path(), hub.as_ref(), b"").await;
-        let mut asks = hub.requests("builder").await.unwrap();
-        let long = clock.now() + chrono::Duration::seconds(600);
-        let short = clock.now() + chrono::Duration::seconds(60);
-        let (answer, a) = ask(&memory, "a", None, long).await;
-        let delivery = asks.next().await.unwrap().unwrap();
-        assert_eq!(serve(&reader, &hub, &a).await.state, State::Done);
-        expect_data(answer).await;
-        delivery.ack().await.unwrap();
+        let mut site = acknowledged_piece(600, true).await;
+        let long = site.a.env.until.unwrap();
+        let short = site.clock.now() + chrono::Duration::seconds(60);
         // Another worker already knows the long wait when it sees an expired inbox.
-        let peer = worker(root.path()).await;
+        let peer = worker(site.root.path()).await;
         assert_eq!(
-            peer.request(hub.clone(), &a).await.unwrap().state,
+            peer.request(site.hub.clone(), &site.a).await.unwrap().state,
             State::Done
         );
-        let (answer, b) = ask(&memory, "a", None, short).await;
-        let delivery = asks.next().await.unwrap().unwrap();
-        let lookup = memory.gate(&format!("get:{}", key(FIRST)));
-        let serving = serve(&peer, &hub, &b);
+        let (answer, b) = ask(&site.memory, "a", None, short).await;
+        let delivery = site.asks.next().await.unwrap().unwrap();
+        let lookup = site.memory.gate(&format!("get:{}", key(FIRST)));
+        let serving = serve(&peer, &site.hub, &b);
         let mut serving = std::pin::pin!(serving);
         assert!(futures::poll!(&mut serving).is_pending());
         lookup.reached().await;
-        clock.set(short + chrono::Duration::seconds(1));
+        site.clock.set(short + chrono::Duration::seconds(1));
         lookup.open();
         assert_eq!(serving.await, Reply::refused(LATE));
         answer.await.unwrap();
         delivery.ack().await.unwrap();
-        let successor = worker(root.path()).await;
-        for worker in [&reader, &successor] {
-            let (answer, request) = ask(&memory, "a", None, long).await;
-            let delivery = asks.next().await.unwrap().unwrap();
-            assert_eq!(serve(worker, &hub, &request).await.state, State::Done);
-            expect_data(answer).await;
+        let successor = worker(site.root.path()).await;
+        for worker in [&site.reader, &successor] {
+            let (_, delivery) = ask_a(&site.memory, &site.hub, worker, &mut site.asks, long).await;
             delivery.ack().await.unwrap();
         }
-        assert_eq!(states(&memory, &a), [State::Done]);
+        assert_eq!(states(&site.memory, &site.a), [State::Done]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_finishing_after_its_sweep_keeps_a_live_sibling() {
+        let mut site = acknowledged_piece(600, false).await;
+        let short = site.clock.now() + chrono::Duration::seconds(60);
+        let (_answer, request) = ask(&site.memory, "a", None, short).await;
+        let delivery = site.asks.next().await.unwrap().unwrap();
+        let owner = site.memory.gate(&format!("get:{}", key(FIRST)));
+        let read = site.memory.gate(&format!("get:{}", key(FIRST)));
+        let mut reading = std::pin::pin!(site.reader.request(site.hub.clone(), &request));
+        assert!(futures::poll!(&mut reading).is_pending());
+        owner.reached().await;
+        owner.open();
+        assert!(futures::poll!(&mut reading).is_pending());
+        read.reached().await;
+
+        let grace = site.reader.lane.cfg.waits.get().reply_kept;
+        site.clock.set(short + grace);
+        let mut sweeping = std::pin::pin!(sweep(&site.reader, site.hub.clock()));
+        assert!(futures::poll!(&mut sweeping).is_pending());
+        let mut freed = site.reader.replies.freed.subscribe();
+        freed.wait_for(|count| *count == 1).await.unwrap();
+
+        read.open();
+        let reply = reading.await.unwrap();
+        assert_eq!(reply.state, State::Done);
+        site.reader
+            .answer_piece(&site.hub, &request, reply)
+            .await
+            .unwrap();
+        delivery.ack().await.unwrap();
+
+        let successor = worker(site.root.path()).await;
+        for worker in [&site.reader, &successor] {
+            assert_eq!(serve(worker, &site.hub, &site.a).await.state, State::Done);
+        }
+        assert_live_reply(&site, &site.a).await;
+        assert_eq!(states(&site.memory, &request), [State::Refused]);
+        expect_gone(&site.memory, &request);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3107,39 +3130,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_expired_carrier_still_takes_the_previous_inbox() {
-        let (memory, clock) = MemoryHub::scripted();
-        let (memory, hub) = on(memory);
-        let root = tempfile::tempdir().unwrap();
-        let reader = log_fixture(root.path(), hub.as_ref(), b"").await;
-        let mut asks = hub.requests("builder").await.unwrap();
-        let (a, delivery) = ask_a(
-            &memory,
-            &hub,
-            &reader,
-            &mut asks,
-            clock.now() + chrono::Duration::seconds(600),
-        )
-        .await;
-        delivery.ack().await.unwrap();
-        drop(asks);
-        let until = clock.now() + chrono::Duration::seconds(60);
-        let (_answer, b) = ask(&memory, "b", Some("a"), until).await;
-        let held = memory.gate(&format!("get:{}", key(FIRST)));
+        let site = acknowledged_piece(600, true).await;
+        drop(site.asks);
+        let until = site.clock.now() + chrono::Duration::seconds(60);
+        let (_answer, b) = ask(&site.memory, "b", Some("a"), until).await;
+        let held = site.memory.gate(&format!("get:{}", key(FIRST)));
         let mut running = start(
-            hub,
-            Builder::new(Contracts::built().unwrap(), reader.clone()),
+            site.hub,
+            Builder::new(Contracts::built().unwrap(), site.reader.clone()),
         )
         .await;
         held.reached().await;
-        clock.set(until);
+        site.clock.set(until);
         held.open();
         let status = running
             .wait(|s| s.settled.contains(&b.place) || s.deferred.contains(&b.env.id))
             .await;
         assert!(status.settled.contains(&b.place));
-        let mut freed = reader.replies.freed.subscribe();
+        let mut freed = site.reader.replies.freed.subscribe();
         freed.wait_for(|n| *n == 1).await.unwrap();
-        expect_gone(&memory, &a);
+        expect_gone(&site.memory, &site.a);
         running.stop().await.unwrap();
     }
 
@@ -3203,7 +3213,7 @@ mod tests {
         ));
         let mut running = start(site.hub.clone(), unit).await;
         running.wait(|s| s.settled.contains(&old)).await;
-        assert_live_renewal(&site, renewed).await;
+        assert_live_reply(&site, renewed).await;
         assert_taken(&site).await;
         running.stop().await.unwrap();
     }
@@ -3238,11 +3248,11 @@ mod tests {
         site.clock.set(site.a.env.until.unwrap());
         lookup.open();
         running.wait(|s| s.settled.contains(&old)).await;
-        assert_live_renewal(&site, renewed).await;
+        assert_live_reply(&site, renewed).await;
         running.stop().await.unwrap();
     }
 
-    async fn assert_live_renewal(site: &TakeFixture, renewed: &Message) {
+    async fn assert_live_reply(site: &TakeFixture, renewed: &Message) {
         let subject = renewed.env.reply.as_ref().unwrap();
         let kept = site.memory.take_reply(subject).unwrap();
         let (_, reply) = Reply::of(&kept.body).unwrap();
