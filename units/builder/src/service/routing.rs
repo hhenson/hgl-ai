@@ -780,7 +780,7 @@ impl Worker {
             }
         }
         unsupported(h, r);
-        r["reason"] = crate::redact::single_line(&why, 240).into();
+        r["reason"] = crate::build::not_run_reason(&why).into();
         Ok(())
     }
 

@@ -1,25 +1,10 @@
 //! PowerShell payload shared by SSH and a single local step on a prepared tree.
 use crate::{Recipe, RecipeError, build::Platform, recipe::expand_vars};
-use base64::Engine as _;
+pub use hgl_ai_kit::powershell::encode_ps;
+pub(crate) use hgl_ai_kit::powershell::step_script;
 use std::{path::Path, process::Command};
 
-/// PowerShell's `-EncodedCommand`: base64 of the script in UTF-16LE.
-pub fn encode_ps(script: &str) -> String {
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    base64::engine::general_purpose::STANDARD.encode(utf16)
-}
-
-/// Preserve a native program's status, and fail on a failed cmdlet too.
-pub(crate) fn step_script(run: &str) -> String {
-    format!(
-        "$global:LASTEXITCODE = 0\n{run}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nexit $LASTEXITCODE"
-    )
-}
-
-/// Plan one Windows x64 step. The caller supplies a trusted tree with its
-/// prerequisites already staged. No checkout, service or cap is involved.
-pub fn plan(tree: &Path, text: &str, name: &str) -> Result<Command, RecipeError> {
-    let recipe = Recipe::parse(text).map_err(RecipeError::told)?;
+pub(crate) fn select<'a>(recipe: &'a Recipe, name: &str) -> Result<&'a crate::Step, RecipeError> {
     let steps = recipe.plan(Platform::Windows, Some(&[name.to_owned()]))?;
     let step = steps[0]; // plan validates the name and parse rejects duplicates.
     if !step.on_arch(Some("x86_64")) {
@@ -33,6 +18,14 @@ pub fn plan(tree: &Path, text: &str, name: &str) -> Result<Command, RecipeError>
             "cwd must stay inside the checkout".into(),
         ));
     }
+    Ok(step)
+}
+
+/// Plan one Windows x64 step. The caller supplies a trusted tree with its
+/// prerequisites already staged. No checkout, service or cap is involved.
+pub fn plan(tree: &Path, text: &str, name: &str) -> Result<Command, RecipeError> {
+    let recipe = Recipe::parse(text).map_err(RecipeError::told)?;
+    let step = select(&recipe, name)?;
     let run = step
         .run_for(Platform::Windows)
         .expect("planned Windows step");
@@ -43,13 +36,7 @@ pub fn plan(tree: &Path, text: &str, name: &str) -> Result<Command, RecipeError>
     let mut cmd = Command::new("powershell.exe");
     cmd.current_dir(tree.join(&step.cwd))
         .envs(env)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-EncodedCommand",
-        ])
+        .args(hgl_ai_kit::powershell::ARGS)
         .arg(encode_ps(&step_script(run)));
     Ok(cmd)
 }
