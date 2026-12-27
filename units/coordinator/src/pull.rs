@@ -803,8 +803,8 @@ impl Pull {
     /// A close at the bound counts even without a later timeline stamp.
     /// Keep the closed head in current() for a late landing.
     pub fn open_at(&self, at: At) -> Option<Current<'_>> {
-        let marks = self.marks().into_iter();
-        let last = marks.filter(|(mark, _)| !mark.newer(&at)).next_back();
+        let mut marks = self.marks().into_iter();
+        let last = marks.rfind(|(mark, _)| !mark.newer(&at));
         if last.is_some_and(|(_, open)| !open) {
             return None;
         }
