@@ -516,6 +516,7 @@ async fn override_before(h: &dyn Hub, request: &str, run: &Value) -> Result<Valu
     }
 }
 
+// Only active callers retain a queue lock.
 #[derive(Clone, Default)]
 struct KeyLocks(Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>);
 
@@ -1071,7 +1072,7 @@ impl Worker {
             let name = crate::admit::identity(r, &b)?;
             d = advance(h.as_ref(), id, |r| r["fingerprint"] = name.clone().into()).await?;
             if let Some((leader, how)) =
-                admission::admit(h.as_ref(), &d.value, &name, cancel).await?
+                admission::admit(self, h.as_ref(), &d.value, &name, cancel).await?
             {
                 replaced::check(h.as_ref(), &d.value, &b).await?;
                 // Only the answer starts it: until then it waited for the leader.
@@ -1086,43 +1087,50 @@ impl Worker {
             }
         }
         let r = &d.value;
-        let turn = self.enter(id);
-        self.wait_for_place(h.as_ref(), &turn, cancel).await?;
-        // The newer build can be known before its event has ended this run.
-        replaced::check(h.as_ref(), r, &b).await?;
-        ensure!(!cancel.is_cancelled(), "ended");
-        begun.store(true, Ordering::Relaxed);
-        let Some(d) = self.begin(h.as_ref(), id).await? else {
-            return Ok(());
-        };
-        let r = &d.value;
-        let lane = self.lane.clone();
-        let record = r.clone();
-        // Before any filesystem work: after a crash the record alone tells
-        // that this run can have output.
-        advance(h.as_ref(), id, |r| r["taking"] = true.into()).await?;
-        self.check_open(h.as_ref(), r, cancel).await?;
-        let guard = cancel.clone();
-        let dir = tokio::task::spawn_blocking(move || {
-            ensure!(!guard.is_cancelled(), "ended");
-            lane.take(&record)
-        })
-        .await??;
-        let result = async {
-            let job = self.lane.prepare(h.as_ref(), r, dir, cancel).await?;
-            advance(h.as_ref(), id, |r| {
-                r["recipe_rev"] = json!(job.meta.recipe_rev);
-                r["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
-            })
-            .await?;
-            self.check_open(h.as_ref(), r, cancel).await?;
-            self.execute(h.clone(), r, job, cancel.clone()).await
-        }
-        .await;
-        self.finish_job(h, id, result).await;
-        let (lane, id) = (self.lane.clone(), id.to_owned());
-        tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&id))).await?;
-        Ok(())
+        let turn = self.enter_run(id, crate::lane::landing(r));
+        let follow = admission::follow_gate(self, h.as_ref(), id, r);
+        line::beside(
+            async {
+                self.wait_for_place(h.as_ref(), &turn, cancel).await?;
+                // The newer build can be known before its event has ended this run.
+                replaced::check(h.as_ref(), r, &b).await?;
+                ensure!(!cancel.is_cancelled(), "ended");
+                begun.store(true, Ordering::Relaxed);
+                let Some(d) = self.begin(h.as_ref(), id).await? else {
+                    return Ok(());
+                };
+                let r = &d.value;
+                let lane = self.lane.clone();
+                let record = r.clone();
+                // Before any filesystem work: after a crash the record alone tells
+                // that this run can have output.
+                advance(h.as_ref(), id, |r| r["taking"] = true.into()).await?;
+                self.check_open(h.as_ref(), r, cancel).await?;
+                let guard = cancel.clone();
+                let dir = tokio::task::spawn_blocking(move || {
+                    ensure!(!guard.is_cancelled(), "ended");
+                    lane.take(&record)
+                })
+                .await??;
+                let result = async {
+                    let job = self.lane.prepare(h.as_ref(), r, dir, cancel).await?;
+                    advance(h.as_ref(), id, |r| {
+                        r["recipe_rev"] = json!(job.meta.recipe_rev);
+                        r["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
+                    })
+                    .await?;
+                    self.check_open(h.as_ref(), r, cancel).await?;
+                    self.execute(h.clone(), r, job, cancel.clone()).await
+                }
+                .await;
+                self.finish_job(h.clone(), id, result).await;
+                let (lane, id) = (self.lane.clone(), id.to_owned());
+                tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&id))).await?;
+                Ok(())
+            },
+            follow,
+        )
+        .await
     }
 
     /// A queued run starts: its record says so, and then its event. `None`

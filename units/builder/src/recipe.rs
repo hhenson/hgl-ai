@@ -114,6 +114,25 @@ impl RecipeError {
     }
 }
 
+/// `*` and `?` within one path segment.
+pub fn wildcard(pattern: &str, name: &str) -> bool {
+    fn go(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
+            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    go(pattern.as_bytes(), name.as_bytes())
+}
+
+/// The default of `step_artifacts_mib`, in bytes.
+pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+/// The most artifacts kept of one step.
+pub const ARTIFACT_FILES: usize = 100;
+
 pub const DEFAULT_MEMCAP_GB: u64 = 32;
 pub const DEFAULT_TIME: &str = "60m";
 

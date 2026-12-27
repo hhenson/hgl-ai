@@ -16,6 +16,7 @@ pub(super) enum At {
 
 struct Entry {
     id: String,
+    gate: bool,
     at: At,
 }
 
@@ -61,8 +62,28 @@ impl Line {
         true
     }
 
+    fn insert(&mut self, entry: Entry) {
+        // Keep arrival order within each class. A promoted leader joins the other gates.
+        let at = self.entries.partition_point(|e| e.gate || !entry.gate);
+        self.entries.insert(at, entry);
+    }
+
+    fn promote(&mut self, id: &str) -> bool {
+        let Some(i) = self.entries.iter().position(|e| e.id == id && !e.gate) else {
+            return false;
+        };
+        let mut leader = self.entries.remove(i);
+        leader.gate = true;
+        self.insert(leader);
+        true
+    }
+
+    fn leave(&mut self, id: &str) {
+        self.entries.retain(|e| e.id != id);
+    }
+
     /// The position of a run that waits, from 1, and what it waits for.
-    fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
+    pub(super) fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
         let own = self.entries.iter().find(|e| e.id == id)?;
         let ahead = |at| {
             let same = self.entries.iter().filter(move |e| e.at == at);
@@ -82,6 +103,7 @@ impl Line {
 
 /// A run in the line, until it is dropped.
 pub(super) struct Turn {
+    pool: Option<Arc<crate::driver::admission::Host>>,
     line: Arc<tokio::sync::watch::Sender<Line>>,
     id: String,
 }
@@ -106,8 +128,10 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.line
-            .send_modify(|line| line.entries.retain(|e| e.id != self.id));
+        self.line.send_modify(|line| line.leave(&self.id));
+        if let Some(pool) = &self.pool {
+            pool.forget_gate(&self.id);
+        }
     }
 }
 
@@ -127,6 +151,7 @@ pub(super) fn clear(r: &mut Value) {
     if let Some(r) = r.as_object_mut() {
         r.remove("waiting_jobs");
         r.remove("held_jobs");
+        r.remove("admission");
         r.remove("queue_position");
         r.remove("reason");
     }
@@ -148,19 +173,40 @@ pub(super) async fn state(h: &dyn Hub, id: &str, at: Option<usize>, why: &str) -
 }
 
 impl Worker {
+    pub(super) fn promote(&self, id: &str) {
+        self.line.send_if_modified(|line| {
+            if !line.promote(id) {
+                return false;
+            }
+            if let Some(pool) = self.lane.pool() {
+                pool.promote(id);
+            }
+            true
+        });
+    }
+
+    #[cfg(test)]
     pub(super) fn enter(&self, id: &str) -> Turn {
+        self.enter_run(id, false)
+    }
+
+    pub(super) fn enter_run(&self, id: &str, gate: bool) -> Turn {
         let id = id.to_owned();
         let entry = Entry {
             id: id.clone(),
+            gate,
             at: At::Place,
         };
-        self.line.send_modify(|line| line.entries.push(entry));
+        self.line.send_modify(|line| line.insert(entry));
         Turn {
+            pool: self.lane.pool().cloned(),
             line: self.line.clone(),
             id,
         }
     }
 
+    /// `acquire`, and until then the record states what the run waits for. A
+    /// hub that does not take that holds up no run.
     pub(super) async fn wait_for_place(
         &self,
         h: &dyn Hub,
@@ -212,8 +258,9 @@ fn queue_times_with_and_without_the_task_lock() {
         for (n, &(arrival, duration)) in trace.iter().enumerate() {
             let id = n.to_string();
             let mut start = arrival.max(next_start);
-            line.entries.push(Entry {
+            line.insert(Entry {
                 id: id.clone(),
+                gate: false,
                 at: At::Place,
             });
             loop {
@@ -260,8 +307,9 @@ fn queue_times_with_and_without_the_task_lock() {
 fn each_run_that_waits_has_its_own_position_and_reason() {
     let mut line = Line::new(1);
     for id in ["a", "b", "c"] {
-        line.entries.push(Entry {
+        line.insert(Entry {
             id: id.into(),
+            gate: false,
             at: At::Place,
         });
     }
@@ -271,10 +319,60 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
     assert_eq!(of(&line, "a"), None);
     assert_eq!(of(&line, "b"), Some((1, place.into())));
     assert_eq!(of(&line, "c"), Some((2, place.into())));
-    line.entries.retain(|e| e.id != "a");
+    line.leave("a");
     assert!(!line.take("c"));
     assert!(line.take("b"));
     assert_eq!(of(&line, "c"), Some((1, place.into())));
     let two = line.of("c", "test-a", 2).unwrap().1;
     assert!(two.ends_with("test-a has 2 test runs at a time"), "{two}");
+}
+
+#[test]
+fn gates_and_promoted_leaders_take_free_places_in_order() {
+    let mut line = Line::new(1);
+    for id in ["used", "ordinary", "gate", "leader", "other", "second"] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: matches!(id, "gate" | "second"),
+            at: At::Place,
+        });
+        if id == "used" {
+            assert!(line.take(id));
+        }
+    }
+    assert!(line.promote("leader"));
+    assert!(!line.promote("leader"));
+    assert!(!line.take("gate"));
+    assert_eq!(line.of("used", "test-a", 1), None);
+    let order = ["gate", "second", "leader", "ordinary", "other"];
+    for (i, id) in order.iter().enumerate() {
+        assert_eq!(line.of(id, "test-a", 1).unwrap().0, i + 1);
+    }
+    line.leave("used");
+    for id in order {
+        assert!(line.take(id));
+        line.leave(id);
+    }
+}
+
+#[test]
+fn promoting_a_running_leader_keeps_its_place() {
+    let mut line = Line::new(2);
+    for id in ["leader", "ordinary", "gate"] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: id == "gate",
+            at: At::Place,
+        });
+        if id == "leader" {
+            assert!(line.take(id));
+        }
+    }
+    assert!(line.promote("leader"));
+    assert_eq!(line.counts(), (1, 2));
+    assert!(!line.take("ordinary"));
+    assert!(line.take("gate"));
+    assert!(!line.take("ordinary"));
+    line.leave("leader");
+    assert!(line.take("ordinary"));
 }

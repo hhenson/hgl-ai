@@ -444,6 +444,59 @@ async fn a_verdict_of_a_tester_that_is_gone_is_replaced_where_its_artifacts_run(
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_gate_attaching_here_or_on_a_peer_promotes_the_waiting_leader() {
+    for local in [true, false] {
+        let mut two = Two::new();
+        let mine = "20261219-090000-00000b";
+        let claim = "doc.tester.admit.work";
+        for (id, purpose, host) in [
+            (OLD, "ready", "test-a"),
+            (mine, "gate", if local { "test-a" } else { "test-b" }),
+        ] {
+            two.row(id, host, &linux(), |r| {
+                r["fingerprint"] = claim.into();
+                r["status"] = "queued".into();
+                r["purpose"] = purpose.into();
+                r["kind"] = "release".into();
+            })
+            .await;
+        }
+        let (h, leader) = two.tester("test-a", linux(), &[]);
+        let (peer, other) = two.tester("test-b", linux(), &[]);
+        h.doc_create(claim, json!({"id":OLD})).await.unwrap();
+        let run = get(h.as_ref(), mine).await.unwrap().value;
+        let ready = get(h.as_ref(), OLD).await.unwrap().value;
+        let worker = &leader.jobs;
+        let _first = worker.enter("ordinary");
+        let turn = worker.enter(OLD);
+        let cancel = Cancel::default();
+        let (bus, follower) = if local {
+            (&h, worker)
+        } else {
+            (&peer, &other.jobs)
+        };
+        let waits = admission::admit(follower, bus.as_ref(), &run, claim, &cancel);
+        tokio::pin!(waits);
+        let mut rows = h.doc_watch(&key(mine)).await.unwrap();
+        loop {
+            tokio::select! {
+                outcome = &mut waits => panic!("expected attachment, got {outcome:?}"),
+                row = rows.next() => {
+                    if row.unwrap().unwrap().value["reason"].as_str().is_some_and(|s| s.contains(OLD)) {
+                        break;
+                    }
+                }
+            }
+        }
+        if !local {
+            admission::follow_gate(worker, h.as_ref(), OLD, &ready).await;
+        }
+        assert_eq!(worker.line.borrow().of(OLD, "test-a", 1).unwrap().0, 1);
+        turn.acquire(&cancel).await.unwrap();
+    }
+}
+
 /// `fresh` commits the new run in the record of the old one. If its tester is gone before
 /// it queues that run, each later run of the build waits for one that has no record.
 #[tokio::test(start_paused = true)]
@@ -474,7 +527,7 @@ async fn a_run_that_was_promised_and_never_queued_is_ended_and_the_next_goes_on(
     h.doc_create(claim, json!({"id":OLD})).await.unwrap();
     let run = get(h.as_ref(), mine).await.unwrap().value;
     let cancel = Cancel::default();
-    let waits = admission::admit(h.as_ref(), &run, claim, &cancel);
+    let waits = admission::admit(&tester.jobs, h.as_ref(), &run, claim, &cancel);
     tokio::pin!(waits);
     let mut rows = h.doc_watch(&key(mine)).await.unwrap();
     let mut said = String::new();

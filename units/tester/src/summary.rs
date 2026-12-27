@@ -208,6 +208,7 @@ pub(crate) mod tests {
             log_dir: "/w/build-logs/20261127-083000-3fa9c1".into(),
             waiting_jobs: Default::default(),
             held_jobs: Default::default(),
+            admission: None,
             steps: vec![],
             total_steps: None,
             errors: vec![],
