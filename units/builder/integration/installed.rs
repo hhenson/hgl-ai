@@ -88,6 +88,8 @@ Write-Output 'finished'
 
 #[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
 mod windows {
+    mod prepared;
+
     use hgl_ai_builder::windows::{BuilderRoot, Checkout};
     use std::{
         fs, io,
