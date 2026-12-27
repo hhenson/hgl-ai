@@ -77,10 +77,14 @@ impl Faulty {
         if matches!(fault, Fault::Invalid) {
             return Err(HubError::Invalid(format!("{call} {name}")));
         }
-        Err(HubError::Unreachable {
-            url: "faulty".into(),
-            reason: format!("{call} {name}"),
-        })
+        Err(away(call, name))
+    }
+}
+
+fn away(call: &str, name: &str) -> HubError {
+    HubError::Unreachable {
+        url: "faulty".into(),
+        reason: format!("{call} {name}"),
     }
 }
 
@@ -166,8 +170,16 @@ impl Hub for Faulty {
         let done = self.hub.doc_delete(name, revision);
         self.call("delete", name, &Value::Null, done).await
     }
+    /// `Lost`: the watch opens, and then fails.
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        self.hub.doc_watch(name).await
+        match (self.pick)("watch", name, &Value::Null) {
+            Fault::No => self.hub.doc_watch(name).await,
+            Fault::Lost => {
+                let lost = std::future::ready(Err(away("watch", name)));
+                Ok(futures::stream::once(lost).boxed())
+            }
+            _ => Err(away("watch", name)),
+        }
     }
     async fn doc_hold(&self, prefix: &str) -> Result<hgl_ai_kit::Held> {
         self.hub.doc_hold(prefix).await

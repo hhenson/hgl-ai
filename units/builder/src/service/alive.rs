@@ -161,14 +161,30 @@ async fn still_ending(
 /// Wait for a sign of a later start that can end before the next look, by waits that this
 /// builder does not know: for how long it lasts. One that covers the builds here for as long
 /// as this builder's own would, as after [`still_ending`], is none.
-async fn other_sign(given: &mut Option<Revisions>, owner: i64, keeps: Duration) -> Duration {
+///
+/// `given` is the watch, kept from one call to the next. A new one begins with the sign that is
+/// there, so nothing is missed where it opens late or is lost.
+async fn other_sign(
+    h: &dyn Hub,
+    host: &str,
+    given: &mut Option<Revisions>,
+    owner: i64,
+    keeps: Duration,
+) -> Duration {
     loop {
         let Some(signs) = given.as_mut() else {
-            return std::future::pending().await;
+            match h.doc_watch(&name(host)).await {
+                Ok(signs) => *given = Some(signs),
+                Err(error) => {
+                    tracing::debug!(%error, "cannot watch the sign of this host yet");
+                    before_another_watch(h).await;
+                }
+            }
+            continue;
         };
         let Some(Ok(d)) = signs.next().await else {
-            // Watched again after the next look.
             *given = None;
+            before_another_watch(h).await;
             continue;
         };
         let (holds, kept) = (lasts(&d.value, "holds_secs"), lasts(&d.value, "keeps_secs"));
@@ -177,6 +193,12 @@ async fn other_sign(given: &mut Option<Revisions>, owner: i64, keeps: Duration) 
             return holds.max(kept);
         }
     }
+}
+
+/// The shortest `waits.alive_every`, so no sign ends before the watch is tried again.
+async fn before_another_watch(h: &dyn Hub) {
+    let clock = h.clock();
+    clock.until(clock.now() + Duration::from_secs(1)).await;
 }
 
 /// The time `k` of a sign.
@@ -350,17 +372,15 @@ impl Worker {
                 };
                 (signs.owner, every)
             };
-            // Before the look, so that no sign after it is missed.
-            if handed && given.is_none() && h.host().is_some() {
-                given = h.doc_watch(&name(&self.lane.cfg.host)).await.ok();
-            }
+            let watches = handed && h.host().is_some();
+            let host = &self.lane.cfg.host;
             let keeps = self.keeps(&self.lane.cfg.waits.get());
             let due = clock.now() + every;
             if !std::mem::take(&mut at_once) {
                 tokio::select! {
                     () = clock.until(due) => {}
                     _ = changes.changed() => {}
-                    lasts = other_sign(&mut given, owner, keeps) => {
+                    lasts = other_sign(h, host, &mut given, owner, keeps), if watches => {
                         // Also for the next try, if this look fails.
                         let mut signs = self.signs.lock().await;
                         signs.every = signs.every.min(lasts.max(Duration::from_secs(1)));

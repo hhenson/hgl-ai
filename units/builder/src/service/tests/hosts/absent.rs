@@ -814,10 +814,14 @@ async fn a_next_builder_that_stops_leaves_no_gap_for_the_builds_of_the_old_one()
 }
 
 /// The next builder reads shorter waits just after the old one has looked, which knows nothing
-/// of them. Then it is killed, or it stops.
+/// of them. Then it is killed, or it stops. The old one's watch of the signs can have failed.
 #[tokio::test(start_paused = true)]
 async fn a_shorter_sign_of_the_next_builder_leaves_no_gap_for_the_builds_of_the_old_one() {
-    for stops in [false, true] {
+    let faults = [Fault::No, Fault::Away, Fault::Lost];
+    for (stops, fault) in [false, true]
+        .into_iter()
+        .flat_map(|s| faults.map(|f| (s, f)))
+    {
         let (memory, clock) = fleet();
         let site = handed_over(&memory, &clock).await;
         let h = site.h.as_ref();
@@ -828,7 +832,8 @@ async fn a_shorter_sign_of_the_next_builder_leaves_no_gap_for_the_builds_of_the_
         let _beside = next.look_beside(h).await.unwrap();
         next.admit();
         next.beat(h).await.unwrap();
-        let finish = site.worker.finish_held(h);
+        let faulty = Faulty::at(&site.h, "watch", SIGN, fault, 1);
+        let finish = site.worker.finish_held(faulty.as_ref());
         tokio::pin!(finish);
         assert!(finish.as_mut().now_or_never().is_none());
 
