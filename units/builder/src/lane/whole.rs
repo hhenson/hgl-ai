@@ -330,10 +330,12 @@ run = 'true'
             json!([{"name":"full"}, {"name":"quick"},
                 {"name":"publish","trigger_skip":"release-only"}])
         );
-        assert_eq!(
-            w.input,
-            Some(json!({"compared":null,"full":false,"triggers":["pull-request","nightly"]}))
-        );
+        let input = json!({
+            "compared": null,
+            "full": false,
+            "triggers": ["pull-request", "nightly"],
+        });
+        assert_eq!(w.input, Some(input));
     }
 
     #[test]
