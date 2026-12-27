@@ -14,9 +14,11 @@ real() { /usr/bin/stat -c "$1" "$3" 2>/dev/null || /usr/bin/stat -f "$2" "$3"; }
 case "${0##*/}" in
 id)
     case "$*" in
-    -u) echo 0 ;;
+    -u) cat "$state/me" ;;
     '-u _seat') echo 471 ;;
+    '-u _build') echo 472 ;;
     '-Gn _seat') cat "$state/groups" ;;
+    '-Gn _build') echo staff ;;
     *) exit 1 ;;
     esac ;;
 stat)
@@ -30,7 +32,8 @@ ls)
     echo listed
     if [ "$2" = "$(cat "$state/acl")" ]; then echo ' 0: user:other allow write'; fi ;;
 sudo)
-    [ "$1 $2 $3 $4" = '-n -H -u #471' ]
+    echo "$4" >> "$state/logins"
+    case "$1 $2 $3 $4" in '-n -H -u #471' | '-n -H -u #472') ;; *) exit 1 ;; esac
     shift 4
     exec "$@" ;;
 shasum)
@@ -46,7 +49,7 @@ launchctl)
         [ -e "$state/loaded.$label" ] || exit 113
         cat "$state/loaded.$label"
         exit 0 ;;
-    kill) : > "$state/told" ;;
+    kill) echo "$label" > "$state/told" ;;
     kickstart)
         if [ ! -e "$state/refuse.$label" ]; then
             { sed '$d' "$state/loaded.$label"; printf '\tpid = 8\n}\n'; } > "$state/new"
@@ -57,8 +60,9 @@ launchctl)
         label=$(sed -n 's|.*<key>Label</key><string>\(.*\)</string>.*|\1|p' "$3")
         [ ! -e "$state/refuse.$label" ] || exit 5
         program=$(sed -n 's|.*<array><string>\([^<]*\)</string>.*|\1|p' "$3")
-        printf 'system/%s = {\n\tpath = %s\n\tprogram = %s\n\tusername = _seat\n\tpid = 7\n}\n' \
-            "$label" "$3" "$program" > "$state/loaded.$label" ;;
+        login=$(sed -n 's|.*<key>UserName</key><string>\(.*\)</string>.*|\1|p' "$3")
+        printf 'system/%s = {\n\tpath = %s\n\tprogram = %s\n\tusername = %s\n\tpid = 7\n}\n' \
+            "$label" "$3" "$program" "$login" > "$state/loaded.$label" ;;
     esac
     echo "$1 $label" >> "$state/calls" ;;
 *)
@@ -66,8 +70,8 @@ launchctl)
     echo nap >> "$state/naps"
     [ "$(wc -l < "$state/naps")" -lt 50 ]
     if [ -e "$state/told" ]; then
+        job=$state/loaded.$(cat "$state/told")
         rm "$state/told"
-        job=$state/loaded.org.hgl-ai.v3.bridge
         grep -v pid "$job" > "$state/new"
         mv "$state/new" "$job"
         if [ -e "$state/late" ]; then mv "$state/late" "$job-b"; fi
@@ -80,7 +84,7 @@ esac
     const SETUP: &str = r#"cd "$1"
 umask 022
 mkdir bin state seat seat/services seat/services/bin seat/queue-bridge seat/queue-deploy \
-    Library Library/LaunchDaemons sudoers.d
+    build build/services build/services/bin build/queue-builder build/queue-tester Library Library/LaunchDaemons sudoers.d
 printf %s "$2" > bin/double
 chmod 755 bin/double
 for name in id stat ls sudo shasum visudo chown lockf sync launchctl sleep; do
@@ -91,17 +95,29 @@ printf 'reboot 1' > reboot
 printf 'bridge 1' > seat/services/bin/bridge
 printf 'deploy 1' > seat/services/bin/deploy
 printf lock > seat/services/deploy.toml
+for unit in builder tester; do printf '%s 1' "$unit" > "build/services/bin/$unit"; done
 echo staff > state/groups
+echo 0 > state/me
 : > state/acl
 echo 471 > state/owner
 old() {
-    printf 'system/%s = {\n\tpath = %s\n\tprogram = %s\n\tusername = _seat\n%s}\n' "$1" \
-        "$PWD/Library/LaunchDaemons/org.hgl-ai.v3.$1.plist" "$PWD/launch-$1" "$2" \
-        > "state/loaded.org.hgl-ai.v3.$1"
+    plist=$PWD/Library/LaunchDaemons/org.hgl-ai.v3.$1.plist
+    printf 'system/%s = {\n\tpath = %s\n\tprogram = %s\n\tusername = %s\n%s}\n' "$1" \
+        "$plist" "$PWD/launch-$1" "$2" "$3" > "state/loaded.org.hgl-ai.v3.$1"
+    printf '<key>%s</key><string>%s</string>\n' Label "org.hgl-ai.v3.$1" UserName "$2" > "$plist"
+    echo "<array><string>$PWD/launch-$1</string><string>run</string></array>" >> "$plist"
+    chmod 600 "$plist"
 }
-old bridge '	pid = 5
+runs='	pid = 5
 '
-old deploy ''
+old bridge _seat "$runs"
+old deploy _seat ''
+if [ "$4" = workers ]; then
+    old builder _build "$runs"
+    old tester _build "$runs"
+    : > build/queue-builder/ready
+    : > build/queue-tester/ready
+fi
 : > seat/queue-bridge/ready
 "#;
 
@@ -113,17 +129,25 @@ old deploy ''
 
     impl Mac {
         fn new() -> Self {
+            Self::of(false)
+        }
+        fn of(workers: bool) -> Self {
             let dir = OwnedDir::new("mac-pairs").unwrap();
             let root = dir.path().canonicalize().unwrap();
             let at = root.to_str().unwrap();
             let made = Command::new("/bin/sh")
                 .args(["-euc", SETUP, "setup", at, DOUBLE, HELPER])
+                .arg(if workers { "workers" } else { "" })
                 .status()
                 .unwrap();
             assert!(made.success());
             let mut plan = plan("/srv/reviewed/helper", &digest(HELPER.as_bytes()));
             plan.verify_seconds = 1;
-            let printed = plan.render(&facts(at, "bridge 1", "deploy 1")).unwrap();
+            let mut facts = facts(at, "bridge 1", "deploy 1");
+            if workers {
+                with_workers(&mut plan, &mut facts);
+            }
+            let printed = plan.render(&facts).unwrap();
             let mut script = printed;
             for (from, to) in [
                 ("PATH=/usr/bin", format!("PATH={at}/bin:/usr/bin")),
@@ -151,7 +175,13 @@ old deploy ''
             }
         }
         fn run(&self) -> Result<String> {
-            let out = Command::new("/bin/sh").arg(&self.script).output()?;
+            self.call(&[])
+        }
+        fn call(&self, args: &[&str]) -> Result<String> {
+            let out = Command::new("/bin/sh")
+                .arg(&self.script)
+                .args(args)
+                .output()?;
             let said = [out.stdout, out.stderr].concat();
             let said = String::from_utf8(said)?;
             ensure!(out.status.success(), "{said}");
@@ -265,7 +295,7 @@ old deploy ''
         fs::write(&reboot, "other").unwrap();
         let e = mac.run().unwrap_err().to_string();
         assert!(e.contains("is not the reviewed file"), "{e}");
-        assert!(mac.there("units/deploy") && !mac.there("units/deploy/hgl-ai-reboot"));
+        assert!(!mac.there("units"));
         assert!(!mac.there("sudoers.d/hgl-v3-mac-units"));
         assert_eq!(mac.calls(), Vec::<String>::new());
         fs::write(&reboot, "reboot 1").unwrap();
@@ -285,6 +315,86 @@ old deploy ''
             2
         );
         assert!(!calls.iter().any(|c| c.starts_with("kill")));
+    }
+
+    #[test]
+    fn the_workers_move_one_after_the_other_as_their_own_login() {
+        let mac = Mac::of(true);
+        // Before root's step each login can look, and changes nothing.
+        for (me, not) in [
+            ("472", "only _seat and root"),
+            ("471", "only _build and root"),
+        ] {
+            fs::write(mac.root.join("state/me"), me).unwrap();
+            let said = mac.call(&["check"]).unwrap();
+            assert!(said.contains(not) && said.contains("DONE"), "{said}");
+            assert!(mac.run().unwrap_err().to_string().contains("root runs"));
+        }
+        fs::write(mac.root.join("state/me"), "0").unwrap();
+        let said = mac.call(&["check"]).unwrap();
+        assert!(!said.contains("not checked"), "{said}");
+        assert!(!mac.there("units") && mac.calls().is_empty());
+        fs::remove_file(mac.root.join("state/logins")).unwrap();
+
+        mac.run().unwrap();
+        let mut wanted = vec!["disable deploy".to_owned(), "bootout deploy".into()];
+        for unit in SERVICES {
+            for call in ["disable", "kill", "bootout"] {
+                wanted.push(format!("{call} {unit}"));
+            }
+            wanted.push(format!("enable {unit}-a"));
+            wanted.push(format!("bootstrap {unit}-a"));
+        }
+        wanted.extend(["enable deploy-agent".into(), "bootstrap deploy-agent".into()]);
+        assert_eq!(mac.calls(), wanted);
+        for unit in WORKERS {
+            assert!(!mac.there(&format!("build/queue-{unit}/ready")));
+            assert_eq!(mac.read(&format!("units/{unit}/bin/{unit}")), format!("{unit} 1"));
+            let job = mac.read(&format!("state/loaded.org.hgl-ai.v3.{unit}-a"));
+            assert!(job.contains("username = _build"), "{job}");
+        }
+        // Each home is read as its own login.
+        let logins = mac.read("state/logins");
+        assert!(logins.contains("#471") && logins.contains("#472"));
+        // Again: nothing starts beside what runs.
+        mac.run().unwrap();
+        let calls = mac.calls();
+        let changed = |c: &&String| !c.starts_with("enable") && !c.starts_with("disable");
+        assert_eq!(calls.iter().find(changed), None, "{calls:?}");
+    }
+
+    #[test]
+    fn the_way_back_starts_the_jobs_of_the_bootstrap_and_can_be_repeated() {
+        let mac = Mac::of(true);
+        assert!(mac.call(&["back"]).unwrap().contains("nothing is there"));
+        mac.run().unwrap();
+        mac.calls();
+        // One job does not come back. The next run goes on from there.
+        let refuse = mac.root.join("state/refuse.org.hgl-ai.v3.builder");
+        fs::write(&refuse, "").unwrap();
+        let e = mac.call(&["back"]).unwrap_err().to_string();
+        assert!(e.contains("did not load org.hgl-ai.v3.builder"), "{e}");
+        assert!(mac.there("units") && !mac.there("sudoers.d/hgl-v3-mac-units"));
+        assert!(!mac.there("state/loaded.org.hgl-ai.v3.deploy-agent"));
+        fs::remove_file(refuse).unwrap();
+        mac.calls();
+        let said = mac.call(&["back"]).unwrap();
+        assert!(said.contains("DONE"), "{said}");
+        let calls = mac.calls();
+        assert!(!calls.contains(&"bootstrap bridge".to_owned()), "{calls:?}");
+        for unit in SERVICES {
+            let home = if unit == BRIDGE { "seat" } else { "build" };
+            assert!(mac.there(&format!("{home}/queue-{unit}/ready")));
+            assert!(mac.there(&format!("state/loaded.org.hgl-ai.v3.{unit}")));
+            assert!(!mac.there(&format!("state/loaded.org.hgl-ai.v3.{unit}-a")));
+            let boot = format!("Library/LaunchDaemons/org.hgl-ai.v3.{unit}-a.pair.plist");
+            assert!(!mac.there(&boot));
+        }
+        assert!(!mac.there("units") && mac.there("units.back-1/builder/private/slot"));
+        // And there again.
+        mac.run().unwrap();
+        assert!(mac.there("state/loaded.org.hgl-ai.v3.tester-a"));
+        assert!(!mac.there("state/loaded.org.hgl-ai.v3.tester"));
     }
 
     /// A change of the Mac, and what the script says of it.
@@ -326,11 +436,16 @@ old deploy ''
             assert!(text.contains(from));
             fs::write(at(&name), text.replace(from, to)).unwrap();
         };
-        // From here on the units are there.
         foreign("deploy-agent", "_seat", "_seat");
         refused("of another definition");
-        assert!(mac.there("units/deploy"));
+        assert!(!mac.there("units/deploy"));
         fs::remove_file(at("state/loaded.org.hgl-ai.v3.deploy-agent")).unwrap();
+        // From here on the units are there.
+        let stage = at("units/deploy/stage");
+        fs::write(at("state/acl"), stage.to_str().unwrap()).unwrap();
+        refused("has an ACL");
+        assert!(mac.there("units/deploy"));
+        fs::write(at("state/acl"), "").unwrap();
         let settings = "seat/services/deploy.toml";
         let (stage, ending) = ("units/bridge/stage", "units/bridge/private/ending");
         let cases: [Case; 21] = [
