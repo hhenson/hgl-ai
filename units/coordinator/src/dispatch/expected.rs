@@ -132,7 +132,7 @@ impl Checked {
         } else if !job.enabled {
             return row;
         }
-        row["state"] = json!(match &state.newest {
+        row["state"] = json!(match state.current(now, set) {
             _ if state.late => self.cause(),
             Some(pass) if problem.is_none() => {
                 row["started_at"] = json!(pass.started_at);
@@ -227,7 +227,11 @@ async fn report(
             let state = before
                 .remove(&key(&job.schedule, &job.repo))
                 .unwrap_or_default()
-                .from(job.unit.as_deref().unwrap_or(&job.source));
+                .from(&format!(
+                    "{}/{}",
+                    job.source,
+                    job.unit.as_deref().unwrap_or_default()
+                ));
             let known = state.newest.as_ref().map(|p| p.due);
             let seen = job.seen(hub, known, at).await.map_err(|_| ());
             let (state, action) = late::decide(state, seen, at, &set);
@@ -376,6 +380,8 @@ pub struct Monitor {
     last: Option<Time>,
     paused: bool,
     followed: BTreeSet<String>,
+    /// Seconds between checks by the last rules read, whatever else failed.
+    interval: Option<u64>,
 }
 
 impl Monitor {
@@ -397,6 +403,8 @@ impl Monitor {
         };
         let now = hub.clock().now();
         let progress = seconds(&doc, "progress_seconds", 300);
+        let interval = seconds(&doc, "check_seconds", 60).min(progress);
+        self.interval = Some(interval);
         let paused = doc.value["tasks_in_hand"] == 0;
         let due = self.last.is_none_or(|last| {
             (now - last).num_seconds() >= 0 && (now - last).num_seconds() as u64 >= progress
@@ -434,7 +442,7 @@ impl Monitor {
             self.last = Some(now);
         }
         self.paused = paused;
-        Ok(seconds(&doc, "check_seconds", 60).min(progress))
+        Ok(interval)
     }
 
     /// What holds back the queue, and since when each task waits for no known
@@ -550,7 +558,6 @@ pub async fn watch(
     let clock = hub.clock();
     let mut changes = None;
     let mut failed = false;
-    let mut wait = 60;
     loop {
         tuning.refresh();
         if changes.is_none() {
@@ -558,10 +565,7 @@ pub async fn watch(
         }
         let start = clock.now();
         match Box::pin(monitor.check(hub.as_ref(), &kept, tuning.get())).await {
-            Ok(interval) => {
-                wait = interval;
-                failed = false;
-            }
+            Ok(_) => failed = false,
             Err(e) => {
                 if !failed {
                     let why = crate::redact::single_line(
@@ -573,7 +577,7 @@ pub async fn watch(
                 failed = true;
             }
         }
-        let at = i64::try_from(wait)
+        let at = i64::try_from(monitor.interval.unwrap_or(60))
             .ok()
             .and_then(Duration::try_seconds)
             .and_then(|d| start.checked_add_signed(d))

@@ -30,7 +30,7 @@ pub(super) struct Seen {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct State {
-    /// The producer that the passes are from.
+    /// The producer that the passes are from: the source and its unit.
     source: String,
     pub newest: Option<Pass>,
     /// Any pass ever began, also one that failed.
@@ -55,13 +55,25 @@ pub(super) enum Action {
     Close,
 }
 
+impl Settings {
+    /// When a pass, or a clock that starts, at `from` is no longer enough.
+    fn end(&self, from: i64) -> i64 {
+        from.saturating_add(self.period).saturating_add(self.grace)
+    }
+}
+
 impl State {
     fn overdue(&self, newest: Option<i64>, now: i64, set: &Settings) -> bool {
         let from = newest
             .max(self.since)
             .unwrap_or(i64::MIN)
             .max(set.first.saturating_sub(set.period));
-        set.on && now >= from.saturating_add(set.period).saturating_add(set.grace)
+        set.on && now >= set.end(from)
+    }
+
+    /// The newest pass, unless only a pause keeps the row from being late.
+    pub(super) fn current(&self, now: i64, set: &Settings) -> Option<&Pass> {
+        self.newest.as_ref().filter(|p| now < set.end(p.due))
     }
 
     /// The passes of another producer are no evidence for this one.

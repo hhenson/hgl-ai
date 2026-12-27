@@ -999,18 +999,21 @@ impl Rig {
         self.check_with_faults(&[key]).await
     }
 
-    async fn check_with_faults(&self, keys: &[&str]) -> Value {
-        use super::faulty_read_hub::FaultyReadHub;
+    fn without(&self, keys: &[&str]) -> super::faulty_read_hub::FaultyReadHub {
         let denied = |key: &str| hgl_ai_kit::HubError::Denied {
             subject: key.into(),
             who: "coordinator".into(),
         };
-        let faulty = FaultyReadHub {
+        super::faulty_read_hub::FaultyReadHub {
             inner: self.ctx.hub.clone(),
             list_error: None,
             extra_keys: Vec::new(),
             faults: keys.iter().map(|&k| (k.to_owned(), denied(k))).collect(),
-        };
+        }
+    }
+
+    async fn check_with_faults(&self, keys: &[&str]) -> Value {
+        let faulty = self.without(keys);
         let check = Monitor::default()
             .check(&faulty, &Default::default(), Default::default())
             .await;
@@ -1444,4 +1447,65 @@ async fn expected_work_reports_conflicting_entries_in_any_order() {
         r.later(180).await;
         assert_eq!(r.standing().len(), usize::from(enabled != [false, false]));
     }
+}
+
+#[tokio::test]
+async fn expected_work_source_and_unit_both_name_the_producer() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.play(&mut r.tick("first")).await;
+    r.end(&r.notes()[0], "clean").await;
+    assert_eq!(r.check_job().await["state"], "completed");
+    r.rules(|rules| {
+        let job = &mut rules["expected_work"]["jobs"][0];
+        job["source"] = json!("daily");
+        job["unit"] = json!("triage");
+    })
+    .await;
+    r.later(180).await;
+    assert_eq!(r.check_job().await["state"], "never_started");
+    assert_eq!(r.standing(), ["never_started"]);
+}
+
+#[tokio::test]
+async fn expected_work_after_a_pause_shows_no_expired_count() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let tick = r.counts_tick("first").await;
+    r.save_count("demo", &tick, "passed", 1).await;
+    r.later(10).await;
+    assert_eq!(r.check_job().await["count"], 3);
+    r.later(3770).await;
+    assert_eq!(r.check_job().await["state"], "overdue");
+    for places in [0, 3] {
+        r.rules(|rules| rules["tasks_in_hand"] = json!(places))
+            .await;
+        r.later(86400 * (1 - places / 3)).await;
+        let row = r.check_job().await;
+        assert_eq!(row["state"], "not_due", "{row}");
+        assert!(row.get("count").is_none(), "{row}");
+    }
+    assert_eq!(r.standing(), ["missing_tick"]);
+}
+
+#[tokio::test]
+async fn expected_work_keeps_its_cadence_while_the_queue_cannot_be_read() {
+    use futures::StreamExt;
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.p.clock.advance(chrono::Duration::seconds(175));
+    let mut reports = r.ctx.hub.doc_watch("doc.coordinator.work").await.unwrap();
+    let watch = tokio::spawn(hgl_ai_coordinator::expected::watch(
+        Monitor::default(),
+        Arc::new(r.without(&[POOL])),
+        Default::default(),
+        Default::default(),
+    ));
+    let first = reports.next().await.unwrap().unwrap();
+    assert_eq!(first.value["jobs"][0]["state"], "not_due");
+    // The rules ask for a check every 10 seconds.
+    r.p.clock.advance(chrono::Duration::seconds(10));
+    r.p.hub.until(|_| !r.alerts().is_empty()).await;
+    assert_eq!(r.standing(), ["missing_tick"]);
+    watch.abort();
 }
