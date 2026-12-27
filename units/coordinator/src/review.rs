@@ -112,6 +112,14 @@ impl Visit {
     }
 }
 
+/// The topic seat and the role that a Ready came from.
+fn topic(m: &Message) -> Option<(String, String)> {
+    match m.env.seat_parts.as_ref().map(|p| &p.seat) {
+        Some(hgl_ai_kit::Seat::Topic { name, .. }) => Some((name.clone(), m.env.role.clone()?)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Ready {
     at: u64,
@@ -517,11 +525,15 @@ impl History {
 
     /// Find the EVT of each Ready that an earlier version saved without it.
     pub async fn date(&mut self, hub: &dyn Hub) -> anyhow::Result<()> {
+        let seen = &self.seen;
         for (head, claims) in &mut self.ready {
             for r in claims.iter_mut().filter(|r| r.origin.is_none()) {
+                // Another Ready there, also of another task, was not seen.
                 let same = |m: &Message| {
                     let about = m.env.about.as_ref();
-                    about.is_some_and(|a| a.head.as_ref() == Some(head) && a.pr == r.pr)
+                    seen.contains(&m.env.id)
+                        && about.is_some_and(|a| a.head.as_ref() == Some(head) && a.pr == r.pr)
+                        && topic(m) == r.topic
                 };
                 let found = Origin::of_place(hub, &["evt.roles.ready"], r.at, same).await?;
                 r.origin = Some(found);
@@ -530,16 +542,24 @@ impl History {
         Ok(())
     }
 
-    /// The place of the Ready at this head that was selected, with its EVT.
-    pub fn ready_place(&self, head: &str, seq: u64) -> At {
-        let claims = self.ready.get(head).into_iter().flatten();
-        let places = claims.filter(|r| r.at == seq).map(|r| At {
-            seq,
-            origin: r.origin,
-        });
-        places
-            .reduce(At::or_newer)
-            .unwrap_or(At { seq, origin: None })
+    /// The place of the Ready that this candidate was selected by, with its
+    /// EVT. If that Ready is not known any more, its EVT is taken as gone.
+    pub fn ready_place(&self, task: &Task, rules: &Rules, c: &Candidate) -> At {
+        let gone = At {
+            seq: c.ready_at,
+            origin: Some(Origin::GONE),
+        };
+        match self.claimed(task, rules) {
+            Ok((pull, now, ready))
+                if pull.number == c.pr && now.head == Some(&c.head) && ready.at == c.ready_at =>
+            {
+                At {
+                    seq: ready.at,
+                    origin: ready.origin,
+                }
+            }
+            _ => gone,
+        }
     }
 
     pub fn ready(&mut self, m: &Message, origin: Origin) -> Result<bool, &'static str> {
@@ -548,12 +568,7 @@ impl History {
         if !self.seen.insert(m.env.id.clone()) {
             return Ok(false);
         }
-        let topic = match m.env.seat_parts.as_ref().map(|p| &p.seat) {
-            Some(hgl_ai_kit::Seat::Topic { name, .. }) => {
-                Some((name.clone(), m.env.role.clone().unwrap()))
-            }
-            _ => None,
-        };
+        let topic = topic(m);
         let claims = self.ready.entry(head.clone()).or_default();
         if let Some(claim) = claims
             .iter_mut()

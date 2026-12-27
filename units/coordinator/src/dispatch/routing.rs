@@ -1341,7 +1341,7 @@ impl Handling<'_> {
                     if let Some(d) = dispute {
                         return Ok(Some(dispute::ask(&j.row, c, d, &facts, &pool, &tuning)));
                     }
-                    let open = facts.open_finding.then(|| facts.last_finding()).flatten();
+                    let open = facts.open_finding;
                     let next = match &doc {
                         Some(doc) => {
                             plan_item(&j.row, c, doc, &facts, &pool, base, tuning, read, &mut last)?
@@ -1408,7 +1408,7 @@ impl Handling<'_> {
             .map(|(c, (evidence, newest))| Ask {
                 change: c,
                 evidence,
-                newest: newest.or_newer(j.row.review.ready_place(&c.head, c.ready_at)),
+                newest: newest.or_newer(j.row.review.ready_place(task, &rules, c)),
                 rules: rules_doc.revision,
                 main,
                 known,

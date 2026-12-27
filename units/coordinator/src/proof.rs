@@ -362,8 +362,9 @@ pub(crate) struct Checked<'a> {
     /// This visit's findings from the reviewers that were asked, oldest first.
     pub objections: Vec<&'a Seen>,
     pub conflict: bool,
-    /// The newest finding has no later clean receipt that the matched rule takes.
-    pub open_finding: bool,
+    /// The place of the newest finding, if no later clean receipt that the
+    /// matched rule takes answers it.
+    pub open_finding: Option<u64>,
     /// The newest place of a credited receipt or signoff at this head.
     pub evidence: u64,
     /// The newest of those places, across an EVT that was remade.
@@ -678,8 +679,8 @@ impl Proofs {
         let mut answered = BTreeMap::new();
         let mut revoked = BTreeSet::new();
         let mut unrequested = BTreeSet::new();
-        let mut last_finding = None;
-        let mut earlier_finding = None;
+        let mut findings = Vec::new();
+        let mut earlier_findings = Vec::new();
         let mut signed_at = 0;
         let mut newest = At::default();
         let mut signoff_unproved = false;
@@ -757,9 +758,9 @@ impl Proofs {
             // of any stage credit. A copied answer retains its first place.
             if s.verdict == "findings" {
                 if here {
-                    last_finding = Some(s.seq);
+                    findings.push(s.at());
                 } else if s.head != c.head {
-                    earlier_finding = Some(s.seq);
+                    earlier_findings.push(s.at());
                 }
             }
             let Some(reviewer) = s.reviewer.as_ref().filter(|_| !unproved) else {
@@ -808,15 +809,19 @@ impl Proofs {
             given.push((receipt(s, key, Carry::Exact), s));
         }
         let evidence = given.iter().map(|(r, _)| r.seq).max().unwrap_or(0);
-        let found_here = last_finding;
+        // They are in the order of their EVT, which tells what is newest. The
+        // judge knows no EVT, so it gets the highest place of them all.
+        let highest = |found: &[At]| found.iter().map(|at| at.seq).max();
+        let mut last_finding = highest(&findings);
+        let found_here = findings.last().copied();
         let mut found_before = None;
         if let Some(after) = carry
             && let Some(old) = past.iter().rev().find(|s| s.head != c.head)
             && !split.contains(&old.head)
             && !self.review_conflicts.contains(&(c.pr, old.head.clone()))
         {
-            found_before = earlier_finding;
-            last_finding = last_finding.max(earlier_finding);
+            found_before = earlier_findings.last().copied();
+            last_finding = last_finding.max(highest(&earlier_findings));
             for s in past
                 .iter()
                 .filter(|s| s.head == old.head && s.at().newer(&after))
@@ -856,15 +861,21 @@ impl Proofs {
         // Only a review that the lander would count answers a finding (#3537),
         // and one of the earlier head says nothing of one at this head (#3314).
         let policy = rules.review.as_ref();
-        let open = |found: Option<u64>, exact: bool| {
-            let answers = |r: &Receipt, at| {
-                r.seq > at
+        let open = |found: Option<At>, exact: bool| {
+            let answers = |r: &Receipt, s: &Seen, at: &At| {
+                s.at().newer(at)
                     && (!exact || r.carry == Carry::Exact)
                     && takes(policy, &change, r, &Tuning::default())
             };
-            found.is_some_and(|at| !receipts.iter().any(|r| answers(r, at)))
+            let answered = |at: &At| {
+                receipts
+                    .iter()
+                    .zip(&sources)
+                    .any(|(r, s)| answers(r, s, at))
+            };
+            found.filter(|at| !answered(at)).map(|at| at.seq)
         };
-        let open_finding = open(found_here, true) || open(found_before, false);
+        let open_finding = open(found_here, true).or_else(|| open(found_before, false));
         Ok(Checked {
             change,
             receipts,
@@ -912,13 +923,6 @@ impl Checked<'_> {
         past.filter(|s| s.request.is_none_or(|q| q <= through))
             .map(|s| s.seq)
             .collect()
-    }
-
-    pub fn last_finding(&self) -> Option<u64> {
-        match self.change.last_finding {
-            Fact::Known(at) => at,
-            _ => None,
-        }
     }
 
     pub fn latest(&self, seat: &Seat, head: &str, binding: &Binding) -> Option<u64> {

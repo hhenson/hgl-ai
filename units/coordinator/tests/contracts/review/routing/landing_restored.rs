@@ -447,3 +447,155 @@ async fn an_older_ready_that_comes_late_hides_no_disagreement() {
     assert!(said[0].contains("the lander finds no review"), "{said:?}");
     keeps_contracts(&mut p, &unit);
 }
+
+/// The lander did not come to judge the review, nor the signoff.
+fn blocked(seq: u64) -> Message {
+    let mut m = stands(seq, LATER, "missing");
+    let lines = m.body["lines"].as_array_mut().unwrap();
+    let line = lines.iter_mut().find(|l| l["name"] == "pull request");
+    line.unwrap()["status"] = json!("missing");
+    m
+}
+
+#[tokio::test]
+async fn a_status_without_a_review_is_not_taken_for_an_unmarked_one_that_holds() {
+    // An older row does not have the whole status, but only the step.
+    for whole in [true, false] {
+        let (mut p, unit, ctx, _a) = queued(carries).await;
+        give(&ctx, &re(&p, stands(91, LATER, "holds"))).await;
+        unmark(&ctx).await;
+        if !whole {
+            revise(&p, "coordinator", "doc.coordinator.pool", |v| {
+                let said = v["row"]["refusals"].as_object_mut().unwrap();
+                assert!(said.remove("heard").is_some());
+            })
+            .await;
+        }
+        let mut missing = re(&p, stands(53, LATER, "missing"));
+        let mut last = re(&p, blocked(91));
+        last.env.id = "fresh-blocked".into();
+        remake(&p);
+        upgrade(&p, 51);
+        inject(&p, &mut missing);
+        upgrade(&p, 89);
+        inject(&p, &mut last);
+        assert_eq!((missing.place.seq, last.place.seq), (53, 91));
+        for (m, at) in [(&missing, 53), (&last, 91)] {
+            give(&ctx, m).await;
+            let step = land(&ctx).await;
+            assert_eq!(
+                (&step["status"], &step["denied_at"]),
+                (&json!([at, null]), &json!(53)),
+                "{whole}"
+            );
+            assert_eq!(asks(&p).len(), 2, "{whole}");
+        }
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_another_request_does_not_date_an_unmarked_denial() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    give(&ctx, &re(&p, stands(91, LATER, "missing"))).await;
+    assert_eq!(asks(&p).len(), 2);
+    unmark(&ctx).await;
+    remake(&p);
+    upgrade(&p, 89);
+    let mut other = names(stands(91, LATER, "missing"), "other-ask");
+    other.env.id = "other-missing".into();
+    inject(&p, &mut other);
+    assert_eq!(other.place.seq, 91);
+    give(&ctx, &receipt(&asks(&p)[1], 54, NEON, "clean")).await;
+    let row = standing(&ctx).await;
+    assert_eq!(row["routing"]["land"]["denied_at"], 91);
+    assert!(row["routing"]["review"].is_null());
+    assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_answer_to_another_request_does_not_date_an_unmarked_signoff_cutoff() {
+    let (mut p, unit, ctx, _a) = console_asked().await;
+    give(&ctx, &arch(45, HEAD)).await;
+    give(&ctx, &names(entries::signs(91, "missing"), "console-ask")).await;
+    assert!(!standing(&ctx).await["routing"]["signoff"].is_null());
+    unmark(&ctx).await;
+    remake(&p);
+    upgrade(&p, 89);
+    let mut other = names(entries::signs(91, "missing"), "other-ask");
+    other.env.id = "other-missing".into();
+    inject(&p, &mut other);
+    assert_eq!(other.place.seq, 91);
+    let mut signed = arch(55, HEAD);
+    signed.env.id = "signed-again".into();
+    signed.body["evidence"] = json!("Read again at this head.");
+    give(&ctx, &signed).await;
+    assert!(standing(&ctx).await["routing"]["signoff"].is_null());
+    assert_eq!(told(&p).len(), 0);
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn another_ready_at_the_place_of_the_selected_one_hides_no_disagreement() {
+    // It names another PR, or it is the same claim and was not taken in yet.
+    for foreign in [true, false] {
+        let (mut p, unit, ctx, _a) = queued_at(|_| (), 81).await;
+        give(&ctx, &ready(80, HEAD, Some(40))).await;
+        if !foreign {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        let mut other = ready(80, HEAD, Some(if foreign { 41 } else { 40 }));
+        other.env.id = "other-ready".into();
+        if foreign {
+            let done = lands().handle(&ctx, &other).await;
+            assert!(matches!(done, Handled::Refused(_)), "{done:?}");
+        } else {
+            upgrade(&p, 78);
+            inject(&p, &mut other);
+            assert_eq!(other.place.seq, 80);
+        }
+        give(&ctx, &re(&p, stands(53, MAIN, "missing"))).await;
+        let said = told(&p);
+        assert_eq!(said.len(), 1, "{foreign} {said:?}");
+        assert!(said[0].contains("the lander finds no review"), "{said:?}");
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// A finding whose stamp is not proved. It earns no credit for a stage.
+fn found(p: &Player, seq: u64) -> Message {
+    let mut m = receipt(&asks(p)[0], seq, NEON, "findings");
+    m.env.id = format!("found-{seq}");
+    m.body["reviewer"]["role"] = json!("review-other");
+    m.body["evidence"] = json!(format!("P2 found at {seq}"));
+    m
+}
+
+#[tokio::test]
+async fn a_finding_of_todays_evt_does_not_reopen_the_landing_for_an_old_review() {
+    let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let clean = receipt(&asks(&p)[0], 70, NEON, "clean");
+    give(&ctx, &found(&p, 80)).await;
+    give(&ctx, &clean).await;
+    assert!(asked(&p).is_empty());
+    remake(&p);
+    give(&ctx, &found(&p, 53)).await;
+    let row = standing(&ctx).await;
+    assert_eq!(row["proofs"]["seen"].as_object().unwrap().len(), 3);
+    assert!(asked(&p).is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_old_review_does_not_answer_a_finding_of_todays_evt() {
+    let (mut p, unit, ctx, _a) = queued_at(|_| (), 70).await;
+    assert!(standing(&ctx).await["routing"]["review"].is_null());
+    remake(&p);
+    give(&ctx, &found(&p, 53)).await;
+    assert!(!standing(&ctx).await["routing"]["review"].is_null());
+    keeps_contracts(&mut p, &unit);
+}

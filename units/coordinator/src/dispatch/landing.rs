@@ -248,33 +248,59 @@ impl Land {
     }
 
     /// Find the EVT of each place that an earlier version saved without it.
-    async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
-        let o = &self.origins;
-        // A denial and a signoff that did not count can be of the step before,
-        // whose request is not known here.
-        let origins = Origins {
-            status: self
-                .origin(hub, self.status.0, o.status, |w| self.says(w))
-                .await?,
-            denied: self
-                .origin(hub, self.denied_at, o.denied, Word::denies)
-                .await?,
-            missing: self
-                .origin(hub, self.missing.unwrap_or(0), o.missing, |w| {
-                    matches!(w, Word::Status(..)) && self.names(w.request()) && w.denies()
-                })
-                .await?,
-            unsigned: self
-                .origin(hub, self.unsigned.unwrap_or(0), o.unsigned, |w| {
-                    self.names(w.request()) && w.unsigned()
-                })
-                .await?,
-            signoff: self
-                .origin(hub, self.signoff_after, o.signoff, Word::unsigned)
-                .await?,
-        };
-        self.origins = origins;
+    async fn date(&mut self, hub: &dyn Hub, said: &Refusals) -> Result<()> {
+        // The status as it was saved, with its EVT, tells more than the step.
+        let entry = self.entry.as_ref().unwrap_or(&self.request);
+        let heard = said.heard(entry).filter(|a| {
+            a.seq == self.status.0 && a.pr == self.pr && a.head.as_ref() == Some(&self.head)
+        });
+        let known = self.origins.status.or(heard.and_then(|a| a.origin));
+        self.origins.status = self
+            .origin(hub, self.status.0, known, |w| self.says(w))
+            .await?;
+
+        // What the newest status found is of its EVT.
+        let status = |seq| self.origins.status.filter(|_| seq == self.status.0);
+        let seq = self.missing.unwrap_or(0);
+        let known = self.origins.missing.or(status(seq));
+        self.origins.missing = self
+            .origin(hub, seq, known, |w| {
+                matches!(w, Word::Status(..)) && self.names(w.request()) && w.denies()
+            })
+            .await?;
+        let status = |seq| self.origins.status.filter(|_| seq == self.status.0);
+        let seq = self.unsigned.unwrap_or(0);
+        let known = self.origins.unsigned.or(status(seq));
+        self.origins.unsigned = self
+            .origin(hub, seq, known, |w| self.names(w.request()) && w.unsigned())
+            .await?;
+
+        // A cutoff can be older than the newest status, or of a step before.
+        // An answer to a request that this step does not know proves nothing.
+        let missing = self.origins.missing;
+        let missing = missing.filter(|_| self.missing == Some(self.denied_at));
+        self.origins.denied = self
+            .origin(hub, self.denied_at, self.origins.denied.or(missing), |w| {
+                self.knows(w.request()) && w.denies()
+            })
+            .await?;
+        let unsigned = self.origins.unsigned;
+        let unsigned = unsigned.filter(|_| self.unsigned == Some(self.signoff_after));
+        let known = self.origins.signoff.or(unsigned);
+        self.origins.signoff = self
+            .origin(hub, self.signoff_after, known, |w| {
+                self.knows(w.request()) && w.unsigned()
+            })
+            .await?;
         Ok(())
+    }
+
+    /// Whether this request is of an entry that the step stood in, its own ask
+    /// or the entry of the step before.
+    fn knows(&self, request: Option<&str>) -> bool {
+        self.names(request)
+            || request == Some(self.request.as_str())
+            || (request.is_some() && request == self.prior.as_deref())
     }
 
     /// The EVT of this place, if it is `known` or EVT holds the same word there.
@@ -302,7 +328,9 @@ impl Land {
         (a.pr == self.pr && a.head.as_ref() == Some(&self.head)).then_some(Word::Status(a))
     }
 
-    /// Whether the step holds what this answer says, as its newest status.
+    /// Whether the step holds what this answer says, as its newest status. The
+    /// step does not tell a finding that was not judged from one that holds, so
+    /// a status with such a finding is never known to be the same.
     fn says(&self, w: &Word) -> bool {
         if !self.names(w.request()) {
             return false;
@@ -318,7 +346,7 @@ impl Land {
         let chain = self.status.1.as_ref();
         let reviewed = match review {
             Review::Holds => self.missing.is_none() && chain.is_none() && self.denied_at == 0,
-            Review::Unjudged => self.missing.is_none() && chain.is_none(),
+            Review::Unjudged => false,
             Review::Breaks(at) => chain == Some(at),
             Review::Missing => missing,
             Review::Wrote(wrote) => missing && wrote.iter().all(|f| self.wrote.contains(f)),
@@ -326,7 +354,7 @@ impl Land {
         reviewed
             && match signoff {
                 Signoff::Holds => self.unsigned.is_none() && self.signoff_after == 0,
-                Signoff::Unjudged => self.unsigned.is_none(),
+                Signoff::Unjudged => false,
                 Signoff::Missing => self.unsigned == Some(a.seq),
             }
     }
@@ -645,7 +673,7 @@ pub(super) fn reviewed(
 ) -> bool {
     match doc {
         // Whatever the policy asks after findings, an open one stops the ask.
-        _ if facts.conflict || facts.open_finding => false,
+        _ if facts.conflict || facts.open_finding.is_some() => false,
         Some(doc) => judge_held(Ok(doc), &facts.change, &facts.receipts, tuning, held).holds(),
         None => true,
     }
@@ -674,9 +702,9 @@ impl routing::Routing {
     }
 
     /// See `Row::date`.
-    pub(super) async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+    pub(super) async fn date(&mut self, hub: &dyn Hub, said: &Refusals) -> Result<()> {
         match &mut self.land {
-            Some(land) => land.date(hub).await,
+            Some(land) => land.date(hub, said).await,
             None => Ok(()),
         }
     }

@@ -372,7 +372,7 @@ impl Row {
         self.refusals.date(hub).await?;
         self.proofs.date(hub).await?;
         self.review.date(hub).await?;
-        self.routing.date(hub).await
+        self.routing.date(hub, &self.refusals).await
     }
 
     /// State reads the same events and can be behind. That ends by itself, so
