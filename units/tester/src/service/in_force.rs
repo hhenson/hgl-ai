@@ -68,7 +68,7 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
         } else {
             match h.doc_create(&key(&next), retry.clone()).await {
                 Ok(_) => {
-                    worker.dispatch(next);
+                    worker.for_run(&retry).dispatch(next);
                     return Ok(());
                 }
                 Err(HubError::Conflict { .. }) => get(h, &next).await?,
@@ -81,7 +81,7 @@ async fn retry_gate(worker: &Worker, h: &dyn Hub, r: &Value, id: &str) -> Result
         }
         Worker::check_replay(&saved, &retry)?;
         if saved["status"] == "queued" && worker.owns(&saved) {
-            worker.dispatch(next);
+            worker.for_run(&saved).dispatch(next);
         }
         return Ok(());
     }
