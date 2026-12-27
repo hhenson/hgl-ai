@@ -299,16 +299,65 @@ mod tests {
         Ok((gate, format!("20261219-101502-{:06x}", hash & 0xffffff)))
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn closure_ends_a_gate_retry_whose_create_reply_was_lost_at_startup() -> Result<()> {
+    async fn close_and_reopen(p: &Player, w: &Worker, h: &dyn Hub, id: &str) -> Result<Value> {
         use crate::examples::{example, message};
 
+        let t = task(&get(h, id).await?.value).unwrap();
+        let mut close = example(p, "evt.coordinator.decision.v2", "assign.json");
+        close["env"]["about"] = t.clone();
+        close["body"]["action"] = "closed".into();
+        w.handle(h, &message(&close)).await?;
+        closing::open_again(h, &t, 2).await?;
+        let ended = get(h, id).await?.value;
+        assert_eq!(ended["status"], "not-run");
+        assert_eq!(ended["closed"], true);
+        assert_eq!(ended["gone"], true);
+        Ok(ended)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gate_collision_preserves_a_binding_with_a_lost_create_reply() -> Result<()> {
         let e = Examples::new();
         let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
         let h = p.connect("tester");
         let dir = tempfile::tempdir()?;
-        let (gate, retry) = withheld_gate(&p, &worker(dir.path())).await?;
-        let t = task(&gate).unwrap();
+        let w = worker(dir.path());
+        w.start(h.clone()).await?;
+        w.finish_discovery().await;
+        let place = w.enter("busy");
+        place.acquire(&Cancel::default()).await?;
+        let (gate, occupied) = withheld_gate(&p, &w).await?;
+        let run = plan::repeat(h.as_ref(), "test-a", &occupied, &gate);
+        let binding = "doc.tester.request.occupied";
+        let saved = json!({"id":occupied,"submission":run});
+        h.doc_create(binding, saved).await?;
+        let known = BTreeSet::new();
+        let cut = crate::cut::Cut::new(h.clone());
+        drop(cut.hold_create_reply(&key(&occupied)));
+        let lost = w.restore_binding(cut.as_ref(), binding, &known, None).await;
+        assert!(unreachable(&lost.unwrap_err()));
+        assert_eq!(get(h.as_ref(), &occupied).await?.value, run);
+
+        // The gate must skip the occupied ID without claiming its pending write.
+        w.recover(h.as_ref(), OLD).await?;
+        assert_eq!(get(h.as_ref(), &occupied).await?.value, run);
+        let ended = close_and_reopen(&p, &w, cut.as_ref(), &occupied).await?;
+        let resumed = w.restore_binding(h.as_ref(), binding, &known, None).await?;
+        assert_eq!(resumed, Some(()));
+        assert!(w.at_work().is_empty());
+        assert_eq!(get(h.as_ref(), &occupied).await?.value, ended);
+        drop(place);
+        w.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closure_ends_a_gate_retry_whose_create_reply_was_lost_at_startup() -> Result<()> {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).map_err(anyhow::Error::msg)?;
+        let h = p.connect("tester");
+        let dir = tempfile::tempdir()?;
+        let (_, retry) = withheld_gate(&p, &worker(dir.path())).await?;
         let cut = crate::cut::Cut::new(h.clone());
         drop(cut.hold_create_reply(&key(&retry)));
         let w = worker(dir.path());
@@ -316,15 +365,7 @@ mod tests {
         w.finish_discovery().await;
         assert_eq!(get(h.as_ref(), &retry).await?.value["status"], "queued");
 
-        let mut close = example(&p, "evt.coordinator.decision.v2", "assign.json");
-        close["env"]["about"] = t.clone();
-        close["body"]["action"] = "closed".into();
-        w.handle(cut.as_ref(), &message(&close)).await?;
-        closing::open_again(h.as_ref(), &t, 2).await?;
-        let ended = get(h.as_ref(), &retry).await?.value;
-        assert_eq!(ended["status"], "not-run");
-        assert_eq!(ended["closed"], true);
-        assert_eq!(ended["gone"], true);
+        let ended = close_and_reopen(&p, &w, cut.as_ref(), &retry).await?;
 
         // The original gate's publication marks the end of the recovery attempt.
         let mut rows = h.doc_watch(&key(OLD)).await?;

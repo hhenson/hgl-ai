@@ -992,15 +992,11 @@ impl Worker {
         };
         // Keep dispatch ordered with the task closure fence.
         let mut intake = self.intake.lock().await;
-        // Closure may already have taken responsibility for this row. A
-        // delayed acknowledgement must not restore it after reassignment.
-        let mine = creating.is_none_or(|name| intake.finish_create(&name, id));
-        if mine {
-            self.register(&mut intake, id, saved);
-        }
+        self.register_create(&mut intake, creating, id, saved);
         intake.reserved.remove(id);
         Ok(reply)
     }
+
     // The caller holds the per-ID permit through registration. Leave the
     // entry for closure to reconcile if the outcome of the write is unknown.
     fn begin_create(&self, intake: &mut Intake, id: &str, r: &Value) -> Option<String> {
@@ -1008,6 +1004,20 @@ impl Worker {
         let ids = intake.creating.entry(name.clone()).or_default();
         ids.insert(id.into());
         Some(name)
+    }
+
+    // Call only after creation or a verified replay. Closure may already
+    // have taken responsibility for the row before the reply arrived.
+    fn register_create(
+        &self,
+        intake: &mut Intake,
+        creating: Option<String>,
+        id: &str,
+        saved: &Value,
+    ) {
+        if creating.is_none_or(|name| intake.finish_create(&name, id)) {
+            self.register(intake, id, saved);
+        }
     }
 
     fn register(&self, intake: &mut Intake, id: &str, saved: &Value) {
