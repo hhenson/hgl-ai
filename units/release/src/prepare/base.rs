@@ -15,7 +15,7 @@
 
 use std::sync::PoisonError;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use hgl_ai_kit::{
     Hub, HubError,
     clock::utc_stamp,
@@ -31,6 +31,7 @@ use crate::{
     cut::{self, From, Unknown, View},
     list::Entry,
     redact::line,
+    reviews,
     run::{self, Run},
     sources::wrong,
 };
@@ -196,6 +197,22 @@ impl Preparer {
         let Some(since) = &run.since else {
             return Ok(None);
         };
+        let tag = &since.tag;
+        let scheme = cut::scheme(r)?;
+        let version = r.how.version_of(tag);
+        if version.and_then(|v| scheme.parts(v)).is_none() {
+            let why = format!("the saved tag {tag} is not a release version");
+            return Err(wrong(why));
+        }
+        let check = |on: &str| {
+            if on != since.commit {
+                return Err(wrong(format!(
+                    "GitHub's tag {tag} was on {} when the run started, and is on {on} now",
+                    since.commit
+                )));
+            }
+            Ok(())
+        };
         let abandoned: Vec<_> = run.abandoned.iter().map(|a| a.version.clone()).collect();
         loop {
             let mut held = Held::read(self.hub.as_ref(), &r.repo).await?;
@@ -203,13 +220,17 @@ impl Preparer {
                 pin.run == run.id && pin.started_at == run.started_at && pin.stands.tag == since.tag
             });
             if let Some(pin) = own {
+                check(&pin.stands.on)?;
+                let on = self.github.tagged(&r.repo, tag).await;
+                let on = on.with_context(|| format!("GitHub's tag {tag} cannot be read"))?;
+                check(&on.commit)?;
                 return Ok(Some(pin.stands.clone()));
             }
-            let tag = &since.tag;
             let view = self.look(r, Some(tag), &abandoned, &held.record).await?;
             let stands = view
                 .stands()
                 .ok_or_else(|| wrong("the run has no last release"))?;
+            check(&stands.on)?;
             let next = view.next().map(|landing| &landing.commit);
             if let Some(first) = run.changes.first()
                 && next != Some(&first.commit)
@@ -226,8 +247,18 @@ impl Preparer {
                 started_at: run.started_at.clone(),
             });
             if held.save(self.hub.as_ref()).await? {
+                // Only the winner of the base revision may discard landing evidence.
+                self.prune_reviews(&r.repo, &view).await;
                 return Ok(Some(stands));
             }
+        }
+    }
+
+    pub(super) async fn prune_reviews(&self, repo: &str, view: &View) {
+        let out = view.released().iter().map(|l| l.commit.as_str()).collect();
+        let before = self.now() - self.figures().keep_receipts;
+        if let Err(e) = reviews::prune(self.hub.as_ref(), repo, &out, before).await {
+            tracing::warn!(%repo, why = %line(&format!("{e:#}")), "old rows are left");
         }
     }
 
