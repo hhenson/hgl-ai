@@ -863,6 +863,9 @@ async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
     let mut start = json!({"id":turn["id"],"phase":"started","started_at":turn["started_at"],
         "seat":seat,"role":role,"task":seat::task(&seat),"binding":turn["binding"],
         "host":binding["host"],"family":null,"can_write":false,"notes":[]});
+    if let Some(effort) = binding.get("effort") {
+        start["effort"] = effort.clone();
+    }
     for note in list(turn, "notes") {
         let mut row = json!({"id":note});
         if let Some(msg) = bus.hub.fetch(note.as_str().context("bad note")?).await? {
