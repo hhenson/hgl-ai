@@ -832,6 +832,25 @@ fn proc_mount_unrestricted(mountinfo: &str) -> bool {
 type ProcFdRead = std::io::Result<(Vec<PathBuf>, bool)>;
 
 #[cfg(any(target_os = "linux", test))]
+fn proc_workers_may_hold_fds(process: &Path) -> bool {
+    // An exited group leader can expose an empty fd directory while its workers
+    // still have files open. The thread count remains available in status.
+    match std::fs::read_to_string(process.join("status")) {
+        Ok(status) => {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Threads:"))
+                .and_then(|count| count.trim().parse::<u32>().ok())
+                != Some(1)
+        }
+        Err(error) if is_vanished(&error) => {
+            !std::fs::metadata(process).is_err_and(|error| is_vanished(&error))
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn scan_proc_lock(
     proc_root: &Path,
     target_id: (u64, u64),
@@ -857,10 +876,13 @@ fn scan_proc_lock(
         if pid == own_pid {
             saw_own = true;
         }
-        let fd_dir = entry.path().join("fd");
-        let (fds, partial_err) = match read_fds(&fd_dir) {
+        let process = entry.path();
+        let (fds, partial_err) = match read_fds(&process.join("fd")) {
             Ok(res) => res,
-            Err(e) if is_vanished(&e) => continue,
+            Err(e) if is_vanished(&e) => {
+                incomplete |= proc_workers_may_hold_fds(&process);
+                continue;
+            }
             Err(_) => {
                 incomplete = true;
                 continue;
@@ -869,13 +891,17 @@ fn scan_proc_lock(
         if partial_err {
             incomplete = true;
         }
+        let mut fd_view_lost = fds.is_empty();
         for fd in fds {
             match stat_fd(&fd) {
                 Ok(id) if id == target_id => return GitLockState::Held,
                 Ok(_) => {}
-                Err(e) if is_vanished(&e) => {}
+                Err(e) if is_vanished(&e) => fd_view_lost = true,
                 Err(_) => incomplete = true,
             }
+        }
+        if fd_view_lost {
+            incomplete |= proc_workers_may_hold_fds(&process);
         }
     }
     if incomplete || !saw_own {
@@ -3858,9 +3884,10 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let proc = temp.path();
-        std::fs::create_dir(proc.join("10")).unwrap();
-        std::fs::create_dir(proc.join("20")).unwrap();
-        std::fs::create_dir(proc.join("30")).unwrap();
+        for pid in ["10", "20", "30"] {
+            std::fs::create_dir(proc.join(pid)).unwrap();
+            std::fs::write(proc.join(pid).join("status"), "Threads:\t1\n").unwrap();
+        }
         let target = (7, 42);
         let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
@@ -3883,6 +3910,7 @@ mod tests {
             true,
             |d| {
                 if d.parent().unwrap().ends_with("20") {
+                    std::fs::remove_dir_all(proc.join("20")).unwrap();
                     Err(gone())
                 } else {
                     Ok((vec![], false))
@@ -3891,6 +3919,8 @@ mod tests {
             |_| Ok((1, 1)),
         );
         assert_eq!(state, GitLockState::Stale);
+        std::fs::create_dir(proc.join("20")).unwrap();
+        std::fs::write(proc.join("20/status"), "Threads:\t1\n").unwrap();
 
         // Denied fd directory with no match -> Unknown (never Stale).
         let state = scan_proc_lock(
@@ -3998,6 +4028,38 @@ mod tests {
             |_| Ok(target),
         );
         assert_eq!(state, GitLockState::Held);
+    }
+
+    #[test]
+    fn proc_lock_scan_is_incomplete_when_leader_fds_are_unavailable_with_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path();
+        for (pid, threads) in [("10", 1), ("20", 2)] {
+            std::fs::create_dir(proc.join(pid)).unwrap();
+            std::fs::write(
+                proc.join(pid).join("status"),
+                format!("Threads:\t{threads}\n"),
+            )
+            .unwrap();
+        }
+
+        for missing in [false, true] {
+            let state = scan_proc_lock(
+                proc,
+                (7, 42),
+                10,
+                true,
+                |dir| {
+                    if missing && dir.ends_with("20/fd") {
+                        return Err(std::io::ErrorKind::NotFound.into());
+                    }
+                    Ok((vec![], false))
+                },
+                |_| Ok((1, 1)),
+            );
+            assert_eq!(state, GitLockState::Unknown);
+            assert!(held_open_or_age(state, Some(std::time::Duration::ZERO)));
+        }
     }
 
     #[test]
