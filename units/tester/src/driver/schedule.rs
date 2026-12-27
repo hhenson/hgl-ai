@@ -389,7 +389,12 @@ impl<'a> Schedule<'a> {
                             .iter()
                             .any(|s| s.step.name == *name && s.group() != group)
                     });
-                    if self.summary.admission.as_ref().is_some_and(|a| !self.summary.waiting_jobs.contains_key(&a.step)) {
+                    if self
+                        .summary
+                        .admission
+                        .as_ref()
+                        .is_some_and(|a| !self.summary.waiting_jobs.contains_key(&a.step))
+                    {
                         self.summary.admission = None;
                     }
                     return Ok(self.dispatch(i, Some(permit)));

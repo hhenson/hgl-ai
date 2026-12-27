@@ -125,7 +125,7 @@ fn clean_steps(steps: &mut [StepSummary], roots: &[&Path]) {
 pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
     s.waiting_jobs.clear();
     s.held_jobs.clear();
-        s.admission = None;
+    s.admission = None;
     s.status = BuildStatus::NotRun;
     s.reason = Some(reason.into());
     s.ended_at = Some(utc_now_stamp());

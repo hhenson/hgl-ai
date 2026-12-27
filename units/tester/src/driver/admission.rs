@@ -191,7 +191,11 @@ impl State {
                 earlier.push(pair);
             }
         }
-        Some(Protection { gate, head, earlier })
+        Some(Protection {
+            gate,
+            head,
+            earlier,
+        })
     }
 
     fn notify(&mut self) {
@@ -836,7 +840,10 @@ impl Host {
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
-        BuildAdmission { host: self.clone(), gate:false }
+        BuildAdmission {
+            host: self.clone(),
+            gate: false,
+        }
     }
 }
 
@@ -868,7 +875,7 @@ impl BuildAdmission {
         state.next_id += 1;
         Client {
             run: String::new(),
-            gate:self.gate,
+            gate: self.gate,
             wait: Mutex::default(),
             host: self.host.clone(),
             id,
@@ -947,8 +954,17 @@ impl Client {
         let minimum = need.minimum;
         // Also covers a failed sample or an unavailable ledger.
         *self.wait.lock().unwrap() = Some(crate::build::Admission {
-            step: step.name.clone(), reason: if minimum > rules.total {"memory-pool"} else {"paused"}.into(),
-            request_bytes: minimum, pool_bytes: rules.total, available_bytes: None, ahead_bytes: None,
+            step: step.name.clone(),
+            reason: if minimum > rules.total {
+                "memory-pool"
+            } else {
+                "paused"
+            }
+            .into(),
+            request_bytes: minimum,
+            pool_bytes: rules.total,
+            available_bytes: None,
+            ahead_bytes: None,
         });
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
@@ -1085,16 +1101,19 @@ impl Client {
                 waiter.need = need;
             } else if queue {
                 let at = state.queue.partition_point(|w| w.gate || !self.gate);
-                state.queue.insert(at, Waiting {
-                    gate: self.gate,
-                    source: source.map(|(scope, s)| (scope.to_owned(), Box::new(s.clone()))),
-                    key,
-                    need,
-                    since: requested,
-                    prior: state.paused.remove(&key).unwrap_or_default(),
-                    watch: None,
-                    starved: None,
-                });
+                state.queue.insert(
+                    at,
+                    Waiting {
+                        gate: self.gate,
+                        source: source.map(|(scope, s)| (scope.to_owned(), Box::new(s.clone()))),
+                        key,
+                        need,
+                        since: requested,
+                        prior: state.paused.remove(&key).unwrap_or_default(),
+                        watch: None,
+                        starved: None,
+                    },
+                );
                 #[cfg(test)]
                 self.host.queued.notify_all();
             }
@@ -1146,14 +1165,23 @@ impl Client {
         // A gate need never wait for an ordinary request, even a protected one.
         // A small measured step still records its full grant for subsequent checks.
         let ahead = state.queue.iter().take_while(|w| w.key != key).find(|w| {
-            w.need.minimum <= total && (if self.gate != w.gate { w.gate } else {
-                request(&w.need) <= free.bytes || w.elapsed(now).queued >= rules.backfill
-            })
+            w.need.minimum <= total
+                && (if self.gate != w.gate {
+                    w.gate
+                } else {
+                    request(&w.need) <= free.bytes || w.elapsed(now).queued >= rules.backfill
+                })
         });
         if !need.small && (peer_ahead || ahead.is_some() || request(&need) > free.bytes) {
             if let Some(wait) = self.wait.lock().unwrap().as_mut() {
-                wait.reason = if peer_ahead || ahead.is_some() {"backfill"}
-                    else if request(&need) > left {"memory-pool"} else {"mem-available"}.into();
+                wait.reason = if peer_ahead || ahead.is_some() {
+                    "backfill"
+                } else if request(&need) > left {
+                    "memory-pool"
+                } else {
+                    "mem-available"
+                }
+                .into();
                 wait.ahead_bytes = ahead.map(|w| w.need.minimum);
                 wait.available_bytes = Some(free.bytes);
                 wait.request_bytes = request(&need);
@@ -2209,54 +2237,64 @@ mod tests {
 
     #[test]
     fn a_gate_passes_an_aged_ordinary_waiter_here_and_across_handover() {
-        for peer in [false,true] {
+        for peer in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let mut a=shared_gib(dir.path(),12);
-            let mut b=shared_gib(dir.path(),12);
-            let clocks=[a.script_clock(),b.script_clock()];
-            let ordinary=a.build().client(||{});
-            let gate=if peer {&b} else {&a}.build().for_gate(true).client(||{});
-            let held=ordinary.take(8<<30,false).unwrap();
-            assert!(ordinary.take(9<<30,true).is_none());
+            let mut a = shared_gib(dir.path(), 12);
+            let mut b = shared_gib(dir.path(), 12);
+            let clocks = [a.script_clock(), b.script_clock()];
+            let ordinary = a.build().client(|| {});
+            let gate = if peer { &b } else { &a }
+                .build()
+                .for_gate(true)
+                .client(|| {});
+            let held = ordinary.take(8 << 30, false).unwrap();
+            assert!(ordinary.take(9 << 30, true).is_none());
             clocks.iter().for_each(|at| at(121));
-            assert!(gate.take(5<<30,true).is_none());
-            assert!(gate.take(4<<30,false).is_some());
+            assert!(gate.take(5 << 30, true).is_none());
+            assert!(gate.take(4 << 30, false).is_some());
             drop(held);
-            assert!(ordinary.take(9<<30,true).is_none());
-            let first=gate.take(5<<30,true).unwrap();
-            assert!(ordinary.take(9<<30,true).is_none());
+            assert!(ordinary.take(9 << 30, true).is_none());
+            let first = gate.take(5 << 30, true).unwrap();
+            assert!(ordinary.take(9 << 30, true).is_none());
             drop(first);
-            assert!(ordinary.take(9<<30,true).is_some());
+            assert!(ordinary.take(9 << 30, true).is_some());
         }
     }
 
     #[test]
     fn live_figures_scale_only_measured_reservations_and_bypass_at_the_raw_peak() {
-        let (host,set)=adjustable(12);
-        let work=step("memcap_gb=8");
-        let other=host.build().client(||{});
-        let client=host.build().client(||{});
-        let ask=||client.admit_ready(0,"demo",&work).unwrap();
-        let full=other.take(12<<30,false).unwrap();
+        let (host, set) = adjustable(12);
+        let mut work = step("");
+        work.memcap_gb = Some(8);
+        let other = host.build().client(|| {});
+        let client = host.build().client(|| {});
+        let ask = || client.admit_ready(0, "demo", &work).unwrap();
+        let full = other.take(12 << 30, false).unwrap();
         assert!(ask().is_none());
-        set(&|r|{r.count_percent=50;r.small=0;});
+        set(&|r| {
+            r.count_percent = 50;
+            r.small = 0;
+        });
         assert!(ask().is_none());
-        assert_eq!(client.wait().unwrap().request_bytes,8<<30);
-        measured(&host,1,8);
+        assert_eq!(client.wait().unwrap().request_bytes, 8 << 30);
+        measured(&host, 1, 8);
         assert!(ask().is_none());
-        let wait=client.wait().unwrap();
-        assert_eq!(wait.reason,"memory-pool");
-        assert_eq!((wait.available_bytes,wait.request_bytes),(Some(0),640<<20));
-        set(&|r|r.small=1023<<20);
+        let wait = client.wait().unwrap();
+        assert_eq!(wait.reason, "memory-pool");
+        assert_eq!(
+            (wait.available_bytes, wait.request_bytes),
+            (Some(0), 640 << 20)
+        );
+        set(&|r| r.small = 1023 << 20);
         assert!(ask().is_none());
-        set(&|r|r.small=1024<<20);
-        let grant=ask().unwrap();
-        assert_eq!(grant.reserved,640<<20);
-        assert_eq!(grant.session_limit(work.memcap_bytes()),8<<30);
+        set(&|r| r.small = 1024 << 20);
+        let grant = ask().unwrap();
+        assert_eq!(grant.reserved, 640 << 20);
+        assert_eq!(grant.session_limit(work.memcap_bytes()), 8 << 30);
         drop(full);
-        assert!(other.take(12<<30,false).is_none());
+        assert!(other.take(12 << 30, false).is_none());
         drop(grant);
-        assert!(other.take(12<<30,false).is_some());
+        assert!(other.take(12 << 30, false).is_some());
     }
 
     #[test]
@@ -2569,13 +2607,19 @@ mod tests {
         }
         let mut host = Host::with_ledger(
             100,
-            || Ok(Capacity { bytes: FREE.load(Ordering::SeqCst) }),
+            || {
+                Ok(Capacity {
+                    bytes: FREE.load(Ordering::SeqCst),
+                })
+            },
             true,
             None,
         );
         let h = Arc::get_mut(&mut host).unwrap();
         h.readings = Some(Mutex::new(Readings::by(pass)));
-        h.clock = Some(Box::new(|_| Duration::from_millis(NOW.load(Ordering::SeqCst))));
+        h.clock = Some(Box::new(|_| {
+            Duration::from_millis(NOW.load(Ordering::SeqCst))
+        }));
         let held = host.build().client(|| {}).take(30, false).unwrap();
         held.registration()
             .record_start(Some("held".into()), Duration::ZERO);

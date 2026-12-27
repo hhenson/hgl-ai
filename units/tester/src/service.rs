@@ -385,16 +385,6 @@ async fn cancelled(cancel: &Cancel) {
     stop.notified().await
 }
 
-async fn acquire<'a>(
-    slots: &'a tokio::sync::Semaphore,
-    cancel: &Cancel,
-) -> Result<tokio::sync::SemaphorePermit<'a>> {
-    tokio::select! {
-        biased;
-        _=cancelled(cancel)=>bail!("ended"),
-        permit=slots.acquire()=>Ok(permit?)
-    }
-}
 pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for name in h.doc_keys(PREFIX).await? {
@@ -526,8 +516,7 @@ async fn override_before(h: &dyn Hub, request: &str, run: &Value) -> Result<Valu
     }
 }
 
-// Only active callers retain a lock. Run IDs and tasks use separate
-// maps so queuing work never waits for execution on the same task.
+// Only active callers retain a queue lock.
 #[derive(Clone, Default)]
 struct KeyLocks(Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>);
 
@@ -550,7 +539,6 @@ pub struct Worker {
     pub(crate) lane: Arc<Lane>,
     active: Active,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
-    tasks: KeyLocks,
     queues: KeyLocks,
     // A replacement owns its id from the leader write through creation,
     // including any interval where the write's outcome is unknown.
@@ -602,7 +590,6 @@ impl Worker {
         Self {
             lane: Arc::new(lane),
             active: Default::default(),
-            tasks: Default::default(),
             queues: Default::default(),
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
@@ -1020,15 +1007,7 @@ impl Worker {
         }
         let r = &d.value;
         let of = task(r).map(|t| t.to_string());
-        let lock = of.clone().map(|t| self.tasks.get(t));
         let turn = self.enter_run(id, of, crate::lane::landing(r));
-        let _task = match &lock {
-            Some(l) => Some(self.wait_for(h.as_ref(), id, l, cancel).await?),
-            None => None,
-        };
-        if lock.is_some() {
-            turn.step(line::At::Place);
-        }
         self.wait_for_place(h.as_ref(), &turn, cancel).await?;
         // The newer build can be known before its event has ended this run.
         replaced::check(h.as_ref(), r, &b).await?;

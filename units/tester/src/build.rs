@@ -449,9 +449,9 @@ pub struct Admission {
     pub reason: String,
     pub request_bytes: u64,
     pub pool_bytes: u64,
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead_bytes: Option<u64>,
 }
 

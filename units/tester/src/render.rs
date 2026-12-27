@@ -259,18 +259,23 @@ fn body(o: &mut String, s: &Summary, rows: Option<&[Value]>, width: usize, shown
             "mem-available" => "available host memory",
             _ => "step admission",
         };
-        let _ = write!(o, "  waiting: step {} waits for {reason} (needs {}, pool {}",
-            cut(&wait.step,60), size(wait.request_bytes), size(wait.pool_bytes));
+        let _ = write!(
+            o,
+            "  waiting: step {} waits for {reason} (needs {}, pool {}",
+            cut(&wait.step, 60),
+            size(wait.request_bytes),
+            size(wait.pool_bytes)
+        );
         if let Some(bytes) = wait.available_bytes {
             let _ = write!(o, ", {} free", size(bytes));
         }
         if let Some(bytes) = wait.ahead_bytes {
-            let _ = write!(o, ", earlier request {}",size(bytes));
+            let _ = write!(o, ", earlier request {}", size(bytes));
         }
         o.push_str(")\n");
     } else {
         for name in s.waiting_jobs.keys() {
-            let _ = writeln!(o, "  waiting: step {} waits for admission",cut(name,60));
+            let _ = writeln!(o, "  waiting: step {} waits for admission", cut(name, 60));
         }
     }
     if !s.steps.is_empty() {
@@ -744,7 +749,15 @@ mod status_text {
         );
         assert!(t.starts_with(&format!("{HEAD}RUNNING in 61s\n")), "{t}");
         assert!(!t.contains("peer/compile"), "{t}");
-        assert!(t.contains(&format!("step suite waits for available host memory (needs {}, pool {}, {} free)",size(8<<30),size(16<<30),size(1<<30))), "{t}");
+        assert!(
+            t.contains(&format!(
+                "step suite waits for available host memory (needs {}, pool {}, {} free)",
+                size(8 << 30),
+                size(16 << 30),
+                size(1 << 30)
+            )),
+            "{t}"
+        );
         assert!(t.contains("jobs 8"), "{t}");
         let steps = "  steps: 1 passed, 0 failed, 0 skipped, 1 running\n";
         assert!(t.contains(steps), "{t}");

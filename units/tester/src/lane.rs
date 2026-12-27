@@ -981,7 +981,10 @@ impl Lane {
         let after_failure = Some(self.after_failure(r));
         let step_usual_ms = self.step_usual_ms(r, &recipe, &build_only, times);
         let opts = driver::Options {
-            admission: self.admission.as_ref().map(|h| h.build().for_gate(landing(r))),
+            admission: self
+                .admission
+                .as_ref()
+                .map(|h| h.build().for_gate(landing(r))),
             serial_processors: self.admission.is_none().then_some(self.followed.processors),
             measured_as: peaks::scope(r),
             release: r["kind"] == "release",

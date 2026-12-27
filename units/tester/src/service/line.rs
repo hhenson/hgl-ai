@@ -71,10 +71,35 @@ impl Line {
         self.entries.insert(at, entry);
     }
 
-    fn step(&mut self, id: &str, at: At) {
-        if let Some(i) = self.entries.iter().position(|e| e.id == id) {
-            let e = self.entries.remove(i);
-            self.insert(Entry { at, ..e });
+    // A task and a slot are claimed under one watch write. An ordinary
+    // waiter cannot hold the task ahead of a gate while slots are full.
+    fn join(&mut self, mut entry: Entry) {
+        if entry.task.is_some()
+            && let Some(owner) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.task == entry.task && e.at != At::Task)
+        {
+            if entry.gate && !owner.gate && owner.at == At::Place {
+                owner.at = At::Task;
+            } else {
+                entry.at = At::Task;
+            }
+        }
+        self.insert(entry);
+    }
+
+    fn leave(&mut self, id: &str) {
+        let Some(i) = self.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let old = self.entries.remove(i);
+        if old.at != At::Task
+            && old.task.is_some()
+            && let Some(next) = self.entries.iter().position(|e| e.task == old.task)
+        {
+            let e = self.entries.remove(next);
+            self.insert(Entry { at: At::Place, ..e });
         }
     }
 
@@ -128,16 +153,11 @@ impl Turn {
             }
         }
     }
-
-    pub fn step(&self, at: At) {
-        self.line.send_modify(|line| line.step(&self.id, at));
-    }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.line
-            .send_modify(|line| line.entries.retain(|e| e.id != self.id));
+        self.line.send_modify(|line| line.leave(&self.id));
     }
 }
 
@@ -181,11 +201,11 @@ pub(super) async fn state(h: &dyn Hub, id: &str, at: Option<usize>, why: &str) -
 impl Worker {
     #[cfg(test)]
     pub(super) fn enter(&self, id: &str, task: Option<String>) -> Turn {
-        self.enter_run(id,task,false)
+        self.enter_run(id, task, false)
     }
 
     pub(super) fn enter_run(&self, id: &str, task: Option<String>, gate: bool) -> Turn {
-        let at = if task.is_some() { At::Task } else { At::Place };
+        let at = At::Place;
         let id = id.to_owned();
         let entry = Entry {
             id: id.clone(),
@@ -193,7 +213,7 @@ impl Worker {
             gate,
             at,
         };
-        self.line.send_modify(|line| line.insert(entry));
+        self.line.send_modify(|line| line.join(entry));
         Turn {
             line: self.line.clone(),
             id,
@@ -202,16 +222,6 @@ impl Worker {
 
     /// `acquire`, and until then the record states what the run waits for. A
     /// hub that does not take that holds up no run.
-    pub(super) async fn wait_for<'a>(
-        &self,
-        h: &dyn Hub,
-        id: &str,
-        permits: &'a tokio::sync::Semaphore,
-        cancel: &Cancel,
-    ) -> Result<tokio::sync::SemaphorePermit<'a>> {
-        beside(acquire(permits, cancel), self.keep_stated(h, id)).await
-    }
-
     pub(super) async fn wait_for_place(
         &self,
         h: &dyn Hub,
@@ -274,9 +284,9 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
     assert_eq!(of(&line, "c"), Some((1, place.into())));
     assert_eq!(of(&line, "d"), Some((2, place.into())));
     // Free of its task, a run goes behind those that waited for a place.
-    line.entries.retain(|e| e.id != "a");
-    line.step("c", At::Runs);
-    line.step("b", At::Place);
+    line.leave("a");
+    line.slots = 1;
+    assert!(line.take("c"));
     assert_eq!(of(&line, "c"), None);
     assert_eq!(of(&line, "d"), Some((1, place.into())));
     assert_eq!(of(&line, "b"), Some((2, place.into())));
@@ -287,18 +297,38 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
 #[test]
 fn a_gate_takes_the_next_place_even_after_a_task_wait() {
     let mut line = Line::new(1);
-    for (id, gate, at) in [("used",false,At::Runs),("ordinary",false,At::Place),
-        ("gate",true,At::Task),("first",true,At::Place)] {
-        line.insert(Entry{id:id.into(),task:None,gate,at});
+    for (id, task, gate) in [
+        ("used", "busy", false),
+        ("ordinary", "same", false),
+        ("gate", "busy", true),
+        ("first", "same", true),
+        ("other", "other", false),
+    ] {
+        line.join(Entry {
+            id: id.into(),
+            task: Some(task.into()),
+            gate,
+            at: At::Place,
+        });
+        if id == "used" {
+            assert!(line.take(id));
+        }
     }
-    line.step("gate", At::Place);
-    assert_eq!(line.of("ordinary","test-a",1).unwrap().0,3);
+    assert!(
+        line.of("ordinary", "test-a", 1)
+            .unwrap()
+            .1
+            .contains("first")
+    );
+    assert_eq!(line.of("other", "test-a", 1).unwrap().0, 2);
     assert!(!line.take("first"));
-    line.entries.retain(|e| e.id!="used");
-    for id in ["first","gate"] {
+    line.leave("used");
+    for id in ["first", "gate"] {
         assert!(!line.take("ordinary"));
         assert!(line.take(id));
-        line.entries.retain(|e| e.id!=id);
+        line.leave(id);
     }
+    assert!(line.take("other"));
+    line.leave("other");
     assert!(line.take("ordinary"));
 }
