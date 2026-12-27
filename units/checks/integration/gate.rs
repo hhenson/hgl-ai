@@ -279,11 +279,9 @@ fn a_checks_only_change_is_gated_against_another_units_files() {
         .to_string()
     };
     let run = |base: &str| {
-        let path = std::env::join_paths([
-            gate.bin.path().join("stubs"),
-            gate.bin.path().join("tools"),
-        ])
-        .unwrap();
+        let path =
+            std::env::join_paths([gate.bin.path().join("stubs"), gate.bin.path().join("tools")])
+                .unwrap();
         Command::new(gate.bin.path().join("tools/sh"))
             .arg("pack.sh")
             .current_dir(gate.root.join("units/checks"))
