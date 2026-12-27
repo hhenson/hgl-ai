@@ -1046,8 +1046,14 @@ impl Worker {
                 })
                 .await??;
                 let result = async {
-                    let job = self.lane.prepare(h.as_ref(), r, dir, cancel).await?;
+                    let (send, updates) = tokio::sync::watch::channel(Value::Null);
+                    let job = line::beside(
+                        self.lane.prepare(h.as_ref(), r, dir, cancel, send),
+                        progress::fetching(h.as_ref(), id, updates),
+                    )
+                    .await?;
                     advance(h.as_ref(), id, |r| {
+                        r.as_object_mut().unwrap().remove("fetching");
                         r["recipe_rev"] = json!(job.meta.recipe_rev);
                         r["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
                     })

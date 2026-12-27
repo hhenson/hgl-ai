@@ -390,6 +390,17 @@ does not name is unknown there: that host would end its artifacts as not run.
 - Each read of an artifact names the host that did the build's work, also for a
   build that reuses another's (hgl-ai#4855). So no builder passes it on, and the
   hub keeps no `request-host` document for it.
+  On Linux and macOS a tester on the builder's host opens the file read-only,
+  clones it where possible and hashes its private copy. If it cannot verify
+  the file it asks for bytes.
+  The installer pairs the tester's `test` root with `build` under the same
+  service base. For other layouts set `builder_root` in `[tester]` to the
+  local builder's absolute service root. Without either binding, or with
+  a symlink in the path, the tester uses pieces.
+  Windows testers and testers on other hosts always request pieces. Each
+  piece carries up to 512 KiB, or 64 KiB with Windows or older builders.
+  During transfer `test status` shows the file number and count, then bytes
+  copied and size for that file.
 
 A tester that is down keeps the runs that it owns until it starts again, and
 no other takes them over by itself. A request passed to it gets no answer until then.

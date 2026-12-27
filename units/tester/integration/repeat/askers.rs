@@ -121,6 +121,26 @@ fn check_answer(p: &Player, r: &Value, started: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn restart_ends_an_interrupted_fetch_only_once() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let h = p.connect("tester");
+    let run = fixture(&p, RECORD, "fetching.json");
+    save(h.as_ref(), &run).await;
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let w = worker(dir.path());
+        w.start(h.clone()).await.unwrap();
+        w.shutdown().await;
+    }
+    let name = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
+    let ended = h.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(ended["status"], "not-run");
+    assert!(ended.get("fetching").is_none());
+    assert_eq!(events(&p, "evt.tester.not_run").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn restart_answers_every_kind_of_seat_once_in_both_versions() {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
