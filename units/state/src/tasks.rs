@@ -590,9 +590,9 @@ impl Work {
         };
         self.waiting.retain(|key, _| match key {
             Wait::Owner {
-                question_trigger: None,
+                question_trigger: previous,
                 ..
-            } if question_trigger.is_some() => true,
+            } if previous.is_some() != question_trigger.is_some() => true,
             Wait::Owner { place: at, .. } | Wait::Admission { place: at, .. } => *at >= place,
             _ => true,
         });
@@ -675,6 +675,12 @@ impl Work {
         self.fixing = false;
         self.wait(Wait::Ready, "review", "");
     }
+    fn retire_question_park(&mut self, trigger: u64) {
+        self.question_from = self.question_from.max(trigger);
+        self.waiting.retain(|key, _| {
+            !matches!(key, Wait::Owner { question_trigger: Some(at), .. } if *at < trigger)
+        });
+    }
     fn decision(&mut self, e: &Event, current: bool, fleet: &Fleet) {
         let b = e.b;
         // Such a decision is mostly `not-acted`, since nothing runs.
@@ -683,25 +689,18 @@ impl Work {
         }
         // An automatic offer got past admission, but the bridge refused
         // the bind. Its trigger predates any retry that reported the result.
-        // Retire the admission wait and any older coordinator question park.
         if current
             && b["rule"] == "queue-bind-refused"
             && b["state"] == "not-acted"
             && b["action"] == "park"
-            && self.row["queue"].is_object()
             && let Some(trigger) = b["trigger"].as_u64()
-            && trigger >= self.admit_from
         {
-            self.admit_from = trigger.saturating_add(1);
-            self.question_from = self.question_from.max(self.admit_from);
-            self.waiting.retain(|key, _| match key {
-                Wait::Admission { .. } => false,
-                Wait::Owner {
-                    question_trigger: Some(at),
-                    ..
-                } => *at >= trigger,
-                _ => true,
-            });
+            self.retire_question_park(trigger);
+            if self.row["queue"].is_object() && trigger >= self.admit_from {
+                self.admit_from = trigger.saturating_add(1);
+                self.waiting
+                    .retain(|key, _| !matches!(key, Wait::Admission { .. }));
+            }
         }
         if b["state"] != "applied" {
             return;
@@ -738,29 +737,14 @@ impl Work {
                     && b.get("asked").is_none()
                     && e.about.get("ask").is_none() =>
             {
-                // A delayed refusal cannot put a withdrawn task back in the queue.
                 // Admission checks the question list before picking a worker.
-                // A fresh refusal replaces the coordinator's question park.
                 let trigger = b["trigger"].as_u64().unwrap_or_default();
-                if self.row["queue"].is_object()
-                    && trigger >= self.admit_from
-                    && !self
-                        .waiting
-                        .keys()
-                        .any(|k| matches!(k, Wait::Owner { ask: Some(_), .. }))
-                {
+                self.retire_question_park(trigger);
+                // Only record admission for the current time in the queue.
+                if self.row["queue"].is_object() && trigger >= self.admit_from {
                     self.admit_from = trigger;
-                    self.question_from = self.question_from.max(trigger);
-                    self.waiting.retain(|key, _| {
-                        !matches!(
-                            key,
-                            Wait::Admission { .. }
-                                | Wait::Owner {
-                                    question_trigger: Some(_),
-                                    ..
-                                }
-                        )
-                    });
+                    self.waiting
+                        .retain(|key, _| !matches!(key, Wait::Admission { .. }));
                     let paused = b["paused"] == true;
                     self.wait(
                         Wait::Admission { place, paused },

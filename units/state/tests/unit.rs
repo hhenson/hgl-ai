@@ -8769,6 +8769,51 @@ async fn a_refused_automatic_bind_retires_the_older_coordinator_question() {
 }
 
 #[tokio::test]
+async fn a_delayed_bind_refusal_retires_the_question_across_ready_changes() {
+    for restored in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, labelled(&["ready"]), 1).await;
+        apply(&p, &c, coordinator_question(1), 2).await;
+        let mut answer = example("evt.owner.answer.v1", "accept");
+        answer["env"]["about"] = json!({"repo":"demo","issue":12});
+        answer["body"]["id"] = json!("q-0123abcd");
+        apply(&p, &c, answer, 3).await;
+        apply(&p, &c, labelled(&[]), 4).await;
+        if restored {
+            apply(&p, &c, labelled(&["ready"]), 5).await;
+        }
+        assert_waits(&get(&c, "task.demo.12").await, "owner", "q-0123abcd");
+        apply(&p, &c, bind_refused(3), 6).await;
+        assert!(get(&c, "task.demo.12").await.get("waits").is_none());
+        if !restored {
+            apply(&p, &c, labelled(&["ready"]), 7).await;
+        }
+        assert_status_word(&c, "QUEUED").await;
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_park_records_admission_beside_a_named_block() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, coordinator_question(1), 2).await;
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    answer["body"]["id"] = json!("q-0123abcd");
+    apply(&p, &c, answer.clone(), 3).await;
+    let mut block = park_for("owner");
+    block["env"]["about"]["ask"] = json!("q-1234abcd");
+    apply(&p, &c, block, 4).await;
+    apply(&p, &c, refused_at("room", 3), 5).await;
+    assert_waits(&get(&c, "task.demo.12").await, "owner", "dependency");
+    answer["body"]["id"] = json!("q-1234abcd");
+    apply(&p, &c, answer, 6).await;
+    assert_status_word(&c, "room").await;
+}
+
+#[tokio::test]
 async fn a_refused_automatic_bind_keeps_independent_blocks() {
     for ask in [None, Some("q-1234abcd")] {
         let (_, c) = context();
