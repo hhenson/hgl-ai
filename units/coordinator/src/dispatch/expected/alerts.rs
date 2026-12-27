@@ -34,6 +34,21 @@ pub(super) enum Alert {
 }
 
 pub(super) type Causes = BTreeSet<Alert>;
+pub(super) type Idle = BTreeMap<String, i64>;
+
+impl Alert {
+    /// The one alert for all rows of a schedule.
+    pub(super) fn shared(&self) -> bool {
+        matches!(self, Self::MissingTick { .. } | Self::Schedule { .. })
+    }
+
+    fn queue(&self) -> bool {
+        matches!(
+            self,
+            Self::Capacity { .. } | Self::OwnerQuestion { .. } | Self::Progress { .. }
+        )
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Opening(Alert, String);
@@ -43,6 +58,9 @@ pub(super) struct Ledger {
     /// Each expected row, by schedule and repository.
     #[serde(default)]
     pub(super) rows: BTreeMap<String, late::State>,
+    /// Since when each queued task waits with no worker and no cause.
+    #[serde(default)]
+    pub(super) idle: Idle,
     open: Vec<Opening>,
     pending: Vec<(String, Value)>,
 }
@@ -87,6 +105,16 @@ pub(super) async fn load(hub: &dyn Hub) -> Result<(Ledger, Option<Revision>)> {
 }
 
 impl Ledger {
+    pub(super) fn is_open(&self, alert: &Alert) -> bool {
+        self.open.iter().any(|Opening(a, _)| a == alert)
+    }
+
+    /// What the last good reading of the queue left open.
+    pub(super) fn queue(&self) -> Causes {
+        let open = self.open.iter().map(|Opening(a, _)| a);
+        open.filter(|a| a.queue()).cloned().collect()
+    }
+
     /// Open what is new and close what is gone.
     fn update(&mut self, current: Causes) {
         let mut before: BTreeMap<_, _> = std::mem::take(&mut self.open)
@@ -111,14 +139,14 @@ impl Ledger {
         mut self,
         hub: &dyn Hub,
         old: Option<Revision>,
-        rows: BTreeMap<String, late::State>,
+        (rows, idle): (BTreeMap<String, late::State>, Idle),
         current: Causes,
     ) -> Result<()> {
         self.update(current);
-        if self.pending.is_empty() && self.rows == rows {
+        if self.pending.is_empty() && self.rows == rows && self.idle == idle {
             return Ok(());
         }
-        self.rows = rows;
+        (self.rows, self.idle) = (rows, idle);
         let rev = crate::evidence::save(hub, KEY, old, json!(self)).await?;
         if !self.pending.is_empty() {
             self.flush(hub, rev).await?;
@@ -150,7 +178,7 @@ async fn a_large_backlog_saves_all_alerts_before_publishing() {
     memory.cut("evt.coordinator.alert", 0);
     assert!(
         ledger
-            .reconcile(&hub, None, BTreeMap::new(), Causes::new())
+            .reconcile(&hub, None, Default::default(), Causes::new())
             .await
             .is_err()
     );

@@ -1354,3 +1354,35 @@ async fn recheck_retires_capacity_when_the_bridge_refuses_a_free_place() {
     );
     assert!(answering.findings().is_empty());
 }
+
+#[tokio::test]
+async fn repeated_bind_refusals_are_no_progress() {
+    let (mut p, unit, ctx, m) = setup().await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let first = dispatch().handle(&ctx, &m).await;
+    assert_eq!(first, Handled::Refused("tree in use".into()));
+    let mut monitor = Monitor::default();
+    let mut handled = 0;
+    for _ in 0..10 {
+        check_queue(&mut monitor, &ctx).await;
+        for wake in work_events(&p, "evt.coordinator.decision").split_off(handled) {
+            handled += 1;
+            assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        }
+        // State folds each refusal into the task document.
+        let refused = refused_offers(&p).len();
+        revise(&p, "state", "doc.state.task.ready", |task| {
+            task["folded"] = json!(1000 + refused);
+        })
+        .await;
+        p.clock.advance(chrono::Duration::seconds(60));
+    }
+    assert!(refused_offers(&p).len() > 1);
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].body["cause"], "progress");
+    assert!(answering.findings().is_empty());
+}

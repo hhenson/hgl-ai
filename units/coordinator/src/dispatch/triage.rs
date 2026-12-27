@@ -488,20 +488,14 @@ impl Handling<'_> {
                     how: how.to_owned(),
                 });
             }
-            let (rules, _) = rules_now(hub).await?;
             if pass.cause == DAILY
-                && let Some(end) = &pass.ended
+                && let Some(end) = pass.ended.as_ref().filter(|end| end.how == "done")
+                && let Some(count) = pass.opened
             {
-                let end = expected::Ended {
-                    repo: &before.repo,
-                    schedule: &rules.triage.schedule,
-                    place: pass.place,
-                    started_at: &pass.at,
-                    ended_at: &end.at,
-                    count: pass.opened.filter(|_| end.how == "done"),
-                };
-                expected::ended(hub, end).await?;
+                let times = (pass.at.as_str(), end.at.as_str());
+                expected::ended(hub, &before.repo, pass.place, times, count).await?;
             }
+            let (rules, _) = rules_now(hub).await?;
             self.settle_passes(hub, &rules, (before, passes), Some(revision), m)
                 .await?;
         }
@@ -561,6 +555,9 @@ impl Handling<'_> {
             opened: Some(opened),
             ended: None,
         };
+        if cause == DAILY {
+            expected::began(hub, &passes.repo, m).await?;
+        }
         passes.pass = Some(pass.clone());
         passes.save(hub, revision).await?;
         self.send_pass(hub, &passes.repo, &pass).await?;

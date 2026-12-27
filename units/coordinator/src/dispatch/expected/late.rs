@@ -30,10 +30,14 @@ pub(super) struct Seen {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct State {
+    /// The producer that the passes are from.
+    source: String,
     pub newest: Option<Pass>,
-    pub tick: Option<i64>,
     /// Any pass ever began, also one that failed.
     pub started: bool,
+    /// As last decided. A read that fails leaves both.
+    pub late: bool,
+    pub tick_late: bool,
     off: bool,
     /// The end of the last pause.
     since: Option<i64>,
@@ -60,12 +64,13 @@ impl State {
         set.on && now >= from.saturating_add(set.period).saturating_add(set.grace)
     }
 
-    pub(super) fn late(&self, now: i64, set: &Settings) -> bool {
-        self.overdue(self.newest.as_ref().map(|p| p.due), now, set)
-    }
-
-    pub(super) fn missing_tick(&self, now: i64, set: &Settings) -> bool {
-        self.overdue(self.tick, now, set)
+    /// The passes of another producer are no evidence for this one.
+    pub(super) fn from(mut self, source: &str) -> Self {
+        if self.source != source {
+            source.clone_into(&mut self.source);
+            (self.newest, self.started) = (None, false);
+        }
+        self
     }
 }
 
@@ -80,6 +85,9 @@ pub(super) fn decide(
         (s.since, s.unread) = (Some(now), None);
     }
     s.off = !set.on;
+    if s.off {
+        (s.late, s.tick_late) = (false, false);
+    }
     let Ok(seen) = read else {
         if set.on {
             s.blind |= now - *s.unread.get_or_insert(now) > set.grace;
@@ -88,16 +96,16 @@ pub(super) fn decide(
     };
     (s.unread, s.blind) = (None, false);
     s.started |= seen.started;
-    s.tick = s.tick.max(seen.tick);
+    s.tick_late = s.overdue(seen.tick, now, set);
     let due = |p: &Option<Pass>| p.as_ref().map(|p| p.due);
     let newer = due(&seen.newest) > due(&s.newest);
     if newer {
         s.newest = seen.newest;
     }
-    let late = s.late(now, set);
-    let action = if late && s.open.is_none() {
+    s.late = s.overdue(due(&s.newest), now, set);
+    let action = if s.late && s.open.is_none() {
         Some(Action::Open)
-    } else if newer && !late && s.open.take().is_some() {
+    } else if newer && !s.late && s.open.take().is_some() {
         Some(Action::Close)
     } else {
         None

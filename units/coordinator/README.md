@@ -389,21 +389,26 @@ every `check_seconds` (default 60), by one rule (#6093):
 - A row is late while its newest pass that counts is older than a period and the
   grace. A pass has the time of its slot. It counts if an automatic tick started
   it, it succeeded and it gives its count, also zero. Manual triggers do not
-  count. A daily job reports in `work-pass.v1` under the tick's ID.
+  count. A daily job reports in `work-pass.v1` under the tick's ID. It starts after
+  the tick and ends before the check. The passes of another unit or schedule are no
+  evidence.
 - A late row opens one alert: `never_started` if no pass ever began, else
   `overdue`. A newer pass closes it. Nothing else does, except taking the row out
   of the rules.
-- If every row of a schedule is late, the new alert names the schedule and stands
-  for those rows until each has a newer pass: `missing_tick` if its tick is late
-  too, `schedule` if ticks arrive and several rows depend on it.
+- While every row of a schedule is late, one alert of the schedule stands for all of
+  them: `missing_tick` if no tick came either, else `schedule` if there are several
+  rows. It takes over from alerts of single rows, which then end. It stays until
+  each row that it stands for has a newer pass.
 - A read that fails decides nothing. One that fails for longer than the grace
-  opens `evidence` until a read succeeds.
+  opens `evidence` until a read succeeds. A queue that cannot be read holds back no
+  decision about a row.
 - A disabled row, or any row while dispatch is paused, is not late. Its clock
   starts again afterwards.
 
 The alert is for work that is still not happening. A miss that was over before a
 check saw it is not reported. Missing rules, repositories, seats and schedules
-show in the health check and in `doc.coordinator.work`.
+show in the health check and in `doc.coordinator.work`. So do conflicting entries
+for one row. It is then checked by an entry that is enabled.
 Nightly tests show as switched off until the second step of #5874.
 
 At startup, on leaving a pause and every `progress_seconds` (default 300),
@@ -418,7 +423,9 @@ repeated requests leave that wait alone.
 
 `evt.coordinator.alert` opens once per cause and names the same opening on
 recovery. A pause affects the fleet. Capacity may affect the fleet or a
-repository. Only a current question has a question ID.
+repository. Only a current question has a question ID. `progress` is for a queued
+task with no worker and no known cause after `progress_seconds`. Another refused
+bind does not end it.
 
 ## Triage passes
 

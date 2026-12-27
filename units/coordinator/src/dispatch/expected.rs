@@ -14,7 +14,7 @@ mod alerts;
 mod evidence;
 mod late;
 
-pub(super) use evidence::{Ended, ended, observe};
+pub(super) use evidence::{began, ended, observe};
 
 const REPORT: &str = "doc.coordinator.work";
 pub(super) const RECHECK: &str = "recheck-queue";
@@ -123,22 +123,17 @@ impl Checked {
         let due = Time::from_timestamp(set.first + slots * set.period, 0)
             .map_or_else(|| job.first_due.clone(), utc_stamp);
         let mut row = json!({"repo":job.repo,"schedule":job.schedule,"state":"off",
-            "due":due,"missing_tick":false});
-        if !job.enabled {
-            return row;
-        }
-        row["missing_tick"] = json!(state.missing_tick(now, set));
-        let problem = self.problem.or(state.unread.map(|_| "evidence"));
+            "due":due,"missing_tick":state.tick_late});
+        let problem = self
+            .problem
+            .or(state.unread.filter(|_| job.enabled).map(|_| "evidence"));
         if let Some(problem) = problem {
             row["problem"] = json!(problem);
+        } else if !job.enabled {
+            return row;
         }
-        // A failed read decides nothing.
-        let late = match state.unread {
-            Some(_) => state.open.is_some(),
-            None => state.late(now, set),
-        };
         row["state"] = json!(match &state.newest {
-            _ if late => self.cause(),
+            _ if state.late => self.cause(),
             Some(pass) if problem.is_none() => {
                 row["started_at"] = json!(pass.started_at);
                 row["ended_at"] = json!(pass.ended_at);
@@ -148,6 +143,36 @@ impl Checked {
             _ => "not_due",
         });
         row
+    }
+}
+
+/// Name the alert of each late row. While every row of a schedule is late, one
+/// alert of the schedule stands for all of them, and takes over from their own.
+fn name_alerts(rows: &mut [Checked]) {
+    let schedules: BTreeSet<_> = rows.iter().map(|r| r.job.schedule.clone()).collect();
+    for schedule in schedules {
+        let of = |r: &&mut Checked| r.job.schedule == schedule;
+        let mut group: Vec<_> = rows.iter_mut().filter(of).collect();
+        let on = || group.iter().filter(|r| r.set.on);
+        let several = on().count() > 1;
+        let no_tick = on().all(|r| r.state.tick_late);
+        let shared = (on().all(|r| r.state.late) && (several || no_tick)).then(|| {
+            let mut open = group.iter().filter_map(|r| r.state.open.clone());
+            open.find(alerts::Alert::shared).unwrap_or_else(|| {
+                let schedule = schedule.clone();
+                if no_tick {
+                    alerts::Alert::MissingTick { schedule }
+                } else {
+                    alerts::Alert::Schedule { schedule }
+                }
+            })
+        });
+        for r in group.iter_mut().filter(|r| r.set.on) {
+            if r.opens || several && shared.is_some() {
+                let own = || r.job.alert(r.cause());
+                r.state.open = Some(shared.clone().unwrap_or_else(own));
+            }
+        }
     }
 }
 
@@ -172,16 +197,26 @@ async fn report(
             ),
             "invalid expected work"
         );
-        let jobs: Vec<Job> = serde_json::from_value(configured.clone())?;
+        let configured: Vec<Job> = serde_json::from_value(configured.clone())?;
         let rules: Rules = serde_json::from_value(doc.value.clone())?;
-        for job in jobs {
-            let twin = rows
+        // Conflicting entries are a fault of the rules. The work is still
+        // checked, by an entry that expects it.
+        let mut jobs: Vec<(Job, bool)> = Vec::new();
+        for job in configured {
+            let twin = jobs
                 .iter_mut()
-                .find(|r| r.job.repo == job.repo && r.job.schedule == job.schedule);
-            if let Some(twin) = twin {
-                twin.problem = Some("rule");
-                continue;
+                .find(|(j, _)| j.repo == job.repo && j.schedule == job.schedule);
+            match twin {
+                Some((first, conflict)) => {
+                    *conflict = true;
+                    if job.enabled && !first.enabled {
+                        *first = job;
+                    }
+                }
+                None => jobs.push((job, false)),
             }
+        }
+        for (job, conflict) in jobs {
             let first = parse_stamp(&job.first_due);
             let set = late::Settings {
                 first: first.map_or(i64::MAX, |t| t.timestamp()),
@@ -191,14 +226,21 @@ async fn report(
             };
             let state = before
                 .remove(&key(&job.schedule, &job.repo))
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .from(job.unit.as_deref().unwrap_or(&job.source));
             let known = state.newest.as_ref().map(|p| p.due);
-            let seen = job.seen(hub, known).await.map_err(|_| ());
+            let seen = job.seen(hub, known, at).await.map_err(|_| ());
             let (state, action) = late::decide(state, seen, at, &set);
+            let problem = if conflict {
+                Some("rule")
+            } else if job.enabled {
+                job.problem(&doc.value, &rules)
+                    .or(first.is_none().then_some("rule"))
+            } else {
+                None
+            };
             rows.push(Checked {
-                problem: job
-                    .problem(&doc.value, &rules)
-                    .or(first.is_none().then_some("rule")),
+                problem,
                 opens: action == Some(late::Action::Open),
                 job,
                 set,
@@ -206,30 +248,8 @@ async fn report(
             });
         }
     }
-    // Name each new alert. If every row of a schedule is late it is one alert,
-    // of the schedule.
-    let names: Vec<_> = rows
-        .iter()
-        .map(|r| {
-            let peers = || {
-                rows.iter()
-                    .filter(|p| p.job.schedule == r.job.schedule && p.set.on)
-            };
-            let all = peers().all(|p| p.opens || p.state.open.is_some());
-            r.opens.then(|| {
-                let schedule = r.job.schedule.clone();
-                if all && r.state.missing_tick(at, &r.set) {
-                    alerts::Alert::MissingTick { schedule }
-                } else if all && peers().count() > 1 {
-                    alerts::Alert::Schedule { schedule }
-                } else {
-                    r.job.alert(r.cause())
-                }
-            })
-        })
-        .collect();
-    for (r, name) in rows.iter_mut().zip(names) {
-        r.state.open = name.or(r.state.open.take());
+    name_alerts(&mut rows);
+    for r in &rows {
         causes.extend(r.state.open.clone());
         if r.state.blind {
             causes.insert(r.job.alert("evidence"));
@@ -263,7 +283,7 @@ pub(super) async fn health(hub: &dyn Hub, triage: &mut Check) -> Result<Option<C
         && saved["rules_revision"] == doc.revision.0
         && rows.is_some_and(|rows| {
             let expected = pairs(jobs);
-            rows.len() == jobs.len() && expected.len() == jobs.len() && pairs(rows) == expected
+            rows.len() == expected.len() && pairs(rows) == expected
         })
         && stamp(&saved["checked_at"]).is_some_and(|at| {
             at <= now
@@ -272,8 +292,12 @@ pub(super) async fn health(hub: &dyn Hub, triage: &mut Check) -> Result<Option<C
         });
     let mut warn = !fresh;
     let mut detail = Vec::new();
+    let mut shown = BTreeSet::new();
     for job in jobs {
         let job: Job = serde_json::from_value(job.clone())?;
+        if !shown.insert(key(&job.schedule, &job.repo)) {
+            continue;
+        }
         let row = rows
             .into_iter()
             .flatten()
@@ -377,18 +401,56 @@ impl Monitor {
         let due = self.last.is_none_or(|last| {
             (now - last).num_seconds() >= 0 && (now - last).num_seconds() as u64 >= progress
         });
-        let mut causes = alerts::Causes::new();
         let (ledger, revision) = alerts::load(hub).await?;
         let mut rows = ledger.rows.clone();
+        let mut causes = alerts::Causes::new();
         let snapshot = report(hub, &doc, now, &mut rows, &mut causes).await?;
-        let old = hub.doc_get(REPORT).await?;
-        if old.is_some() || !snapshot["jobs"].as_array().unwrap().is_empty() {
-            save(hub, REPORT, old.as_ref(), snapshot.clone()).await?;
-        }
-        let reading = Reading::new(kept, tuning);
         if paused {
             causes.insert(alerts::Alert::Pause);
         }
+        // A queue that cannot be read holds back no decision about a row. What
+        // stood for the queue stays.
+        let changed = self.paused != paused || due;
+        let reading = Reading::new(kept, tuning);
+        let queue = self
+            .queue(hub, &reading, &ledger, (&doc, now), changed)
+            .await;
+        let (failed, open, idle) = match queue {
+            Ok((open, idle)) => (None, open, idle),
+            Err(e) => (Some(e), ledger.queue(), ledger.idle.clone()),
+        };
+        causes.extend(open);
+        ledger
+            .reconcile(hub, revision, (rows, idle), causes)
+            .await?;
+        let old = hub.doc_get(REPORT).await?;
+        if old.is_some() || !snapshot["jobs"].as_array().unwrap().is_empty() {
+            save(hub, REPORT, old.as_ref(), snapshot).await?;
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if changed {
+            self.last = Some(now);
+        }
+        self.paused = paused;
+        Ok(seconds(&doc, "check_seconds", 60).min(progress))
+    }
+
+    /// What holds back the queue, and since when each task waits for no known
+    /// cause. If tasks wait and `changed`, ask for one admission pass.
+    async fn queue(
+        &self,
+        hub: &dyn Hub,
+        reading: &Reading,
+        ledger: &alerts::Ledger,
+        (doc, now): (&Doc, Time),
+        changed: bool,
+    ) -> Result<(alerts::Causes, alerts::Idle)> {
+        let progress = seconds(doc, "progress_seconds", 300);
+        let paused = doc.value["tasks_in_hand"] == 0;
+        let mut causes = alerts::Causes::new();
+        let mut idle = alerts::Idle::new();
         if let Some((waits, at)) = reading.rows(hub).await? {
             let tasks = reading.slots(hub, &mut Snapshot::default()).await?;
             let rules: Rules = serde_json::from_value(doc.value.clone())?;
@@ -396,7 +458,7 @@ impl Monitor {
             for row in waits {
                 let mut held = false;
                 if !row.questions.is_empty() || row.wants_room {
-                    let questions = row.asks_owner(hub, &reading).await?;
+                    let questions = row.asks_owner(hub, reading).await?;
                     for q in &questions {
                         causes.insert(alerts::Alert::OwnerQuestion {
                             question: q.id.clone(),
@@ -408,13 +470,18 @@ impl Monitor {
                     }
                 }
                 if !row.eligible(&rules, self.followed.contains(&row.task.repo))
-                    || row.awaits.is_some()
-                    || row.pending.is_some()
                     || row.begun()
                     || row.work.ended
                 {
                     continue;
                 }
+                let task = row.task.key();
+                let progress_alert = alerts::Alert::Progress {
+                    repo: row.task.repo.clone(),
+                    issue: row.task.issue,
+                };
+                let before = ledger.idle.get(&task).copied();
+                let offered = row.awaits.is_some() || row.pending.is_some();
                 for state in tasks.of(&row.task) {
                     let v = &state.value;
                     if !v["queue"].is_object()
@@ -422,6 +489,16 @@ impl Monitor {
                         || v.get("closed_at").is_some()
                         || v.get("landed").is_some()
                     {
+                        continue;
+                    }
+                    if offered {
+                        // An offer under way is no progress until it binds.
+                        if let Some(since) = before.filter(|_| !paused && !held) {
+                            idle.insert(task.clone(), since);
+                            if ledger.is_open(&progress_alert) {
+                                causes.insert(progress_alert.clone());
+                            }
+                        }
                         continue;
                     }
                     // Old versions parked a zero limit as an owner wait.
@@ -434,17 +511,18 @@ impl Monitor {
                     if row.parked == Some(For::Room) {
                         let repo = row.repo_full.then(|| row.task.repo.clone());
                         causes.insert(alerts::Alert::Capacity { repo });
-                    } else if row.parked.is_none()
-                        && (now - state.created).num_seconds().max(0) as u64 >= progress
-                    {
-                        causes.insert(alerts::Alert::Progress {
-                            repo: row.task.repo.clone(),
-                            issue: row.task.issue,
-                        });
+                    } else if row.parked.is_none() {
+                        // A refusal also writes the task document, so its
+                        // time counts only at first.
+                        let since = before.unwrap_or(state.created.timestamp());
+                        idle.insert(task.clone(), since);
+                        if now.timestamp().saturating_sub(since).max(0) as u64 >= progress {
+                            causes.insert(progress_alert.clone());
+                        }
                     }
                 }
             }
-            if waiting && (self.paused != paused || due) {
+            if waiting && changed {
                 // Replay the very same wake after an uncertain publish. A
                 // later period or a changed pool can ask for a fresh reading.
                 let slot = now.timestamp().max(0) as u64 / progress;
@@ -457,12 +535,7 @@ impl Monitor {
                 }
             }
         }
-        ledger.reconcile(hub, revision, rows, causes).await?;
-        if self.paused != paused || due {
-            self.last = Some(now);
-        }
-        self.paused = paused;
-        Ok(seconds(&doc, "check_seconds", 60).min(progress))
+        Ok((causes, idle))
     }
 }
 

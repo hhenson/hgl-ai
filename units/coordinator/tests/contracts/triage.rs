@@ -715,6 +715,8 @@ async fn rules_that_ask_for_fewer_issues_start_the_pass_themselves() {
 
 use hgl_ai_coordinator::expected::Monitor;
 
+const POOL: &str = "doc.coordinator.pool";
+
 impl Rig {
     async fn expect_daily(&self) {
         let due = utc_stamp(self.ctx.hub.clock().now());
@@ -972,6 +974,17 @@ impl Rig {
             .await;
     }
 
+    /// The causes that stand now.
+    fn standing(&self) -> Vec<String> {
+        let alerts = self.alerts();
+        let over = |a: &&Value| {
+            let ends = |b: &&Value| b["opening"] == a["opening"] && b["state"] == "recovered";
+            a["state"] == "open" && !alerts.iter().any(|b| ends(&b))
+        };
+        let open = alerts.iter().filter(over);
+        open.map(|a| a["cause"].as_str().unwrap().into()).collect()
+    }
+
     fn transitions(&self, cause: &str) -> Vec<Value> {
         self.alerts()
             .into_iter()
@@ -998,10 +1011,11 @@ impl Rig {
             extra_keys: Vec::new(),
             faults: keys.iter().map(|&k| (k.to_owned(), denied(k))).collect(),
         };
-        Monitor::default()
+        let check = Monitor::default()
             .check(&faulty, &Default::default(), Default::default())
-            .await
-            .unwrap();
+            .await;
+        // Only the queue can fail a check, after the rows are saved.
+        assert_eq!(check.is_err(), keys.contains(&POOL), "{check:?}");
         self.ctx
             .hub
             .doc_get("doc.coordinator.work")
@@ -1223,4 +1237,211 @@ async fn expected_work_reports_a_failing_read_once_and_decides_nothing_by_it() {
     r.later(10).await;
     assert_eq!(r.transitions("overdue"), ["open", "recovered"]);
     assert_eq!(r.alerts().len(), 4);
+}
+
+#[tokio::test]
+async fn expected_work_staggered_rows_end_as_one_alert() {
+    // No tick at all: `demo` is late first.
+    let r = Rig::new().await;
+    r.counts().await;
+    r.add_counts_repo().await;
+    r.set("grace_seconds", json!(60)).await;
+    r.later(60).await;
+    assert_eq!(r.standing(), ["never_started"]);
+    r.later(120).await;
+    assert_eq!(r.standing(), ["missing_tick"]);
+    r.later(60).await;
+    assert_eq!(r.alerts().len(), 3);
+
+    // Only the row with the shorter grace misses its second tick.
+    let r = Rig::new().await;
+    r.counts().await;
+    r.add_counts_repo().await;
+    r.set("grace_seconds", json!(60)).await;
+    r.counts_tick("first").await;
+    r.later(3660).await;
+    assert_eq!(r.standing(), ["schedule"]);
+    r.later(120).await;
+    assert_eq!(r.alerts().len(), 1);
+}
+
+#[tokio::test]
+async fn expected_work_resumed_row_with_an_old_alert_is_not_late() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.add_counts_repo().await;
+    let tick = r.counts_tick("first").await;
+    r.save_count("other", &tick, "passed", 1).await;
+    r.later(180).await;
+    assert_eq!(r.standing(), ["never_started"]);
+    r.set("enabled", json!(false)).await;
+    r.later(3000).await;
+    r.set("enabled", json!(true)).await;
+    r.later(600).await;
+    // `other` is late, `demo` is not: each has its own alert.
+    assert_eq!(r.check_job().await["state"], "not_due");
+    assert_eq!(r.standing(), ["never_started", "overdue"]);
+    // Denied reads cannot make the resumed row late.
+    let row = r.check_without("doc.coordinator.tick.counts").await;
+    assert_eq!(
+        (&row["state"], &row["missing_tick"]),
+        (&json!("not_due"), &json!(false))
+    );
+}
+
+#[tokio::test]
+async fn expected_work_triage_pass_belongs_to_the_schedule_that_began_it() {
+    async fn rename(r: &Rig, to: &str) {
+        r.rules(|rules| {
+            rules["triage"]["schedule"] = json!(to);
+            rules["expected_work"]["jobs"][0]["schedule"] = json!(to);
+            rules["schedules"][to] = rules["schedules"]["triage"].clone();
+            rules["schedules"][to]["name"] = json!(to);
+        })
+        .await;
+    }
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    r.play(&mut r.tick("first")).await;
+    // The rules name another schedule only while the pass ends.
+    rename(&r, "later").await;
+    r.end(&r.notes()[0], "clean").await;
+    rename(&r, "triage").await;
+    assert_eq!(r.check_job().await["state"], "completed");
+    rename(&r, "later").await;
+    r.later(180).await;
+    let row = r.check_job().await;
+    assert_eq!(row["state"], "never_started", "{row}");
+    assert_eq!(r.standing(), ["missing_tick"]);
+}
+
+#[tokio::test]
+async fn expected_work_of_another_unit_needs_its_own_pass() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let tick = r.counts_tick("first").await;
+    r.save_count("demo", &tick, "passed", 1).await;
+    r.later(10).await;
+    assert_eq!(r.check_job().await["state"], "completed");
+    r.set("unit", json!("tester")).await;
+    r.later(170).await;
+    assert_eq!(r.check_job().await["state"], "never_started");
+    assert_eq!(r.standing(), ["never_started"]);
+    // A pass of the unit now expected counts, also for the same tick.
+    r.set("unit", json!("coordinator")).await;
+    assert_eq!(r.check_job().await["count"], 3);
+    assert!(r.standing().is_empty());
+}
+
+#[tokio::test]
+async fn expected_work_checks_the_times_of_a_daily_pass() {
+    for (start, end) in [
+        (json!(-5), json!(-1)),
+        (json!(7200), json!(7201)),
+        (json!(0), json!(7200)),
+        (json!("20261399T000000Z"), json!("20261399T000000Z")),
+    ] {
+        let r = Rig::new().await;
+        r.counts().await;
+        let tick = r.counts_tick("first").await;
+        let at = |v: &Value| match v.as_i64() {
+            Some(s) => json!(utc_stamp(tick.env.time + chrono::Duration::seconds(s))),
+            None => v.clone(),
+        };
+        let pass = json!({"repo":"demo","tick":"first","started_at":at(&start),
+            "ended":{"at":at(&end),"result":"passed","count":3}});
+        let key = "doc.coordinator.pass.counts.demo.first";
+        r.ctx.hub.doc_create(key, pass).await.unwrap();
+        r.p.clock.advance(chrono::Duration::seconds(10));
+        let row = r.check_job().await;
+        assert_eq!(row["problem"], "evidence", "{start} {end}");
+        assert_eq!(row["state"], "not_due", "{start} {end}");
+    }
+}
+
+#[tokio::test]
+async fn expected_work_finds_a_pass_behind_many_later_ticks() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.set("grace_seconds", json!(9 * 3600)).await;
+    let tick = r.counts_tick("0").await;
+    r.save_count("demo", &tick, "passed", 1).await;
+    for n in 1..10 {
+        r.p.clock.advance(chrono::Duration::hours(1));
+        r.counts_tick(&n.to_string()).await;
+    }
+    assert_eq!(r.check_job().await["state"], "completed");
+    assert_eq!(r.alerts(), [] as [Value; 0]);
+    r.later(3600).await;
+    assert_eq!(r.standing(), ["overdue"]);
+}
+
+#[tokio::test]
+async fn expected_work_failed_read_keeps_the_last_decision() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let tick = r.counts_tick("first").await;
+    r.save_count("demo", &tick, "passed", 1).await;
+    r.later(10).await;
+    r.p.clock.advance(chrono::Duration::seconds(3590));
+    r.counts_tick("second").await;
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    let ticks = "doc.coordinator.tick.counts";
+    let row = r.check_without(ticks).await;
+    assert_eq!(
+        (&row["state"], &row["missing_tick"]),
+        (&json!("not_due"), &json!(false))
+    );
+    r.later(0).await;
+    assert_eq!(r.standing(), ["overdue"]);
+    // Denied from here: a late row stays late, until a pause.
+    assert_eq!(r.check_without(ticks).await["state"], "overdue");
+    for enabled in [false, true] {
+        r.rules(|rules| rules["tasks_in_hand"] = json!(if enabled { 3 } else { 0 }))
+            .await;
+        assert_eq!(r.check_without(ticks).await["state"], "not_due");
+    }
+    assert_eq!(r.transitions("overdue"), ["open"]);
+}
+
+#[tokio::test]
+async fn expected_work_is_decided_while_the_queue_cannot_be_read() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    assert_eq!(r.check_without(POOL).await["state"], "never_started");
+    assert_eq!(r.standing(), ["missing_tick"]);
+    let tick = r.counts_tick("first").await;
+    let key = "doc.coordinator.pass.counts.demo.first";
+    for seconds in [0, 181] {
+        r.p.clock.advance(chrono::Duration::seconds(seconds));
+        r.check_with_faults(&[POOL, key]).await;
+    }
+    assert_eq!(r.standing(), ["missing_tick", "evidence"]);
+    assert_eq!(tick.env.id, "first");
+}
+
+#[tokio::test]
+async fn expected_work_reports_conflicting_entries_in_any_order() {
+    for enabled in [[true, false], [false, true], [false, false]] {
+        let r = Rig::new().await;
+        r.expect_daily().await;
+        r.rules(|rules| {
+            let jobs = rules["expected_work"]["jobs"].as_array_mut().unwrap();
+            jobs.push(jobs[0].clone());
+            for (job, on) in jobs.iter_mut().zip(enabled) {
+                job["enabled"] = json!(on);
+            }
+        })
+        .await;
+        let row = r.check_job().await;
+        assert_eq!(row["problem"], "rule", "{enabled:?}");
+        assert_eq!(row["state"], "not_due", "{enabled:?}");
+        let checks = dispatch().checks(&r.ctx).await;
+        let work = checks.iter().find(|c| c.name == "expected-work").unwrap();
+        assert_eq!(work.level, Level::Warn);
+        assert_eq!(work.detail, "demo triage not_due (missing or invalid rule)");
+        r.later(180).await;
+        assert_eq!(r.standing().len(), usize::from(enabled != [false, false]));
+    }
 }
