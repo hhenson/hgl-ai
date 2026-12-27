@@ -68,10 +68,8 @@ impl Worker {
             let Some(ids) = lock.creating.get(&name) else {
                 return Ok(Some(lock));
             };
-            let Some((id, &previous)) = ids
-                .iter()
-                .find(|&(id, rev)| checked.get(id) != Some(rev))
-            else {
+            let pending = ids.iter().find(|&(id, rev)| checked.get(id) != Some(rev));
+            let Some((id, &previous)) = pending else {
                 return Ok(Some(lock));
             };
             let id = id.clone();
