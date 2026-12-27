@@ -60,6 +60,7 @@ impl<'a> Ready<'a> {
             base: self.base.into(),
             writer_id: self.row.writer_id,
             marker: new_id(),
+            closing_edit: None,
             unsent: true,
             refused: BTreeSet::new(),
             reasons: BTreeMap::new(),

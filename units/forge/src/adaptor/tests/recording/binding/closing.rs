@@ -1,0 +1,85 @@
+use super::*;
+
+#[tokio::test(start_paused = true)]
+async fn ready_updates_the_generated_closing_block() {
+    for (text, expected) in [
+        ("Closes #41\nCloses #12", "Closes #41\nCloses #12"),
+        ("Refs #12", ""),
+        ("Ready.", "Closes #12"),
+        ("Ready.\n\n```text\nCloses #404\n```", "Closes #12"),
+    ] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        let first = ready_note(&ingress);
+        assert_eq!(apply(&ingress, &first).await, Handled::Done);
+        let rest = {
+            let mut state = state.lock().unwrap();
+            let body = state.pulls[0]["body"].as_str().unwrap();
+            let marker = body.strip_prefix("Closes #12\n\n").unwrap();
+            let rest = format!("Scope details.\n\n{marker}\n\nMore details.");
+            state.pulls[0]["body"] = json!(format!("Closes #12\n\n{rest}"));
+            rest
+        };
+        let mut second = ready_note(&ingress);
+        second.env.id = "closing-ready".into();
+        second.body["text"] = json!(text);
+        assert_eq!(apply(&ingress, &second).await, Handled::Done, "{text}");
+        let prefix = if expected.is_empty() {
+            String::new()
+        } else {
+            format!("{expected}\n\n")
+        };
+        let state = state.lock().unwrap();
+        assert_eq!(state.pulls[0]["body"], format!("{prefix}{rest}"));
+        assert_eq!(
+            state.written.contains(&"PATCH pulls/40".into()),
+            expected != "Closes #12"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_closing_targets_are_refused_to_the_worker_before_creating_a_pr() {
+    for (line, reason) in [
+        ("Closes #404", "#404 is not an issue in demo"),
+        ("Closes #42", "#42 in demo is not open"),
+        (
+            "Closes other/repo#41",
+            "must name an issue in this repository",
+        ),
+    ] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        let mut ready = ready_note(&ingress);
+        ready.body["text"] = json!(line);
+        let result = ready::handle(&ingress, ingress.hub.as_ref(), &ready).await;
+        assert!(matches!(result, Handled::Refused(why) if why.contains(reason)));
+        let events = super::refused::events(&bus);
+        assert_eq!(events[0].body["to"], "worker");
+        assert_eq!(state.lock().unwrap().posts, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_closing_edit_reply_is_recovered_on_the_first_ready() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        write_answers: vec![None],
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let mut ready = ready_note(&ingress);
+    ready.body["text"] = json!("Closes #41");
+    assert!(matches!(apply(&ingress, &ready).await, Handled::Stuck(_)));
+    assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+    let state = state.lock().unwrap();
+    assert_eq!(state.written, ["PATCH pulls/40"]);
+    assert!(
+        state.pulls[0]["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Closes #41\n\n<!-- forge-task-")
+    );
+}

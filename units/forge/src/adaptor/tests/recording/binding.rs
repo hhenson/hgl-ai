@@ -253,6 +253,9 @@ impl Forge {
             assert_eq!(path, "issues/40/comments");
             let rows = self.comments.as_array_mut().unwrap();
             rows.push(json!({"id":rows.len() + 1,"user":{"id":self.actor},"body":input["body"]}));
+        } else if path == "pulls/40" && input["body"].is_string() {
+            self.pulls.iter_mut().find(|p| p["number"] == 40).unwrap()["body"] =
+                input["body"].clone();
         } else {
             assert_eq!(*input, json!({"state":"closed"}));
             let (row, number) = match path {
@@ -448,6 +451,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
+            "issues/42" => json!({"number":42,"state":"closed"}),
+            "issues/404" => return Ok(Reply::new(404, "")),
             "issues/40" if !f.pulls.iter().any(|p| p["number"] == task.pr) => {
                 return Ok(Reply::new(404, ""));
             }
@@ -1034,6 +1039,7 @@ async fn ours_requires_a_served_row_and_configured_repository() {
 }
 
 mod claim;
+mod closing;
 mod feed;
 mod follows;
 mod landed;

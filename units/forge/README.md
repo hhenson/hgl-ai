@@ -130,7 +130,7 @@ health check `comparison` shows them.
 
 `writer_id` is the numeric ID of the dedicated forge writer. Its token needs to
 read its own identity, repository data and Git objects, create pull
-requests and set labels. The adaptor makes no Git pushes.
+requests, edit their descriptions and set labels. The adaptor makes no Git pushes.
 
 **Scopes.** A changed path must be allowed by a scope whose label the issue has.
 With several labels, the paths of each are allowed; the lander still refuses a
@@ -161,6 +161,13 @@ since: the settings, or its worker was cleared.
 takes the branch of the task's saved claim. The main branch and a branch that
 another task has claimed are refused.
 
+**Closing lines.** Put each `Closes #N` on its own line in the Ready text.
+On Ready, the adaptor replaces its generated closing line with those lines in
+order. Use `Refs #TASK` on its own line to keep the task open when there are no
+issues to close. A Ready without directives leaves the description alone.
+The adaptor refuses unknown issues, closed issues and references to another
+repository, and reports the reason to the worker.
+
 **A refusal** says its cause and what to do, in the log and in the health check
 `ready`, which shows the newest ones, one for each task. A task's refusal goes once a
 Ready of it is taken, and at a restart. A Ready for a repository with no row is
@@ -170,7 +177,7 @@ as one that cannot be read.
 
 Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from
 the direct path and from the queue. `to` is `worker` for the causes `outside` and
-`moved` and for an empty `comparison`, and `operator` for the rest. The refusal is
+`moved` for an empty `comparison` and for closing-line refusals, and `operator` for the rest. The refusal is
 saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also
 if what was wrong is right by then, and has one event. So the way on is a new Ready.
 If the hub does not take the event, the Ready is tried again. These are in the log
@@ -500,7 +507,7 @@ On `evt.lander.landed` the adaptor writes one comment on the pull request, with 
 landed commit and the head, and closes it. It closes the task's issue only if the
 pull request says that it closes it: the last thing that the forge recorded on the
 issue about this pull request is a closing reference. The pull request that the
-adaptor makes says `Closes #N`. To keep the issue open, edit that before the landing.
+adaptor makes says `Closes #N` by default.
 No other issue is closed.
 
 An edit of the title or the text needs no new Ready: `pull-request-edited` then

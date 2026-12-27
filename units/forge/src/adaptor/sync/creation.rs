@@ -115,9 +115,22 @@ impl History {
     }
 }
 
-/// The task that the adaptor wrote in the body of a PR it made.
+/// The task that the adaptor named when it opened the PR.
 fn task_of(pull: &Value) -> Option<u64> {
-    let (task, _) = pull["body"].as_str()?.split_once("\n\n<!-- forge-task-")?;
+    let body = pull["body"].as_str()?;
+    if body
+        .lines()
+        .any(|line| line.starts_with("<!-- forge-task-") && line.ends_with(" -->"))
+    {
+        if let Some(issue) = pull["title"]
+            .as_str()
+            .and_then(|title| title.strip_prefix("Task #"))
+            .and_then(|number| number.parse::<u64>().ok())
+        {
+            return Some(issue);
+        }
+    }
+    let (task, _) = body.split_once("\n\n<!-- forge-task-")?;
     let number = task
         .strip_prefix("Closes #")
         .or_else(|| task.strip_prefix("Refs #"))?;
