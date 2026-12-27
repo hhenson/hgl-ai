@@ -48,7 +48,12 @@ pub(super) async fn change(dir: &str, main: Option<&str>, files: &[&str]) -> Res
     change_with(TESTS, dir, main, files).await
 }
 
-async fn change_with(tests: &str, dir: &str, main: Option<&str>, files: &[&str]) -> Result<Rig> {
+pub(super) async fn change_with(
+    tests: &str,
+    dir: &str,
+    main: Option<&str>,
+    files: &[&str],
+) -> Result<Rig> {
     let mut r = Rig::new().await?;
     let ws = r.primary.clone();
     let base = [("a", "1\n"), ("tests.toml", tests)];

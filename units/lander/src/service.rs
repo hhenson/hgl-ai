@@ -15,7 +15,7 @@ use crate::{
         Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread,
         UnreadDrop, Works, left,
     },
-    landing::{MAIN, Remotes, Staged, pull_ref},
+    landing::{MAIN, Remotes, Stage, Staged, pull_ref},
     loss::{self, Lost},
     overrides::{self, Aside, QUEUE_RENEW, SET_ASIDE, SKIP_MERGE},
     past::{AskedOn, Past, same_inputs},
@@ -47,6 +47,7 @@ use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, watch};
 
 mod cancel;
 mod merge;
+mod train;
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
 /// forge a landing needs the receiver's answer (#2962).
@@ -148,6 +149,10 @@ struct Lane {
     changes: BTreeMap<String, Changes>,
     /// The asks of this round that a later one can stand on.
     stack: Stack,
+    /// Integration-only preview. No live setting selects it.
+    train: Option<train::Train>,
+    /// Synthetic gate heads must never be treated as old PR heads.
+    train_tip: Option<String>,
     /// The staged merges that the forge keeps for gates. `None`: not known.
     kept: Option<BTreeSet<String>>,
     /// The landed merge that the second host is still to have on `main`, with the forge's
@@ -182,6 +187,8 @@ impl Lane {
             gate_records: std::sync::Mutex::new(BTreeMap::new()),
             changes: BTreeMap::new(),
             stack: Stack::default(),
+            train: None,
+            train_tip: None,
             kept: None,
             owed: None,
             mirrored: None,
@@ -230,6 +237,8 @@ const BATCH_HELD: &str = "no build yet: new repository gates are held (figures.b
 #[derive(Default)]
 struct Judged {
     standing: Standing,
+    /// EVT boundary of this member's gate, including the current visit.
+    after: u64,
     main: Option<String>,
     /// The change was judged against `main`, and both are in the workspace.
     fetched: bool,
@@ -1507,6 +1516,7 @@ impl Lander {
             let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
             lane.words = queue.asks().iter().filter_map(word).collect();
             lane.gates = journal.gates().to_vec();
+            lane.train_tip = journal.train_gate().map(|g| g.tip().merge.clone());
             // Each with its place, which one that is over still counts for.
             let of = queue.asks().len();
             let all = queue.asks().iter().cloned().enumerate();
@@ -1547,7 +1557,14 @@ impl Lander {
                     // same, or its evidence would not count afterwards.
                     if waits
                         && let Err(unseen) = self
-                            .see(&mut lane.visits, &lane.repo, remotes, &asks, &s.figures)
+                            .see(
+                                &mut lane.visits,
+                                &lane.repo,
+                                remotes,
+                                &asks,
+                                &s.figures,
+                                lane.train_tip.as_deref(),
+                            )
                             .await
                     {
                         let why = redact(&format!("{unseen:#}"));
@@ -1622,7 +1639,14 @@ impl Lander {
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
         let unseen = self
-            .see(&mut lane.visits, &lane.repo, remotes, &asks, &s.figures)
+            .see(
+                &mut lane.visits,
+                &lane.repo,
+                remotes,
+                &asks,
+                &s.figures,
+                lane.train_tip.as_deref(),
+            )
             .await;
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
@@ -1632,6 +1656,18 @@ impl Lander {
                 (false, Some(why))
             }
         };
+        if lane.train.is_some() {
+            unseen?;
+            ensure!(
+                trouble.is_none() && unrecorded.is_none(),
+                "cannot form a train while settlement or merge recording is incomplete"
+            );
+            // Set the deletion fence before a train can reuse a staged ref.
+            self.bases(lane, &r, 1).await?;
+            Box::pin(self.form_train(lane, &r, &s, asks)).await?;
+            return Ok((more || lane.unread, behind));
+        }
+        ensure!(lane.train_tip.is_none(), "a train still owns the gate");
         self.bases(lane, &r, s.figures.stack_ahead).await?;
         self.flush_pending_gates(lane, &r, &s).await?;
         let asks = self.in_order(lane, &r, &s, asks).await?;
@@ -1751,6 +1787,14 @@ impl Lander {
             .map(Journal::gates)
             .unwrap_or_default();
         let over = |base: &&String| {
+            if slot
+                .journal
+                .as_ref()
+                .and_then(Journal::train_gate)
+                .is_some_and(|g| g.tip().merge == **base)
+            {
+                return false;
+            }
             let mut staged = gates.iter().filter(|row| row.is_staged());
             !staged.any(|row| row.main == **base)
         };
@@ -2051,6 +2095,7 @@ impl Lander {
         remotes: &Remotes,
         asks: &[(LandAsk, (usize, usize))],
         figures: &Figures,
+        train_tip: Option<&str>,
     ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
@@ -2072,7 +2117,9 @@ impl Lander {
                 continue;
             }
             if !known.refused(pr, told, &evt) {
-                let asked = self.asked(seen, repo, remotes, (pr, &[]), told).await;
+                let asked = self
+                    .asked(seen, repo, remotes, (pr, &[]), told, train_tip)
+                    .await;
                 let Err(e) = asked else { continue };
                 // Without a receiver the others need no question.
                 remotes.identity().await?;
@@ -2123,6 +2170,7 @@ impl Lander {
         remotes: &Remotes,
         about: (u64, &[u64]),
         told: u64,
+        train_tip: Option<&str>,
     ) -> Result<(String, Asked)> {
         let answer = remotes.ask(Some(about)).await?;
         let source = answer.source.context("the receiver named no source")?;
@@ -2136,7 +2184,7 @@ impl Lander {
                     self.hub.as_ref(),
                     repo,
                     about.0,
-                    &source.head,
+                    (&source.head, train_tip),
                     &facts,
                     &self.settings.current().figures,
                 )
@@ -2182,7 +2230,14 @@ impl Lander {
         let (issues, own) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
         let named: Vec<_> = own.into_iter().collect();
         let asked = match self
-            .asked(&mut lane.visits, &lane.repo, remotes, (ask.pr, &named), 0)
+            .asked(
+                &mut lane.visits,
+                &lane.repo,
+                remotes,
+                (ask.pr, &named),
+                0,
+                lane.train_tip.as_deref(),
+            )
             .await
         {
             Ok((head, asked)) if head == ask.head => Ok(asked),
@@ -2248,6 +2303,44 @@ impl Lander {
         }
         lane.unread = true;
         Ok(Some(UNREAD.into()))
+    }
+
+    async fn fresh_decision(
+        &self,
+        lane: &mut Lane,
+        ask: &LandAsk,
+        view: &mut View,
+        judged: &Judged,
+    ) -> Result<bool> {
+        if view.extend(self.hub.as_ref(), self.newest().await?).await? {
+            return Ok(false);
+        }
+        if self.unsure(lane, ask, judged).await?.is_some() {
+            lane.unread = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn terminal(
+        &self,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        judged: &Judged,
+        end: End,
+        why: &str,
+    ) -> Result<Next> {
+        let mut body = refused(ask, end, why, judged.main.as_deref());
+        let lacked = judged.standing.lacked();
+        if !lacked.is_empty() {
+            body["ids"] = json!(lacked);
+        }
+        ensure!(
+            schema::accepts("evt.lander.refused.v1", &body),
+            "invalid refusal"
+        );
+        self.refuse(r, s, ask, body).await
     }
 
     async fn consider(
@@ -2451,27 +2544,11 @@ impl Lander {
             lane.told.insert(ask.request.clone(), said);
         }
         // An end and a landing both rest on the whole record so far.
-        let through = self.newest().await?;
-        if view.extend(self.hub.as_ref(), through).await? {
-            // Saving that fact wakes this loop.
-            return Ok(Next::Waits);
-        }
-        // The other asks have their turn first. The next round follows at once and says why.
-        if self.unsure(lane, ask, &judged).await?.is_some() {
-            lane.unread = true;
+        if !self.fresh_decision(lane, ask, &mut view, &judged).await? {
             return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
-            let mut body = refused(ask, end, &why, judged.main.as_deref());
-            let lacked = judged.standing.lacked();
-            if !lacked.is_empty() {
-                body["ids"] = json!(lacked);
-            }
-            ensure!(
-                schema::accepts("evt.lander.refused.v1", &body),
-                "invalid refusal"
-            );
-            return self.refuse(r, s, ask, body).await;
+            return self.terminal(r, s, ask, &judged, end, &why).await;
         }
         self.land(lane, r, s, ask, asked, &view, judged, body, place)
             .await
@@ -2548,6 +2625,41 @@ impl Lander {
         Ok(Next::Again)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn decision_gate<'a>(
+        s: &'a Settings,
+        asked: Result<&'a Asked, &'a str>,
+        view: &'a View,
+        scope: &'a [&'a str],
+        full_repo: &'a str,
+        unit: &'a str,
+        rows: &'a Value,
+        work: &'a Works,
+        hold_labels: &'a dyn Fn() -> Vec<String>,
+        news: &'a dyn Fn() -> bool,
+        held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
+    ) -> Gate<'a> {
+        Gate {
+            asked,
+            events: &view.events,
+            passed: &view.passed,
+            settings: &s.landing,
+            scope,
+            full_repo,
+            issues: &view.issues,
+            risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels,
+            limits: s.figures.review(),
+            unit,
+            rows: Some(rows),
+            checks: s.checks.as_deref(),
+            work,
+            revoked: &|_, _| false,
+            news,
+            held,
+        }
+    }
+
     /// Read git, the settings, the evidence and the gate. It writes only the
     /// staged merge on the second host.
     async fn judge(
@@ -2611,6 +2723,7 @@ impl Lander {
             }
         }
         let staged = match ends {
+            Ok(()) if let Some(train) = &lane.train => train.stage(ws, &main, ask).await,
             Ok(()) => {
                 let now = self.now();
                 remotes.stage_fetched(ask.pr, &main, &ask.head, now).await
@@ -2625,9 +2738,17 @@ impl Lander {
             }
             Err(e) => return Err(e),
         };
+        let stage = match &lane.train {
+            Some(_) => Stage::Member {
+                base: &main,
+                merge: &staged.merge,
+            },
+            None => Stage::Single,
+        };
+        let main = &staged.main;
         // The push brings these commits to `main`, and the forge acts on their
         // closing keywords then.
-        let commits = match ws.commit_messages(&main, &ask.head).await {
+        let commits = match ws.commit_messages(main, &ask.head).await {
             Ok(commits) => commits,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(1, Err(e));
@@ -2654,9 +2775,9 @@ impl Lander {
             issue: ask.task(),
             pr: ask.pr,
             head: &ask.head,
-            main: &main,
+            main,
         };
-        let paths = match remotes.landing_paths(target, &staged.merge).await {
+        let paths = match remotes.landing_paths(target, &staged.merge, stage).await {
             Ok(paths) => paths,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(1, Err(e));
@@ -2665,7 +2786,7 @@ impl Lander {
             Err(e) => return Err(e),
         };
         let chosen = match landing_file(s) {
-            Ok(file) => choose(ws, &ask.repo, &file, &paths, [&main, &staged.merge])
+            Ok(file) => choose(ws, &ask.repo, &file, &paths, [main, &staged.merge])
                 .await?
                 .map(|unit| (unit, file)),
             Err(e) => Err(on(5, e.to_string())),
@@ -2703,25 +2824,21 @@ impl Lander {
             Err(e) => Err(e),
         };
         let scope: Vec<_> = j.scope.iter().map(String::as_str).collect();
-        let judge = Gate {
+        let full = s.full(&ask.repo);
+        let holds = || s.hold_labels.clone();
+        let judge = Self::decision_gate(
+            s,
             asked,
-            events: &view.events,
-            passed: &view.passed,
-            settings: &s.landing,
-            scope: &scope,
-            full_repo: &s.full(&ask.repo),
-            issues: &view.issues,
-            risk_wait: seconds(s.figures.risk_seconds),
-            hold_labels: &|| s.hold_labels.clone(),
-            limits: s.figures.review(),
-            unit: &unit,
-            rows: Some(&j.rows),
-            checks: s.checks.as_deref(),
-            work: &j.work,
-            revoked: &|_, _| false,
-            news: &|| false,
-            held: &|| Box::pin(async { Ok(()) }),
-        };
+            view,
+            &scope,
+            &full,
+            &unit,
+            &j.rows,
+            &j.work,
+            &holds,
+            &|| false,
+            &|| Box::pin(async { Ok(()) }),
+        );
         j.standing = judge
             .standing(
                 self.hub.as_ref(),
@@ -2729,6 +2846,7 @@ impl Lander {
                 ask,
                 &staged,
                 lane.mark.as_deref(),
+                stage,
             )
             .await;
         if let Err(e) = gate {
@@ -2928,9 +3046,12 @@ impl Lander {
         let after = crate::tier::from_originals(target, &originals)?.after;
         let after = after.max(asked.map_or(0, |a| a.after));
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        // Area plans are trusted only on published main, never on a
+        // preceding member's unlanded change of the builder.
+        let main = j.main.as_deref().context("missing main")?;
         let files: Vec<_> = targets
             .iter()
-            .map(|t| plan::tests_file(&ask.repo, &t.unit, staged))
+            .map(|t| plan::tests_file_at(&ask.repo, &t.unit, main, &staged.merge))
             .collect();
         let recipes = remotes.ws.texts(&files).await?;
         // Without it no pass of a whole repository counts, so none is asked for.
@@ -2942,16 +3063,27 @@ impl Lander {
             true => Some(self.recorded_for_ask(lane, ask).await?),
             false => None,
         };
+        let required = |unit: &str, recipe: Option<String>| {
+            recipe.with_context(|| match plan::is_area(unit) {
+                true => format!("main has no reviewed plan of the tests of {unit}"),
+                false => "missing tests.toml in the merge".into(),
+            })
+        };
+        if lane.train.is_some() {
+            for (target, recipe) in targets.iter().zip(recipes) {
+                required(&target.unit, recipe)?;
+            }
+            j.after = after;
+            j.stands = true;
+            return Ok(());
+        }
         let many = targets.len() > 1;
         let (mut waits, mut whole) = (Vec::new(), true);
         let mut ended = None;
         let settings = self.settings.current();
         for (target, recipe) in targets.iter().zip(recipes) {
             let unit = target.unit.as_str();
-            let recipe = recipe.with_context(|| match plan::is_area(unit) {
-                true => format!("main has no reviewed plan of the tests of {unit}"),
-                false => "missing tests.toml in the merge".into(),
-            })?;
+            let recipe = required(unit, recipe)?;
             let gate = plan::Gate {
                 ask,
                 staged,
@@ -3451,30 +3583,26 @@ impl Lander {
                 Ok(())
             })
         };
-        let gate = Gate {
-            asked,
-            events: &view.events,
-            passed: &view.passed,
-            settings: &s.landing,
-            scope: &scope,
-            full_repo: &s.full(&ask.repo),
-            issues: &view.issues,
-            risk_wait: seconds(s.figures.risk_seconds),
-            // Of now, at each check: an owner's new hold stops this attempt.
-            hold_labels: &|| self.settings.current().hold_labels,
-            limits: s.figures.review(),
-            unit,
-            rows: Some(&judged.rows),
-            checks: s.checks.as_deref(),
-            work: &judged.work,
-            revoked: &|_, _| false,
-            news: &|| {
-                let heard = r.heard.lock().expect("heard");
-                let new = |m: &Message| m.place.seq > view.through && view.concerns(m);
-                heard.iter().flatten().any(new)
-            },
-            held: &held,
+        let full = s.full(&ask.repo);
+        let holds = || self.settings.current().hold_labels;
+        let news = || {
+            let heard = r.heard.lock().expect("heard");
+            let new = |m: &Message| m.place.seq > view.through && view.concerns(m);
+            heard.iter().flatten().any(new)
         };
+        let gate = Self::decision_gate(
+            s,
+            asked,
+            view,
+            &scope,
+            &full,
+            unit,
+            &judged.rows,
+            &judged.work,
+            &holds,
+            &news,
+            &held,
+        );
         // The forge can take long to answer, so a drop finds the slot free meanwhile. The
         // lease is kept, and all that can have changed is looked at again below.
         let proving = {
@@ -3654,7 +3782,7 @@ async fn changed(remotes: &Remotes, s: &Settings, ask: &LandAsk, main: &str) -> 
         .fetch_ref_history(&remotes.forge, &name, "refs/hgl/head")
         .await?;
     ensure!(head.as_ref() == Some(&ask.head), "the head moved");
-    let (tree, paths) = remotes.merged_paths(main, &ask.head).await?;
+    let (tree, paths) = remotes.merged_paths(main, &ask.head, Stage::Single).await?;
     let file = landing_file(s)?;
     let unit = choose(ws, &ask.repo, &file, &paths, [main, &tree]).await??;
     Ok(Changes { unit, paths })

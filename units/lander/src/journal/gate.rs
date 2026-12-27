@@ -11,6 +11,7 @@ use crate::{
     follow,
     git::full_head,
     history,
+    landing::Stage,
     past::{Base, Past},
     plan,
     required::Source,
@@ -106,6 +107,7 @@ pub struct Gate<'a> {
 #[derive(PartialEq, Eq)]
 pub(super) struct Decision {
     pub review: Judgement,
+    above_predecessor: bool,
     /// The changed target first.
     targets: Vec<GateUnit>,
     /// Of each target on each of its platforms, in that order.
@@ -146,8 +148,12 @@ async fn assess(
     facts: &Checked<'_>,
     waived: Option<u8>,
     limits: &Limits,
+    above_predecessor: bool,
 ) -> Result<(Judgement, PolicyDoc)> {
-    let policy = PolicyDoc::read(hub, limits).await;
+    let mut policy = PolicyDoc::read(hub, limits).await;
+    if above_predecessor {
+        policy = policy.map(PolicyDoc::above_predecessor);
+    }
     let rules = policy.as_ref().map_err(String::as_str);
     let review = required(rules, facts, judged(rules, facts, limits), waived, limits)?;
     let rules = policy.map_err(anyhow::Error::msg)?;
@@ -277,7 +283,8 @@ impl Decision {
             Outcome::Waived { tier } => Some(tier),
             _ => None,
         };
-        let (current, rules) = assess(hub, facts, waived, &self.limits).await?;
+        let (current, rules) =
+            assess(hub, facts, waived, &self.limits, self.above_predecessor).await?;
         ensure!(
             current == self.review,
             "rules changed during gate ({})",
@@ -392,6 +399,7 @@ impl Gate<'_> {
         staged: &'a Staged,
         mark: &str,
         proof: &risk::Proof,
+        train: Option<(&str, &super::TrainWork)>,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<(Decision, Checked<'a>)> {
         let (standing, decision) = self
@@ -401,6 +409,11 @@ impl Gate<'_> {
                 ask,
                 staged,
                 Some(mark),
+                train.map_or(Stage::Single, |(base, _)| Stage::Member {
+                    base,
+                    merge: &staged.merge,
+                }),
+                train.map(|(_, work)| work),
                 Some(proof),
                 current_evt,
             )
@@ -421,11 +434,20 @@ impl Gate<'_> {
         ask: &LandAsk,
         staged: &Staged,
         mark: Option<&str>,
+        stage: Stage<'_>,
     ) -> Standing {
         let through = crate::tier::covered(self.events, self.passed);
-        self.weigh(hub, remote, ask, staged, mark, None, async || {
-            through.context("no EVT history")
-        })
+        self.weigh(
+            hub,
+            remote,
+            ask,
+            staged,
+            mark,
+            stage,
+            None,
+            None,
+            async || through.context("no EVT history"),
+        )
         .await
         .0
     }
@@ -441,6 +463,8 @@ impl Gate<'_> {
         ask: &'a LandAsk,
         staged: &'a Staged,
         mark: Option<&str>,
+        stage: Stage<'_>,
+        train: Option<&super::TrainWork>,
         proof: Option<&risk::Proof>,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> (Standing, Option<(Decision, Checked<'a>)>) {
@@ -495,9 +519,17 @@ impl Gate<'_> {
         }
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
         let policy = PolicyDoc::read(hub, &self.limits).await;
+        let above_predecessor = matches!(stage, Stage::Member { base, .. } if target.main != base);
+        let policy = if above_predecessor {
+            policy.map(PolicyDoc::above_predecessor)
+        } else {
+            policy
+        };
         let rules = policy.as_ref().map_err(String::as_str);
         let facts = self
-            .facts(remote, target, names, &originals, after, &file, rules)
+            .facts(
+                remote, target, names, &originals, after, &file, rules, stage,
+            )
             .await;
         let mut facts = match facts {
             Ok(facts) => Some(facts),
@@ -515,7 +547,7 @@ impl Gate<'_> {
         let contract = self.unit == plan::CONTRACTS;
         let needed = match contract {
             true => Ok(true),
-            false => Box::pin(read_needed(remote, target, staged, &file)).await,
+            false => Box::pin(read_needed(remote, target, staged, &file, stage)).await,
         };
         let read = match st.take(1, needed) {
             Some(true) => {
@@ -538,7 +570,7 @@ impl Gate<'_> {
         let tier = match &risk {
             Some((_, labels)) => Some(
                 remote
-                    .landing_tier_snapshot(target, mark, labels, self.settings, self.scope)
+                    .landing_tier_snapshot(target, mark, labels, self.settings, self.scope, stage)
                     .await,
             ),
             None => None,
@@ -595,9 +627,36 @@ impl Gate<'_> {
             Err(why) => Err(anyhow::anyhow!("holds unread: {why}")),
         };
         st.take(7, unfrozen);
-        let gate = self
-            .passes(hub, remote, target, staged, &originals, after, &file)
-            .await;
+        let gate = match stage {
+            Stage::Single => {
+                self.passes(hub, remote, target, staged, &originals, after, &file)
+                    .await
+            }
+            Stage::Member { .. } => match train {
+                None => Err(on(5, "waiting for the train gate")),
+                Some(work) => {
+                    let source = Source {
+                        ws: &remote.ws,
+                        file: &file,
+                        repo: target.repo,
+                        staged,
+                        checks: self.checks,
+                    };
+                    Box::pin(source.targets(self.unit))
+                        .await
+                        .and_then(|targets| {
+                            ensure!(
+                                targets == [work.unit.clone()]
+                                    && work.unit.unit == plan::REPOSITORY
+                                    && work.passes.len() == work.unit.platforms.len()
+                                    && !work.passes.is_empty(),
+                                "train gate plan changed"
+                            );
+                            Ok((targets, work.passes.clone(), vec![None; work.passes.len()]))
+                        })
+                }
+            },
+        };
         let gate = st.take(5, gate);
         let bases = gate.iter().flat_map(|(_, _, bases)| bases.iter().flatten());
         let mains: BTreeSet<_> = bases.map(Base::name).collect();
@@ -642,7 +701,7 @@ impl Gate<'_> {
         }
         let merge = async {
             ensure!(
-                remote.verify_target(target, mark).await? == staged.merge,
+                remote.verify_target(target, mark, stage).await? == staged.merge,
                 "staged merge changed"
             );
             Ok(())
@@ -669,6 +728,7 @@ impl Gate<'_> {
         };
         let decision = Decision {
             review,
+            above_predecessor,
             targets,
             passes,
             bases,
@@ -710,6 +770,7 @@ impl Gate<'_> {
         after: u64,
         file: &Value,
         policy: Result<&PolicyDoc, &str>,
+        stage: Stage<'_>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
         let chain = Writers::trace(&target, originals).map_err(broken)?;
@@ -744,10 +805,14 @@ impl Gate<'_> {
                 reviews.clone(),
                 |s| on_main.contains(s),
                 |s| {
-                    mains
+                    let fact = mains
                         .get(s)
                         .cloned()
-                        .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
+                        .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()));
+                    match stage {
+                        Stage::Member { base, .. } if s == base => fact.published(),
+                        _ => fact,
+                    }
                 },
             )
         };
@@ -913,12 +978,13 @@ async fn read_needed(
     target: Target<'_>,
     staged: &Staged,
     file: &Value,
+    stage: Stage<'_>,
 ) -> Result<bool> {
     let listed = crate::tier::read_paths(file, target.repo)?;
     if listed.is_empty() {
         return Ok(false);
     }
-    let paths = remote.landing_paths(target, &staged.merge).await?;
+    let paths = remote.landing_paths(target, &staged.merge, stage).await?;
     Ok(crate::tier::touches(&paths, &listed))
 }
 
