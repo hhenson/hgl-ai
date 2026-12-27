@@ -50,6 +50,52 @@ async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
 }
 
 #[tokio::test]
+async fn retargeting_one_member_drains_the_gate_and_leaves_the_other_free() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    // The fixture normally puts told at u64::MAX. Let the edit advance it.
+    let hub = run.fleet.hub("lander");
+    let mut visits = hub.doc_get(VISITS).await?.unwrap();
+    visits.value["seen"]["34"]["told"] = json!(hub.events_tail().await?.seq);
+    hub.doc_update(VISITS, visits.value, visits.revision).await?;
+    enable(&run, 16, 4)?;
+    idle(&run).await;
+    let old = saved_tip(&run).await?;
+    let hooks = run.fleet.rig.primary.path().join("hooks");
+    std::fs::write(hooks.join("retargeted-34"), "")?;
+    let edit = Draft::new(
+        "evt.forge.pr",
+        json!({"kind":"pull-request-edited","base_changed":true}),
+    )
+    .about(About {
+        repo: Some("demo".into()),
+        pr: Some(34),
+        ..Default::default()
+    });
+    run.fleet.hub("forge").publish(edit).await?;
+    caught_up(&run).await?;
+    idle(&run).await;
+    assert_eq!(gates(&run.hub).len(), 2);
+    let status = told(&run.hub, 34);
+    let reason = row(status.last().unwrap(), 5).1;
+    assert!(reason.contains("receiver refused"), "{reason}");
+    let run = run.restarted().await?;
+    pass_tip(&run, &old).await?;
+    idle(&run).await;
+    assert_eq!(gates(&run.hub).len(), 4);
+    let next = saved_tip(&run).await?;
+    assert_eq!(next.pr, 35);
+    assert_eq!(next.main, run.fleet.rig.staged.main);
+    assert_ne!(next.merge, old.merge);
+    pass_tip(&run, &next).await?;
+    idle(&run).await;
+    assert_eq!(landings(&run.hub), [35]);
+    assert_eq!(run.fleet.asks().await?[0]["pr"], 34);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn pause_after_restart_drains_before_releasing_the_repository() -> Result<()> {
     let (run, _) = repository(&["src/a", "src/b"], 2).await?;
     enable(&run, 16, 4)?;
@@ -424,7 +470,47 @@ async fn isolation_runs_the_next_probe_before_waiting_and_honours_a_pause() -> R
         assert_eq!(doc.value["train_gate"]["search"].is_object(), !pause);
         assert_eq!(gates(&run.hub).len(), if pause { 2 } else { 4 });
         assert!(stated(&run.hub, REFUSED).is_empty());
-        run.running.stop().await?;
+        if pause {
+            idle(&run).await;
+            let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+            assert!(doc.value["train_gate"].is_null());
+            let run = run.restarted().await?;
+            enable(&run, 16, 4)?;
+            idle(&run).await;
+            let jobs = stated(&run.hub, GATE);
+            assert_eq!(jobs.len(), 4);
+            for job in &jobs[2..] {
+                assert_eq!(job.body["head"], tip.merge);
+                let id = &job.body["id"];
+                assert!(jobs[..2].iter().all(|old| &old.body["id"] != id));
+                answer_gate(
+                    run.fleet.hub("builder").as_ref(),
+                    run.fleet.hub("tester").as_ref(),
+                    Work::BuildFails,
+                    job,
+                    job.body["id"].as_str().unwrap(),
+                    &tip.tree,
+                )
+                .await?;
+            }
+            caught_up(&run).await?;
+            idle(&run).await;
+            let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+            let member = &doc.value["train_gate"]["members"][0];
+            let first: Staged = serde_json::from_value(member["staged"].clone())?;
+            assert_eq!(gates(&run.hub).len(), 6);
+            pass_tip(&run, &first).await?;
+            idle(&run).await;
+            assert_eq!(stated(&run.hub, REFUSED)[0].body["request"], "land-35");
+            let jobs = stated(&run.hub, GATE);
+            assert_eq!(jobs.len(), 8);
+            pass_jobs(&run, &jobs[6..], &first.tree).await?;
+            run.until(landed).await?;
+            assert_eq!(landings(&run.hub), [34]);
+            run.running.stop().await?;
+        } else {
+            run.running.stop().await?;
+        }
     }
     Ok(())
 }

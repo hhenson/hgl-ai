@@ -279,12 +279,12 @@ fn only_a_refusal_that_stays_is_kept() {
             "the source branch's history is empty or expired: push a new commit to it",
             "",
         ),
-        ("the forge has no repository 7", ""),
     ] {
         assert!(lasts(why, cause), "{why}");
     }
     for (why, cause) in [
         ("", ""),
+        ("the forge has no repository 7", ""),
         ("pull request 13 is not open onto main", ""),
         ("the source branch still moves: ask again", ""),
         ("the branch history does not end at the head", ""),

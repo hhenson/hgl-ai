@@ -35,6 +35,10 @@ struct Refused {
     /// The newest place that told of the head when it was asked.
     told: u64,
     made: Time,
+    /// Older rows could mean the entire repository was missing.
+    /// Ask again before treating that refusal as local to this PR.
+    #[serde(default)]
+    local: bool,
     /// Its row can be one of those that were lost: see [Unsure].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unsure: bool,
@@ -167,14 +171,19 @@ impl Visits {
     /// Whether the receiver did not answer since this place of `evt` told of the head.
     pub fn refused(&self, pr: u64, told: u64, evt: &StreamState) -> bool {
         let row = self.refused.get(&pr);
-        row.is_some_and(|r| r.told >= told && r.made == evt.created)
+        row.is_some_and(|r| r.local && r.told >= told && r.made == evt.created)
     }
 
     /// Keep that the receiver does not answer about this pull request.
     pub async fn refuse(&mut self, pr: u64, told: u64, evt: &StreamState) -> Result<()> {
         let unsure = self.unsure.is_some() || self.refused.get(&pr).is_some_and(|r| r.unsure);
         let made = evt.created;
-        let row = Refused { told, made, unsure };
+        let row = Refused {
+            told,
+            made,
+            local: true,
+            unsure,
+        };
         self.refused.insert(pr, row);
         Ok(self.save(self.seen.clone()).await?)
     }

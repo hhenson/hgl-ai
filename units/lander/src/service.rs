@@ -1643,7 +1643,8 @@ impl Lander {
         lane.changes.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
-        let unseen = self
+        let selected = s.train_repositories.contains(&lane.repo);
+        let visits = self
             .see(
                 &mut lane.visits,
                 &lane.repo,
@@ -1653,6 +1654,18 @@ impl Lander {
                 lane.train_tip.as_deref(),
             )
             .await;
+        let (refused_visits, unseen) = match visits {
+            Err(e) => (BTreeSet::new(), Err(e)),
+            Ok(refusals) => {
+                let unseen = match refusals.first() {
+                    Some(pr) if lane.train.is_none() && !selected => Err(anyhow::anyhow!(
+                        "the visit of #{pr} is not known: the forge's receiver does not answer about it"
+                    )),
+                    _ => Ok(()),
+                };
+                (refusals, unseen)
+            }
+        };
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
             Ok(more) => (more, None),
@@ -1661,7 +1674,6 @@ impl Lander {
                 (false, Some(why))
             }
         };
-        let selected = s.train_repositories.contains(&lane.repo);
         let live = lane.train.is_none() && (selected || lane.train_tip.is_some());
         if live && (s.figures.batch == 0 || !selected) {
             let mut slot = r.slot.lock().await;
@@ -1710,7 +1722,8 @@ impl Lander {
             if live {
                 lane.train = Some(train::Train::live());
             }
-            let result = Box::pin(self.form_train(lane, &r, &s, asks)).await;
+            let form = self.form_train(lane, &r, &s, asks, &refused_visits);
+            let result = Box::pin(form).await;
             let again = live && lane.train.take().is_some_and(|t| t.passed || t.again);
             result?;
             return Ok((again || more || lane.unread, behind));
@@ -2156,8 +2169,8 @@ impl Lander {
     }
 
     /// Ask the receiver for the visit of each head that Forge has told of
-    /// since the last look. One that it refuses to answer about, until the pull
-    /// request changes, is trouble only if one of `asks` names it.
+    /// since the last look. Return queued PRs with a definitive local refusal.
+    /// A receiver or history failure still blocks the whole train.
     async fn see(
         &self,
         seen: &mut Option<Visits>,
@@ -2166,7 +2179,7 @@ impl Lander {
         asks: &[(LandAsk, (usize, usize))],
         figures: &Figures,
         train_tip: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<u64>> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
             let mut history = self.history.lock().await;
@@ -2179,7 +2192,7 @@ impl Lander {
             return Err(e);
         }
         let evt = known.evt().await?;
-        let (mut unseen, mut unanswered) = (Ok(()), Ok(()));
+        let (mut unseen, mut unanswered) = (Ok(()), BTreeSet::new());
         let open = pulls.into_iter().filter_map(|(pr, told)| Some((pr, told?)));
         for (pr, told) in open {
             let known = self.visits(seen, repo).await?;
@@ -2206,9 +2219,7 @@ impl Lander {
                 }
             }
             if asks.iter().any(|(ask, _)| ask.pr == pr) {
-                unanswered = Err(anyhow::anyhow!(
-                    "the visit of #{pr} is not known: the forge's receiver does not answer about it"
-                ));
+                unanswered.insert(pr);
             }
         }
         unseen?;
@@ -2216,7 +2227,7 @@ impl Lander {
             *seen = None;
             return Err(e);
         }
-        unanswered
+        Ok(unanswered)
     }
 
     async fn visits<'a>(&self, seen: &'a mut Option<Visits>, repo: &str) -> Result<&'a mut Visits> {

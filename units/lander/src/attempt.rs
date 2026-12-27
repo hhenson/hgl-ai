@@ -144,7 +144,6 @@ impl NoAnswer {
         // The cause is on a line of its own.
         said(&format!("pull request {pr} is not open onto "))
             || said(&format!("pull request {pr} has no source branch"))
-            || said("the forge has no repository ")
             || said("the source branch ") && said(" is gone") && said("Needed a single revision")
             || said("the source branch has no history") && said("No such file or directory")
             || said("the source branch's history is empty or expired")

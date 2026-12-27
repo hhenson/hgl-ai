@@ -70,6 +70,10 @@ if [ -n "$probe" ]; then
       echo "Error: the source branch still moves: ask again" >&2
       exit 1
     fi
+    if [ -e "$here/retargeted-$pr" ]; then
+      echo "Error: pull request $pr is not open onto main" >&2
+      exit 1
+    fi
     head=$(source_of "$pr")
     if [ "$head" = none ]; then
       printf 'Error: the source branch refs/heads/pr-%s is gone\n\nCaused by:\n' "$pr" >&2
