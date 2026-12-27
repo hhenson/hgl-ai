@@ -754,10 +754,14 @@ impl Launch {
                 r.launched = None;
                 r.exit = None;
                 r.error = Some(match refused {
-                    Some(Refused { why, absent }) => {
-                        r.absent = absent;
+                    Some(Refused { why, mark }) => {
+                        r.absent = mark == packed::ABSENT;
+                        r.blocked = mark == packed::BLOCKED;
                         let why = crate::redact::single_line(&why, 240);
-                        format!("test command could not start: {why}")
+                        match r.blocked {
+                            true => why,
+                            false => format!("test command could not start: {why}"),
+                        }
                     }
                     None => "test command could not start or report its exit".into(),
                 });
@@ -912,8 +916,8 @@ fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
 #[derive(Clone)]
 struct Refused {
     why: String,
-    /// `run` names what the pack does not have.
-    absent: bool,
+    /// What kind of reason it is, as the launcher marks its line.
+    mark: &'static str,
 }
 #[derive(serde::Deserialize)]
 struct Outcome {
@@ -1069,14 +1073,12 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                 if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes()) {
                     packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
                 } else if !long_line
-                    && let Some((why, absent)) = [(packed::REFUSED, false), (packed::ABSENT, true)]
+                    && let Some((why, mark)) = [packed::REFUSED, packed::ABSENT, packed::BLOCKED]
                         .into_iter()
-                        .find_map(|(mark, absent)| {
-                            Some((line.strip_prefix(mark.as_bytes())?, absent))
-                        })
+                        .find_map(|mark| Some((line.strip_prefix(mark.as_bytes())?, mark)))
                 {
                     let why = String::from_utf8_lossy(why).into_owned();
-                    packed_refused = Some(Refused { why, absent });
+                    packed_refused = Some(Refused { why, mark });
                 } else if !long_line
                     && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
                     && value["cap"] == "result"

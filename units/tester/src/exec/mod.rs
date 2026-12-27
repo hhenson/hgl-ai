@@ -179,6 +179,8 @@ pub struct StepSpec {
     /// Relative to the checkout.
     pub cwd: String,
     pub env: Vec<(String, String)>,
+    /// The programs that the step needs: how its reason names the need, and the program.
+    pub tools: Vec<(String, String)>,
     pub mem_bytes: u64,
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
@@ -220,6 +222,9 @@ pub struct StepRun {
     /// It could not start because `run` names what the pack does not have. That is the
     /// change's own fault, and the same on every host and at every try.
     pub absent: bool,
+    /// It did not start because this host lacks a program that it needs, which `error`
+    /// names. As with a blocked tool, that stops no other step.
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

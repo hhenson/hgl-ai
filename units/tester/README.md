@@ -588,18 +588,7 @@ change. `HGL_AI_CAP` selects the cap program.
 Each attempt of a step gets a new, empty `HOME` of its own, below the run's directory and
 removed when the step ends (hgl-ai#4342). It is never the home of the tester's account,
 and a recipe cannot set it. Of the tester's environment a step gets `PATH` and what
-`step_env` names, no more. On macOS its `PATH` has the real compiler of Xcode or the
-Command Line Tools, whichever `xcode-select -p` names, right before `/usr/bin`, and it gets
-`SDKROOT`; a recipe's own value of either wins. The step may read that developer directory.
-Apple's `/usr/bin/cc` looks for the compiler again at each start in a step, for more than
-a second, and so does a recipe that names it by its path (hgl-ai#6124). The tester looks
-once at its start, and again if the compiler is gone: restart it after another choice, and
-after the first installation. Without a compiler the check `steps' compiler` of `health`
-warns. A step that needs `cc`, `c++`, `clang`, `clang++`, `gcc` or `g++` is then not run
-and says why, unless its `PATH` has another one, and the others run. A step needs what its
-`needs` has as `tool:NAME`, and what its own `env` has as `CC` or `CXX`. One that names a
-compiler by a relative path, or has a relative directory before `/usr/bin` on its `PATH`,
-is run: its pack or an earlier step can still put the compiler there. `HOME`, `TMPDIR` and the four `XDG_*_HOME` variables are
+`step_env` names, no more. `HOME`, `TMPDIR` and the four `XDG_*_HOME` variables are
 refused there, and so is what can hold a sign-in: `CARGO_HOME`, and each name whose value
 would be masked in a log, as `CARGO_REGISTRY_TOKEN` or one that ends in `_PASSWORD`,
 `_SECRET` or `_API_KEY`. If `RUSTUP_HOME`
@@ -608,6 +597,18 @@ rustup's `cargo` looks in the new `HOME` and finds no toolchain, so a host whose
 does not have it set needs `rustup_home`. The service that `hgl-ai install pair` writes
 does not set it. The check `steps' rustup home` of `health` warns if a step gets none, or
 one without toolchains, and the log says the same at the start.
+On macOS a step's `PATH` has the real compiler of Xcode or the
+Command Line Tools, whichever `xcode-select -p` names, right before `/usr/bin`, and it gets
+`SDKROOT`; a recipe's own value of either wins. The step may read that developer directory.
+Apple's `/usr/bin/cc` looks for the compiler again at each start in a step, for more than
+a second, and so does a recipe that names it by its path (hgl-ai#6124). The tester looks
+once at its start, and again if the compiler is gone: restart it after another choice, and
+after the first installation. Without a compiler the check `steps' compiler` of `health`
+warns. A step that needs `cc`, `c++`, `clang`, `clang++`, `gcc` or `g++` is then not run
+and says why, unless its `PATH` has another one, and the others run. A step needs what its
+`needs` has as `tool:NAME`, and what its own `env` has as `CC` or `CXX`. What is
+relative to the step's directory counts once the pack is unpacked, just before the first
+program starts.
 No step has the host's Cargo home either, so a packed test brings its own crates and
 index. The builder's `a_real_cargo_fetch_repairs_corrupt_locked_archive` still reads the
 host's. It is to change in hgl-ai#4317, as a change here may not touch that unit (`one-area`).

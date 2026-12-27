@@ -1035,9 +1035,11 @@ fn a_step_runs_the_compiler_of_the_developer_directory() {
     let (bin, sdk) = (tools.join("usr/bin"), tools.join("SDKs/MacOSX.sdk"));
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&sdk).unwrap();
-    std::fs::write(sdk.join("version"), "27").unwrap();
+    std::fs::write(sdk.join("version"), "27\n").unwrap();
+    // Nothing but the shell: no other program has to be on the host's PATH.
+    let compiler = "#!/bin/sh\nread -r version <\"$SDKROOT/version\"\necho \"$version\"\n";
     for name in ["cc", "clang"] {
-        std::fs::write(bin.join(name), "#!/bin/sh\ncat \"$SDKROOT/version\"\n").unwrap();
+        std::fs::write(bin.join(name), compiler).unwrap();
         let mode = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(bin.join(name), mode).unwrap();
     }
@@ -1091,4 +1093,66 @@ esac
     // The real cap marks nothing: there the read itself is the proof.
     let double = std::env::var_os("HGL_AI_TEST_CAP").is_none();
     assert_eq!(tools.join("granted").exists(), double);
+}
+
+/// hgl-ai#6124: on a Mac without a compiler, whether the pack brings one is known when it is
+/// there. A step that has none does not run, and stops no other.
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn a_relative_compiler_is_looked_for_in_the_steps_own_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mark = root.join("mark");
+    std::fs::create_dir(&mark).unwrap();
+    let script = "#!/bin/sh\necho >\"$MARK/$1\"\n";
+    let (ws, mut exec) = packed_fixture(&root, script, &mark);
+    let none = Err("no C compiler".to_owned());
+    exec.apple = std::sync::Arc::new(crate::exec::apple::Host::with(none));
+    let bin = root.join("pack/bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("cc"), "#!/bin/sh\n").unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(bin.join("cc"), mode).unwrap();
+    let mut recipe = "repo='fixture'\n".to_owned();
+    for (name, more) in [
+        ("empty", "needs=['tool:cc']\nenv={PATH='./empty:/usr/bin'}"),
+        ("named", "env={CC='./empty/cc'}"),
+        (
+            "own",
+            "needs=['tool:cc']\nenv={PATH='./bin:/usr/bin', CC='./bin/cc'}",
+        ),
+        ("other", ""),
+    ] {
+        recipe.push_str(&format!(
+            "[[step]]\nname='{name}'\nrun='tests/check {name}'\n{more}\n"
+        ));
+    }
+    let opts = Options {
+        release: true,
+        times: 1,
+        log_dir: root,
+        env: vec![("MARK".into(), mark.display().to_string())],
+        ..Default::default()
+    };
+    assert!(!opts.keep_going);
+    let done = super::drive_at_width::<1>(
+        &exec,
+        &ws,
+        &Recipe::parse(&recipe).unwrap(),
+        &Default::default(),
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    use StepStatus::{NotRun, Pass};
+    let steps = &done.summary.steps;
+    let ended: Vec<_> = steps.iter().map(|s| s.status).collect();
+    assert_eq!(ended, [NotRun, NotRun, Pass, Pass], "{:?}", done.summary);
+    for (step, need) in steps.iter().zip(["tool:cc", "CC=./empty/cc"]) {
+        let why = step.reason.as_deref().unwrap();
+        let want = format!("needs {need}: no C compiler. Repair: ");
+        assert!(why.starts_with(&want), "{why}");
+        assert!(!mark.join(&step.name).exists(), "{} ran", step.name);
+    }
 }

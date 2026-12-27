@@ -17,6 +17,19 @@ pub(super) const REFUSED: &str = "tester-packed-refused=";
 /// The same, where `run` names what the pack does not have. No host can start it.
 pub(super) const ABSENT: &str = "tester-packed-absent=";
 
+/// The need whose compiler neither this host nor the step has.
+pub(super) const BLOCKED: &str = "tester-packed-blocked=";
+
+/// A step's need that is missing here.
+#[derive(Debug)]
+struct Blocked(String);
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Blocked {}
+
 /// What `run` names and the pack does not have.
 #[derive(Debug)]
 struct Absent(String);
@@ -103,15 +116,17 @@ pub(crate) fn command(
     script: &str,
     env: &BTreeMap<String, String>,
 ) -> io::Result<Command> {
-    command_in(cwd, cwd, script, env)
+    command_in(cwd, cwd, script, env, &[])
 }
 
-/// Run `script` from `cwd`, a directory of the workspace `root`.
+/// Run `script` from `cwd`, a directory of the workspace `root`. `needs` are the compilers
+/// that the step has to have of its own: how its reason names each, and the program.
 pub(crate) fn command_in(
     root: &Path,
     cwd: &Path,
     script: &str,
     env: &BTreeMap<String, String>,
+    needs: &[(String, String)],
 ) -> io::Result<Command> {
     if env
         .keys()
@@ -125,6 +140,9 @@ pub(crate) fn command_in(
         .arg(root)
         .arg(script)
         .arg(serde_json::to_string(env)?);
+    if !needs.is_empty() {
+        cmd.arg(serde_json::to_string(needs)?);
+    }
     Ok(cmd)
 }
 
@@ -278,6 +296,10 @@ fn execute() -> io::Result<ExitStatus> {
             .next()
             .ok_or_else(|| io::Error::other("missing environment"))??,
     )?;
+    let mut needs: Vec<(String, String)> = match args.next() {
+        Some(needs) => serde_json::from_str(&needs?)?,
+        None => Vec::new(),
+    };
     let mut cwd = boundary.resolve(&std::env::current_dir()?)?;
     for command in super::super::local::packed_command(&script)? {
         let program = match command[0].as_str() {
@@ -300,6 +322,13 @@ fn execute() -> io::Result<ExitStatus> {
                 // Keep the name given: a program can go by its own link.
                 let program = cwd.join(path);
                 boundary.named(&cwd, path)?;
+                // All is unpacked, and no program of the step has run.
+                let search = env.get("PATH").map_or("", String::as_str);
+                for (need, tool) in std::mem::take(&mut needs) {
+                    if super::super::apple::lacks(&tool, search.as_ref(), Some(&cwd)) {
+                        return Err(io::Error::other(Blocked(need)));
+                    }
+                }
                 program
             }
         };
@@ -343,12 +372,12 @@ pub fn run() -> ExitCode {
             ExitCode::from(code)
         }
         Err(e) => {
-            let absent = e.get_ref().is_some_and(|e| e.is::<Absent>());
-            eprintln!(
-                "{}{}",
-                if absent { ABSENT } else { REFUSED },
-                crate::redact::single_line(&e.to_string(), 240)
-            );
+            let mark = match e.get_ref() {
+                Some(e) if e.is::<Absent>() => ABSENT,
+                Some(e) if e.is::<Blocked>() => BLOCKED,
+                _ => REFUSED,
+            };
+            eprintln!("{mark}{}", crate::redact::single_line(&e.to_string(), 240));
             ExitCode::from(125)
         }
     }

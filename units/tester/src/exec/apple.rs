@@ -151,14 +151,28 @@ pub(crate) fn is_compiler(tool: &str) -> bool {
     COMPILERS.iter().any(|c| name == Some(c.as_ref()))
 }
 
-/// Whether `tool`, a name or a path, is a compiler that a host without Apple's does not
-/// have: `path` has none, or has first the one in `system`, `/usr/bin` on a Mac, which only
-/// looks for Apple's. A search skips what `runs` refuses, as the system's does. What is
-/// relative is the step's own: its pack or a step before it can still put a compiler there,
-/// so nobody can say yet that it is missing.
-pub(crate) fn is_missing(
+/// Where a Mac has the programs that only look for Apple's own.
+const SYSTEM: &str = "/usr/bin";
+
+/// Whether this account can run the file `p`.
+fn runs(p: &Path) -> bool {
+    use rustix::fs::{Access, access};
+    p.is_file() && access(p, Access::EXEC_OK).is_ok()
+}
+
+/// Whether a step with this `path` needs the compiler `tool`, a name or a path, and a host
+/// without Apple's does not have it. `cwd` is where the step's program starts. Before the
+/// pack is there it is `None`, and what is relative to it is not called missing.
+pub(crate) fn lacks(tool: &str, path: &OsStr, cwd: Option<&Path>) -> bool {
+    is_missing(tool, path, cwd, Path::new(SYSTEM), runs)
+}
+
+/// [`lacks`]: `path` has none, or has first the one in `system`, which only looks for
+/// Apple's. A search skips what `runs` refuses, as the system's does.
+fn is_missing(
     tool: &str,
     path: &OsStr,
+    cwd: Option<&Path>,
     system: &Path,
     runs: impl Fn(&Path) -> bool,
 ) -> bool {
@@ -167,10 +181,15 @@ pub(crate) fn is_missing(
     }
     // No search finds a name with a slash.
     if tool.contains('/') {
-        return Path::new(tool).parent() == Some(system);
+        let program = Path::new(tool);
+        return program.parent() == Some(system)
+            || program.is_relative() && cwd.is_some_and(|cwd| !runs(&cwd.join(program)));
     }
     std::env::split_paths(path)
-        .find(|dir| dir.is_relative() || runs(&dir.join(tool)))
+        .find(|dir| match cwd {
+            None => dir.is_relative() || runs(&dir.join(tool)),
+            Some(cwd) => runs(&cwd.join(dir).join(tool)),
+        })
         .is_none_or(|dir| dir == system)
 }
 
@@ -314,10 +333,12 @@ mod tests {
 
     #[test]
     fn a_compiler_is_missing_where_only_the_systems_own_is_found() {
-        let search = |path: &str, tool: &str, there: &[&str]| {
+        let look = |cwd: Option<&str>, path: &str, tool: &str, there: &[&str]| {
             let runs = |p: &Path| there.iter().any(|name| p == Path::new(name));
-            is_missing(tool, path.as_ref(), Path::new("/usr/bin"), runs)
+            let system = Path::new("/usr/bin");
+            is_missing(tool, path.as_ref(), cwd.map(Path::new), system, runs)
         };
+        let search = |path: &str, tool: &str, there: &[&str]| look(None, path, tool, there);
         let missing = |tool: &str, there: &[&str]| search("/recipe:/own:/usr/bin", tool, there);
         assert!(missing("clang", &["/usr/bin/clang"]));
         assert!(missing("clang", &[]));
@@ -328,6 +349,12 @@ mod tests {
         assert!(!missing("./bin/clang", &["/usr/bin/clang"]));
         assert!(!search("./bin:/usr/bin", "clang", &["/usr/bin/clang"]));
         assert!(search("/usr/bin:./bin", "clang", &["/usr/bin/clang"]));
+        // They are, once the pack is.
+        for (path, tool) in [("./bin:/usr/bin", "clang"), ("/usr/bin", "./bin/clang")] {
+            let there = |there: &[&str]| look(Some("/work"), path, tool, there);
+            assert!(there(&["/usr/bin/clang"]), "{tool}");
+            assert!(!there(&["/work/bin/clang", "/usr/bin/clang"]), "{tool}");
+        }
         // Another tool is no matter of Apple's compiler.
         assert!(!missing("git", &["/usr/bin/git"]));
         assert!(!missing("g++-15", &[]));

@@ -204,24 +204,20 @@ pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> 
     }
 }
 
-/// Whether a search of `PATH` takes the file `p`: this account can run it.
-fn runs(p: &Path) -> bool {
-    use rustix::fs::{Access, access};
-    p.is_file() && access(p, Access::EXEC_OK).is_ok()
-}
-
 /// Whether `tool` is a program to run: one in a directory of `path`. A packed step
 /// unpacks its tests with `tar` at its own place and never looks for it, so for that
 /// tool it is `tar` that must be there (hgl-ai#3630).
 fn has_program(tool: &str, path: &std::ffi::OsStr, tar: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let runs = |p: &Path| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
     match tool {
         "tar" => runs(tar),
         _ => std::env::split_paths(path).any(|dir| runs(&dir.join(tool))),
     }
 }
-
-/// Where a Mac has the programs that only look for Apple's own.
-const SYSTEM: &str = "/usr/bin";
 
 /// The variables of a step. The step's own, a recipe's among them, win.
 fn step_env(
@@ -288,7 +284,7 @@ impl Executor for Local {
             Some((_, path)) => path.into(),
             None => std::env::var_os("PATH").unwrap_or_default(),
         };
-        super::apple::is_missing(tool, &path, Path::new(SYSTEM), runs)
+        super::apple::lacks(tool, &path, None)
             .then(|| format!("{why}. Repair: {}", super::apple::REPAIR))
     }
     fn no_room(&self, log: &[u8]) -> Option<String> {
@@ -336,7 +332,16 @@ impl Executor for Local {
             .with_time(step.time)
             .with_address_limit(step.address_limit)
             .with_pooled(step.pooled);
-        self.run_step_cmd(
+        // Without a compiler a step that needs none still runs. The launcher looks for one
+        // of the step's own once the pack is there.
+        let (apple, none) = match self.apple.tools() {
+            Some(Ok(tools)) => (Some(tools), None),
+            Some(Err(why)) => (None, Some(why)),
+            None => (None, None),
+        };
+        let mut needs = step.tools.clone();
+        needs.retain(|(_, tool)| none.is_some() && super::apple::is_compiler(tool));
+        let run = self.run_step_cmd(
             ws,
             step,
             |launch| {
@@ -345,20 +350,26 @@ impl Executor for Local {
                 if !cwd.starts_with(&root) {
                     return Err(std::io::Error::other("invalid working directory"));
                 }
-                // Without a compiler a step that needs none still runs.
-                let apple = self.apple.tools().and_then(Result::ok);
                 let env = step_env(&step.env, std::env::var("PATH").ok(), apple.as_ref())?;
                 launch.readable.extend(apple.map(|tools| tools.root));
-                super::launch::packed::command_in(&root, &cwd, &step.script, &env)
+                super::launch::packed::command_in(&root, &cwd, &step.script, &env, &needs)
             },
             spec,
             log,
             cancel,
-        )
-        .unwrap_or_else(|e| StepRun {
+        );
+        let mut run = run.unwrap_or_else(|e| StepRun {
             error: Some(e.to_string()),
             ..Default::default()
-        })
+        });
+        if run.blocked
+            && let Some(why) = none
+            && let Some(need) = run.error.take()
+        {
+            let repair = super::apple::REPAIR;
+            run.error = Some(format!("needs {need}: {why}. Repair: {repair}"));
+        }
+        run
     }
     fn collect(
         &self,

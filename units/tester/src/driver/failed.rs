@@ -162,6 +162,7 @@ fn reporting_reads_only_the_logs_it_uses() {
             unreachable: false,
             host_oom: false,
             output_incomplete: false,
+            blocked: false,
             child_ranges: std::iter::once(0..raw.len() as u64).collect(),
         };
         if with_report {
