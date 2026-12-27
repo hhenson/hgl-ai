@@ -223,7 +223,9 @@ mod tests {
         let name = format!("{}{build}", lane::BUILDS);
         let mut gate_build = builder.doc_get(&name).await?.unwrap();
         gate_build.value["reused"] = json!({"from":ready,"host":"host-a","how":"pass"});
-        builder.doc_update(&name, gate_build.value, gate_build.revision).await?;
+        builder
+            .doc_update(&name, gate_build.value, gate_build.revision)
+            .await?;
         source["purpose"] = "ready".into();
         source["host"] = "test-b".into();
         source["status"] = "pass".into();
