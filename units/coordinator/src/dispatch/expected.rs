@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 mod alerts;
 mod evidence;
-mod slots;
+mod late;
+
+pub(super) use evidence::{Ended, ended, observe};
 
 const REPORT: &str = "doc.coordinator.work";
 pub(super) const RECHECK: &str = "recheck-queue";
@@ -54,55 +56,15 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<Value> {
     Ok(hub.doc_get(key).await?.map(|d| d.value).unwrap_or_default())
 }
 
-fn observed(schedule: &str) -> Result<String> {
-    Ok(format!("doc.coordinator.tick.{}", token(schedule)?))
-}
-
-/// Only authenticated ticks reach here. A heartbeat, a manual trigger or
-/// redelivery of an older slot cannot move the automatic schedule forward.
-pub(super) async fn observe(hub: &dyn Hub, m: &Message) -> Result<()> {
-    let b = &m.body;
-    let Some(due) = stamp(&b["due"]) else {
-        return Ok(());
-    };
-    if b["manual"] == true
-        || due > m.env.time
-        || stamp(&b["not_after"]).is_none_or(|end| end < m.env.time)
-    {
-        return Ok(());
-    }
-    let prefix = observed(b["schedule"].as_str().context("missing schedule")?)?;
-    let key = format!("{prefix}.{}", utc_stamp(due));
-    let old = hub.doc_get(&key).await?;
-    if old.is_some() {
-        return Ok(());
-    }
-    save(
-        hub,
-        &key,
-        old.as_ref(),
-        json!({"id":m.env.id,"place":m.place.seq,"due":b["due"],"at":utc_stamp(m.env.time)}),
-    )
-    .await
-}
-
-fn daily(repo: &str, place: u64) -> Result<String> {
-    Ok(format!("doc.coordinator.daily.{}.{place}", token(repo)?))
-}
-
-/// Keep the result before a count-triggered pass can replace it. A cut before
-/// the pass document is saved replays this write with the same EVT place.
-pub(super) async fn ended(hub: &dyn Hub, repo: &str, place: u64, result: Value) -> Result<()> {
-    let key = daily(repo, place)?;
-    let old = hub.doc_get(&key).await?;
-    if let Some(saved) = &old {
-        ensure!(saved.value == result, "different end for one triage pass");
-        return Ok(());
-    }
-    save(hub, &key, old.as_ref(), result).await
-}
-
 impl Job {
+    fn alert(&self, cause: &str) -> alerts::Alert {
+        alerts::Alert::Job {
+            cause: cause.into(),
+            repo: self.repo.clone(),
+            schedule: self.schedule.clone(),
+        }
+    }
+
     fn problem(&self, doc: &Value, rules: &Rules) -> Option<&'static str> {
         if !doc["repos"]
             .as_array()
@@ -129,14 +91,78 @@ impl Job {
     }
 }
 
+fn key(schedule: &str, repo: &str) -> String {
+    format!("{schedule}/{repo}")
+}
+
+fn whole(seconds: u64) -> i64 {
+    i64::try_from(seconds).unwrap_or(i64::MAX)
+}
+
+/// One expected row at this check.
+struct Checked {
+    job: Job,
+    problem: Option<&'static str>,
+    set: late::Settings,
+    state: late::State,
+    opens: bool,
+}
+
+impl Checked {
+    fn cause(&self) -> &'static str {
+        if self.state.started || self.state.newest.is_some() {
+            "overdue"
+        } else {
+            "never_started"
+        }
+    }
+
+    fn row(&self, now: i64) -> Value {
+        let (job, set, state) = (&self.job, &self.set, &self.state);
+        let slots = (now - set.first).max(0) / set.period;
+        let due = Time::from_timestamp(set.first + slots * set.period, 0)
+            .map_or_else(|| job.first_due.clone(), utc_stamp);
+        let mut row = json!({"repo":job.repo,"schedule":job.schedule,"state":"off",
+            "due":due,"missing_tick":false});
+        if !job.enabled {
+            return row;
+        }
+        row["missing_tick"] = json!(state.missing_tick(now, set));
+        let problem = self.problem.or(state.unread.map(|_| "evidence"));
+        if let Some(problem) = problem {
+            row["problem"] = json!(problem);
+        }
+        // A failed read decides nothing.
+        let late = match state.unread {
+            Some(_) => state.open.is_some(),
+            None => state.late(now, set),
+        };
+        row["state"] = json!(match &state.newest {
+            _ if late => self.cause(),
+            Some(pass) if problem.is_none() => {
+                row["started_at"] = json!(pass.started_at);
+                row["ended_at"] = json!(pass.ended_at);
+                row["count"] = json!(pass.count);
+                "completed"
+            }
+            _ => "not_due",
+        });
+        row
+    }
+}
+
+/// Decide each row, and add the alerts that stand for them.
 async fn report(
     hub: &dyn Hub,
     doc: &Doc,
     now: Time,
-    history: &mut slots::History,
+    states: &mut BTreeMap<String, late::State>,
+    causes: &mut alerts::Causes,
 ) -> Result<Value> {
     let configured = &doc.value["expected_work"]["jobs"];
-    let mut rows = Vec::new();
+    let mut before = std::mem::take(states);
+    let mut rows: Vec<Checked> = Vec::new();
+    let at = now.timestamp();
     if !configured.is_null() {
         ensure!(
             crate::schema::accepts_at(
@@ -148,25 +174,69 @@ async fn report(
         );
         let jobs: Vec<Job> = serde_json::from_value(configured.clone())?;
         let rules: Rules = serde_json::from_value(doc.value.clone())?;
-        let mut by_key = BTreeMap::new();
         for job in jobs {
-            let key = (job.repo.clone(), job.schedule.clone());
-            by_key
-                .entry(key)
-                .and_modify(|(_, duplicate)| *duplicate = true)
-                .or_insert((job, false));
-        }
-        // Resolve all suspensions before any repository replays a shared tick.
-        for (job, _) in by_key.values() {
-            job.prepare(history, now);
-        }
-        for (_, (job, duplicate)) in by_key {
-            let row = job
-                .status(hub, &doc.value, &rules, duplicate, now, Some(history))
-                .await?;
-            rows.push(row);
+            let twin = rows
+                .iter_mut()
+                .find(|r| r.job.repo == job.repo && r.job.schedule == job.schedule);
+            if let Some(twin) = twin {
+                twin.problem = Some("rule");
+                continue;
+            }
+            let first = parse_stamp(&job.first_due);
+            let set = late::Settings {
+                first: first.map_or(i64::MAX, |t| t.timestamp()),
+                period: whole(job.every_seconds.max(1)),
+                grace: whole(job.grace_seconds),
+                on: job.enabled && rules.tasks_in_hand != Some(0),
+            };
+            let state = before
+                .remove(&key(&job.schedule, &job.repo))
+                .unwrap_or_default();
+            let known = state.newest.as_ref().map(|p| p.due);
+            let seen = job.seen(hub, known).await.map_err(|_| ());
+            let (state, action) = late::decide(state, seen, at, &set);
+            rows.push(Checked {
+                problem: job
+                    .problem(&doc.value, &rules)
+                    .or(first.is_none().then_some("rule")),
+                opens: action == Some(late::Action::Open),
+                job,
+                set,
+                state,
+            });
         }
     }
+    // Name each new alert. If every row of a schedule is late it is one alert,
+    // of the schedule.
+    let names: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let peers = || {
+                rows.iter()
+                    .filter(|p| p.job.schedule == r.job.schedule && p.set.on)
+            };
+            let all = peers().all(|p| p.opens || p.state.open.is_some());
+            r.opens.then(|| {
+                let schedule = r.job.schedule.clone();
+                if all && r.state.missing_tick(at, &r.set) {
+                    alerts::Alert::MissingTick { schedule }
+                } else if all && peers().count() > 1 {
+                    alerts::Alert::Schedule { schedule }
+                } else {
+                    r.job.alert(r.cause())
+                }
+            })
+        })
+        .collect();
+    for (r, name) in rows.iter_mut().zip(names) {
+        r.state.open = name.or(r.state.open.take());
+        causes.extend(r.state.open.clone());
+        if r.state.blind {
+            causes.insert(r.job.alert("evidence"));
+        }
+        states.insert(key(&r.job.schedule, &r.job.repo), r.state.clone());
+    }
+    let rows: Vec<_> = rows.iter().map(|r| r.row(at)).collect();
     Ok(json!({"checked_at":utc_stamp(now),"rules_revision":doc.revision.0,"jobs":rows}))
 }
 
@@ -202,26 +272,16 @@ pub(super) async fn health(hub: &dyn Hub, triage: &mut Check) -> Result<Option<C
         });
     let mut warn = !fresh;
     let mut detail = Vec::new();
-    let rules: Rules = serde_json::from_value(doc.value.clone())?;
     for job in jobs {
         let job: Job = serde_json::from_value(job.clone())?;
         let row = rows
             .into_iter()
             .flatten()
             .find(|r| r["repo"] == job.repo && r["schedule"] == job.schedule);
-        let row = match row {
-            Some(row) if fresh => row.clone(),
-            _ => {
-                job.status(hub, &doc.value, &rules, false, now, None)
-                    .await?
-            }
-        };
+        let row = row.filter(|_| fresh).unwrap_or(&Value::Null);
         let unhealthy = row["problem"].is_string()
             || row["missing_tick"] == true
-            || matches!(
-                row["state"].as_str(),
-                Some("failed" | "overdue" | "never_started")
-            );
+            || matches!(row["state"].as_str(), Some("overdue" | "never_started"));
         warn |= unhealthy;
         let mut line = format!(
             "{} {} {}",
@@ -319,34 +379,28 @@ impl Monitor {
         });
         let mut causes = alerts::Causes::new();
         let (ledger, revision) = alerts::load(hub).await?;
-        let mut history = slots::History::new(&ledger);
-        let snapshot = report(hub, &doc, now, &mut history).await?;
+        let mut rows = ledger.rows.clone();
+        let snapshot = report(hub, &doc, now, &mut rows, &mut causes).await?;
         let old = hub.doc_get(REPORT).await?;
         if old.is_some() || !snapshot["jobs"].as_array().unwrap().is_empty() {
             save(hub, REPORT, old.as_ref(), snapshot.clone()).await?;
         }
-        for row in snapshot["jobs"].as_array().unwrap() {
-            alerts::job(row, &mut causes);
-        }
         let reading = Reading::new(kept, tuning);
         if paused {
-            causes.insert(alerts::Alert::Pause, None);
+            causes.insert(alerts::Alert::Pause);
         }
-        if let Some((rows, at)) = reading.rows(hub).await? {
+        if let Some((waits, at)) = reading.rows(hub).await? {
             let tasks = reading.slots(hub, &mut Snapshot::default()).await?;
             let rules: Rules = serde_json::from_value(doc.value.clone())?;
             let mut waiting = false;
-            for row in rows {
+            for row in waits {
                 let mut held = false;
                 if !row.questions.is_empty() || row.wants_room {
                     let questions = row.asks_owner(hub, &reading).await?;
                     for q in &questions {
-                        causes.insert(
-                            alerts::Alert::OwnerQuestion {
-                                question: q.id.clone(),
-                            },
-                            None,
-                        );
+                        causes.insert(alerts::Alert::OwnerQuestion {
+                            question: q.id.clone(),
+                        });
                     }
                     held = !questions.is_empty();
                     if held && questions == row.questions {
@@ -379,17 +433,14 @@ impl Monitor {
                     }
                     if row.parked == Some(For::Room) {
                         let repo = row.repo_full.then(|| row.task.repo.clone());
-                        causes.insert(alerts::Alert::Capacity { repo }, None);
+                        causes.insert(alerts::Alert::Capacity { repo });
                     } else if row.parked.is_none()
                         && (now - state.created).num_seconds().max(0) as u64 >= progress
                     {
-                        causes.insert(
-                            alerts::Alert::Progress {
-                                repo: row.task.repo.clone(),
-                                issue: row.task.issue,
-                            },
-                            None,
-                        );
+                        causes.insert(alerts::Alert::Progress {
+                            repo: row.task.repo.clone(),
+                            issue: row.task.issue,
+                        });
                     }
                 }
             }
@@ -406,7 +457,7 @@ impl Monitor {
                 }
             }
         }
-        ledger.reconcile(hub, revision, history, causes).await?;
+        ledger.reconcile(hub, revision, rows, causes).await?;
         if self.paused != paused || due {
             self.last = Some(now);
         }

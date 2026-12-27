@@ -488,19 +488,20 @@ impl Handling<'_> {
                     how: how.to_owned(),
                 });
             }
-            if pass.cause == DAILY {
-                // A count-triggered pass can replace this one in the same delivery.
-                let end = pass.ended.as_ref().context("missing pass end")?;
-                let result = json!({
-                    "place": pass.place,
-                    "started_at": pass.at,
-                    "ended_at": end.at,
-                    "count": pass.opened,
-                    "result": if end.how == "done" { "passed" } else { "failed" }
-                });
-                expected::ended(hub, &passes.repo, pass.place, result).await?;
-            }
             let (rules, _) = rules_now(hub).await?;
+            if pass.cause == DAILY
+                && let Some(end) = &pass.ended
+            {
+                let end = expected::Ended {
+                    repo: &before.repo,
+                    schedule: &rules.triage.schedule,
+                    place: pass.place,
+                    started_at: &pass.at,
+                    ended_at: &end.at,
+                    count: pass.opened.filter(|_| end.how == "done"),
+                };
+                expected::ended(hub, end).await?;
+            }
             self.settle_passes(hub, &rules, (before, passes), Some(revision), m)
                 .await?;
         }

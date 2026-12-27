@@ -382,28 +382,28 @@ failures (hgl-ai#3833).
 ## Expected work and resuming dispatch
 
 `doc.rules.expected_work.jobs` lists one expectation per repository and
-schedule (#5874). Set `enabled` to false to suspend it. Each slot falls at
-`first_due` (UTC) plus a multiple of `every_seconds`. Allow `grace_seconds`
-for the tick and result. The coordinator watches the rules and checks on its
-own clock every `check_seconds` (default 60). Missing rules, repositories,
-seats and schedules appear in `doc.coordinator.work` and health.
+schedule (#5874): its period (`every_seconds`), its `grace_seconds` and the
+first slot (`first_due`, UTC). The coordinator checks each row on its own clock
+every `check_seconds` (default 60), by one rule (#6093):
 
-An automatic tick identifies the slot. Manual triggers do not count. Triage
-reports new issues at the start of the daily pass. A daily job names its
-reporting unit and gives the tick ID and count in `work-pass.v1`. Keep one
-key per tick so later results cannot erase an unseen failure. Triage records
-the size of its set of new issues before clearing it. An explicit zero
-counts. Older passes without a measurement cannot certify an empty pass.
+- A row is late while its newest pass that counts is older than a period and the
+  grace. A pass has the time of its slot. It counts if an automatic tick started
+  it, it succeeded and it gives its count, also zero. Manual triggers do not
+  count. A daily job reports in `work-pass.v1` under the tick's ID.
+- A late row opens one alert: `never_started` if no pass ever began, else
+  `overdue`. A newer pass closes it. Nothing else does, except taking the row out
+  of the rules.
+- If every row of a schedule is late, the new alert names the schedule and stands
+  for those rows until each has a newer pass: `missing_tick` if its tick is late
+  too, `schedule` if ticks arrive and several rows depend on it.
+- A read that fails decides nothing. One that fails for longer than the grace
+  opens `evidence` until a read succeeds.
+- A disabled row, or any row while dispatch is paused, is not late. Its clock
+  starts again afterwards.
 
-The coordinator retains automatic ticks by schedule and due time, and
-triage results by repository and originating event place. It checks missed
-slots in order after a restart. A late tick or result opens an alert even
-if the same check can report recovery. A tick whose pass has yet to start
-or finish stays under observation. A late result cannot close an alert
-for a newer slot. Changing grace keeps the checked slots. Resuming skips
-slots that fell during suspension. An unreadable result holds back only
-its own job. The last checked slots and pending alerts are saved together,
-in parts when necessary.
+The alert is for work that is still not happening. A miss that was over before a
+check saw it is not reported. Missing rules, repositories, seats and schedules
+show in the health check and in `doc.coordinator.work`.
 Nightly tests show as switched off until the second step of #5874.
 
 At startup, on leaving a pause and every `progress_seconds` (default 300),
