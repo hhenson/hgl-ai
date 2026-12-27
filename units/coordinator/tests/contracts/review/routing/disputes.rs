@@ -3,10 +3,11 @@
 use super::super::landing::{asked, give};
 use super::*;
 
-const WORDS: &str = "[claude] Ready again.\nThe finding on `src/a.rs:3` is wrong: see main.";
+pub(super) const WORDS: &str =
+    "[claude] Ready again.\nThe finding on `src/a.rs:3` is wrong: see main.";
 
 /// A Ready that EVT holds, after everything that was played so far.
-fn said(p: &Player, id: &str, head: &str, text: &str) -> Message {
+pub(super) fn said(p: &Player, id: &str, head: &str, text: &str) -> Message {
     let mut m = ready(0, head, Some(40));
     m.env.id = id.into();
     m.body["text"] = json!(text);
@@ -15,7 +16,7 @@ fn said(p: &Player, id: &str, head: &str, text: &str) -> Message {
 }
 
 /// The reviewer's answer, at EVT's next place.
-fn answer(p: &Player, note: &Message, id: &str, model: &str, verdict: &str) -> Message {
+pub(super) fn answer(p: &Player, note: &Message, id: &str, model: &str, verdict: &str) -> Message {
     let mut m = receipt(note, 0, model, verdict);
     m.env.id = id.into();
     m.body["evidence"] = json!(format!("{id}: `src/a.rs:3`"));
@@ -23,7 +24,7 @@ fn answer(p: &Player, note: &Message, id: &str, model: &str, verdict: &str) -> M
     m
 }
 
-fn waits(p: &Player) -> usize {
+pub(super) fn waits(p: &Player) -> usize {
     let mut said = decisions(p, "park");
     said.retain(|m| m.body["reason"].to_string().contains("sent back by"));
     said.len()

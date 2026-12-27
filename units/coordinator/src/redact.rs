@@ -14,6 +14,9 @@ pub fn line(s: &str) -> String {
 static HIDDEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{C}\u{2028}\u{2029}&&[^\t]]").expect("hidden class"));
 
+/// The line that ends a quote which does not have the whole text.
+pub const QUOTE_CUT: &str = "> … (cut here; the receipt has the rest)\n";
+
 /// Quote untrusted text for a note. Keep its lines and code readable, mask
 /// sensitive text and hidden characters, and bound the source bytes shown.
 pub fn quoted(s: &str, max_bytes: usize) -> String {
@@ -29,7 +32,7 @@ pub fn quoted(s: &str, max_bytes: usize) -> String {
         out.push('\n');
     }
     if end < safe.len() {
-        out.push_str("> … (cut here; the receipt has the rest)\n");
+        out.push_str(QUOTE_CUT);
     }
     out
 }
