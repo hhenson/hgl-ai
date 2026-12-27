@@ -36,7 +36,11 @@ own connection.
 On Windows x64 MSVC, `hgl-ai-builder build-one TREE STEP` reads
 `TREE/recipe.toml` and runs the named Windows step in PowerShell, under
 the step's `cwd`. Recipe variables apply first, then step variables. The
-builder joins a private kill-on-close Job Object before starting PowerShell.
+builder joins the kit's private kill-on-close Job Object before starting
+PowerShell. All three local modes limit each step's total committed memory
+to `memcap_gb` (default 32 GiB). The Git fetch job uses the default.
+Windows refuses allocations beyond the limit. The step's exit code still
+determines its result.
 If setup fails, the step never starts. The builder returns PowerShell's exit
 code. A supervisor outside the job holds the checkout. After builder exit
 or forced termination it ends remaining job processes and waits for the
@@ -56,10 +60,10 @@ build and checkout locks intact. Lock files stay in place. Windows releases
 the locks when the handles close, including on forced process exit.
 
 `build-one` runs as the caller with the caller's environment, without
-checkout, isolation, time or memory limits, packing or fleet service.
+checkout, isolation, time limits, packing or fleet service.
 Run `cargo test --locked --features integration --test integration_installed`
 to exercise an offline build, a compiler error, both cleanup paths, lock
-contention and junction rejection.
+contention, the limit seen by a PowerShell child and junction rejection.
 
 ### Local Windows service on a prepared tree
 
@@ -118,6 +122,26 @@ the owner holds both locks. The combined log is redacted. Logs over
 16 MiB are withheld to avoid redacting partial input. Workspaces remain
 under `ROOT/jobs` after completion.
 
+### Windows artifact builds over the hub
+
+`hgl-ai-builder builder serve` takes `host`, private `root`, `repo`, `unit`
+and trusted `source` from `[builder]` and connects with `[hub]`. It accepts
+operator `req.builder.run.v2` artifact requests for that Windows x64 unit.
+The source and fetch restrictions above apply. The root recipe must
+name both the configured repository and unit. Hub builds fetch history
+to identify the last first-parent change to the unit, ignoring kit-only
+lock refreshes. The special `release` pack is unsupported here.
+
+A step named `pack` must
+publish `tests.toml`. That step preserves subdirectories such as `tests/`
+and `bin/`. The tester takes the pack from the successful build event.
+
+The service answers health, step log and artifact requests. It resumes
+pending build records after restart and reuses completed publications.
+Start the replacement alongside the old service. Standby answers health
+and published reads. Ctrl+Break to the old service group drains its current
+build and leaves queued IDs for the replacement.
+
 ## Running
 
 `hgl-ai-builder builder serve` reads the kit's hub settings and
@@ -157,6 +181,10 @@ it, and why its table was refused, or the full JSON document with
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 | `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
 | `standby_return` | `2s` | 1 s to 5 min | after how long the hub gives a request again that a standby gave back |
+
+`build artifact --bytes FROM-TO` requests up to 512 KiB. Older builders
+return up to 64 KiB. A tester on the same host can ask for a read-only
+copy source instead. Only its first range can get a path.
 
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
@@ -499,6 +527,13 @@ and the next one makes it good.
 Expiry ends the build as a host fault (`evt.builder.not_run`), eligible for
 the coordinator's automatic retry. The slot is free. The checkout stays
 reserved until its writer returns and the executor proves its commands gone.
+A queued build of the same change waits for that checkout, but no longer than
+`build_limit` (15 minutes at zero) from the end of the last build that had it,
+also where a former builder process still holds that build.
+Then it ends as a host fault too, and its reason names that build. The
+coordinator tries again a few times and then tells the controller once. Builds
+of main wait on, as nobody asks again for a landed artifact that was not run.
+See [Past a stall](#past-a-stall).
 A stopped cap gets TERM and CONT, then KILL after `cap_grace` if still there.
 The writer keeps the live build lock through shutdown. Each cleanup attempt
 outside the build gets its own `build_limit` (15 minutes at zero). An expired

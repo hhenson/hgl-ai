@@ -29,6 +29,8 @@ async fn stop_during_service_start_reconciles_a_lost_return_to_the_queue() {
     cut.publish_stalled.notified().await;
     reads.next().await.unwrap().unwrap().ack().await.unwrap();
     let name = format!("doc.tester.run.{GATE_RUN}");
+    let mut record = h.doc_watch(&name).await.unwrap();
+    until(&mut record, |r| r["fetching"]["file"] == 1).await;
     cut.lose_update_and_readback(&name);
     stop.unbounded_send(()).unwrap();
     cut.read_failed.notified().await;
@@ -37,6 +39,7 @@ async fn stop_during_service_start_reconciles_a_lost_return_to_the_queue() {
     let row = h.doc_get(&name).await.unwrap().unwrap().value;
     assert_eq!(row["status"], "queued", "{row}");
     assert!(row["taking"].is_null());
+    assert!(row.get("fetching").is_none());
     assert!(events(&p, "evt.tester.not_run").is_empty());
 }
 
@@ -197,6 +200,7 @@ async fn a_pair_hands_sixteen_pending_reads_to_the_next_slot() {
         .await
         .unwrap();
     assert!(status.value["handover"].as_str().unwrap().contains(id));
+    assert!(status.text.contains("fetching artifact"));
 
     let mut record = h.doc_watch(&format!("doc.tester.run.{id}")).await.unwrap();
     drop(reads);

@@ -156,8 +156,11 @@ impl Waits {
         within("remote_grace", self.remote_grace, 6, 20)?;
         within("step_output", self.step_output, 1, 60)?;
         // cap uses its own grace once for the command and once for what that left.
-        let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
-        within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        #[cfg(unix)]
+        {
+            let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
+            within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        }
         within("rules_retry", self.rules_retry, 1, 3600)?;
         within("result_retry", self.result_retry, 1, 3600)?;
         within("reply_kept", self.reply_kept, 1, 3600)?;
@@ -216,7 +219,7 @@ impl Live {
     }
 
     /// Also waits that a table may not have.
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub(crate) fn set(&self, in_force: Waits) {
         self.shown.send_modify(|shown| shown.in_force = in_force);
     }
@@ -301,7 +304,15 @@ impl Live {
     }
 }
 
-#[cfg(test)]
+/// Track host-file changes without publishing the owner's waits document.
+pub(crate) async fn follow_waits(clock: &dyn Clock, waits: &Live) {
+    loop {
+        waits.pause(clock, |w| w.reread).await;
+        waits.reread();
+    }
+}
+
+#[cfg(all(unix, test))]
 mod tests {
     use super::*;
     use futures::FutureExt as _;

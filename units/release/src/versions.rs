@@ -21,8 +21,10 @@ impl Scheme {
 
     /// Whether `new` is a version that comes after `old`. After nothing comes any.
     pub fn after(self, old: Option<&str>, new: &str) -> bool {
-        self.parts(new)
-            .is_some_and(|new| old.is_none_or(|old| self.parts(old) < Some(new)))
+        let Some(new) = self.parts(new) else {
+            return false;
+        };
+        old.is_none_or(|old| self.parts(old).is_some_and(|old| old < new))
     }
 
     /// The highest of `versions`. Another scheme's are passed over.

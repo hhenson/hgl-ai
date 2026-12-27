@@ -69,6 +69,7 @@ the message of what a wait ended names the value. All are durations but
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
 | `relay_answer` | `75s` | 61 s to 10 min | for the bridge's answer to a command of a run (the bridge waits 60 s for a unit) |
+| `format_answer` | `10s` | 1 s to 60 s | for a toolchain probe or one file’s turn-end formatter |
 | `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
 | `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
@@ -93,6 +94,13 @@ last pushed head in the handoff. If the commit itself is blocked, the role
 checkpoints the earlier writer's eligible changes before launching a repair.
 If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
+At turn end, roles runs the checkout's pinned `rustfmt` on changed Rust
+source before committing. It skips `fixture` and `fixtures` directories and
+paths marked `linguist-generated` or `hgl-ai-fixture` in Git attributes.
+The next worker prompt names the files it rewrote on one line. If rustfmt
+fails on a file or reaches its time limit, roles keeps the staged file
+and records the diagnostic with the Ready request and in the next worker
+prompt for that head. The build runs its formatting check.
 A Git command that reaches the forge ends after `forge_answer` without an
 answer. A turn-level `end` also applies outside the model's run: it stops
 the forge command, `tree make`, `tree free` or the adaptor's `where` that

@@ -142,12 +142,26 @@ platform and processor, and of the same version where both name one. The version
 artifact's or a release's event names must be the one in the build's record.
 
 The run's record tells where it is (hgl-ai#3878). A run is `queued` until it
-has its task and a place on this host, or another run's result. `reason` says
+has a place on this host, or another run's result. `reason` says
 in words which of these it waits for. `queue_position` counts from 1 among the
-runs of this host that wait for a task or a place, and a run that waits for a
+runs of this host that wait for a place, and a run that waits for a
 result has none. The run is then `running`, and `evt.tester.run` says that it
 started. A run that ends before that has no such event. A restart takes up the
-queued ones again.
+queued ones again. Independent runs of one task can use separate places
+at once. A lock protects changes to the shared parent directory. Updates to
+a run record must match its revision.
+
+In the synthetic replay for hgl-ai#6248, 13 different units of one task
+arrive together. Each occupies one place for one tick. The old task lock
+admits one run at a time. The new queue fills the free places. The test
+`queue_times_with_and_without_the_task_lock` sums the time each run waits
+to start. Live performance is measured after deployment.
+
+| Free places | Immediate starts before | Immediate starts after | Total wait before (ticks) | Total wait after (ticks) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 1 | 78 | 78 |
+| 2 | 1 | 2 | 78 | 36 |
+| 13 | 1 | 13 | 78 | 0 |
 
 A gate's run that is still `queued` when a newer gate build passes for the same pull
 request, unit, platform and processor ends as not run (hgl-ai#4606). Its reason starts
@@ -200,15 +214,16 @@ it was a report that the verdict needs.
 
 The first SIGTERM or SIGINT stops the tester gently (hgl-ai#4091). It takes no
 more messages and starts no more tests. A stop takes precedence over a
-simultaneous offer. A run still fetching its pack or the build under test drops
-the read, removes partial files and returns to the queue with its original ID.
+simultaneous offer. A run still fetching its pack or the build under test
+interrupts the read and waits for any local copy to stop. It removes partial
+files, clears fetch progress and returns to the queue with its original ID.
 The next tester keeps the admission claim and sends no duplicate start event.
 This also applies while the service is still announcing its start. If the hub
 loses the reply to the queue write, the tester reconciles the run record
 before deciding whether work remains.
 A run past preparation finishes and sends its result. The tester then exits
-with code 0. A run that waits for its task,
-its place or another run's result stays `queued`, and the next start takes it up,
+with code 0. A run waiting for a place or another run's result stays
+`queued`, and the next start takes it up,
 as it does a night's plan. The log names the runs that the exit waits for. No
 limit of the tester ends that wait: each step has its own time limit. A second
 signal ends the running tests as not run (`ended`). So does a failure of the
@@ -335,7 +350,8 @@ accepts `queued`, `paused`, `running`, `pass`, `fail`, `not-run` or `stopped`; `
 accepts an operating system (`linux`, `macos`, `windows`) or `<os>-<arch>` (`linux-x86_64`,
 `macos-arm64`, `macos-aarch64`); `--host` takes the host that the run is on; `--purpose`
 accepts `iterate`, `ready`, `gate`, `custom`, `release`, `artifact` or `nightly`; `--limit`
-takes a positive integer and keeps the last `N` matching runs.
+takes a positive integer and keeps the last `N` matching runs. The tester reads
+records from the newest ID back until it has enough matches.
 
 `hgl-ai test status RUN` shows one run: ID, repository, unit, commit, host, platform, state
 and duration, then each step, the first errors and failing tests, where their log is, and the
@@ -418,6 +434,17 @@ does not name is unknown there: that host would end its artifacts as not run.
 - Each read of an artifact names the host that did the build's work, also for a
   build that reuses another's (hgl-ai#4855). So no builder passes it on, and the
   hub keeps no `request-host` document for it.
+  On Linux and macOS a tester on the builder's host opens the file read-only,
+  clones it where possible and hashes its private copy. If it cannot verify
+  the file it asks for bytes.
+  The installer pairs the tester's `test` root with `build` under the same
+  service base. For other layouts set `builder_root` in `[tester]` to the
+  local builder's absolute service root. Without either binding, or with
+  a symlink in the path, the tester uses pieces.
+  Windows testers and testers on other hosts always request pieces. Each
+  piece carries up to 512 KiB, or 64 KiB with Windows or older builders.
+  During transfer `test status` shows the file number and count, then bytes
+  copied and size for that file.
 
 A tester that is down keeps the runs that it owns until it starts again, and
 no other takes them over by itself. A request passed to it gets no answer until then.
@@ -600,6 +627,25 @@ two count for nothing, and all is as before.
   After a cap that ended without its result it stays until then, as a command may still use
   it. Each `root` has a directory of its own in `scratch` and removes nothing else there.
 
+## Windows x64
+
+Use `hgl-ai-tester test serve` with a private tester root and the hub
+settings for its host. Start the replacement from a separate installation.
+Its health shows standby until the current tester drains and releases
+`tester.lock`. Send Ctrl+Break to the old process group to start the drain.
+
+Use trusted packs. Each step runs in its own copy, with prerequisite
+outputs and no checkout. Use `run.windows` for Windows PowerShell and
+`& ./tests/example.exe` for a packed program. The tester rejects reparse
+points in the pack. It assigns the worker to the kit job with the step
+memory limit before launching PowerShell. The job controls resource use
+and process lifetime. Steps run with the tester account's permissions.
+
+If a job loses its supervisor or drain fails, a marker remains under
+`records/jobs`. A replacement refuses takeover before scratch or claim
+cleanup. Verify the old job and all descendants have exited before
+removing its marker and restarting the service.
+
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
@@ -687,7 +733,11 @@ Packed runs use a directory per run under the tester root, and one in `scratch` 
 set. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
-records paths. An applied close or landing drains the runs and removes
+records paths. Startup indexes local runs by task in the same pass over
+history used for recovery. The tester registers a pending run before it asks
+the hub to create the record. Closure can then find a committed run even
+while the writer waits for its reply. A late reply cannot start that run
+after reassignment. An applied close or landing drains the task's runs and removes
 their directories and index entries, and the task directory once it is empty.
 A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.

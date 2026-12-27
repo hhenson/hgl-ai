@@ -200,6 +200,9 @@ pub struct Cause {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Asked {
+    /// The head named in the original review instructions, even on a later retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     pub key: String,
     pub title: String,
     pub body: String,

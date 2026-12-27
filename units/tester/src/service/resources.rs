@@ -636,9 +636,9 @@ mod tests {
         let w = site.start();
         let mut following = Following::new(&w);
         let cancel = Cancel::default();
-        let first = w.enter("a", None);
+        let first = w.enter("a");
         first.acquire(&cancel).await.unwrap();
-        let second = w.enter("b", None);
+        let second = w.enter("b");
         {
             let next = second.acquire(&cancel);
             tokio::pin!(next);
@@ -654,7 +654,7 @@ mod tests {
             next.await.unwrap();
         }
         following.take(site.h.as_ref(), None).await.unwrap();
-        let third = w.enter("c", None);
+        let third = w.enter("c");
         assert_eq!(w.line.borrow().counts(), (2, 1));
         drop(first);
         assert!(futures::poll!(std::pin::pin!(third.acquire(&cancel))).is_pending());
@@ -669,7 +669,7 @@ mod tests {
         let w = site.start();
         let mut following = Following::new(&w);
         let h = site.h.as_ref();
-        let waiting = w.enter("a", None);
+        let waiting = w.enter("a");
         following.take(h, None).await.unwrap();
         let since = site.row().await["idle_since"].clone();
         assert!(since.is_string());
@@ -701,7 +701,7 @@ mod tests {
         let site = Site::new();
         let w = site.start();
         let mut following = Following::new(&w);
-        let turn = w.enter("a", None);
+        let turn = w.enter("a");
         turn.acquire(&Cancel::default()).await.unwrap();
         assert_eq!(w.line.borrow().counts(), (1, 0));
         // The stop drops the run before begin can commit.
@@ -778,12 +778,12 @@ mod tests {
         let h = site.h.as_ref();
         figures.take(h, None).await.unwrap();
         let cancel = Cancel::default();
-        let mut long = w.enter("long", None);
+        let mut long = w.enter("long");
         long.acquire(&cancel).await.unwrap();
         long.queued = false;
 
         let id = "20261218-181500-000021";
-        let mut fetch = w.enter(id, None);
+        let mut fetch = w.enter(id);
         fetch.acquire(&cancel).await.unwrap();
         fetch.queued = false;
         let row = json!({"id":id,"host":"test-a","status":"running","taking":true});
@@ -841,7 +841,7 @@ mod tests {
         h.doc_create(&key(id), row).await.unwrap();
         let cut = crate::cut::Cut::new(site.h.clone());
         cut.lose_update_and_readback(&key(id));
-        let mut turn = w.enter(id, None);
+        let mut turn = w.enter(id);
         turn.acquire(&Cancel::default()).await.unwrap();
         let gate = site.memory.gate(&format!("wrote:{}", key(id)));
         {
