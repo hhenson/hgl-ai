@@ -70,6 +70,17 @@ pub struct Example {
     pub value: Value,
 }
 
+impl Example {
+    /// Reports identify examples by suffixes such as `ok/1.json`. Keep the
+    /// native path for file access and preserve literal backslashes on Unix.
+    pub(super) fn report_name(&self) -> String {
+        let name = self.file.display().to_string();
+        #[cfg(windows)]
+        let name = name.replace('\\', "/");
+        name
+    }
+}
+
 /// Every contract under the `contracts/` directories given, or that this program was built
 /// with, by id.
 pub struct Contracts {
@@ -982,7 +993,7 @@ impl Player {
                         Keying::Of(key) => key(&ex.value),
                     };
                     let name = named(&key);
-                    let from = ex.file.display().to_string();
+                    let from = ex.report_name();
                     if let Err(e) = check_name("doc", &name) {
                         findings.push(format!("{from}: {name} is not a document name: {e}"));
                         continue;
@@ -1299,6 +1310,23 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn example_reports_use_the_same_separator_on_every_host() {
+        let example = Example {
+            file: Path::new("a.v1.examples").join("ok").join("1.json"),
+            value: Value::Null,
+        };
+        assert_eq!(example.report_name(), "a.v1.examples/ok/1.json");
+        #[cfg(unix)]
+        {
+            let literal = Example {
+                file: PathBuf::from(r"ok/a\b.json"),
+                value: Value::Null,
+            };
+            assert_eq!(literal.report_name(), r"ok/a\b.json");
+        }
+    }
 
     /// The program carries every schema of the tree that built it, word for word, and judges
     /// each example as the tree's own files do, with no file of this host (hgl-ai#4083).
