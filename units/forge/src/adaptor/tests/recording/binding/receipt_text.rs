@@ -451,11 +451,6 @@ async fn the_first_start_recovers_both_kinds_of_retained_designer_read() {
     }
 
     rig.restart().await;
-    for read in &reads {
-        assert_eq!(rig.hear(read).await, Handled::Done);
-    }
-    rig.restart().await;
-
     let comments = rig.comments();
     assert_eq!(comments.len(), 2);
     for read in &reads {
@@ -466,6 +461,12 @@ async fn the_first_start_recovers_both_kinds_of_retained_designer_read() {
         assert!(text.contains(&format!("at EVT {}.", read.place.seq)));
         assert!(text.contains(read.body["text"].as_str().unwrap()));
     }
+
+    for read in &reads {
+        assert_eq!(rig.hear(read).await, Handled::Done);
+    }
+    rig.restart().await;
+    assert_eq!(rig.comments(), comments);
 }
 
 #[tokio::test(start_paused = true)]

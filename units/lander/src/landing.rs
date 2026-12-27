@@ -589,7 +589,14 @@ impl Remotes {
         train: &Train,
     ) -> Result<bool> {
         let range = format!("{previous}..{fence}");
-        let args = ["log", "--first-parent", "--reverse", "--format=%H", &range];
+        let args = [
+            "log",
+            "--topo-order",
+            "--first-parent",
+            "--reverse",
+            "--format=%H",
+            &range,
+        ];
         let commits = self.ws.run_checked(&args, None, None).await?;
         let next = commits.lines().next().context("missing train fence")?;
         ensure!(
