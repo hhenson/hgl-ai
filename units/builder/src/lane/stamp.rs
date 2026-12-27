@@ -13,7 +13,8 @@ fn references(script: &str, cwd: &str, pending: &mut Vec<(String, String)>) {
         Regex::new(
             r#"(?x)
                 \#[^\n]* | \n | [;&|()] | <<-? | >> | [<>]
-                | (?: '[^']*' | "(?:\\.|[^"\\])*" | \\. | [^\s;&|()<>'"\\] )+
+                | (?: '[^']*' | "(?:\\.|[^"\\])*" | \x60(?:\\.|[^\x60\\])*\x60
+                      | \\. | [^\s;&|()<>'"\\\x60] )+
             "#,
         )
         .expect("shell word pattern")
@@ -39,7 +40,39 @@ fn references(script: &str, cwd: &str, pending: &mut Vec<(String, String)>) {
                 _ => {}
             }
         } else {
+            substitutions(token, &cwd, pending);
             words.push(token);
+        }
+    }
+}
+
+/// A backtick substitution runs in the current directory without changing the caller's.
+fn substitutions(word: &str, cwd: &str, pending: &mut Vec<(String, String)>) {
+    let mut chars = word.char_indices();
+    let mut quote = None;
+    while let Some((start, ch)) = chars.next() {
+        match (quote, ch) {
+            (Some(current), ch) if current == ch => quote = None,
+            (None, '\'' | '"') => quote = Some(ch),
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next();
+            }
+            (_, '`') => {
+                while let Some((end, ch)) = chars.next() {
+                    match ch {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '`' => {
+                            references(&word[start + 1..end], cwd, pending);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -57,16 +90,26 @@ fn prefix(word: &str) -> bool {
     matches!(
         word,
         "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{" | "!" | "exec" | "command"
-    ) || word.split_once('=').is_some_and(|(name, _)| {
+    ) || assignment(word)
+}
+
+fn assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
 
 fn command(words: &[&str], cwd: &mut String, pending: &mut Vec<(String, String)>) {
     let mut words = words.iter().copied().skip_while(|word| prefix(word));
-    let Some(name) = words.next().map(unquote) else {
+    let Some(mut name) = words.next().map(unquote) else {
         return;
     };
+    while matches!(name, "env" | "/usr/bin/env" | "/bin/env") {
+        let Some(wrapped) = env_command(&mut words) else {
+            return;
+        };
+        name = unquote(wrapped);
+    }
     let file = match name {
         "cd" => {
             if let Some(path) = operand(words).and_then(|word| literal_path(cwd, word)) {
@@ -87,6 +130,23 @@ fn command(words: &[&str], cwd: &mut String, pending: &mut Vec<(String, String)>
     {
         pending.push((cwd.clone(), path));
     }
+}
+
+fn env_command<'a>(args: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    while let Some(arg) = args.next() {
+        match unquote(arg) {
+            "--" => break,
+            "-" | "-i" | "--ignore-environment" => {}
+            "-u" | "--unset" => {
+                args.next()?;
+            }
+            option if option.starts_with("--unset=") => {}
+            option if option.starts_with('-') => return None,
+            _ if assignment(unquote(arg)) => {}
+            _ => return Some(arg),
+        }
+    }
+    args.find(|arg| !assignment(unquote(arg)))
 }
 
 fn operand<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<&'a str> {
@@ -231,12 +291,35 @@ mod tests {
     }
 
     #[test]
+    fn env_wrappers_and_backticks_expose_shell_commands() {
+        for script in [
+            "env sh pack.sh",
+            "env FOO=1 sh pack.sh",
+            "env -i sh pack.sh",
+            "/usr/bin/env ./pack.sh",
+            "env -u FOO -- BAR=2 sh pack.sh",
+            "`sh pack.sh`",
+            "x=`./pack.sh`",
+            "printf '%s' \"`sh pack.sh`\"",
+        ] {
+            let mut pending = Vec::new();
+            references(script, "demo", &mut pending);
+            assert_eq!(
+                pending,
+                [("demo".to_owned(), "demo/pack.sh".to_owned())],
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
     fn shell_arguments_and_comments_do_not_name_scripts() {
         let mut pending = Vec::new();
         references(
             "cat ./src/driver.rs ./note.sh # see golive/account.sh\n\
              printf '%s' 'sh tools/pack.sh'\n\
-             true # sh ./golive/account.sh\n",
+             printf '%s' '`sh tools/pack.sh`'\n\
+             true # `sh ./golive/account.sh`\n",
             "",
             &mut pending,
         );

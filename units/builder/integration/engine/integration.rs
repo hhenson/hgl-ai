@@ -1703,7 +1703,7 @@ async fn a_unit_whose_scripts_name_the_stamp_is_refused_before_it_runs() {
     let head = "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='compile'\n";
     let one = format!("{head}run='{named}'\n");
     let other = format!("{head}run={{default='true',windows='{named}'}}\n");
-    let file = format!("{head}run='sh tools/pack.sh'\n");
+    let file = format!("{head}run='env -i sh tools/pack.sh'\n");
     let sourced = format!("{head}run='cd tools && ./pack.sh'\n");
     for (recipe, by) in [
         (&one, "the script of step compile"),
