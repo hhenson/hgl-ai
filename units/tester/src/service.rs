@@ -14,7 +14,7 @@ use std::{
     },
 };
 type Bus = Arc<dyn Hub>;
-const PREFIX: &str = "doc.tester.run.";
+pub(crate) const PREFIX: &str = "doc.tester.run.";
 // Reserve room for the event envelope, the verdict word and publication flags.
 // The run includes the original ask and about, which publication strips.
 const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
@@ -532,16 +532,68 @@ impl KeyLocks {
     }
 }
 
+#[derive(Default)]
+struct Intake {
+    // A replacement owns its id from the leader write through creation,
+    // including any interval where the write's outcome is unknown.
+    reserved: BTreeSet<String>,
+    // Registered before the create. A hub can expose the row before the
+    // writer gets its reply, or lose that reply altogether.
+    creating: HashMap<String, BTreeSet<String>>,
+    // Only local runs with output still to retire. None until startup.
+    by_task: Option<HashMap<String, BTreeSet<String>>>,
+    // Recovery can queue a gate retry after the single history read.
+    starting: Option<BTreeSet<String>>,
+}
+
+impl Intake {
+    fn starting() -> Self {
+        Self {
+            by_task: Some(HashMap::new()),
+            starting: Some(BTreeSet::new()),
+            ..Self::default()
+        }
+    }
+
+    fn remove(index: &mut HashMap<String, BTreeSet<String>>, name: &str, id: &str) -> bool {
+        let Some(ids) = index.get_mut(name) else {
+            return false;
+        };
+        let present = ids.remove(id);
+        if ids.is_empty() {
+            index.remove(name);
+        }
+        present
+    }
+
+    fn finish_create(&mut self, name: &str, id: &str) -> bool {
+        Self::remove(&mut self.creating, name, id)
+    }
+
+    fn remember(&mut self, r: &Value) {
+        if let Some(index) = &mut self.by_task
+            && r["gone"] != true
+            && let Some(t) = task(r)
+            && let Some(id) = r["id"].as_str()
+        {
+            index.entry(t.to_string()).or_default().insert(id.into());
+        }
+    }
+
+    fn forget(&mut self, task: &str, id: &str) {
+        if let Some(index) = &mut self.by_task {
+            Self::remove(index, task, id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Worker {
     pub(crate) lane: Arc<Lane>,
     active: Active,
     line: Arc<tokio::sync::watch::Sender<line::Line>>,
     queues: KeyLocks,
-    // A replacement owns its id from the leader write through creation,
-    // including any interval where the write's outcome is unknown.
-    // Startup restores these reservations from the leaders before serving.
-    intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
+    intake: Arc<tokio::sync::Mutex<Intake>>,
     // Held by blocking startup work, which can outlive the start future.
     startup: Arc<tokio::sync::Mutex<()>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -629,31 +681,55 @@ impl Worker {
         if let Err(e) = self.lane.live.others() {
             tracing::warn!(%e, "could not remove the lock files of ended runs");
         }
-        let rows = records(h.as_ref()).await?;
+        let mut rows = records(h.as_ref()).await?;
+        let mut intake = Intake::starting();
+        let known: BTreeSet<_> = rows
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(str::to_owned))
+            .collect();
+        // Reserve promised replacements before recovery can create gate retries.
+        let mut missing = Vec::new();
         for r in &rows {
+            if let Ok(id) = field(r, "id") {
+                self.register(&mut intake, id, r);
+            }
+            let run = &r["replacement"];
+            if self.owns(run) {
+                let next = field(run, "id")?;
+                if !known.contains(next) && intake.reserved.insert(next.into()) {
+                    missing.push((next.to_owned(), run.clone()));
+                }
+            }
+        }
+        *self.intake.lock().await = intake;
+        for r in &mut rows {
+            if !self.owns(r) {
+                continue;
+            }
             let Ok(id) = field(r, "id") else { continue };
-            if self.owns(r)
-                && r["status"] != "queued"
-                && let Err(e) = self.recover(h.as_ref(), id).await
-            {
+            if r["status"] == "queued" || r["published"] == true {
+                continue;
+            }
+            if let Err(e) = self.recover(h.as_ref(), id).await {
                 tracing::warn!(%id,%e,"run needs recovery");
                 self.retry(h.clone(), id.into(), Recovery::Run);
             }
-            // The verdict that it replaces can be a peer's.
-            if self.owns(&r["replacement"]) {
-                let next = field(&r["replacement"], "id")?;
-                self.intake.lock().await.insert(next.into());
-                self.submit_replacement(h.clone(), next, r["replacement"].clone())
-                    .await;
+            // A saved result can add measurements that were absent at the crash.
+            if r["status"] == "running" {
+                *r = get(h.as_ref(), id).await?.value;
             }
         }
-        *self.serving.lock().unwrap() = Some(h.clone());
-        let runs = records(h.as_ref()).await?;
-        self.lane.learn(&runs);
-        for r in runs {
-            if self.owns(&r) && r["status"] == "queued" {
-                self.dispatch(field(&r, "id")?.into())
-            }
+        self.lane.learn(&rows);
+        let queued = {
+            let mut intake = self.intake.lock().await;
+            *self.serving.lock().unwrap() = Some(h.clone());
+            intake.starting.take().unwrap()
+        };
+        for (next, run) in missing {
+            self.submit_replacement(h.clone(), &next, run).await;
+        }
+        for id in queued {
+            self.dispatch(id);
         }
         // Discovery can wait on historical documents. The kit must be
         // able to serve requests while this worker fills gaps in the queue.
@@ -665,7 +741,7 @@ impl Worker {
                     worker.retry(h.clone(), "nightly plans".into(), Recovery::Nights);
                 }
             };
-            tokio::join!(worker.restore_requests(&h, rows), nights);
+            tokio::join!(worker.restore_requests(&h, Arc::new(known)), nights);
         }));
         Ok(())
     }
@@ -889,12 +965,17 @@ impl Worker {
                 return Ok(reply.repeated());
             }
         };
-        ensure!(
-            !self.intake.lock().await.contains(id) || plan::is_replacement(r),
-            "replacement id reserved"
-        );
-        let queued = match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) => self.owns(r),
+        let creating = {
+            let mut intake = self.intake.lock().await;
+            ensure!(
+                !intake.reserved.contains(id) || plan::is_replacement(r),
+                "replacement id reserved"
+            );
+            self.begin_create(&mut intake, id, r)
+        };
+        let old;
+        let saved = match h.doc_create(&key(id), r.clone()).await {
+            Ok(_) => r,
             // A lost create reply needs the same proof as redelivery.
             Err(e)
                 if matches!(e, HubError::Conflict { .. })
@@ -908,20 +989,55 @@ impl Worker {
                 let Some(doc) = saved else {
                     return Err(e.into());
                 };
-                let old = doc.value;
+                old = doc.value;
                 Self::check_replay(&old, r)?;
                 reply.repeated = true;
-                old["status"] == "queued" && self.owns(&old)
+                &old
             }
             Err(e) => return Err(e.into()),
         };
         // Keep dispatch ordered with the task closure fence.
-        let mut reserved = self.intake.lock().await;
-        if queued {
-            self.dispatch(id.into());
-        }
-        reserved.remove(id);
+        let mut intake = self.intake.lock().await;
+        self.register_create(&mut intake, creating, id, saved);
+        intake.reserved.remove(id);
         Ok(reply)
+    }
+
+    // The caller holds the per-ID permit through registration. Leave the
+    // entry for closure to reconcile if the outcome of the write is unknown.
+    fn begin_create(&self, intake: &mut Intake, id: &str, r: &Value) -> Option<String> {
+        let name = task(r).filter(|_| self.owns(r))?.to_string();
+        let ids = intake.creating.entry(name.clone()).or_default();
+        ids.insert(id.into());
+        Some(name)
+    }
+
+    // Call only after creation or a verified replay. Closure may already
+    // have taken responsibility for the row before the reply arrived.
+    fn register_create(
+        &self,
+        intake: &mut Intake,
+        creating: Option<String>,
+        id: &str,
+        saved: &Value,
+    ) {
+        if creating.is_none_or(|name| intake.finish_create(&name, id)) {
+            self.register(intake, id, saved);
+        }
+    }
+
+    fn register(&self, intake: &mut Intake, id: &str, saved: &Value) {
+        if !self.owns(saved) {
+            return;
+        }
+        intake.remember(saved);
+        if saved["status"] == "queued" {
+            if let Some(starting) = &mut intake.starting {
+                starting.insert(id.into());
+            } else {
+                self.dispatch(id.into());
+            }
+        }
     }
     fn dispatch(&self, id: String) {
         self.activate(id, |worker, h, id, cancel| async move {
@@ -1019,8 +1135,7 @@ impl Worker {
             }
         }
         let r = &d.value;
-        let of = task(r).map(|t| t.to_string());
-        let turn = self.enter_run(id, of, crate::lane::landing(r));
+        let turn = self.enter_run(id, crate::lane::landing(r));
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
@@ -1290,7 +1405,7 @@ impl Worker {
         // Wait for an earlier create of this ID before taking intake.
         // Once we have intake, no new create can pass its reservation
         // check until the replacement is reserved or abandoned.
-        let (mut reserved, mut leader) = retry_unreachable(h.as_ref(), work(old), || async {
+        let (mut intake, mut leader) = retry_unreachable(h.as_ref(), work(old), || async {
             let _queue = self.queues.get(id.clone()).acquire_owned().await?;
             let guard = self.intake.lock().await;
             Ok((guard, read_leader().await?))
@@ -1298,7 +1413,7 @@ impl Worker {
         .await?;
         while leader.value["replaced"].is_null() {
             ensure!(
-                !reserved.contains(&id) && h.doc_get(&key(&id)).await?.is_none(),
+                !intake.reserved.contains(&id) && h.doc_get(&key(&id)).await?.is_none(),
                 "replacement id taken"
             );
             let mut r = plan::repeat(h.as_ref(), &self.lane.cfg.host, &id, old);
@@ -1320,8 +1435,8 @@ impl Worker {
                 // The kit records even a refusal for replay. Keep this id
                 // reserved, but let unrelated intake proceed while we wait
                 // for a definitive read of the leader.
-                reserved.insert(id.clone());
-                drop(reserved);
+                intake.reserved.insert(id.clone());
+                drop(intake);
                 leader = match read_leader().await {
                     Ok(current) => current,
                     Err(read) => {
@@ -1342,8 +1457,8 @@ impl Worker {
                     }
                     false => Ok(gone),
                 };
-                reserved = self.intake.lock().await;
-                reserved.remove(&id);
+                intake = self.intake.lock().await;
+                intake.reserved.remove(&id);
                 // A flag written in between is no reason to refuse.
                 if leader.value["replaced"].is_null() && !matches!(e, HubError::Conflict { .. }) {
                     return Err(e.into());
@@ -1358,8 +1473,8 @@ impl Worker {
         );
         let run = leader.value["replacement"].take();
         let id = field(&run, "id")?.to_owned();
-        if reserved.insert(id.clone()) {
-            drop(reserved);
+        if intake.reserved.insert(id.clone()) {
+            drop(intake);
             self.submit_replacement(h, &id, run).await;
         }
         Ok(json!({"id":id}))
@@ -1472,22 +1587,18 @@ impl Worker {
                     && matches!(b["action"].as_str(), Some("landed" | "closed")) =>
             {
                 let t = closing::decided(m).context("no task")?;
-                let lock = self.intake.lock().await;
-                // One that is known to be old needs no listing, which can fail.
-                if closing::opened_since(h, &t, m.place.seq).await? {
+                let Some(mut lock) = self.intake_for_close(h, &t, m.place.seq).await? else {
                     return Ok(());
-                }
-                let mut ids = Vec::new();
-                for r in records(h).await? {
-                    if task(&r).as_ref() == Some(&t) && self.owns(&r) && r["gone"] != true {
-                        ids.push(field(&r, "id")?.to_owned());
-                    }
-                }
-                // Again after the listing: a run of a later life is saved after the decision
-                // that began that life, so where one was listed this read finds it.
-                if closing::opened_since(h, &t, m.place.seq).await? {
-                    return Ok(());
-                }
+                };
+                let name = t.to_string();
+                let ids: Vec<_> = lock
+                    .by_task
+                    .as_ref()
+                    .and_then(|index| index.get(&name))
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
                 // Fence every launch before publishing closure. Do not wait
                 // for any child or release while holding intake.
                 let hooks: Vec<_> = {
@@ -1497,6 +1608,9 @@ impl Worker {
                         .collect()
                 };
                 let tombstone = closing::close(h, &t, m.place.seq).await;
+                if tombstone.is_ok() {
+                    lock.creating.remove(&name);
+                }
                 drop(lock);
                 for hook in hooks {
                     hook();
@@ -1531,6 +1645,7 @@ impl Worker {
                             Ok(true)
                         })
                         .await?;
+                        self.intake.lock().await.forget(&name, &id);
                     }
                 }
             }

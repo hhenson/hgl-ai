@@ -525,9 +525,9 @@ mod tests {
         let w = site.start();
         let mut following = Following::new(&w);
         let cancel = Cancel::default();
-        let first = w.enter("a", None);
+        let first = w.enter("a");
         first.acquire(&cancel).await.unwrap();
-        let second = w.enter("b", None);
+        let second = w.enter("b");
         {
             let next = second.acquire(&cancel);
             tokio::pin!(next);
@@ -543,7 +543,7 @@ mod tests {
             next.await.unwrap();
         }
         following.take(site.h.as_ref(), None).await.unwrap();
-        let third = w.enter("c", None);
+        let third = w.enter("c");
         assert_eq!(w.line.borrow().counts(), (2, 1));
         drop(first);
         assert!(futures::poll!(std::pin::pin!(third.acquire(&cancel))).is_pending());
