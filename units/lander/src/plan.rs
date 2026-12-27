@@ -1401,8 +1401,9 @@ mod tests {
     /// hgl-ai#3325: the hub keeps the first answer to an id for a day.
     #[tokio::test]
     async fn a_request_that_the_builder_did_not_take_is_sent_under_another_id() -> Result<()> {
-        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        let hub = hub.connect("lander");
+        let (memory, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        memory.unit("builder", "builder", true);
+        let hub = memory.connect("lander");
         let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
             "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
             "revision":1}))?;
@@ -1460,6 +1461,42 @@ mod tests {
             panic!("not under way");
         };
         assert_eq!(request.body["id"], json!(id));
+
+        let (env, body) = (*request).clone().stamp("lander", hub.clock().as_ref());
+        let mut row = body.clone();
+        row["asked"] = json!({"request":{"env":env,"body":body}});
+        row["host"] = json!("build-a");
+        row["status"] = json!("queued");
+        let key = format!("{BUILD}.{id}");
+        let revision = memory
+            .connect("builder.build-a")
+            .doc_create(&key, row.clone())
+            .await?;
+        row["host"] = json!("build-b");
+        row["moved"] = json!([{"from":"build-a","at":"20261218T000100Z"}]);
+        memory
+            .connect("builder.build-b")
+            .doc_update(&key, row, revision)
+            .await?;
+
+        // A restarted reader has no remembered acceptance to fall back on.
+        let State::Unheard(recovered) = state(&Asked::new()).await? else {
+            panic!("the restarted gate did not recover the accepted build");
+        };
+        assert_eq!(recovered.id, request.id);
+        assert_eq!(recovered.body, request.body);
+
+        let ids = recorded_for(&hub, &ask).await?;
+        let known = (&[][..], &ids);
+        let pair = ("tree", "linux-x86_64");
+        assert!(started_on(&hub, known, &ask, &staged.main, pair, 0).await?);
+        let moved_main = "e".repeat(40);
+        assert!(!started_on(&hub, known, &ask, &moved_main, pair, 0).await?);
+        let newer_head = LandAsk {
+            head: "f".repeat(40),
+            ..ask.clone()
+        };
+        assert!(!started_on(&hub, known, &newer_head, &staged.main, pair, 0).await?);
         Ok(())
     }
 
