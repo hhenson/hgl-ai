@@ -22,6 +22,7 @@ pub(crate) struct Cut {
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
     pub empty_read: Notify,
+    pub stop_on_read: Mutex<Option<(String, Arc<Notify>)>>,
     denied_watches: Mutex<Option<String>>,
     pub watch_denied: Notify,
     unreadable: Mutex<Option<(String, usize)>>,
@@ -52,6 +53,7 @@ impl Cut {
             delayed: Mutex::default(),
             readback: Mutex::default(),
             empty_read: Notify::new(),
+            stop_on_read: Mutex::default(),
             denied_watches: Mutex::default(),
             watch_denied: Notify::new(),
             unreadable: Mutex::default(),
@@ -201,6 +203,14 @@ impl Hub for Cut {
             return Err(lost());
         }
         let doc = self.hub.doc_get(name).await?;
+        if let Some((_, stop)) = self
+            .stop_on_read
+            .lock()
+            .unwrap()
+            .take_if(|(key, _)| key == name)
+        {
+            stop.notify_one();
+        }
         if doc.is_none()
             && self
                 .readback

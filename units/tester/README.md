@@ -603,10 +603,17 @@ two count for nothing, and all is as before.
 
 ## Windows x64
 
-Use `hgl-ai-tester test serve` with a private tester root and the hub
-settings for its host. Start the replacement from a separate installation.
-Its health shows standby until the current tester drains and releases
-`tester.lock`. Send Ctrl+Break to the old process group to start the drain.
+Use `hgl-ai-tester test serve` in a console or register
+`hgl-ai-tester.exe test serve --service --host-file FILE` as an
+own-process [Windows service](../../kit/README.md#windows-services).
+Use absolute paths. Both slots use the same tester account, host settings,
+hub identity and private root, with a separate versioned program per slot.
+
+Running includes healthy standby. Check the instance ID in `up` and health.
+Stop or preshutdown starts one drain, like the first console Ctrl+Break.
+Set `[kit] scm_stop_hint` to cover the longest run and publication gap.
+The old tester keeps `tester.lock` through cleanup. The replacement takes
+work after recovery and drops the `standby` check.
 
 Use trusted packs. Each step runs in its own copy, with prerequisite
 outputs and no checkout. Use `run.windows` for Windows PowerShell and
