@@ -85,3 +85,153 @@ Write-Output 'finished'
         }
     }
 }
+
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod job {
+    use std::{
+        fs, io,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::Command,
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, STILL_ACTIVE, WAIT_OBJECT_0},
+        System::Threading::{
+            CreateEventW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
+        },
+    };
+
+    // The step exits on request. Its child reports both PIDs and blocks
+    // independently, even after the step exits. Only test cleanup releases it.
+    const RECIPE: &str = r#"
+repo = "tiny"
+[[step]]
+name = "hold"
+run.windows = '''
+$ErrorActionPreference = 'Stop'
+$finish = [Threading.EventWaitHandle]::OpenExisting($env:EVENTS + '-finish')
+$env:STEP_PID = $PID
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.FileName = "$PSHOME\powershell.exe"
+$start.UseShellExecute = $false
+$start.Arguments = "-NoProfile -NonInteractive -EncodedCommand $env:DESCENDANT"
+$null = [Diagnostics.Process]::Start($start)
+$null = $finish.WaitOne()
+exit 37
+'''
+"#;
+
+    const DESCENDANT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$rescue = [Threading.EventWaitHandle]::OpenExisting($env:EVENTS + '-rescue')
+[IO.File]::WriteAllText($env:PID_FILE, "$env:STEP_PID $PID")
+$null = [Threading.EventWaitHandle]::OpenExisting($env:EVENTS + '-ready').Set()
+$null = $rescue.WaitOne()
+"#;
+
+    struct Event(OwnedHandle);
+
+    impl Event {
+        fn new(prefix: &str, suffix: &str) -> Self {
+            let name: Vec<u16> = format!("{prefix}-{suffix}\0").encode_utf16().collect();
+            // SAFETY: a NUL-terminated name and default security attributes.
+            Self(unsafe { owned(CreateEventW(ptr::null(), 1, 0, name.as_ptr())) })
+        }
+
+        fn signal(&self) {
+            // SAFETY: the event handle stays open through the call.
+            unsafe { SetEvent(self.0.as_raw_handle()) };
+        }
+    }
+
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // Release the fixture on assertion failure, even without containment.
+            self.signal();
+        }
+    }
+
+    unsafe fn owned(handle: HANDLE) -> OwnedHandle {
+        assert!(!handle.is_null(), "{}", io::Error::last_os_error());
+        // SAFETY: callers transfer a new event or process handle on success.
+        unsafe { OwnedHandle::from_raw_handle(handle) }
+    }
+
+    fn live_process(pid: &str) -> OwnedHandle {
+        let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        // SAFETY: OpenProcess returns a new handle or NULL. The handle and
+        // output buffer stay valid throughout GetExitCodeProcess.
+        unsafe {
+            let process = owned(OpenProcess(access, 0, pid.parse().unwrap()));
+            let mut code = 0;
+            assert_ne!(GetExitCodeProcess(process.as_raw_handle(), &mut code), 0);
+            assert_eq!(code, STILL_ACTIVE as u32, "fixture {pid} exited early");
+            process
+        }
+    }
+
+    fn wait_for_first(handles: &[&dyn AsRawHandle], what: &str) {
+        let raw: Vec<_> = handles.iter().map(|h| h.as_raw_handle()).collect();
+        // SAFETY: the borrowed events and processes stay open throughout the wait.
+        // test-sleeps: exception: hang guard for fixture readiness and process exit
+        let result = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, 120_000) };
+        assert_eq!(result, WAIT_OBJECT_0, "waiting for {what}");
+    }
+
+    fn check_cleanup(kill_builder: bool) {
+        let tree = tempfile::tempdir().unwrap();
+        fs::write(tree.path().join("recipe.toml"), RECIPE).unwrap();
+        let pids = tree.path().join("pids");
+        let prefix = format!(r"Local\builder-{}-{kill_builder}", std::process::id());
+        let ready = Event::new(&prefix, "ready");
+        let finish = Event::new(&prefix, "finish");
+        let _rescue = Event::new(&prefix, "rescue");
+        let mut builder = Command::new(env!("CARGO_BIN_EXE_hgl-ai-builder"))
+            .arg("build-one")
+            .arg(tree.path())
+            .arg("hold")
+            .env("EVENTS", prefix)
+            .env("PID_FILE", &pids)
+            .env(
+                "DESCENDANT",
+                hgl_ai_builder::powershell::encode_ps(DESCENDANT),
+            )
+            .spawn()
+            .unwrap();
+
+        wait_for_first(
+            &[&ready.0, &builder],
+            "descendant to start before builder exit",
+        );
+        // Keep handles across shutdown so PID reuse cannot satisfy the waits.
+        let pids = fs::read_to_string(pids).unwrap();
+        let (step, child) = pids.split_once(' ').unwrap();
+        let step = live_process(step);
+        let child = live_process(child);
+        if kill_builder {
+            builder.kill().unwrap();
+        } else {
+            finish.signal();
+        }
+        wait_for_first(&[&builder], "builder exit");
+        let status = builder.wait().unwrap();
+        if kill_builder {
+            assert!(!status.success());
+        } else {
+            assert_eq!(status.code(), Some(37));
+        }
+        wait_for_first(&[&step], "PowerShell exit");
+        wait_for_first(&[&child], "descendant exit");
+    }
+
+    #[test]
+    fn step_exit_preserves_status_and_ends_descendants() {
+        check_cleanup(false);
+    }
+
+    #[test]
+    fn killing_builder_ends_step_and_descendants() {
+        check_cleanup(true);
+    }
+}

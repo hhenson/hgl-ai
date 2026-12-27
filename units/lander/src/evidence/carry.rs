@@ -98,7 +98,7 @@ pub async fn main_carries(
     for base in [reviewed, main] {
         let commits = match ws
             .run_checked_limited(
-                &["rev-list", &format!("{base}..{head}")],
+                &["rev-list", "--topo-order", &format!("{base}..{head}")],
                 "the change's commit list",
                 MOST_LIST,
             )
