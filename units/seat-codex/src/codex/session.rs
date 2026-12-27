@@ -30,6 +30,7 @@ use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 /// The adaptor's tag of the session a binding's directory keeps.
 pub const TAG: &str = "hgl-session.json";
+const IMPORT_TAG: &str = ".hgl-import-tag";
 /// The most of a tag file: matches `read_tag`'s reader limit.
 pub const MAX_TAG: u64 = super::auth::LIMIT;
 /// The most of a bundle read: a session file is text.
@@ -221,11 +222,12 @@ fn forgotten(login: &Path, b: &Binding, session: &str) -> io::Result<Forgotten> 
     };
     let key = b.key();
     let pending = pending_key(&key);
+    let staged_tag = binding_dir(login, b).join(IMPORT_TAG);
     let mut file = loop {
         let current = open_mark_at(&dir, &key);
         match open_mark_at(&dir, &pending) {
-            Ok(file) => break file,
-            Err(Errno::NOENT) => {}
+            Ok(file) if staged_tag.try_exists()? => break file,
+            Ok(_) | Err(Errno::NOENT) => {}
             #[cfg(target_os = "macos")]
             Err(Errno::PERM) => return Ok(Forgotten::Denied),
             Err(e) => return Err(e.into()),
@@ -358,6 +360,7 @@ pub fn resume(
         && find(dir, &tag.id).is_some_and(|path| matches_id(&path, &tag.id))
     {
         // A sandboxed turn can resume its own copy even if the login is inaccessible.
+        check_staged_tag(dir, session, Some(&tag))?;
         let state = forgotten(login, b, session);
         match state {
             Ok(Forgotten::Yes) => {
@@ -375,6 +378,7 @@ pub fn resume(
         }
         return Ok(tag.id);
     }
+    check_staged_tag(&checked, session, None)?;
     if forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))? == Forgotten::Yes {
         return Err(Refusal::new("forgotten", "the session was forgotten"));
     }
@@ -398,7 +402,9 @@ pub struct Exported {
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let dir = checked_dir(login, b).map_err(|e| Refusal::io("binding", e))?;
     check_dir(&login.join("sessions/.forgotten")).map_err(|e| Refusal::io("binding", e))?;
-    let tag = read_tag(&dir);
+    let tag = read_tag(&dir)
+        .filter(|t| t.name == b.session_name(&t.model) && (t.name == session || t.id == session));
+    check_staged_tag(&dir, session, tag.as_ref())?;
     let state = forgotten(login, b, session).map_err(|e| Refusal::io("binding", e))?;
     if state == Forgotten::Yes {
         return Err(Refusal::new("forgotten", "the session was forgotten"));
@@ -411,9 +417,7 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
         ));
     }
     let none = || Refusal::new("no-session", "no such session in this binding");
-    let tag = tag
-        .filter(|t| t.name == b.session_name(&t.model) && (t.name == session || t.id == session))
-        .ok_or_else(none)?;
+    let tag = tag.ok_or_else(none)?;
     let file = find(&dir, &tag.id).ok_or_else(none)?;
     let bytes = read_bounded(&file).map_err(|e| Refusal::io("reading the session", e))?;
 
@@ -552,7 +556,7 @@ pub fn import(
     };
     // Check the serialized tag size before mutating the binding.
     let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
-    checked_dir(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
+    let dir = checked_dir(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
     private_dir(&login.join("sessions")).map_err(|e| Refusal::io("the sessions directory", e))?;
     let sessions = open_dir(CWD, login)
         .and_then(|login| open_dir(login, "sessions"))
@@ -563,40 +567,95 @@ pub fn import(
         .map_err(|e| Refusal::io("the forgotten mark", e))?;
     let mark = forgotten_mark(login, b);
     let pending = mark.with_file_name(pending_key(&b.key()));
-    restore_pending_mark(&mark, &pending)
-        .map_err(|e| Refusal::io("restoring the forgotten mark", e))?;
-    let changed = begin_mark_update(&mark, &pending, &tag)
+    let staged_tag = dir.join(IMPORT_TAG);
+    recover_import(&mark, &pending, &staged_tag)
+        .map_err(|e| Refusal::io("recovering the forgotten mark", e))?;
+    let changed = begin_mark_update(&mark, &pending, &staged_tag, &encoded, &tag)
         .map_err(|e| Refusal::io("the forgotten mark", e))?;
-    let installed = install_import(login, b, &tag, &text, &encoded, time);
+    let installed = install_import(login, b, &tag, &text, &encoded, time, changed);
     if changed {
         if installed.is_ok() {
-            fs::remove_file(&pending).map_err(|e| Refusal::io("committing the import", e))?;
+            // Renaming the staged tag committed the import. Recovery can discard this link too.
+            let _ = fs::remove_file(&pending);
         } else {
-            restore_pending_mark(&mark, &pending)
+            recover_import(&mark, &pending, &staged_tag)
                 .map_err(|e| Refusal::io("restoring the forgotten mark", e))?;
         }
     }
     installed.map(|()| tag)
 }
 
-// Under the ending lock, a pending link is the original mark until removed at commit.
-fn begin_mark_update(mark: &Path, pending: &Path, tag: &Tag) -> io::Result<bool> {
+// The staged tag is readable from inside the binding. Publishing it by rename also commits
+// the mark update, so there is no separate mark write after session installation.
+fn begin_mark_update(
+    mark: &Path,
+    pending: &Path,
+    staged_tag: &Path,
+    encoded: &[u8],
+    tag: &Tag,
+) -> io::Result<bool> {
     let Some(text) = read_mark(mark)? else {
         return Ok(false);
     };
     let mut kept = String::new();
     let mut changed = false;
-    for line in text.split_inclusive('\n') {
-        match line.lines().next() {
-            Some(name) if name == tag.name || name == tag.id => changed = true,
-            _ => kept.push_str(line),
+    for line in text.lines() {
+        if line == tag.name || line == tag.id {
+            changed = true;
+        } else {
+            kept.push_str(line);
+            kept.push('\n');
         }
     }
     if changed {
-        fs::hard_link(mark, pending)?;
-        save(mark, kept.as_bytes())?;
+        let mut replacement = tempfile::NamedTempFile::new_in(mark.parent().unwrap())?;
+        replacement.write_all(kept.as_bytes())?;
+        private_dir(staged_tag.parent().unwrap())?;
+        save(staged_tag, encoded)?;
+        if let Err(e) = fs::hard_link(mark, pending)
+            .and_then(|()| replacement.persist(mark).map(drop).map_err(io::Error::from))
+        {
+            recover_import(mark, pending, staged_tag)?;
+            return Err(e);
+        }
     }
     Ok(changed)
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn recover_import(mark: &Path, pending: &Path, staged_tag: &Path) -> io::Result<()> {
+    match staged_tag.symlink_metadata() {
+        Ok(_) => {
+            restore_pending_mark(mark, pending)?;
+            remove_if_present(staged_tag)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => remove_if_present(pending),
+        Err(e) => Err(e),
+    }
+}
+
+fn check_staged_tag(dir: &Path, session: &str, tag: Option<&Tag>) -> Result<(), Refusal> {
+    let path = dir.join(IMPORT_TAG);
+    let bytes = match super::auth::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Refusal::io("reading the pending import", e)),
+    };
+    let staged: Tag =
+        serde_json::from_slice(&bytes).map_err(|e| Refusal::io("reading the pending import", e))?;
+    if staged.name == session
+        || staged.id == session
+        || tag.is_some_and(|tag| staged.name == tag.name || staged.id == tag.id)
+    {
+        return Err(Refusal::new("forgotten", "the session was forgotten"));
+    }
+    Ok(())
 }
 
 fn restore_pending_mark(mark: &Path, pending: &Path) -> io::Result<()> {
@@ -620,6 +679,7 @@ fn install_import(
     text: &str,
     encoded: &[u8],
     time: DateTime<chrono::FixedOffset>,
+    staged: bool,
 ) -> Result<(), Refusal> {
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
 
@@ -646,7 +706,12 @@ fn install_import(
         }
     }
     .map_err(|e| Refusal::io("writing the session", e))?;
-    save(&dir.join(TAG), encoded).map_err(|e| Refusal::io("writing the session's tag", e))
+    if staged {
+        fs::rename(dir.join(IMPORT_TAG), dir.join(TAG))
+    } else {
+        save(&dir.join(TAG), encoded)
+    }
+    .map_err(|e| Refusal::io("writing the session's tag", e))
 }
 
 fn save_new(day: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1038,7 +1103,11 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
     if let Some(parent) = mark.parent() {
         private_dir(parent)?;
     }
-    restore_pending_mark(&mark, &mark.with_file_name(pending_key(&key)))?;
+    recover_import(
+        &mark,
+        &mark.with_file_name(pending_key(&key)),
+        &dir.join(IMPORT_TAG),
+    )?;
     if let Some(tag) = &tag {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -1763,23 +1832,49 @@ mod tests {
         let pending = mark.with_file_name(pending_key(&b.key()));
         private_dir(mark.parent().unwrap()).unwrap();
         fs::write(&mark, format!("{}\n{}\nother", tag.name, tag.id)).unwrap();
-        assert!(begin_mark_update(&mark, &pending, &tag).unwrap());
-        assert_eq!(fs::read_to_string(&mark).unwrap(), "other");
+        let incoming = Tag {
+            id: "incoming".into(),
+            ..tag.clone()
+        };
+        let staged = dir.join(IMPORT_TAG);
+        let encoded = encode_tag(&incoming).unwrap();
+        assert!(begin_mark_update(&mark, &pending, &staged, &encoded, &incoming).unwrap());
+        assert_eq!(
+            fs::read_to_string(&mark).unwrap(),
+            format!("{}\nother\n", tag.id)
+        );
+
+        let old_rollout = find(&dir, &tag.id).unwrap();
+        let name = old_rollout.file_name().unwrap().to_str().unwrap();
+        let rollout = old_rollout.with_file_name(name.replace(&tag.id, &incoming.id));
+        fs::write(&rollout, bundle(&incoming.id)).unwrap();
+        assert_eq!(read_tag(&dir), Some(tag.clone()));
+        // Even if a matching tag is already present, the staged tag gates both aliases.
+        write_tag(&dir, &incoming).unwrap();
 
         let out = login.join("export");
-        assert_eq!(
-            resume(login, &b, &dir, &tag.name, "m").unwrap_err().code,
-            Some("forgotten")
-        );
-        assert_eq!(
-            export(login, &b, &tag.id, &out).unwrap_err().code,
-            Some("forgotten")
-        );
+        for session in [&incoming.name, &incoming.id, &tag.id] {
+            assert_eq!(
+                resume(login, &b, &dir, session, "m").unwrap_err().code,
+                Some("forgotten")
+            );
+            assert_eq!(
+                export(login, &b, session, &out).unwrap_err().code,
+                Some("forgotten")
+            );
+        }
 
-        import(login, &b, BUNDLE, Level::Full, "m", "2", "m").unwrap();
+        let imported = import(login, &b, BUNDLE, Level::Replay, "m", "2", "m").unwrap();
         assert!(!pending.exists());
-        assert_eq!(fs::read_to_string(&mark).unwrap(), "other");
-        assert_eq!(resume(login, &b, &dir, &tag.name, "m").unwrap(), tag.id);
+        assert!(!staged.exists());
+        assert_eq!(
+            fs::read_to_string(&mark).unwrap(),
+            format!("{}\nother\n", tag.id)
+        );
+        assert_eq!(
+            resume(login, &b, &dir, &imported.id, "m").unwrap(),
+            imported.id
+        );
     }
 
     /// Search-only (`0100`) `sessions` or `sessions/.forgotten` never turns a `forgotten`
