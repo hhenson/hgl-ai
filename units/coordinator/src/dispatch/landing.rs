@@ -292,6 +292,12 @@ impl Land {
                 self.knows(w.request()) && w.unsigned()
             })
             .await?;
+        // A status that nothing proves can still be the newest. What is older
+        // than a proven denial takes that back in no case.
+        let denied = self.denied_through();
+        if self.origins.status == Some(Origin::GONE) && denied.newer(&self.status_at()) {
+            (self.status.0, self.origins.status) = (denied.seq, denied.origin);
+        }
         Ok(())
     }
 
@@ -329,8 +335,10 @@ impl Land {
     }
 
     /// Whether the step holds what this answer says, as its newest status. The
-    /// step does not tell a finding that was not judged from one that holds, so
-    /// a status with such a finding is never known to be the same.
+    /// step does not tell a finding that was not judged from one that holds. So
+    /// a status that did not judge the review is never known to be the same. A
+    /// review that the step saved as missing or broken at this place is, also
+    /// if the signoff was not judged.
     fn says(&self, w: &Word) -> bool {
         if !self.names(w.request()) {
             return false;
@@ -354,7 +362,7 @@ impl Land {
         reviewed
             && match signoff {
                 Signoff::Holds => self.unsigned.is_none() && self.signoff_after == 0,
-                Signoff::Unjudged => false,
+                Signoff::Unjudged => self.unsigned.is_none() && (missing || chain.is_some()),
                 Signoff::Missing => self.unsigned == Some(a.seq),
             }
     }

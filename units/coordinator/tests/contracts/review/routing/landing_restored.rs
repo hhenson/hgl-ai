@@ -448,6 +448,15 @@ async fn an_older_ready_that_comes_late_hides_no_disagreement() {
     keeps_contracts(&mut p, &unit);
 }
 
+/// Leave out the whole statuses, which a still older version did not save.
+async fn unheard(p: &Player) {
+    revise(p, "coordinator", "doc.coordinator.pool", |v| {
+        let said = v["row"]["refusals"].as_object_mut().unwrap();
+        assert!(said.remove("heard").is_some());
+    })
+    .await;
+}
+
 /// The lander did not come to judge the review, nor the signoff.
 fn blocked(seq: u64) -> Message {
     let mut m = stands(seq, LATER, "missing");
@@ -465,11 +474,7 @@ async fn a_status_without_a_review_is_not_taken_for_an_unmarked_one_that_holds()
         give(&ctx, &re(&p, stands(91, LATER, "holds"))).await;
         unmark(&ctx).await;
         if !whole {
-            revise(&p, "coordinator", "doc.coordinator.pool", |v| {
-                let said = v["row"]["refusals"].as_object_mut().unwrap();
-                assert!(said.remove("heard").is_some());
-            })
-            .await;
+            unheard(&p).await;
         }
         let mut missing = re(&p, stands(53, LATER, "missing"));
         let mut last = re(&p, blocked(91));
@@ -598,4 +603,50 @@ async fn an_old_review_does_not_answer_a_finding_of_todays_evt() {
     give(&ctx, &found(&p, 53)).await;
     assert!(!standing(&ctx).await["routing"]["review"].is_null());
     keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn an_unmarked_denial_stands_in_its_own_evt_if_the_rest_was_not_judged() {
+    // The denial's own status did not judge the signoff, or a later status
+    // judged neither.
+    for later in [false, true] {
+        let (mut p, unit, ctx, _a) = queued(carries).await;
+        upgrade(&p, 60);
+        let mut late = re(&p, stands(0, LATER, "holds"));
+        let mut missing = re(&p, stands(0, LATER, "missing"));
+        let lines = missing.body["lines"].as_array_mut().unwrap();
+        let line = lines.iter_mut().find(|l| l["name"] == "sign-off");
+        line.unwrap()["status"] = json!("missing");
+        let mut last = re(&p, blocked(0));
+        for (m, id) in [
+            (&mut late, "late-holds"),
+            (&mut missing, "missing"),
+            (&mut last, "blocked"),
+        ] {
+            m.env.id = id.into();
+            inject(&p, m);
+        }
+        assert!(late.place < missing.place && missing.place < last.place);
+        give(&ctx, &missing).await;
+        if later {
+            give(&ctx, &last).await;
+        }
+        assert_eq!(asks(&p).len(), 2, "{later}");
+        unmark(&ctx).await;
+        unheard(&p).await;
+        give(&ctx, &late).await;
+        let step = land(&ctx).await;
+        let denied = missing.place.seq;
+        assert_eq!(
+            (&step["status"], &step["denied_at"]),
+            (&json!([denied, null]), &json!(denied)),
+            "{later}"
+        );
+        if !later {
+            assert_eq!(step["missing"], denied);
+        }
+        assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2), "{later}");
+        assert!(!standing(&ctx).await["routing"]["review"].is_null());
+        keeps_contracts(&mut p, &unit);
+    }
 }
