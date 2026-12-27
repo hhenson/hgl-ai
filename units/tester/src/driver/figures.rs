@@ -2,7 +2,10 @@
 //! default and the meaning of 0 that the builder gives it: `resources` of the host file,
 //! and over it `tester.<figure>.<host>` of the rules document. Both apply to waiting steps
 //! while the tester runs.
-use crate::{Step, config::Builder};
+use crate::{
+    Step,
+    config::{AfterFailure, Builder, Figures, MAX_AFTER_FAILURE_MINUTES},
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -11,11 +14,12 @@ const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 pub(super) const MOST_PEAK_RUNS: u32 = 1000;
 
 /// Each figure that the rules document can set, with its lowest and highest value there.
-pub(crate) const FIGURES: [(&str, u32, u32); 8] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 9] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
-    ("step_min_jobs", 0, 1024),
+    ("slots", 1, u32::MAX),
+    ("step_jobs", 1, 1024),
     ("step_peak_runs", 0, MOST_PEAK_RUNS),
     // The contract allows more, and leaves this limit to the tester.
     ("step_peak_margin_percent", 0, 1000),
@@ -26,39 +30,14 @@ pub(crate) const FIGURES: [(&str, u32, u32); 8] = [
 
 /// The builder's figures that `tester` of doc.rules.v2 does not have: the host file alone
 /// sets them.
-const HOST_FIGURES: [(&str, u32, u32); 3] = [
-    ("step_cpu_sample_ms", 100, 60_000),
-    ("step_cpu_burst_ms", 10, 60_000),
-    ("step_poll_ms", 100, 60_000),
-];
+const HOST_FIGURES: [(&str, u32, u32); 1] = [("step_poll_ms", 100, 60_000)];
 
 fn all() -> impl Iterator<Item = (&'static str, u32, u32)> {
     FIGURES.into_iter().chain(HOST_FIGURES)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Times {
-    /// The shortest interval of the average reading of idle cores.
-    pub average: Duration,
-    /// The same for the recent one: dispatches in one burst share a reading.
-    pub recent: Duration,
-    /// A run that waits on a pool shared with another process looks again this often for
-    /// what that process released.
-    pub poll: Duration,
-}
-
-impl Default for Times {
-    fn default() -> Self {
-        Self {
-            average: Duration::from_secs(if cfg!(target_os = "macos") { 1 } else { 2 }),
-            recent: Duration::from_millis(250),
-            poll: Duration::from_secs(1),
-        }
-    }
-}
-
 /// The figures in force, as admission uses them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rules {
     /// The pool's size, and the setting that caps it (0: only the reserve does).
     pub total: u64,
@@ -67,8 +46,10 @@ pub(crate) struct Rules {
     pub reserve: u64,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
     pub backfill: Duration,
-    /// The least jobs of a step without `min_jobs`.
-    pub min_jobs: usize,
+    /// Default job count when the recipe omits it.
+    pub jobs: usize,
+    pub slots: u32,
+    pub jobs_by_step: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     /// How many of a step's last measured runs count.
     pub peak_runs: u32,
     /// Added to the highest peak of those runs, in percent of it.
@@ -77,7 +58,8 @@ pub(crate) struct Rules {
     pub least_margin: u64,
     /// What a step without a measured run reserves where its recipe sets no `memcap_gb`.
     pub unmeasured: u64,
-    pub times: Times,
+    /// Interval for checking a memory release by a peer process.
+    pub poll: Duration,
 }
 
 impl Rules {
@@ -88,12 +70,14 @@ impl Rules {
             pool_gib: 0,
             reserve: 0,
             backfill: Duration::from_secs(120),
-            min_jobs: 2,
+            jobs: 8,
+            slots: 1,
+            jobs_by_step: Default::default(),
             peak_runs: 10,
             margin: 10,
             least_margin: 256 << 20,
             unmeasured: u64::from(LIMIT_GIB) << 30,
-            times: Times::default(),
+            poll: Duration::from_secs(1),
         }
     }
 
@@ -120,17 +104,15 @@ impl Rules {
                 Some(0) => Duration::MAX,
                 set => set.map_or(was.backfill, |n| Duration::from_secs(n.into())),
             },
-            min_jobs: cfg.step_min_jobs.map_or(was.min_jobs, |n| n as usize),
+            jobs_by_step: cfg.jobs_by_step.clone().into(),
+            slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
+            jobs: cfg.step_jobs.map_or(was.jobs, |n| n as usize),
             peak_runs: cfg.step_peak_runs.unwrap_or(was.peak_runs),
             margin: cfg.step_peak_margin_percent.unwrap_or(was.margin),
             least_margin: (cfg.step_peak_margin_mib)
                 .map_or(was.least_margin, |n| u64::from(n) << 20),
             unmeasured: (cfg.step_unmeasured_gib).map_or(was.unmeasured, |n| u64::from(n) << 30),
-            times: Times {
-                average: ms(cfg.step_cpu_sample_ms, was.times.average),
-                recent: ms(cfg.step_cpu_burst_ms, was.times.recent),
-                poll: ms(cfg.step_poll_ms, was.times.poll),
-            },
+            poll: ms(cfg.step_poll_ms, was.poll),
         })
     }
 
@@ -166,19 +148,22 @@ impl Rules {
             Duration::MAX => 0,
             bound => bound.as_secs(),
         };
-        json!({
+        let mut report = json!({
             "step_pool_gib": self.pool_gib,
             "step_reserve_gib": gib(self.reserve),
             "step_backfill_seconds": backfill,
-            "step_min_jobs": self.min_jobs,
+            "slots": self.slots,
+            "step_jobs": self.jobs,
             "step_peak_runs": self.peak_runs,
             "step_peak_margin_percent": self.margin,
             "step_peak_margin_mib": self.least_margin >> 20,
             "step_unmeasured_gib": self.unmeasured >> 30,
-            "step_cpu_sample_ms": self.times.average.as_millis() as u64,
-            "step_cpu_burst_ms": self.times.recent.as_millis() as u64,
-            "step_poll_ms": self.times.poll.as_millis() as u64,
-        })
+            "step_poll_ms": self.poll.as_millis() as u64,
+        });
+        if !self.jobs_by_step.is_empty() {
+            report["jobs_by_step"] = json!(&*self.jobs_by_step);
+        }
+        report
     }
 }
 
@@ -188,6 +173,9 @@ impl std::fmt::Display for Rules {
         for (i, (name, ..)) in all().enumerate() {
             let space = if i == 0 { "" } else { " " };
             write!(f, "{space}{name}={}", report[name])?;
+        }
+        if !self.jobs_by_step.is_empty() {
+            write!(f, " jobs_by_step={}", report["jobs_by_step"])?;
         }
         Ok(())
     }
@@ -205,6 +193,13 @@ fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u64 {
 }
 
 fn check(cfg: &Builder) -> Result<(), String> {
+    if cfg
+        .jobs_by_step
+        .iter()
+        .any(|(name, n)| !crate::recipe::name_ok(name) || !(1..=1024).contains(n))
+    {
+        return Err("jobs_by_step requires step names and counts from 1 to 1024".into());
+    }
     let set = json!(cfg);
     for (name, low, high) in all() {
         // Host files that were good before these figures had a range must stay so. More
@@ -250,29 +245,102 @@ pub(crate) fn of_host(section: Option<&Value>, host: &str) -> Result<(Value, Vec
         ));
     };
     for (name, hosts) in rows {
-        let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) else {
-            if !hosts[host].is_null() {
-                unknown.push(crate::redact::single_line(name, 40));
+        if matches!(
+            name.as_str(),
+            "step_min_jobs"
+                | "step_cpu_sample_ms"
+                | "step_cpu_burst_ms"
+                | "step_wait_report_cores"
+                | "step_sdk_jobs"
+        ) {
+            continue;
+        }
+        if name == "jobs_by_step" {
+            let hosts = hosts
+                .as_object()
+                .ok_or("jobs_by_step must be a table by host")?;
+            if let Some(value) = hosts.get(host) {
+                set[name] = value.clone();
             }
             continue;
-        };
-        let Some(hosts) = hosts.as_object() else {
-            return Err(format!(
-                "{name} must have a value for each host, not {}",
-                shown(hosts)
-            ));
-        };
-        if let Some(value) = hosts.get(host) {
-            range(name, value, low, high)?;
-            set[name] = value.clone();
+        }
+        if let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) {
+            let Some(hosts) = hosts.as_object() else {
+                return Err(format!(
+                    "{name} must have a value for each host, not {}",
+                    shown(hosts)
+                ));
+            };
+            if let Some(value) = hosts.get(host) {
+                range(name, value, low, high)?;
+                set[name] = value.clone();
+            }
+            continue;
+        }
+        match name.as_str() {
+            "after_failure" => {
+                let Some(hosts) = hosts.as_object() else {
+                    return Err(format!(
+                        "after_failure must have a value for each host, not {}",
+                        shown(hosts)
+                    ));
+                };
+                if let Some(value) = hosts.get(host) {
+                    parse_after_failure(value)?;
+                    set["after_failure"] = value.clone();
+                }
+            }
+            "after_failure_minutes" => {
+                let Some(hosts) = hosts.as_object() else {
+                    return Err(format!(
+                        "after_failure_minutes must have a value for each host, not {}",
+                        shown(hosts)
+                    ));
+                };
+                if let Some(value) = hosts.get(host) {
+                    range("after_failure_minutes", value, 0, MAX_AFTER_FAILURE_MINUTES)?;
+                    set["after_failure_minutes"] = value.clone();
+                }
+            }
+            _ => {
+                if !hosts[host].is_null() {
+                    unknown.push(crate::redact::single_line(name, 40));
+                }
+            }
         }
     }
     Ok((set, unknown))
 }
 
+fn parse_after_failure(value: &Value) -> Result<AfterFailure, String> {
+    value.as_str().and_then(AfterFailure::parse).ok_or_else(|| {
+        format!(
+            "after_failure must be finish-running, go-on or stop, not {}",
+            shown(value)
+        )
+    })
+}
+
+/// `file`, the host file's `[tester]` figures, with `after_failure` and
+/// `after_failure_minutes` from `set` in their place.
+pub(crate) fn over_figures(file: &Figures, set: &Value) -> Result<Figures, String> {
+    let mut out = file.clone();
+    if let Some(value) = set.get("after_failure") {
+        out.after_failure = parse_after_failure(value)?;
+    }
+    if let Some(value) = set.get("after_failure_minutes") {
+        range("after_failure_minutes", value, 0, MAX_AFTER_FAILURE_MINUTES)?;
+        out.after_failure_minutes = value.as_u64().unwrap() as u32;
+    }
+    Ok(out)
+}
+
 /// `file`, the host file's figures, with those of `set` in their place.
 pub(crate) fn over(file: &Builder, set: &Value) -> Result<Builder, String> {
     let mut both = json!(file);
+    if let Some(value) = set.get("jobs_by_step") {
+        both["jobs_by_step"] = value.clone();
+    }
     for (name, ..) in FIGURES {
         if let Some(value) = set.get(name) {
             both[name] = value.clone();
@@ -291,6 +359,37 @@ mod tests {
     }
 
     #[test]
+    fn retired_job_floor_is_read_but_never_applied() {
+        let file: Builder = toml::from_str("step_min_jobs=16").unwrap();
+        assert!(json!(file).get("step_min_jobs").is_none());
+        let section = json!({"step_min_jobs":{"a":8}});
+        let (set, unknown) = of_host(Some(&section), "a").unwrap();
+        let cfg = over(&file, &set).unwrap();
+        assert!(unknown.is_empty());
+        assert_eq!(Rules::new(&cfg, RAM).unwrap().jobs, 8);
+    }
+
+    #[test]
+    fn invalid_step_overrides_are_refused() {
+        for (name, count) in [("bad name", 4), ("compile", 0), ("compile", 1025)] {
+            let mut cfg = Builder::default();
+            cfg.jobs_by_step.insert(name.into(), count);
+            let error = Rules::new(&cfg, RAM).unwrap_err();
+            assert!(error.contains("jobs_by_step"), "{error}");
+        }
+    }
+
+    #[test]
+    fn named_job_counts_are_selected_by_host() {
+        let section = json!({"jobs_by_step":{"a":{"test":12},"b":{"test":4}}});
+        let (set, unknown) = of_host(Some(&section), "a").unwrap();
+        let cfg = over(&Builder::default(), &set).unwrap();
+        assert!(unknown.is_empty());
+        let rules = Rules::new(&cfg, RAM).unwrap();
+        assert_eq!(rules.report()["jobs_by_step"]["test"], 12);
+    }
+
+    #[test]
     fn every_figure_is_a_setting_with_the_builders_default() {
         let set = json!(Builder::default());
         let names = set.as_object().unwrap().keys().map(String::as_str);
@@ -301,20 +400,15 @@ mod tests {
         assert_eq!(names, known);
 
         let rules = Rules::new(&Builder::default(), RAM).unwrap();
-        let sample = if cfg!(target_os = "macos") {
-            1000
-        } else {
-            2000
-        };
         let reserve = if cfg!(target_os = "linux") { 24 } else { 16 };
         assert_eq!(rules.total, (128 - reserve) << 30);
         assert_eq!(
             rules.to_string(),
             format!(
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
-                 step_min_jobs=2 step_peak_runs=10 step_peak_margin_percent=10 \
+                 slots=1 step_jobs=8 step_peak_runs=10 step_peak_margin_percent=10 \
                  step_peak_margin_mib=256 step_unmeasured_gib=32 \
-                 step_cpu_sample_ms={sample} step_cpu_burst_ms=250 step_poll_ms=1000"
+                 step_poll_ms=1000"
             )
         );
         // A misspelt one is refused, as in the builder's host file.
@@ -330,7 +424,8 @@ mod tests {
         .unwrap();
         let rows = schema["properties"]["tester"]["properties"].as_object();
         let rows = rows.unwrap();
-        assert_eq!(rows.len(), FIGURES.len());
+        // The contract can add settings before this reader implements them.
+        // Check the bounds of every figure we consume.
         for (name, low, high) in FIGURES {
             let row = &rows[name]["additionalProperties"];
             assert_eq!(row["minimum"], low, "{name}");
@@ -338,6 +433,22 @@ mod tests {
                 "step_peak_margin_percent" => assert!(row["maximum"].as_u64() > Some(high.into())),
                 _ => assert_eq!(row["maximum"], high, "{name}"),
             }
+        }
+        // Companion `unit:contracts` issue hgl-ai#5714 adds `after_failure` and
+        // `after_failure_minutes` to `doc.rules.v2.schema.json`; validate both once present.
+        if let Some(prop) = rows.get("after_failure") {
+            let values: Vec<_> = prop["additionalProperties"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(values, AfterFailure::ALL);
+        }
+        if let Some(prop) = rows.get("after_failure_minutes") {
+            let entry = &prop["additionalProperties"];
+            assert_eq!(entry["minimum"], 0);
+            assert_eq!(entry["maximum"], MAX_AFTER_FAILURE_MINUTES);
         }
         for (name, low, high) in HOST_FIGURES {
             assert!(!rows.contains_key(name), "the document sets {name} now");
@@ -347,6 +458,53 @@ mod tests {
                 (&row["minimum"], &row["maximum"]),
                 (&json!(low), &json!(high))
             );
+        }
+    }
+
+    #[test]
+    fn after_failure_figures_are_set_per_host_and_validated() {
+        for mode in AfterFailure::ALL {
+            let section = json!({
+                "after_failure": {"host-a": mode, "host-b": "bad"},
+                "after_failure_minutes": {"host-a": 10, "host-b": "bad"},
+            });
+            let (set, unknown) = of_host(Some(&section), "host-a").unwrap();
+            assert!(unknown.is_empty());
+            assert_eq!(
+                set,
+                json!({"after_failure": mode, "after_failure_minutes": 10})
+            );
+            let merged = over_figures(&Figures::default(), &set).unwrap();
+            assert_eq!(merged.after_failure.as_str(), mode);
+            assert_eq!(merged.after_failure_minutes, 10);
+        }
+        for mins in [0u32, 1440] {
+            let section = json!({"after_failure_minutes": {"h": mins}});
+            let (set, _) = of_host(Some(&section), "h").unwrap();
+            let merged = over_figures(&Figures::default(), &set).unwrap();
+            assert_eq!(merged.after_failure_minutes, mins);
+        }
+        for bad in [json!("keep-going"), json!(1), json!(null), json!(true)] {
+            let section = json!({"after_failure": {"h": bad}});
+            let why = of_host(Some(&section), "h").unwrap_err();
+            assert!(
+                why.starts_with("after_failure must be finish-running, go-on or stop, not "),
+                "{why}"
+            );
+        }
+        for bad in [json!(1441), json!(-1), json!("5"), json!(null)] {
+            let section = json!({"after_failure_minutes": {"h": bad}});
+            let why = of_host(Some(&section), "h").unwrap_err();
+            assert!(
+                why.starts_with("after_failure_minutes must be from 0 to 1440, not "),
+                "{why}"
+            );
+        }
+        for bad in [
+            json!({"after_failure": "stop"}),
+            json!({"after_failure_minutes": 5}),
+        ] {
+            assert!(of_host(Some(&bad), "h").is_err(), "{bad}");
         }
     }
 
@@ -394,8 +552,8 @@ mod tests {
     #[test]
     fn a_bad_value_names_its_figure_and_an_unknown_one_is_told() {
         for bad in [json!(1025), json!(-1), json!("2"), json!(2.5), json!(null)] {
-            let why = of_host(Some(&json!({"step_min_jobs":{"h":bad}})), "h").unwrap_err();
-            assert!(why.starts_with("step_min_jobs must be from 0 to 1024, not "));
+            let why = of_host(Some(&json!({"step_jobs":{"h":bad}})), "h").unwrap_err();
+            assert!(why.starts_with("step_jobs must be from 1 to 1024, not "));
         }
         // Another shape is not the same as no value, which would bring the file's back.
         for bad in [
@@ -407,7 +565,7 @@ mod tests {
             assert!(of_host(Some(&bad), "h").is_err(), "{bad}");
         }
         let section = json!({"step_later":{"h":1},"step_small_mib":{"x":1},
-            "step_min_jobs":{"x":7}});
+            "step_jobs":{"x":7}});
         let (set, unknown) = of_host(Some(&section), "h").unwrap();
         assert_eq!((set, unknown), (json!({}), vec!["step_later".to_owned()]));
         assert_eq!(of_host(None, "h").unwrap().0, json!({}));

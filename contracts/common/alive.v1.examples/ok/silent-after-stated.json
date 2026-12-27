@@ -1,0 +1,10 @@
+{
+  "unit": "state",
+  "host": "host-c",
+  "version": "3.0.0",
+  "id": "state-9",
+  "started_at": "20261224T163350Z",
+  "at": "20261225T121500Z",
+  "every_s": 60,
+  "silent_after": 5
+}

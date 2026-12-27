@@ -9,20 +9,43 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
-/// How long to wait for a killed group to be gone.
-const GONE: Duration = Duration::from_secs(5);
-/// How long output may stay open after the exit, as in the kit's `proc::run`.
-/// Only a helper that left the group can still hold it.
-pub(super) const DRAIN: Duration = Duration::from_secs(2);
+/// How long the cleanup after a CLI's exit may take, by `[seat-codex]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cleanup {
+    /// `cleanup_timeout`: for a killed group to be gone.
+    pub gone: Duration,
+    /// `drain_timeout`: for output that stays open after the exit, as in the
+    /// kit's `proc::run`. Only a helper that left the group can still hold it.
+    pub drain: Duration,
+}
+
+impl Default for Cleanup {
+    fn default() -> Self {
+        Cleanup {
+            gone: Duration::from_secs(5),
+            drain: Duration::from_secs(2),
+        }
+    }
+}
 
 /// A CLI from `unattended::command`, which leads its own session and group.
 pub(super) struct Cli {
     pub child: tokio::process::Child,
     group: Option<i32>,
+    marker: Option<String>,
+    gone: Duration,
 }
 
 impl Cli {
-    pub fn spawn(cmd: Command) -> io::Result<Self> {
+    pub fn spawn(cmd: Command, cleanup: Cleanup) -> io::Result<Self> {
+        Self::spawn_inner(cmd, None, cleanup)
+    }
+
+    pub fn spawn_marked(cmd: Command, marker: String, cleanup: Cleanup) -> io::Result<Self> {
+        Self::spawn_inner(cmd, Some(marker), cleanup)
+    }
+
+    fn spawn_inner(cmd: Command, marker: Option<String>, cleanup: Cleanup) -> io::Result<Self> {
         let child = tokio::process::Command::from(cmd)
             .kill_on_drop(true)
             .spawn()?;
@@ -30,7 +53,12 @@ impl Cli {
             .id()
             .and_then(|p| i32::try_from(p).ok())
             .filter(|g| *g > 1);
-        Ok(Cli { child, group })
+        Ok(Cli {
+            child,
+            group,
+            marker,
+            gone: cleanup.gone,
+        })
     }
 
     /// Wait for the exit and leave the CLI to be waited for: until then its
@@ -65,6 +93,7 @@ impl Cli {
         self.signal();
         let _ = self.child.start_kill();
         if self.wait().await.is_err() {
+            self.reap().await;
             let _ = self.child.wait().await;
         }
     }
@@ -80,14 +109,33 @@ impl Cli {
     }
 
     async fn reap(&self) {
-        if self.group.is_some() {
-            let tree = TreeId {
-                marker: None,
-                pgid: self.group,
-            };
-            proc::reap(&tree, Duration::ZERO, GONE).await;
+        if let Some((tree, gone)) = reap_plan(
+            self.child.id().is_some(),
+            self.group,
+            self.marker.as_deref(),
+            self.gone,
+        ) {
+            proc::reap(&tree, Duration::ZERO, gone).await;
         }
     }
+}
+
+fn reap_plan(
+    alive: bool,
+    group: Option<i32>,
+    marker: Option<&str>,
+    gone: Duration,
+) -> Option<(TreeId, Duration)> {
+    let pgid = alive.then_some(group).flatten();
+    (pgid.is_some() || marker.is_some()).then(|| {
+        (
+            TreeId {
+                marker: marker.map(str::to_owned),
+                pgid,
+            },
+            gone,
+        )
+    })
 }
 
 /// A cancelled call leaves no helper either.
@@ -97,6 +145,7 @@ impl Drop for Cli {
     }
 }
 
+#[derive(Debug)]
 pub(super) enum Failure {
     Start(io::Error),
     Read(io::Error),
@@ -106,13 +155,14 @@ pub(super) enum Failure {
 }
 
 /// Run `cmd` to its exit within `timeout`: whether it succeeded, and at most
-/// `limit` bytes of stdout. The cleanup after the exit has its own bounds.
+/// `limit` bytes of stdout. The cleanup after the exit is bounded by `cleanup`.
 pub(super) async fn output(
     cmd: Command,
     limit: usize,
     timeout: Duration,
+    cleanup: Cleanup,
 ) -> Result<(bool, Vec<u8>), Failure> {
-    let mut cli = Cli::spawn(cmd).map_err(Failure::Start)?;
+    let mut cli = Cli::spawn(cmd, cleanup).map_err(Failure::Start)?;
     let mut stdout = cli.child.stdout.take().expect("piped");
     let mut bytes = Vec::new();
     let exited = tokio::time::timeout(timeout, async {
@@ -133,10 +183,20 @@ pub(super) async fn output(
     }
     let status = cli.wait().await.map_err(Failure::Wait)?;
     // What the CLI wrote before its exit is still in the pipe.
-    if let Ok(read) = tokio::time::timeout(DRAIN, read(&mut stdout, &mut bytes, limit)).await {
+    drain(&mut stdout, &mut bytes, limit, cleanup.drain).await?;
+    Ok((status.success(), bytes))
+}
+
+async fn drain(
+    stdout: &mut (impl AsyncRead + Unpin),
+    bytes: &mut Vec<u8>,
+    limit: usize,
+    wait: Duration,
+) -> Result<(), Failure> {
+    if let Ok(read) = tokio::time::timeout(wait, read(stdout, bytes, limit)).await {
         read?;
     }
-    Ok((status.success(), bytes))
+    Ok(())
 }
 
 // read_buf keeps what it read when the call is cancelled.
@@ -151,4 +211,67 @@ async fn read(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt as _;
+
+    #[test]
+    fn cleanup_defaults_and_reap_plan_propagate_gone_timeout() {
+        let default = Cleanup::default();
+        assert_eq!(default.gone, Duration::from_secs(5));
+        assert_eq!(default.drain, Duration::from_secs(2));
+
+        let gone = Duration::from_secs(9);
+        let (tree, wait) = reap_plan(true, Some(42), Some("m"), gone).unwrap();
+        assert_eq!(tree.pgid, Some(42));
+        assert_eq!(tree.marker.as_deref(), Some("m"));
+        assert_eq!(wait, gone);
+
+        // Once waited, pgid is no longer signalled while marker stays reapable.
+        let (tree, wait) = reap_plan(false, Some(42), Some("m"), gone).unwrap();
+        assert_eq!(tree.pgid, None);
+        assert_eq!(tree.marker.as_deref(), Some("m"));
+        assert_eq!(wait, gone);
+
+        assert!(reap_plan(false, Some(42), None, gone).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_honors_configured_timeout_and_keeps_read_bytes() {
+        for secs in [1u64, 7] {
+            let (mut writer, mut reader) = tokio::io::duplex(64);
+            writer.write_all(b"codex-cli 0.172.0\n").await.unwrap();
+            let mut bytes = Vec::new();
+            let before = tokio::time::Instant::now();
+            let got = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(secs)).await;
+            let after = tokio::time::Instant::now();
+            got.unwrap();
+            assert_eq!(bytes, b"codex-cli 0.172.0\n");
+            assert_eq!(after.duration_since(before), Duration::from_secs(secs));
+            drop(writer);
+        }
+
+        // EOF finishes immediately without waiting for drain_timeout.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(b"done\n").await.unwrap();
+        drop(writer);
+        let mut bytes = Vec::new();
+        let before = tokio::time::Instant::now();
+        let got = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(9)).await;
+        let after = tokio::time::Instant::now();
+        got.unwrap();
+        assert_eq!(bytes, b"done\n");
+        assert_eq!(after.duration_since(before), Duration::ZERO);
+
+        // Output exceeding the bound still fails during drain.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(b"12345").await.unwrap();
+        let mut bytes = Vec::new();
+        let err = drain(&mut reader, &mut bytes, 4, Duration::from_secs(9)).await;
+        assert!(matches!(err.unwrap_err(), Failure::TooLarge));
+        drop(writer);
+    }
 }

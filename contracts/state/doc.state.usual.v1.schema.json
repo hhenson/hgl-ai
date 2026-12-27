@@ -92,7 +92,7 @@
           },
           "recent_s": {
             "type": "array",
-            "description": "The last durations in seconds, oldest first: at most 50 (reader check).",
+            "description": "State publishes the most recent durations in seconds, oldest first, up to `usual_durations` (default 50). Require a nonempty list of exactly `count` entries (reader check). Skip a malformed row. Readers impose no sample limit.",
             "items": {
               "type": "integer",
               "minimum": 0

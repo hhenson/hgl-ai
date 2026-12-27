@@ -1,7 +1,7 @@
 //! Concise section views and redacted revision diffs for `hgl-ai rules`.
 use crate::{
     Seat,
-    dispatch_hold::Hold,
+    dispatch_hold::{Hold, MAX_BY},
     edit, redact,
     validate::{map, rows, text},
 };
@@ -12,6 +12,9 @@ use std::collections::BTreeSet;
 
 /// Longest compact JSON preview of one value in human-readable diff lines.
 const MAX_PREVIEW_BYTES: usize = 200;
+
+/// Most keys that one line of the log names. A revert can change every section.
+const MAX_LOG_KEYS: usize = 8;
 
 fn esc_text(v: &Value) -> String {
     redact::escape(text(v))
@@ -266,6 +269,37 @@ fn describe_hold(hold: &Hold) -> String {
         redact::escape(&hold.by),
         redact::escape(&hold.at)
     )
+}
+
+/// Format change events in the given order, one line per revision.
+pub fn log_lines(events: &[Value], filtered: bool) -> String {
+    if events.is_empty() {
+        return if filtered {
+            "no matching rules changes".into()
+        } else {
+            "no rules changes".into()
+        };
+    }
+    let lines: Vec<_> = events.iter().map(log_line).collect();
+    lines.join("\n")
+}
+
+fn log_line(event: &Value) -> String {
+    let revision = scalar_text(&event["revision"]);
+    let stamp = esc_text(&event["stamp"]);
+    // The contract permits older events without by.
+    let by = redact::single_line(event["by"].as_str().unwrap_or("-"), MAX_BY);
+    let count = rows(&event["keys"]).count();
+    let mut keys: Vec<_> = rows(&event["keys"])
+        .take(MAX_LOG_KEYS)
+        .map(|k| redact::single_line(text(k), MAX_PREVIEW_BYTES))
+        .collect();
+    if count > MAX_LOG_KEYS {
+        keys.push(format!("+{} more", count - MAX_LOG_KEYS));
+    }
+    let reason = redact::single_line(text(&event["reason"]), MAX_PREVIEW_BYTES);
+    let keys = keys.join(", ");
+    format!("r{revision} {stamp} by {by} [{keys}]: {reason}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

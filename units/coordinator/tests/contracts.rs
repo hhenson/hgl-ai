@@ -1,5 +1,5 @@
-//! Exercise the unit and each of its neighbours on the kit's hub in memory.
-use hgl_ai_coordinator::{Dispatch, Inbox, Live, Notes, Worker};
+// Exercise the unit and each of its neighbours on the kit's hub in memory.
+use hgl_ai_coordinator::{Dispatch, Inbox, Live, NotInMix, Notes, Worker};
 use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Message, Place, Reply, Service, Unit,
     testing::{
@@ -11,7 +11,7 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 // Cargo runs a test in its package's directory, and pack.sh keeps the same
@@ -46,14 +46,14 @@ fn example(path: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn labelled() -> Value {
-    example("forge/evt.forge.issue.v1.examples/ok/labelled.json")
-}
+static LABELLED: LazyLock<Value> =
+    LazyLock::new(|| example("forge/evt.forge.issue.v1.examples/ok/labelled.json"));
+static UNIT: LazyLock<UnitToml> = LazyLock::new(|| UnitToml::load(&manifest()).unwrap());
+static FIXTURES: LazyLock<Fixtures> = LazyLock::new(fixed_fixtures);
 
-fn fixtures(player: &mut Player) {
-    let event = labelled();
+fn fixed_fixtures() -> Fixtures {
     let mut ready = example("state/doc.state.task.v1.examples/ok/ready.json");
-    ready["issue"] = event["body"]["number"].clone();
+    ready["issue"] = LABELLED["body"]["number"].clone();
     let mut rules = example("rules/doc.rules.v2.examples/ok/v3-mix-with-model-families.json");
     rules["mix"][0]["class"] = json!("complex");
     let mut f = Fixtures::new()
@@ -77,9 +77,10 @@ fn fixtures(player: &mut Player) {
             "other-repo",
             example("lander/doc.lander.queue.v1.examples/ok/empty.json"),
         );
+    let usage_example =
+        example("usage/doc.usage.account.v1.examples/ok/v3-login-under-a-second-user.json");
     for (i, (name, a)) in rules["accounts"].as_object().unwrap().iter().enumerate() {
-        let mut usage =
-            example("usage/doc.usage.account.v1.examples/ok/v3-login-under-a-second-user.json");
+        let mut usage = usage_example.clone();
         usage["login"] = json!(name);
         usage["account"] = json!(format!("{i:012x}"));
         for field in ["host", "runtime", "user"] {
@@ -88,7 +89,11 @@ fn fixtures(player: &mut Player) {
         let key = format!("{}.{i:012x}", a["runtime"].as_str().unwrap());
         f = f.doc("doc.usage.account.v1", &key, usage);
     }
-    player.fixtures = f;
+    f
+}
+
+fn fixtures(player: &mut Player) {
+    player.fixtures = (*FIXTURES).clone();
 }
 
 const IMPL_INBOX: &str = "note.worker.impl.hgl-ai.2385";
@@ -205,7 +210,7 @@ const IMPL_DOC: &str = "doc.bridge.seat.worker.impl.hgl-ai.2385";
 
 async fn setup() -> (Player, UnitToml, Ctx, Message) {
     let mut p = Player::new(&contracts()).unwrap();
-    let unit = UnitToml::load(&manifest()).unwrap();
+    let unit = (*UNIT).clone();
     p.limit_reads(&unit);
     p.hub.reads("coordinator", &["note.>".into()]);
     fixtures(&mut p);
@@ -215,7 +220,7 @@ async fn setup() -> (Player, UnitToml, Ctx, Message) {
         unit: "coordinator".into(),
     };
     let message = Message::decode(
-        &serde_json::to_vec(&labelled()).unwrap(),
+        &serde_json::to_vec(&*LABELLED).unwrap(),
         Place::new("EVT", 1),
     )
     .unwrap();
@@ -1795,6 +1800,64 @@ async fn later_helper_ask_holds_one_slot_across_rereads_until_done_or_cancelled(
     }
 }
 
+/// A refusal for good differs from a wait for room, also while there is none
+/// (#4333). It changes nothing, and the same ask is taken once a row is there.
+#[tokio::test]
+async fn an_ask_for_a_role_that_the_mix_lacks_is_refused_and_does_not_wait() {
+    for role in ["debug", "test"] {
+        let (p, unit, ctx, m) = setup().await;
+        let hub = ctx.hub.as_ref();
+        let answering = p.answer_requests(&unit).await;
+        let (helper, _, _) = bound_helpers(&p, &ctx, &m, role).await;
+        let reserve = async || dispatch().reserve_ask(hub, &helper, "ask").await;
+        // The author has the one place on the account.
+        helper_limits(&p, 1, 1).await;
+        let full = reserve().await.unwrap_err();
+        assert!(full.downcast_ref::<NotInMix>().is_none(), "{full}");
+
+        let pool = async || hub.doc_get("doc.coordinator.pool").await.unwrap().unwrap();
+        let (before, stored) = (pool().await, p.hub.stored().len());
+        let text = format!("the mix has no row with an account for the role {role}");
+        let place = |r: &Value| {
+            let mut rows = r["mix"].as_array().unwrap().iter();
+            rows.position(|row| row["role"] == role).unwrap()
+        };
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let at = place(r);
+            r["mix"][at]["class"] = json!("simple");
+        })
+        .await;
+        let refused = reserve().await.unwrap_err();
+        assert!(refused.downcast_ref::<NotInMix>().is_some(), "{refused}");
+        assert_eq!(refused.to_string(), format!("{text} and the class Complex"));
+
+        let mut row = Value::Null;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let at = place(r);
+            row = r["mix"].as_array_mut().unwrap().remove(at);
+        })
+        .await;
+        let refused = reserve().await.unwrap_err();
+        let want = NotInMix {
+            role: role.into(),
+            class: None,
+        };
+        assert_eq!(refused.downcast_ref::<NotInMix>(), Some(&want));
+        assert_eq!(refused.to_string(), text);
+        assert_eq!(pool().await.revision, before.revision);
+        assert_eq!(p.hub.stored().len(), stored);
+
+        row["class"] = json!("complex");
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["mix"].as_array_mut().unwrap().push(row);
+        })
+        .await;
+        helper_limits(&p, 2, 2).await;
+        assert_eq!(reserve().await.unwrap().number, 1);
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn replay_after_a_task_switch_cannot_reserve_an_ended_ask() {
     for role in ["debug", "test"] {
@@ -1882,6 +1945,8 @@ mod accounts;
 mod allowance;
 #[path = "contracts/followed.rs"]
 mod followed;
+#[path = "contracts/helper.rs"]
+mod helper;
 #[path = "contracts/landing.rs"]
 mod landing;
 #[path = "contracts/late_state.rs"]
@@ -1961,3 +2026,5 @@ async fn retained_closed_and_landed_pulls_take_no_slot_and_an_open_pull_takes_on
     );
     assert!(answering.findings().is_empty());
 }
+
+include!("../../../ci/v3-unit.rs");

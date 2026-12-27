@@ -5,6 +5,7 @@ pub mod auth;
 mod jwt;
 pub mod keep;
 mod pages;
+pub mod sessions;
 pub mod settings;
 mod store;
 
@@ -20,7 +21,7 @@ pub use auth::{Auth, Session};
 pub use pages::{PAGE_KEY_HEADER, Refused, poster, session};
 pub(crate) use pages::{json_auth_error, only_own_cookies};
 pub use store::{Known, passkeys, remove_passkey};
-pub(crate) use store::{Unguarded, guarded};
+pub(crate) use store::{Unguarded, guarded, look};
 
 use crate::web::App;
 

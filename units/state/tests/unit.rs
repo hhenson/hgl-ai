@@ -1,4 +1,4 @@
-//! Scripted hub, no processes. Drive the same handler as the service.
+// Scripted hub, no processes. Drive the same handler as the service.
 use hgl_ai_kit::{Ctx, Handled, Message, Place, Unit, hub::memory::MemoryHub};
 use hgl_ai_state::{Projector, command, program::Program};
 use serde_json::{Value, json};
@@ -4514,6 +4514,118 @@ async fn taskless_end_uses_the_matching_seat_and_turn_after_restart() {
     }
 }
 
+fn architect_distil_start() -> Value {
+    let mut first = inbox_turn("started");
+    first["env"]["v"] = json!(3);
+    first["env"]["seat"] = json!("architect");
+    first["env"]["role"] = json!("architect");
+    first["body"]["role"] = json!("architect");
+    first["body"]["seat"] = json!({"kind":"control","name":"architect"});
+    first["body"]["note"]["kind"] = json!("distil");
+    for note in first["body"]["notes"].as_array_mut().unwrap() {
+        note["kind"] = json!("distil");
+    }
+    first
+}
+
+async fn fail_distil_turn(p: &Projector, c: &Ctx, start: &Value, mut place: u64) {
+    for note in start["body"]["notes"].as_array().unwrap() {
+        let mut notice = example("evt.bridge.note.v1", "ended-turn");
+        notice["env"].as_object_mut().unwrap().remove("about");
+        notice["body"] = json!({
+            "note":note["id"], "kind":"note.distil", "sender":"designer",
+            "seat":start["body"]["seat"], "state":"ended", "end":"turn", "turn":start["body"]["id"]
+        });
+        apply(p, c, notice, place).await;
+        place += 1;
+    }
+    apply(p, c, start.clone(), place).await;
+    let mut failed = start.clone();
+    failed["body"]["phase"] = json!("failed");
+    failed["body"]["outcome"] = json!("failed");
+    failed["body"]["ending"] = json!({"kind":"crashed","exit":1});
+    failed["body"]["ended_at"] = start["body"]["started_at"].clone();
+    apply(p, c, failed, place + 1).await;
+}
+
+#[tokio::test]
+async fn taskless_distil_retry_restores_the_seat_after_restart() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "seat.control.architect";
+    let first = architect_distil_start();
+    fail_distil_turn(&p, &c, &first, 1).await;
+    assert_eq!(get(&c, key).await["state"], "idle");
+    drop(p);
+
+    let restarted = Projector::default();
+    let mut retry = first;
+    retry["body"]["id"] = json!("20261219T083200Z-host-a-architect-2");
+    retry["body"]["started_at"] = json!("20261219T083200Z");
+    let mut clean = retry.clone();
+    clean["body"]["phase"] = json!("ended");
+    clean["body"]["outcome"] = json!("clean");
+    clean["body"]["ended_at"] = json!("20261219T083300Z");
+    clean["body"]["duration_ms"] = json!(60_000);
+
+    assert!(matches!(
+        restarted.handle(&c, &msg(clean.clone(), 5)).await,
+        Handled::Refused(_)
+    ));
+    apply(&restarted, &c, retry.clone(), 5).await;
+    let busy = get(&c, key).await;
+    assert_eq!(busy["state"], "busy");
+    assert_eq!(busy["turn"]["started_at"], retry["body"]["started_at"]);
+    apply(&restarted, &c, clean.clone(), 6).await;
+    assert_eq!(get(&c, key).await["state"], "idle");
+
+    let replay = Projector::default();
+    apply(&replay, &c, retry.clone(), 5).await;
+    assert_eq!(get(&c, key).await["state"], "idle");
+    apply(&replay, &c, clean, 6).await;
+    assert_eq!(get(&c, key).await["state"], "idle");
+    retry["body"]["id"] = json!("20261219T083400Z-host-a-architect-3");
+    retry["body"]["started_at"] = json!("20261219T083400Z");
+    assert!(matches!(
+        replay.handle(&c, &msg(retry, 7)).await,
+        Handled::Refused(_)
+    ));
+}
+
+#[tokio::test]
+async fn taskless_distil_retry_takes_a_subset_of_one_failed_turn() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let first = architect_distil_start();
+    fail_distil_turn(&p, &c, &first, 1).await;
+    let mut other = first.clone();
+    other["body"]["id"] = json!("20261219T083100Z-host-a-architect-2");
+    other["body"]["started_at"] = json!("20261219T083100Z");
+    other["body"]["note"]["seq"] = json!(115925);
+    other["body"]["notes"][0]["id"] = json!("other-first");
+    other["body"]["notes"][0]["seq"] = json!(115925);
+    other["body"]["notes"][1]["id"] = json!("other-second");
+    other["body"]["notes"][1]["seq"] = json!(115926);
+    fail_distil_turn(&p, &c, &other, 5).await;
+
+    let mut retry = first;
+    retry["body"]["id"] = json!("20261219T083200Z-host-a-architect-3");
+    retry["body"]["started_at"] = json!("20261219T083200Z");
+    let mut fresh = other["body"]["notes"][0].clone();
+    fresh["id"] = json!("fresh");
+    fresh["seq"] = json!(115927);
+    for companion in [other["body"]["notes"][0].clone(), fresh] {
+        let mut mixed = retry.clone();
+        mixed["body"]["notes"][1] = companion;
+        assert!(matches!(
+            p.handle(&c, &msg(mixed, 9)).await,
+            Handled::Refused(_)
+        ));
+    }
+    retry["body"]["notes"].as_array_mut().unwrap().truncate(1);
+    apply(&p, &c, retry, 9).await;
+}
+
 #[tokio::test]
 async fn restart_between_inbox_start_and_end_recovers_the_admissions() {
     let (bus, c) = context();
@@ -8374,7 +8486,6 @@ async fn a_start_with_no_note_that_repeats_no_close_is_refused() {
         apply(&p, &c, closure, 2).await;
         for (field, value) in [
             ("can_write", json!(true)),
-            ("override", json!("request")),
             ("from_turn", json!("owing")),
             (
                 "note",
@@ -8384,6 +8495,12 @@ async fn a_start_with_no_note_that_repeats_no_close_is_refused() {
             let mut other = again.clone();
             other["body"][field] = value;
             refuse(&p, &c, other, 3, field).await;
+        }
+        if topic {
+            // Only an implementor's turn has an override as its cause.
+            let mut other = again.clone();
+            other["body"]["override"] = json!("request");
+            refuse(&p, &c, other, 3, "override").await;
         }
         // Another seat of the task has no close of its own.
         let other = close_turn(!topic, "landed", "started", 2, true);
@@ -8397,10 +8514,301 @@ async fn a_start_with_no_note_that_repeats_no_close_is_refused() {
     }
 }
 
+// The turn of a `ready` override as the bridge states it: no note in either half.
+fn ready_override(phase: &str) -> Value {
+    let mut turn = example("evt.bridge.turn.v3", "ready-override-ended");
+    if phase == "started" {
+        let b = turn["body"].as_object_mut().unwrap();
+        b["phase"] = json!(phase);
+        for field in [
+            "ended_at",
+            "duration_ms",
+            "outcome",
+            "actions",
+            "files_changed",
+        ] {
+            b.remove(field);
+        }
+    }
+    turn
+}
+
+#[tokio::test]
+async fn a_ready_override_starts_and_ends_its_turn_with_no_note() {
+    for restart in [false, true] {
+        let (_, c) = context();
+        let mut p = Projector::default();
+        // The turn runs no model: the binding completes the worker's record.
+        let mut bound = example("evt.bridge.seat.v1", "bound");
+        bound["body"]["host"] = json!("host-a");
+        bound["body"]["seat"]["issue"] = json!(24);
+        bound["body"]["task"]["issue"] = json!(24);
+        bound["body"]["binding"]["host"] = json!("host-a");
+        bound["body"]["binding"]["number"] = json!(1);
+        apply(&p, &c, bound, 1).await;
+        apply(&p, &c, ready_override("started"), 2).await;
+        let seat = get(&c, "seat.worker.impl.demo.24").await;
+        assert_eq!(seat["state"], "busy");
+        assert_eq!(seat["turn"]["started_at"], "20261219T130000Z");
+        if restart {
+            p = Projector::default();
+        }
+        apply(&p, &c, ready_override("ended"), 3).await;
+        let seat = get(&c, "seat.worker.impl.demo.24").await;
+        assert_eq!(seat["state"], "idle");
+        assert!(seat.get("turn").is_none());
+        // Neither half admits anything.
+        assert!(get(&c, "task.demo.24").await.get("last").is_none());
+        let live = picture(&c).await;
+        // A cold projector folds the whole index again.
+        apply(&Projector::default(), &c, ready_override("ended"), 3).await;
+        assert_eq!(picture(&c).await, live);
+    }
+}
+
+#[tokio::test]
+async fn a_start_with_no_note_that_no_ready_override_explains_is_refused() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let start = ready_override("started");
+    let mut bare = start.clone();
+    bare["body"].as_object_mut().unwrap().remove("override");
+    refuse(&p, &c, bare, 1, "no override").await;
+    for (field, value) in [
+        ("can_write", json!(true)),
+        ("family", json!("claude")),
+        ("from_turn", json!("owing")),
+        ("role", json!("reviewer")),
+        (
+            "note",
+            json!({"seq":115931,"kind":"assign","from":"coordinator"}),
+        ),
+        (
+            "notes",
+            json!([{"id":"note-a","seq":115931,"kind":"assign","from":"coordinator"}]),
+        ),
+    ] {
+        let mut other = start.clone();
+        other["body"][field] = value;
+        refuse(&p, &c, other, 1, field).await;
+    }
+    let mut reviewer = start.clone();
+    reviewer["body"]["seat"]["role"] = json!("review");
+    refuse(&p, &c, reviewer, 1, "another worker").await;
+    apply(&p, &c, start, 1).await;
+}
+
 fn park_for(cause: &str) -> Value {
     let mut v = park();
     v["body"]["for"] = json!(cause);
     v
+}
+
+fn admission(cause: &str) -> Value {
+    let mut v = example("evt.coordinator.decision.v2", "paused");
+    v["env"]["about"]["issue"] = json!(12);
+    if cause != "paused" {
+        v["body"].as_object_mut().unwrap().remove("paused");
+        v["body"]["for"] = json!(cause);
+        v["body"]["reason"] = json!("dispatch refused");
+    }
+    v
+}
+
+fn refused_at(cause: &str, trigger: u64) -> Value {
+    let mut event = admission(cause);
+    event["body"]["trigger"] = json!(trigger);
+    event
+}
+
+fn bind_refused(trigger: u64) -> Value {
+    let mut event = refused_at("room", trigger);
+    let body = &mut event["body"];
+    body.as_object_mut().unwrap().remove("for");
+    body["state"] = json!("not-acted");
+    body["rule"] = json!("queue-bind-refused");
+    body["reason"] = json!("bind refused: tree in use");
+    event
+}
+
+async fn assert_status_word(c: &Ctx, word: &str) {
+    for opts in [&[][..], &["demo#12"]] {
+        let shown = status(c, opts).await.unwrap();
+        let line = shown
+            .text
+            .lines()
+            .find(|l| l.starts_with("demo#12 "))
+            .unwrap();
+        assert!(line.split_whitespace().any(|s| s == word), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_bind_ends_admission_before_the_next_pause() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, refused_at("paused", 1), 2).await;
+    assert_status_word(&c, "paused").await;
+    for seq in [3, 4] {
+        apply(&p, &c, bind_refused(seq - 1), seq).await;
+        assert_status_word(&c, "QUEUED").await;
+        let task = get(&c, "task.demo.12").await;
+        assert!(task.get("waits").is_none());
+        assert_eq!(task["state"]["place"], 3);
+    }
+    let restarted = Projector::saving_every(1);
+    // A late copy of the original pause cannot restore it.
+    apply(&restarted, &c, refused_at("paused", 1), 5).await;
+    assert_status_word(&c, "QUEUED").await;
+    let since = "20261226T070000Z";
+    let pause = taken_at(refused_at("paused", 5), 6, since);
+    assert_eq!(restarted.handle(&c, &pause).await, Handled::Done);
+    let timeline = get(&c, "timeline.demo.12").await;
+    let row = timeline["rows"].as_array().unwrap().last().unwrap();
+    assert_eq!(row["place"], 6);
+    assert_eq!(
+        row["change"],
+        json!({"from":"QUEUED","to":"WAITING","for":"hold"})
+    );
+    assert_eq!(row["paused"], true);
+    apply(&Projector::default(), &c, bind_refused(3), 7).await;
+    assert_status_word(&c, "paused").await;
+    let task = get(&c, "task.demo.12").await;
+    assert_eq!(task["state"]["place"], 6);
+    assert_eq!(task["state"]["since"], since);
+}
+
+#[tokio::test]
+async fn only_an_automatic_offer_can_retire_an_admission_wait() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, refused_at("room", 1), 2).await;
+    // An operator's step or a repeated request can fail beside this wait.
+    let mut other = bind_refused(2);
+    other["body"]["rule"] = json!("queue-assign");
+    apply(&p, &c, other, 3).await;
+    assert_status_word(&c, "room").await;
+    let mut question = park_for("owner");
+    question["env"]["about"]["ask"] = json!("q-1234abcd");
+    apply(&p, &c, question, 4).await;
+    apply(&Projector::default(), &c, bind_refused(3), 5).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_waits(&task, "owner", "dependency");
+    assert_eq!(task["state"]["place"], 4);
+}
+
+#[tokio::test]
+async fn admission_requires_a_trigger_from_this_time_in_the_queue() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, labelled(&[]), 2).await;
+    apply(&p, &c, labelled(&["ready"]), 3).await;
+    let restarted = Projector::default();
+    apply(&restarted, &c, refused_at("paused", 1), 4).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_eq!(task["state"]["name"], "QUEUED");
+    assert!(task["queue"].is_object());
+    apply(&restarted, &c, labelled(&["ready", "priority"]), 5).await;
+    apply(&restarted, &c, refused_at("room", 3), 6).await;
+    assert_waits(&get(&c, "task.demo.12").await, "room", "");
+}
+
+#[tokio::test]
+async fn admission_preserves_the_coordinators_owner_question_until_a_new_offer() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, refused_at("paused", 1), 2).await;
+    let mut question = refused_at("owner", 2);
+    question["body"]["rule"] = json!("owner-question");
+    question["body"]["reason"] = json!("waiting for q-0123abcd: no worker starts until then");
+    apply(&p, &c, question, 3).await;
+    let restarted = Projector::default();
+    apply(&restarted, &c, refused_at("room", 1), 4).await;
+    apply(&restarted, &c, labelled(&["needs-owner"]), 5).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_waits(&task, "owner", "q-0123abcd");
+    assert_eq!(task["state"]["place"], 3);
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    answer["body"]["id"] = json!("q-0123abcd");
+    apply(&restarted, &c, answer, 6).await;
+    apply(&restarted, &c, labelled(&["ready"]), 7).await;
+    apply(&restarted, &c, refused_at("room", 7), 8).await;
+    assert_waits(&get(&c, "task.demo.12").await, "room", "");
+}
+
+#[tokio::test]
+async fn status_and_timeline_distinguish_pause_hold_room_and_owner() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    for (seq, cause) in [
+        (2, "hold"),
+        (3, "paused"),
+        (4, "hold"),
+        (5, "room"),
+        (6, "owner"),
+    ] {
+        let event = if cause == "owner" {
+            park_for(cause)
+        } else {
+            admission(cause)
+        };
+        apply(&p, &c, event, seq).await;
+        let task = get(&c, "task.demo.12").await;
+        let timeline = get(&c, "timeline.demo.12").await;
+        let row = timeline["rows"].as_array().unwrap().last().unwrap();
+        let paused = cause == "paused";
+        let on = if paused { "hold" } else { cause };
+        assert_waits(&task, on, "");
+        assert_eq!(task["state"]["place"], seq);
+        assert_eq!(
+            task["state"].get("paused"),
+            paused.then_some(&Value::Bool(true))
+        );
+        assert_eq!(row.get("paused"), task["state"].get("paused"));
+        assert_eq!(row["change"]["for"], on);
+        assert_status_word(&c, cause).await;
+    }
+}
+
+#[tokio::test]
+async fn losing_ready_retires_only_admission_waits_even_after_restart() {
+    for cause in ["room", "paused", "owner", "allowance"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, labelled(&["ready"]), 1).await;
+        apply(&p, &c, admission(cause), 2).await;
+        let restarted = Projector::default();
+        apply(&restarted, &c, labelled(&["blocked"]), 3).await;
+        for seq in 3..=5 {
+            if seq == 4 {
+                apply(&restarted, &c, admission(cause), seq).await;
+            } else if seq == 5 {
+                apply(&restarted, &c, labelled(&["ready"]), seq).await;
+            }
+            let t = get(&c, "task.demo.12").await;
+            assert_eq!(t["state"]["name"], "QUEUED", "{t}");
+            assert!(t.get("waits").is_none());
+            assert_eq!(t.get("queue").is_some(), seq == 5);
+        }
+    }
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    let mut question = park_for("owner");
+    question["env"]["about"]["ask"] = json!("q-1234abcd");
+    apply(&p, &c, question, 2).await;
+    apply(&p, &c, admission("paused"), 3).await;
+    apply(&Projector::default(), &c, labelled(&["needs-owner"]), 4).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_waits(&task, "owner", "dependency");
+    assert_eq!(task["state"]["place"], 2);
+    assert!(task.get("queue").is_none());
 }
 
 // hgl-ai#3880: a task that waits for a free place asks the owner nothing.
@@ -8436,18 +8844,29 @@ async fn a_park_waits_for_the_cause_that_it_states() {
 
 #[tokio::test]
 async fn a_park_for_a_review_outlives_a_change_of_the_pull_request() {
-    let (_, c) = context();
-    let p = Projector::default();
-    let mut opened = forge_pr_at("opened", &"a".repeat(40));
-    opened["env"]["about"]["issue"] = json!(12);
-    apply(&p, &c, opened, 1).await;
-    apply(&p, &c, park_for("review"), 2).await;
-    let push = forge_pr_at("synchronized", &"b".repeat(40));
-    apply(&p, &c, push, 3).await;
-    let task = get(&c, "task.demo.12").await;
-    assert_eq!(task["pr"]["head"], "b".repeat(40));
-    assert_eq!(task["state"]["for"], "review");
-    assert_eq!(task["state"]["place"], 2);
+    for (cause, queued) in [("review", false), ("review", true), ("signoff", true)] {
+        let (_, c) = context();
+        let p = Projector::saving_every(1);
+        let (opened_at, park) = if queued {
+            let trigger = 1;
+            apply(&p, &c, labelled(&["ready"]), trigger).await;
+            (trigger + 1, refused_at(cause, trigger))
+        } else {
+            (1, park_for(cause))
+        };
+        let mut opened = forge_pr_at("opened", &"a".repeat(40));
+        opened["env"]["about"]["issue"] = json!(12);
+        apply(&p, &c, opened, opened_at).await;
+        let parked_at = opened_at + 1;
+        apply(&p, &c, park, parked_at).await;
+        let after = if queued { Projector::default() } else { p };
+        let push = forge_pr_at("synchronized", &"b".repeat(40));
+        apply(&after, &c, push, parked_at + 1).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["pr"]["head"], "b".repeat(40));
+        assert_waits(&task, cause, "");
+        assert_eq!(task["state"]["place"], parked_at);
+    }
 }
 
 #[tokio::test]
@@ -8650,90 +9069,8 @@ async fn a_backlog_keeps_the_times_at_which_the_hub_took_its_events() {
     assert_eq!(room["recent_s"], json!([3600]));
 }
 
-/// The program as a caller with this environment runs it: exit code, output and error. Its
-/// host file does not exist, so a run that reads it fails.
-async fn program(env: &BTreeMap<OsString, OsString>, line: &[&str]) -> (i32, String, String) {
-    use hgl_ai_kit::command::{parse, run_parsed};
-    let mut line = args(line);
-    line.extend(args(&["--host-file", "no-such-host-file.toml"]));
-    let env = env.clone();
-    // It has a runtime of its own, and the played relay answers on this one.
-    let run = move || {
-        let mut ctx = parse(&line, &mut std::io::empty()).unwrap();
-        ctx.env = env;
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let stdin = &mut std::io::empty();
-        let code = run_parsed(&Program, &line, Ok(ctx), stdin, &mut out, &mut err);
-        let text = |bytes| String::from_utf8(bytes).unwrap();
-        (code, text(out), text(err))
-    };
-    tokio::task::spawn_blocking(run).await.unwrap()
-}
-
 // hgl-ai#3672: a control seat's turn has its bridge's relay and no host file.
-#[tokio::test]
-async fn a_command_in_a_turn_reads_by_its_relay_and_sends_no_override() {
-    use hgl_ai_kit::{Hub, command::EXIT_FAIL, testing::relay::PlayedRelay};
-    let (bus, c) = context();
-    bus.connect("rules")
-        .doc_create("doc.rules.rules", json!({"queue_priority":["hgl-ai"]}))
-        .await
-        .unwrap();
-    let p = Projector::default();
-    for (seq, (id, name)) in (1..).zip([
-        ("evt.forge.issue.v1", "labelled"),
-        ("evt.bridge.host.v1", "host"),
-        ("evt.bridge.seat.v1", "idle"),
-        ("override-record.v1", "merge-done"),
-    ]) {
-        apply(&p, &c, example(id, name), seq).await;
-    }
-    let bridge = Arc::new(bus.connect("bridge.host-a"));
-    let relay = PlayedRelay::serve(bridge, "seat-ctl", "controller", &[])
-        .await
-        .unwrap();
-    let turn = relay.env();
-
-    let lines: [&[&str]; 3] = [
-        &["status"],
-        &["status", "hgl-ai#2385"],
-        &["state", "get", "task.hgl-ai.2385"],
-    ];
-    for line in lines {
-        let hub = command::run(c.hub.as_ref(), &args(line)).await.unwrap();
-        let asked = relay.exchanges().len();
-        let (code, out, err) = program(&turn, line).await;
-        assert_eq!((code, &*err), (0, ""), "{line:?}");
-        assert_eq!(out, format!("{}\n", hub.text.trim_end()), "{line:?}");
-        assert!(relay.exchanges().len() > asked, "{line:?}");
-        let (code, out, err) = program(&turn, &[line, &["--json"]].concat()).await;
-        assert_eq!((code, &*err), (0, ""), "{line:?}");
-        let out: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(out, hub.value, "{line:?}");
-    }
-
-    let rebuild = [
-        "state",
-        "override",
-        "rebuild",
-        "task.hgl-ai.2385",
-        "--reason",
-        "a bad row",
-    ];
-    let (code, out, err) = program(&turn, &rebuild).await;
-    assert_eq!((code, &*out), (EXIT_FAIL, ""));
-    assert!(err.contains("may not send req.state.override"), "{err}");
-    assert!(bus.stored().is_empty());
-
-    // Without a relay the host file names the hub, and for the service always.
-    let asked = relay.exchanges().len();
-    for (env, line) in [(&BTreeMap::new(), "status"), (&turn, "serve")] {
-        let (code, _, err) = program(env, &[line]).await;
-        assert_eq!(code, EXIT_FAIL, "{line}");
-        assert!(err.contains("no-such-host-file.toml"), "{line}: {err}");
-    }
-    assert_eq!(relay.exchanges().len(), asked);
-}
+crate::integration_items!("tests_unit.rs");
 
 /// An event as the hub took it at `at`, a compact stamp.
 fn taken_at(v: Value, seq: u64, at: &str) -> Message {
@@ -9260,10 +9597,56 @@ async fn state_list_leaves_out_a_timeline_that_state_get_refuses() {
     assert_eq!(listed(&c, &["timeline"]).await.unwrap().text, key);
     clock.advance(chrono::Duration::minutes(5));
     assert_eq!(listed(&c, &["timeline"]).await.unwrap().text, "");
+    let count = listed(&c, &["timeline", "--count"]).await.unwrap();
+    assert_eq!(count.text, "0\n");
     assert_eq!(
         listed(&c, &["task"]).await.unwrap().text,
         "task.hgl-ai.2385\n"
     );
+}
+
+#[tokio::test]
+async fn state_list_limits_and_counts_what_it_lists() {
+    let (_, c) = context();
+    for (key, value) in [
+        ("thread.demo.1", json!({"withdrawn":true})),
+        ("thread.demo.2", json!({"parts":2})),
+        ("thread.demo.2.2", json!({"part":2})),
+        ("thread.demo.3", json!({})),
+        ("thread.other.4", json!({})),
+    ] {
+        store(&c, key, value).await;
+    }
+    let all = ["thread.demo.2", "thread.demo.3", "thread.other.4"];
+    let cases: [(&[&str], &[&str]); 6] = [
+        (&["--limit", "1"], &all[..1]),
+        (&["--limit", "2"], &all[..2]),
+        (&["--limit", "9"], &all),
+        (&["--prefix", "demo.", "--limit", "1"], &all[..1]),
+        (&["--limit", "9", "--prefix", "demo."], &all[..2]),
+        (&["--prefix", "other.", "--limit", "1"], &all[2..]),
+    ];
+    for (options, wanted) in cases {
+        let args = [&["thread"][..], options].concat();
+        let shown = listed(&c, &args).await.unwrap();
+        assert_eq!(shown.text.lines().collect::<Vec<_>>(), wanted, "{args:?}");
+        let rows = shown.value.as_array().unwrap();
+        let keys: Vec<_> = rows.iter().map(|r| r["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, wanted, "{args:?}");
+    }
+    let cases: [(&[&str], &str, u64); 4] = [
+        (&["--count"], "", 3),
+        (&["--prefix", "demo.", "--count"], "demo.", 2),
+        (&["--count", "--prefix", "other."], "other.", 1),
+        (&["--count", "--prefix", "none"], "none", 0),
+    ];
+    for (options, prefix, count) in cases {
+        let args = [&["thread"][..], options].concat();
+        let shown = listed(&c, &args).await.unwrap();
+        assert_eq!(shown.text, format!("{count}\n"), "{args:?}");
+        let wanted = json!({"kind":"thread","prefix":prefix,"count":count});
+        assert_eq!(shown.value, wanted, "{args:?}");
+    }
 }
 
 #[tokio::test]
@@ -9283,7 +9666,7 @@ async fn state_list_masks_secrets() {
 #[tokio::test]
 async fn state_list_refuses_unknown_kinds_and_malformed_flags_as_usage() {
     let (_, c) = context();
-    let malformed: [&[&str]; 9] = [
+    let malformed: [&[&str]; 19] = [
         &[],
         &["event"],
         &["tasks"],
@@ -9293,6 +9676,16 @@ async fn state_list_refuses_unknown_kinds_and_malformed_flags_as_usage() {
         &["task", "--prefix", "a", "--prefix", "b"],
         &["task", "--other", "a"],
         &["task", "demo"],
+        &["task", "--limit"],
+        &["task", "--limit", "0"],
+        &["task", "--limit", "-1"],
+        &["task", "--limit", "+1"],
+        &["task", "--limit", "abc"],
+        &["task", "--limit", "1", "--limit", "2"],
+        &["task", "--count", "--count"],
+        &["task", "--count", "1"],
+        &["task", "--count", "--limit", "1"],
+        &["task", "--limit", "1", "--count"],
     ];
     for args in malformed {
         let e = listed(&c, args).await.unwrap_err();
@@ -9301,3 +9694,827 @@ async fn state_list_refuses_unknown_kinds_and_malformed_flags_as_usage() {
         assert!(e.to_string().contains(kinds), "{args:?}: {e}");
     }
 }
+
+async fn status(c: &Ctx, opts: &[&str]) -> anyhow::Result<hgl_ai_kit::command::Done> {
+    let args: Vec<_> = ["status"].iter().chain(opts).copied().collect();
+    let args: Vec<_> = args.into_iter().map(String::from).collect();
+    command::run(c.hub.as_ref(), &args).await
+}
+
+#[tokio::test]
+async fn status_filters_by_wait_cause_and_caps_rows_after_priority_order() {
+    use hgl_ai_kit::Hub;
+    use hgl_ai_kit::command::{EXIT_USAGE, exit_code_for};
+    let (bus, _) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({"queue_priority":["beta"]}))
+        .await
+        .unwrap();
+    let at = "20261218T000000Z";
+    let task = |repo: &str, issue: u64, prio: bool, queued: Option<&str>, state: Value| {
+        let mut doc = json!({"repo":repo,"issue":issue,"priority":prio,"state":state});
+        if let Some(q) = queued {
+            doc["queue"] = json!({"priority":prio,"created_at":q});
+        }
+        doc
+    };
+    let wait = |on: &str| json!({"name":"WAITING","since":at,"place":1,"for":on});
+    let coding = json!({"name":"CODING","since":at,"place":1});
+    let q1 = Some("2026-12-18T00:00:01Z");
+    let q2 = Some("2026-12-18T00:00:02Z");
+    let rows = [
+        ("task.alpha.1", task("alpha", 1, true, q1, wait("owner"))),
+        ("task.beta.2", task("beta", 2, false, q2, wait("owner"))),
+        ("task.alpha.3", task("alpha", 3, false, q1, wait("room"))),
+        ("task.beta.4", task("beta", 4, false, None, coding)),
+    ];
+    for (key, doc) in rows {
+        store(&c, key, doc).await;
+    }
+    let host = json!({"host":"host-a","updated_at":at,"memcap_gb":32,"work_root_free_gb":100});
+    store(&c, "host.host-a", host).await;
+
+    let all = status(&c, &[]).await.unwrap().value;
+    assert_eq!(all["hosts"].as_array().unwrap().len(), 1);
+    let cases: [(&[&str], &[&str]); 10] = [
+        (&["--for", "owner"], &["alpha#1", "beta#2"]),
+        (&["--for", "OWNER"], &["alpha#1", "beta#2"]),
+        (&["--for", "room"], &["alpha#3"]),
+        (&["--for", "review"], &[]),
+        (&["--state", "CODING", "--for", "owner"], &[]),
+        (&["--limit", "2"], &["alpha#1", "beta#2"]),
+        (&["--limit", "1"], &["alpha#1"]),
+        (
+            &["--limit", "10"],
+            &["alpha#1", "beta#2", "alpha#3", "beta#4"],
+        ),
+        (&["--for", "owner", "--limit", "1"], &["alpha#1"]),
+        (
+            &["--repo", "beta", "--for", "owner", "--limit", "5"],
+            &["beta#2"],
+        ),
+    ];
+    for (options, wanted) in cases {
+        let shown = status(&c, options).await.unwrap();
+        let names: Vec<_> = shown.value["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| format!("{}#{}", t["repo"].as_str().unwrap(), t["issue"]))
+            .collect();
+        assert_eq!(names, wanted, "{options:?}");
+        for name in ["alpha#1", "beta#2", "alpha#3", "beta#4"] {
+            let listed = shown.text.lines().any(|l| l.starts_with(name));
+            assert_eq!(listed, wanted.contains(&name), "{options:?}: {name}");
+        }
+        for rest in ["hosts", "seats", "aside", "overrides"] {
+            assert_eq!(shown.value[rest], all[rest], "{options:?}");
+        }
+    }
+    let refused: [&[&str]; 11] = [
+        &["--for"],
+        &["--for", "bogus"],
+        &["--for", "--limit"],
+        &["--for", "owner", "--for", "room"],
+        &["--limit"],
+        &["--limit", "0"],
+        &["--limit", "-1"],
+        &["--limit", "+1"],
+        &["--limit", "abc"],
+        &["--limit", "--for"],
+        &["--limit", "1", "--limit", "2"],
+    ];
+    for options in refused {
+        let why = status(&c, options).await.unwrap_err();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{options:?}: {why}");
+    }
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let home = ["/", "home", "/alice/creds"].concat();
+    for flag in ["--for", "--limit"] {
+        for sensitive in [secret.as_str(), home.as_str()] {
+            let why = status(&c, &[flag, sensitive]).await.unwrap_err();
+            let msg = why.to_string();
+            assert_eq!(exit_code_for(&why), EXIT_USAGE, "{flag}: {msg}");
+            assert!(!msg.contains(sensitive), "{flag}: {msg}");
+            assert!(msg.contains("[redacted]"), "{flag}: {msg}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_day_reads_today_and_named_dates_masks_secrets_and_rejects_bad_input() {
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_USAGE, exit_code_for};
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let missing = status(&c, &["day"]).await.unwrap_err();
+    assert_eq!(exit_code_for(&missing), EXIT_FAIL);
+
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let home = ["/", "home", "/alice/creds"].concat();
+    let rule_text = format!("cap: uses {secret} at {home}");
+    let day_18 = json!({
+        "day": "2026-12-18",
+        "folded": {"id": "e1", "place": 1},
+        "lines": [
+            {"at": "20261218T090000Z", "kind": "release", "text": "demo v1.4.0",
+             "repo": "demo", "version": "v1.4.0"},
+            {"at": "20261218T100000Z", "kind": "landing", "text": "Fix build",
+             "repo": "demo", "issue": 12, "pr": 40},
+            {"at": "20261218T103000Z", "kind": "landing", "text": "hgl-ai PR #365",
+             "repo": "hgl-ai", "pr": 365},
+            {"at": "20261218T110000Z", "kind": "deploy", "text": "state a1b2c3d rolled",
+             "unit": "state", "version": "a1b2c3d", "hosts": ["host-a"]},
+            {"at": "20261218T120000Z", "kind": "rule", "text": rule_text,
+             "key": "cap", "revision": 2}
+        ]
+    });
+    store(&c, "day.2026-12-18", day_18).await;
+    let day_19 = json!({
+        "day": "2026-12-19",
+        "folded": {"id": "e2", "place": 2},
+        "lines": [{"at": "20261219T080000Z", "kind": "rule", "text": "cap: 4"}],
+        "cut": 3
+    });
+    store(&c, "day.2026-12-19", day_19).await;
+    store(&c, "day.2026-12-20", json!({"withdrawn": true})).await;
+
+    let today = status(&c, &["day"]).await.unwrap();
+    assert_eq!(today.value["day"], "2026-12-18");
+    let lines: Vec<_> = today.text.lines().collect();
+    assert_eq!(lines[0], "2026-12-18 (5 lines)");
+    assert_eq!(lines[1], "20261218T090000Z release demo v1.4.0");
+    assert_eq!(lines[2], "20261218T100000Z landing demo#12: Fix build");
+    assert_eq!(lines[3], "20261218T103000Z landing hgl-ai PR #365");
+    assert_eq!(lines[4], "20261218T110000Z deploy state a1b2c3d rolled");
+    assert!(lines[5].contains("[redacted]"), "{}", lines[5]);
+    assert!(!today.text.contains(&secret) && !today.text.contains(&home));
+    let json_text = today.value.to_string();
+    assert!(!json_text.contains(&secret) && !json_text.contains(&home));
+
+    clock.advance(chrono::Duration::days(1));
+    let next = status(&c, &["day"]).await.unwrap();
+    assert_eq!(next.value["day"], "2026-12-19");
+    assert_eq!(next.value["cut"], 3);
+    assert!(next.text.starts_with("2026-12-19 (1 line, 3 cut)\n"));
+
+    let named = status(&c, &["day", "2026-12-18"]).await.unwrap();
+    assert_eq!(named.value, today.value);
+    assert_eq!(named.text, today.text);
+
+    for absent in ["2026-12-20", "2026-12-21"] {
+        let err = status(&c, &["day", absent]).await.unwrap_err();
+        assert_eq!(exit_code_for(&err), EXIT_FAIL, "{absent}: {err}");
+    }
+    let bad: [&[&str]; 6] = [
+        &["day", "2026-2-5"],
+        &["day", "2026-13-01"],
+        &["day", "2026-02-30"],
+        &["day", "not-a-date"],
+        &["day", "--json"],
+        &["day", "2026-12-18", "extra"],
+    ];
+    for opts in bad {
+        let why = status(&c, opts).await.unwrap_err();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{opts:?}: {why}");
+    }
+    for sensitive in [secret.as_str(), home.as_str()] {
+        let why = status(&c, &["day", sensitive]).await.unwrap_err();
+        let msg = why.to_string();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{msg}");
+        assert!(!msg.contains(sensitive), "{msg}");
+        assert!(msg.contains("[redacted]"), "{msg}");
+    }
+}
+
+#[tokio::test]
+async fn status_usual_reads_one_or_all_repos_masks_secrets_and_rejects_bad_input() {
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_USAGE, exit_code_for};
+    let (_, c) = context();
+
+    let empty = status(&c, &["usual"]).await.unwrap();
+    assert_eq!(empty.value, json!([]));
+    assert_eq!(empty.text, "REPO STEP UNIT USUAL COUNT\n");
+    let missing = status(&c, &["usual", "demo"]).await.unwrap_err();
+    assert_eq!(exit_code_for(&missing), EXIT_FAIL);
+
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let home = ["/", "home", "/alice/creds"].concat();
+    let demo = json!({
+        "repo": "demo",
+        "folded": {"id": "e1", "place": 1},
+        "rows": [
+            {"state": "CODING", "usual_s": 2400, "count": 5, "recent_s": [2400]},
+            {"state": "CODING", "unit": "console", "usual_s": 2100, "count": 3,
+             "recent_s": [2100]},
+            {"state": "WAITING", "for": "room", "usual_s": 600, "count": 1, "recent_s": [600]}
+        ]
+    });
+    let alpha = json!({
+        "repo": "alpha",
+        "folded": {"id": format!("id {secret}"), "place": 2},
+        "rows": [
+            {"state": "BUILDING", "unit": home, "usual_s": 3665, "count": 2, "recent_s": [3665]}
+        ]
+    });
+    let dotted = json!({
+        "repo": "my.repo",
+        "folded": {"id": "e3", "place": 3},
+        "rows": []
+    });
+    store(&c, "usual.demo", demo).await;
+    store(&c, "usual.alpha", alpha).await;
+    let key = format!("usual.{}", hgl_ai_state::token("my.repo"));
+    store(&c, &key, dotted).await;
+    store(&c, "usual.gone", json!({"withdrawn": true})).await;
+
+    let one = status(&c, &["usual", "demo"]).await.unwrap();
+    assert_eq!(one.value["repo"], "demo");
+    assert_eq!(
+        one.text,
+        "REPO STEP UNIT USUAL COUNT\n\
+         demo CODING (all) 40m 5\n\
+         demo CODING console 35m 3\n\
+         demo WAITING:room (all) 10m 1\n"
+    );
+
+    let dot = status(&c, &["usual", "my.repo"]).await.unwrap();
+    assert_eq!(dot.value["repo"], "my.repo");
+    assert_eq!(dot.text, "REPO STEP UNIT USUAL COUNT\n");
+
+    let all = status(&c, &["usual"]).await.unwrap();
+    let list = all.value.as_array().unwrap();
+    let repos: Vec<_> = list.iter().map(|d| d["repo"].as_str().unwrap()).collect();
+    assert_eq!(repos, ["alpha", "demo", "my.repo"]);
+    assert!(all.text.contains("alpha BUILDING [redacted] 1h1m5s 2\n"));
+    assert!(all.text.contains("demo CODING console 35m 3\n"));
+    assert!(!all.text.contains(&secret) && !all.text.contains(&home));
+    let json_text = all.value.to_string();
+    assert!(!json_text.contains(&secret) && !json_text.contains(&home));
+
+    let gone = status(&c, &["usual", "gone"]).await.unwrap_err();
+    assert_eq!(exit_code_for(&gone), EXIT_FAIL);
+
+    let bad: [&[&str]; 4] = [
+        &["usual", ""],
+        &["usual", "--json"],
+        &["usual", "demo#1"],
+        &["usual", "demo", "extra"],
+    ];
+    for opts in bad {
+        let why = status(&c, opts).await.unwrap_err();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{opts:?}: {why}");
+    }
+    let bad_secret = format!("bad#{secret}");
+    for sensitive in [bad_secret.as_str(), home.as_str()] {
+        let why = status(&c, &["usual", sensitive]).await.unwrap_err();
+        let msg = why.to_string();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{msg}");
+        assert!(!msg.contains(&secret) && !msg.contains(&home), "{msg}");
+        assert!(msg.contains("[redacted]"), "{msg}");
+    }
+}
+
+fn run_program_with(
+    line: &[&str],
+    stdin_text: &str,
+    env: BTreeMap<OsString, OsString>,
+) -> (i32, String, String) {
+    use hgl_ai_kit::command::{parse, run_parsed};
+    let line = args(line);
+    let mut input = stdin_text.as_bytes();
+    let parsed = parse(&line, &mut input).map(|mut ctx| {
+        ctx.env = env;
+        ctx
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_parsed(&Program, &line, parsed, &mut input, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+#[test]
+fn state_health_checks_settings_credential_and_schemas_offline() {
+    use hgl_ai_kit::{
+        command::{EXIT_FAIL, EXIT_OK, EXIT_USAGE},
+        testing::{hub_process::OwnedDir, schema::Schemas},
+    };
+    use std::{fs, path::Path};
+
+    let mut schemas = Schemas::built();
+    let health_schema = Path::new("contracts/common/health.v1.schema.json");
+    let assert_health_v1 = |schemas: &mut Schemas, value: &Value| {
+        let errors = schemas.validate(health_schema, value);
+        assert!(errors.is_empty(), "{value}: {errors:?}");
+    };
+    let check_of = |value: &Value, name: &str| {
+        value["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing check {name} in {value}"))
+    };
+
+    let dir = OwnedDir::new("state-health").unwrap();
+    let cred = dir.path().join("state.nk");
+    fs::write(&cred, "placeholder").unwrap();
+    let host_file = dir.path().join("host.toml");
+    let host_arg = host_file.to_str().unwrap();
+    let write_host = |url: &str, path: &Path| {
+        let body = format!("[state.hub]\nurl = {url:?}\ncredential = {path:?}\n");
+        fs::write(&host_file, body).unwrap();
+    };
+    let run = |line: &[&str]| run_program_with(line, "", BTreeMap::new());
+    let run_env = |line: &[&str], env| run_program_with(line, "", env);
+    write_host("nats://127.0.0.1:4222", &cred);
+
+    // Healthy config: both `health` and `state health` pass offline, plain and JSON.
+    let mut env = BTreeMap::new();
+    env.insert("HGL_AI_RELAY".into(), "hub:4222".into());
+    let state_plain = ["state", "health", "--host-file", host_arg];
+    let health_json = ["health", "--json", "--host-file", host_arg];
+    let state_json = ["state", "health", "--json", "--host-file", host_arg];
+    let (code_a, text_a, err_a) = run_env(&["health", "--host-file", host_arg], env.clone());
+    let (code_b, text_b, err_b) = run_env(&state_plain, env.clone());
+    assert_eq!((code_a, &*err_a), (EXIT_OK, ""));
+    assert_eq!((code_b, &*err_b), (EXIT_OK, ""));
+    assert_eq!(text_a, text_b);
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        text_a.starts_with(&format!("state {version}\n")),
+        "{text_a}"
+    );
+    assert!(text_a.contains("ok   settings: [state.hub] loaded\n"));
+    assert!(text_a.contains("ok   credential: readable\n"));
+    assert!(text_a.contains("ok   schemas: "));
+
+    let (code_ja, out_ja, err_ja) = run_env(&health_json, env.clone());
+    let (code_jb, out_jb, err_jb) = run_env(&state_json, env);
+    assert_eq!((code_ja, &*err_ja), (EXIT_OK, ""));
+    assert_eq!((code_jb, &*err_jb), (EXIT_OK, ""));
+    let json_a: Value = serde_json::from_str(&out_ja).unwrap();
+    let json_b: Value = serde_json::from_str(&out_jb).unwrap();
+    assert_eq!(json_a, json_b);
+    assert_health_v1(&mut schemas, &json_a);
+    assert_eq!(json_a["unit"], "state");
+    assert_eq!(json_a["version"], version);
+    for name in ["settings", "credential", "schemas"] {
+        assert_eq!(check_of(&json_a, name)["level"], "ok", "{json_a}");
+    }
+
+    // Missing credential file fails only the `credential` check.
+    let missing_cred = dir.path().join("missing.nk");
+    write_host("nats://127.0.0.1:4222", &missing_cred);
+    for cmd in [&["health"][..], &["state", "health"][..]] {
+        let mut plain_args = cmd.to_vec();
+        plain_args.extend(["--host-file", host_arg]);
+        let (code, out, err) = run(&plain_args);
+        assert_eq!(code, EXIT_FAIL, "{cmd:?}");
+        assert_eq!(err, "state: a check failed\n");
+        assert!(out.contains("ok   settings: "), "{out}");
+        assert!(
+            out.contains("FAIL credential: ") && out.contains("; fix: "),
+            "{out}"
+        );
+        assert!(out.contains("ok   schemas: "), "{out}");
+
+        plain_args.push("--json");
+        let (code, out, err) = run(&plain_args);
+        assert_eq!(code, EXIT_FAIL, "{cmd:?}");
+        assert_eq!(err, "state: a check failed\n");
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_health_v1(&mut schemas, &report);
+        assert_eq!(check_of(&report, "settings")["level"], "ok");
+        assert_eq!(check_of(&report, "credential")["level"], "fail");
+        assert!(check_of(&report, "credential")["fix"].is_string());
+        assert_eq!(check_of(&report, "schemas")["level"], "ok");
+    }
+
+    // Credential pointing to a directory fails `credential`.
+    write_host("nats://127.0.0.1:4222", dir.path());
+    let (code, out, _) = run(&state_json);
+    assert_eq!(code, EXIT_FAIL);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_health_v1(&mut schemas, &report);
+    assert_eq!(check_of(&report, "credential")["level"], "fail");
+
+    // Symlink to a regular credential file passes; symlink to a directory fails.
+    #[cfg(unix)]
+    {
+        let link_file = dir.path().join("cred-link.nk");
+        std::os::unix::fs::symlink(&cred, &link_file).unwrap();
+        write_host("nats://127.0.0.1:4222", &link_file);
+        let (code, out, _) = run(&state_json);
+        assert_eq!(code, EXIT_OK);
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(check_of(&report, "credential")["level"], "ok");
+
+        let link_dir = dir.path().join("dir-link.nk");
+        std::os::unix::fs::symlink(dir.path(), &link_dir).unwrap();
+        write_host("nats://127.0.0.1:4222", &link_dir);
+        let (code, out, _) = run(&state_json);
+        assert_eq!(code, EXIT_FAIL);
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(check_of(&report, "credential")["level"], "fail");
+    }
+
+    // Missing or bad `[state.hub]` fails `settings` while still verifying `schemas`.
+    let missing_file = dir.path().join("absent.toml");
+    let missing_arg = missing_file.to_str().unwrap();
+    for cmd in [&["health"][..], &["state", "health"][..]] {
+        let mut line = cmd.to_vec();
+        line.extend(["--json", "--host-file", missing_arg]);
+        let (code, out, err) = run(&line);
+        assert_eq!(code, EXIT_FAIL, "{cmd:?}");
+        assert_eq!(err, "state: a check failed\n");
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_health_v1(&mut schemas, &report);
+        assert_eq!(check_of(&report, "settings")["level"], "fail");
+        assert!(check_of(&report, "settings")["fix"].is_string());
+        assert_eq!(check_of(&report, "schemas")["level"], "ok");
+    }
+
+    for bad_toml in [
+        "[other]\nx = 1\n",
+        "[state\nbroken",
+        "[state.hub]\nurl = \"nats://127.0.0.1:4222\"\n",
+        "[state.hub]\nurl = \"nats://127.0.0.1:4222\"\ncredential = \"x\"\nextra = 1\n",
+        "[state.hub]\nurl = \"   \"\ncredential = \"x\"\n",
+    ] {
+        fs::write(&host_file, bad_toml).unwrap();
+        let (code, out, _) = run(&state_json);
+        assert_eq!(code, EXIT_FAIL, "{bad_toml:?}");
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_health_v1(&mut schemas, &report);
+        assert_eq!(
+            check_of(&report, "settings")["level"],
+            "fail",
+            "{bad_toml:?}"
+        );
+        assert_eq!(check_of(&report, "schemas")["level"], "ok", "{bad_toml:?}");
+    }
+
+    // Configured URL (including password-only userinfo) is never echoed in either format.
+    let secret = "pw".repeat(8);
+    for url in [
+        format!("nats://user:{secret}@127.0.0.1:4222"),
+        format!("nats://:{secret}@127.0.0.1:4222"),
+    ] {
+        write_host(&url, &cred);
+        for cmd in [&state_plain[..], &state_json[..]] {
+            let (code, out, _) = run(cmd);
+            assert_eq!(code, EXIT_OK);
+            assert!(!out.contains(&secret), "{out}");
+            assert!(!out.contains("127.0.0.1:4222"), "{out}");
+        }
+    }
+
+    // `state health` rejects extra arguments and `--request` with Usage (exit 2).
+    let (code, out, err) = run(&["state", "health", "extra", "--host-file", host_arg]);
+    assert_eq!((code, &*out), (EXIT_USAGE, ""));
+    assert!(!err.is_empty());
+
+    let req_args = ["state", "health", "--request", "-", "--host-file", host_arg];
+    let (code, out, err) = run_program_with(&req_args, "{}", BTreeMap::new());
+    assert_eq!((code, &*out), (EXIT_USAGE, ""));
+    assert!(!err.is_empty());
+}
+
+#[tokio::test]
+async fn status_hosts_reads_all_or_one_host_summarizes_load_unreadable_and_masks_secrets() {
+    let (bus, c) = context();
+
+    // Empty hub returns an empty host list for both all-hosts and single-host queries.
+    for opts in [&["hosts"][..], &["hosts", "--host", "host-a"][..]] {
+        let empty = status(&c, opts).await.unwrap();
+        assert_eq!(
+            empty.value,
+            json!({"hosts": [], "unreadable": 0, "errors": []}),
+            "{opts:?}"
+        );
+        assert_eq!(
+            empty.text, "HOST POWER DRAIN SEATS MEMCAP FREE UPDATED\n0 hosts (0 unreadable)\n",
+            "{opts:?}"
+        );
+    }
+
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let home = ["/", "home", "/alice/creds"].concat();
+    let host_a = json!({
+        "host": "host-a",
+        "boot": "20261218T040000Z",
+        "power": {"state": "awake"},
+        "memcap_gb": 64,
+        "work_root_free_gb": 812,
+        "free_measured": true,
+        "updated_at": "20261218T120000Z",
+        "bridge": {"id": "b1", "pid": 10, "upgrading": false, "running_version": secret},
+        "seats": [{
+            "seat": "legacy-1",
+            "role": "implementor",
+            "runtime": "codex",
+            "family": "gpt",
+            "model": "m"
+        }],
+        "folded": {"id": "e1", "place": 1}
+    });
+    let host_b = json!({
+        "host": "host-b",
+        "boot": "20261218T040000Z",
+        "power": {"state": "sleeping", "since": 100, "grace_until": 200},
+        "drain": {"hold": 6, "boot": "20261218T040000Z", "outcome": "stopped"},
+        "bridge": {"id": "b2", "pid": 42, "upgrading": true, "running_version": home},
+        "memcap_gb": 32,
+        "work_root_free_gb": 0,
+        "free_measured": true,
+        "updated_at": "20261218T110000Z",
+        "folded": {"id": "e2", "place": 2}
+    });
+    let host_c = json!({
+        "host": "host-c",
+        "boot": "20261218T080000Z",
+        "work_root_free_gb": 0,
+        "free_measured": false,
+        "bridge": {
+            "id": "b3",
+            "pid": 99,
+            "upgrading": false,
+            "draining_since": "20261218T050000Z"
+        },
+        "drain": {"hold": 2, "boot": "20261218T040000Z", "outcome": "stopped"},
+        "folded": {"id": "e3", "place": 3}
+    });
+    store(&c, "host.host-a", host_a).await;
+    store(&c, "host.host-b", host_b).await;
+    store(&c, "host.host-c", host_c).await;
+    store(&c, "host.gone", json!({"withdrawn": true})).await;
+    store(&c, "host.bad-shape", json!("corrupt")).await;
+    let bad_mismatch = json!({"host": "other", "folded": {"id": "e9", "place": 9}});
+    store(&c, "host.bad-mismatch", bad_mismatch).await;
+    let bad_seats = json!({
+        "host": "bad-seats",
+        "seats": [{}],
+        "folded": {"id": "e10", "place": 10}
+    });
+    store(&c, "host.bad-seats", bad_seats).await;
+    let bad_bridge = json!({
+        "host": "bad-bridge",
+        "bridge": {"id": "b", "pid": 1, "upgrading": "yes"},
+        "folded": {"id": "e11", "place": 11}
+    });
+    store(&c, "host.bad-bridge", bad_bridge).await;
+
+    // Two live v3 seats on host-a (one active, one idle) plus cleared/released workers.
+    let active_seat = json!({
+        "parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+        "role": "implementor",
+        "host": "host-a",
+        "runtime": "codex",
+        "family": "gpt",
+        "model": "gpt-6.1-sol",
+        "state": "busy",
+        "task": {"repo": "demo", "issue": 12},
+        "binding": {"number": 1, "host": "host-a", "account": "a1", "model": "gpt-6.1-sol"},
+        "turn": {"started_at": "20261218T100000Z", "task": {"repo": "demo", "issue": 12}},
+        "folded": {"id": "e4", "place": 4}
+    });
+    let idle_seat = json!({
+        "parts": {"kind": "control", "name": "triage"},
+        "role": "triage",
+        "host": "host-a",
+        "runtime": "agy",
+        "family": "gemini",
+        "model": "gemini-4-neon",
+        "state": "idle",
+        "folded": {"id": "e5", "place": 5}
+    });
+    let cleared_seat = json!({
+        "parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 99},
+        "role": "implementor",
+        "host": "host-a",
+        "runtime": "codex",
+        "family": "gpt",
+        "model": "gpt-6.1-sol",
+        "state": "cleared",
+        "task": {"repo": "demo", "issue": 99},
+        "binding": {"number": 1, "host": "host-a", "account": "a1", "model": "gpt-6.1-sol"},
+        "folded": {"id": "e6", "place": 6}
+    });
+    let released_seat = json!({
+        "parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 98},
+        "role": "implementor",
+        "host": "host-a",
+        "runtime": "codex",
+        "family": "gpt",
+        "model": "gpt-6.1-sol",
+        "state": "released",
+        "task": {"repo": "demo", "issue": 98},
+        "binding": {"number": 1, "host": "host-a", "account": "a1", "model": "gpt-6.1-sol"},
+        "folded": {"id": "e7", "place": 7}
+    });
+    store(&c, "seat.worker.impl.demo.12", active_seat).await;
+    store(&c, "seat.control.triage", idle_seat).await;
+    store(&c, "seat.worker.impl.demo.99", cleared_seat).await;
+    store(&c, "seat.worker.impl.demo.98", released_seat).await;
+
+    // `--host` reads only the single host key (never `doc.state.host.*`).
+    let allowed = ["doc.state.host.host-a".into(), "doc.state.seat.>".into()];
+    bus.reads("single-reader", &allowed);
+    let reader = bus.connect("single-reader");
+    let cmd = args(&["status", "hosts", "--host", "host-a"]);
+    let one = command::run(&reader, &cmd).await.unwrap();
+    let refused = bus.refused_reads();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(one.value["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(one.value["hosts"][0]["host"], "host-a");
+    assert_eq!(one.value["hosts"][0]["active_seats"], 1);
+    assert_eq!(one.value["hosts"][0]["seats"], 3);
+    assert_eq!(one.value["unreadable"], 0);
+    let one_text = &one.text;
+    assert!(one_text.contains("\n1 host (0 unreadable)\n"), "{one_text}");
+
+    // A corrupt seat document is reported by `status hosts` (both all and `--host`).
+    store(&c, "seat.bad-seat", json!("corrupt")).await;
+
+    let all = status(&c, &["hosts"]).await.unwrap();
+    let hosts = all.value["hosts"].as_array().unwrap();
+    let names: Vec<_> = hosts.iter().map(|h| h["host"].as_str().unwrap()).collect();
+    assert_eq!(names, ["host-a", "host-b", "host-c"]);
+    assert_eq!(hosts[0]["power"], "awake");
+    assert_eq!(hosts[0]["drain"], Value::Null);
+    assert_eq!(hosts[0]["active_seats"], 1);
+    assert_eq!(hosts[0]["seats"], 3);
+    assert_eq!(hosts[0]["memcap_gb"], 64);
+    assert_eq!(hosts[0]["work_root_free_gb"], 812);
+    assert_eq!(hosts[1]["power"], "sleeping");
+    assert_eq!(hosts[1]["drain"], "stopped");
+    assert_eq!(hosts[1]["upgrading"], true);
+    assert_eq!(hosts[1]["work_root_free_gb"], 0);
+    assert_eq!(hosts[2]["power"], "awake");
+    assert_eq!(hosts[2]["drain"], Value::Null);
+    assert_eq!(hosts[2]["memcap_gb"], Value::Null);
+    assert_eq!(hosts[2]["work_root_free_gb"], Value::Null);
+
+    assert_eq!(all.value["unreadable"], 5);
+    let err_keys: Vec<_> = all.value["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["key"].as_str().unwrap())
+        .collect();
+    let wanted_errs = [
+        "doc.state.host.bad-bridge",
+        "doc.state.host.bad-mismatch",
+        "doc.state.host.bad-seats",
+        "doc.state.host.bad-shape",
+        "doc.state.seat.bad-seat",
+    ];
+    assert_eq!(err_keys, wanted_errs);
+
+    let lines: Vec<_> = all.text.lines().collect();
+    let expected_b = "host-b sleeping stopped 0/0 32G 0G 20261218T110000Z";
+    assert_eq!(lines[0], "HOST POWER DRAIN SEATS MEMCAP FREE UPDATED");
+    assert_eq!(lines[1], "host-a awake - 1/3 64G 812G 20261218T120000Z");
+    assert_eq!(lines[2], expected_b);
+    assert_eq!(lines[3], "host-c awake - 0/0 - unknown -");
+    assert_eq!(lines[4], "3 hosts (5 unreadable)");
+    let all_text = &all.text;
+    for key in wanted_errs {
+        let want = format!("warning: unreadable document {key}: ");
+        assert!(all_text.contains(&want), "{want}: {all_text}");
+    }
+    assert!(!all.text.contains(&secret) && !all.text.contains(&home));
+    let json_text = all.value.to_string();
+    assert!(!json_text.contains(&secret) && !json_text.contains(&home));
+    assert!(json_text.contains("[redacted]"), "{json_text}");
+
+    let one_with_bad_seat = status(&c, &["hosts", "--host", "host-a"]).await.unwrap();
+    assert_eq!(one_with_bad_seat.value["unreadable"], 1);
+    assert_eq!(
+        one_with_bad_seat.value["errors"][0]["key"],
+        "doc.state.seat.bad-seat"
+    );
+
+    // `--host` targeting a withdrawn host returns empty; targeting an unreadable one reports it.
+    let gone = status(&c, &["hosts", "--host", "gone"]).await.unwrap();
+    assert_eq!(gone.value["hosts"], json!([]));
+    assert_eq!(gone.value["unreadable"], 0);
+
+    let bad = status(&c, &["hosts", "--host", "bad-shape"]).await.unwrap();
+    assert_eq!(bad.value["hosts"], json!([]));
+    assert_eq!(bad.value["unreadable"], 1);
+    assert_eq!(bad.value["errors"][0]["key"], "doc.state.host.bad-shape");
+    let bad_text = &bad.text;
+    assert!(bad_text.contains("0 hosts (1 unreadable)\n"), "{bad_text}");
+}
+
+#[tokio::test]
+async fn status_hosts_and_seats_validate_arguments_before_querying_the_hub() {
+    use hgl_ai_kit::command::{EXIT_USAGE, exit_code_for};
+
+    let (bus, _) = context();
+    bus.reads("nobody", &[]);
+    let nobody = bus.connect("nobody");
+
+    let refused: [&[&str]; 25] = [
+        &["hosts", "--host"],
+        &["hosts", "--host", ""],
+        &["hosts", "--host", "BAD"],
+        &["hosts", "--host", "-bad"],
+        &["hosts", "--host", "bad_host"],
+        &["hosts", "--host", "--other"],
+        &["hosts", "--host", "host-a", "--host", "host-b"],
+        &["hosts", "--role", "implementor"],
+        &["hosts", "--unknown", "x"],
+        &["hosts", "host-a"],
+        &["hosts", "--host", "host-a", "extra"],
+        &["seats", "--host"],
+        &["seats", "--role"],
+        &["seats", "--host", ""],
+        &["seats", "--host", "BAD"],
+        &["seats", "--host", "--role"],
+        &["seats", "--role", ""],
+        &["seats", "--role", "bogus"],
+        &["seats", "--role", "impl"],
+        &["seats", "--role", "--host"],
+        &["seats", "--host", "host-a", "--host", "host-b"],
+        &["seats", "--role", "implementor", "--role", "reviewer"],
+        &["seats", "--unknown", "x"],
+        &["seats", "extra"],
+        &["seats", "--host", "host-a", "extra"],
+    ];
+    for opts in refused {
+        let line = args(&[&["status"][..], opts].concat());
+        let why = command::run(&nobody, &line).await.unwrap_err();
+        assert_eq!(exit_code_for(&why), EXIT_USAGE, "{opts:?}: {why}");
+    }
+    assert!(bus.refused_reads().is_empty());
+
+    // Sensitive values in invalid flags or positional arguments are redacted.
+    let secret = format!("ghp_{}", "a1".repeat(12));
+    let home = ["/", "home", "/alice/creds"].concat();
+    let bad_args: [&[&str]; 4] = [
+        &["hosts", "--host"],
+        &["hosts"],
+        &["seats", "--host"],
+        &["seats", "--role"],
+    ];
+    for prefix in bad_args {
+        for sensitive in [secret.as_str(), home.as_str()] {
+            let line = args(&[&["status"][..], prefix, &[sensitive][..]].concat());
+            let why = command::run(&nobody, &line).await.unwrap_err();
+            let msg = why.to_string();
+            assert_eq!(exit_code_for(&why), EXIT_USAGE, "{prefix:?}: {msg}");
+            assert!(!msg.contains(sensitive), "{prefix:?}: {msg}");
+            assert!(msg.contains("[redacted]"), "{prefix:?}: {msg}");
+        }
+    }
+    assert!(bus.refused_reads().is_empty());
+
+    // CLI entry rejects bad flags with EXIT_USAGE before loading any host file or hub.
+    for cli in [
+        &["status", "hosts", "--host", "BAD"][..],
+        &["status", "hosts", "--json", "extra"][..],
+        &["status", "seats", "--role", "bogus"][..],
+        &["status", "seats", "--json", "--host", "a", "--host", "b"][..],
+    ] {
+        let (code, out, err) = run_program_with(cli, "", BTreeMap::new());
+        assert_eq!((code, &*out), (EXIT_USAGE, ""), "{cli:?}");
+        assert!(!err.is_empty(), "{cli:?}");
+    }
+}
+
+#[path = "support/identity.rs"]
+mod identity;
+
+// msg assigns a distinct envelope ID to each place. Compare every prefix
+// with a restart from the previous save and a fold of the entire index.
+async fn replay_steps(events: &[Value]) -> Vec<BTreeMap<String, Value>> {
+    let (_, live) = context();
+    let (_, saved) = context();
+    let (_, full) = context();
+    let p = Projector::default();
+    let mut snapshots = Vec::new();
+    for (event, seq) in events.iter().zip(1..) {
+        apply(&p, &live, event.clone(), seq).await;
+        apply(&Projector::saving_every(1), &saved, event.clone(), seq).await;
+        apply(&Projector::default(), &full, event.clone(), seq).await;
+        let snapshot = picture(&live).await;
+        assert_eq!(picture(&saved).await, snapshot, "restart at {seq}");
+        assert_eq!(picture(&full).await, snapshot, "replay at {seq}");
+        snapshots.push(snapshot);
+    }
+    snapshots
+}
+include!("../../../ci/v3-unit.rs");

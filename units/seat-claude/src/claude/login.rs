@@ -15,15 +15,23 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines, Take,
+};
 
+use super::child::Cli;
 use super::renewal::{Staged, signed_in};
-use super::{Config, VARIABLE, auth};
+use super::{Config, VARIABLE, auth, keychain};
 use hgl_ai_kit::adaptor::binding::account_ok;
-use hgl_ai_kit::adaptor::{proc, unattended};
 
-/// The most time a sign-in may take, from the start of the CLI.
+/// The default most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The sign-in deadline from `cfg.login_timeout()`.
+pub fn deadline(cfg: &Config) -> tokio::time::Sleep {
+    tokio::time::sleep(cfg.login_timeout())
+}
+
 /// The most of the CLI's output read for the address, in lines and in all.
 const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;
@@ -66,10 +74,72 @@ pub fn request(v: &Value) -> Result<(&str, &str), String> {
     Ok((account, by))
 }
 
+type Output<R> = Lines<BufReader<Take<R>>>;
+
+async fn read_prompt<R: AsyncRead + Unpin>(
+    lines: &mut Output<R>,
+) -> (Option<String>, Option<String>) {
+    let mut address = None;
+    let mut device_code = None;
+    for _ in 0..MAX_LINES {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                if let Some(code) = line.strip_prefix("Device code: ").filter(|s| !s.is_empty()) {
+                    device_code = Some(code.to_owned());
+                }
+                if let Some(m) = ADDRESS.find(&line) {
+                    address = Some(m.as_str().to_string());
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (address, device_code)
+}
+
+async fn drain_prompt(
+    search: impl std::future::Future<Output = (Option<String>, Option<String>)>,
+    wait: Duration,
+) -> (Option<String>, Option<String>) {
+    tokio::time::timeout(wait, search)
+        .await
+        .unwrap_or((None, None))
+}
+
+async fn drain<R: AsyncRead + Unpin>(lines: Output<R>) -> Result<(), Failed> {
+    let mut stream = lines.into_inner().into_inner().into_inner();
+    tokio::io::copy(&mut stream, &mut tokio::io::sink())
+        .await
+        .map_err(|e| local(format!("reading login output: {e}")))?;
+    Ok(())
+}
+
+fn show_prompt(
+    by: &str,
+    address: Option<String>,
+    device_code: Option<String>,
+    exited: bool,
+    mut out: impl FnMut(&Value),
+) -> Result<String, Failed> {
+    let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
+    if by == "device" {
+        let code = device_code.ok_or_else(|| failed("not-available", "no device code"))?;
+        out(&json!({"line": "code", "address": address, "code": code}));
+        Ok(code)
+    } else if exited {
+        Err(failed("refused", "the CLI ended before it had the code"))
+    } else {
+        out(&json!({"line": "code", "address": address}));
+        Ok(address)
+    }
+}
+
 /// Sign `account` in. `out` gets the `code` line; `pasted` is the person's code (one
 /// line, `None` at the end of input), read off the runtime's thread so that the sign-in
-/// can give up while the person is away. `give_up` ends it: [`TIMEOUT`] after the start
-/// for the program, an event for a test. The CLI is then killed and reaped.
+/// can give up while the person is away. `give_up` ends it: `cfg.login_timeout()`
+/// (default [`TIMEOUT`]) after the start for the program, an event for a test. The CLI
+/// is then killed and reaped, and its exit ends the sign-in with whatever it left running.
 pub async fn login(
     cfg: &Config,
     account: &str,
@@ -81,7 +151,7 @@ pub async fn login(
     if !cfg.login_dir {
         return Err(failed(
             "not-available",
-            "a login directory of its own needs Linux on this adaptor",
+            "a login directory of its own needs Linux or macOS on this adaptor",
         ));
     }
     if by != "pasted" && !cfg.device {
@@ -103,57 +173,53 @@ pub async fn login(
         .map_err(|e| local(e.to_string()))?;
     let staged =
         Staged::new(&dir).map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
-    let base = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
+    let cleanup = cfg.cleanup();
+    let mut cmd = keychain::command(&cfg.program, &cfg.env, None)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
-    let mut cmd = tokio::process::Command::from(base);
     cmd.env(VARIABLE, staged.dir())
         .args(["auth", "login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| {
+        .stderr(Stdio::null());
+    let mut cli = Cli::spawn(cmd, cleanup).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             failed("not-available", "the CLI is not installed")
         } else {
             local(format!("could not start the CLI: {e}"))
         }
     })?;
-    // The CLI leads its own session (`unattended::command`), so its group is its id.
-    let group = child
-        .id()
-        .and_then(|p| i32::try_from(p).ok())
-        .filter(|g| *g > 1);
-    let mut stdin = child.stdin.take();
-    let stdout = child.stdout.take();
+    let mut stdin = cli.child.stdin.take();
+    let stdout = cli.child.stdout.take();
+    let waiting = |e| local(format!("waiting for the CLI: {e}"));
     let flow = async {
         let stdout = stdout.ok_or_else(|| failed("refused", "no output"))?;
         let mut lines = BufReader::new(stdout.take(MAX_OUTPUT)).lines();
-        let mut address = None;
-        let mut device_code = None;
-        for _ in 0..MAX_LINES {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    if let Some(code) = line.strip_prefix("Device code: ").filter(|s| !s.is_empty())
-                    {
-                        device_code = Some(code.to_owned());
-                    }
-                    if let Some(m) = ADDRESS.find(&line) {
-                        address = Some(m.as_str().to_string());
-                        break;
-                    }
+        let mut exited_status = None;
+        let (address, device_code) = {
+            let search = read_prompt(&mut lines);
+            tokio::pin!(search);
+            tokio::select! {
+                found = &mut search => found,
+                // It may have shown the address just before its exit.
+                status = cli.wait() => {
+                    exited_status = Some(status.map_err(waiting)?);
+                    drain_prompt(search, cleanup.drain).await
                 }
-                _ => break,
             }
-        }
-        let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
-        let shown = if by == "device" {
-            let code = device_code.ok_or_else(|| failed("not-available", "no device code"))?;
-            out(&json!({"line": "code", "address": address, "code": code}));
+        };
+        let exited = exited_status.is_some();
+        let shown = show_prompt(by, address, device_code, exited, &mut out)?;
+        if by == "device" {
             drop(stdin.take());
-            code
-        } else {
-            out(&json!({"line": "code", "address": address}));
+        }
+        if let Some(status) = exited_status {
+            return Ok::<_, Failed>((status.success(), shown));
+        }
+        let sent = std::cell::Cell::new(by == "device");
+        let submit = async {
+            if by == "device" {
+                return Ok(());
+            }
             let code = pasted
                 .await
                 .map(|c| c.trim().to_string())
@@ -165,44 +231,40 @@ pub async fn login(
                     .map_err(|e| failed("refused", format!("giving the CLI the code: {e}")))?;
                 drop(w);
             }
-
-            address
+            sent.set(true);
+            Ok(())
         };
-        // Read on, so that the CLI is never stopped by a full pipe.
-        while let Ok(Some(_)) = lines.next_line().await {}
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| local(format!("waiting for the CLI: {e}")))?;
+        let talk = async { tokio::try_join!(submit, drain(lines)) };
+        // The exit ends it: no person is waited for, nor a helper that holds a pipe.
+        tokio::select! {
+            biased;
+            exited = cli.exited() => exited,
+            told = talk => {
+                told?;
+                cli.exited().await
+            }
+        }
+        .map_err(waiting)?;
+        if !sent.get() {
+            return Err(failed("refused", "the CLI ended before it had the code"));
+        }
+        let status = cli.wait().await.map_err(waiting)?;
         Ok::<_, Failed>((status.success(), shown))
     };
     let done = tokio::select! {
         r = flow => Some(r),
         () = give_up => None,
     };
-    if !matches!(done, Some(Ok(_))) {
-        // A sign-in that failed or was given up takes its CLI with it: its group killed
-        // while the CLI is not yet waited for (so the group is still its own), then the
-        // CLI waited for.
-        if let Some(g) = group {
-            // SAFETY: killpg(2) only sends a signal.
-            unsafe { libc::killpg(g, libc::SIGKILL) };
-        }
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        // And what is left of its group is gone before the login answers (v2's reap).
-        if group.is_some() {
-            let tree = proc::TreeId {
-                marker: None,
-                pgid: group,
-            };
-            let grace = cfg.limits.kill_grace;
-            proc::reap(&tree, Duration::ZERO, grace).await;
-        }
-    }
     let (ok, shown) = match done {
-        Some(r) => r?,
-        None => return Err(failed("timed-out", "the sign-in was not done in time")),
+        Some(Ok(ok)) => ok,
+        // A sign-in that failed or was given up takes its CLI with it.
+        failure => {
+            cli.kill().await;
+            return Err(match failure {
+                Some(Err(e)) => e,
+                _ => failed("timed-out", "the sign-in was not done in time"),
+            });
+        }
     };
     if !ok || !auth::present(staged.dir()) {
         return Err(failed("refused", "the CLI did not sign the login in"));
@@ -312,5 +374,87 @@ mod tests {
         assert_eq!(err.code, None, "{err:?}");
         assert!(err.error.contains("separate"), "{err:?}");
         assert!(!native.exists());
+    }
+
+    #[test]
+    fn exited_pasted_login_publishes_no_address() {
+        let url = "https://claude.ai/oauth/authorize?code=true&state=x";
+        let mut lines = Vec::new();
+        let err = show_prompt("pasted", Some(url.into()), None, true, |v| {
+            lines.push(v.clone());
+        })
+        .unwrap_err();
+        assert_eq!(err.code, Some("refused"));
+        assert!(err.error.contains("before it had the code"), "{err:?}");
+        assert!(lines.is_empty());
+
+        let shown = show_prompt("pasted", Some(url.into()), None, false, |v| {
+            lines.push(v.clone());
+        })
+        .unwrap();
+        assert_eq!(shown, url);
+        assert_eq!(lines, [json!({"line": "code", "address": url})]);
+
+        lines.clear();
+        let code = Some("ABCD-EFGH".into());
+        let shown = show_prompt("device", Some(url.into()), code, true, |v| {
+            lines.push(v.clone());
+        })
+        .unwrap();
+        assert_eq!(shown, "ABCD-EFGH");
+        assert_eq!(
+            lines,
+            [json!({"line": "code", "address": url, "code": "ABCD-EFGH"})]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_prompt_honors_drain_timeout_and_reads_buffered_prompt() {
+        let url = "https://login.example/device";
+
+        // A configured wait longer than the 2s default keeps reading across a virtual gap
+        // and returns the prompt once controlled input arrives.
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
+        let waiting = drain_prompt(read_prompt(&mut lines), Duration::from_secs(6));
+        tokio::pin!(waiting);
+        writer.write_all(b"Device code: ABCD-EFGH\n").await.unwrap();
+        tokio::select! {
+            biased;
+            got = &mut waiting => panic!("drain_prompt ended before URL: {got:?}"),
+            () = tokio::time::advance(Duration::from_secs(3)) => {}
+        }
+        let line = format!("{url}\n");
+        writer.write_all(line.as_bytes()).await.unwrap();
+        drop(writer);
+        let got = waiting.await;
+        assert_eq!(got, (Some(url.into()), Some("ABCD-EFGH".into())));
+
+        // A buffered prompt already in the pipe finishes without advancing virtual time.
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let prompt = format!("Device code: ABCD-EFGH\n{url}\n");
+        writer.write_all(prompt.as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
+        let waiting = drain_prompt(read_prompt(&mut lines), Duration::from_secs(6));
+        tokio::pin!(waiting);
+        let got = tokio::select! {
+            biased;
+            got = &mut waiting => got,
+            () = std::future::ready(()) => panic!("buffered prompt did not finish"),
+        };
+        assert_eq!(got, (Some(url.into()), Some("ABCD-EFGH".into())));
+
+        // An open stream with no address finishes once virtual time passes the configured wait.
+        let (_writer, reader) = tokio::io::duplex(64);
+        let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
+        let waiting = drain_prompt(read_prompt(&mut lines), Duration::from_secs(1));
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            got = &mut waiting => panic!("drain_prompt ended while open: {got:?}"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(waiting.await, (None, None));
     }
 }

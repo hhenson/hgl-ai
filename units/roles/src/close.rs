@@ -391,7 +391,8 @@ pub async fn turn(
     match settled {
         Ok(()) => {}
         Err(e) if e.to_string() == "in-use" => {
-            return json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
+            let why = single_line(&format!("{e:#}"), 512);
+            return json!({"outcome":"busy","why":why,"place_removed":false,"messages":[]});
         }
         Err(e) => return c.early(&e.to_string(), None, bridge),
     }

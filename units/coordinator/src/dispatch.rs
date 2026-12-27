@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod closing;
 mod held;
+mod helper;
 mod landing;
 mod reading;
 mod routing;
@@ -198,6 +199,9 @@ struct Row {
     // EVT place. The wake then tries it again (wake.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     awaits: Option<u64>,
+    // The refused step whose completion owes this wait another wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal: Option<String>,
     // What usage held back when the task was last refused. Its reset then
     // tries the task again (allowance.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,6 +216,9 @@ struct Row {
     // The operator's last step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stepped: Option<step::Stepped>,
+    // More than one request may still be waiting for its kit record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused_binds: BTreeMap<String, String>,
     // The last open bind that a step's `--over` made void (#4435).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voided: Option<Box<step::Voided>>,
@@ -332,10 +339,12 @@ impl Row {
             deferred: None,
             wants_room: false,
             awaits: None,
+            renewal: None,
             short: None,
             parked: None,
             last_note: None,
             stepped: None,
+            refused_binds: BTreeMap::new(),
             voided: None,
             one_more: Default::default(),
             unserved: Vec::new(),
@@ -355,6 +364,15 @@ impl Row {
             held: false,
             forge_conflicts: false,
         }
+    }
+
+    /// Find the EVT of each place that an earlier version saved without it,
+    /// where a step compares it with the lander's answers.
+    async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        self.refusals.date(hub).await?;
+        self.proofs.date(hub, &self.task).await?;
+        self.review.date(hub).await?;
+        self.routing.date(hub, &self.refusals).await
     }
 
     /// State reads the same events and can be behind. That ends by itself, so
@@ -550,6 +568,10 @@ impl Journal {
         };
         journal.reading = reading.clone();
         journal.loaded = loaded;
+        journal.row.date(hub).await?;
+        // A stop after saving a refusal leaves its timer or the next request
+        // to publish the wake before anything can replace the wait.
+        journal.row.renew_wait(hub).await?;
         journal
             .row
             .review
@@ -919,6 +941,32 @@ impl std::fmt::Display for Unanswered {
 
 impl std::error::Error for Unanswered {}
 
+/// The mix gives a helper's role no account for the task's class, so no wait ends
+/// with the ask served (#4333). The asker is told at once (`helper.rs`). Any other
+/// error of [`Dispatch::reserve_ask`] is no such refusal.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotInMix {
+    pub role: String,
+    /// The role has a row with an account, but none for this class.
+    pub class: Option<Complexity>,
+}
+
+impl std::fmt::Display for NotInMix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the mix has no row with an account for the role {}",
+            self.role
+        )?;
+        match self.class {
+            Some(class) => write!(f, " and the class {class:?}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for NotInMix {}
+
 /// A seat document of the task cannot be read. The task waits until it can,
 /// and no other task waits for it (#4394).
 #[derive(Debug)]
@@ -1007,6 +1055,7 @@ impl Dispatch {
                         "evt.bridge.account",
                         "evt.bridge.note",
                         "evt.scheduler.tick",
+                        "evt.roles.asked",
                     ],
                 ]
                 .concat(),
@@ -1483,7 +1532,11 @@ impl Handling<'_> {
                         // Nothing of its own tries this task again. After an
                         // operator's step it waits as it did before, and a
                         // worker that is bound has its place.
-                        if step.asked.is_none() && step.resent.is_none() {
+                        if let Some(asked) = &step.asked {
+                            let limit = self.tuning.get().escalation_bytes;
+                            let why = journal.row.bind_refusal(&asked.request, &reason, limit);
+                            journal.row.refused_binds.insert(asked.request.clone(), why);
+                        } else if step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
                         }
                         journal.row.pending = None;
@@ -1551,9 +1604,14 @@ impl Handling<'_> {
         {
             return Ok(r.binding.clone());
         }
+        // Before anything that a later event can change, such as a full account.
+        let class = journal.row.work.class;
+        if let Some(why) = rules(hub).await?.not_in_mix(worker, class) {
+            return Err(why.into());
+        }
         let mut s = journal.snapshot(hub).await?;
         let work = &journal.row.work;
-        let class = work.class.context("missing task class")?;
+        let class = class.context("missing task class")?;
         s.tasks.insert(worker.task.clone(), work.clone());
         let pick = self
             .recommend(hub, worker, class, &mut s)
@@ -2028,7 +2086,7 @@ impl Handling<'_> {
             Some(first) => first,
             None => m,
         };
-        let fact = match fact(m) {
+        let mut fact = match fact(m) {
             Ok(Fact::Pull(mut o)) => {
                 o.indexed = original.is_some();
                 Fact::Pull(o)
@@ -2036,6 +2094,18 @@ impl Handling<'_> {
             Ok(f) => f,
             Err(e) => return Err(Handled::Refused(e.to_string())),
         };
+        // Their order is told across a remade EVT.
+        let origin = match &mut fact {
+            Fact::Lander(a) => Some(&mut a.origin),
+            Fact::Refusal(r) => Some(&mut r.origin),
+            Fact::Receipt(_, seen) => Some(&mut seen.origin),
+            Fact::Withheld(_, said) => Some(&mut said.origin),
+            _ => None,
+        };
+        if let Some(origin) = origin {
+            let read = crate::evt::Origin::read(hub, m).await;
+            *origin = Some(read.map_err(|e| Handled::Stuck(e.to_string()))?);
+        }
         Ok(vec![(m.clone(), fact)])
     }
 
@@ -2050,6 +2120,10 @@ impl Handling<'_> {
         // Keep no copy of a refusal's text that is not masked and cut.
         let fact = match fact {
             Fact::Refusal(r) => Fact::Refusal(r.bound(self.tuning.get().lander_text_bytes)),
+            Fact::Withheld(task, said) => {
+                let kept = said.bound(self.tuning.get().round_evidence_bytes);
+                Fact::Withheld(task, Box::new(kept))
+            }
             fact => fact,
         };
         // The lander answers for a PR. Its task was proved first, or the
@@ -2076,6 +2150,14 @@ impl Handling<'_> {
                 Some((
                     crate::pull::Observation::answered(hub, (&r.repo, r.pr), keep).await?,
                     r.issue,
+                ))
+            }
+            Fact::Withheld(None, said) => {
+                let target = said.target().context("missing PR")?;
+                let id = &m.env.id;
+                Some((
+                    crate::pull::Observation::withheld(hub, target, id, said).await?,
+                    None,
                 ))
             }
             _ => None,
@@ -2138,6 +2220,10 @@ impl Handling<'_> {
             Box::pin(self.route(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
         }
+        if let Fact::HelperAsked(ask) = &fact {
+            Box::pin(self.helper_asked(hub, m.place.seq, ask)).await?;
+            return Ok(Handled::Done);
+        }
         // A review that waits for the login alone is not listed, so the sign-in
         // itself offers the room. What usage still holds back is listed then.
         let back = match &fact {
@@ -2157,23 +2243,29 @@ impl Handling<'_> {
             return Ok(Handled::Done);
         }
         let landed = m.env.kind == "evt.lander.landed";
-        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
-            Ok(found) => found,
-            Err(why) => return Ok(Handled::Refused(why.into())),
-        };
-        let rules = matches!(fact, Fact::Rules);
         let names_main = landed
             || match &fact {
                 Fact::Lander(a) => matches!(a.what, crate::lander::What::Status { .. }),
                 Fact::Refusal(r) => r.main.is_some(),
                 _ => false,
             };
-        if rules || names_main {
-            let repo = if names_main {
-                self.save_main(hub, m).await?
-            } else {
-                None
+        let mut main = if names_main {
+            let Some(write) = Box::pin(routing::MainWrite::prepare(hub, m, &fact)).await? else {
+                return Ok(Handled::Refused("contradictory train landing".into()));
             };
+            Some(write)
+        } else {
+            None
+        };
+        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
+            Ok(found) => found,
+            Err(why) => return Ok(Handled::Refused(why.into())),
+        };
+        let rules = matches!(fact, Fact::Rules);
+        if rules || names_main {
+            if let Some(write) = &mut main {
+                write.save(hub).await?;
+            }
             let mut began = false;
             let mut result = Handled::Done;
             // Release the landed task's reservations first so waiting
@@ -2185,9 +2277,16 @@ impl Handling<'_> {
                 if !began && !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
-                if landed || began {
-                    Box::pin(self.route(hub, task, m.place.seq)).await?;
-                }
+            }
+            let repo = if let Some(write) = main {
+                Some(write.finish(hub).await?)
+            } else {
+                None
+            };
+            if let Some(task) = &task
+                && (landed || began)
+            {
+                Box::pin(self.route(hub, task, m.place.seq)).await?;
             }
             // One that landed or began was routed above.
             let own = task.as_ref().filter(|_| !landed && !began);
@@ -2455,8 +2554,13 @@ impl Handling<'_> {
                     .record(&m.env.id, *proof, tuning.round_evidence_bytes);
                 false
             }
+            Fact::Withheld(_, said) => {
+                row.proofs.withhold(&m.env.id, *said);
+                false
+            }
             Fact::Ready(_) => {
-                match row.review.ready(m) {
+                let origin = crate::evt::Origin::read(hub, m).await?;
+                match row.review.ready(m, origin) {
                     Err(why) => {
                         journal.save(hub, revision).await?;
                         return Ok(Handled::Refused(why.into()));
@@ -2470,7 +2574,7 @@ impl Handling<'_> {
                 false
             }
             Fact::Pull(o) => {
-                let staged = initial.context("missing staged PR")?;
+                let mut staged = initial.context("missing staged PR")?;
                 let pull = if row.closing.retires(Some(o.number)) {
                     let began = row.closing.started;
                     let Some(pull) = row.review.returns(hub, &o, began).await? else {
@@ -2482,6 +2586,7 @@ impl Handling<'_> {
                 } else if row.review.knows(o.number) {
                     staged.pull
                 } else {
+                    staged.date(hub).await?;
                     row.absorb(staged)
                 };
                 match row.review.observe(hub, &o, pull).await? {
@@ -2657,6 +2762,7 @@ impl Handling<'_> {
             Fact::Rules
             | Fact::Allowance
             | Fact::Reading(_)
+            | Fact::HelperAsked(_)
             | Fact::Other
             | Fact::Landed(_)
             | Fact::Bound(..)

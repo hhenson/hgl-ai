@@ -386,6 +386,7 @@ async fn turn(v: &Value, acts: Vec<Value>) -> (Vec<Result<Value, String>>, Vec<V
         scope: None,
         kept: &kept,
         tests: None,
+        debug: None,
         out: Default::default(),
     };
     let mut said = Vec::new();
@@ -521,6 +522,7 @@ async fn one_that_replaces_another_of_the_turn_goes_out_alone() {
         scope: None,
         kept: &kept,
         tests: None,
+        debug: None,
         out: Default::default(),
     };
     let act = async |act: Value| handler.act(act, None, std::future::pending()).await;
@@ -571,6 +573,7 @@ async fn another_role_and_a_command_that_is_gone_propose_nothing() {
         scope: None,
         kept: &kept,
         tests: None,
+        debug: None,
         out: Default::default(),
     };
     let sent = handler.act(first(12, None), None, std::future::ready(()));

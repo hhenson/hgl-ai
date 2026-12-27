@@ -12,11 +12,13 @@ pub(crate) const IN_FORCE: &str = "doc.builder.resources.";
 
 type Applied = std::result::Result<Vec<String>, String>;
 
+pub(crate) use hgl_ai_kit::hub::one_minute_load as load;
+
 struct Following {
     worker: Worker,
     /// The set in force: its figures and its pool, with when and by which revision of the
     /// rules document it came, and what that document `set` for this host. A lane without a
-    /// step pool has the artifact limit alone.
+    /// step pool reports the artifact limit and job settings.
     good: Value,
     refused: Value,
     unknown: Vec<String>,
@@ -33,14 +35,7 @@ impl Worker {
     /// Take the figures that the rules document has now, then each change to them, until
     /// the task is ended. A hub that does not answer leaves the figures as they are.
     pub async fn follow_resources(&self, h: Bus) -> tokio::task::JoinHandle<()> {
-        let mut following = Following {
-            worker: self.clone(),
-            good: Value::Null,
-            refused: Value::Null,
-            unknown: Vec::new(),
-            written: None,
-            displaced: false,
-        };
+        let mut following = Following::new(self.clone());
         let mut watch = following.open(h.as_ref()).await;
         tokio::spawn(async move {
             loop {
@@ -57,6 +52,17 @@ impl Worker {
 }
 
 impl Following {
+    fn new(worker: Worker) -> Self {
+        Self {
+            worker,
+            good: Value::Null,
+            refused: Value::Null,
+            unknown: Vec::new(),
+            written: None,
+            displaced: false,
+        }
+    }
+
     /// Watch the document and take it as it is now. The watch is there first: one that
     /// begins without a document may begin after a first one that is written meanwhile.
     async fn open(&mut self, h: &dyn Hub) -> Result<Watch> {
@@ -70,6 +76,7 @@ impl Following {
     /// that failed is tried again meanwhile, and stops no change.
     async fn follow(&mut self, h: &dyn Hub, (mut changes, applied): Watch) -> anyhow::Error {
         let mut waits = self.worker.lane.cfg.waits.changes();
+        let mut slots = self.worker.slots.changes();
         let mut shows = self.worker.shows.subscribe();
         // It may have taken over since the document was read.
         self.show(h).await;
@@ -89,6 +96,7 @@ impl Following {
                     }
                 }
                 Ok(()) = waits.changed() => self.show(h).await,
+                Ok(()) = slots.changed() => self.show(h).await,
                 Ok(()) = shows.changed() => self.show(h).await,
                 () = self.pause(h), if self.owes() => {
                     self.show(h).await;
@@ -147,7 +155,7 @@ impl Following {
         }
         let (figures, pool_bytes) = now;
         let before = &self.good["figures"];
-        if *before != figures {
+        if *before != figures || self.good["set"] != set {
             for (name, value) in figures.as_object().into_iter().flatten() {
                 if !before.is_null() && before[name] != *value {
                     tracing::info!(revision, "{name}: {} -> {value}", before[name]);
@@ -190,7 +198,8 @@ impl Following {
         let cfg = &self.worker.lane.cfg;
         let retry = cfg.waits.get().rules_retry.as_secs();
         let owner = *self.worker.shows.borrow();
-        json!({"host":cfg.host,"owner":owner,"in_force":self.good,"refused":self.refused,
+        let (_, used, waiting) = self.worker.slots.counts();
+        json!({"used":used,"waiting":waiting,"host":cfg.host,"owner":owner,"in_force":self.good,"refused":self.refused,
             "unknown":self.unknown,"retry":format!("{retry}s")})
     }
 
@@ -217,28 +226,113 @@ impl Following {
     async fn apply(&self, section: Value) -> Result<(Applied, (Value, Option<u64>))> {
         let lane = self.worker.lane.clone();
         // The pool's ledger is on disk.
+        let processors = lane.processors();
+        let slots = self.worker.slots.clone();
         Ok(tokio::task::spawn_blocking(move || {
             let pool = lane.pool();
             let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
                 |(cfg, unknown)| {
                     let artifacts = figures::artifacts(&cfg)?;
-                    pool.map_or(Ok(()), |pool| pool.adjust(&cfg))?;
+                    if let Some(pool) = pool {
+                        pool.adjust(&cfg)?;
+                    } else {
+                        let rules = figures::Rules::unpooled(&cfg);
+                        *lane.serial_jobs.write().unwrap() = rules;
+                    }
                     lane.artifact_limit.set(artifacts);
+                    slots.resize(cfg.slots.unwrap_or(cfg.concurrency.max(1)));
                     Ok(unknown)
                 },
             );
-            let now = match pool {
+            let (mut active, pool_bytes) = match pool {
                 Some(pool) => {
                     let (figures, bytes) = pool.figures();
                     (figures, Some(bytes))
                 }
                 None => {
                     let mib = figures::artifacts_mib(lane.artifact_limit.get());
-                    (json!({"step_artifacts_mib":mib}), None)
+                    let rules = lane.serial_jobs.read().unwrap();
+                    let mut active = json!({"step_artifacts_mib":mib, "step_jobs": rules.jobs, "slots":rules.slots});
+                    if !rules.jobs_by_step.is_empty() {
+                        active["jobs_by_step"] = json!(&*rules.jobs_by_step);
+                    }
+                    (active, None)
                 }
             };
-            (applied, now)
+            if let Some(n) = active["step_jobs"].as_u64() {
+                active["step_jobs"] = json!(n.min(processors as u64));
+            }
+            (applied, (active, pool_bytes))
         })
         .await?)
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_or_smaller_site_counts_do_not_refuse_the_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
+        "toolchain":"example","resources":{"concurrency":0}});
+    let mut lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let section = json!({"jobs_by_step":{"build-a":{"test":4}}});
+    lane.site_processors = None;
+    let mut following = Following::new(Worker::new(lane));
+    following.apply(section.clone()).await.unwrap().0.unwrap();
+    assert!(following.refused.is_null());
+
+    let mut connected = Lane::for_shell(following.worker.lane.cfg.clone())
+        .await
+        .unwrap();
+    connected.site_processors = Some(4);
+    following.worker.lane = Arc::new(connected);
+    let (accepted, (active, _)) = following.apply(section).await.unwrap();
+    accepted.unwrap();
+    assert_eq!(active["jobs_by_step"]["test"], 4);
+    let (accepted, (active, _)) = following
+        .apply(json!({"step_jobs":{"build-a":5}}))
+        .await
+        .unwrap();
+    accepted.unwrap();
+    assert_eq!(active["step_jobs"], 4);
+    let (accepted, (active, _)) = following
+        .apply(json!({"jobs_by_step":{"build-a":{"test":5}}}))
+        .await
+        .unwrap();
+    accepted.unwrap();
+    assert_eq!(active["jobs_by_step"]["test"], 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_slots_wake_the_line_and_drain_excess_without_revoking_places() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"build-a","root":root.path(),"tree":"unused","checks":"unused",
+        "toolchain":"example","resources":{"concurrency":0}});
+    let lane = Lane::new(serde_json::from_value(cfg).unwrap())
+        .await
+        .unwrap();
+    let following = Following::new(Worker::new(lane));
+    let slots = &following.worker.slots;
+    let first = slots.acquire().await.unwrap();
+    let second = slots.acquire();
+    tokio::pin!(second);
+    assert!(futures::poll!(&mut second).is_pending());
+    following
+        .apply(json!({"slots":{"build-a":2}}))
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    let second = second.await.unwrap();
+    following.apply(json!({})).await.unwrap().0.unwrap();
+    let third = slots.acquire();
+    tokio::pin!(third);
+    assert!(futures::poll!(&mut third).is_pending());
+    assert_eq!(slots.counts(), (1, 2, 1));
+    drop(first);
+    assert!(futures::poll!(&mut third).is_pending());
+    drop(second);
+    drop(third.await.unwrap());
+    assert_eq!(slots.counts(), (1, 0, 0));
 }

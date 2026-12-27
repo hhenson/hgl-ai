@@ -15,10 +15,28 @@ allowance-spent turns.
   `evt.bridge.seat.v1`, `evt.bridge.turn.v2` and `.v3`, `evt.roles.receipt.v2`,
   `evt.roles.escaped.v1`, `evt.lander.landed.v1`, `evt.forge.pr.v1` (and its own
   `evt.usage.override` via `override-record.v1`).
-- Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
-  `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors), and
-  `override` (below). `hgl-ai usage` alone prints the usage text and exits 2; the
-  program with no words at all serves.
+- Commands: `hgl-ai usage serve`, `health [--json]`,
+  `show [--all] [--runtime RUNTIME] [--host HOST]`, `seats [SEAT|--runtime RUNTIME]`,
+  `task REPO#N`, `pr REPO#PR`, `costs [--repo REPO] [--limit N]`,
+  `label ACCOUNT LABEL`, `forget ACCOUNT` (`collect` belongs to
+  the bridge and seat adaptors), and `override` (below). `health [--json]`
+  runs offline before connecting to the hub (rejecting extra arguments or
+  `--request` with usage exit 2) and emits `health.v1` JSON under `--json`
+  or concise check lines in plain text for `settings` (`[usage]` table and
+  `seat_days` within `1..=366`), `credential` (`[usage.hub]` credential file
+  exists and is readable), and `schemas` (built-in contract schemas compile
+  cleanly). Each read command supports `--json`: `show` filters account records by runtime and host, `seats`
+  summarizes `doc.usage.seat.*` (with per-day rows when one seat is named, or
+  filtered by `--runtime` against each seat's `last.runtime`, noting in text
+  how many summaries lacked `last.runtime` and were left out),
+  `task` shows per-worker and per-binding totals from `doc.usage.task.*`, `pr`
+  summarizes `doc.usage.cost.<repo>.<pr>` (status/landing, review rounds,
+  escaped defects, turns, and per-role/model tokens; the document JSON under
+  `--json`), and `costs` lists `doc.usage.cost.*` records most recently updated
+  first (`folded.place` descending), filtered by `--repo` and capped by
+  `--limit`, skipping unreadable records with a warning line.
+  `hgl-ai usage` alone prints the usage text and exits 2; the program with no
+  words at all serves.
 
 ## Ways out
 
@@ -197,6 +215,12 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   idle account's old log can set back or ahead. Two logins of one vendor account
   still share one document, so between logins a reading must also have the newer
   `observed_at`.
+- An exhaustion is an entry of its own for each scope, window, `plan` as read and reset
+  time, and entries that differ are never merged (`#4622`). A window is closed while any
+  entry of it stands. An entry ends at its own reset; with a reading of the same scope and
+  window that names another plan than the entry's known one; or with a complete reading
+  that names its scope and not its window. A reading with an `unparsed` line is not
+  complete. An unknown plan, of the entry or of the reading, is not another plan.
 - Readings and `rewrite` overrides are ordered on `EVT` stream `place`:
   `rewrite` records `doc.usage.rewrite.<request>` (idempotency and restart
   journal), keeps `place` on the `EVT` scale (`prev.place`), and `handle` lifts

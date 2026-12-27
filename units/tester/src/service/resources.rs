@@ -11,7 +11,10 @@ const RULES: &str = "doc.rules.rules";
 /// By host: the figures in force, and what was refused.
 pub(crate) const IN_FORCE: &str = "doc.tester.resources.";
 
+pub(crate) use hgl_ai_kit::hub::one_minute_load as load;
+
 struct Following {
+    line: Arc<tokio::sync::watch::Sender<line::Line>>,
     lane: Arc<Lane>,
     /// The set in force: its figures and its pool, with when and by which revision of the
     /// rules document it came, and what that document `set` for this host.
@@ -38,7 +41,7 @@ impl Worker {
     pub(crate) async fn follow_figures(&self, h: Bus) {
         let lane = self.lane.clone();
         let mut file = lane.step_figure_changes();
-        let mut following = Following::new(lane.clone());
+        let mut following = Following::new(self);
         let mut watch = following.open(h.as_ref()).await;
         while following.good.is_null() {
             if let Err(error) = &watch {
@@ -138,9 +141,10 @@ async fn took_away(h: &dyn Hub, at: &Doc) -> Result<bool> {
 }
 
 impl Following {
-    fn new(lane: Arc<Lane>) -> Self {
+    fn new(worker: &Worker) -> Self {
         Self {
-            lane,
+            line: worker.line.clone(),
+            lane: worker.lane.clone(),
             good: Value::Null,
             refused: Value::Null,
             unknown: Vec::new(),
@@ -213,6 +217,7 @@ impl Following {
     /// that failed is tried again meanwhile, and stops no change.
     async fn follow(&mut self, h: &dyn Hub, mut changes: Revisions) -> anyhow::Error {
         let mut file = self.lane.step_figure_changes();
+        let mut line = self.line.subscribe();
         // The file may have changed since the document was taken.
         self.reread(h).await;
         loop {
@@ -227,6 +232,7 @@ impl Following {
                         return error;
                     }
                 }
+                Ok(()) = line.changed() => self.show(h).await,
                 Ok(()) = file.changed() => self.reread(h).await,
                 () = self.pause(h), if self.owes() || self.unsure => {
                     if self.unsure && let Err(error) = self.look(h).await {
@@ -351,6 +357,9 @@ impl Following {
     /// Another change of the document leaves it as it was.
     fn adopt(&mut self, h: &dyn Hub, set: Value, revision: Value) {
         let (figures, pool_bytes) = self.lane.step_figures();
+        if let Some(slots) = figures["slots"].as_u64() {
+            self.line.send_if_modified(|line| line.resize(slots as u32));
+        }
         let before = &self.good;
         if before["figures"] == figures && before["set"] == set {
             return;
@@ -378,7 +387,8 @@ impl Following {
     }
 
     fn row(&self) -> Value {
-        json!({"host":self.lane.cfg.host,"in_force":self.good,"refused":self.refused,
+        let (used, waiting) = self.line.borrow().counts();
+        json!({"used":used,"waiting":waiting,"host":self.lane.cfg.host,"in_force":self.good,"refused":self.refused,
             "unknown":self.unknown})
     }
 
@@ -491,11 +501,11 @@ mod tests {
             let mut cfg: crate::lane::Settings =
                 hgl_ai_kit::settings::load_from(&path, "tester").unwrap();
             cfg.host_file = Some(path);
-            Worker::new(Lane::new(cfg).unwrap())
+            Worker::new(Lane::with_processors(cfg, crate::cap::Method::Rlimit, 16).unwrap())
         }
 
         async fn set(&self, tester: Value) -> u64 {
-            let value = json!({"tester":tester,"builder":{"step_min_jobs":"not read"}});
+            let value = json!({"tester":tester,"builder":{"step_jobs":"not read"}});
             match self.rules.doc_get(RULES).await.unwrap() {
                 Some(d) => self.rules.doc_update(RULES, value, d.revision).await,
                 None => self.rules.doc_create(RULES, value).await,
@@ -509,8 +519,41 @@ mod tests {
         }
     }
 
-    fn min_jobs(row: &Value) -> &Value {
-        &row["in_force"]["figures"]["step_min_jobs"]
+    #[tokio::test(start_paused = true)]
+    async fn live_slots_wake_the_line_and_drain_excess_without_revoking_places() {
+        let site = Site::new();
+        let w = site.start();
+        let mut following = Following::new(&w);
+        let cancel = Cancel::default();
+        let first = w.enter("a", None);
+        first.acquire(&cancel).await.unwrap();
+        let second = w.enter("b", None);
+        {
+            let next = second.acquire(&cancel);
+            tokio::pin!(next);
+            assert!(futures::poll!(&mut next).is_pending());
+            site.set(json!({"slots":{"test-a":2}})).await;
+            following
+                .take(
+                    site.h.as_ref(),
+                    site.h.doc_get(RULES).await.unwrap().as_ref(),
+                )
+                .await
+                .unwrap();
+            next.await.unwrap();
+        }
+        following.take(site.h.as_ref(), None).await.unwrap();
+        let third = w.enter("c", None);
+        assert_eq!(w.line.borrow().counts(), (2, 1));
+        drop(first);
+        assert!(futures::poll!(std::pin::pin!(third.acquire(&cancel))).is_pending());
+        drop(second);
+        third.acquire(&cancel).await.unwrap();
+        assert_eq!(w.line.borrow().counts(), (1, 0));
+    }
+
+    fn default_jobs(row: &Value) -> &Value {
+        &row["in_force"]["figures"]["step_jobs"]
     }
 
     #[tokio::test(start_paused = true)]
@@ -521,20 +564,23 @@ mod tests {
         let mut rows = site.h.doc_watch(ROW).await.unwrap();
         let mut next = async || rows.next().await.unwrap().unwrap().value;
         let start = next().await;
-        assert_eq!(*min_jobs(&start), 2, "{start}");
+        assert_eq!(*default_jobs(&start), 8, "{start}");
         assert_eq!(start["in_force"]["rules_revision"], Value::Null);
 
         let good = site
-            .set(json!({"step_min_jobs":{"test-a":4,"test-b":7},"later":{"test-a":1}}))
+            .set(json!({"step_jobs":{"test-a":4,"test-b":7},"later":{"test-a":1}}))
             .await;
         let row = next().await;
-        assert_eq!((min_jobs(&row), &row["refused"]), (&json!(4), &Value::Null));
+        assert_eq!(
+            (default_jobs(&row), &row["refused"]),
+            (&json!(4), &Value::Null)
+        );
         assert_eq!(row["in_force"]["rules_revision"], good);
-        assert_eq!(row["in_force"]["set"], json!({"step_min_jobs":4}));
+        assert_eq!(row["in_force"]["set"], json!({"step_jobs":4}));
         assert_eq!(row["unknown"], json!(["later"]));
 
         // A good value beside a bad one is not taken either.
-        let bad = json!({"step_min_jobs":{"test-a":5},"step_peak_runs":{"test-a":1001}});
+        let bad = json!({"step_jobs":{"test-a":5},"step_peak_runs":{"test-a":1001}});
         let bad = site.set(bad).await;
         let refused = next().await;
         assert_eq!(refused["in_force"], row["in_force"]);
@@ -543,7 +589,7 @@ mod tests {
             refused["refused"],
             json!({"rules_revision":bad,"error":why})
         );
-        assert_eq!(w.lane.step_figures().0["step_min_jobs"], 4);
+        assert_eq!(w.lane.step_figures().0["step_jobs"], 4);
 
         // The command shows what the tester wrote.
         let args = ["test-a".to_owned()];
@@ -575,18 +621,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_host_file_counts_where_the_rules_set_nothing() {
         let site = Site::new();
-        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        site.set(json!({"step_jobs":{"test-a":4}})).await;
         let w = site.start();
         w.follow_figures(site.h.clone()).await;
         let mut rows = site.h.doc_watch(ROW).await.unwrap();
         let before = rows.next().await.unwrap().unwrap().value;
-        assert_eq!(*min_jobs(&before), 4);
+        assert_eq!(*default_jobs(&before), 4);
 
-        site.file("step_min_jobs=9\nstep_backfill_seconds=60");
+        site.file("step_jobs=9\nstep_backfill_seconds=60");
         // As each request of a step reads it.
-        assert!(w.lane.figures_check().line().contains(" step_min_jobs=4 "));
+        assert!(w.lane.figures_check().line().contains(" step_jobs=4 "));
         let row = rows.next().await.unwrap().unwrap().value;
-        assert_eq!(*min_jobs(&row), 4);
+        assert_eq!(*default_jobs(&row), 4);
         assert_eq!(row["in_force"]["figures"]["step_backfill_seconds"], 60);
         assert_eq!(
             row["in_force"]["rules_revision"],
@@ -604,17 +650,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_restart_with_a_bad_set_in_the_rules_has_the_last_good_one() {
         let site = Site::new();
-        let good = site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        let good = site.set(json!({"step_jobs":{"test-a":4}})).await;
         let w = site.start();
         w.follow_figures(site.h.clone()).await;
         w.shutdown().await;
-        let bad = site.set(json!({"step_min_jobs":{"test-a":"4"}})).await;
+        let bad = site.set(json!({"step_jobs":{"test-a":"4"}})).await;
 
         site.file("step_peak_runs=7");
         let w = site.start();
         w.follow_figures(site.h.clone()).await;
         let row = site.row().await;
-        assert_eq!(*min_jobs(&row), 4, "{row}");
+        assert_eq!(*default_jobs(&row), 4, "{row}");
         assert_eq!(row["in_force"]["figures"]["step_peak_runs"], 7);
         assert_eq!(row["in_force"]["rules_revision"], good);
         assert_eq!(row["refused"]["rules_revision"], bad);
@@ -625,11 +671,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn nothing_begins_before_the_rules_and_the_last_good_set_are_read() {
         let mut site = Site::new();
-        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        site.set(json!({"step_jobs":{"test-a":4}})).await;
         let w = site.start();
         w.follow_figures(site.h.clone()).await;
         w.shutdown().await;
-        site.set(json!({"step_min_jobs":{"test-a":"4"}})).await;
+        site.set(json!({"step_jobs":{"test-a":"4"}})).await;
         for unread in [RULES, ROW] {
             let cut = crate::cut::Cut::new(site.h.clone());
             cut.fail_next_read(unread);
@@ -644,7 +690,7 @@ mod tests {
                 site.clock.advance(retry);
                 follow.await;
             }
-            assert_eq!(w.lane.step_figures().0["step_min_jobs"], 4, "{unread}");
+            assert_eq!(w.lane.step_figures().0["step_jobs"], 4, "{unread}");
             w.shutdown().await;
         }
     }
@@ -655,12 +701,12 @@ mod tests {
     async fn a_deletion_older_than_the_value_read_changes_nothing() {
         for dropped in [false, true] {
             let site = Site::new();
-            site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+            site.set(json!({"step_jobs":{"test-a":4}})).await;
             let w = site.start();
             let changes = site.h.doc_watch(RULES).await.unwrap();
             let former = site.rules.doc_get(RULES).await.unwrap().unwrap().revision;
             site.rules.doc_delete(RULES, former).await.unwrap();
-            let at = site.set(json!({"step_min_jobs":{"test-a":5}})).await;
+            let at = site.set(json!({"step_jobs":{"test-a":5}})).await;
             let given = move |d: &hgl_ai_kit::hub::Result<Doc>| {
                 let is_it = d.as_ref().is_ok_and(|d| d.revision.0 == at);
                 futures::future::ready(!(dropped && is_it))
@@ -669,12 +715,12 @@ mod tests {
             cut.give_watch(changes.filter(given).boxed());
             let mut rows = site.h.doc_watch(ROW).await.unwrap();
             let h: &dyn Hub = cut.as_ref();
-            let mut following = Following::new(w.lane.clone());
+            let mut following = Following::new(&w);
             let read = site.memory.gate("get:doc.rules.rules");
             let (watch, ()) = tokio::join!(following.open(h), async {
                 read.reached().await;
                 for _ in 0..5 {
-                    site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+                    site.set(json!({"step_jobs":{"test-a":6}})).await;
                 }
                 read.open();
             });
@@ -687,9 +733,9 @@ mod tests {
                 error = following.follow(h, watch) => panic!("{error}"),
                 two = two => two,
             };
-            // The host file's 2 was never in force.
+            // The host file's 8 was never in force.
             assert_eq!(
-                (min_jobs(&first), min_jobs(&second)),
+                (default_jobs(&first), default_jobs(&second)),
                 (&json!(5), &json!(6))
             );
             w.shutdown().await;
@@ -710,16 +756,16 @@ mod tests {
         ];
         for (deleted, writes, others) in cases {
             let site = Site::new();
-            site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+            site.set(json!({"step_jobs":{"test-a":4}})).await;
             let w = site.start();
             let cut = crate::cut::Cut::new(site.h.clone());
             cut.give_watch(site.h.doc_watch(RULES).await.unwrap());
             let former = site.rules.doc_get(RULES).await.unwrap().unwrap().revision;
             site.rules.doc_delete(RULES, former).await.unwrap();
-            let good = site.set(json!({"step_min_jobs":{"test-a":5}})).await;
+            let good = site.set(json!({"step_jobs":{"test-a":5}})).await;
             let h: &dyn Hub = cut.as_ref();
             let mut rows = site.h.doc_watch(ROW).await.unwrap();
-            let mut following = Following::new(w.lane.clone());
+            let mut following = Following::new(&w);
             let read = site.memory.gate("get:doc.rules.rules");
             let (watch, bad) = tokio::join!(following.open(h), async {
                 read.reached().await;
@@ -756,9 +802,9 @@ mod tests {
                 error = following.follow(h, watch.unwrap()) => panic!("{error}"),
                 row = last => row,
             };
-            // The host file has 2.
-            let jobs = if deleted { 2 } else { 5 };
-            assert_eq!(*min_jobs(&row), jobs, "{writes} {others} {row}");
+            // The host file has 8.
+            let jobs = if deleted { 8 } else { 5 };
+            assert_eq!(*default_jobs(&row), jobs, "{writes} {others} {row}");
             let meanwhile = site.rules.doc_get("doc.rules.meanwhile").await.unwrap();
             assert_eq!(meanwhile.is_some(), others > 0);
             w.shutdown().await;
@@ -769,14 +815,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_good_set_that_was_read_counts_also_when_the_watch_began_before_it() {
         let site = Site::new();
-        site.set(json!({"step_min_jobs":{"test-a":3}})).await;
+        site.set(json!({"step_jobs":{"test-a":3}})).await;
         let w = site.start();
         let cut = crate::cut::Cut::new(site.h.clone());
         cut.give_watch(site.h.doc_watch(RULES).await.unwrap());
-        let good = site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        let good = site.set(json!({"step_jobs":{"test-a":4}})).await;
         let h: &dyn Hub = cut.as_ref();
         let mut rows = site.h.doc_watch(ROW).await.unwrap();
-        let mut following = Following::new(w.lane.clone());
+        let mut following = Following::new(&w);
         let read = site.memory.gate("get:doc.rules.rules");
         let (watch, bad) = tokio::join!(following.open(h), async {
             read.reached().await;
@@ -797,7 +843,7 @@ mod tests {
             error = following.follow(h, watch.unwrap()) => panic!("{error}"),
             row = last => row,
         };
-        assert_eq!(*min_jobs(&row), 4, "{row}");
+        assert_eq!(*default_jobs(&row), 4, "{row}");
         assert_eq!(row["in_force"]["rules_revision"], good);
         w.shutdown().await;
     }
@@ -806,13 +852,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_set_deleted_before_a_bad_one_is_not_the_last_good_one() {
         let site = Site::new();
-        site.set(json!({"step_min_jobs":{"test-a":5}})).await;
+        site.set(json!({"step_jobs":{"test-a":5}})).await;
         let w = site.start();
         let h = site.h.as_ref();
-        let mut following = Following::new(w.lane.clone());
+        let mut following = Following::new(&w);
         let watch = following.open(h).await.unwrap();
         let mut rows = h.doc_watch(ROW).await.unwrap();
-        assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 5);
+        assert_eq!(*default_jobs(&rows.next().await.unwrap().unwrap().value), 5);
         let read = site.rules.doc_get(RULES).await.unwrap().unwrap().revision;
         site.rules.doc_delete(RULES, read).await.unwrap();
         let bad = json!({"step_peak_margin_percent":{"test-a":1001}});
@@ -829,7 +875,7 @@ mod tests {
             error = following.follow(h, watch) => panic!("{error}"),
             row = last => row,
         };
-        assert_eq!(*min_jobs(&row), 2, "{row}");
+        assert_eq!(*default_jobs(&row), 8, "{row}");
         w.shutdown().await;
     }
 
@@ -842,7 +888,7 @@ mod tests {
         let h = site.h.as_ref();
         let mut past = Vec::new();
         for jobs in [4, 5] {
-            site.set(json!({"step_min_jobs":{"test-a":jobs}})).await;
+            site.set(json!({"step_jobs":{"test-a":jobs}})).await;
             let doc = h.doc_get(RULES).await.unwrap().unwrap();
             site.rules.doc_delete(RULES, doc.revision).await.unwrap();
             let mut gone = doc.clone();
@@ -855,12 +901,12 @@ mod tests {
             let held: Vec<_> = past[from..].iter().cloned().map(Ok).collect();
             let later = h.doc_watch(RULES).await.unwrap();
             let changes = stream::iter(held).chain(later).boxed();
-            let mut following = Following::new(w.lane.clone());
+            let mut following = Following::new(&w);
             following.take(h, taken).await.unwrap();
             following.taken = taken.cloned();
             let mut rows = h.doc_watch(ROW).await.unwrap();
             let first = rows.next().await.unwrap().unwrap().value;
-            assert_eq!(*min_jobs(&first), if taken.is_some() { 5 } else { 2 });
+            assert_eq!(*default_jobs(&first), if taken.is_some() { 5 } else { 8 });
             let follow = following.follow(h, changes);
             tokio::pin!(follow);
             let mut next = async || {
@@ -870,14 +916,14 @@ mod tests {
                 }
             };
             if taken.is_some() {
-                assert_eq!(*min_jobs(&next().await), 2);
+                assert_eq!(*default_jobs(&next().await), 8);
             }
             // Nothing between: neither 4 nor 5 was in force again.
-            site.set(json!({"step_min_jobs":{"test-a":6}})).await;
-            assert_eq!(*min_jobs(&next().await), 6);
+            site.set(json!({"step_jobs":{"test-a":6}})).await;
+            assert_eq!(*default_jobs(&next().await), 6);
             let now = site.rules.doc_get(RULES).await.unwrap().unwrap();
             site.rules.doc_delete(RULES, now.revision).await.unwrap();
-            assert_eq!(*min_jobs(&next().await), 2);
+            assert_eq!(*default_jobs(&next().await), 8);
         }
         w.shutdown().await;
     }
@@ -889,13 +935,13 @@ mod tests {
         let site = Site::new();
         let w = site.start();
         let h = site.h.as_ref();
-        let mut following = Following::new(w.lane.clone());
+        let mut following = Following::new(&w);
         let watch = following.open(h).await.unwrap();
         let mut rows = h.doc_watch(ROW).await.unwrap();
-        assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 2);
-        let good = json!({"step_min_jobs":{"test-a":4}});
+        assert_eq!(*default_jobs(&rows.next().await.unwrap().unwrap().value), 8);
+        let good = json!({"step_jobs":{"test-a":4}});
         let good = site.set(good).await;
-        let bad = json!({"step_min_jobs":{"test-a":5},"step_peak_margin_percent":{"test-a":1001}});
+        let bad = json!({"step_jobs":{"test-a":5},"step_peak_margin_percent":{"test-a":1001}});
         let mut newest = 0;
         for _ in 0..5 {
             newest = site.set(bad.clone()).await;
@@ -912,7 +958,7 @@ mod tests {
             error = following.follow(h, watch) => panic!("{error}"),
             row = last => row,
         };
-        assert_eq!(*min_jobs(&row), 4, "{row}");
+        assert_eq!(*default_jobs(&row), 4, "{row}");
         assert_eq!(row["in_force"]["rules_revision"], good);
         w.shutdown().await;
     }
@@ -929,11 +975,11 @@ mod tests {
                 site.memory.cut("stream:KV_doc_rules", 0);
             }
             let cut = crate::cut::Cut::new(site.h.clone());
-            let mut following = Following::new(w.lane.clone());
+            let mut following = Following::new(&w);
             let mut watch = following.open(cut.as_ref()).await.unwrap();
             let mut rows = site.h.doc_watch(ROW).await.unwrap();
-            assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 2);
-            let good = site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+            assert_eq!(*default_jobs(&rows.next().await.unwrap().unwrap().value), 8);
+            let good = site.set(json!({"step_jobs":{"test-a":4}})).await;
             let bad = json!({"step_peak_margin_percent":{"test-a":1001}});
             let mut newest = 0;
             if ended {
@@ -970,7 +1016,7 @@ mod tests {
                 () = &mut run => unreachable!("it runs on"),
                 row = last => row,
             };
-            assert_eq!(*min_jobs(&row), 4, "{row}");
+            assert_eq!(*default_jobs(&row), 4, "{row}");
             assert_eq!(row["in_force"]["rules_revision"], good);
             w.shutdown().await;
         }
@@ -986,13 +1032,13 @@ mod tests {
                 site.memory.cut("stream:KV_doc_rules", 0);
             }
             let cut = crate::cut::Cut::new(site.h.clone());
-            let mut following = Following::new(w.lane.clone());
+            let mut following = Following::new(&w);
             let watch = following.open(cut.as_ref()).await.unwrap();
             let mut rows = site.h.doc_watch(ROW).await.unwrap();
             cut.fail_next_read(RULES);
             // The set and the new bucket are of one time.
             site.clock.advance(chrono::Duration::seconds(1));
-            site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+            site.set(json!({"step_jobs":{"test-a":4}})).await;
             let run = following.run(cut.clone(), Ok(watch));
             tokio::pin!(run);
             tokio::select! {
@@ -1012,12 +1058,12 @@ mod tests {
                     }
                     row = rows.next() => row.unwrap().unwrap().value,
                 };
-                assert_ne!(*min_jobs(&row), 4, "{row}");
-                if *min_jobs(&row) == 6 {
+                assert_ne!(*default_jobs(&row), 4, "{row}");
+                if *default_jobs(&row) == 6 {
                     break;
                 }
                 if row["refused"]["rules_revision"] == newest {
-                    site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+                    site.set(json!({"step_jobs":{"test-a":6}})).await;
                 }
             }
             w.shutdown().await;
@@ -1072,19 +1118,19 @@ mod tests {
         let mut rows = site.h.doc_watch(ROW).await.unwrap();
         rows.next().await.unwrap().unwrap();
         site.memory.cut(ROW, 0);
-        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        site.set(json!({"step_jobs":{"test-a":4}})).await;
         // Armed once the write has failed.
         let retry = site.waits.recv().await.unwrap();
         assert_eq!(retry, chrono::Duration::seconds(60));
-        assert_eq!(w.lane.step_figures().0["step_min_jobs"], 4);
-        assert_eq!(*min_jobs(&site.row().await), 2);
+        assert_eq!(w.lane.step_figures().0["step_jobs"], 4);
+        assert_eq!(*default_jobs(&site.row().await), 8);
         site.clock.advance(retry);
         let row = rows.next().await.unwrap().unwrap().value;
-        assert_eq!(*min_jobs(&row), 4);
+        assert_eq!(*default_jobs(&row), 4);
 
         // The bucket is made again: its revisions start again below the one in force.
         site.memory.remake_stream("KV_doc_rules");
-        site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+        site.set(json!({"step_jobs":{"test-a":6}})).await;
         // Each event that comes during a wait arms it anew, so this may be more than one.
         let row = loop {
             tokio::select! {
@@ -1092,7 +1138,92 @@ mod tests {
                 wait = site.waits.recv() => site.clock.advance(wait.unwrap()),
             }
         };
-        assert_eq!(*min_jobs(&row), 6);
+        assert_eq!(*default_jobs(&row), 6);
+        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_failure_follows_rules_and_host_file_and_refuses_bad_values() {
+        let site = Site::new();
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        let mut next = async || rows.next().await.unwrap().unwrap().value;
+
+        let start = next().await;
+        assert_eq!(
+            start["in_force"]["figures"]["after_failure"],
+            "finish-running"
+        );
+        assert_eq!(start["in_force"]["figures"]["after_failure_minutes"], 5);
+
+        // Rules document overrides the host file for this host only.
+        let good = site
+            .set(json!({
+                "after_failure": {"test-a": "stop", "test-b": "go-on"},
+                "after_failure_minutes": {"test-a": 10},
+            }))
+            .await;
+        let row = next().await;
+        assert_eq!(row["in_force"]["figures"]["after_failure"], "stop");
+        assert_eq!(row["in_force"]["figures"]["after_failure_minutes"], 10);
+        assert_eq!(
+            row["in_force"]["set"],
+            json!({"after_failure": "stop", "after_failure_minutes": 10})
+        );
+        assert_eq!(row["in_force"]["rules_revision"], good);
+        assert_eq!(row["refused"], Value::Null);
+        assert!(
+            w.lane
+                .figures_check()
+                .line()
+                .contains("after_failure=stop after_failure_minutes=10")
+        );
+
+        // A bad value is refused and keeps the last good set in force.
+        let bad = site
+            .set(json!({
+                "after_failure": {"test-a": "invalid"},
+                "after_failure_minutes": {"test-a": 2},
+            }))
+            .await;
+        let refused = next().await;
+        assert_eq!(refused["in_force"], row["in_force"]);
+        assert_eq!(refused["refused"]["rules_revision"], bad);
+
+        // Host file change takes effect once rules clear the override.
+        let dir = site.dir.path();
+        let text = format!(
+            "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n\
+             after_failure='go-on'\nafter_failure_minutes=3\n\
+             [tester.resources]\nconcurrency=1\nstep_reserve_gib=0\n"
+        );
+        std::fs::write(dir.join("host.toml"), text).unwrap();
+        // While rules still override, reading the host file leaves rules in force.
+        assert_eq!(
+            w.lane.figures().after_failure,
+            crate::config::AfterFailure::Stop
+        );
+        site.set(json!({})).await;
+        let reverted = next().await;
+        assert_eq!(reverted["in_force"]["figures"]["after_failure"], "go-on");
+        assert_eq!(reverted["in_force"]["figures"]["after_failure_minutes"], 3);
+        assert_eq!(reverted["refused"], Value::Null);
+
+        // A subsequent host file edit updates the reported row directly.
+        let text = format!(
+            "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n\
+             after_failure='finish-running'\nafter_failure_minutes=0\n\
+             [tester.resources]\nconcurrency=1\nstep_reserve_gib=0\n"
+        );
+        std::fs::write(dir.join("host.toml"), text).unwrap();
+        let _ = w.lane.figures();
+        let updated = next().await;
+        assert_eq!(
+            updated["in_force"]["figures"]["after_failure"],
+            "finish-running"
+        );
+        assert_eq!(updated["in_force"]["figures"]["after_failure_minutes"], 0);
         w.shutdown().await;
     }
 }

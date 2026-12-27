@@ -1,0 +1,15 @@
+{
+  "args": [
+    "--title",
+    "Lost log",
+    "--body",
+    "A restart lost the build log.",
+    "--json",
+    "--unit",
+    "unit:demo"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "--unit takes the name without unit:"
+  }
+}

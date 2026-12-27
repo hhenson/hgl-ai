@@ -32,6 +32,8 @@ pub struct Context<'a> {
 /// for the role's.
 const OTHERS: &str = "This is text from others on the forge, each piece with its author.";
 
+const REVIEW_REUSE: &str = include_str!("../skills/review-reuse.md");
+
 /// The role's merge of main.
 pub enum Merge {
     /// It waits for its commit: the base, what is left to settle and, where that is
@@ -140,7 +142,8 @@ fn skills(s: &mut String, ready: &Ask, relay: bool, record: &str) {
             "Read the log of a build or a test run\n",
             include_str!("../skills/logs.md"),
             "Look up and propose issues\n",
-            include_str!("../skills/issues.md")
+            include_str!("../skills/issues.md"),
+            include_str!("../skills/issue-show.md")
         )
     } else {
         ""
@@ -189,7 +192,8 @@ pub fn tests(j: &Job, open: &Open, limits: &Limits, relay: bool) -> String {
             "Read the log of a build or a test run\n",
             include_str!("../skills/logs.md"),
             "Look up and propose issues\n",
-            include_str!("../skills/issues.md")
+            include_str!("../skills/issues.md"),
+            include_str!("../skills/issue-show.md")
         ));
     }
     s.push_str(&crate::open::told(j, limits));
@@ -247,6 +251,7 @@ pub fn review(
     scope: &Scope,
     given: Option<&Given>,
     limits: &Limits,
+    relay: bool,
 ) -> String {
     let b = &j.binding;
     let mut s = format!(
@@ -265,6 +270,7 @@ pub fn review(
     );
     s.push_str("The author's Ready starts with one plain sentence for the owner: what the change lets the user do, or what no longer goes wrong. If you have it and it says what the change does not do, that is a finding.\n");
     review_rounds(&mut s, r, scope);
+    s.push_str(REVIEW_REUSE);
     let mut receipt = json!({"repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.seat,"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
     if let Some(base) = &r.stamp.review_base {
@@ -275,6 +281,12 @@ pub fn review(
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
     s.push_str(&crate::open::told(j, limits));
+    if relay {
+        s.push_str(concat!(
+            "Read an issue\n",
+            include_str!("../skills/issue-show.md")
+        ));
+    }
     if r.stamp.round > 1 && j.resume().is_some() {
         new_comments(j, given, limits, &mut s);
     }
@@ -376,7 +388,7 @@ fn comments(which: &str, said: Vec<&Value>, limits: &Limits, s: &mut String) {
     }
     let _ = writeln!(
         s,
-        "{} of {} comments are left out, as they do not fit ({}): {named}. No command of this turn reads them.",
+        "{} of {} comments are left out, as they do not fit ({}): {named}.",
         left_out.len(),
         all,
         limits.shown_counts(&[&COMMENT_BYTES])
@@ -404,6 +416,7 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool)
         scope.main
     );
     s.push_str("The architect's bar applies to this change. Read the whole assigned diff and judge it against the agreed design, the contracts and the recorded rulings. A reviewer checks it for defects apart from this. An earlier sign-off covers its own head only.\n");
+    s.push_str(REVIEW_REUSE);
     let receipt = json!({"kind":"signoff","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
     let _ = writeln!(
@@ -426,12 +439,14 @@ const ASK: &str = concat!("Ask the owner\n", include_str!("../skills/ask-control
 /// A question in a turn that owes the coordinator an answer.
 const BESIDE_AN_ANSWER: &str = "A question to the owner is not that answer. If yours rests on one, send the question and then the blocked note, which names its ID. The turn that brings the owner's answer takes no sign-off and no agreement.\n";
 
-/// The debugger's turn for one build or test run (hgl-ai#5371). `build` is the build output
+/// The debugger's turn for one build or test run (hgl-ai#5371), or for the answer to a build
+/// of its own edits (hgl-ai#5394). `build` is the build output
 /// that tree gave the copy, where it has some.
 pub fn debug(
     j: &Job,
     asked: &crate::debug::Asked,
     head: &str,
+    trial: &crate::debug::Trial<'_>,
     build: Option<&std::path::Path>,
     limits: &Limits,
 ) -> String {
@@ -441,8 +456,13 @@ pub fn debug(
         "run" => ("test run", "test"),
         _ => ("build", "build"),
     };
+    let at = if trial.edited {
+        "which has your edits so far on top of what was built"
+    } else {
+        "which is what was built"
+    };
     let mut s = format!(
-        "You are seat `{}` (debugger) on host `{}`, running {} with {} model `{}`.\nFind why {what} {work} of task {}#{} failed, for the seat that asked in the note below (ask {}). The current directory is the task's debug tree, a copy of your own at commit {head}, which is what was built. Git is not available in this turn.\n",
+        "You are seat `{}` (debugger) on host `{}`, running {} with {} model `{}`.\nFind why {what} {work} of task {}#{} failed, for the seat that asked in the note below (ask {}). The current directory is the task's debug tree, a copy of your own at commit {head}, {at}. Git is not available in this turn.\nThe role commits your edits and pushes them to the probe branch `{}` at turn end. {HYGIENE} Return a JSON handoff with done, next, open, found and a layer array of {{layer, line, rests_on}}.\n",
         j.serves(),
         b.host,
         b.runtime,
@@ -450,12 +470,25 @@ pub fn debug(
         b.model,
         j.repo(),
         j.issue(),
-        asked.ask
+        asked.ask,
+        trial.branch
     );
     let _ = write!(
         s,
         "Find the cause\n- Start with the log: `hgl-ai {group} log {work}` prints the end of the first step that failed.\n"
     );
+    if let Some(run) = trial.run {
+        let _ = writeln!(
+            s,
+            "- The last build that you asked for is {run}. A result of another build is not of your edits."
+        );
+    }
+    if let Some(why) = trial.dropped {
+        let _ = writeln!(
+            s,
+            "- Files of your last turn were refused. They are gone, and the probe branch lacks them: {why}"
+        );
+    }
     if let Some(dir) = build {
         let _ = writeln!(
             s,
@@ -465,10 +498,11 @@ pub fn debug(
     }
     let _ = write!(
         s,
-        "{}Read the log of a build or a test run\n{}Look up and propose issues\n{}",
+        "{}Read the log of a build or a test run\n{}Look up and propose issues\n{}{}",
         include_str!("../skills/debugger.md"),
         include_str!("../skills/logs.md"),
-        include_str!("../skills/issues.md")
+        include_str!("../skills/issues.md"),
+        include_str!("../skills/issue-show.md")
     );
     s.push_str(&crate::open::told(j, limits));
     if j.resume().is_none() && j.thread.is_none() {
@@ -702,7 +736,8 @@ pub fn deputy(j: &Job, read: &deputy::Read, limits: &Limits, relay: bool) -> Str
     if relay {
         let _ = write!(
             s,
-            "Commands that read from this turn\n{}",
+            "Commands that read from this turn\n{}{}",
+            include_str!("../skills/issue-show.md"),
             include_str!("../skills/deputy-commands.md")
         );
     } else if crate::open::readable(j, limits).is_empty() {
@@ -1024,6 +1059,7 @@ pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) ->
         scope.main
     );
     s.push_str(items);
+    s.push_str(REVIEW_REUSE);
     s.push_str(include_str!("../skills/read.md"));
     let answer = json!({"kind":"contract-read","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
@@ -1286,7 +1322,6 @@ mod tests {
             "1 of 2 comments are left out",
             "seat-0 at 2026-12-19T10:00:00Z (",
             "[roles] comment_bytes is 1024",
-            "No command of this turn reads them",
         ] {
             assert!(s.contains(part), "{part}: {s}");
         }
@@ -1378,6 +1413,7 @@ mod tests {
             "hgl-ai build log BUILD",
             "hgl-ai test log RUN",
             "hgl-ai issues find WORDS",
+            "hgl-ai issues show REPO#N",
             "hgl-ai issue new --title",
         ] {
             assert!(with.contains(command) && !without.contains(command));

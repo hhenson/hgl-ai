@@ -221,6 +221,36 @@ async fn opened_before(hub: &dyn Hub, line: &Line, end: u64) -> Result<Option<u6
     Ok(None)
 }
 
+/// An issue opening alone does not prove a boundary: its PR can stay open
+/// throughout. Require the coordinator's recorded end after the older work.
+async fn ended_between(
+    hub: &dyn Hub,
+    line: &Line,
+    owner: &Task,
+    after: u64,
+    before: u64,
+    reads: usize,
+) -> Result<bool> {
+    let mut rows = line.of("evt.coordinator.decision");
+    rows.retain(|(_, at)| after < *at && *at < before);
+    let Some(events) = kept(hub, &rows, reads).await? else {
+        return Ok(false);
+    };
+    Ok(events.iter().any(|m| {
+        m.env.sender == "coordinator"
+            && m.env.v == 2
+            && m.env.about.as_ref().is_some_and(|a| {
+                a.repo.as_deref() == Some(owner.repo.as_str()) && a.issue == Some(owner.issue)
+            })
+            && m.body["rule"] == "task-end"
+            && m.body["state"] == "applied"
+            && matches!(m.body["action"].as_str(), Some("closed" | "landed"))
+            && m.body["trigger"]
+                .as_u64()
+                .is_some_and(|at| at == 0 || after < at && at < before)
+    }))
+}
+
 /// Where the pull request landed, by the timeline of its task.
 enum Landing {
     At(u64),
@@ -360,7 +390,10 @@ async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules, reads: usize) -> Result<
     {
         // The turns of an earlier life wrote another change.
         let (early, late) = turns.split_at(turns.partition_point(|m| m.place.seq < began));
-        if !early.is_empty() && !joined(early, late) {
+        if let Some(last) = early.last()
+            && !joined(early, late)
+            && ended_between(hub, &line, &owner, last.place.seq, began, reads).await?
+        {
             found = chain(late, &owner, head, rules).or(found);
         }
     }
@@ -706,14 +739,7 @@ impl Handling<'_> {
         let revision = rules_doc.revision;
         let rules: Rules = serde_json::from_value(rules_doc.value)?;
         let mut snapshot = j.snapshot(hub).await?;
-        j.row.proofs.restore(&mut snapshot);
-        // A retry competes for its own reservation, never against it.
-        if let Some(order) = &j.row.routing.review
-            && let Some((w, b)) = &order.intent.reviewer
-            && snapshot.pending.get(w) == Some(b)
-        {
-            snapshot.pending.remove(w);
-        }
+        j.row.restore_review_proofs(&mut snapshot);
         let mut work = j.row.work.clone();
         work.writers.extend(landed.writers.iter().cloned());
         work.class = Some(landed.class.complexity);
@@ -776,21 +802,8 @@ impl Handling<'_> {
                     if landed.writers.contains(family) {
                         return Err(format!("{family} wrote the change"));
                     }
-                    let prospective = Receipt {
-                        seq: u64::MAX,
-                        seat: key.clone(),
-                        family: family.into(),
-                        model: model.into(),
-                        effort: row.proofs.effort(&w, b, family, pool.snapshot),
-                        runtime: KnownFact::Unknown("not recorded by receipt".into()),
-                        proof: ProofFact::Proven {
-                            kind: Proof::Bridge,
-                            note: None,
-                        },
-                        main: MainFact::Current,
-                        carry: Carry::Exact,
-                        verdict: "clean".into(),
-                    };
+                    let prospective =
+                        row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
                     refuses(&prospective).map_or(Ok(()), Err)
                 })?;
                 let reason = format!(
@@ -1040,7 +1053,7 @@ impl Handling<'_> {
                     let want = Intent::refused(&plan.change, &plan.rules, why, bytes);
                     let new = j.row.routing.await_usage(at, plan.spent);
                     let old = j.row.routing.review.as_ref();
-                    let old = old.filter(|o| o.matches(&want, plan.revision));
+                    let old = old.filter(|o| o.matches(&want, Some(plan.revision)));
                     let done = match old.map(|o| o.sent) {
                         // It is on record.
                         Some(true) => {
@@ -1050,7 +1063,11 @@ impl Handling<'_> {
                             Ok(())
                         }
                         Some(false) => {
-                            if let Some(old) = &mut j.row.routing.review {
+                            // A published decision includes the rules revision.
+                            if let Some(old) = &mut j.row.routing.review
+                                && old.revision != plan.revision
+                                && hub.fetch(&old.id).await?.is_none()
+                            {
                                 old.revision = plan.revision;
                             }
                             *rev = j.save(hub, Some(*rev)).await?;

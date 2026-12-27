@@ -26,6 +26,8 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, compact};
 
 pub mod cred;
+mod load;
+pub use load::one_minute_load;
 mod held;
 pub mod memory;
 pub mod nats;
@@ -169,6 +171,10 @@ pub struct Envelope {
     /// Set only by the hub on delivery from the unit's private pass subject.
     #[serde(skip)]
     pub(crate) passed: bool,
+    /// Of a request that is passed: how often its choice of host was changed. Each choice
+    /// has a copy of its own at the hub, which stores one pass once. Never sent.
+    #[serde(skip)]
+    pub(crate) moves: u32,
     /// A request: the time until which its sender waits. One received later is refused.
     #[serde(
         default,
@@ -548,6 +554,52 @@ pub struct Message {
     pub place: Place,
 }
 
+/// The validated routing information needed to replace a reply. It omits the request
+/// body and carries its binding, including any private forwarding provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyTarget {
+    pub(crate) kind: String,
+    pub(crate) id: String,
+    pub(crate) subject: String,
+    pub(crate) binding: String,
+    pub(crate) place: Place,
+    pub(crate) about: Option<About>,
+}
+
+impl ReplyTarget {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    fn check_route(kind: &str, place: &Place) -> Result<()> {
+        check_name("req", kind)?;
+        if place.stream != memory::REQUESTS {
+            return Err(HubError::Invalid(format!("{place} is not a request place")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        Self::check_route(&self.kind, &self.place)?;
+        if self.binding.len() != 64
+            || !self
+                .binding
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err(HubError::Invalid(format!(
+                "request {} has an invalid reply binding",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The form on the hub: the place is the hub's and is not in the bytes. A message is
 /// exactly `env` and `body` (`contracts/README.md`).
 #[derive(Serialize, Deserialize)]
@@ -578,6 +630,26 @@ enum NoteTarget<'a> {
 }
 
 impl Message {
+    /// Keep enough of this request to replace its reply after the request itself is gone.
+    pub fn reply_target(&self) -> Result<ReplyTarget> {
+        ReplyTarget::check_route(&self.env.kind, &self.place)?;
+        let subject =
+            self.env.reply.clone().ok_or_else(|| {
+                HubError::NoRoute(format!("request {} has no reply", self.env.id))
+            })?;
+        Ok(ReplyTarget {
+            kind: self.env.kind.clone(),
+            id: self.env.id.clone(),
+            subject,
+            binding: binding(self),
+            place: self.place.clone(),
+            about: self.env.about.clone().map(|mut about| {
+                about.extra.clear();
+                about
+            }),
+        })
+    }
+
     /// When the hub stored this record. Both hubs supply it on requests
     /// and replies, including redelivery. Use `place.seq` for stream order.
     /// Decoding wire bytes with a bare [`Place::new`] gives `None`.
@@ -686,8 +758,11 @@ impl Message {
 pub struct Draft {
     pub kind: String,
     pub v: u32,
-    /// `None`: a new id. The same id publishes once, and asks a request again.
+    /// `None`: a new id. The same id publishes once in a day ([`Hub::publish`]), and asks
+    /// a request again.
     pub id: Option<String>,
+    /// Require this sequence at the tail of the event stream when appending.
+    pub expected_events_tail: Option<u64>,
     pub about: Option<About>,
     pub seat: Option<String>,
     pub seat_parts: Option<Seat>,
@@ -704,6 +779,7 @@ impl Draft {
             kind: kind.into(),
             v: 1,
             id: None,
+            expected_events_tail: None,
             about: None,
             seat: None,
             seat_parts: None,
@@ -717,6 +793,11 @@ impl Draft {
 
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    pub fn expected_events_tail(mut self, seq: u64) -> Self {
+        self.expected_events_tail = Some(seq);
         self
     }
 
@@ -774,6 +855,7 @@ impl Draft {
             role: self.role,
             host: self.host,
             passed: false,
+            moves: 0,
             until: None,
             reply: None,
             extra: Map::new(),
@@ -1049,10 +1131,18 @@ pub trait Hub: Send + Sync {
     /// The clock that stamps the envelope and that a request's `until` is read against.
     fn clock(&self) -> Arc<dyn Clock>;
 
-    /// Publish an event, `evt.<unit>.<name>`, once for its id.
+    /// Publish an event, `evt.<unit>.<name>`, once for its id, which holds for
+    /// [`DUPLICATE_WINDOW`](crate::testing::layout::DUPLICATE_WINDOW) (a day) from when the hub stored it: under an id used again later
+    /// it is another message. That is far more than the longest that an `unskip` takes to be
+    /// taken over, three times [`Service::retry`](crate::Service::retry) (90 s by default), so
+    /// what each of its attempts publishes under one id is there once.
+    /// A new event with an expected tail is appended only if the event stream is
+    /// at that sequence. A mismatch returns [`HubError::Conflict`]. A duplicate
+    /// within the window still returns the original receipt.
     async fn publish(&self, event: Draft) -> Result<SendReceipt>;
 
-    /// Send a note, of kind `note.<kind>`, to `note.<seat>`, once for its id.
+    /// Send a note, of kind `note.<kind>`, to `note.<seat>`, once for its id as
+    /// [`publish`](Self::publish).
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt>;
 
     /// Send to `note.<key>`. Use [Seat::note_filters] to take the notes of this seat.
@@ -1067,14 +1157,29 @@ pub trait Hub: Send + Sync {
     async fn requests(&self, unit: &str) -> Result<Deliveries>;
 
     /// Give an unaddressed request to one instance of this same unit, once for
-    /// its kind and id. The caller acknowledges the original after this succeeds.
+    /// its kind and id, and again where the kit moved it from an instance that is away.
+    /// The caller settles the original after this succeeds.
     async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt>;
 
     /// Answer a request on its envelope's `reply`, with the kind [`reply_kind`]; `body`
-    /// is `contracts/common/reply.v1`. It replaces the reply that the subject holds. Only
-    /// the kit's own refusal as late (`way::is_late`) leaves that one: the hub decides it
-    /// in the one step that stores a reply, so that a wrapper of a hub has nothing to do.
+    /// is `contracts/common/reply.v1`. It replaces the reply that the subject holds.
+    /// The kit's own late refusal uses the same condition as [`Self::answer_if_empty`].
     async fn answer(&self, request: &Message, body: Value) -> Result<()>;
+
+    /// Answer only if the subject still holds no reply when the hub applies the write.
+    /// If a reply is already there, leave it in place and return success.
+    async fn answer_if_empty(&self, _request: &Message, _body: Value) -> Result<()> {
+        Err(HubError::Invalid(
+            "conditional replies are unsupported".into(),
+        ))
+    }
+
+    /// Replace the reply of a request whose routing and binding were saved earlier.
+    async fn replace_reply(&self, _target: &ReplyTarget, _body: Value) -> Result<()> {
+        Err(HubError::Invalid(
+            "saved reply targets are unsupported".into(),
+        ))
+    }
 
     /// [`Self::answer`], which itself leaves the reply that is there where the body is the
     /// kit's refusal as late. The kit does not call this: it is here for the wrappers of a
@@ -1410,6 +1515,28 @@ pub fn covers(allowed: &str, wanted: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_reply_target_keeps_the_original_binding_after_a_pass() {
+        let clock = crate::clock::ScriptedClock::at_epoch();
+        let (mut env, body) =
+            Draft::new("req.builder.artifact", serde_json::json!({"step":"report"}))
+                .stamp("tester", &clock);
+        env.reply = Some("_reply.builder.test.reply".into());
+        let original = Message {
+            env,
+            body,
+            place: Place::new("REQ", 1),
+        };
+        let mut passed = original.to_host("host-a").unwrap();
+        passed.place = Place::new("REQ", 2);
+        let saved = serde_json::to_value(passed.reply_target().unwrap()).unwrap();
+        let saved: ReplyTarget = serde_json::from_value(saved).unwrap();
+        let wire = Message::decode(&passed.encode(), passed.place.clone()).unwrap();
+        assert_eq!(saved.binding, binding(&original));
+        assert_eq!(saved.place, passed.place);
+        assert_ne!(saved.binding, binding(&wire));
+    }
 
     #[test]
     fn a_filter_covers_what_it_matches() {

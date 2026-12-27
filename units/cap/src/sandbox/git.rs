@@ -102,6 +102,18 @@ impl GitBoundary {
         }
         Root::open(&self.locks).is_ok_and(|locks| locks.within(write) || write.within(&locks))
     }
+
+    /// Whether a fresh scratch directory created inside `parent` would intersect the
+    /// shared clone store, this worktree's metadata, or `clones/.locks`.
+    pub(super) fn overlaps_child_in(&self, parent: &Root) -> bool {
+        if parent.within(&self.common) || parent.within(&self.gitdir) {
+            return true;
+        }
+        if parent.path == self.locks || parent.path.starts_with(&self.locks) {
+            return true;
+        }
+        Root::open(&self.locks).is_ok_and(|locks| parent.within(&locks))
+    }
 }
 
 /// Read-only Git store grants and credential-free config projection for one

@@ -37,25 +37,88 @@ impl Worker {
         self.lane.here.runs(v) || !self.peers(h).values().any(|p| p.runs(v))
     }
 
-    /// The tester for a new run of `v`. This one is up, so it comes first.
-    async fn place(&self, h: &dyn Hub, v: &Value) -> Result<Option<String>> {
-        if self.lane.here.runs(v) {
-            return Ok(Some(self.lane.cfg.host.clone()));
-        }
+    pub(super) async fn place(&self, h: &dyn Hub, v: &Value) -> Result<Option<String>> {
+        Ok(self.ranked(h, v).await.into_iter().next())
+    }
+
+    /// Include the local tester in the same comparison as eligible peers.
+    async fn ranked(&self, h: &dyn Hub, v: &Value) -> Vec<String> {
         let mut able = self.peers(h);
+        able.insert(self.lane.cfg.host.clone(), self.lane.here.clone());
         able.retain(|_, p| p.runs(v));
-        let mut able: Vec<String> = able.into_keys().collect();
-        if able.len() > 1 {
-            // The load only ranks those that can: without it the first one is as good.
-            match records(h).await {
-                Ok(rows) => able.sort_by_cached_key(|host| {
-                    let of = |r: &&Value| pending(r) && r["host"] == **host;
-                    rows.iter().filter(of).count()
-                }),
-                Err(e) => tracing::warn!(%e, "cannot compare the load of the testers"),
-            }
+        if able.len() <= 1 {
+            return able.into_keys().collect();
         }
-        Ok(able.into_iter().next())
+        let mut saved = None;
+        let mut choices = Vec::new();
+        for host in able.into_keys() {
+            let here = host == self.lane.cfg.host;
+            let live = here || self.seen(h, &host).await;
+            let (slots, used) = if here {
+                let line = self.line.borrow();
+                (line.limit(), line.counts().0 as u64)
+            } else {
+                let name = format!("{}{host}", resources::IN_FORCE);
+                let row = h
+                    .doc_get(&name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|doc| doc.value)
+                    .unwrap_or_default();
+                let slots = row["in_force"]["figures"]["slots"].as_u64().unwrap_or(1);
+                let used = match row["used"].as_u64() {
+                    Some(used) => used,
+                    None => {
+                        let runs = match &saved {
+                            Some(runs) => runs,
+                            None => saved.insert(records(h).await.unwrap_or_default()),
+                        };
+                        runs.iter()
+                            .filter(|r| pending(r) && r["host"] == host)
+                            .count() as u64
+                    }
+                };
+                (slots, used)
+            };
+            let load = resources::load(h, &host)
+                .await
+                .map_or(u64::MAX, f64::to_bits);
+            choices.push((!live, used >= slots, load, used, !here, host));
+        }
+        choices.sort_unstable();
+        choices
+            .into_iter()
+            .map(|(_, _, _, _, _, host)| host)
+            .collect()
+    }
+
+    /// Each better-placed tester gets one interval to claim the work itself.
+    /// A saved claim ends every wait, even if the owner is still selecting builds.
+    pub(super) async fn existing_or_peer_claim(
+        &self,
+        h: &dyn Hub,
+        name: &str,
+        platform: &Value,
+    ) -> Result<Option<Doc>> {
+        if let Some(saved) = h.doc_get(name).await? {
+            return Ok(Some(saved));
+        }
+        let order = self.ranked(h, platform).await;
+        let rank = order
+            .iter()
+            .position(|host| host == &self.lane.cfg.host)
+            .unwrap_or(0);
+        if rank == 0 {
+            return Ok(None);
+        }
+        let clock = h.clock();
+        let end = clock.now() + chrono::Duration::seconds(rank as i64);
+        tokio::select! {
+            biased;
+            saved = visible_run(h, name) => saved.map(Some),
+            _ = clock.until(end) => Ok(None),
+        }
     }
 
     /// The host that should act on a request that names none. `None` is this

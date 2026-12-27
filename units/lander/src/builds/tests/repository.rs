@@ -90,6 +90,66 @@ impl Gate {
 }
 
 #[tokio::test]
+async fn the_train_proves_the_comparison_of_the_actual_work_even_with_no_skips() {
+    let mut g = Gate::planned(json!([{"name":"unit"}]));
+    let paths = BTreeSet::from(["layers.toml".into(), "docs/b".into()]);
+    g.change = Some(
+        Change::union("", &[], &paths, &paths)
+            .unwrap()
+            .for_train("this".into()),
+    );
+    g.refused("another train").await;
+    g.build["asked"]["request"]["env"]["id"] = json!("gate-this-id");
+    g.pass().await.unwrap();
+    // The gate restates work prepared with A already in its analyser base.
+    g.maker["compared"] = json!("f".repeat(40));
+    g.refused("against published main").await;
+    g.maker["compared"] = g.build["base_sha"].clone();
+    g.without("compared");
+    g.refused("against published main").await;
+}
+
+#[tokio::test]
+async fn a_release_in_the_first_member_still_needs_its_steps_at_the_tip() {
+    let mut g = Gate::planned(json!([{"name":"unit"}, by_on("full")]));
+    let a = BTreeSet::from(["docs/releases/a".into()]);
+    let b = BTreeSet::from(["docs/releases/b".into(), "src/b".into()]);
+    let paths = &a | &b;
+    g.build["asked"]["request"]["env"]["id"] = json!("gate-this-id");
+    g.change = Some(
+        Change::union(RELEASE, &[a], &b, &paths)
+            .unwrap()
+            .for_train("this".into()),
+    );
+    g.refused("[release] steps did not pass").await;
+}
+
+#[test]
+fn ordinary_changes_can_share_a_gate_unless_a_member_edits_the_recipe() {
+    let src = BTreeSet::from(["src/a".into()]);
+    let earlier = std::slice::from_ref(&src);
+    let docs = BTreeSet::from(["docs/b".into()]);
+    Change::union(RELEASE, earlier, &docs, &(&src | &docs)).unwrap();
+    for file in ["recipe.toml", "tests.toml"] {
+        let edit = BTreeSet::from([file.into()]);
+        let both = &src | &edit;
+        Change::union(RELEASE, &[], &edit, &edit).unwrap();
+        assert!(Change::union(RELEASE, earlier, &edit, &both).is_err());
+        assert!(Change::union(RELEASE, &[edit], &src, &both).is_err());
+    }
+}
+
+#[test]
+fn the_last_members_paths_cannot_hide_an_earlier_member() {
+    let docs = BTreeSet::from(["docs/b".into()]);
+    for path in ["native/a", "docs/releases/a", "tests.toml"] {
+        let earlier = BTreeSet::from([path.into()]);
+        let err = Change::union(RELEASE, &[earlier], &docs, &docs).unwrap_err();
+        assert!(err.to_string().contains(path), "{err}");
+    }
+}
+
+#[tokio::test]
 async fn work_without_a_plan_proves_a_gate_only_with_every_step() {
     let mut g = Gate::whole();
     g.pass().await.unwrap();
@@ -402,6 +462,7 @@ async fn a_ready_build_compared_behind_the_staged_main_is_not_used() {
             after: 0,
             asked: &Default::default(),
             past: None,
+            recorded: None,
         };
         let hub = g.hub().await.connect("lander");
         match gate.state(&hub, "linux-x86_64").await.unwrap() {

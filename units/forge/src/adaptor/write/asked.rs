@@ -160,7 +160,7 @@ impl Asked {
     pub fn allowed(&self) -> Result<(), String> {
         let sender = self.sender.as_str();
         let bridge = sender.strip_prefix("bridge.").is_some_and(is_host);
-        if !bridge && !matches!(sender, "release" | "owner" | "operator") {
+        if !bridge && !matches!(sender, "release" | "owner" | "integration" | "operator") {
             return Err(format!("{sender} may write nothing on the forge"));
         }
         if matches!(self.op, Op::Wait { .. }) && sender != "operator" {
@@ -179,6 +179,9 @@ impl Asked {
         }
         if sender == "owner" {
             self.allowed_to_owner()?;
+        }
+        if sender == "integration" {
+            self.allowed_to_integration()?;
         }
         match &self.op {
             Op::Issue { labels, .. } => match labels.iter().find(|label| lowers_there(label)) {
@@ -224,6 +227,15 @@ impl Asked {
             _ => Err(
                 "owner may ask for a new issue, a comment, and priority set or taken off".into(),
             ),
+        }
+    }
+
+    // #5153: only a new issue without labels.
+    fn allowed_to_integration(&self) -> Result<(), String> {
+        match &self.op {
+            Op::Issue { labels, .. } if labels.is_empty() => Ok(()),
+            Op::Issue { .. } => Err("integration may not give a new issue a label".into()),
+            _ => Err("integration may ask for a new issue only".into()),
         }
     }
 

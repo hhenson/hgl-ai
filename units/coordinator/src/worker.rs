@@ -1,7 +1,7 @@
 //! The read-only picker from routing/worker.rs. Each offer in the mix is
 //! an ordered group of eligible accounts, in place of a standing seat pool.
 use crate::{
-    Cause, Complexity, Counts, Policy, Refusal, Snapshot, Task, Tuning, UsageRecord,
+    Cause, Complexity, Counts, NotInMix, Policy, Refusal, Snapshot, Task, Tuning, UsageRecord,
     allowance::{Login, Offered},
     cause,
     review_facts::{Change, Fact},
@@ -357,6 +357,26 @@ impl Rules {
             .flat_map(|row| &row.models)
     }
 
+    /// Why no change of room, usage or holds gives this worker a model. An offer
+    /// without an account is none.
+    pub(crate) fn not_in_mix(&self, w: &Worker, class: Option<Complexity>) -> Option<NotInMix> {
+        let refused = |class| {
+            Some(NotInMix {
+                role: w.role.clone(),
+                class,
+            })
+        };
+        let lacks = |class| self.offered(w, class).all(|o| o.accounts.is_empty());
+        if lacks(None) {
+            return refused(None);
+        }
+        let class = class?;
+        if lacks(Some(class)) {
+            return refused(Some(class));
+        }
+        None
+    }
+
     /// Whether usage lets this model take work on this account now, and its
     /// login is signed in.
     pub(crate) fn usable(
@@ -612,7 +632,7 @@ impl Pool<'_> {
                             return Err(Refusal::plain("worker already bound elsewhere").into());
                         }
                         if request == Request::Failover {
-                            if old.account.as_ref() == Some(login) {
+                            if old.host == *host && old.account.as_ref() == Some(login) {
                                 return Err(Refusal::plain("spent binding").into());
                             }
                             let runtime = old
@@ -730,7 +750,7 @@ impl Pool<'_> {
         if current.is_none() || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
-        let active = s.readable(active);
+        let active = self.reviewable(active, w);
         let counts = self.counts(Some(w), &BTreeSet::new());
         let own = self.kept(&w.task, w, None);
         let none = BTreeSet::new();
@@ -903,7 +923,7 @@ impl Pool<'_> {
         if start || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
-        let active = s.readable(active);
+        let active = self.reviewable(active, w);
         let choice = self.choose(w, class, request, host, &active, filter);
         let Some(full) = admission else {
             return choice;
@@ -1036,6 +1056,43 @@ impl Pool<'_> {
         }
         let refused = refused.into_iter().chain(Self::in_choice(passed, true));
         Err(cause::any(refused).expect("all candidates refused"))
+    }
+
+    /// A task blocked on reviewer independence cannot reserve future reviews
+    /// or release its bindings in another task's landing plan.
+    fn reviewable(&self, active: BTreeSet<Task>, worker: &Worker) -> BTreeSet<Task> {
+        let mut active = self.snapshot.readable(active);
+        active.retain(|task| {
+            if *task == worker.task {
+                return true;
+            }
+            let Some(class) = self.snapshot.tasks.get(task).and_then(|work| work.class) else {
+                return true;
+            };
+            let Ok(reviews) = self.reviews(task, class, worker, None) else {
+                return true;
+            };
+            if reviews.conflict.is_some() {
+                return false;
+            }
+            !reviews.stages.iter().any(|stage| {
+                let mut offers = self.rules.offers(stage, class).filter(|offer| {
+                    offer
+                        .accounts
+                        .iter()
+                        .any(|a| self.rules.accounts.contains_key(a))
+                });
+                offers.next().is_some_and(|first| {
+                    std::iter::once(first).chain(offers).all(|offer| {
+                        matches!(
+                            self.barred(stage, class, &reviews.writers, &offer.model),
+                            Ok(Some(_))
+                        )
+                    })
+                })
+            })
+        });
+        active
     }
 
     // Account for the proposed worker and keep every other binding fixed.

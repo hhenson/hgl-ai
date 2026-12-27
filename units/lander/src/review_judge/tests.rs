@@ -525,6 +525,139 @@ fn a_stage_needs_the_current_main_when_the_document_says_so() {
 }
 
 #[test]
+fn stacked_needs_the_exact_head_on_published_main_only_above_a_prefix() {
+    let stage = |risk: &str, need: &str| {
+        format!(
+            r#"
+[[rule]]
+id = "{risk}"
+when = {{ risk = ["{risk}"] }}
+[[rule.path]]
+id = "p"
+[[rule.path.stage]]
+id = "s"
+proof = ["bridge"]
+carry = ["delta"]
+main = "current"
+train_main = "{need}"
+"#
+        )
+    };
+    let policy = doc(
+        &[
+            stage("ordinary", "stacked"),
+            stage("sensitive", "disjoint"),
+            stage("strict", "current"),
+            stage("open", "any"),
+        ]
+        .concat(),
+        1,
+    );
+    let first = Change {
+        risk: Fact::Known("ordinary".into()),
+        ..gpt_change()
+    };
+    assert!(judge(Ok(&policy), &first, &[neon(5, "r7")]).holds());
+    assert!(
+        !judge(
+            Ok(&policy),
+            &first,
+            &[Receipt {
+                main: MainFact::Disjoint.published(),
+                ..neon(5, "r7")
+            }]
+        )
+        .holds()
+    );
+    let policy = policy.above_predecessor();
+    let overlap = MainFact::NotCarried("shared path".into());
+    // Each column is a separate rule in the same policy.
+    for (main, carry, expected) in [
+        (MainFact::Current, Carry::Exact, [false, true, true, true]),
+        (
+            overlap.clone().published(),
+            Carry::Exact,
+            [true, false, false, true],
+        ),
+        (
+            MainFact::Disjoint.published(),
+            Carry::Exact,
+            [true, true, false, true],
+        ),
+        (
+            MainFact::Disjoint.published(),
+            Carry::Delta,
+            [false, true, false, true],
+        ),
+        (
+            overlap.clone().published(),
+            Carry::Delta,
+            [false, false, false, true],
+        ),
+        (MainFact::Disjoint, Carry::Exact, [false, true, false, true]),
+        (overlap, Carry::Exact, [false, false, false, true]),
+    ] {
+        let receipt = Receipt {
+            main,
+            carry,
+            ..neon(5, "r7")
+        };
+        let actual = ["ordinary", "sensitive", "strict", "open"].map(|risk| {
+            let change = Change {
+                risk: Fact::Known(risk.into()),
+                ..gpt_change()
+            };
+            judge(Ok(&policy), &change, std::slice::from_ref(&receipt)).holds()
+        });
+        assert_eq!(actual, expected, "{receipt:?}");
+    }
+}
+
+#[test]
+fn stacked_does_not_relax_other_stages_in_the_same_path() {
+    let text = r#"
+[[rule]]
+id = "r"
+[[rule.path]]
+id = "p"
+[[rule.path.stage]]
+id = "first"
+proof = ["bridge"]
+main = "current"
+train_main = "stacked"
+[[rule.path.stage]]
+id = "final"
+after = ["first"]
+proof = ["bridge"]
+main = "current"
+"#;
+    let overlap = MainFact::NotCarried("shared path".into()).published();
+    for (other, expected) in [
+        ("", [false, false, true]),
+        ("train_main = \"disjoint\"", [false, true, true]),
+    ] {
+        let policy = doc(&format!("{text}{other}"), 1).above_predecessor();
+        let actual = [
+            overlap.clone(),
+            MainFact::Disjoint.published(),
+            MainFact::Current,
+        ]
+        .map(|main| {
+            let first = Receipt {
+                main: overlap.clone(),
+                ..neon(1, "r7")
+            };
+            let last = Receipt {
+                main,
+                ..carbon(2, "r9")
+            };
+            judge(Ok(&policy), &gpt_change(), &[first, last]).holds()
+        });
+        assert_eq!(actual, expected, "{other}");
+    }
+}
+
+#[test]
 fn findings_at_the_head_need_a_later_receipt() {
     let after = Change {
         last_finding: Fact::Known(Some(150)),

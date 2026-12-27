@@ -56,6 +56,14 @@ impl<'a> SeatAgy<'a> {
     }
 
     fn config(&self, ctx: &Ctx) -> anyhow::Result<Config> {
+        self.config_by(ctx, Config::load)
+    }
+
+    fn config_by(
+        &self,
+        ctx: &Ctx,
+        load: impl FnOnce(&Path, &Ctx) -> anyhow::Result<Config>,
+    ) -> anyhow::Result<Config> {
         #[cfg(feature = "integration")]
         if let Some(settings) = &self.stand_in {
             let mut fixture = Ctx {
@@ -72,7 +80,7 @@ impl<'a> SeatAgy<'a> {
             Some(p) => p.clone(),
             None => hgl_ai_kit::settings::host_file_from(|k| ctx.env.get(OsStr::new(k)).cloned())?,
         };
-        Config::load(&host, ctx)
+        load(&host, ctx)
     }
 }
 
@@ -86,7 +94,7 @@ impl Command for SeatAgy<'_> {
     }
 
     fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        checks(self.config(ctx))
+        checks(self.config_by(ctx, Config::look))
     }
 
     fn words(&self, id: &str) -> Vec<String> {
@@ -222,7 +230,7 @@ impl SeatAgy<'_> {
             (n > 0 && n <= MAX_CODE as usize).then_some(code)
         };
         let signed = runtime(async {
-            let give_up = tokio::time::sleep(login::TIMEOUT);
+            let give_up = login::deadline(cfg);
             login::login(cfg, account, by, give_up, shown, pasted).await
         })?;
         written.into_inner()?;
@@ -682,9 +690,10 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
     };
     let cleanup = cfg.cleanup();
     let in_force = format!(
-        "usage_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}, \
+        "usage_timeout {:?}, login_timeout {:?}, cleanup_timeout {:?}, drain_timeout {:?}, \
          keep_transcripts {}",
-        cfg.usage_timeout,
+        cfg.usage_timeout(),
+        cfg.login_timeout(),
         cleanup.gone,
         cleanup.drain,
         in_words(cfg.keep_transcripts())
@@ -737,7 +746,15 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
     let native = cfg.home.join(crate::agy::auth::NATIVE);
     out.push(match crate::agy::auth::check_dirs(&native) {
         Ok(()) if crate::agy::auth::safe_login(&native) => {
-            Check::ok("logins", "the logins' directory is there")
+            if crate::agy::auth::may_be_signed_in(&native) {
+                Check::ok("logins", "the logins' directory is there")
+            } else {
+                Check::warn(
+                    "logins",
+                    "the native login is not signed in",
+                    "seat-agy login",
+                )
+            }
         }
         Ok(()) => Check::fail(
             "logins",
@@ -751,6 +768,89 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             "check the native login",
         ),
     });
+    match unsafe_root(&cfg.logins.root) {
+        Some(why) => out.push(Check::fail(
+            "logins-root",
+            format!("{} {why}", cfg.logins.root.display()),
+            format!(
+                "make it a directory of your own with mode 0700, or correct logins in [{UNIT}]"
+            ),
+        )),
+        None => out.extend(left_behind(&cfg)),
+    }
+    out
+}
+
+/// Why the directory of all bindings cannot be trusted. One that is not there yet is
+/// made by the first command that needs it.
+fn unsafe_root(root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    // With a trailing `/` the look would follow a link.
+    let root: PathBuf = root.components().collect();
+    match root.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("cannot be inspected: {e}")),
+        Ok(m) if m.is_symlink() => Some("is a symlink".into()),
+        Ok(m) if !m.is_dir() => Some("is not a directory".into()),
+        // SAFETY: geteuid has no preconditions.
+        Ok(m) if m.uid() != unsafe { libc::geteuid() } => Some("belongs to another user".into()),
+        Ok(m) if m.mode() & 0o022 != 0 => Some(format!(
+            "can be written by other users: mode {:04o}",
+            m.mode() & 0o7777
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// What interrupted commands left in the bindings of the selected account.
+fn left_behind(cfg: &Config) -> Vec<Check> {
+    let Some(account) = &cfg.account else {
+        return Vec::new();
+    };
+    // The look of the commands themselves, which refuse a link here.
+    let login = match cfg.logins.checked(account) {
+        Ok(login) => login,
+        Err(LoginError::Missing(_)) => return Vec::new(),
+        Err(LoginError::Unusable(why)) => {
+            return vec![Check::fail(
+                "bindings",
+                format!("the bindings of {account} cannot be used: {why}"),
+                format!("check {}", cfg.logins.dir(account).display()),
+            )];
+        }
+    };
+    let found = match session::leftovers(&login) {
+        Ok(found) => found,
+        Err(e) => {
+            return vec![Check::warn(
+                "bindings",
+                format!("the bindings of {account} cannot be read: {e}"),
+                format!("check {}", login.join("sessions").display()),
+            )];
+        }
+    };
+    let mut out = Vec::new();
+    if !found.imports.is_empty() {
+        out.push(Check::warn(
+            "imports",
+            format!(
+                "an unfinished import (.hgl-import) blocks export and turns of {}",
+                found.imports.join(", ")
+            ),
+            "if no import is running, retry the import, or forget the binding",
+        ));
+    }
+    if found.ending > 0 {
+        out.push(Check::warn(
+            "ending",
+            format!(
+                "an interrupted forget left entries in {}: {}",
+                login.join(session::ENDING).display(),
+                found.ending
+            ),
+            "if no forget is running, save what you need from it and remove it",
+        ));
+    }
     out
 }
 
@@ -1005,10 +1105,11 @@ mod tests {
         };
         assert_eq!(login_level(), CheckLevel::Warn);
 
+        // Safe, and signed out.
         hgl_ai_kit::adaptor::login::private_dir(&native).unwrap();
-        assert_eq!(login_level(), CheckLevel::Ok);
+        assert_eq!(login_level(), CheckLevel::Warn);
 
-        let token = native.join(crate::agy::auth::UNIFIED);
+        let token = native.join(crate::agy::auth::LEGACY);
         std::fs::write(&token, "fixture").unwrap();
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(login_level(), CheckLevel::Ok);
@@ -1029,7 +1130,237 @@ mod tests {
         std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert_eq!(login_level(), CheckLevel::Fail);
         std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(login_level(), CheckLevel::Ok);
+        assert_eq!(login_level(), CheckLevel::Warn);
+    }
+
+    /// The check `name` of `cfg`'s health, if it is there.
+    fn check(cfg: &Config, name: &str) -> Option<Check> {
+        checks(Ok(cfg.clone())).into_iter().find(|c| c.name == name)
+    }
+
+    fn put(file: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(file, text).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// #5472: the token counts in the layout that a CLI would read, with no CLI started.
+    #[test]
+    fn health_warns_of_a_signed_out_native_login() {
+        use crate::agy::auth::{LEGACY, NATIVE, SIDECAR, UNIFIED};
+        use hgl_ai_kit::way::Level as CheckLevel;
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let native = cfg.home.join(NATIVE);
+        hgl_ai_kit::adaptor::login::private_dir(&native).unwrap();
+        let signed_out = || {
+            let c = check(&cfg, "logins").unwrap();
+            assert_ne!(c.level, CheckLevel::Fail, "{}", c.detail);
+            c.level == CheckLevel::Warn && c.detail.contains("not signed in")
+        };
+        assert!(signed_out());
+        put(&native.join(LEGACY), " \n");
+        assert!(signed_out());
+        put(&native.join(LEGACY), "fixture");
+        assert!(!signed_out());
+        std::fs::remove_file(native.join(LEGACY)).unwrap();
+        // No CLI reads the unified token without its session file.
+        put(&native.join(UNIFIED), "fixture");
+        assert!(signed_out());
+        put(&native.join(SIDECAR), "");
+        assert!(!signed_out());
+    }
+
+    #[test]
+    fn health_refuses_an_unsafe_logins_root() {
+        use hgl_ai_kit::way::Level as CheckLevel;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = cfg(d.path());
+        let root = cfg.logins.root.clone();
+        let bad = |cfg: &Config, why: &str| {
+            let c = check(cfg, "logins-root").unwrap();
+            assert_eq!(c.level, CheckLevel::Fail);
+            assert!(c.detail.contains(why), "{}", c.detail);
+        };
+        // Not there yet, and health does not make it.
+        assert_eq!(check(&cfg, "logins-root"), None);
+        assert!(!root.exists());
+
+        std::fs::write(&root, "").unwrap();
+        bad(&cfg, "not a directory");
+        std::fs::remove_file(&root).unwrap();
+
+        let elsewhere = d.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        for to in [elsewhere, d.path().join("dangling")] {
+            symlink(to, &root).unwrap();
+            bad(&cfg, "symlink");
+            cfg.logins.root = format!("{}/", root.display()).into();
+            bad(&cfg, "symlink");
+            cfg.logins.root = root.clone();
+            std::fs::remove_file(&root).unwrap();
+        }
+
+        std::fs::create_dir(&root).unwrap();
+        for (mode, safe) in [(0o700, true), (0o770, false), (0o702, false)] {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+            if safe {
+                assert_eq!(check(&cfg, "logins-root"), None);
+            } else {
+                bad(&cfg, &format!("{mode:04o}"));
+            }
+        }
+
+        // No other user's directory, where this test can see one.
+        use std::os::unix::fs::MetadataExt as _;
+        let top = Path::new("/");
+        // SAFETY: geteuid has no preconditions.
+        if top.symlink_metadata().unwrap().uid() != unsafe { libc::geteuid() } {
+            cfg.logins.root = top.into();
+            bad(&cfg, "another user");
+        }
+    }
+
+    /// The whole of health, with a setting that any other command would keep.
+    #[test]
+    fn health_writes_nothing_to_the_logins_root() {
+        use hgl_ai_kit::way::Level as CheckLevel;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().canonicalize().unwrap();
+        let root = home.join("logins");
+        let host = home.join("host.toml");
+        let text = format!(
+            "[seat-agy]\naccount = \"agy-a\"\nlogins = \"{}\"\nkeep_transcripts = \"3d\"\n",
+            root.display()
+        );
+        std::fs::write(&host, &text).unwrap();
+        let ctx = Ctx {
+            env: [("HOME".into(), home.clone().into())].into(),
+            host_file: Some(host),
+            ..Default::default()
+        };
+        let health = |name: &str| {
+            let mut all = SeatAgy::default().checks(&ctx).into_iter();
+            all.find(|c| c.name == name)
+        };
+        let settings = health("settings").unwrap();
+        assert_eq!(settings.level, CheckLevel::Ok);
+        assert!(settings.detail.contains("usage_timeout 120s"));
+        assert!(settings.detail.contains("login_timeout 900s"));
+        assert!(settings.detail.contains("keep_transcripts 3d"));
+        assert_eq!(health("transcripts"), None);
+        assert_eq!(health("logins-root"), None);
+        assert!(!root.exists());
+
+        // Bad usage_timeout or login_timeout warns while showing the times in force.
+        let bad_host = format!(
+            "[seat-agy]\naccount = \"agy-a\"\nlogins = \"{}\"\nusage_timeout = \"0s\"\nlogin_timeout = \"soon\"\n",
+            root.display()
+        );
+        std::fs::write(ctx.host_file.as_ref().unwrap(), bad_host).unwrap();
+        let settings = health("settings").unwrap();
+        assert_eq!(settings.level, CheckLevel::Warn);
+        assert!(
+            settings
+                .detail
+                .contains("usage_timeout: not a positive duration")
+        );
+        assert!(settings.detail.contains("login_timeout: not a duration"));
+        assert!(settings.detail.contains("usage_timeout 120s"));
+        assert!(settings.detail.contains("login_timeout 900s"));
+        assert!(!root.exists());
+        std::fs::write(ctx.host_file.as_ref().unwrap(), &text).unwrap();
+
+        let elsewhere = home.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+        assert_eq!(health("logins-root").unwrap().level, CheckLevel::Fail);
+        assert_eq!(elsewhere.read_dir().unwrap().count(), 0);
+
+        // What would keep the next command from keeping the setting is still told.
+        std::fs::remove_file(&root).unwrap();
+        hgl_ai_kit::adaptor::login::private_dir(&root.join(crate::agy::kept::FILE)).unwrap();
+        assert_eq!(health("transcripts").unwrap().level, CheckLevel::Warn);
+        assert_eq!(root.read_dir().unwrap().count(), 1);
+    }
+
+    /// A link in the place of the account's directory is refused, as by the commands.
+    #[test]
+    fn health_refuses_a_redirected_account_directory() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+        use hgl_ai_kit::way::Level as CheckLevel;
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        private_dir(&cfg.logins.root).unwrap();
+        let elsewhere = d.path().join("elsewhere");
+        private_dir(&elsewhere).unwrap();
+        for to in [elsewhere, d.path().join("dangling")] {
+            let login = cfg.logins.dir("agy-a");
+            std::os::unix::fs::symlink(to, &login).unwrap();
+            assert_eq!(check(&cfg, "bindings").unwrap().level, CheckLevel::Fail);
+            std::fs::remove_file(&login).unwrap();
+        }
+        assert_eq!(check(&cfg, "bindings"), None);
+    }
+
+    #[test]
+    fn health_warns_of_what_interrupted_commands_left() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+        use hgl_ai_kit::way::Level as CheckLevel;
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let clean = || {
+            for name in ["logins-root", "bindings", "imports", "ending"] {
+                assert_eq!(check(&cfg, name), None);
+            }
+        };
+        clean();
+        let sessions = cfg.logins.dir("agy-a").join("sessions");
+        let work = sessions.join("worker.impl.demo.12.2/.hgl-import");
+        private_dir(&sessions.join("worker.impl.demo.12.3")).unwrap();
+        private_dir(&sessions.join(".ended/worker.impl.demo.12.1.x")).unwrap();
+        private_dir(&sessions.join(".ending")).unwrap();
+        // The rest of an import that was committed blocks nothing.
+        private_dir(&work).unwrap();
+        clean();
+
+        put(&work.join("pending"), "");
+        let c = check(&cfg, "imports").unwrap();
+        assert_eq!(c.level, CheckLevel::Warn);
+        assert!(c.detail.contains("worker.impl.demo.12.2"), "{}", c.detail);
+        assert!(!c.detail.contains("worker.impl.demo.12.3"), "{}", c.detail);
+        assert!(c.fix.unwrap().contains("retry the import"));
+        assert_eq!(check(&cfg, "ending"), None);
+        // Health only looks.
+        assert!(work.join("pending").exists());
+        assert!(!sessions.join(".locks").exists());
+        std::fs::remove_dir_all(&work).unwrap();
+        clean();
+
+        let left = sessions.join(".ending/worker.impl.demo.12.1.x");
+        private_dir(&left).unwrap();
+        let c = check(&cfg, "ending").unwrap();
+        assert_eq!(c.level, CheckLevel::Warn);
+        assert!(c.fix.is_some());
+        assert_eq!(check(&cfg, "imports"), None);
+        assert!(left.exists());
+
+        // A turn took the permissions of a binding with no import: no stuck one.
+        use std::os::unix::fs::PermissionsExt as _;
+        let closed = sessions.join("worker.impl.demo.12.3");
+        let set = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(0o000);
+        let imports = check(&cfg, "imports");
+        set(0o700);
+        assert_eq!(imports, None);
+
+        // A redirected directory of bindings is not followed.
+        std::fs::rename(&sessions, d.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("moved"), &sessions).unwrap();
+        assert_eq!(check(&cfg, "bindings").unwrap().level, CheckLevel::Warn);
     }
 
     /// #2847: `describe` probes the CLI with a disposable empty HOME rather than `cfg.home`.

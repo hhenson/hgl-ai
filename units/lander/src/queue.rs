@@ -295,6 +295,47 @@ pub(crate) fn spent_key(repo: &str, id: &str) -> Result<String> {
     Ok(format!("doc.lander.spent.{}.{id}", token(repo)?))
 }
 
+/// The documents that say that a `queue-renew` refused an ask, whose request no other document
+/// has to know.
+pub(crate) fn lost_under(repo: &str) -> Result<String> {
+    Ok(format!("doc.lander.lost.{}.", token(repo)?))
+}
+
+/// The documents of the lost asks whose refusal is still to be stated.
+pub(crate) fn owed_under(repo: &str) -> Result<String> {
+    Ok(format!("doc.lander.owed.{}.", token(repo)?))
+}
+
+/// How many names one request can have ([spare_key]).
+pub(crate) const SPARES: u32 = 100;
+
+/// `spare`: counts from 1 the names that are used where those before cannot be read. An ID has
+/// no dot.
+pub(crate) fn spare_key(under: &str, id: &str, spare: u32) -> Result<String> {
+    ensure!(hub::is_id(id), "invalid Land id");
+    Ok(match spare {
+        0 => format!("{under}{id}"),
+        n => format!("{under}{id}.{n}"),
+    })
+}
+
+/// The request that a name under `under` is for, if [spare_key] makes that name.
+pub(crate) fn spare_id<'a>(under: &str, key: &'a str) -> Option<&'a str> {
+    let name = key.strip_prefix(under)?;
+    let id = match name.split_once('.') {
+        Some((id, spare)) => {
+            let n: u32 = spare.parse().ok()?;
+            // As it is written: no zero before it.
+            if !(1..SPARES).contains(&n) || n.to_string() != spare {
+                return None;
+            }
+            id
+        }
+        None => name,
+    };
+    Some(id).filter(|id| hub::is_id(id))
+}
+
 pub(crate) fn place_key(repo: &str, seq: u64) -> Result<String> {
     Ok(format!("doc.lander.place.{}.{seq}", token(repo)?))
 }
@@ -527,6 +568,11 @@ impl Queue {
 
     pub fn asks(&self) -> &[LandAsk] {
         &self.asks
+    }
+
+    /// What this request asked for, while the queue still has it, also after its entry left.
+    pub(crate) fn asked(&self, id: &str) -> Option<LandAsk> {
+        self.accepted.get(id)?.asked(&self.repo, id)
     }
 
     pub fn restore(repo: &str, value: &Value) -> Result<Self> {
@@ -841,6 +887,11 @@ impl Queue {
             self.asks[i].under_way = false;
             Ok(Settlement::Retry)
         }
+    }
+
+    /// The entry whose drop waits for its push to be settled.
+    pub(crate) fn dropping(&self) -> Option<&LandAsk> {
+        self.dropping.as_ref()
     }
 
     /// Match before reconciliation, while the revision is still the one

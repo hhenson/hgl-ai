@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "note-5245-0001",
+    "kind": "note.wake",
+    "v": 1,
+    "time": "20261225T080000Z",
+    "sender": "notifier",
+    "to": "deputy",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "c-d775fe92"
+    }
+  },
+  "body": {
+    "event": {
+      "kind": "evt.coordinator.decision",
+      "id": "evt-5245-0001",
+      "title": "demo#12 needs a decision on the release date",
+      "link": "https://console.example/tasks/demo/12"
+    },
+    "stage": "beside"
+  }
+}

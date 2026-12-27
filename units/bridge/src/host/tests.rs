@@ -12,6 +12,8 @@ type Answer = oneshot::Sender<Result<Said, Fault>>;
 struct Play {
     asks: mpsc::UnboundedSender<Answer>,
     free: Mutex<Option<u64>>,
+    /// The volume does not answer.
+    stuck: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -24,6 +26,9 @@ impl Look for Play {
 
     async fn free(&self, work: &Path) -> Option<u64> {
         assert_eq!(work, Path::new("/work"));
+        if self.stuck.load(std::sync::atomic::Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
         *self.free.lock().unwrap()
     }
 }
@@ -35,6 +40,26 @@ struct T {
     play: Arc<Play>,
     asked: mpsc::UnboundedReceiver<Answer>,
     room: Room,
+    first: oneshot::Receiver<Vec<Value>>,
+}
+
+fn scripted_room(
+    bus: &Bus,
+    dir: &Path,
+    tuning: &tuning::Shown,
+    first: oneshot::Sender<Vec<Value>>,
+) -> (Room, Arc<Play>, mpsc::UnboundedReceiver<Answer>) {
+    let file = dir.join("host.toml");
+    std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
+    let (asks, asked) = mpsc::unbounded_channel();
+    let play = Arc::new(Play {
+        asks,
+        free: Mutex::new(Some(41_999_999_999)),
+        stuck: Default::default(),
+    });
+    let host = bus.host().unwrap();
+    let room = Room::of(bus, host, Some(file), tuning, play.clone(), first);
+    (room, play, asked)
 }
 
 impl T {
@@ -50,13 +75,9 @@ impl T {
             link: None,
         };
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("host.toml");
-        std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
-        let (asks, asked) = mpsc::unbounded_channel();
-        let free = Mutex::new(Some(41_999_999_999));
-        let play = Arc::new(Play { asks, free });
         let tuning = tuning::Shown::default();
-        let room = Room::of(&bus, PLAYED_HOST, Some(file), &tuning, play.clone());
+        let (first, listed) = oneshot::channel();
+        let (room, play, asked) = scripted_room(&bus, dir.path(), &tuning, first);
         Self {
             p,
             dir,
@@ -64,6 +85,7 @@ impl T {
             play,
             asked,
             room,
+            first: listed,
         }
     }
 
@@ -108,6 +130,25 @@ async fn settle() {
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
+}
+
+/// Keep the reporter blocked on its first volume measurement through the bind.
+pub(crate) async fn with_stalled_volume(bus: &Bus, bind: impl Future<Output = ()>) {
+    let dir = tempfile::tempdir().unwrap();
+    let tuning = tuning::Shown::default();
+    let (first, listed) = oneshot::channel();
+    let (_room, play, mut asked) = scripted_room(bus, dir.path(), &tuning, first);
+    play.stuck.store(true, std::sync::atomic::Ordering::Relaxed);
+    let answer = asked.recv().await.unwrap();
+    let _ = answer.send(Ok(Said {
+        exit: 0,
+        result: json!([]),
+    }));
+    listed.await.unwrap();
+    // test-sleeps: exception: guard a bind that waits on the stalled volume.
+    tokio::time::timeout(std::time::Duration::from_secs(5), bind)
+        .await
+        .expect("takeover waited for the host report");
 }
 
 /// A row as `tree list` has it, with what the event leaves out.
@@ -280,4 +321,32 @@ async fn the_interval_and_the_work_root_are_taken_without_a_restart() {
     t.shows("warn", "no [tree] work_root");
     std::fs::write(&file, "[tree]\nwork_root = '/work'\n").unwrap();
     t.asks_after(5).await;
+}
+
+/// The bridge ends by it the claims of turns that do not run (hgl-ai#5032).
+#[tokio::test(start_paused = true)]
+async fn the_first_listing_that_is_good_is_handed_on_with_its_users() {
+    let mut t = T::new();
+    t.answer(2, Value::Null).await;
+    settle().await;
+    assert!(t.first.try_recv().is_err());
+    t.asks_after(30).await;
+    t.answer(0, listing()).await;
+    settle().await;
+    let rows = t.first.try_recv().unwrap();
+    assert_eq!(json!(rows), t.events()[0].body["trees"]);
+    assert!(rows.iter().any(|row| row["user"]["kind"] == "build"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_volume_that_does_not_answer_keeps_no_listing_back() {
+    let mut t = T::new();
+    t.play
+        .stuck
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    t.answer(0, listing()).await;
+    settle().await;
+    let rows = t.first.try_recv().unwrap();
+    assert_eq!(rows.len(), listing().as_array().unwrap().len());
+    assert!(t.events().is_empty());
 }

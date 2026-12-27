@@ -10,8 +10,8 @@ pub struct StepPlan {
     pub omitted: bool,
     pub selection: Option<Selection>,
     pub trigger_skip: Option<TriggerSkip>,
-    /// A strict base marker skipped on an unbased iteration (hgl-ai#2913).
-    /// No trigger excluded it, so the build did not run in full.
+    /// A strict base marker skipped because the build has no comparison base
+    /// (hgl-ai#2913, #5687). No trigger excluded it, so the build did not run in full.
     pub unbased: bool,
 }
 

@@ -29,10 +29,11 @@ pub struct Test;
 const HELP: &str = "\
 hgl-ai test COMMAND [--json]
 status RUN                                  a run, and the command that gets past its state
-list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]
-                                            the runs
+list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--host HOST]
+     [--purpose PURPOSE] [--limit N]        the runs
 speed [UNIT] [--platform PLATFORM]          the times of the runs that passed
-flakes [UNIT]                               how often each test gives another result
+flakes [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--step STEP] [--limit N]
+                                            how often each test gives another result
 log RUN [--step STEP] [--bytes START-END]   the output of a step, at most 64 KiB, by default
                                             the end of the first step that did not pass.
                                             STEP@first: its first attempt
@@ -108,6 +109,10 @@ impl Command for Test {
             parse_list_args(args)?;
         } else if cmd == "speed" {
             parse_speed_args(args)?;
+        } else if cmd == "flakes" {
+            parse_flakes_args(args)?;
+        } else if cmd == "resources" {
+            parse_resources_args(args)?;
         }
         tokio::runtime::Runtime::new()?.block_on(async {
             if cmd != "serve" {
@@ -214,7 +219,7 @@ pub(crate) async fn serve_lane(
     }
     .await;
     // Keep tester.lock until any work dispatched before the error has ended,
-    // and a takeover that a stop interrupted.
+    // including takeover and scratch cleanup from an interrupted start.
     worker.shutdown().await;
     drop(lock);
     served?;
@@ -398,6 +403,11 @@ fn parse_status(value: &str) -> Result<crate::build::BuildStatus> {
     }
 }
 
+/// The purposes that the run document allows.
+const PURPOSES: [&str; 7] = [
+    "iterate", "ready", "gate", "custom", "release", "artifact", "nightly",
+];
+
 fn next_value<'a>(
     flag: &str,
     inline: Option<&'a str>,
@@ -418,6 +428,8 @@ struct ListFilter<'a> {
     repo: Option<&'a str>,
     status: Option<crate::build::BuildStatus>,
     platform: Option<PlatformFilter>,
+    host: Option<&'a str>,
+    purpose: Option<&'a str>,
     limit: Option<usize>,
 }
 
@@ -459,6 +471,29 @@ fn parse_list_args(args: &[String]) -> Result<ListFilter<'_>> {
                 }
                 let value = next_value(flag, inline, &mut iter)?;
                 filter.platform = Some(PlatformFilter::parse(value)?);
+            }
+            "--host" => {
+                if filter.host.is_some() {
+                    return Err(usage("duplicate --host"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                if !hgl_ai_kit::hub::is_host(value) {
+                    return Err(usage(format!("invalid --host {value:?}")));
+                }
+                filter.host = Some(value);
+            }
+            "--purpose" => {
+                if filter.purpose.is_some() {
+                    return Err(usage("duplicate --purpose"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                if !PURPOSES.contains(&value) {
+                    return Err(usage(format!(
+                        "invalid --purpose {value:?}: expected one of {}",
+                        PURPOSES.join(", ")
+                    )));
+                }
+                filter.purpose = Some(value);
             }
             "--limit" => {
                 if filter.limit.is_some() {
@@ -511,6 +546,74 @@ fn parse_speed_args(args: &[String]) -> Result<SpeedFilter<'_>> {
         }
     }
     Ok(filter)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FlakesFilter<'a> {
+    unit: Option<&'a str>,
+    repo: Option<&'a str>,
+    platform: Option<PlatformFilter>,
+    step: Option<&'a str>,
+    limit: Option<usize>,
+}
+
+/// A unit as the run document has it: `^[a-z][a-z0-9-]{0,31}$`.
+fn unit_ok(unit: &str) -> bool {
+    hgl_ai_kit::hub::is_host(unit) && unit.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+fn parse_flakes_args(args: &[String]) -> Result<FlakesFilter<'_>> {
+    fn once<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<()> {
+        match slot.replace(value) {
+            Some(_) => Err(usage(format!("duplicate {flag}"))),
+            None => Ok(()),
+        }
+    }
+    let mut filter = FlakesFilter::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        // The unit alone may come without its flag.
+        let (flag, inline) = if !arg.starts_with('-') {
+            if filter.unit.is_some() {
+                return Err(usage(format!("unexpected argument {arg:?}")));
+            }
+            ("--unit", Some(arg.as_str()))
+        } else {
+            arg.split_once('=')
+                .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)))
+        };
+        if !["--repo", "--unit", "--platform", "--step", "--limit"].contains(&flag) {
+            return Err(usage(format!("unknown option {flag:?}")));
+        }
+        let value = next_value(flag, inline, &mut iter)?;
+        let bad = || usage(format!("invalid {flag} {value:?}"));
+        match flag {
+            "--repo" => {
+                check_repo(value).map_err(|_| bad())?;
+                once(&mut filter.repo, flag, value)?;
+            }
+            "--unit" if unit_ok(value) => once(&mut filter.unit, flag, value)?,
+            "--platform" => once(&mut filter.platform, flag, PlatformFilter::parse(value)?)?,
+            "--step" if crate::recipe::name_ok(value) => once(&mut filter.step, flag, value)?,
+            "--limit" => {
+                let n = value.parse::<usize>().map_err(|_| bad())?;
+                if n == 0 {
+                    return Err(usage("--limit must be at least 1"));
+                }
+                once(&mut filter.limit, flag, n)?;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(filter)
+}
+
+fn parse_resources_args(args: &[String]) -> Result<Option<&str>> {
+    match args {
+        [] => Ok(None),
+        [host] if hgl_ai_kit::hub::is_host(host) => Ok(Some(host)),
+        _ => Err(usage("resources [HOST]")),
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -647,11 +750,14 @@ pub(crate) async fn client(
                     && filter.repo.is_none_or(|v| r["repo"].as_str() == Some(v))
                     && filter.status.is_none_or(|s| r["status"] == s.as_str())
                     && filter.platform.is_none_or(|p| p.matches(r))
+                    && filter.host.is_none_or(|v| r["host"] == v)
+                    && filter.purpose.is_none_or(|v| r["purpose"] == v)
             });
             if let Some(drop) = filter.limit.and_then(|n| rows.len().checked_sub(n)) {
                 rows.drain(..drop);
             }
-            display(rows.into())
+            let text = crate::render::runs(&rows);
+            Ok(Done::new(rows.into(), text))
         }
         "speed" => {
             let filter = parse_speed_args(args)?;
@@ -659,25 +765,40 @@ pub(crate) async fn client(
             display(speed_report(&rows, &filter)?)
         }
         "flakes" => {
+            let filter = parse_flakes_args(args)?;
             let mut rows = records(h).await?;
-            if let Some(unit) = args.first() {
-                rows.retain(|r| r["unit"] == unit.as_str())
+            rows.retain(|r| {
+                filter.unit.is_none_or(|u| r["unit"] == u)
+                    && filter.repo.is_none_or(|v| r["repo"] == v)
+            });
+            let mut rates = crate::flakes::rates(rows, h.clock().now(), |r| {
+                filter.platform.is_none_or(|p| p.matches(r))
+            })?;
+            if filter.platform.is_some() || filter.step.is_some() || filter.limit.is_some() {
+                rates = crate::flakes::narrow(rates, filter.step, filter.limit);
             }
-            display(crate::flakes::rates(rows, h.clock().now())?)
+            let text = crate::render::flakes(&rates);
+            Ok(Done::new(serde_json::to_value(rates)?, text))
         }
         // By host: each tester writes its own.
         "resources" => {
-            let names = match args {
-                [] => h.doc_keys(IN_FORCE).await?,
-                [host] if hgl_ai_kit::hub::is_host(host) => vec![format!("{IN_FORCE}{host}")],
-                _ => bail!("resources [HOST]"),
+            let names = match parse_resources_args(args)? {
+                None => h.doc_keys(IN_FORCE).await?,
+                Some(host) => vec![format!("{IN_FORCE}{host}")],
             };
             let mut rows = Vec::new();
             for name in names {
                 let doc = h.doc_get(&name).await?;
-                rows.push(doc.with_context(|| format!("no {name}"))?.value);
+                let mut row = doc.with_context(|| format!("no {name}"))?.value;
+                if let Some(host) = name.strip_prefix(IN_FORCE)
+                    && let Some(load) = crate::service::resources::load(h, host).await
+                {
+                    row["load"] = json!(load);
+                }
+                rows.push(row);
             }
-            display(rows.into())
+            let text = crate::render::resources(&rows);
+            Ok(Done::new(rows.into(), text))
         }
         "status" => {
             let id = args.first().context("status RUN")?;
@@ -687,10 +808,11 @@ pub(crate) async fn client(
                 .await?
                 .context("unknown run")?
                 .value;
-            let s = serde_json::from_value(r.clone())?;
-            let mut text = crate::summary::render(&s);
-            if let Some(way) = way_out(&r) {
-                text = format!("{}\nway out: {way}\n", text.trim_end());
+            let mut s: crate::build::Summary = serde_json::from_value(r.clone())?;
+            s.wall_ms = s.wall_ms_at(h.clock().now());
+            let way = way_out(&r);
+            let text = crate::render::status(&r, &s, way.as_deref());
+            if let Some(way) = way {
                 r["way_out"] = way.into();
             }
             Ok(Done::new(r, text))
@@ -822,8 +944,11 @@ fn help_reads_no_host_file_and_no_relay() {
         let done = Test.run(&ctx).unwrap();
         for command in [
             "status RUN",
-            "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]",
+            "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--host HOST]",
+            "[--purpose PURPOSE] [--limit N]",
             "speed [UNIT] [--platform PLATFORM]",
+            "flakes [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--step STEP]",
+            "resources [HOST]",
             "log RUN [--step STEP]",
             "again RUN",
         ] {
@@ -832,141 +957,7 @@ fn help_reads_no_host_file_and_no_relay() {
     }
 }
 
-#[cfg(test)]
-mod in_a_turn {
-    use super::*;
-    use hgl_ai_kit::{
-        ScriptedClock,
-        hub::memory::{MemoryClient, MemoryHub},
-        testing::relay::PlayedRelay,
-    };
-
-    const RUN: &str = "20261218-181500-6e7f80";
-
-    /// A hub with the tester's rights and one run, and a controller's turn on it.
-    async fn turn() -> (MemoryHub, ScriptedClock, MemoryClient, PlayedRelay) {
-        let (hub, clock) = MemoryHub::scripted();
-        let rights = include_str!("../../../contracts/tester/hub.toml");
-        let mut rights: Value = toml::from_str(rights).unwrap();
-        rights["per_host"] = true.into();
-        hub.rights(&rights);
-        hub.unit("bridge", "bridge", true);
-        let run = include_str!(
-            "../../../contracts/tester/doc.tester.run.v2.examples/ok/ready-from-built.json"
-        );
-        let mut run: Value = serde_json::from_str(run).unwrap();
-        run["id"] = RUN.into();
-        let tester = hub.connect("tester.test-a");
-        let name = format!("doc.tester.run.{RUN}");
-        tester.doc_create(&name, run).await.unwrap();
-        let sends = [("req.tester.log", 1), ("req.tester.again", 1)];
-        let bridge = Arc::new(hub.connect("bridge.host-a"));
-        let relay = PlayedRelay::serve(bridge, "desk", "controller", &sends).await;
-        (hub, clock, tester, relay.unwrap())
-    }
-
-    /// The command as the turn runs it. It has no host file.
-    async fn run(relay: &PlayedRelay, args: &[&str]) -> Result<Done> {
-        let words = ["test"].iter().chain(args);
-        let ctx = Ctx {
-            args: words.map(|a| (*a).to_owned()).collect(),
-            host_file: Some("missing.toml".into()),
-            env: relay.env(),
-            ..Ctx::default()
-        };
-        let run = tokio::task::spawn_blocking(move || Test.run(&ctx));
-        run.await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_command_gives_what_it_gives_on_the_hub() {
-        let (hub, _clock, tester, relay) = turn().await;
-        let mut requests = tester.requests("tester").await.unwrap();
-        tokio::spawn(async move {
-            while let Some(given) = requests.next().await {
-                let given = given.unwrap();
-                let m = given.message.clone().unwrap();
-                let value = match m.env.kind.as_str() {
-                    "req.tester.log" => json!({"data":STANDARD.encode("test unit ... ok\n")}),
-                    _ => json!({"id":"20261218-181501-6e7f80"}),
-                };
-                let reply = Reply::value(value).body(&m.env.id);
-                tester.answer(&m, reply).await.unwrap();
-                given.ack().await.unwrap();
-            }
-        });
-        let operator = hub.connect("operator");
-        for args in [
-            &["status", RUN][..],
-            &["list"],
-            &["list", "builder"],
-            &["list", "--status", "pass", "--platform", "linux"],
-            &["speed"],
-            &["speed", "builder", "--platform", "linux-x86_64"],
-            &["log", RUN, "--step", "unit"],
-            &["again", RUN],
-        ] {
-            let given: Vec<_> = args[1..].iter().map(|a| (*a).to_owned()).collect();
-            let on_the_hub = client(&operator, args[0], &given, None).await.unwrap();
-            // An empty list is `[]` and an empty speed map is `{}`.
-            assert!(on_the_hub.text.len() > 2, "{args:?}");
-            let before = relay.exchanges().len();
-            assert_eq!(run(&relay, args).await.unwrap(), on_the_hub, "{args:?}");
-            assert!(relay.exchanges().len() > before, "{args:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn json_output_works_for_list_and_speed() {
-        let (_hub, _clock, _tester, relay) = turn().await;
-        for args in [
-            &["test", "list", "--repo", "hgl-ai", "--limit", "1", "--json"][..],
-            &["test", "speed", "builder", "--platform", "linux", "--json"],
-        ] {
-            let env = relay.env();
-            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-            let (code, out, err) = tokio::task::spawn_blocking(move || {
-                let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
-                ctx.host_file = Some("missing.toml".into());
-                ctx.env = env;
-                let (mut out, mut err) = (Vec::new(), Vec::new());
-                let code = command::run_parsed(
-                    &Test,
-                    &args,
-                    Ok(ctx),
-                    &mut std::io::empty(),
-                    &mut out,
-                    &mut err,
-                );
-                let out = String::from_utf8(out).unwrap();
-                let err = String::from_utf8(err).unwrap();
-                (code, out, err)
-            })
-            .await
-            .unwrap();
-            assert_eq!(code, command::EXIT_OK, "{err}");
-            assert!(err.is_empty(), "{err}");
-            let parsed: Value = serde_json::from_str(out.trim()).unwrap();
-            assert!(parsed.is_array() || parsed.is_object(), "{parsed}");
-        }
-    }
-
-    #[tokio::test]
-    async fn an_again_with_no_answer_names_its_request() {
-        let (_hub, clock, tester, relay) = turn().await;
-        let mut requests = tester.requests("tester").await.unwrap();
-        let taken = async {
-            let given = requests.next().await.unwrap().unwrap();
-            let id = given.message.as_ref().unwrap().env.id.clone();
-            given.ack().await.unwrap();
-            clock.advance(chrono::Duration::minutes(5));
-            id
-        };
-        let (lost, id) = tokio::join!(run(&relay, &["again", RUN]), taken);
-        let lost = lost.unwrap_err().to_string();
-        assert_eq!(lost, format!("outcome unknown for {id}"));
-    }
-}
+crate::integration_items!("src_cli.rs");
 
 #[test]
 fn an_override_can_name_the_tester_that_acts() {
@@ -1117,8 +1108,17 @@ async fn status_names_the_command_that_gets_past_the_state() {
             row[k] = v.clone();
         }
         let name = format!("doc.tester.run.{id}");
-        tester.doc_create(&name, row).await.unwrap();
-        let shown = client(&tester, "status", &[id], None).await.unwrap();
+        tester.doc_create(&name, row.clone()).await.unwrap();
+        let args = [id.clone()];
+        let shown = client(&tester, "status", &args, None).await.unwrap();
+        let state = row["status"].as_str().unwrap().to_uppercase();
+        let first = shown.text.lines().next().unwrap();
+        assert!(first.starts_with(&format!("test run {id} hgl-ai/builder at ")));
+        assert!(first.contains(&format!(" on test-a (linux-x86_64): {state}")));
+        // `--json` is the document, and `way_out` where there is one.
+        let mut value = shown.value.clone();
+        value.as_object_mut().unwrap().remove("way_out");
+        assert_eq!(value, row);
         let said = shown.value["way_out"].as_str();
         assert_eq!(said.is_some(), way.is_some(), "{edit}");
         if let (Some(said), Some(way)) = (said, way) {
@@ -1299,6 +1299,94 @@ mod list_and_speed {
         assert_eq!(got, ["20261218-100005-000005"]);
     }
 
+    /// Three runs. The last one is a rehearsal, which has no unit and no purpose.
+    fn listed() -> [Value; 3] {
+        let row = |id, host, status| {
+            run_row(
+                Fixture {
+                    id,
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host,
+                    platform: "linux",
+                    arch: "x86_64",
+                    status,
+                    wall_ms: 1000,
+                },
+                json!([]),
+            )
+        };
+        let mut rows = [
+            row("20261218-100001-000001", "test-a", "pass"),
+            row("20261218-100002-000002", "test-b", "fail"),
+            row("20261218-100003-000003", "test-b", "not-run"),
+        ];
+        rows[0]["purpose"] = "gate".into();
+        rows[1]["purpose"] = "nightly".into();
+        rows[2].as_object_mut().unwrap().remove("unit");
+        rows
+    }
+
+    #[tokio::test]
+    async fn list_is_a_table_narrowed_by_host_and_purpose() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let rows = listed();
+        for row in &rows {
+            let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+            tester.doc_create(&name, row.clone()).await.unwrap();
+        }
+        let lines = [
+            "20261218-100001-000001 pass hgl-ai builder linux test-a gate 20261218T172233Z",
+            "20261218-100002-000002 fail hgl-ai builder linux test-b nightly 20261218T172233Z",
+            "20261218-100003-000003 not-run hgl-ai - linux test-b - 20261218T172233Z",
+        ];
+        let cases: [(&[&str], &[usize]); 7] = [
+            (&[], &[0, 1, 2]),
+            (&["--host", "test-b"], &[1, 2]),
+            (&["--host=test-a"], &[0]),
+            (&["--purpose", "gate"], &[0]),
+            (&["--purpose=nightly", "--host=test-b", "builder"], &[1]),
+            // The limit counts the runs that match.
+            (&["--host", "test-a", "--limit", "1"], &[0]),
+            (&["--host", "test-b", "--limit", "1"], &[2]),
+        ];
+        for (args, want) in cases {
+            let done = client(&tester, "list", &words(args), None).await.unwrap();
+            let values: Vec<_> = want.iter().map(|i| rows[*i].clone()).collect();
+            assert_eq!(done.value, Value::from(values), "{args:?}");
+            let mut shown = done.text.lines().map(|line| {
+                let cells: Vec<_> = line.split_whitespace().collect();
+                cells.join(" ")
+            });
+            let head = "ID STATUS REPO UNIT PLATFORM HOST PURPOSE STARTED AT";
+            assert_eq!(shown.next().as_deref(), Some(head), "{args:?}");
+            let want: Vec<_> = want.iter().map(|i| lines[*i]).collect();
+            assert_eq!(shown.collect::<Vec<_>>(), want, "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_listed_run_is_said_and_stays_an_empty_array() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let none = (json!([]), "no matching test runs".to_owned());
+        let done = client(&tester, "list", &[], None).await.unwrap();
+        assert_eq!((done.value, done.text), none);
+        for row in listed() {
+            let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+            tester.doc_create(&name, row).await.unwrap();
+        }
+        for args in [
+            &["--host", "test-c"][..],
+            &["--purpose", "ready"],
+            &["--host=test-a", "--purpose=nightly"],
+        ] {
+            let done = client(&tester, "list", &words(args), None).await.unwrap();
+            assert_eq!((done.value, done.text), none, "{args:?}");
+        }
+    }
+
     #[test]
     fn invalid_list_and_speed_flags_return_usage() {
         let cases: &[&[&str]] = &[
@@ -1320,6 +1408,18 @@ mod list_and_speed {
             &["test", "list", "--platform", "bsd"],
             &["test", "list", "--platform", "linux-ppc"],
             &["test", "list", "--platform", "linux", "--platform", "macos"],
+            &["test", "list", "--host"],
+            &["test", "list", "--host="],
+            &["test", "list", "--host", ""],
+            &["test", "list", "--host", "--purpose", "gate"],
+            &["test", "list", "--host", "Bad"],
+            &["test", "list", "--host", "a", "--host", "b"],
+            &["test", "list", "--purpose"],
+            &["test", "list", "--purpose="],
+            &["test", "list", "--purpose", ""],
+            &["test", "list", "--purpose", "--host", "a"],
+            &["test", "list", "--purpose", "bogus"],
+            &["test", "list", "--purpose", "gate", "--purpose", "ready"],
             &["test", "list", "--limit"],
             &["test", "list", "--limit", "0"],
             &["test", "list", "--limit", "-1"],
@@ -1658,5 +1758,220 @@ mod list_and_speed {
                 }
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod flakes_and_resources {
+    use super::*;
+    use hgl_ai_kit::{
+        clock::utc_stamp,
+        hub::memory::{MemoryClient, MemoryHub},
+    };
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    async fn ask(h: &MemoryClient, cmd: &str, args: &[&str]) -> Done {
+        client(h, cmd, &words(args), None).await.unwrap()
+    }
+
+    /// Runs of now. A step with `true` was flaky.
+    async fn with_runs(h: &MemoryClient) {
+        let now = utc_stamp(h.clock().now());
+        let runs = [
+            (
+                "demo",
+                "alpha",
+                "linux",
+                "x86_64",
+                json!({"unit":true,"lint":false}),
+            ),
+            (
+                "demo",
+                "alpha",
+                "linux",
+                "x86_64",
+                json!({"unit":false,"lint":false}),
+            ),
+            ("demo", "alpha", "linux", "aarch64", json!({"unit":false})),
+            ("demo", "alpha", "macos", "aarch64", json!({"unit":true})),
+            (
+                "demo",
+                "beta",
+                "linux",
+                "x86_64",
+                json!({"unit":true,"lint":false}),
+            ),
+            ("other", "alpha", "linux", "x86_64", json!({"suite":false})),
+        ];
+        for (n, (repo, unit, platform, arch, steps)) in runs.into_iter().enumerate() {
+            let id = format!("20261218-100000-00000{n}");
+            let steps = steps.as_object().unwrap().iter();
+            let steps: Vec<_> = steps
+                .map(|(name, flaky)| json!({"name":name,"status":"pass","flaky":flaky}))
+                .collect();
+            let row = json!({
+                "v":1,"id":id,"repo":repo,"unit":unit,"host":"test-a","platform":platform,
+                "arch":arch,"executor":"local","status":"pass","started_at":now,"ended_at":now,
+                "log_dir":"","steps":steps,"flakes":{"percent":50,"min_runs":1}
+            });
+            let name = format!("doc.tester.run.{id}");
+            h.doc_create(&name, row).await.unwrap();
+        }
+    }
+
+    /// The lines below the table's head, each with one space between its cells.
+    fn cells(text: &str) -> Vec<String> {
+        let line = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+        text.lines().skip(1).map(line).collect()
+    }
+
+    const ALPHA_MACOS: &str = "demo alpha macos unit 1/1 100.0% move to integration";
+    const BETA_UNIT: &str = "demo beta linux unit 1/1 100.0% move to integration";
+    const ALPHA_UNIT: &str = "demo alpha linux unit 1/3 33.3%";
+    const ALPHA_ARM: &str = "demo alpha linux unit 0/1 0.0%";
+    const ALPHA_LINT: &str = "demo alpha linux lint 0/2 0.0%";
+    const BETA_LINT: &str = "demo beta linux lint 0/1 0.0%";
+    const OTHER: &str = "other alpha linux suite 0/1 0.0%";
+
+    #[tokio::test]
+    async fn each_flakes_filter_narrows_the_table_and_the_json() {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("tester");
+        with_runs(&h).await;
+        let all = [
+            ALPHA_MACOS,
+            BETA_UNIT,
+            ALPHA_UNIT,
+            ALPHA_LINT,
+            BETA_LINT,
+            OTHER,
+        ];
+        let combined = [
+            "alpha",
+            "--repo=demo",
+            "--platform=linux",
+            "--step=unit",
+            "--limit=1",
+        ];
+        let cases: [(&[&str], &[&str]); 9] = [
+            (&[], &all),
+            (&["beta"], &[BETA_UNIT, BETA_LINT]),
+            (&["--unit", "beta"], &[BETA_UNIT, BETA_LINT]),
+            (&["--repo", "other"], &[OTHER]),
+            (&["--platform", "macos"], &[ALPHA_MACOS]),
+            (&["--platform=linux-arm64"], &[ALPHA_ARM]),
+            (&["--step", "lint"], &[ALPHA_LINT, BETA_LINT]),
+            (&["--limit", "2"], &[ALPHA_MACOS, BETA_UNIT]),
+            (&combined, &[ALPHA_UNIT]),
+        ];
+        for (args, want) in cases {
+            let done = ask(&h, "flakes", args).await;
+            assert_eq!(cells(&done.text), want, "{args:?}");
+            let groups = done.value.as_object().unwrap();
+            let sizes = groups.values().map(|g| g.as_array().unwrap().len());
+            let sizes: Vec<_> = sizes.collect();
+            assert_eq!(sizes.iter().sum::<usize>(), want.len(), "{args:?}");
+            assert!(!sizes.contains(&0), "{args:?}: {}", done.value);
+        }
+        let done = ask(&h, "flakes", &[]).await;
+        let head = "REPO   UNIT   PLATFORM  STEP   FLAKES/RUNS  7-DAY RATE";
+        assert_eq!(done.text.lines().next(), Some(head));
+        let first = ask(&h, "flakes", &["--limit", "1"]).await;
+        assert_eq!(
+            first.value,
+            json!({"demo/alpha":[{"repo":"demo","platform":"macos","step":"unit","flakes":1,
+                "runs":1,"move_to_integration":true}]})
+        );
+    }
+
+    #[tokio::test]
+    async fn no_flakes_is_said_and_stays_an_empty_object() {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("tester");
+        let none = "no matching test ran in the last 7 days";
+        let done = ask(&h, "flakes", &[]).await;
+        assert_eq!((done.value, done.text.as_str()), (json!({}), none));
+        with_runs(&h).await;
+        for arg in ["--platform=windows", "--step=none", "--unit=none"] {
+            let done = ask(&h, "flakes", &[arg]).await;
+            assert_eq!((done.value, done.text.as_str()), (json!({}), none), "{arg}");
+        }
+    }
+
+    #[test]
+    fn invalid_flakes_and_resources_arguments_return_usage() {
+        for case in [
+            "flakes --unknown",
+            "flakes --status pass",
+            "flakes -x",
+            "flakes a b",
+            "flakes a --unit b",
+            "flakes --unit a b",
+            "flakes Bad",
+            "flakes --unit",
+            "flakes --unit=",
+            "flakes --unit 1a",
+            "flakes --repo",
+            "flakes --repo --step",
+            "flakes --repo .bad",
+            "flakes --repo a --repo b",
+            "flakes --platform bsd",
+            "flakes --platform linux --platform macos",
+            "flakes --step No",
+            "flakes --step a --step b",
+            "flakes --limit 0",
+            "flakes --limit -1",
+            "flakes --limit many",
+            "flakes --limit 1 --limit 2",
+            "resources --unknown",
+            "resources Bad",
+            "resources a b",
+        ] {
+            let args: Vec<_> = std::iter::once("test").chain(case.split(' ')).collect();
+            let args = words(&args);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = command::run(&Test, &args, &mut std::io::empty(), &mut out, &mut err);
+            let stderr = String::from_utf8_lossy(&err);
+            assert_eq!(code, command::EXIT_USAGE, "{case}: {stderr}");
+            assert!(out.is_empty(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resources_are_a_table_with_what_was_refused_and_the_rows_in_json() {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("tester");
+        let none = ask(&h, "resources", &[]).await;
+        assert_eq!(none.value, json!([]));
+        assert_eq!(none.text, "no tester has shown its figures");
+
+        let a = json!({"host":"test-a","in_force":{"figures":{"step_pool_gib":96,
+            "step_reserve_gib":24,"step_backfill_seconds":120,"step_jobs":4,"jobs_by_step":{"test":8},
+            "step_peak_runs":10,"step_peak_margin_percent":10,"step_peak_margin_mib":256,
+            "step_unmeasured_gib":32,"step_poll_ms":1000,"after_failure":"finish-running",
+            "after_failure_minutes":5},"pool_bytes":64u64 << 30,
+            "since":"20261218T100000Z","rules_revision":3,"set":{"step_jobs":4}},
+            "refused":{"rules_revision":5,"error":"too many"},"unknown":[]});
+        let b = json!({"host":"test-b","in_force":null,"refused":null,"unknown":["later"]});
+        for row in [&a, &b] {
+            let name = format!("{IN_FORCE}{}", row["host"].as_str().unwrap());
+            h.doc_create(&name, row.clone()).await.unwrap();
+        }
+        let all = ask(&h, "resources", &[]).await;
+        assert_eq!(all.value, json!([a, b]));
+        assert!(
+            all.text.starts_with("HOST") && all.text.contains("CPUS/STEP"),
+            "{}",
+            all.text
+        );
+        let line_a = "test-a - - - 4 - 64G finish-running 5 refused rules revision 5: too many";
+        let line_b = "test-b - - - - - - - - unknown in the rules: later";
+        assert_eq!(cells(&all.text), [line_a, line_b]);
+        let one = ask(&h, "resources", &["test-a"]).await;
+        assert_eq!(one.value, json!([a]));
+        assert_eq!(cells(&one.text), [line_a]);
     }
 }

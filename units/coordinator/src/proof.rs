@@ -3,13 +3,14 @@
 use crate::{
     Binding, Candidate, LandingSettings, Task, Worker,
     events::commit,
+    evt::{At, Origin, in_order},
     redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
     review_judge::{possible, takes},
     tuning::Tuning,
     worker::valid_family as family,
 };
-use hgl_ai_kit::{Message, Seat, hub};
+use hgl_ai_kit::{Hub, Message, Seat, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -37,6 +38,135 @@ pub(crate) struct Proofs {
     // Unproved proofs already reported.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     reported: BTreeSet<String>,
+    // What architects said against a head, by the event's ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withheld: BTreeMap<String, Withheld>,
+}
+
+/// The role that signs a change off.
+pub(crate) const ARCHITECT: &str = "architect";
+
+/// An architect's word against a change at one head (#6103). It withdraws each
+/// earlier signoff of that head, whichever seat of the role gave it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Withheld {
+    seq: u64,
+    /// The EVT that `seq` is of, once dispatch has read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    seat: String,
+    repo: String,
+    /// The head alone can name the change.
+    pr: Option<u64>,
+    head: String,
+    text: String,
+}
+
+impl Withheld {
+    /// The rule of the lander's `Objection::read`: it stands whoever sent it, also
+    /// from a revoked bridge. The caller has judged the sender and the body. None if
+    /// it is no architect's word on a head. Without a task its pull request names it.
+    pub fn read(m: &Message) -> Option<(Option<Task>, Self)> {
+        let about = m.env.about.as_ref()?;
+        // A refused commit is the role's word, and not the architect's.
+        if m.env.role.as_deref() != Some(ARCHITECT) || m.body.get("commit_refused").is_some() {
+            return None;
+        }
+        let seat = m.env.from_seat();
+        let repo = about.repo.clone().filter(|r| hub::is_repo(r))?;
+        let topic = match &seat {
+            Some(Seat::Topic { issue, .. }) if about.pr.is_none() => Some(*issue),
+            _ => None,
+        };
+        let task = about.issue.or(topic).filter(|n| *n > 0).map(|issue| Task {
+            repo: repo.clone(),
+            issue,
+        });
+        if task.is_none() && about.pr.is_none() {
+            return None;
+        }
+        let said = Self {
+            seq: m.place.seq,
+            origin: None,
+            seat: seat.map_or_else(|| m.env.sender.clone(), |s| s.written()),
+            repo,
+            pr: about.pr,
+            head: about.head.clone().filter(|h| commit(h))?,
+            // Blanks before the text would use up its bound.
+            text: line(m.body["text"].as_str().unwrap_or_default().trim_start()),
+        };
+        Some((task, said))
+    }
+
+    fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
+        }
+    }
+
+    /// Find its EVT if an earlier version saved it without. An event that names
+    /// a task is the same only if that is the `owner` of this one.
+    pub async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        id: &str,
+        owner: Option<&Task>,
+    ) -> anyhow::Result<()> {
+        if self.origin.is_none() {
+            let same = |m: &Message| match crate::events::fact(m) {
+                Ok(crate::events::Fact::Withheld(task, said)) => {
+                    task.is_none_or(|t| Some(&t) == owner) && self.says(*said)
+                }
+                _ => false,
+            };
+            let found = Origin::of_event(hub, self.seq, id, same).await?;
+            self.origin = Some(found);
+        }
+        Ok(())
+    }
+
+    /// Whether this one says the same. The text here can be cut.
+    fn says(&self, said: Self) -> bool {
+        let said = said.bound(self.text.len());
+        (&self.seat, &self.repo, self.pr) == (&said.seat, &said.repo, said.pr)
+            && (&self.head, &self.text) == (&said.head, &said.text)
+    }
+
+    /// Keep `max_bytes` of its text.
+    pub fn bound(mut self, max_bytes: usize) -> Self {
+        self.text = bound(self.text, max_bytes);
+        self
+    }
+
+    /// The pull request that it names.
+    pub fn target(&self) -> Option<(&str, u64)> {
+        Some((&self.repo, self.pr?))
+    }
+
+    /// Its EVT place.
+    pub fn place(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn seat(&self) -> &str {
+        &self.seat
+    }
+
+    /// Its text as the row keeps it.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn objection(&self) -> Objection {
+        Objection {
+            seq: self.seq,
+            reviewer: self.seat.clone(),
+            role: ARCHITECT.into(),
+            model: String::new(),
+            summary: self.text.clone(),
+        }
+    }
 }
 
 /// Every place through this one was read, and this task's proofs folded.
@@ -88,6 +218,9 @@ struct Request {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Seen {
     seq: u64,
+    /// The EVT that `seq` is of, once dispatch has read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     sender: String,
     pr: u64,
     head: String,
@@ -166,12 +299,14 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
     })
 }
 
-/// What a send-back tells its author about one review.
+/// What a send-back tells its author about one review, or about an architect's
+/// objection.
 pub(crate) struct Objection {
     pub seq: u64,
     pub reviewer: String,
-    /// The reviewer's role, which names its stage.
+    /// The reviewer's role, which names its stage, or [`ARCHITECT`].
     pub role: String,
+    /// Empty for an architect's objection, which names none.
     pub model: String,
     pub summary: String,
 }
@@ -194,6 +329,13 @@ impl Seen {
     /// Its EVT place.
     pub fn place(&self) -> u64 {
         self.seq
+    }
+
+    fn at(&self) -> At {
+        At {
+            seq: self.seq,
+            origin: self.origin,
+        }
     }
 
     /// The role of the worker that gave it.
@@ -219,6 +361,21 @@ impl Seen {
         (!self.original.is_empty())
             .then(|| settings.cutoff_below(&self.sender, self.seq))
             .flatten()
+    }
+
+    /// Whether the other one, as EVT holds it, says the same. A very old row has
+    /// no `original`, so all that it kept has to agree.
+    fn says(&self, other: &Self) -> bool {
+        if !self.original.is_empty() {
+            return self.original == other.original;
+        }
+        let mut other = other.clone();
+        (other.seq, other.origin) = (self.seq, self.origin);
+        other.original.clear();
+        // The evidence can be cut, and the row can be older than this field.
+        other.evidence = bound(other.evidence, self.evidence.len());
+        other.signoff_request = self.signoff_request.and(other.signoff_request);
+        *self == other
     }
 
     fn same_original(&self, other: &Seen) -> bool {
@@ -314,6 +471,7 @@ impl Seen {
         let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
         Ok(Self {
             seq: m.place.seq,
+            origin: None,
             sender: m.env.sender.clone(),
             pr,
             head: head.into(),
@@ -341,24 +499,66 @@ impl Seen {
 pub(crate) struct Checked<'a> {
     pub change: Change,
     pub receipts: Vec<Receipt>,
+    /// What each of them was read from. A place can be of two EVTs.
+    sources: Vec<&'a Seen>,
     pub signed: bool,
+    /// The newest objection of an architect at this head, with no later signoff
+    /// that counts here and for the lander.
+    pub withheld: Option<&'a Withheld>,
+    /// A signoff came after that objection, and the lander did not count it.
+    pub signoff_refused: bool,
     /// A signoff at this head earns no credit, since EVT lost a place that
     /// could hold an earlier copy.
     pub signoff_unproved: bool,
     /// This visit's findings from the reviewers that were asked, oldest first.
     pub objections: Vec<&'a Seen>,
     pub conflict: bool,
-    /// The newest finding has no later clean receipt that the matched rule takes.
-    pub open_finding: bool,
+    /// The place of the newest finding, if no later clean receipt that the
+    /// matched rule takes answers it.
+    pub open_finding: Option<u64>,
     /// The newest place of a credited receipt or signoff at this head.
     pub evidence: u64,
+    /// The newest of those places, across an EVT that was remade.
+    pub newest: At,
     past: Vec<&'a Seen>,
-    /// Places of the receipts whose reviewer's family may review this change.
-    credit: BTreeSet<u64>,
+    /// The receipts whose reviewer's family may review this change.
+    credit: Vec<&'a Seen>,
     requests: &'a BTreeMap<u64, Request>,
 }
 
 impl Proofs {
+    /// Find the EVT of each answer and objection that an earlier version saved
+    /// without it.
+    pub async fn date(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
+        for (id, s) in &mut self.seen {
+            if s.origin.is_none() {
+                let same = |m: &Message| match crate::events::fact(m) {
+                    Ok(crate::events::Fact::Receipt(t, there)) => t == *task && s.says(&there),
+                    _ => false,
+                };
+                let found = Origin::of_event(hub, s.seq, id, same).await?;
+                s.origin = Some(found);
+            }
+        }
+        for (id, o) in &mut self.withheld {
+            o.date(hub, id, Some(task)).await?;
+        }
+        Ok(())
+    }
+
+    /// Keep an architect's objection.
+    pub fn withhold(&mut self, id: &str, said: Withheld) {
+        self.withheld.entry(id.into()).or_insert(said);
+    }
+
+    /// The newest objection of an architect at this head after that EVT place,
+    /// whether or not a later signoff answers it.
+    pub fn withheld(&self, pr: u64, head: &str, after: u64) -> Option<&Withheld> {
+        let here = |o: &&Withheld| o.head == head && o.seq > after && o.pr.is_none_or(|n| n == pr);
+        let all = self.withheld.values().filter(here);
+        all.reduce(|a, b| if a.at().newer(&b.at()) { a } else { b })
+    }
+
     /// Keep `evidence_bytes` of the evidence for a later round.
     pub fn record(&mut self, id: &str, mut seen: Seen, evidence_bytes: usize) {
         seen.evidence = bound(seen.evidence, evidence_bytes);
@@ -370,8 +570,12 @@ impl Proofs {
             // A row from before this field lacks it. `original` covers it too.
             old.signoff_request = old.signoff_request.or(copy.signoff_request);
             copy.signoff_request = old.signoff_request;
-            let first = old.seq.min(copy.seq);
-            copy.seq = old.seq;
+            let first = if old.at().newer(&copy.at()) {
+                copy.at()
+            } else {
+                old.at()
+            };
+            (copy.seq, copy.origin) = (old.seq, old.origin);
             if old != &copy {
                 if old.signoff() || copy.signoff() {
                     self.conflict = true;
@@ -380,9 +584,11 @@ impl Proofs {
                     self.review_conflicts.insert(copy.target());
                 }
             }
-            old.seq = first;
+            (old.seq, old.origin) = (first.seq, first.origin);
         } else {
-            self.conflict |= self.seen.values().any(|s| s.seq == seen.seq);
+            // Two EVTs can each give the same place.
+            let same = |s: &Seen| s.at().same_place(&seen.at());
+            self.conflict |= self.seen.values().any(same);
             self.seen.insert(id.into(), seen);
         }
     }
@@ -627,29 +833,30 @@ impl Proofs {
         task: &Task,
         c: &Candidate,
         history: &crate::review::History,
-        pool: &crate::Pool<'_>,
+        (rules, snapshot): (&crate::Rules, &crate::Snapshot),
         settings: &LandingSettings,
         main: Option<&str>,
-        carry: Option<u64>,
-        signoff_after: u64,
+        carry: Option<At>,
+        signoff_after: At,
     ) -> Result<Checked<'a>, String> {
         if self.conflict {
             return Err("conflicting review evidence".into());
         }
-        let rules = pool.rules;
         let contributors = history.writers.contributors()?;
         let after = history.evidence_after();
         let visit = history.visit();
         let mut past = Vec::new();
-        let mut receipts = Vec::new();
+        let mut given = Vec::new();
         let mut objections = Vec::new();
         let mut signers = BTreeSet::new();
         let mut answered = BTreeMap::new();
         let mut revoked = BTreeSet::new();
         let mut unrequested = BTreeSet::new();
-        let mut last_finding = None;
-        let mut earlier_finding = None;
-        let mut signed_at = 0;
+        let mut findings = Vec::new();
+        let mut earlier_findings = Vec::new();
+        let mut signed_at = At::default();
+        let mut newest = At::default();
+        let mut last_signoff = At::default();
         let mut signoff_unproved = false;
         let mut conflict = false;
         let mut split = BTreeSet::new();
@@ -674,14 +881,13 @@ impl Proofs {
                 (Some(main), _) if s.main == main => MainFact::Current,
                 // Possible, not proved. A stage that needs current `main`
                 // takes no receipt while `main` is unknown.
-                (_, Some(after)) if s.seq > after => MainFact::Disjoint,
+                (_, Some(after)) if s.at().newer(&after) => MainFact::Disjoint,
                 _ => MainFact::NotCarried("requires current main".into()),
             },
             carry: how,
         };
-        let mut proofs: Vec<_> = self.seen.iter().collect();
-        proofs.sort_by_key(|(_, s)| s.seq);
-        for (id, s) in proofs {
+        // The first copy of an original counts, also across a remade EVT.
+        for (id, s) in in_order(&self.seen, |(_, s)| s.at()) {
             if s.pr != c.pr {
                 continue;
             }
@@ -726,9 +932,9 @@ impl Proofs {
             // of any stage credit. A copied answer retains its first place.
             if s.verdict == "findings" {
                 if here {
-                    last_finding = Some(s.seq);
+                    findings.push(s.at());
                 } else if s.head != c.head {
-                    earlier_finding = Some(s.seq);
+                    earlier_findings.push(s.at());
                 }
             }
             let Some(reviewer) = s.reviewer.as_ref().filter(|_| !unproved) else {
@@ -741,8 +947,10 @@ impl Proofs {
             if let Seat::Control { name } = reviewer {
                 if here && s.base.is_none() && s.architect(rules, name) {
                     signers.insert(s.family.clone());
-                    if s.seq > signoff_after {
-                        signed_at = s.seq;
+                    last_signoff = s.at();
+                    if s.at().newer(&signoff_after) {
+                        signed_at = s.at();
+                        newest = newest.or_newer(s.at());
                     }
                 }
                 continue;
@@ -751,8 +959,7 @@ impl Proofs {
                 continue;
             };
             let b = &request.binding;
-            if pool
-                .snapshot
+            if snapshot
                 .workers
                 .get(&request.worker)
                 .is_none_or(|h| h.cleared || h.written.get(&b.number) != Some(b))
@@ -773,25 +980,37 @@ impl Proofs {
             if s.verdict == "findings" {
                 objections.push(s);
             }
-            receipts.push(receipt(s, key, Carry::Exact));
+            newest = newest.or_newer(s.at());
+            given.push((receipt(s, key, Carry::Exact), s));
         }
-        let evidence = receipts.iter().map(|r| r.seq).max().unwrap_or(0);
-        let found_here = last_finding;
+        let evidence = given.iter().map(|(r, _)| r.seq).max().unwrap_or(0);
+        // They are in the order of their EVT, which tells what is newest. The
+        // judge knows no EVT, so it gets the highest place of them all.
+        let highest = |found: &[At]| found.iter().map(|at| at.seq).max();
+        let mut last_finding = highest(&findings);
+        let found_here = findings.last().copied();
         let mut found_before = None;
         if let Some(after) = carry
             && let Some(old) = past.iter().rev().find(|s| s.head != c.head)
             && !split.contains(&old.head)
             && !self.review_conflicts.contains(&(c.pr, old.head.clone()))
         {
-            found_before = earlier_finding;
-            last_finding = last_finding.max(earlier_finding);
-            for s in past.iter().filter(|s| s.head == old.head && s.seq > after) {
+            found_before = earlier_findings.last().copied();
+            last_finding = last_finding.max(highest(&earlier_findings));
+            for s in past
+                .iter()
+                .filter(|s| s.head == old.head && s.at().newer(&after))
+            {
                 let key = s.reviewer.as_ref().ok_or("missing reviewer")?.key()?;
-                receipts.push(receipt(s, key, Carry::Merge));
+                given.push((receipt(s, key, Carry::Merge), *s));
             }
-            receipts.sort_by_key(|r| r.seq);
+            given = in_order(given, |(_, s)| s.at());
         }
-        let signed = signed_at > 0;
+        let (receipts, sources): (Vec<_>, Vec<_>) = given.into_iter().unzip();
+        let withheld = self.withheld(c.pr, &c.head, after);
+        let withheld = withheld.filter(|o| o.at().newer(&signed_at));
+        let signoff_refused = withheld.is_some_and(|o| last_signoff.newer(&o.at()));
+        let signed = signed_at.seq > 0 && withheld.is_none();
         let change = Change {
             repo: Fact::Known(task.repo.clone()),
             authors: Fact::Known(c.writers.iter().cloned().collect()),
@@ -816,27 +1035,37 @@ impl Proofs {
                     policy.writers_in_role(rules, role, &s.family, &s.model) == Some(true)
                 })
         };
-        let credit: BTreeSet<_> = past.iter().filter(|s| earns(s)).map(|s| s.seq).collect();
+        let credit = past.iter().copied().filter(|s| earns(s)).collect();
         // Only a review that the lander would count answers a finding (#3537),
         // and one of the earlier head says nothing of one at this head (#3314).
         let policy = rules.review.as_ref();
-        let open = |found: Option<u64>, exact: bool| {
-            let answers = |r: &Receipt, at| {
-                r.seq > at
+        let open = |found: Option<At>, exact: bool| {
+            let answers = |r: &Receipt, s: &Seen, at: &At| {
+                s.at().newer(at)
                     && (!exact || r.carry == Carry::Exact)
                     && takes(policy, &change, r, &Tuning::default())
             };
-            found.is_some_and(|at| !receipts.iter().any(|r| answers(r, at)))
+            let answered = |at: &At| {
+                receipts
+                    .iter()
+                    .zip(&sources)
+                    .any(|(r, s)| answers(r, s, at))
+            };
+            found.filter(|at| !answered(at)).map(|at| at.seq)
         };
-        let open_finding = open(found_here, true) || open(found_before, false);
+        let open_finding = open(found_here, true).or_else(|| open(found_before, false));
         Ok(Checked {
             change,
             receipts,
+            sources,
             signed,
+            withheld,
+            signoff_refused,
             signoff_unproved,
             objections,
             open_finding,
-            evidence: evidence.max(signed_at),
+            evidence: evidence.max(signed_at.seq),
+            newest,
             conflict: conflict || self.review_conflicts.contains(&(c.pr, c.head.clone())),
             past,
             credit,
@@ -846,13 +1075,25 @@ impl Proofs {
 }
 
 impl Checked<'_> {
+    /// A clean receipt for one of these requests that the current policy takes.
+    pub fn clean_for(&self, notes: &[u64], rules: &crate::Rules, tuning: &Tuning) -> bool {
+        !self.conflict
+            && self.receipts.iter().zip(&self.sources).any(|(r, s)| {
+                r.carry == Carry::Exact
+                    && r.verdict == "clean"
+                    && self.credit.contains(s)
+                    && s.request.is_some_and(|seq| notes.contains(&seq))
+                    && takes(rules.review.as_ref(), &self.change, r, tuning)
+            })
+    }
+
     /// The `main` in the checkout of the newest review that counts here and
     /// came after this place. It proves nothing of `main` now.
-    pub fn checkout_main(&self, after: u64) -> Option<String> {
-        let counts = |r: &&Receipt| r.seq > after && self.credit.contains(&r.seq);
-        let newest = self.receipts.iter().filter(counts).map(|r| r.seq).max()?;
-        let seen = self.past.iter().find(|s| s.seq == newest)?;
-        Some(seen.main.clone())
+    pub fn checkout_main(&self, after: At) -> Option<String> {
+        let counts = |s: &&&Seen| s.at().newer(&after) && self.credit.contains(*s);
+        let seen = self.sources.iter().filter(counts);
+        let newest = seen.reduce(|a, b| if b.at().newer(&a.at()) { b } else { a })?;
+        Some(newest.main.clone())
     }
 
     /// The EVT places of the receipts whose request is at or before this NOTE
@@ -862,13 +1103,6 @@ impl Checked<'_> {
         past.filter(|s| s.request.is_none_or(|q| q <= through))
             .map(|s| s.seq)
             .collect()
-    }
-
-    pub fn last_finding(&self) -> Option<u64> {
-        match self.change.last_finding {
-            Fact::Known(at) => at,
-            _ => None,
-        }
     }
 
     pub fn latest(&self, seat: &Seat, head: &str, binding: &Binding) -> Option<u64> {

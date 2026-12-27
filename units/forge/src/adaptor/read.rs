@@ -23,6 +23,7 @@ pub(super) struct Reader(pub(super) Arc<Ingress>);
 impl Unit for Reader {
     async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
+        checks.push(self.0.comparison.check());
         checks.push(self.0.rows.followed().check());
         checks.push(self.0.docs.risk.check());
         checks.push(self.0.docs.review.check());
@@ -125,6 +126,7 @@ impl Unit for Reader {
 fn cause(status: StatusCode) -> &'static str {
     match status {
         StatusCode::LOCKED => "an unskip of it has yet to finish",
+        StatusCode::NOT_FOUND => "it is not on the forge",
         StatusCode::PAYLOAD_TOO_LARGE => "it is larger than a message of the hub: shorten it there",
         sync::NO_PUSH => "the activity feed has no push of its branch",
         StatusCode::BAD_GATEWAY => "the forge gave no usable answer",
@@ -239,7 +241,6 @@ impl Ingress {
 
     pub(super) async fn reconcile(&self) -> Result<Vec<(&ForgejoForge, u64)>> {
         let mut deferred = Vec::new();
-        let mut gone = BTreeSet::new();
         let hub = self.hub.as_ref();
         for key in hub
             .doc_keys(record::PENDING)
@@ -294,25 +295,18 @@ impl Ingress {
                 .collect::<BTreeSet<_>>();
             missed.extend(self.unpublished_bindings(hub, repo).await?);
             missed.retain(|number| !listed.contains(number));
-            for number in &missed {
-                // A deleted item has no event in v1. Never retry it.
-                let path = format!("{api}/issues/{number}");
-                if let Ok(None) = repo.get_opt("tracked item", &path, MAX_JSON).await {
-                    tracing::warn!(repo=%repo.repo, number, "tracked forge item is gone");
-                    let _guard = self.lock(&record::key(&repo.repo, *number)).await;
-                    record::untrack(hub, &repo.repo, *number)
-                        .await
-                        .map_err(|_| invalid("could not drop a tracked forge record"))?;
-                    gone.insert((&repo.repo, *number));
-                }
-            }
             for number in listed.into_iter().chain(missed) {
                 // One that is still to be closed after its landing is read then.
-                if gone.contains(&(&repo.repo, number)) || self.landings.holds(&repo.repo, number) {
+                if self.landings.holds(&repo.repo, number) {
                     continue;
                 }
                 match self.read(hub, repo, number, None).await {
                     Ok(()) => (),
+                    Err(StatusCode::NOT_FOUND) => {
+                        self.untrack_gone(hub, repo, number)
+                            .await
+                            .map_err(|_| invalid("could not drop a tracked forge record"))?;
+                    }
                     Err(StatusCode::LOCKED) => deferred.push((repo, number)),
                     // A provider read (including ref activity for a moved
                     // PR) can fail independently of the open list. Retry
@@ -363,6 +357,19 @@ impl Ingress {
         Ok(found)
     }
 
+    // A deleted item has no event in v1. Never retry it.
+    async fn untrack_gone(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+    ) -> std::result::Result<(), StatusCode> {
+        tracing::warn!(repo=%repo.repo, number, "tracked forge item is gone");
+        self.landings.closed(&repo.repo, number);
+        let _guard = self.lock(&record::key(&repo.repo, number)).await;
+        record::untrack(hub, &repo.repo, number).await
+    }
+
     // Only the identity is deferred. The startup snapshot can itself
     // be stale by the time a prior unskip or provider read recovers.
     pub(super) async fn refresh(&self, repo: &ForgejoForge, number: u64) {
@@ -375,6 +382,11 @@ impl Ingress {
                 let result = self.read(hub, repo, number, None).await;
                 match result {
                     Ok(()) => return,
+                    Err(StatusCode::NOT_FOUND) => {
+                        if self.untrack_gone(hub, repo, number).await.is_ok() {
+                            return;
+                        }
+                    }
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit");
                         return;
@@ -419,10 +431,11 @@ impl Ingress {
         // revision, so always read the PR and its threads under the lock.
         let fail = StatusCode::BAD_GATEWAY;
         let api = repo.repo_api(&repo.repo).map_err(|_| fail)?;
-        let fetch = async || {
-            repo.get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
+        let fetch = async || -> std::result::Result<Value, StatusCode> {
+            repo.get_opt("issue", &format!("{api}/issues/{number}"), MAX_JSON)
                 .await
-                .map_err(|_| fail)
+                .map_err(|_| fail)?
+                .ok_or(StatusCode::NOT_FOUND)
         };
         let revision = async || {
             hub.doc_get(&key)

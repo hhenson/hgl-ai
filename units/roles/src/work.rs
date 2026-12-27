@@ -9,7 +9,7 @@
 //! fast-forward only, never forced. Commits use the host's git identity (the fleet bot),
 //! with the turn's seat, model and task as trailers; hooks do not run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::ErrorKind;
@@ -22,8 +22,11 @@ use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod aside;
+
 use crate::pin::Want;
 use crate::{Result, TaskFile, TreeError, Trees};
+use aside::Aside;
 
 /// The work record beside `task.json`.
 pub const WORK_FILE: &str = "work.json";
@@ -133,6 +136,10 @@ pub struct WorkRecord {
     /// The comments on the task that each session was given, by the session's name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub given: BTreeMap<String, Given>,
+    /// Originals kept in `tmp/orig.<hash>*` on platforms without kernel lease exclusivity,
+    /// keyed by filename in `tmp/` and retained independently of `merging` (hgl-ai#5681).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archived: BTreeMap<String, Archived>,
 }
 
 /// The SHA-256 of what each comment said, by the comment's ID.
@@ -176,6 +183,16 @@ pub struct Checkpoint {
     pub committed: String,
 }
 
+/// One original conflicted file held in `<dir>/tmp/orig.<hash>*` while its merge lives on
+/// platforms without kernel lease exclusivity (hgl-ai#5681).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Archived {
+    /// Journal path key ([`path_key`]).
+    pub path: String,
+    /// Expected print when archived.
+    pub print: String,
+}
+
 /// A merge that the role began and the model settles by editing files alone (hgl-ai#2991).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Merging {
@@ -183,9 +200,33 @@ pub struct Merging {
     /// The work tree as the merge left it; none while the merge runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
-    /// Set before a launch. Until then nobody else wrote: the merge can be undone.
+    /// Set when a started run is given its prompt ([`Trees::mark_merge`]). Until then no
+    /// model wrote: the merge can be undone.
     #[serde(default)]
     pub shown: bool,
+    /// The last run that was shown the merge ended well. Until then a work tree as the merge
+    /// left it is nobody's resolution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
+    /// A model asked for the merge afresh: all of it goes, with every other change. A role
+    /// that dies in that has the next one go on with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undoing: bool,
+    /// The undo has begun to move files of the merge aside: what each of them held, by its
+    /// path in [`path_key`]'s form. The next step goes on with the undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring: Option<Prints>,
+    /// The branch's head when the merge began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The merge's tree after its separators were labeled, built from the merge itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labeled: Option<String>,
+    /// Conflicted paths found modified on disk while labeling separators (in [`path_key`]'s
+    /// form), so selective undo and later `drop_merge` preserve them even if Git normalizes
+    /// their bytes or ignores their mode bits (hgl-ai#5681).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dirty: BTreeSet<String>,
     /// Where it conflicts: the local files and directories that were ignored before it.
     /// What settles a `.gitignore` can bare them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -194,6 +235,9 @@ pub struct Merging {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizes: Option<std::collections::BTreeSet<usize>>,
 }
+
+/// What files hold, with their kinds, by path.
+pub type Prints = BTreeMap<String, String>;
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +284,8 @@ pub(crate) enum Merged {
     Yes,
     /// Nothing was merged, and why.
     No(String),
+    /// Nothing was merged: the branch is not at the head that the merge is for, and why.
+    Stale(String),
 }
 
 /// What a merge of main is for. It decides which one stays in the checkout.
@@ -990,6 +1036,10 @@ impl Trees {
             let _ = std::fs::remove_file(&staged);
             return Ok(Err(why));
         }
+        if let Err(e) = check_archived(dir, rec) {
+            let _ = std::fs::remove_file(&staged);
+            return Ok(Err(Refused::Blocked(e.to_string())));
+        }
         let commit = journal.as_ref().map(|j| j.commit.clone());
         let head = match &journal {
             None => {
@@ -1069,12 +1119,19 @@ impl Trees {
             rec.pending = None;
         }
         rec.committing = None;
-        if merge_heads(&git_dir)?.is_none()
-            && let Some(m) = rec.merging.take()
-        {
-            rec.main = Some(m.base);
+        let mut archived_err = None;
+        if merge_heads(&git_dir)?.is_none() {
+            if let Some(m) = rec.merging.take() {
+                rec.main = Some(m.base);
+            }
+            if let Err(e) = cleanup_archived(dir, rec) {
+                archived_err = Some(e);
+            }
         }
         write_work(dir, rec)?;
+        if let Some(e) = archived_err {
+            return Err(e);
+        }
         let _ = self.git.output(&src, args(&["update-ref", "-d", &pin]));
         if until != Until::Push {
             return Ok(Ok(Done {
@@ -1457,6 +1514,9 @@ impl Trees {
             }
             Some(why) => return Err(TreeError::Invalid(format!("{why}; the journal is kept"))),
         }
+        if head == j.parent {
+            check_archived(dir, rec)?;
+        }
         // On the branch already, or applied again now from its parent.
         let on_branch = head == j.commit
             || (head == j.parent
@@ -1756,9 +1816,19 @@ impl Trees {
         base: &str,
         env: &[(&str, &OsStr)],
     ) -> Result<(String, Vec<Vec<u8>>)> {
-        let mut a = args(&["diff", "--cached", "--name-status", "--no-renames", "-z"]);
-        a.extend([base.to_string(), "--".to_string()]);
-        let out = self.git.run_bytes_env(src, &a, env)?;
+        let out = self.git.run_bytes_env(
+            src,
+            args(&[
+                "diff",
+                "--cached",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                base,
+                "--",
+            ]),
+            env,
+        )?;
         let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
         let mut names = Vec::new();
         for pair in fields.chunks(2) {
@@ -1775,9 +1845,9 @@ impl Trees {
                 "diff",
                 "--cached",
                 "-U0",
-                "--no-renames",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-renames",
                 "--submodule=short",
                 "--no-prefix",
                 base,
@@ -1924,9 +1994,9 @@ impl Trees {
         })
     }
 
-    /// The files with conflicts that the merge of `base` just wrote, from `tree`, the work
-    /// tree as it would be committed: no filter or encoding of the work tree hides a marker
-    /// there.
+    /// The files with conflicts that the merge of `base` just wrote, from `tree`
+    /// (`AUTO_MERGE`): no filter or encoding of the work tree hides a marker there, and a
+    /// concurrent worktree edit cannot hide a conflicted file from the check.
     fn written_files(&self, src: &Path, base: &str, tree: &str) -> Result<Vec<Written>> {
         let labels = Labels {
             heads: vec![base.to_string()],
@@ -1948,6 +2018,9 @@ impl Trees {
                 let [mode, "blob", object] = meta[..] else {
                     continue;
                 };
+                if !matches!(mode, "100644" | "100755") {
+                    continue;
+                }
                 let blob = args(&["cat-file", "blob", object]);
                 let sizes = self.git.read(src, &blob, |text| labels.written(text))?;
                 if !sizes.is_empty() {
@@ -2029,17 +2102,21 @@ impl Trees {
 
     /// Write `base` behind the separator of each conflict in `files`, in the checkout: a
     /// `===` line alone is not told from a heading's (hgl-ai#5056). The index keeps its
-    /// unmerged entries. Nothing is changed where a file is too large.
+    /// unmerged entries. Nothing is changed where a file is too large or where the checkout
+    /// copy no longer matches `merged` (hgl-ai#5681).
+    #[allow(clippy::too_many_arguments)]
     fn label_separators(
         &self,
+        dir: &Path,
+        rec: &mut WorkRecord,
         src: &Path,
         git_dir: &Path,
         base: &str,
-        tree: &str,
+        merged: &str,
         files: &[Written],
     ) -> Result<Labeled> {
         if files.is_empty() {
-            return Ok(Labeled::None);
+            return Ok(Labeled::Done);
         }
         let labels = self.labels(src, "HEAD", &[base.to_string()], None)?;
         let stages = self.stages(src)?;
@@ -2077,13 +2154,16 @@ impl Trees {
             changed.push((file, object?.trim().to_string()));
         }
         if changed.is_empty() {
-            return Ok(Labeled::None);
+            return Ok(Labeled::Done);
         }
-        // Git writes the files, with the filters and the encoding of the work tree.
+        // Build and journal the labeled tree first so crash recovery knows both trees, then
+        // render and swap in bounded chunks without touching `src` until each file is checked.
+        let stage = LabelStage::new(git_dir)?;
         let index = private_index(git_dir, "labels");
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        let labeled = || -> Result<String> {
-            self.git.run_env(src, args(&["read-tree", tree]), &env)?;
+        let made = (|| -> Result<String> {
+            let read = args(&["read-tree", merged]);
+            self.git.run_env(src, read, &env)?;
             for (file, object) in &changed {
                 let mut info = std::ffi::OsString::from(format!("{},{object},", file.mode));
                 info.push(os_path(&file.path));
@@ -2092,23 +2172,61 @@ impl Trees {
                 self.git.run_env(src, update, &env)?;
             }
             self.git.run_env(src, args(&["write-tree"]), &env)
-        };
-        let made = labeled();
+        })();
         let _ = std::fs::remove_file(&index);
-        let source = format!("--source={}", made?.trim());
-        for files in changed.chunks(200) {
-            let mut restore = os_args(&[
-                "--literal-pathspecs",
-                "restore",
-                "--quiet",
-                &source,
-                "--worktree",
-                "--",
-            ]);
-            restore.extend(files.iter().map(|(f, _)| os_path(&f.path).into_os_string()));
-            self.git.run(src, restore)?;
+        let made = made?.trim().to_string();
+        rec.merging.as_mut().expect("set above").labeled = Some(made.clone());
+        write_work(dir, rec)?;
+
+        const LABEL_CHUNK: usize = 64;
+        for chunk in changed.chunks(LABEL_CHUNK) {
+            let index = private_index(git_dir, "labels");
+            let env = [("GIT_INDEX_FILE", index.as_os_str())];
+            let checked_out = (|| -> Result<()> {
+                let read = args(&["read-tree", merged]);
+                self.git.run_env(src, read, &env)?;
+                self.checkout_to(src, &env, &stage.expected, chunk)?;
+                let read = args(&["read-tree", &made]);
+                self.git.run_env(src, read, &env)?;
+                self.checkout_to(src, &env, &stage.labeled, chunk)?;
+                Ok(())
+            })();
+            let _ = std::fs::remove_file(&index);
+            checked_out?;
+            let paths: Vec<&[u8]> = chunk.iter().map(|(f, _)| f.path.as_slice()).collect();
+            let res = replace_labeled_files(src, dir, rec, &stage, &paths);
+            for (file, _) in chunk {
+                let rel = os_path(&file.path);
+                let _ = std::fs::remove_file(stage.expected.join(&rel));
+                let _ = std::fs::remove_file(stage.labeled.join(&rel));
+            }
+            let res = res?;
+            if !matches!(res, Labeled::Done) {
+                return Ok(res);
+            }
         }
-        Ok(Labeled::Some)
+        Ok(Labeled::Done)
+    }
+
+    /// Check out each path of `changed` from the private index in `env` into `dir`.
+    fn checkout_to(
+        &self,
+        src: &Path,
+        env: &[(&str, &OsStr)],
+        dir: &Path,
+        changed: &[(&Written, String)],
+    ) -> Result<()> {
+        let mut prefix = std::ffi::OsString::from("--prefix=");
+        prefix.push(dir);
+        prefix.push("/");
+        for chunk in changed.chunks(200) {
+            let mut checkout = os_args(&["--literal-pathspecs", "checkout-index"]);
+            checkout.push(prefix.clone());
+            checkout.push("--".into());
+            checkout.extend(chunk.iter().map(|(f, _)| os_path(&f.path).into_os_string()));
+            self.git.run_env(src, checkout, env)?;
+        }
+        Ok(())
     }
 
     /// Each conflict marker in the staged files at `paths` that neither side of the merge
@@ -2330,13 +2448,17 @@ impl Trees {
         Ok(!self.holds(&self.checkout, &tip, head)?)
     }
 
-    /// The untracked local files that a merge of `base` onto `head` would replace. The
-    /// checkout is clean, so each is an ignored one, which Git overwrites without a word.
-    fn in_the_way(&self, src: &Path, head: &str, base: &str) -> Result<Named> {
-        let out = self.git.output(
-            src,
-            args(&["merge-tree", "--write-tree", "--no-messages", head, base]),
-        )?;
+    /// The tree of a merge of `theirs` into `ours` under the options `config`, and whether it
+    /// has no conflict. It changes nothing in the checkout.
+    fn merge_tree(
+        &self,
+        src: &Path,
+        config: &[&str],
+        ours: &str,
+        theirs: &str,
+    ) -> Result<(bool, String)> {
+        let merge = ["merge-tree", "--write-tree", "--no-messages", ours, theirs];
+        let out = self.git.output(src, args(&[config, &merge].concat()))?;
         // 1 is a conflict, with its tree on the first line.
         let tree = out.stdout.lines().next().unwrap_or_default();
         if !matches!(out.code, Some(0 | 1)) || crate::check_head(tree).is_err() {
@@ -2347,6 +2469,13 @@ impl Trees {
                 stderr: self.diagnostic(why.unwrap_or("no tree")),
             });
         }
+        Ok((out.code == Some(0), tree.to_owned()))
+    }
+
+    /// The untracked local files that a merge of `base` onto `head` would replace. The
+    /// checkout is clean, so each is an ignored one, which Git overwrites without a word.
+    fn in_the_way(&self, src: &Path, head: &str, base: &str) -> Result<Named> {
+        let (_, tree) = self.merge_tree(src, &[], head, base)?;
         let added = self.git.run_bytes_env(
             src,
             args(&[
@@ -2356,7 +2485,7 @@ impl Trees {
                 "--diff-filter=A",
                 "-z",
                 head,
-                tree,
+                &tree,
                 "--",
             ]),
             &[],
@@ -2434,16 +2563,30 @@ impl Trees {
     pub(crate) fn merge_main(&self, dir: &Path, base: &str, purpose: MergeFor) -> Result<Merged> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
-        self.merge_locked(dir, &mut rec, base, purpose)
+        self.merge_locked(dir, &mut rec, base, purpose, &|_| None)
     }
 
-    /// [`Trees::merge_main`] under the work lock.
+    /// [`Trees::merge_main`] for a conflict that was sent back. `stale` says why it is not
+    /// one of a head. One that waits already, or a base that the branch has, is no new merge.
+    pub(crate) fn merge_conflict(
+        &self,
+        dir: &Path,
+        base: &str,
+        stale: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Merged> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        self.merge_locked(dir, &mut rec, base, MergeFor::SentBack, stale)
+    }
+
+    /// [`Trees::merge_main`] and [`Trees::merge_conflict`] under the work lock.
     fn merge_locked(
         &self,
         dir: &Path,
         rec: &mut WorkRecord,
         base: &str,
         purpose: MergeFor,
+        stale: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Merged> {
         let src = &self.checkout;
         let Some(git_dir) = self.git.checkout_git_dir(src)? else {
@@ -2461,12 +2604,17 @@ impl Trees {
                 Merged::No(format!("a {op} is in progress"))
             });
         }
+        // Somebody else's Git does not take the work lock. It cannot move the branch without
+        // this one, which `git merge --no-commit` does not need.
+        let Some(lock) = MarkedLock::take(&git_dir, "HEAD.lock")? else {
+            return Ok(Merged::No("HEAD is locked by a running git".into()));
+        };
+        let head = self.rev(src, "HEAD")?;
+        if let Some(why) = stale(&head) {
+            return Ok(Merged::Stale(why));
+        }
         // Undoing the merge must not take anybody's work.
-        let mut status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
-        let pinned = self.still_pinned(src, &rec.behind)?;
-        status.extend(self.but_unedited(src, &pinned)?);
-        let dirty = self.git.run_bytes_env(src, status, &[])?;
-        if !dirty.is_empty() {
+        if !self.uncommitted(src, &rec.behind)?.is_empty() {
             return Ok(Merged::No(
                 "the checkout holds changes without a commit".into(),
             ));
@@ -2485,6 +2633,12 @@ impl Trees {
             base: base.to_string(),
             tree: None,
             shown: false,
+            accepted: false,
+            undoing: false,
+            restoring: None,
+            head: Some(head),
+            labeled: None,
+            dirty: BTreeSet::new(),
             ignored: vec![],
             sizes: None,
         });
@@ -2523,57 +2677,86 @@ impl Trees {
             } else {
                 let mut behind = self.still_behind(src, &rec.behind)?;
                 behind.extend(self.left_behind(src)?);
-                let mut tree = self.work_tree(src, &git_dir, &behind)?;
-                let files = self.written_files(src, base, &tree)?;
-                let labeled = self.label_separators(src, &git_dir, base, &tree, &files)?;
-                if let Labeled::TooLarge(path) = labeled {
-                    let most = MAX_LABELED >> 20;
-                    Merged::No(format!(
-                        "the conflict in {path} is in a file over {most} MiB, too large to mark"
-                    ))
+                let merged = if conflicts.is_empty() {
+                    None
                 } else {
-                    if matches!(labeled, Labeled::Some) {
-                        tree = self.work_tree(src, &git_dir, &behind)?;
+                    Some(self.merged_tree(src, &git_dir, base)?)
+                };
+                let files = match &merged {
+                    Some(merged) => self.written_files(src, base, merged)?,
+                    None => vec![],
+                };
+                let labeled = match &merged {
+                    Some(merged) => {
+                        self.label_separators(dir, rec, src, &git_dir, base, merged, &files)?
                     }
-                    let sizes = files.into_iter().flat_map(|f| f.sizes).collect();
-                    rec.behind = behind;
-                    let merging = rec.merging.as_mut().expect("set above");
-                    merging.tree = Some(tree);
-                    merging.sizes = Some(sizes);
-                    if !conflicts.is_empty() {
-                        merging.ignored = ignored;
+                    None => Labeled::Done,
+                };
+                match labeled {
+                    Labeled::TooLarge(path) => {
+                        let most = MAX_LABELED >> 20;
+                        Merged::No(format!(
+                            "the conflict in {path} is in a file over {most} MiB, too large to mark"
+                        ))
                     }
-                    write_work(dir, rec)?;
-                    return Ok(Merged::Yes);
+                    Labeled::Changed(path) => Merged::No(format!(
+                        "the conflicted file {path} changed while labeling conflict separators"
+                    )),
+                    Labeled::Done => {
+                        let tree = self.work_tree(src, &git_dir, &behind)?;
+                        let sizes = files.into_iter().flat_map(|f| f.sizes).collect();
+                        rec.behind = behind;
+                        let merging = rec.merging.as_mut().expect("set above");
+                        merging.tree = Some(tree);
+                        merging.sizes = Some(sizes);
+                        if !conflicts.is_empty() {
+                            merging.ignored = ignored;
+                        }
+                        write_work(dir, rec)?;
+                        return Ok(Merged::Yes);
+                    }
                 }
             }
         };
-        self.undo_merge(dir, rec)?;
+        drop(lock);
+        self.undo_merge(dir, rec, true)?;
         Ok(not)
     }
 
-    /// Undo the role's merge where nobody has worked on it: before a launch showed it, or
-    /// (`unused`, after a run that failed) with the work tree as the merge left it. A merge
+    /// Record whether a model was shown the waiting merge, and whether its run ended well.
+    /// Returns what was recorded before.
+    pub(crate) fn mark_merge(
+        &self,
+        dir: &Path,
+        (shown, accepted): (bool, bool),
+    ) -> Result<(bool, bool)> {
+        if read_work(dir)?.merging.is_none() {
+            return Ok((false, false));
+        }
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        let Some(m) = &mut rec.merging else {
+            return Ok((false, false));
+        };
+        let before = (m.shown, m.accepted);
+        (m.shown, m.accepted) = (shown, accepted);
+        write_work(dir, &rec)?;
+        Ok(before)
+    }
+
+    /// Undo the role's merge where nobody has worked on it: before a run was shown it, or
+    /// with its own paths still as the merge left them and no run that accepted that. A merge
     /// whose commit is in the journal stays: the next step finishes that commit, and can do
     /// so only in this merge ([`Trees::finish_journal`]).
-    pub(crate) fn drop_merge(&self, dir: &Path, unused: bool) -> Result<()> {
+    pub(crate) fn drop_merge(&self, dir: &Path) -> Result<()> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
         let Some(m) = rec.merging.as_ref().filter(|_| rec.committing.is_none()) else {
             return Ok(());
         };
-        let untouched = || -> Result<bool> {
-            let Some(git_dir) = self.git.checkout_git_dir(&self.checkout)? else {
-                return Ok(false);
-            };
-            Ok(
-                merge_heads(&git_dir)?.as_deref() == Some(std::slice::from_ref(&m.base))
-                    && m.tree.as_deref()
-                        == Some(&self.work_tree(&self.checkout, &git_dir, &rec.behind)?),
-            )
-        };
-        if !m.shown || (unused && untouched()?) {
-            self.undo_merge(dir, &mut rec)?;
+        let must = !m.shown || m.undoing || m.restoring.is_some();
+        if must || !m.accepted {
+            self.undo_merge(dir, &mut rec, must)?;
         }
         Ok(())
     }
@@ -2615,10 +2798,13 @@ impl Trees {
             return self.conflicts(src);
         }
         still(wanted)?;
-        self.undo_merge(dir, &mut rec)?;
-        let not = match self.merge_locked(dir, &mut rec, &base, MergeFor::SentBack) {
+        if let Some(merging) = &mut rec.merging {
+            merging.undoing = true;
+        }
+        self.undo_merge(dir, &mut rec, true)?;
+        let not = match self.merge_locked(dir, &mut rec, &base, MergeFor::SentBack, &|_| None) {
             Ok(Merged::Yes) => None,
-            Ok(Merged::No(why)) => Some(why),
+            Ok(Merged::No(why) | Merged::Stale(why)) => Some(why),
             Err(e) => Some(e.to_string()),
         };
         if let Some(why) = not {
@@ -2661,7 +2847,7 @@ impl Trees {
                 single_line(file, MAX_LABEL)
             )));
         }
-        if let Some(path) = obstacle(src, file)? {
+        if let Some(path) = obstacle(src, Path::new(file))? {
             return Err(TreeError::Invalid(format!(
                 "{} is in the way of the file, and nothing was changed: move it away first",
                 single_line(&path, MAX_LABEL)
@@ -2685,23 +2871,586 @@ impl Trees {
         Ok(())
     }
 
-    fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord) -> Result<()> {
-        // The checkout was clean before the merge, so all of this is the merge's.
+    /// Undo the role's merge. Only its own files go ([`Trees::undo_files`]), but for a model
+    /// that asked for the merge afresh. With `must`, a merge that nobody was shown is left as
+    /// it is where the branch moved since it began; without `must`, a shown merge that was
+    /// touched or moved stays untouched.
+    fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord, must: bool) -> Result<()> {
         let src = &self.checkout;
-        self.git.run(src, args(&["reset", "--quiet", "--hard"]))?;
-        self.git.run(src, args(&["clean", "--quiet", "-ffd"]))?;
+        let Some(git_dir) = self.git.checkout_git_dir(src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        // No commit moves the branch from here, so `git reset`, which writes HEAD, cannot run.
+        let Some(_head) = MarkedLock::take(&git_dir, "HEAD.lock")? else {
+            let why = "HEAD is locked by a running git; the merge of main was not undone";
+            return Err(TreeError::Busy(why.into()));
+        };
+        let now = self.rev(src, "HEAD")?;
+        let Some(m) = &mut rec.merging else {
+            return Ok(());
+        };
+        if !must {
+            let same_merge = m.tree.is_some()
+                && merge_heads(&git_dir)?.as_deref() == Some(std::slice::from_ref(&m.base))
+                && m.head.as_deref().is_none_or(|head| head == now);
+            if !same_merge {
+                return Ok(());
+            }
+        }
+        if !m.shown
+            && let Some(began) = m.head.as_ref().filter(|head| **head != now)
+        {
+            let why = format!(
+                "the branch moved from {began} to {now} in a merge of main that the role began, and nothing in the checkout was changed or undone"
+            );
+            if operation(&git_dir).is_some() || !self.uncommitted(src, &rec.behind)?.is_empty() {
+                return Err(TreeError::Invalid(why));
+            }
+            // Whoever moved it left nothing of the merge.
+            cleanup_archived(dir, rec)?;
+            rec.merging = None;
+            return write_work(dir, rec);
+        }
+        let undone = if m.undoing {
+            write_work(dir, rec)?;
+            self.git
+                .run(src, args(&["read-tree", "--reset", "-u", "HEAD"]))?;
+            self.git.run(src, args(&["clean", "--quiet", "-ffd"]))?;
+            true
+        } else {
+            self.undo_files(dir, &git_dir, rec, must)?
+        };
+        if !undone {
+            return Ok(());
+        }
+        for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+            match std::fs::remove_file(git_dir.join(f)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(TreeError::io(&git_dir.join(f), e));
+                }
+                _ => {}
+            }
+        }
+        cleanup_archived(dir, rec)?;
         rec.merging = None;
         write_work(dir, rec)
+    }
+
+    /// Put back what the merge that waits changes, and nothing else. With `must`, a file of it
+    /// that is neither as HEAD has it nor as the merge wrote it, in the checkout or in the
+    /// index, or an obstacle where a file to put back belongs, is an error. Without `must`,
+    /// the merge goes only while every path of it is still as the merge left it, with no
+    /// obstacle in its way; otherwise it stays and `Ok(false)` is returned. The index is
+    /// locked from the first check until the new one is in its place. Nobody can lock the
+    /// checkout, so each file is moved aside and looked at again before it goes ([`Aside`]),
+    /// and none is written over.
+    fn undo_files(
+        &self,
+        dir: &Path,
+        git_dir: &Path,
+        rec: &mut WorkRecord,
+        must: bool,
+    ) -> Result<bool> {
+        let src = self.checkout.as_path();
+        let Some(m) = &rec.merging else {
+            return Ok(false);
+        };
+        let base = m.base.clone();
+        let restoring = m.restoring.clone();
+        let Some(_index) = MarkedLock::take(git_dir, "index.lock")? else {
+            let why = "the index is locked by a running git; the merge of main was not undone";
+            return Err(TreeError::Busy(why.into()));
+        };
+        let merged = self.merged_tree(src, git_dir, &base)?;
+        // `<mode> <object> <stage>\t<path>`
+        let stages = self
+            .git
+            .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
+        let mut touched = self.changed_paths(src, &["HEAD", &merged])?;
+        let mut pins = BTreeSet::new();
+        for entry in crate::nul_paths(&stages) {
+            let Some(path) = entry.splitn(2, |b| *b == b'\t').nth(1) else {
+                continue;
+            };
+            touched.insert(path.to_vec());
+            if entry.starts_with(b"160000 ") {
+                pins.insert(path);
+            }
+        }
+
+        reconcile_archived_links(dir, rec)?;
+        let archived_init = rec.archived.clone();
+        let mut aside = Aside::new_with_archived(src, dir, restoring, &archived_init)?;
+        if rec.merging.as_ref().is_some_and(|m| m.restoring.is_some()) {
+            let pre_dirty = aside.mismatched_restoring(&touched)?;
+            let mut changed = false;
+            if let Some(m) = &mut rec.merging {
+                for p in &pre_dirty {
+                    changed |= m.dirty.insert(path_key(p));
+                }
+            }
+            if changed {
+                write_work(dir, rec)?;
+            }
+        }
+        let mut restored_dirty = BTreeSet::new();
+        let gave = give_back_recorded(&aside, dir, rec, &touched, &mut restored_dirty);
+        if !restored_dirty.is_empty() {
+            let mut changed = false;
+            if let Some(m) = &mut rec.merging {
+                for p in &restored_dirty {
+                    changed |= m.dirty.insert(path_key(p));
+                }
+            }
+            if changed {
+                if gave.is_ok() {
+                    write_work(dir, rec)?;
+                } else {
+                    let _ = write_work(dir, rec);
+                }
+            }
+        }
+        gave?;
+        check_archived(dir, rec)?;
+        // Before the tree below: a later change differs from one of the two.
+        aside.look(&touched)?;
+        let Some(m) = &rec.merging else {
+            return Ok(false);
+        };
+        let behind = &rec.behind;
+        let pins: Vec<_> = pins.into_iter().collect();
+        let now = self.work_tree_at(src, git_dir, behind, &pins)?;
+        let mut changed = self.changed_paths(src, &["HEAD", &now])?;
+        changed.retain(|p| touched.contains(p));
+        let mut edited = match (&m.labeled, &m.tree) {
+            (Some(labeled), Some(_)) => self.changed_paths(src, &[labeled, &now])?,
+            (Some(labeled), None) => {
+                let mut diff = self.changed_paths(src, &[&merged, &now])?;
+                let after = self.changed_paths(src, &[labeled, &now])?;
+                diff.retain(|p| after.contains(p));
+                diff
+            }
+            (None, _) => self.changed_paths(src, &[&merged, &now])?,
+        };
+        if must {
+            edited.retain(|p| changed.contains(p));
+        } else {
+            edited.retain(|p| touched.contains(p));
+        }
+        // The index can hold another version than the checkout. Its unmerged entries are the
+        // merge's.
+        let staged = |tree: &str| self.changed_paths(src, &["--cached", "--diff-filter=u", tree]);
+        let theirs = staged(&merged)?;
+        if must {
+            let ours = staged("HEAD")?;
+            edited.extend(
+                ours.intersection(&theirs)
+                    .filter(|p| touched.contains(*p))
+                    .cloned(),
+            );
+        } else {
+            edited.extend(theirs.into_iter().filter(|p| touched.contains(p)));
+        }
+        let dirty_paths: Vec<&[u8]> = touched
+            .iter()
+            .filter(|p| !edited.contains(*p) && m.dirty.contains(&path_key(p)))
+            .map(Vec::as_slice)
+            .collect();
+        if !dirty_paths.is_empty() {
+            let head_prints = if must {
+                Some(self.regular_tree_prints(src, git_dir, "HEAD", &dirty_paths)?)
+            } else {
+                None
+            };
+            let merged_prints = if m.labeled.is_none() || m.tree.is_none() {
+                Some(self.regular_tree_prints(src, git_dir, &merged, &dirty_paths)?)
+            } else {
+                None
+            };
+            let labeled_prints = if let Some(labeled) = &m.labeled {
+                Some(self.regular_tree_prints(src, git_dir, labeled, &dirty_paths)?)
+            } else {
+                None
+            };
+            for p in dirty_paths {
+                let current = aside.prints.get(&path_key(p)).cloned();
+                let matches = |prints: &Option<BTreeMap<Vec<u8>, Option<String>>>| {
+                    prints
+                        .as_ref()
+                        .and_then(|map| map.get(p))
+                        .is_some_and(|want| *want == current)
+                };
+                let trees = [&head_prints, &merged_prints, &labeled_prints];
+                if !trees.into_iter().any(matches) {
+                    edited.insert(p.to_vec());
+                }
+            }
+        }
+        // What HEAD has of the merge's files: `<mode> <type> <object>\t<path>`.
+        let mut home = BTreeMap::new();
+        let listed = args(&["ls-tree", "-r", "-z", "HEAD"]);
+        let listed = self.git.run_bytes_env(src, listed, &[])?;
+        for entry in crate::nul_paths(&listed) {
+            let mut parts = entry.splitn(2, |b| *b == b'\t');
+            let (Some(what), Some(path)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if touched.contains(path) {
+                let what = String::from_utf8_lossy(what);
+                let what: Vec<_> = what.split(' ').collect();
+                let [mode, _, object] = what[..] else {
+                    return Err(TreeError::Invalid("git listed no tree of HEAD".into()));
+                };
+                home.insert(path.to_vec(), format!("{mode},{object},"));
+            }
+        }
+        // Another file can stand where a directory of theirs belongs, or under their name.
+        let dirs: BTreeSet<_> = home.keys().flat_map(|p| parents(p)).collect();
+        for listed in [
+            args(&["ls-files", "-z"]),
+            args(&["ls-tree", "-r", "--name-only", "-z", &now]),
+        ] {
+            let listed = self.git.run_bytes_env(src, listed, &[])?;
+            edited.extend(
+                crate::nul_paths(&listed)
+                    .filter(|p| !touched.contains(*p))
+                    .filter(|p| dirs.contains(p) || parents(p).any(|dir| home.contains_key(dir)))
+                    .map(<[u8]>::to_vec),
+            );
+        }
+        if !edited.is_empty() {
+            return if must {
+                Err(not_undone(&edited))
+            } else {
+                Ok(false)
+            };
+        }
+        tracing::warn!(%base, "a merge is undone: the files before it are tree {now}");
+
+        let new = private_index(git_dir, "undo");
+        let undone = (|| -> Result<()> {
+            staging_copy(git_dir, &new)?;
+            self.stage_home(src, &new, &touched, &home)?;
+            if let Some(m) = &mut rec.merging {
+                m.restoring = Some(aside.prints.clone());
+            }
+            write_work(dir, rec)?;
+            let late = aside.take(&changed)?;
+            if !late.is_empty() {
+                let mut mismatched = BTreeSet::new();
+                let gave = give_back_recorded(&aside, dir, rec, &touched, &mut mismatched);
+                if let Some(m) = &mut rec.merging {
+                    for p in &mismatched {
+                        m.dirty.insert(path_key(p));
+                    }
+                    if gave.is_ok() {
+                        m.restoring = None;
+                    }
+                }
+                if gave.is_ok() {
+                    write_work(dir, rec)?;
+                } else if !mismatched.is_empty() {
+                    let _ = write_work(dir, rec);
+                }
+                gave?;
+                return Err(not_undone(&late));
+            }
+            if let Err(e) = self.write_home(&aside, &new, &now, &changed) {
+                let mut mismatched = BTreeSet::new();
+                if let Err(kept) = give_back_recorded(&aside, dir, rec, &touched, &mut mismatched) {
+                    tracing::warn!("{kept}");
+                }
+                if !mismatched.is_empty() {
+                    if let Some(m) = &mut rec.merging {
+                        for p in &mismatched {
+                            m.dirty.insert(path_key(p));
+                        }
+                    }
+                    let _ = write_work(dir, rec);
+                }
+                return Err(e);
+            }
+            // Whoever had one open can have written to it until now.
+            let taken: BTreeSet<_> = rec.archived.keys().cloned().collect();
+            let mut late = aside.discard(
+                &changed,
+                &|name| taken.contains(name),
+                &mut |name, entry| set_archived_entry(dir, rec, name, entry),
+            )?;
+            let mut mismatched = BTreeSet::new();
+            let gave = give_back_recorded(&aside, dir, rec, &touched, &mut mismatched);
+            if !mismatched.is_empty() {
+                if let Some(m) = &mut rec.merging {
+                    for p in &mismatched {
+                        m.dirty.insert(path_key(p));
+                    }
+                }
+                if gave.is_ok() {
+                    write_work(dir, rec)?;
+                } else {
+                    let _ = write_work(dir, rec);
+                }
+            }
+            gave?;
+            // Nor may another file have come where HEAD has none.
+            late.extend(aside.taken(touched.iter().filter(|p| !home.contains_key(*p)))?);
+            if !late.is_empty() {
+                return Err(TreeError::Invalid(format!(
+                    "somebody changed files of a merge of main while the role undid it, and it is not wholly undone: {}",
+                    named(&late)
+                )));
+            }
+            let index = git_dir.join("index");
+            std::fs::rename(&new, &index).map_err(|e| TreeError::io(&index, e))
+        })();
+        if undone.is_err() {
+            let _ = std::fs::remove_file(&new);
+        }
+        undone.map(|()| true)
+    }
+
+    /// Compute rendered worktree [`Prints`] (raw bytes and exact executable mask) of `paths`
+    /// from `tree`, returning `None` for any path absent from `tree` and omitting non-regular
+    /// entries.
+    fn regular_tree_prints(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        tree: &str,
+        paths: &[&[u8]],
+    ) -> Result<BTreeMap<Vec<u8>, Option<String>>> {
+        let mut out: BTreeMap<Vec<u8>, Option<String>> =
+            paths.iter().map(|p| (p.to_vec(), None)).collect();
+        let mut present = Vec::new();
+        for chunk in paths.chunks(200) {
+            let mut list = os_args(&["--literal-pathspecs", "ls-tree", "-r", "-z", tree, "--"]);
+            list.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
+            let listed = self.git.run_bytes_env(src, list, &[])?;
+            for entry in crate::nul_paths(&listed) {
+                let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+                    continue;
+                };
+                let path = &entry[tab + 1..];
+                for dir in parents(path) {
+                    out.remove(dir);
+                }
+                if !out.contains_key(path) {
+                    continue;
+                }
+                let meta = String::from_utf8_lossy(&entry[..tab]);
+                let meta: Vec<&str> = meta.split(' ').collect();
+                if let [mode, "blob", oid] = meta[..]
+                    && matches!(mode, "100644" | "100755")
+                {
+                    present.push((path.to_vec(), mode == "100755", oid.to_string()));
+                } else {
+                    out.remove(path);
+                }
+            }
+        }
+        if present.is_empty() {
+            return Ok(out);
+        }
+        let exec_mode = if present.iter().any(|(_, exec, _)| *exec) {
+            default_exec_mode(git_dir)?
+        } else {
+            0
+        };
+        for (path, is_exec, oid) in present {
+            let mut path_arg = std::ffi::OsString::from("--path=");
+            path_arg.push(os_path(&path));
+            let cmd = [
+                std::ffi::OsString::from(format!("--attr-source={tree}")),
+                std::ffi::OsString::from("cat-file"),
+                std::ffi::OsString::from("--filters"),
+                path_arg,
+                std::ffi::OsString::from(oid),
+            ];
+            let mode = if is_exec { exec_mode } else { 0 };
+            let print = self
+                .git
+                .read(src, &cmd, |r| aside::stream_print_reader(r, mode))?;
+            out.insert(path, Some(print));
+        }
+        Ok(out)
+    }
+
+    /// Set the paths `touched`, and no other, in the private index `index` to what HEAD has
+    /// of them (`home`).
+    fn stage_home(
+        &self,
+        src: &Path,
+        index: &Path,
+        touched: &BTreeSet<Vec<u8>>,
+        home: &BTreeMap<Vec<u8>, String>,
+    ) -> Result<()> {
+        let all: Vec<_> = touched.iter().collect();
+        self.on_paths(src, index, &["update-index", "--force-remove", "--"], &all)?;
+        for chunk in home.iter().collect::<Vec<_>>().chunks(100) {
+            let mut a: Vec<std::ffi::OsString> = vec!["update-index".into(), "--add".into()];
+            for (path, what) in chunk {
+                let mut entry = std::ffi::OsString::from(what);
+                entry.push(os_path(path));
+                a.extend(["--cacheinfo".into(), entry]);
+            }
+            let env = [("GIT_INDEX_FILE", index.as_os_str())];
+            self.git.run_env(src, a, &env)?;
+        }
+        Ok(())
+    }
+
+    /// Run the git command `words` on `paths` with the private index `index`.
+    fn on_paths(&self, src: &Path, index: &Path, words: &[&str], paths: &[&Vec<u8>]) -> Result<()> {
+        for chunk in paths.chunks(100) {
+            let mut a: Vec<std::ffi::OsString> = args(words).into_iter().map(Into::into).collect();
+            a.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
+            let env = [("GIT_INDEX_FILE", index.as_os_str())];
+            self.git.run_env(src, a, &env)?;
+        }
+        Ok(())
+    }
+
+    /// Write the files `changed` as `index` has them, once those of tree `now` are aside.
+    fn write_home(
+        &self,
+        aside: &Aside,
+        index: &Path,
+        now: &str,
+        changed: &BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
+        let src = aside.src;
+        let added = self.changed_paths(src, &["--diff-filter=A", "HEAD", now])?;
+        for p in changed.intersection(&added) {
+            aside.remove_empty(&os_path(p));
+        }
+        let files = self.changed_paths(src, &["--ignore-submodules=all", "HEAD", now])?;
+        let mut back = vec![];
+        for p in changed.difference(&added) {
+            let path = os_path(p);
+            if !files.contains(p) {
+                // A submodule's directory. What is in it is not the merge's.
+                aside.make_dir(&path)?;
+                continue;
+            }
+            if let Some(way) = obstacle(src, &path)? {
+                return Err(TreeError::Invalid(format!(
+                    "{} is in the way of a file that a merge of main removed, and the merge is not wholly undone",
+                    single_line(&way, MAX_LABEL)
+                )));
+            }
+            back.push(p);
+        }
+        // The attributes first: Git writes the other files by them.
+        let (first, rest): (Vec<_>, Vec<_>) = back
+            .into_iter()
+            .partition(|p| os_path(p).ends_with(".gitattributes"));
+        for paths in [first, rest] {
+            // Without `-f` Git leaves a file that came meanwhile, names it and fails.
+            self.on_paths(src, index, &["checkout-index", "-u", "--"], &paths)
+                .map_err(|e| {
+                    // Not the command: its paths would take the room of what Git said.
+                    let why = match e {
+                        TreeError::Git { stderr, .. } => self.diagnostic(&stderr),
+                        e => self.diagnostic(&e.to_string()),
+                    };
+                    TreeError::Invalid(format!(
+                        "a merge of main that the role began is not wholly undone: checkout-index: {why}"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// The tree that the merge of `base` onto HEAD wrote to the checkout, with the markers of
+    /// its conflicts: as Git recorded it, or where it did not get so far, made again.
+    fn merged_tree(&self, src: &Path, git_dir: &Path, base: &str) -> Result<String> {
+        if merge_heads(git_dir)?.as_deref() == Some(&[base.to_string()]) {
+            let auto = ["rev-parse", "--verify", "--quiet", "AUTO_MERGE^{tree}"];
+            let auto = self.git.output(src, auto)?;
+            let tree = auto.stdout.trim();
+            if auto.ok && crate::check_head(tree).is_ok() {
+                return Ok(tree.to_owned());
+            }
+        }
+        // `HEAD`, since Git writes that name into the conflicts.
+        let out = self.git.output(
+            src,
+            args(&[
+                "-c",
+                "merge.conflictStyle=diff3",
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                "HEAD",
+                base,
+            ]),
+        )?;
+        // 1 is a conflict, with its tree on the first line.
+        let tree = out.stdout.lines().next().unwrap_or_default();
+        if !matches!(out.code, Some(0 | 1)) || crate::check_head(tree).is_err() {
+            return Err(TreeError::Git {
+                args: "merge-tree".into(),
+                code: out.code,
+                stderr: self.diagnostic(&out.stderr),
+            });
+        }
+        Ok(tree.to_owned())
+    }
+
+    /// The paths of `git diff` with `between`: the trees, and any options before them.
+    fn changed_paths(&self, src: &Path, between: &[&str]) -> Result<BTreeSet<Vec<u8>>> {
+        let mut a = args(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+        ]);
+        a.extend(between.iter().map(|s| s.to_string()));
+        a.push("--".into());
+        let out = self.git.run_bytes_env(src, a, &[])?;
+        Ok(crate::nul_paths(&out).map(<[u8]>::to_vec).collect())
+    }
+
+    /// What the checkout has that is in no commit, as `git status` lists it.
+    fn uncommitted(&self, src: &Path, behind: &Behind) -> Result<Vec<u8>> {
+        let mut status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
+        let pinned = self.still_pinned(src, behind)?;
+        status.extend(self.but_unedited(src, &pinned)?);
+        self.git.run_bytes_env(src, status, &[])
     }
 
     /// The tree of every file in the checkout, by a private index. What took the place of a
     /// submodule of `behind` is in it.
     fn work_tree(&self, src: &Path, git_dir: &Path, behind: &Behind) -> Result<String> {
+        self.work_tree_at(src, git_dir, behind, &[])
+    }
+
+    /// [`Trees::work_tree`], with the submodules `pins` first put back to HEAD in the private
+    /// index: Git stages no conflicted one whose directory is empty.
+    fn work_tree_at(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        behind: &Behind,
+        pins: &[&[u8]],
+    ) -> Result<String> {
         let index = private_index(git_dir, "tree");
         staging_copy(git_dir, &index)?;
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        let tree = self
-            .still_behind(src, behind)
+        let mut reset: Vec<std::ffi::OsString> =
+            args(&["--literal-pathspecs", "reset", "--quiet", "HEAD", "--"])
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        reset.extend(pins.iter().map(|p| os_path(p).into_os_string()));
+        let ready = if pins.is_empty() {
+            Ok(String::new())
+        } else {
+            self.git.run_env(src, reset, &env)
+        };
+        let tree = ready
+            .and_then(|_| self.still_behind(src, behind))
             .and_then(|behind| self.stage_all(src, &env, &behind))
             .and_then(|_| self.git.run_env(src, args(&["write-tree"]), &env));
         let _ = std::fs::remove_file(&index);
@@ -3175,6 +3924,11 @@ fn clear_private_indexes(git_dir: &Path) {
             && e.file_type().is_ok_and(|t| t.is_file())
         {
             let _ = std::fs::remove_file(e.path());
+        } else if name.starts_with(PRIVATE_PREFIX)
+            && name.ends_with(".dir")
+            && e.file_type().is_ok_and(|t| t.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(e.path());
         }
     }
 }
@@ -3200,6 +3954,982 @@ fn staging_copy(git_dir: &Path, to: &Path) -> Result<()> {
         let _ = file.set_times(std::fs::FileTimes::new().set_modified(modified));
     }
     Ok(())
+}
+
+/// Private directories inside `git_dir` for rendering Git-generated expected and labeled
+/// copies. User files are never moved here (they use `<dir>/undo` with `Merging.restoring`).
+struct LabelStage {
+    root: PathBuf,
+    expected: PathBuf,
+    labeled: PathBuf,
+}
+
+impl LabelStage {
+    fn new(git_dir: &Path) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("{PRIVATE_PREFIX}label.{}.{n}.dir", std::process::id());
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let git_fd = open(git_dir, dir_flags, Mode::empty())
+            .map_err(|e| TreeError::io(git_dir, std::io::Error::from(e)))?;
+        let root = git_dir.join(&name);
+        mkdirat(&git_fd, name.as_str(), Mode::RWXU)
+            .map_err(|e| TreeError::io(&root, std::io::Error::from(e)))?;
+        let stage = LabelStage {
+            expected: root.join("expected"),
+            labeled: root.join("labeled"),
+            root,
+        };
+        let root_fd = openat(&git_fd, name.as_str(), dir_flags, Mode::empty())
+            .map_err(|e| TreeError::io(&stage.root, std::io::Error::from(e)))?;
+        for (sub, path) in [("expected", &stage.expected), ("labeled", &stage.labeled)] {
+            mkdirat(&root_fd, sub, Mode::RWXU)
+                .map_err(|e| TreeError::io(path, std::io::Error::from(e)))?;
+        }
+        Ok(stage)
+    }
+}
+
+impl Drop for LabelStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Open the parent directory of relative `path` under `root` without following any symlink,
+/// returning `(parent_dir_fd, file_name)`. Returns `Ok(None)` if a component is missing,
+/// not a directory, or a symlink.
+fn open_parent(
+    root: &std::os::fd::OwnedFd,
+    root_path: &Path,
+    path: &[u8],
+) -> Result<Option<(std::os::fd::OwnedFd, std::ffi::OsString)>> {
+    use rustix::{
+        fs::{Mode, OFlags, openat},
+        io::Errno,
+    };
+    let rel = os_path(path);
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(name) => parts.push(name),
+            _ => return Ok(None),
+        }
+    }
+    let Some((file_name, dirs)) = parts.split_last() else {
+        return Ok(None);
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur = root.try_clone().map_err(|e| TreeError::io(root_path, e))?;
+    let mut at = root_path.to_path_buf();
+    for dir in dirs {
+        at.push(dir);
+        match openat(&cur, *dir, flags, Mode::empty()) {
+            Ok(next) => cur = next,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+            Err(e) => return Err(TreeError::io(&at, std::io::Error::from(e))),
+        }
+    }
+    Ok(Some((cur, file_name.to_os_string())))
+}
+
+fn same_inode(a: &rustix::fs::Stat, b: &rustix::fs::Stat) -> bool {
+    a.st_dev == b.st_dev && a.st_ino == b.st_ino
+}
+
+/// Whether `path`'s parent directory under `src_fd` still resolves to `expected_parent`.
+fn parent_still_bound(
+    src_fd: &std::os::fd::OwnedFd,
+    src: &Path,
+    path: &[u8],
+    expected_parent: &rustix::fs::Stat,
+) -> Result<bool> {
+    use rustix::fs::fstat;
+    let Some((fresh, _)) = open_parent(src_fd, src, path)? else {
+        return Ok(false);
+    };
+    let fresh_st = fstat(&fresh).map_err(|e| TreeError::io(src, std::io::Error::from(e)))?;
+    Ok(same_inode(expected_parent, &fresh_st))
+}
+
+/// Fill `buf` until it is full or EOF is reached.
+fn read_chunk(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read as _;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// The executable mode bits produced by creating a `0o777` file under the current `umask`.
+fn default_exec_mode(git_dir: &Path) -> Result<rustix::fs::RawMode> {
+    use rustix::fs::{Mode, OFlags, fstat, open};
+    let probe = private_index(git_dir, "mode");
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = open(&probe, flags, Mode::from_raw_mode(0o777))
+        .map_err(|e| TreeError::io(&probe, e.into()))?;
+    let st = fstat(&fd).map_err(|e| TreeError::io(&probe, e.into()));
+    drop(fd);
+    let _ = std::fs::remove_file(&probe);
+    Ok(st?.st_mode)
+}
+
+/// Stream-hash an open regular file in the same `Prints` format as [`Aside`].
+fn stream_print(file: &mut std::fs::File, st: &rustix::fs::Stat, path: &Path) -> Result<String> {
+    use std::io::Seek as _;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| TreeError::io(path, e))?;
+    aside::stream_print_reader(file, st.st_mode).map_err(|e| TreeError::io(path, e))
+}
+
+/// Compare two open regular files in fixed chunks, including executable mode bits.
+#[allow(clippy::too_many_arguments)]
+fn files_equal(
+    expected: &mut std::fs::File,
+    expected_st: &rustix::fs::Stat,
+    actual: &mut std::fs::File,
+    actual_st: &rustix::fs::Stat,
+    expected_path: &Path,
+    actual_path: &Path,
+) -> Result<bool> {
+    use rustix::fs::FileType;
+    use std::io::Seek as _;
+    if FileType::from_raw_mode(actual_st.st_mode) != FileType::RegularFile
+        || actual_st.st_size != expected_st.st_size
+        || (actual_st.st_mode & 0o111) != (expected_st.st_mode & 0o111)
+    {
+        return Ok(false);
+    }
+    expected
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| TreeError::io(expected_path, e))?;
+    let mut buf_a = [0u8; 8192];
+    let mut buf_b = [0u8; 8192];
+    let io_a = |e| TreeError::io(expected_path, e);
+    let io_b = |e| TreeError::io(actual_path, e);
+    loop {
+        let n_a = read_chunk(expected, &mut buf_a).map_err(io_a)?;
+        let n_b = read_chunk(actual, &mut buf_b).map_err(io_b)?;
+        if n_a != n_b || buf_a[..n_a] != buf_b[..n_b] {
+            return Ok(false);
+        }
+        if n_a == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Whether `name` in `dir` is a regular file whose executable bits and bytes equal
+/// `expected` (never follows symlinks, never blocks on a FIFO, uses fixed chunk memory).
+#[allow(clippy::too_many_arguments)]
+fn regular_matches_expected(
+    dir: &std::os::fd::OwnedFd,
+    name: &OsStr,
+    path: &Path,
+    expected: &mut std::fs::File,
+    expected_st: &rustix::fs::Stat,
+    expected_path: &Path,
+) -> Result<bool> {
+    use rustix::{
+        fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat},
+        io::Errno,
+    };
+    let st = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(TreeError::io(path, std::io::Error::from(e))),
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+        || st.st_size != expected_st.st_size
+        || (st.st_mode & 0o111) != (expected_st.st_mode & 0o111)
+    {
+        return Ok(false);
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT | Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(TreeError::io(path, std::io::Error::from(e))),
+    };
+    let io = |e: Errno| TreeError::io(path, e.into());
+    let actual_st = fstat(&fd).map_err(io)?;
+    let mut actual = std::fs::File::from(fd);
+    files_equal(
+        expected,
+        expected_st,
+        &mut actual,
+        &actual_st,
+        expected_path,
+        path,
+    )
+}
+
+fn open_staged_regular(
+    root: &std::os::fd::OwnedFd,
+    root_path: &Path,
+    path: &[u8],
+) -> Result<(std::fs::File, rustix::fs::Stat)> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    let full = root_path.join(os_path(path));
+    let Some((parent, name)) = open_parent(root, root_path, path)? else {
+        return Err(TreeError::Invalid(format!(
+            "staged file missing: {}",
+            whole(path)
+        )));
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = openat(&parent, name.as_os_str(), flags, Mode::empty())
+        .map_err(|e| TreeError::io(&full, std::io::Error::from(e)))?;
+    let st = fstat(&fd).map_err(|e| TreeError::io(&full, std::io::Error::from(e)))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(TreeError::Invalid(format!(
+            "staged path is not a regular file: {}",
+            whole(path)
+        )));
+    }
+    Ok((std::fs::File::from(fd), st))
+}
+
+fn record_dirty(dir: &Path, rec: &mut WorkRecord, path: &[u8]) -> Result<()> {
+    if let Some(m) = &mut rec.merging {
+        m.dirty.insert(path_key(path));
+    }
+    write_work(dir, rec)
+}
+
+fn clear_restoring(
+    dir: &Path,
+    dir_fd: &std::os::fd::OwnedFd,
+    rec: &mut WorkRecord,
+    path: &[u8],
+) -> Result<()> {
+    use rustix::fs::{AtFlags, unlinkat};
+    if let Some(m) = &mut rec.merging
+        && let Some(prints) = &mut m.restoring
+    {
+        prints.remove(&path_key(path));
+        if prints.is_empty() {
+            m.restoring = None;
+            let _ = unlinkat(dir_fd, aside::HELD, AtFlags::REMOVEDIR);
+        }
+    }
+    write_work(dir, rec)
+}
+
+fn validate_archived(archived: &BTreeMap<String, Archived>) -> Result<()> {
+    for name in archived.keys() {
+        if !aside::is_valid_archive_name(name) {
+            return Err(TreeError::Invalid(format!(
+                "invalid archived filename in work record: {}",
+                single_line(name, MAX_LABEL)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn set_archived_entry(
+    dir: &Path,
+    rec: &mut WorkRecord,
+    name: &str,
+    entry: Option<Archived>,
+) -> Result<()> {
+    match entry {
+        Some(entry) => {
+            rec.archived.insert(name.to_owned(), entry);
+        }
+        None => {
+            rec.archived.remove(name);
+        }
+    }
+    write_work(dir, rec)
+}
+
+fn give_back_recorded(
+    aside: &Aside<'_>,
+    dir: &Path,
+    rec: &mut WorkRecord,
+    paths: &BTreeSet<Vec<u8>>,
+    mismatched: &mut BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    let taken: BTreeSet<String> = rec.archived.keys().cloned().collect();
+    let is_taken = |name: &str| taken.contains(name);
+    let mut on_record =
+        |name: &str, entry: Option<Archived>| set_archived_entry(dir, rec, name, entry);
+    aside.give_back_with(paths, mismatched, &is_taken, &mut on_record)
+}
+
+/// Older work records held archived originals in undo. Move those names to scratch
+/// without replacing an existing archive or changing the inode behind an open descriptor.
+fn open_archives(dir: &Path, rec: &WorkRecord) -> Result<rustix::fd::OwnedFd> {
+    use rustix::{
+        fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, open, renameat_with, statat},
+        io::Errno,
+    };
+    validate_archived(&rec.archived)?;
+    let archive_dir = dir.join(aside::ARCHIVES);
+    let archive_fd = aside::open_archive_dir(&archive_dir)?;
+    let undo = dir.join(aside::HELD);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let held_fd = match open(&undo, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(archive_fd),
+        Err(e) => return Err(TreeError::io(&undo, e.into())),
+    };
+    for name in rec.archived.keys() {
+        let path = undo.join(name);
+        match statat(&held_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {}
+            Ok(_) => {
+                return Err(TreeError::Invalid(format!(
+                    "archived original is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(TreeError::io(&path, e.into())),
+        }
+        renameat_with(&held_fd, name, &archive_fd, name, RenameFlags::NOREPLACE)
+            .map_err(|e| TreeError::io(&path, e.into()))?;
+    }
+    Ok(archive_fd)
+}
+
+/// Reconcile any interrupted `linkat` + `unlinkat` archive pair where both `<hash>` and
+/// its archive name still refer to the same inode (`st_nlink == 2`),
+/// removing the duplicate `<hash>` link so recovery can finish cleanly (hgl-ai#5681).
+fn reconcile_archived_links(dir: &Path, rec: &WorkRecord) -> Result<()> {
+    use rustix::{
+        fs::{AtFlags, Mode, OFlags, fstat, open, openat, statat},
+        io::Errno,
+    };
+    if rec.archived.is_empty() {
+        return Ok(());
+    }
+    let archive_fd = open_archives(dir, rec)?;
+    let undo = dir.join(aside::HELD);
+    let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let held_fd = match open(&undo, dflags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(TreeError::io(&undo, e.into())),
+    };
+    let rflags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    for name in rec.archived.keys() {
+        let Some(hash) = aside::archive_base_hash(name) else {
+            continue;
+        };
+        let arch_path = dir.join(aside::ARCHIVES).join(name);
+        let arch_st = match statat(&archive_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => continue,
+            Err(e) => return Err(TreeError::io(&arch_path, e.into())),
+        };
+        let held_path = undo.join(hash);
+        let fd = match openat(&held_fd, hash, rflags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => {
+                continue;
+            }
+            Err(e) => return Err(TreeError::io(&held_path, e.into())),
+        };
+        let file = std::fs::File::from(fd);
+        let held_st = fstat(&file).map_err(|e| TreeError::io(&held_path, e.into()))?;
+        if held_st.st_dev == arch_st.st_dev
+            && held_st.st_ino == arch_st.st_ino
+            && held_st.st_nlink == 2
+        {
+            let p = &held_path;
+            let _ = aside::unlink_if_same_inode(&held_fd, hash, p, &file, &held_st, true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fail if any archived original recorded in `WorkRecord.archived` has an invalid name or was
+/// modified on disk.
+fn check_archived(dir: &Path, rec: &WorkRecord) -> Result<()> {
+    if rec.archived.is_empty() {
+        return Ok(());
+    }
+    let archive_fd = open_archives(dir, rec)?;
+    let archive_dir = dir.join(aside::ARCHIVES);
+    let mut changed = Vec::new();
+    for (name, entry) in &rec.archived {
+        let path = archive_dir.join(name);
+        if let Some(found) = aside::print_of_entry(&archive_fd, name, &path)?
+            && found != entry.print
+        {
+            changed.push(format!("{} is in {}", entry.path, path.display()));
+        }
+    }
+    if !changed.is_empty() {
+        return Err(TreeError::Invalid(format!(
+            "somebody modified archived originals of conflicted files: {}",
+            changed.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Remove untouched archives only with writer exclusion. Keep the remaining originals
+/// and their journal entries until task tree removal, reporting any changed originals.
+fn cleanup_archived(dir: &Path, rec: &mut WorkRecord) -> Result<()> {
+    if rec.archived.is_empty() {
+        return Ok(());
+    }
+    let archive_fd = open_archives(dir, rec)?;
+    let archive_dir = dir.join(aside::ARCHIVES);
+    let entries = rec.archived.clone();
+    let mut kept = Vec::new();
+    for (name, entry) in entries {
+        let path = archive_dir.join(&name);
+        match aside::cleanup_archive(&archive_fd, &name, &path, &entry.print)? {
+            aside::ArchiveCleanup::Removed => {
+                rec.archived.remove(&name);
+            }
+            aside::ArchiveCleanup::Retained => {
+                tracing::warn!(path = %path.display(), "retaining archived original without writer exclusion");
+            }
+            aside::ArchiveCleanup::Changed => {
+                kept.push(format!("{} is in {}", entry.path, path.display()));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir.join(aside::HELD));
+    if !kept.is_empty() {
+        let _ = write_work(dir, rec);
+        return Err(TreeError::Invalid(format!(
+            "somebody modified archived originals of conflicted files: {}",
+            kept.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+enum Discard {
+    /// Held file was untouched and has been removed (with Linux read lease) or archived into
+    /// `<dir>/tmp/orig.<name>*` under `WorkRecord.archived` (without leases).
+    Removed,
+    /// Held file was modified, replaced, or held open by a writer and stays named at this path.
+    Kept(PathBuf),
+}
+
+/// Remove `held_name` from `held_fd` only when it is still an untouched regular file matching
+/// `expected`. On Linux, an `F_RDLCK` lease on the `O_RDONLY` descriptor guarantees no process
+/// holds the inode open for writing before unlinking, and `unlink_if_same_inode` binds removal
+/// to the verified inode. On platforms without leases, the original inode is never unlinked
+/// to 0 links: it is archived into `<dir>/tmp/orig.<name>*` under `WorkRecord.archived` so late
+/// open-fd writes are detected on recovery.
+#[allow(clippy::too_many_arguments)]
+fn discard_if_untouched(
+    dir: &Path,
+    rec: &mut WorkRecord,
+    held_fd: &std::os::fd::OwnedFd,
+    held_name: &str,
+    held_path: &Path,
+    expected: &mut std::fs::File,
+    expected_st: &rustix::fs::Stat,
+    expected_path: &Path,
+    expected_print: &str,
+    path: &[u8],
+) -> Result<Discard> {
+    use rustix::{
+        fs::{FileType, Mode, OFlags, fstat, openat},
+        io::Errno,
+    };
+    use std::io::Seek as _;
+    let io_held = |e: Errno| TreeError::io(held_path, e.into());
+    let io_err = |e| TreeError::io(held_path, e);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match openat(held_fd, held_name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Discard::Removed),
+        Err(Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP) => {
+            return Ok(Discard::Kept(held_path.to_path_buf()));
+        }
+        Err(e) => return Err(io_held(e)),
+    };
+    let mut held_file = std::fs::File::from(fd);
+
+    #[cfg(target_os = "linux")]
+    match aside::try_exclusive_lease(&held_file, held_path)? {
+        aside::ExclusiveLease::Busy => return Ok(Discard::Kept(held_path.to_path_buf())),
+        aside::ExclusiveLease::Acquired(guard) => {
+            let pre_st = fstat(&held_file).map_err(io_held)?;
+            if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile
+                || pre_st.st_nlink != 1
+            {
+                return Ok(Discard::Kept(held_path.to_path_buf()));
+            }
+            if !files_equal(
+                expected,
+                expected_st,
+                &mut held_file,
+                &pre_st,
+                expected_path,
+                held_path,
+            )? {
+                return Ok(Discard::Kept(held_path.to_path_buf()));
+            }
+            let post_st = fstat(&held_file).map_err(io_held)?;
+            if !aside::same_stat(&pre_st, &post_st) || !guard.still_exclusive() {
+                return Ok(Discard::Kept(held_path.to_path_buf()));
+            }
+            #[cfg(test)]
+            swap_point(SwapPoint::BeforeUnlink(path));
+            if !aside::unlink_if_same_inode(
+                held_fd, held_name, held_path, &held_file, &pre_st, false,
+            )? {
+                return Ok(Discard::Kept(held_path.to_path_buf()));
+            }
+            return Ok(Discard::Removed);
+        }
+        aside::ExclusiveLease::Unsupported => {}
+    }
+
+    let pre_st = fstat(&held_file).map_err(io_held)?;
+    if FileType::from_raw_mode(pre_st.st_mode) != FileType::RegularFile || pre_st.st_nlink != 1 {
+        return Ok(Discard::Kept(held_path.to_path_buf()));
+    }
+    if !files_equal(
+        expected,
+        expected_st,
+        &mut held_file,
+        &pre_st,
+        expected_path,
+        held_path,
+    )? {
+        return Ok(Discard::Kept(held_path.to_path_buf()));
+    }
+    let mid_st = fstat(&held_file).map_err(io_held)?;
+    if !aside::same_stat(&pre_st, &mid_st) {
+        return Ok(Discard::Kept(held_path.to_path_buf()));
+    }
+    #[cfg(test)]
+    swap_point(SwapPoint::BeforeUnlink(path));
+    let taken: BTreeSet<String> = rec.archived.keys().cloned().collect();
+    let is_taken = |name: &str| taken.contains(name);
+    let mut on_record =
+        |name: &str, entry: Option<Archived>| set_archived_entry(dir, rec, name, entry);
+    let Some(archive_path) = aside::archive_original(
+        held_fd,
+        held_name,
+        held_path,
+        &dir.join(aside::ARCHIVES),
+        &held_file,
+        &pre_st,
+        path,
+        expected_print,
+        &is_taken,
+        &mut on_record,
+    )?
+    else {
+        return Ok(Discard::Kept(held_path.to_path_buf()));
+    };
+    let post_st = fstat(&held_file).map_err(io_held)?;
+    let start = std::io::SeekFrom::Start(0);
+    held_file.seek(start).map_err(io_err)?;
+    let eq = files_equal(
+        expected,
+        expected_st,
+        &mut held_file,
+        &post_st,
+        expected_path,
+        held_path,
+    )?;
+    let end_st = fstat(&held_file).map_err(io_held)?;
+    if eq && aside::same_stat(&post_st, &end_st) {
+        return Ok(Discard::Removed);
+    }
+    Ok(Discard::Kept(archive_path))
+}
+
+/// Put `held_name` back into `src_parent/name` without overwriting anything new. If the slot
+/// is taken and `held_name` still matches `expected`, discard it; otherwise keep it durably
+/// in `<dir>/undo` and report its path.
+#[allow(clippy::too_many_arguments)]
+fn restore_held(
+    dir: &Path,
+    dir_fd: &std::os::fd::OwnedFd,
+    rec: &mut WorkRecord,
+    held_fd: &std::os::fd::OwnedFd,
+    held_name: &str,
+    src_parent: &std::os::fd::OwnedFd,
+    name: &OsStr,
+    path: &[u8],
+    expected: &mut std::fs::File,
+    expected_st: &rustix::fs::Stat,
+    expected_path: &Path,
+    expected_print: &str,
+) -> Result<Labeled> {
+    use rustix::{
+        fs::{RenameFlags, renameat_with},
+        io::Errno,
+    };
+    let held_path = dir.join(aside::HELD).join(held_name);
+    match renameat_with(held_fd, held_name, src_parent, name, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            clear_restoring(dir, dir_fd, rec, path)?;
+            Ok(Labeled::Changed(whole(path)))
+        }
+        Err(Errno::EXIST) => match discard_if_untouched(
+            dir,
+            rec,
+            held_fd,
+            held_name,
+            &held_path,
+            expected,
+            expected_st,
+            expected_path,
+            expected_print,
+            path,
+        )? {
+            Discard::Removed => {
+                clear_restoring(dir, dir_fd, rec, path)?;
+                Ok(Labeled::Changed(whole(path)))
+            }
+            Discard::Kept(kept_at) => Err(TreeError::Invalid(format!(
+                "the conflicted file {} changed while labeling conflict separators, and its moved copy is kept at {}",
+                whole(path),
+                kept_at.display()
+            ))),
+        },
+        Err(e) => Err(TreeError::Invalid(format!(
+            "the conflicted file {} changed while labeling conflict separators, and its moved copy could not be restored ({}): kept at {}",
+            whole(path),
+            std::io::Error::from(e),
+            held_path.display()
+        ))),
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapPoint<'a> {
+    BeforeMove(&'a [u8]),
+    AfterMove(&'a [u8]),
+    BeforePlace(&'a [u8]),
+    AfterPlace(&'a [u8]),
+    BeforeUnlink(&'a [u8]),
+}
+
+#[cfg(test)]
+type SwapHook = Option<Box<dyn FnMut(SwapPoint<'_>)>>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_SWAP: std::cell::RefCell<SwapHook> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn swap_point(point: SwapPoint<'_>) {
+    ON_SWAP.with(|hook| {
+        if let Some(f) = hook.borrow_mut().as_mut() {
+            f(point);
+        }
+    });
+}
+
+/// Replace each path in `src` with its rendered labeled file in `stage.labeled` one file at
+/// a time, using fixed chunk memory and O(1) file descriptors. Worktree copies are moved into
+/// `<dir>/undo` under `Merging.restoring` before swapping so crashes recover cleanly, and
+/// concurrent edits (bytes, executable bits, type changes, or moved parent directories) are
+/// never overwritten or deleted (hgl-ai#5681).
+fn replace_labeled_files(
+    src: &Path,
+    dir: &Path,
+    rec: &mut WorkRecord,
+    stage: &LabelStage,
+    paths: &[&[u8]],
+) -> Result<Labeled> {
+    use rustix::fs::{AtFlags, Mode, OFlags, open, unlinkat};
+    if paths.is_empty() {
+        return Ok(Labeled::Done);
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let src_fd = open(src, dir_flags, Mode::empty())
+        .map_err(|e| TreeError::io(src, std::io::Error::from(e)))?;
+    let dir_fd = open(dir, dir_flags, Mode::empty())
+        .map_err(|e| TreeError::io(dir, std::io::Error::from(e)))?;
+    validate_archived(&rec.archived)?;
+    let archived_names: BTreeSet<String> = rec.archived.keys().cloned().collect();
+    if !aside::undo_is_clean(dir, &dir_fd, &archived_names)? {
+        return Err(TreeError::Invalid(format!(
+            "{} keeps files of an earlier undo of a merge, and conflict separators were not labeled",
+            dir.join(aside::HELD).display()
+        )));
+    }
+    let expected_root = open(&stage.expected, dir_flags, Mode::empty())
+        .map_err(|e| TreeError::io(&stage.expected, std::io::Error::from(e)))?;
+    let labeled_root = open(&stage.labeled, dir_flags, Mode::empty())
+        .map_err(|e| TreeError::io(&stage.labeled, std::io::Error::from(e)))?;
+
+    let mut out = Labeled::Done;
+    for &path in paths {
+        let res = replace_one_labeled_file(
+            src,
+            &src_fd,
+            dir,
+            &dir_fd,
+            rec,
+            stage,
+            &expected_root,
+            &labeled_root,
+            path,
+        )?;
+        if !matches!(res, Labeled::Done) {
+            out = res;
+            break;
+        }
+    }
+    if let Some(m) = &mut rec.merging
+        && m.restoring.take().is_some()
+    {
+        let _ = unlinkat(&dir_fd, aside::HELD, AtFlags::REMOVEDIR);
+        write_work(dir, rec)?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_one_labeled_file(
+    src: &Path,
+    src_fd: &std::os::fd::OwnedFd,
+    dir: &Path,
+    dir_fd: &std::os::fd::OwnedFd,
+    rec: &mut WorkRecord,
+    stage: &LabelStage,
+    expected_root: &std::os::fd::OwnedFd,
+    labeled_root: &std::os::fd::OwnedFd,
+    path: &[u8],
+) -> Result<Labeled> {
+    use rustix::{
+        fs::{Mode, OFlags, RenameFlags, fstat, mkdirat, openat, renameat_with},
+        io::Errno,
+    };
+    let rel = os_path(path);
+    let expected_path = stage.expected.join(&rel);
+    let (mut expected_file, expected_st) =
+        open_staged_regular(expected_root, &stage.expected, path)?;
+    let expected_print = stream_print(&mut expected_file, &expected_st, &expected_path)?;
+    let Some((labeled_parent, _)) = open_parent(labeled_root, &stage.labeled, path)? else {
+        return Err(TreeError::Invalid(format!(
+            "labeled file missing: {}",
+            whole(path)
+        )));
+    };
+    let Some((src_parent, name)) = open_parent(src_fd, src, path)? else {
+        record_dirty(dir, rec, path)?;
+        return Ok(Labeled::Changed(whole(path)));
+    };
+    let io_src = |e: Errno| TreeError::io(src, e.into());
+    let parent_st = fstat(&src_parent).map_err(io_src)?;
+    let full = src.join(&rel);
+    if !regular_matches_expected(
+        &src_parent,
+        name.as_os_str(),
+        &full,
+        &mut expected_file,
+        &expected_st,
+        &expected_path,
+    )? {
+        record_dirty(dir, rec, path)?;
+        return Ok(Labeled::Changed(whole(path)));
+    }
+
+    // Prepare durable aside directory `<dir>/undo` and journal `restoring` before moving.
+    let undo_dir = dir.join(aside::HELD);
+    match mkdirat(dir_fd, aside::HELD, Mode::from_raw_mode(0o700)) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(TreeError::io(&undo_dir, std::io::Error::from(e))),
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let held_fd = openat(dir_fd, aside::HELD, dir_flags, Mode::empty())
+        .map_err(|e| TreeError::io(&undo_dir, std::io::Error::from(e)))?;
+    let held_name = aside::name_of(path);
+    let held_path = undo_dir.join(&held_name);
+    if let Some(m) = &mut rec.merging {
+        let mut prints = Prints::new();
+        prints.insert(path_key(path), expected_print.clone());
+        m.restoring = Some(prints);
+    }
+    write_work(dir, rec)?;
+
+    // Move worktree file aside after verifying its parent is still bound at `path`.
+    #[cfg(test)]
+    swap_point(SwapPoint::BeforeMove(path));
+    if !parent_still_bound(src_fd, src, path, &parent_st)? {
+        clear_restoring(dir, dir_fd, rec, path)?;
+        record_dirty(dir, rec, path)?;
+        return Ok(Labeled::Changed(whole(path)));
+    }
+    match renameat_with(
+        &src_parent,
+        name.as_os_str(),
+        &held_fd,
+        held_name.as_str(),
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {}
+        Err(Errno::NOENT) => {
+            clear_restoring(dir, dir_fd, rec, path)?;
+            record_dirty(dir, rec, path)?;
+            return Ok(Labeled::Changed(whole(path)));
+        }
+        Err(e) => {
+            clear_restoring(dir, dir_fd, rec, path)?;
+            return Err(TreeError::io(&full, std::io::Error::from(e)));
+        }
+    }
+
+    // Verify both the moved inode and the parent binding before placing the labeled file.
+    #[cfg(test)]
+    swap_point(SwapPoint::AfterMove(path));
+    let bound = parent_still_bound(src_fd, src, path, &parent_st)?;
+    let intact = regular_matches_expected(
+        &held_fd,
+        OsStr::new(&held_name),
+        &held_path,
+        &mut expected_file,
+        &expected_st,
+        &expected_path,
+    )?;
+    if !bound || !intact {
+        record_dirty(dir, rec, path)?;
+        return restore_held(
+            dir,
+            dir_fd,
+            rec,
+            &held_fd,
+            &held_name,
+            &src_parent,
+            name.as_os_str(),
+            path,
+            &mut expected_file,
+            &expected_st,
+            &expected_path,
+            &expected_print,
+        );
+    }
+
+    // Place the labeled file without overwriting anything new in the vacant slot.
+    #[cfg(test)]
+    swap_point(SwapPoint::BeforePlace(path));
+    if !parent_still_bound(src_fd, src, path, &parent_st)? {
+        record_dirty(dir, rec, path)?;
+        return restore_held(
+            dir,
+            dir_fd,
+            rec,
+            &held_fd,
+            &held_name,
+            &src_parent,
+            name.as_os_str(),
+            path,
+            &mut expected_file,
+            &expected_st,
+            &expected_path,
+            &expected_print,
+        );
+    }
+    match renameat_with(
+        &labeled_parent,
+        name.as_os_str(),
+        &src_parent,
+        name.as_os_str(),
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {}
+        Err(Errno::EXIST) => {
+            record_dirty(dir, rec, path)?;
+            match discard_if_untouched(
+                dir,
+                rec,
+                &held_fd,
+                &held_name,
+                &held_path,
+                &mut expected_file,
+                &expected_st,
+                &expected_path,
+                &expected_print,
+                path,
+            )? {
+                Discard::Removed => {
+                    clear_restoring(dir, dir_fd, rec, path)?;
+                    return Ok(Labeled::Changed(whole(path)));
+                }
+                Discard::Kept(kept_at) => {
+                    return Err(TreeError::Invalid(format!(
+                        "the conflicted file {} changed while labeling conflict separators, and its moved copy is kept at {}",
+                        whole(path),
+                        kept_at.display()
+                    )));
+                }
+            }
+        }
+        Err(e) => {
+            record_dirty(dir, rec, path)?;
+            let _ = restore_held(
+                dir,
+                dir_fd,
+                rec,
+                &held_fd,
+                &held_name,
+                &src_parent,
+                name.as_os_str(),
+                path,
+                &mut expected_file,
+                &expected_st,
+                &expected_path,
+                &expected_print,
+            )?;
+            return Err(TreeError::io(&full, std::io::Error::from(e)));
+        }
+    }
+
+    // Immediately verify and unlink this file's aside before moving on. Never overwrite the
+    // placed file or delete an edited aside inode.
+    #[cfg(test)]
+    swap_point(SwapPoint::AfterPlace(path));
+    match discard_if_untouched(
+        dir,
+        rec,
+        &held_fd,
+        &held_name,
+        &held_path,
+        &mut expected_file,
+        &expected_st,
+        &expected_path,
+        &expected_print,
+        path,
+    )? {
+        Discard::Removed => {}
+        Discard::Kept(kept_at) => {
+            record_dirty(dir, rec, path)?;
+            return Err(TreeError::Invalid(format!(
+                "the conflicted file {} was modified while labeling conflict separators; its edited copy is kept at {}",
+                whole(path),
+                kept_at.display()
+            )));
+        }
+    }
+    if !parent_still_bound(src_fd, src, path, &parent_st)? {
+        clear_restoring(dir, dir_fd, rec, path)?;
+        record_dirty(dir, rec, path)?;
+        return Ok(Labeled::Changed(whole(path)));
+    }
+    Ok(Labeled::Done)
 }
 
 /// The commits `MERGE_HEAD` names; `None` with no merge in progress.
@@ -3245,6 +4975,11 @@ fn os_path(p: &[u8]) -> PathBuf {
     }
 }
 
+/// A path's exact bytes as text, for the journal.
+fn path_key(path: &[u8]) -> String {
+    path.escape_ascii().to_string()
+}
+
 /// Asked right before the first change of a merge-again.
 fn still(wanted: impl Fn() -> bool) -> Result<()> {
     if wanted() {
@@ -3255,11 +4990,33 @@ fn still(wanted: impl Fn() -> bool) -> Result<()> {
     ))
 }
 
+/// The directories of `path`, as Git names them.
+fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let ends = path.iter().enumerate().filter(|(_, b)| **b == b'/');
+    ends.map(move |(at, _)| &path[..at])
+}
+
+/// The refusal to undo a merge that somebody has worked on.
+fn not_undone(edited: &BTreeSet<Vec<u8>>) -> TreeError {
+    TreeError::Invalid(format!(
+        "somebody changed files of a merge of main that the role began, and it was not undone: {}",
+        named(edited)
+    ))
+}
+
+fn named(paths: &BTreeSet<Vec<u8>>) -> Named {
+    let mut names = Named::default();
+    for p in paths {
+        names.push(&String::from_utf8_lossy(p));
+    }
+    names
+}
+
 /// What Git would remove to write `file`, with all that it holds: a directory in its place,
 /// or something else where a directory of its path belongs.
-fn obstacle(src: &Path, file: &str) -> Result<Option<String>> {
+fn obstacle(src: &Path, file: &Path) -> Result<Option<String>> {
     let mut at = PathBuf::new();
-    let mut parts = Path::new(file).components().peekable();
+    let mut parts = file.components().peekable();
     while let Some(part) = parts.next() {
         at.push(part);
         match std::fs::symlink_metadata(src.join(&at)) {
@@ -3295,12 +5052,13 @@ struct Written {
 }
 
 /// What came of labeling the separators of a merge.
+#[derive(Debug, PartialEq, Eq)]
 enum Labeled {
-    /// There was none.
-    None,
-    Some,
+    Done,
     /// This file, or a side of it, is over [`MAX_LABELED`].
     TooLarge(String),
+    /// This conflicted file no longer matched the merge output on disk, so it was not overwritten.
+    Changed(String),
 }
 
 /// The lines of a text, each without its end.

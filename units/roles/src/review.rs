@@ -1137,6 +1137,33 @@ mod tests {
     }
 
     #[test]
+    fn review_prompts_ask_about_new_copies() {
+        let question = "- **Reuse and consistency (`hgl-ai#5724`):** Does this change write what already exists? A new copy of 10 lines or more introduced by this change (concerns new copies in the change only, not what was there before) is a **P2**, naming what already exists to use. Shared code that only looks alike is worse than two copies: where two pieces will change for different reasons, say so and leave them.";
+        let limits = Limits::default();
+        let mut scope = scope();
+        let reviewer = Job::parse(&request()).unwrap();
+        let review = reviewer.review.as_ref().unwrap();
+        let architect = Job::parse(&signoff()).unwrap();
+        let signoff = architect.review.as_ref().unwrap();
+        let designer = Job::parse(&contract_read()).unwrap();
+        let read = designer.review.as_ref().unwrap();
+
+        let review_prompt = prompt::review(&reviewer, review, &scope, None, &limits, false);
+        let signoff_prompt = prompt::signoff(&architect, signoff, &scope, &limits, false);
+        let change_prompt = prompt::read(&designer, read, &scope, &limits, false);
+        scope.contract = true;
+        let contract_prompt = prompt::read(&designer, read, &scope, &limits, false);
+        for prompt in [
+            review_prompt,
+            signoff_prompt,
+            change_prompt,
+            contract_prompt,
+        ] {
+            assert_eq!(prompt.lines().filter(|line| *line == question).count(), 1);
+        }
+    }
+
+    #[test]
     fn finding_reviewers_are_parts_or_legacy_seat_tokens() {
         let bad = crate::job::contract(
             "roles/note.review.v2.examples/bad/finding-reviewer-written-worker-name.json",
@@ -1174,12 +1201,26 @@ mod tests {
             &scope(),
             None,
             &Limits::default(),
+            false,
         );
         assert!(prompt.contains(&link) && prompt.contains(&text));
         for (field, value) in [("link", link), ("text", text)] {
             let mut bad = j.clone();
             bad["notes"][0]["note"]["body"]["review"]["findings"][0][field] = json!(value + "x");
             assert!(Job::parse(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn a_reviewer_is_told_how_to_read_an_issue_where_its_run_has_a_relay() {
+        let job = Job::parse(&request()).unwrap();
+        let review = job.review.as_ref().unwrap();
+        for relay in [true, false] {
+            let limits = Limits::default();
+            let prompt = prompt::review(&job, review, &scope(), None, &limits, relay);
+            let told = prompt.contains("hgl-ai issues show REPO#N");
+            assert_eq!(told, relay, "{prompt}");
+            assert!(!prompt.contains("hgl-ai issue new"), "{prompt}");
         }
     }
 
@@ -1194,6 +1235,7 @@ mod tests {
                 scope,
                 None,
                 &Limits::default(),
+                false,
             )
         };
         let mut scope = scope();
@@ -1260,6 +1302,7 @@ mod tests {
                 &scope(),
                 given,
                 &Limits::default(),
+                false,
             );
             let said = ["\"one\"", "\"two\"", "\"three, edited\""];
             let ids = (1..=3).filter(|n| prompt.contains(said[n - 1]));

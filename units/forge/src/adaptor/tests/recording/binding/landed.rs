@@ -642,6 +642,33 @@ async fn an_issue_that_is_gone_ends_the_landing_and_is_not_read_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_landed_pull_request_that_is_gone_ends_its_deferred_read() {
+    let rig = Rig::bound().await;
+    rig.forge(|f| f.pulls.retain(|p| p["number"] != 40));
+    rig.hear(event(Some(12))).await;
+    assert_eq!(rig.written(), Vec::<String>::new());
+    assert_eq!(rig.trouble(), LEFT);
+    assert!(!rig.ingress.landings.holds("demo", 40));
+    let repo = rig.ingress.repos.values().next().unwrap();
+    let pr = ("demo".to_owned(), 40);
+    assert!(rig.ingress.deferred.items().contains_key(&pr));
+    let tracked = rig.ingress.hub.doc_keys("doc.forge.open.").await.unwrap();
+    assert_eq!(tracked.len(), 1);
+
+    rig.ingress.refresh(repo, 40).await;
+    assert!(!rig.ingress.deferred.items().contains_key(&pr));
+    let tracked = rig.ingress.hub.doc_keys("doc.forge.open.").await.unwrap();
+    assert!(tracked.is_empty());
+
+    // An issue left open that is deleted before its deferred read clears the check too.
+    rig.forge(|f| f.issue = Value::Null);
+    rig.ingress.refresh(repo, 12).await;
+    let issue = ("demo".to_owned(), 12);
+    assert!(!rig.ingress.deferred.items().contains_key(&issue));
+    assert_eq!(rig.trouble(), QUIET);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pull_request_that_is_named_as_the_issue_is_not_closed() {
     let rig = Rig::bound().await;
     rig.forge(|f| f.issue["pull_request"] = json!({"merged":false}));
@@ -771,7 +798,7 @@ async fn the_binding_names_the_task_where_the_lander_does_not() {
 
 #[tokio::test(start_paused = true)]
 async fn only_the_landers_word_on_a_repository_of_ours_closes_anything() {
-    let rig = Rig::bound().await;
+    let mut rig = Rig::bound().await;
     let hub = rig.ingress.hub.as_ref();
     let mut foreign = message(&rig.clock, event(Some(12)));
     foreign.env.sender = "bridge.host-a".into();
@@ -787,6 +814,14 @@ async fn only_the_landers_word_on_a_repository_of_ours_closes_anything() {
     let mut followed = event(Some(12));
     followed.about.as_mut().unwrap().repo = Some("other".into());
     assert_eq!(rig.hear(followed).await, Handled::Done);
+    // A configured row without a matching repository writes nothing either.
+    rig.stop();
+    rig.ingress = start(&rig.bus, &rig.state);
+    Arc::get_mut(&mut rig.ingress).unwrap().rows = rows(&["demo", "missing"]);
+    rig.go();
+    let mut missing = event(Some(12));
+    missing.about.as_mut().unwrap().repo = Some("missing".into());
+    assert_eq!(rig.hear(missing).await, Handled::Done);
     assert_eq!(rig.written(), Vec::<String>::new());
 }
 

@@ -32,7 +32,9 @@ const RESERVED: [&str; 3] = ["contracts", "kit", "repository"];
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, true)?;
-    check(&Input::read(ctx, &options, true)?)?.finish()
+    check(&Input::read(ctx, &options, true)?)?
+        .only(&options.rules)
+        .finish()
 }
 
 /// A plain repository path: relative, with no empty, `.` or `..` part.

@@ -151,7 +151,7 @@
       "pattern": "^[a-z][a-z-]{0,31}$"
     },
     "account": {
-      "description": "The sending worker's account in `req.bridge.bind`. It comes with `model`.",
+      "description": "The sending worker's account in `req.bridge.bind`. It comes with `model`. The pair requires `seat_parts.kind` equal to `worker` and `seat_parts.role` other than `pin` (reader check). Omit both for a topic, a control seat or no sending seat.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },

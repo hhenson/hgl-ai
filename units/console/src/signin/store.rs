@@ -1,7 +1,8 @@
 //! What `[console.sign_in] dir` holds: the cookie key, the passkeys in v2's format, and the
-//! sign-outs. The passkeys are read again at each use, so one that is removed, by the
-//! command or by hand, is out at once. An edit by hand takes no turn ([`Files::change`]): a
-//! sign-in at the same moment can write back what it removed.
+//! sign-outs. Both lists are read again at each use, so a passkey that is removed, by the
+//! command or by hand, is out at once, and so is a session that the command revokes. An edit
+//! by hand takes no turn ([`turn`]): a sign-in at the same moment can write back what it
+//! removed.
 
 use std::{
     collections::BTreeMap,
@@ -13,10 +14,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use webauthn_rs::prelude::{CredentialID, Passkey, Uuid};
 
-use super::auth::{AuthError, random_hex};
+use super::auth::{AuthError, SESSIONS, Session, random_hex};
 
 const PASSKEYS: &str = "passkeys.json";
 const SIGNED_OUT: &str = "signed-out.json";
+const COOKIE_KEY: &str = "cookie.key";
+const SIGNED_OUT_GEN: &str = "gen";
+const SIGNED_OUT_ALL: &str = "all";
+const SIGNED_OUT_USER: &str = "user:";
+
+fn user_cutoff_key(user: &str) -> String {
+    format!("{SIGNED_OUT_USER}{}", user.to_lowercase())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StoredPasskey {
@@ -235,6 +244,78 @@ pub(crate) fn guarded(_: &Path, _: &Path) -> Result<(), Unguarded> {
     Ok(())
 }
 
+/// A private file's text as it is now; none where there is no file.
+fn text_of(path: &Path) -> Result<String, AuthError> {
+    if path.try_exists().map_err(|e| setup(path, e))? {
+        read_secret(path)
+    } else {
+        Ok(String::new())
+    }
+}
+
+/// The service and a command take turns by a lock on `dir`, so neither writes back what the
+/// other changed. It ends with the value.
+fn turn(dir: &Path) -> Result<std::fs::File, AuthError> {
+    let turn = std::fs::File::open(dir).map_err(|e| setup(dir, e))?;
+    turn.lock().map_err(|e| setup(dir, e))?;
+    Ok(turn)
+}
+
+/// Each session that was signed out, by its key on the hub, until it would have ended.
+/// Bulk revocations (`--user`, `--all`) also advance a monotonic generation `gen` and record
+/// `user:<email>` or `all` at that generation: any session whose `rev_gen` is below that
+/// cutoff is signed out, including one not yet written to the hub, while logins after the
+/// revocation get the new `gen` even in the same second.
+type SignedOut = BTreeMap<String, i64>;
+
+fn signed_out(path: &Path, text: &str) -> Result<SignedOut, AuthError> {
+    if text.is_empty() {
+        return Ok(SignedOut::new());
+    }
+    serde_json::from_str(text).map_err(|e| setup(path, e))
+}
+
+/// Keep in `dir` that `session` was signed out, whether or not the hub hears of it. A
+/// service that runs on `dir` takes it at its next look. It makes no `dir`.
+pub(super) fn sign_out(dir: &Path, session: &str, until: i64, now: i64) -> Result<(), AuthError> {
+    let _turn = turn(dir)?;
+    private(dir)?;
+    let path = dir.join(SIGNED_OUT);
+    let mut out = signed_out(&path, &text_of(&path)?)?;
+    out.retain(|k, until| !k.starts_with(SESSIONS) || *until > now);
+    out.insert(session.to_owned(), until);
+    let text = serde_json::to_vec_pretty(&out).map_err(|e| setup(&path, e))?;
+    write_private(&path, &text).map_err(|e| setup(&path, e))
+}
+
+/// Record a bulk revocation cutoff generation in `dir` for `user` (or all users when `None`),
+/// so a running console rejects matching in-memory sessions created before this revocation
+/// even before they are written to the hub, while later logins proceed in the same second.
+/// Returns the recorded cutoff generation. It makes no `dir`.
+pub(super) fn sign_out_scope(dir: &Path, user: Option<&str>, now: i64) -> Result<i64, AuthError> {
+    let _turn = turn(dir)?;
+    private(dir)?;
+    let path = dir.join(SIGNED_OUT);
+    let mut out = signed_out(&path, &text_of(&path)?)?;
+    out.retain(|k, until| !k.starts_with(SESSIONS) || *until > now);
+    let current = out
+        .iter()
+        .filter(|(k, _)| !k.starts_with(SESSIONS))
+        .map(|(_, &v)| v)
+        .max()
+        .unwrap_or(0);
+    let next = current.saturating_add(1);
+    out.insert(SIGNED_OUT_GEN.to_owned(), next);
+    let key = match user {
+        Some(user) => user_cutoff_key(user),
+        None => SIGNED_OUT_ALL.to_owned(),
+    };
+    out.insert(key, next);
+    let text = serde_json::to_vec_pretty(&out).map_err(|e| setup(&path, e))?;
+    write_private(&path, &text).map_err(|e| setup(&path, e))?;
+    Ok(next)
+}
+
 /// The passkeys, with the text that they were read from.
 #[derive(Default)]
 struct Kept {
@@ -246,8 +327,8 @@ pub(super) struct Files {
     pub dir: PathBuf,
     pub key: Vec<u8>,
     kept: Mutex<Kept>,
-    /// Each session that was signed out, by its key on the hub, until it would have ended.
-    signed_out: Mutex<BTreeMap<String, i64>>,
+    /// The sign-outs, with the text that they were read from.
+    signed_out: Mutex<(String, SignedOut)>,
 }
 
 impl Files {
@@ -258,7 +339,7 @@ impl Files {
         std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
         make.create(dir).map_err(|e| setup(dir, e))?;
         private(dir)?;
-        let key_path = dir.join("cookie.key");
+        let key_path = dir.join(COOKIE_KEY);
         let key = match read_secret(&key_path) {
             Ok(k) => hex::decode(k).map_err(|e| setup(&key_path, e))?,
             Err(_) if !key_path.exists() => {
@@ -269,20 +350,20 @@ impl Files {
             }
             Err(e) => return Err(e),
         };
-        let out = dir.join(SIGNED_OUT);
-        let signed_out = if out.exists() {
-            serde_json::from_str(&read_secret(&out)?).map_err(|e| setup(&out, e))?
-        } else {
-            BTreeMap::new()
-        };
         let files = Files {
             dir: dir.to_owned(),
             key,
             kept: Mutex::default(),
-            signed_out: Mutex::new(signed_out),
+            signed_out: Mutex::default(),
         };
-        files.store()?;
+        files.readable()?;
         Ok(files)
+    }
+
+    /// Whether both lists can be read now. While one cannot, no session holds.
+    pub fn readable(&self) -> Result<(), AuthError> {
+        drop(self.kept()?);
+        self.signed_out().map(drop)
     }
 
     /// The passkeys as the file has them now. One that cannot be read lets nobody in.
@@ -290,11 +371,7 @@ impl Files {
         let path = self.dir.join(PASSKEYS);
         let mut kept = self.kept.lock().expect("passkeys");
         private(&self.dir)?;
-        let text = if path.try_exists().map_err(|e| setup(&path, e))? {
-            read_secret(&path)?
-        } else {
-            String::new()
-        };
+        let text = text_of(&path)?;
         if text != kept.text {
             let store = if text.is_empty() {
                 Store::default()
@@ -310,14 +387,12 @@ impl Files {
         Ok(self.kept()?.store.clone())
     }
 
-    /// Change the passkeys as the file has them now. The service and the command take
-    /// turns by a lock on `dir`, so neither writes back what the other removed.
+    /// Change the passkeys as the file has them now, in turn with a command.
     pub fn change<T>(
         &self,
         act: impl FnOnce(&mut Store) -> Result<T, AuthError>,
     ) -> Result<T, AuthError> {
-        let turn = std::fs::File::open(&self.dir).map_err(|e| setup(&self.dir, e))?;
-        turn.lock().map_err(|e| setup(&self.dir, e))?;
+        let _turn = turn(&self.dir)?;
         let mut kept = self.kept()?;
         let mut store = kept.store.clone();
         let done = act(&mut store)?;
@@ -350,20 +425,43 @@ impl Files {
         })
     }
 
-    pub fn is_signed_out(&self, session: &str) -> bool {
-        let out = self.signed_out.lock().expect("sign-outs");
-        out.contains_key(session)
-    }
-
-    /// Keep that `session` was signed out, whether or not the hub hears of it before the
-    /// service ends.
-    pub fn sign_out(&self, session: &str, until: i64, now: i64) -> Result<(), AuthError> {
+    /// The sign-outs as the file has them now.
+    fn signed_out(&self) -> Result<MutexGuard<'_, (String, SignedOut)>, AuthError> {
         let path = self.dir.join(SIGNED_OUT);
         let mut out = self.signed_out.lock().expect("sign-outs");
-        out.retain(|_, until| *until > now);
-        out.insert(session.to_owned(), until);
-        let text = serde_json::to_vec_pretty(&*out).map_err(|e| setup(&path, e))?;
-        write_private(&path, &text).map_err(|e| setup(&path, e))
+        private(&self.dir)?;
+        let text = text_of(&path)?;
+        if text != out.0 {
+            let read = signed_out(&path, &text)?;
+            *out = (text, read);
+        }
+        Ok(out)
+    }
+
+    /// The current bulk revocation generation, stamped on each new session.
+    pub fn revocation_gen(&self) -> Result<i64, AuthError> {
+        let out = self.signed_out()?;
+        Ok(out.1.get(SIGNED_OUT_GEN).copied().unwrap_or(0))
+    }
+
+    /// Whether `session` (at `key`) was signed out directly or by a `--user` / `--all` cutoff.
+    pub fn is_signed_out(&self, key: &str, session: &Session) -> Result<bool, AuthError> {
+        let out = self.signed_out()?;
+        if out.1.contains_key(key) {
+            return Ok(true);
+        }
+        let at = out.1.get(SIGNED_OUT_ALL).copied();
+        if at.is_some_and(|at| session.rev_gen < at) {
+            return Ok(true);
+        }
+        let user_key = user_cutoff_key(&session.user);
+        let at = out.1.get(&user_key).copied();
+        Ok(at.is_some_and(|at| session.rev_gen < at))
+    }
+
+    /// [`sign_out`] in this directory.
+    pub fn sign_out(&self, session: &str, until: i64, now: i64) -> Result<(), AuthError> {
+        sign_out(&self.dir, session, until, now)
     }
 }
 
@@ -391,6 +489,22 @@ fn made(dir: &Path) -> Result<Files, AuthError> {
         return Err(setup(dir, "no passkey was registered there"));
     }
     Files::open(dir)
+}
+
+/// How many passkeys `dir` holds, or why the service cannot use it. It writes nothing, and
+/// a file that the service has yet to make is no fault.
+pub(crate) fn look(dir: &Path) -> Result<usize, AuthError> {
+    private(dir)?;
+    let key = dir.join(COOKIE_KEY);
+    hex::decode(text_of(&key)?).map_err(|e| setup(&key, e))?;
+    let files = Files {
+        dir: dir.to_owned(),
+        key: Vec::new(),
+        kept: Mutex::default(),
+        signed_out: Mutex::default(),
+    };
+    files.readable()?;
+    Ok(files.known()?.len())
 }
 
 /// The passkeys in `dir`, each user's in the order in which they were added.

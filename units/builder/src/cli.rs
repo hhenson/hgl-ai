@@ -1,8 +1,10 @@
 //! Command front end. A run returns its accepted id. Results arrive on
 //! the hub, including the note that starts the next turn.
 use crate::{
-    build::{BuildStatus, Platform, Summary, check_build_id, new_build_id},
+    build::{BuildStatus, Platform, Summary, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
+    recipe::unit_ok,
+    render::{self, SpeedRow},
     service::{
         Builder, CLAIMS, Worker, check_identity, claim_doc, follow_waits, records,
         resources::IN_FORCE, restore_waits, saved_host, stand_in, standby, waits_doc,
@@ -88,6 +90,9 @@ impl Command for Build {
             }
             return display(value);
         }
+        if cmd == "list" {
+            Filter::parse(args)?;
+        }
         let own_identity = matches!(
             cmd.as_str(),
             "serve" | "shell" | "drain" | "resume" | "handover" | "retire" | "waits"
@@ -136,9 +141,11 @@ hgl-ai build COMMAND
 run --request FILE                     ask for a build
 again BUILD                            ask again for a build that did not run
 status BUILD                           its record, and the command that gets past its state
-list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]
+list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM]
+     [--host HOST] [--purpose PURPOSE] [--limit N]
                                        the builds; with --limit the N newest, newest first
-speed [UNIT]                           the times of the builds that passed
+speed [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--limit N]
+                                       times of passed builds; with --limit the N newest
 log BUILD [--step STEP] [--bytes FROM-TO]  the log of a step, first of one that failed
 artifact BUILD --step PATH [--bytes FROM-TO]  a part of an artifact
 resources [HOST]                       the step figures in force
@@ -213,6 +220,16 @@ async fn obey(worker: Worker, mut stops: impl Stream<Item = ()> + Unpin) {
         worker.end_running();
     }
 }
+/// Only the successor holding the service lock consumes a handover.
+async fn clear_handover(h: &dyn Hub, key: &str) -> Result<()> {
+    if let Some(d) = h.doc_get(key).await?
+        && d.value["state"] == "handover"
+    {
+        let active = json!({"state":"active"});
+        h.doc_update(key, active, d.revision).await?;
+    }
+    Ok(())
+}
 /// Serve until the first of `stops`, a handover or a failure, and then until the last
 /// build that runs has ended. While another builder has `builder.lock`, this one is a
 /// standby.
@@ -229,27 +246,26 @@ pub(crate) async fn serve(
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("builder.lock");
     let lock = crate::lock::FileLock::try_lock(&path)?;
+    check_identity(h.as_ref(), &cfg)?;
     let (host, waits) = (cfg.host.clone(), cfg.waits.clone());
-    let (hub, open) = if lock.is_some() {
-        (h.clone(), None)
+    // Before the service starts, which can be given a request to return at once.
+    restore_waits(h.as_ref(), &host, &waits).await?;
+    if lock.is_some() {
+        // Before `up` goes out, so a handover ordered after this start is not consumed.
+        clear_handover(h.as_ref(), &key).await?;
     } else {
-        check_identity(h.as_ref(), &cfg)?;
         tracing::info!("standby: another builder has builder.lock");
-        // Before the service starts, which can be given a request to return at once.
-        restore_waits(h.as_ref(), &host, &waits).await?;
-        let (hub, open) = standby::hub(h.clone(), waits.clone());
-        (hub, Some(open))
-    };
-    let unit = standby::Late::default();
+    }
+    let (hub, open) = standby::hub(h.clone(), waits.clone(), lock.is_some());
+    let unit = standby::Late::new(lock.is_some());
     let start = || {
         Builder::service(hub.clone())
             .boot(boot, Some(&host))
             .start(unit.clone())
     };
-    let mut running = match lock {
-        Some(_) => None,
-        None => Some(start().await?),
-    };
+    // Health is answered during startup too, before the lane reads the working copies
+    // (hgl-ai#5257). Other requests are returned and no event is taken until it finishes.
+    let mut running = Some(start().await?);
     // Nothing of the lane is touched without the lock, not even its connection.
     let clock = h.clock();
     let begun = {
@@ -259,6 +275,8 @@ pub(crate) async fn serve(
                 None => {
                     let lock = standby::lock(path).await?;
                     tracing::info!("the other builder has ended: taking work");
+                    unit.starting();
+                    clear_handover(h.as_ref(), &key).await?;
                     lock
                 }
             };
@@ -274,7 +292,7 @@ pub(crate) async fn serve(
         tokio::select! {
             begun = begin => begun.map(Some),
             () = ended => Ok(None),
-            () = follow_waits(clock.as_ref(), &waits), if open.is_some() => {
+            () = follow_waits(clock.as_ref(), &waits) => {
                 unreachable!("the waits are followed for ever")
             }
             Some(()) = stops.next() => Ok(None),
@@ -299,30 +317,34 @@ pub(crate) async fn serve(
     let (mut resources, mut owning) = (None, None);
     // A start that fails can have builds that run too, so it ends as any other failure.
     let served: Result<()> = async {
-        // Only the successor holding the service lock consumes a handover.
-        if let Some(d) = h.doc_get(&key).await?
-            && d.value["state"] == "handover"
-        {
-            h.doc_update(&key, json!({"state":"active"}), d.revision)
-                .await?;
-        }
         // First, so that no recovered build starts under the host file's figures alone. To
         // the end of the process, so that a change reaches the steps of a handover too.
         resources = Some(worker.follow_resources(h.clone()).await);
-        let ownership = owning.insert(worker.start(h.clone()).await?);
+        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
+        tokio::pin!(requests);
+        let starting = worker.start(h.clone());
+        tokio::pin!(starting);
+        let mut requests_ended = None;
+        let ownership = loop {
+            tokio::select! {
+                ownership = &mut starting => break owning.insert(ownership?),
+                ended = &mut requests, if requests_ended.is_none() => {
+                    // Keep `builder.lock` until outstanding startup work finishes.
+                    worker.close();
+                    requests_ended = Some(ended);
+                }
+            }
+        };
+        if let Some(ended) = requests_ended {
+            return ended;
+        }
+        worker.resume_piece_cleanup(h.clone());
         unit.begin(Builder::new(contracts, worker.clone()));
         if !worker.is_closing() {
-            match &open {
-                Some(open) => {
-                    open.send_replace(true);
-                }
-                None => running = Some(start().await?),
-            }
+            open.send_replace(true);
             worker.admit();
         }
         let mut control = h.doc_watch(&key).await?;
-        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
-        tokio::pin!(requests);
         loop {
             tokio::select! {
                 // A stop first: with no service yet, `requests` would start one.
@@ -437,10 +459,11 @@ async fn waits(h: &dyn Hub, here: &str, args: &[String]) -> Result<Done> {
     };
     ensure!(hgl_ai_kit::hub::is_host(host), "invalid host");
     let doc = h.doc_get(&waits_doc(host)).await?;
-    display(
-        doc.with_context(|| format!("the builder of {host} has shown no waits"))?
-            .value,
-    )
+    let value = doc
+        .with_context(|| format!("the builder of {host} has shown no waits"))?
+        .value;
+    let text = render::waits(host, &value);
+    Ok(Done::new(value, text))
 }
 // These host commands use the same settings and credentials as serve.
 async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
@@ -577,7 +600,8 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
-const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]";
+const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] \
+    [--host HOST] [--purpose PURPOSE] [--limit N]";
 /// The builds that `list` is to show.
 #[derive(Debug, Default)]
 struct Filter {
@@ -585,6 +609,8 @@ struct Filter {
     repo: Option<String>,
     status: Option<BuildStatus>,
     platform: Option<Platform>,
+    host: Option<String>,
+    purpose: Option<String>,
     limit: Option<usize>,
 }
 impl Filter {
@@ -603,12 +629,15 @@ impl Filter {
                 continue;
             }
             let flag = arg.as_str();
-            if !matches!(flag, "--repo" | "--status" | "--platform" | "--limit") {
+            if !matches!(
+                flag,
+                "--repo" | "--status" | "--platform" | "--host" | "--purpose" | "--limit"
+            ) {
                 return Err(Usage(format!("unknown option {flag}; {LIST}")));
             }
             let value = args
                 .next()
-                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
                 .ok_or_else(|| Usage(format!("{flag} needs a value; {LIST}")))?;
             let bad = |want: &str| Usage(format!("{flag} {value}: expected {want}"));
             match flag {
@@ -626,6 +655,16 @@ impl Filter {
                         .map_err(|_| bad("linux, macos or windows"))?;
                     once(&mut filter.platform, flag, platform)?;
                 }
+                "--host" => once(&mut filter.host, flag, value.clone())?,
+                "--purpose" => {
+                    if !matches!(
+                        value.as_str(),
+                        "iterate" | "ready" | "gate" | "custom" | "release" | "artifact"
+                    ) {
+                        return Err(bad("iterate, ready, gate, custom, release or artifact"));
+                    }
+                    once(&mut filter.purpose, flag, value.clone())?;
+                }
                 _ => {
                     let limit = value.parse::<usize>().ok().filter(|n| *n > 0);
                     let limit = limit.ok_or_else(|| bad("a whole number from 1"))?;
@@ -641,11 +680,130 @@ impl Filter {
             ("repo", self.repo.as_deref()),
             ("status", self.status.map(BuildStatus::as_str)),
             ("platform", self.platform.map(Platform::as_str)),
+            ("host", self.host.as_deref()),
+            ("purpose", self.purpose.as_deref()),
         ];
         rows.retain(|r| {
             wanted
                 .iter()
                 .all(|(key, want)| want.is_none_or(|want| r[*key] == want))
+        });
+        if let Some(limit) = self.limit {
+            // An ID starts with the time it was made.
+            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+            rows.truncate(limit);
+        }
+    }
+}
+const SPEED: &str = "speed [UNIT] [--repo REPO] [--unit UNIT] [--platform PLATFORM] [--limit N]";
+/// Platform selector for `speed`: an OS alone, or `<os>-<arch>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlatformFilter {
+    platform: Platform,
+    arch: Option<&'static str>,
+}
+impl PlatformFilter {
+    fn parse(value: &str) -> Option<Self> {
+        let (os, arch) = match value.split_once('-') {
+            Some((os, arch)) => (os, Some(arch)),
+            None => (value, None),
+        };
+        let platform = os.parse::<Platform>().ok()?;
+        let arch = match arch {
+            None => None,
+            Some("x86_64") => Some("x86_64"),
+            Some("aarch64" | "arm64") => Some("aarch64"),
+            Some(_) => return None,
+        };
+        Some(Self { platform, arch })
+    }
+    fn matches(self, row: &Value) -> bool {
+        row["platform"] == self.platform.as_str()
+            && self.arch.is_none_or(|arch| row["arch"] == arch)
+    }
+}
+/// The builds that `speed` summarizes.
+#[derive(Debug, Default)]
+struct SpeedFilter {
+    unit: Option<String>,
+    repo: Option<String>,
+    platform: Option<PlatformFilter>,
+    limit: Option<usize>,
+}
+impl SpeedFilter {
+    fn parse(args: &[String]) -> Result<Self, Usage> {
+        fn once<T>(slot: &mut Option<T>, name: &str, value: T) -> Result<(), Usage> {
+            match slot.replace(value) {
+                None => Ok(()),
+                Some(_) => Err(Usage(format!("{name} is given twice; {SPEED}"))),
+            }
+        }
+        let mut filter = Self::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            if !arg.starts_with('-') {
+                if arg.is_empty() {
+                    return Err(Usage(format!("UNIT needs a value; {SPEED}")));
+                }
+                if !unit_ok(arg) {
+                    return Err(Usage(format!("UNIT {arg}: expected a unit name")));
+                }
+                once(&mut filter.unit, "UNIT", arg.clone())?;
+                continue;
+            }
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg.as_str(), None),
+            };
+            if !matches!(flag, "--repo" | "--unit" | "--platform" | "--limit") {
+                return Err(Usage(format!("unknown option {flag}; {SPEED}")));
+            }
+            let reject = if flag == "--limit" { "--" } else { "-" };
+            let value = match inline {
+                Some(value) => (!value.is_empty()).then_some(value),
+                None => args
+                    .next()
+                    .map(String::as_str)
+                    .filter(|v| !v.is_empty() && !v.starts_with(reject)),
+            }
+            .ok_or_else(|| Usage(format!("{flag} needs a value; {SPEED}")))?;
+            let bad = |want: &str| Usage(format!("{flag} {value}: expected {want}"));
+            match flag {
+                "--repo" => {
+                    if check_repo(value).is_err() {
+                        return Err(bad("a repository name"));
+                    }
+                    once(&mut filter.repo, flag, value.to_owned())?;
+                }
+                "--unit" => {
+                    if !unit_ok(value) {
+                        return Err(bad("a unit name"));
+                    }
+                    once(&mut filter.unit, flag, value.to_owned())?;
+                }
+                "--platform" => {
+                    let platform = PlatformFilter::parse(value)
+                        .ok_or_else(|| bad("linux, macos, windows or <os>-<arch>"))?;
+                    once(&mut filter.platform, flag, platform)?;
+                }
+                _ => {
+                    let limit = value.parse::<usize>().ok().filter(|n| *n > 0);
+                    let limit = limit.ok_or_else(|| bad("a whole number from 1"))?;
+                    once(&mut filter.limit, flag, limit)?;
+                }
+            }
+        }
+        Ok(filter)
+    }
+    fn apply(&self, rows: &mut Vec<Value>) {
+        rows.retain(|r| {
+            r["status"] == "pass"
+                && r["reused"].is_null()
+                && r["replaced"].is_null()
+                && r["without"].is_null()
+                && self.unit.as_deref().is_none_or(|unit| r["unit"] == unit)
+                && self.repo.as_deref().is_none_or(|repo| r["repo"] == repo)
+                && self.platform.is_none_or(|platform| platform.matches(r))
         });
         if let Some(limit) = self.limit {
             // An ID starts with the time it was made.
@@ -849,20 +1007,15 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                 row.remove("files");
             }
-            display(rows.into())
+            let text = crate::render::list(&rows);
+            Ok(Done::new(rows.into(), text))
         }
         "speed" => {
+            let filter = SpeedFilter::parse(args)?;
             let mut rows = records(h).await?;
-            if let Some(unit) = args.first() {
-                rows.retain(|r| r["unit"] == unit.as_str());
-            }
+            filter.apply(&mut rows);
             let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
-            for r in rows.iter().filter(|r| {
-                r["status"] == "pass"
-                    && r["reused"].is_null()
-                    && r["replaced"].is_null()
-                    && r["without"].is_null()
-            }) {
+            for r in &rows {
                 let key = format!(
                     "{}/{}/{}-{}",
                     r["repo"], r["unit"], r["platform"], r["arch"]
@@ -872,25 +1025,45 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     .or_default()
                     .push(serde_json::from_value(r.clone())?);
             }
-            let report: BTreeMap<_, _> = groups
+            let report: BTreeMap<&str, Stats> = groups
                 .iter()
-                .map(|(k, rows)| (k, summarize(&rows.iter().collect::<Vec<_>>())))
+                .map(|(k, rows)| (k.as_str(), summarize(&rows.iter().collect::<Vec<_>>())))
                 .collect();
-            display(serde_json::to_value(report)?)
+            let table_rows: Vec<_> = report
+                .iter()
+                .map(|(&group, stats)| SpeedRow {
+                    group: group.to_owned(),
+                    count: stats.count,
+                    median_ms: stats.median_ms,
+                    p90_ms: stats.p90_ms,
+                    max_ms: stats.max_ms,
+                    hosts: stats.hosts.clone(),
+                })
+                .collect();
+            let value = serde_json::to_value(&report)?;
+            Ok(Done::new(value, render::speed(&table_rows)))
         }
         // The step figures in force, by host: each builder writes its own.
         "resources" => {
-            let names = match args {
+            let mut names = match args {
                 [] => h.doc_keys(IN_FORCE).await?,
                 [host] if hgl_ai_kit::hub::is_host(host) => vec![format!("{IN_FORCE}{host}")],
-                _ => bail!("builder resources [HOST]"),
+                _ => return Err(Usage("builder resources [HOST]".into()).into()),
             };
+            names.sort();
             let mut rows = Vec::new();
             for name in names {
                 let doc = h.doc_get(&name).await?;
-                rows.push(doc.with_context(|| format!("no {name}"))?.value);
+                let mut row = doc.with_context(|| format!("no {name}"))?.value;
+                if let Some(host) = name.strip_prefix(IN_FORCE)
+                    && let Some(load) = crate::service::resources::load(h, host).await
+                {
+                    row["load"] = json!(load);
+                }
+                rows.push(row);
             }
-            display(rows.into())
+            let text = render::resources(&rows);
+            Ok(Done::new(rows.into(), text))
         }
         "status" => {
             let id = args.first().context("status BUILD")?;
@@ -920,7 +1093,9 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     row["way_out_if_builder_gone"] = way.into();
                 }
             }
-            display(row)
+            render::progress_age(&mut row, h.clock().now());
+            let text = render::status(&row);
+            Ok(Done::new(row, text))
         }
         "run" | "again" | "log" | "artifact" | "override" => {
             let mut b = request.unwrap_or_else(|| json!({}));
@@ -1066,6 +1241,8 @@ struct Stats {
     count: usize,
     median_ms: Option<f64>,
     p90_ms: Option<u64>,
+    #[serde(skip)]
+    max_ms: Option<u64>,
     hosts: BTreeSet<String>,
 }
 fn summarize(runs: &[&Summary]) -> Stats {
@@ -1078,6 +1255,7 @@ fn summarize(runs: &[&Summary]) -> Stats {
             .then(|| (times[(count - 1) / 2] as f64 + times[count / 2] as f64) / 2.0),
         // Nearest rank: ceil(0.9 * count), one-based.
         p90_ms: (count > 0).then(|| times[count - count / 10 - 1]),
+        max_ms: times.last().copied(),
         hosts: runs
             .iter()
             .map(|r| &r.host)
@@ -1090,21 +1268,9 @@ fn summarize(runs: &[&Summary]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_kit::testing::relay::PlayedRelay;
     use std::ffi::OsString;
 
-    /// hgl-ai#3219: `systemctl stop` sends it, and it must not end the builder at once.
-    #[cfg(feature = "integration")]
-    #[tokio::test]
-    async fn a_term_is_an_orderly_stop() {
-        for number in [libc::SIGTERM, libc::SIGINT] {
-            let mut stops = stops().unwrap();
-            // SAFETY: raise has no memory-safety preconditions, and the signal is caught.
-            assert_eq!(unsafe { libc::raise(number) }, 0);
-            // It came before the wait, as during a start.
-            assert_eq!(stops.next().await, Some(()));
-        }
-    }
+    crate::integration_items!("src_cli_tests.rs");
 
     /// The command with `env`, and with a host file that is not there.
     async fn command(env: BTreeMap<OsString, OsString>, args: &[&str]) -> Result<Done> {
@@ -1120,92 +1286,9 @@ mod tests {
             .unwrap()
     }
 
-    /// A hub with the builder's rights, and the relay of a controller's turn on it. The
-    /// relay would send an override, so that a refusal of one is the command's.
-    async fn turn() -> (
-        hgl_ai_kit::hub::memory::MemoryHub,
-        hgl_ai_kit::clock::ScriptedClock,
-        PlayedRelay,
-    ) {
-        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        hub.rights(&crate::rights(false));
-        hub.unit("bridge", "bridge", true);
-        let sends = [
-            ("req.builder.again", 2),
-            ("req.builder.log", 1),
-            ("req.builder.override", 2),
-        ];
-        let bridge = Arc::new(hub.connect("bridge.host-a"));
-        let relay = PlayedRelay::serve(bridge, "desk", "controller", &sends)
-            .await
-            .unwrap();
-        (hub, clock, relay)
-    }
-
     const BUILT: &str = "20261218-160000-7a6b5c";
 
-    /// hgl-ai#3674
-    #[tokio::test]
-    async fn a_command_in_a_turn_gives_the_output_of_the_hub() {
-        use futures::StreamExt;
-        let (hub, _, relay) = turn().await;
-        let builder = hub.connect("builder");
-        let op = hub.connect("operator");
-        let row = json!({"v":1,"id":BUILT,"repo":"demo","unit":"demo","purpose":"ready",
-            "host":"host-a","platform":"linux","arch":"x86_64","executor":"local",
-            "status":"pass","started_at":"20261218T160000Z","log_dir":"","steps":[]});
-        let name = format!("doc.builder.build.{BUILT}");
-        builder.doc_create(&name, row).await.unwrap();
-        let claim = json!({"host":"host-a","asked":{"event":{"body":{"unit":"release"}}}});
-        let untaken = claim_doc("20261218-160000-7a6b5d");
-        builder.doc_create(&untaken, claim).await.unwrap();
-        for args in [
-            &["status", BUILT][..],
-            &["list"],
-            &["list", "demo"],
-            &["speed"],
-        ] {
-            let rest: Vec<_> = args[1..].iter().map(|a| a.to_string()).collect();
-            let on_hub = client(&op, args[0], &rest, None).await.unwrap();
-            assert_eq!(command(relay.env(), args).await.unwrap(), on_hub);
-        }
-
-        let mut requests = builder.requests("builder").await.unwrap();
-        let mut answer = async |value: Value| {
-            let d = requests.next().await.unwrap().unwrap();
-            let m = d.message.clone().unwrap();
-            let body = json!({"id":m.env.id,"state":"done","value":value});
-            builder.answer(&m, body).await.unwrap();
-            d.ack().await.unwrap();
-            m
-        };
-        let log = json!({"data":STANDARD.encode("a line of the log\n")});
-        for (args, value, text) in [
-            (
-                &["log", BUILT, "--step", "check"][..],
-                log,
-                "a line of the log\n",
-            ),
-            (
-                &["again", BUILT][..],
-                json!({"id":"20261218-160000-7a6b5e"}),
-                "20261218-160000-7a6b5e",
-            ),
-        ] {
-            let rest: Vec<_> = args[1..].iter().map(|a| a.to_string()).collect();
-            let asked = client(&op, args[0], &rest, None);
-            let (on_hub, first) = tokio::join!(asked, answer(value.clone()));
-            let (in_turn, second) = tokio::join!(command(relay.env(), args), answer(value));
-            let on_hub = on_hub.unwrap();
-            assert_eq!(on_hub.text, text);
-            assert_eq!(in_turn.unwrap(), on_hub);
-            assert_eq!(second.body, first.body);
-            assert_eq!(second.env.v, first.env.v);
-            assert_eq!(second.env.seat.as_deref(), Some("desk"));
-        }
-    }
-
-    /// hgl-ai#5379
+    /// hgl-ai#5379, hgl-ai#5506
     #[tokio::test]
     async fn list_shows_the_builds_that_every_filter_wants() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1214,24 +1297,25 @@ mod tests {
         let op = hub.connect("operator");
         let id = |n: usize| format!("20261218-16000{n}-7a6b5c");
         // Not in the order of their times.
-        for (n, repo, unit, platform, status) in [
-            (3, "demo", "kit", "linux", "fail"),
-            (0, "demo", "kit", "linux", "pass"),
-            (2, "other", "kit", "macos", "not-run"),
-            (1, "demo", "app", "macos", "fail"),
+        for (n, repo, unit, platform, status, host, purpose) in [
+            (3, "demo", "kit", "linux", "fail", "host-a", "gate"),
+            (0, "demo", "kit", "linux", "pass", "host-b", "iterate"),
+            (2, "other", "kit", "macos", "not-run", "host-a", "ready"),
+            (1, "demo", "app", "macos", "fail", "host-b", "gate"),
         ] {
             let row = json!({"id":id(n),"repo":repo,"unit":unit,"platform":platform,
-                "status":status,"files":{"unit.toml":""}});
+                "status":status,"host":host,"purpose":purpose,
+                "started_at":format!("20261218T16000{n}Z"),"files":{"unit.toml":""}});
             let name = format!("doc.builder.build.{}", id(n));
             builder.doc_create(&name, row).await.unwrap();
         }
         // No builder has taken 4 and 5. The claim of 3 has its build.
-        for (n, repo, platform) in [
-            (4, "demo", "linux"),
-            (5, "other", "macos"),
-            (3, "demo", "linux"),
+        for (n, repo, platform, host) in [
+            (4, "demo", "linux", "host-a"),
+            (5, "other", "macos", "host-b"),
+            (3, "demo", "linux", "host-a"),
         ] {
-            let claim = json!({"host":"host-a","asked":{"event":{"body":{
+            let claim = json!({"host":host,"asked":{"event":{"body":{
                 "repo":repo,"unit":"release","platform":platform}}}});
             builder.doc_create(&claim_doc(&id(n)), claim).await.unwrap();
         }
@@ -1252,8 +1336,18 @@ mod tests {
             ("--status queued", &[4, 5]),
             ("--platform macos", &[1, 2, 5]),
             ("--platform windows", &[]),
+            ("--host host-a", &[2, 3, 4]),
+            ("--host host-b", &[0, 1, 5]),
+            ("--host host-c", &[]),
+            ("--purpose gate", &[1, 3]),
+            ("--purpose iterate", &[0]),
+            ("--purpose ready", &[2]),
+            ("--purpose artifact", &[4, 5]),
+            ("--purpose custom", &[]),
             ("--repo demo --status queued", &[4]),
             ("release --platform macos", &[5]),
+            ("--host host-a --purpose gate", &[3]),
+            ("--host host-b --purpose artifact", &[5]),
             ("--repo demo --status fail --platform linux kit", &[3]),
         ] {
             // Without `--limit` the order is the hub's.
@@ -1267,6 +1361,8 @@ mod tests {
             ("--limit 3", &[5, 4, 3]),
             ("--limit 99", &[5, 4, 3, 2, 1, 0]),
             ("kit --limit 2", &[3, 2]),
+            ("--host host-a --limit 2", &[4, 3]),
+            ("--purpose gate --limit 1", &[3]),
             ("--limit 2 --repo demo --platform linux", &[4, 3]),
         ] {
             let want: Vec<_> = want.iter().map(|n| id(*n)).collect();
@@ -1274,7 +1370,7 @@ mod tests {
         }
     }
 
-    /// hgl-ai#5379
+    /// hgl-ai#5379, hgl-ai#5506
     #[tokio::test]
     async fn list_refuses_a_bad_filter_as_usage() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1287,6 +1383,20 @@ mod tests {
             (&["--limit"], "--limit needs a value"),
             (&["--repo", "--status", "fail"], "--repo needs a value"),
             (&["--repo", ""], "--repo needs a value"),
+            (&["--host"], "--host needs a value"),
+            (&["--host", ""], "--host needs a value"),
+            (&["--host", "   "], "--host needs a value"),
+            (&["--host", "--status", "fail"], "--host needs a value"),
+            (&["--host", "a", "--host", "b"], "--host is given twice"),
+            (&["--purpose"], "--purpose needs a value"),
+            (&["--purpose", ""], "--purpose needs a value"),
+            (&["--purpose", "   "], "--purpose needs a value"),
+            (&["--purpose", "--host", "a"], "--purpose needs a value"),
+            (&["--purpose", "bogus"], "--purpose bogus: expected"),
+            (
+                &["--purpose", "gate", "--purpose", "ready"],
+                "--purpose is given twice",
+            ),
             (&["--status", "not_run"], "--status not_run: expected"),
             (&["--platform", "amiga"], "--platform amiga: expected"),
             (&["--repo", "a", "--repo", "a"], "--repo is given twice"),
@@ -1303,65 +1413,244 @@ mod tests {
             (&["--flaky"], "unknown option --flaky"),
             (&["-n", "3"], "unknown option -n"),
         ] {
-            let args: Vec<_> = args.iter().map(|a| a.to_string()).collect();
-            let why = client(&op, "list", &args, None).await.unwrap_err();
+            let owned: Vec<_> = args.iter().map(|a| a.to_string()).collect();
+            let why = client(&op, "list", &owned, None).await.unwrap_err();
+            assert!(why.is::<Usage>(), "{args:?}: {why:#}");
+            assert!(why.to_string().starts_with(want), "{args:?}: {why:#}");
+            let mut full = vec!["list"];
+            full.extend_from_slice(args);
+            let why = command(BTreeMap::new(), &full).await.unwrap_err();
             assert!(why.is::<Usage>(), "{args:?}: {why:#}");
             assert!(why.to_string().starts_with(want), "{args:?}: {why:#}");
         }
     }
 
-    /// hgl-ai#4390: the bridge refuses a turn the builder's control record.
+    /// hgl-ai#5451
     #[tokio::test]
-    async fn a_status_in_a_turn_reads_the_build_alone() {
-        let (hub, _, relay) = turn().await;
-        hub.reads("bridge", &["doc.builder.build.>".to_owned()]);
+    async fn speed_filters_by_repo_unit_platform_and_limit_and_renders_table() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
         let builder = hub.connect("builder");
-        let control = "doc.builder.control.host-a";
-        let drained = json!({"state":"draining"});
-        builder.doc_create(control, drained).await.unwrap();
-        let name = format!("doc.builder.build.{BUILT}");
-        for (status, way) in [("queued", "end"), ("pass", "fresh")] {
-            let row = json!({"id":BUILT,"host":"host-a","status":status});
-            crate::service::replace(&builder, &name, row).await.unwrap();
-            let shown = command(relay.env(), &["status", BUILT]).await.unwrap();
-            assert_eq!(shown.value["status"], status);
-            let want = format!("hgl-ai build override {way} {BUILT} --reason TEXT");
-            assert_eq!(shown.value["way_out"], want);
-        }
-        assert!(hub.refused_reads().is_empty());
-        // The control: the relay's bridge has no right to it.
-        assert!(hub.connect("bridge.host-a").doc_get(control).await.is_err());
-    }
-
-    /// hgl-ai#3674
-    #[tokio::test]
-    async fn an_again_in_a_turn_with_no_answer_names_its_id() {
-        let (hub, clock, relay) = turn().await;
-        let late = async {
-            hub.until(|h| !h.stored().is_empty()).await;
-            clock.advance(chrono::Duration::seconds(61));
+        let op = hub.connect("operator");
+        let id = |n: usize| format!("20261218-16000{n}-7a6b5c");
+        let make = |row: (usize, &str, &str, &str, &str, &str, u64)| {
+            let (n, repo, unit, host, platform, arch, wall_ms) = row;
+            json!({
+                "v": 1, "id": id(n), "repo": repo, "unit": unit, "purpose": "ready",
+                "host": host, "platform": platform, "arch": arch, "executor": "local",
+                "status": "pass", "started_at": "20261218T160000Z", "wall_ms": wall_ms,
+                "log_dir": "", "steps": []
+            })
         };
-        let (done, ()) = tokio::join!(command(relay.env(), &["again", BUILT]), late);
-        let id = hub.stored()[0].decode().unwrap().env.id;
-        let why = done.unwrap_err().to_string();
-        assert_eq!(why, format!("outcome unknown for {id}"));
+        for spec in [
+            (0, "demo", "kit", "host-a", "linux", "x86_64", 1000),
+            (2, "demo", "kit", "host-b", "linux", "x86_64", 3000),
+            (5, "demo", "kit", "host-a", "linux", "x86_64", 10_000),
+            (1, "demo", "app", "host-c", "macos", "aarch64", 5000),
+            (4, "other", "kit", "host-c", "macos", "aarch64", 20_000),
+        ] {
+            let name = format!("doc.builder.build.{}", id(spec.0));
+            builder.doc_create(&name, make(spec)).await.unwrap();
+        }
+        // Excluded builds: failed, reused, replaced, and without.
+        let reused = json!({"from": id(0), "host": "host-a", "how": "pass"});
+        for (n, extra_key, extra_val) in [
+            (6, "status", json!("fail")),
+            (7, "reused", reused),
+            (8, "replaced", json!({"by": id(5)})),
+            (9, "without", json!("lint")),
+        ] {
+            let mut row = make((n, "demo", "kit", "host-a", "linux", "x86_64", 99_000));
+            row[extra_key] = extra_val;
+            let name = format!("doc.builder.build.{}", id(n));
+            builder.doc_create(&name, row).await.unwrap();
+        }
+        let speed = async |line: &str| {
+            let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+            client(&op, "speed", &args, None).await.unwrap()
+        };
+
+        let all = speed("").await;
+        assert_eq!(
+            all.value,
+            json!({
+                "demo/app/macos-aarch64": {
+                    "count": 1, "median_ms": 5000.0, "p90_ms": 5000, "hosts": ["host-c"]
+                },
+                "demo/kit/linux-x86_64": {
+                    "count": 3, "median_ms": 3000.0, "p90_ms": 10_000, "hosts": ["host-a", "host-b"]
+                },
+                "other/kit/macos-aarch64": {
+                    "count": 1, "median_ms": 20_000.0, "p90_ms": 20_000, "hosts": ["host-c"]
+                }
+            })
+        );
+        assert!(all.text.starts_with("GROUP"));
+        assert!(all.text.contains("MAX"));
+        assert!(all.text.contains("demo/kit/linux-x86_64"));
+        assert!(all.text.contains("host-a, host-b"));
+
+        // Backward-compatible positional UNIT, --unit, and --unit=.
+        let positional = speed("kit").await;
+        assert_eq!(positional, speed("--unit kit").await);
+        assert_eq!(positional, speed("--unit=kit").await);
+        assert_eq!(positional.value.as_object().unwrap().len(), 2);
+        assert!(positional.value.get("demo/kit/linux-x86_64").is_some());
+        assert!(positional.value.get("other/kit/macos-aarch64").is_some());
+
+        let by_repo = speed("--repo demo").await;
+        assert_eq!(by_repo.value.as_object().unwrap().len(), 2);
+        assert!(by_repo.value.get("demo/app/macos-aarch64").is_some());
+        assert!(by_repo.value.get("demo/kit/linux-x86_64").is_some());
+
+        let by_os = speed("--platform macos").await;
+        assert_eq!(by_os, speed("--platform macos-arm64").await);
+        assert_eq!(by_os, speed("--platform macos-aarch64").await);
+        assert_eq!(by_os.value.as_object().unwrap().len(), 2);
+
+        let by_arch = speed("--platform linux-x86_64").await;
+        assert_eq!(by_arch.value.as_object().unwrap().len(), 1);
+        assert!(by_arch.value.get("demo/kit/linux-x86_64").is_some());
+
+        // --limit takes the N newest matching passed builds by ID.
+        let limited = speed("--repo demo --unit kit --platform linux --limit 2").await;
+        assert_eq!(
+            limited.value,
+            json!({
+                "demo/kit/linux-x86_64": {
+                    "count": 2, "median_ms": 6500.0, "p90_ms": 10_000, "hosts": ["host-a", "host-b"]
+                }
+            })
+        );
+        assert!(limited.text.contains("6.5s"));
+        assert!(limited.text.contains("10s"));
+
+        let newest = speed("--limit 1").await;
+        assert_eq!(
+            newest.value,
+            json!({
+                "demo/kit/linux-x86_64": {
+                    "count": 1, "median_ms": 10_000.0, "p90_ms": 10_000, "hosts": ["host-a"]
+                }
+            })
+        );
+
+        let empty = speed("--platform windows").await;
+        assert_eq!(empty.value, json!({}));
+        assert_eq!(empty.text, "no matching passed builds\n");
+
+        // Inline `--repo=-demo` is a valid repository name (leading hyphen allowed by schema).
+        let dash = SpeedFilter::parse(&["--repo=-demo".into()]).unwrap();
+        assert_eq!(dash.repo.as_deref(), Some("-demo"));
+        assert_eq!(speed("--repo=-demo").await.value, json!({}));
     }
 
-    /// hgl-ai#3674
+    /// hgl-ai#5451
     #[tokio::test]
-    async fn an_override_in_a_turn_is_not_sent() {
-        let (hub, _, relay) = turn().await;
-        let args = [
-            "override",
-            "tree-remove",
-            "host-b=demo=12",
-            "--reason",
-            "done",
-        ];
-        let why = command(relay.env(), &args).await.unwrap_err().to_string();
-        assert!(why.contains("to the host host-b"), "{why}");
-        assert!(relay.exchanges().is_empty());
-        assert!(hub.stored().is_empty());
+    async fn speed_refuses_a_bad_filter_as_usage() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
+        let op = hub.connect("operator");
+        for (args, want) in [
+            (&["--limit", "0"][..], "--limit 0: expected"),
+            (&["--limit", "-1"], "--limit -1: expected"),
+            (&["--limit", "ten"], "--limit ten: expected"),
+            (&["--limit"], "--limit needs a value"),
+            (&["--repo", "--unit", "kit"], "--repo needs a value"),
+            (&["--repo", ""], "--repo needs a value"),
+            (&["--repo="], "--repo needs a value"),
+            (&["--repo", "-n"], "--repo needs a value"),
+            (&["--repo", "bad/name"], "--repo bad/name: expected"),
+            (&["--repo=bad/name"], "--repo bad/name: expected"),
+            (&["--repo", ".dot"], "--repo .dot: expected"),
+            (&["--repo=.dot"], "--repo .dot: expected"),
+            (&["--unit", ""], "--unit needs a value"),
+            (&["--unit="], "--unit needs a value"),
+            (&["--unit", "-n"], "--unit needs a value"),
+            (&["--unit=-n"], "--unit -n: expected"),
+            (&["--unit=--bogus"], "--unit --bogus: expected"),
+            (&["--unit", "bad/name"], "--unit bad/name: expected"),
+            (&["bad/name"], "UNIT bad/name: expected"),
+            (&[""], "UNIT needs a value"),
+            (&["--platform", "amiga"], "--platform amiga: expected"),
+            (
+                &["--platform", "linux-sparc"],
+                "--platform linux-sparc: expected",
+            ),
+            (&["--platform"], "--platform needs a value"),
+            (&["--repo", "a", "--repo", "a"], "--repo is given twice"),
+            (&["--unit", "a", "--unit", "b"], "--unit is given twice"),
+            (&["kit", "app"], "UNIT is given twice"),
+            (&["kit", "--unit", "kit"], "--unit is given twice"),
+            (&["--unit", "kit", "app"], "UNIT is given twice"),
+            (
+                &["--platform", "linux", "--platform", "macos"],
+                "--platform is given twice",
+            ),
+            (&["--limit", "1", "--limit", "2"], "--limit is given twice"),
+            (&["--flaky"], "unknown option --flaky"),
+            (&["-n", "3"], "unknown option -n"),
+            (&["-"], "unknown option -"),
+        ] {
+            let args: Vec<_> = args.iter().map(|a| a.to_string()).collect();
+            let why = client(&op, "speed", &args, None).await.unwrap_err();
+            assert!(why.is::<Usage>(), "{args:?}: {why:#}");
+            assert!(why.to_string().starts_with(want), "{args:?}: {why:#}");
+        }
+    }
+
+    /// hgl-ai#5451
+    #[tokio::test]
+    async fn resources_renders_table_handles_empty_and_refuses_bad_args() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
+        let builder = hub.connect("builder");
+        let op = hub.connect("operator");
+
+        let empty = client(&op, "resources", &[], None).await.unwrap();
+        assert_eq!(empty.value, json!([]));
+        assert_eq!(empty.text, "no builder resources\n");
+        assert!(
+            client(&op, "resources", &["build-1".into()], None)
+                .await
+                .is_err()
+        );
+
+        let parse = |raw: &str| serde_json::from_str::<Value>(raw).unwrap();
+        let build_2 = parse(include_str!(
+            "../../../contracts/builder/doc.builder.resources.v1.examples/ok/in-force.json"
+        ));
+        let build_3 = parse(include_str!(
+            "../../../contracts/builder/doc.builder.resources.v1.examples/ok/no-pool.json"
+        ));
+        builder
+            .doc_create(&format!("{IN_FORCE}build-3"), build_3.clone())
+            .await
+            .unwrap();
+        builder
+            .doc_create(&format!("{IN_FORCE}build-2"), build_2.clone())
+            .await
+            .unwrap();
+
+        let all = client(&op, "resources", &[], None).await.unwrap();
+        assert_eq!(all.value, json!([build_2, build_3]));
+        assert!(all.text.starts_with("HOST"));
+        assert!(all.text.contains("build-2"));
+        assert!(all.text.contains("116G"));
+        assert!(all.text.contains("build-3"));
+
+        let one = client(&op, "resources", &["build-2".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(one.value, json!([build_2]));
+        assert!(one.text.contains("build-2"));
+        assert!(!one.text.contains("build-3"));
+
+        for args in [&["--bad"][..], &["build-2", "build-3"], &["BAD_HOST"]] {
+            let args: Vec<_> = args.iter().map(|a| a.to_string()).collect();
+            let why = client(&op, "resources", &args, None).await.unwrap_err();
+            assert!(why.is::<Usage>(), "{args:?}: {why:#}");
+        }
     }
 
     /// hgl-ai#4334
@@ -1379,7 +1668,6 @@ mod tests {
         assert!(why.to_string().contains("HGL_AI_RELAY"), "{why}");
         assert!(command(BTreeMap::new(), &["status", BUILT]).await.is_err());
     }
-    #[cfg(feature = "integration")]
     fn hub() -> (
         hgl_ai_kit::hub::memory::MemoryHub,
         hgl_ai_kit::clock::ScriptedClock,
@@ -1388,47 +1676,16 @@ mod tests {
         hub.rights(&crate::rights(true));
         (hub, clock)
     }
-    #[cfg(feature = "integration")]
     fn host_a(root: &std::path::Path) -> Settings {
-        serde_json::from_value(json!({"host":"host-a","root":root,
+        let mut cfg: Settings = serde_json::from_value(json!({"host":"host-a","root":root,
 "tree":"unused","checks":"unused",
             "toolchain":"example"}))
-        .unwrap()
+        .unwrap();
+        cfg.script = Some(Default::default());
+        cfg
     }
-    /// hgl-ai#3132
-    #[cfg(feature = "integration")]
-    #[tokio::test(start_paused = true)]
-    async fn each_start_gives_the_boot_of_the_host() {
-        let (hub, clock) = hub();
-        let root = tempfile::tempdir().unwrap();
-        let builder = Arc::new(hub.connect("builder.host-a"));
-        let ups = |hub: &hgl_ai_kit::hub::memory::MemoryHub| {
-            let mut stored = hub.stored();
-            stored.retain(|s| s.subject == "evt.builder.up");
-            stored
-        };
-        // The system can correct the time of its boot between two reads.
-        let mut boots = vec![way::boot().unwrap()];
-        for start in 1..=2 {
-            let service = serve(builder.clone(), host_a(root.path()), stream::pending());
-            let stop = async {
-                hub.until(|h| ups(h).len() == start).await;
-                control(builder.as_ref(), "host-a", "handover")
-                    .await
-                    .unwrap();
-            };
-            tokio::join!(service, stop).0.unwrap();
-            boots.push(way::boot().unwrap());
-            clock.advance(chrono::Duration::hours(1));
-        }
-        for up in ups(&hub) {
-            let body = up.decode().unwrap().body;
-            let boot = hgl_ai_kit::clock::parse_stamp(body["boot"].as_str().unwrap()).unwrap();
-            assert!(boots.contains(&boot), "{boot} is not of {boots:?}");
-        }
-    }
+
     /// hgl-ai#4090: the host file has a bad table, and a request waits already.
-    #[cfg(feature = "integration")]
     #[tokio::test(start_paused = true)]
     async fn a_standby_returns_its_first_request_after_the_last_good_wait() {
         use hgl_ai_kit::hub::memory::Ev;
@@ -1476,7 +1733,6 @@ mod tests {
         asked.abort();
     }
     /// hgl-ai#3027, hgl-ai#3940
-    #[cfg(feature = "integration")]
     #[tokio::test(start_paused = true)]
     async fn serve_goes_on_after_a_hub_error_that_ended_its_requests() {
         for control_state in ["handover", "retired"] {
@@ -1501,7 +1757,10 @@ mod tests {
                 stored.filter(|s| s.subject == "evt.builder.up").count()
             };
             let used = async {
-                hub.until(|h| ups(h) == 1).await;
+                let sign = "doc.builder.sign.host-a";
+                let mut signs = builder.doc_watch(sign).await.unwrap();
+                signs.next().await.unwrap().unwrap();
+                assert_eq!(ups(&hub), 1);
                 hub.cut("ack:REQ/1", 0);
                 ask().await;
                 let time = async {
@@ -1523,6 +1782,7 @@ mod tests {
             tokio::join!(service, used).0.unwrap();
         }
     }
+
     #[tokio::test(start_paused = true)]
     async fn only_the_service_user_can_write_local_controls() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
@@ -1931,6 +2191,102 @@ mod tests {
         let resume = "hgl-ai build override resume host-a --reason TEXT";
         assert_eq!(shown.value["way_out"], resume);
         assert_eq!(shown.value["way_out_if_builder_gone"], on.as_str());
+    }
+
+    /// hgl-ai#5611: `build waits` renders a human-readable summary without `--json` and
+    /// preserves the hub's JSON document byte-for-byte under `--json`.
+    #[tokio::test]
+    async fn waits_renders_human_summary_without_json_and_preserves_json_output() {
+        use hgl_ai_kit::command;
+
+        struct Fixed(Done);
+        impl Command for Fixed {
+            fn unit(&self) -> &str {
+                "builder"
+            }
+            fn version(&self) -> &str {
+                "0.0.0"
+            }
+            fn run(&self, _ctx: &Ctx) -> Result<Done> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let run = |done: &Done, args: &[&str]| {
+            let raw: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let ctx = command::parse(&raw, &mut std::io::empty()).unwrap();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = command::run_parsed(
+                &Fixed(done.clone()),
+                &raw,
+                Ok(ctx),
+                &mut std::io::empty(),
+                &mut out,
+                &mut err,
+            );
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
+        let builder = hub.connect("builder");
+
+        let missing = waits(&builder, "host-a", &[]).await.unwrap_err();
+        assert!(missing.to_string().contains("host-a has shown no waits"));
+        let bogus = ["--bogus".into()];
+        assert!(waits(&builder, "host-a", &bogus).await.is_err());
+        let bad_host = ["--host".into(), "BAD_HOST".into()];
+        assert!(waits(&builder, "host-a", &bad_host).await.is_err());
+
+        let empty_doc = json!({
+            "owner": 1,
+            "in_force": {},
+            "refused": "bad\x1b[31m\nconfig"
+        });
+        builder
+            .doc_create(&waits_doc("host-a"), empty_doc.clone())
+            .await
+            .unwrap();
+        let done = waits(&builder, "host-a", &[]).await.unwrap();
+        let (code, text, err) = run(&done, &["build", "waits"]);
+        assert_eq!(code, command::EXIT_OK, "{err}");
+        assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
+        assert!(text.starts_with("waits on host-a (owner 1)\n"), "{text}");
+        assert!(text.contains(r"refused: bad\u{1b}[31m\nconfig"), "{text}");
+        assert!(text.contains("no waits in force\n"), "{text}");
+        let no_ctrl = text.chars().all(|c| c == '\n' || !c.is_control());
+        assert!(no_ctrl, "{text:?}");
+        let (code, raw, err) = run(&done, &["build", "waits", "--json"]);
+        assert_eq!(code, command::EXIT_OK, "{err}");
+        assert_eq!(raw, format!("{empty_doc}\n"));
+
+        let mut populated = serde_json::to_value(crate::waits::Shown::default()).unwrap();
+        populated["owner"] = json!(42);
+        builder
+            .doc_create(&waits_doc("host-b"), populated.clone())
+            .await
+            .unwrap();
+        let args = ["--host".into(), "host-b".into()];
+        let done = waits(&builder, "host-a", &args).await.unwrap();
+        let (code, text, err) = run(&done, &["build", "waits", "--host", "host-b"]);
+        assert_eq!(code, command::EXIT_OK, "{err}");
+        assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
+        assert!(text.starts_with("waits on host-b (owner 42)\n"), "{text}");
+        assert!(text.contains("WAIT"), "{text}");
+        assert!(text.contains("DURATION"), "{text}");
+        assert!(text.contains("fetch_main"), "{text}");
+        assert!(text.contains("10m"), "{text}");
+        assert!(text.contains("fault_known"), "{text}");
+        assert!(text.contains("7d"), "{text}");
+        assert!(!text.contains("refused:"), "{text}");
+        let (code, raw, err) = run(&done, &["build", "waits", "--host", "host-b", "--json"]);
+        assert_eq!(code, command::EXIT_OK, "{err}");
+        assert_eq!(raw, format!("{populated}\n"));
     }
 
     /// hgl-ai#4518: no builder takes the first request, so the kit has no claim of it.

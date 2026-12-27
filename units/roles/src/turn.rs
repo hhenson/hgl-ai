@@ -24,6 +24,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
+pub(crate) mod probe;
 mod test_writer;
 
 // Tree admits the same user again for crash recovery. Fence concurrent
@@ -216,10 +217,12 @@ impl Checkout {
     }
 
     /// Merge the main of a conflict sent back, or bring the branch up to date where the
-    /// turn begins or repairs the work. From here a run can have seen the merge.
+    /// turn begins or repairs the work.
     async fn merge(&self, env: &Env, j: &Job) -> Result<Option<prompt::Merge>> {
         let not = if let Some(base) = j.conflict() {
-            match self.trees.merge_main(&self.dir, base, MergeFor::SentBack)? {
+            let stale = |head: &str| j.stale_conflict(head);
+            match self.trees.merge_conflict(&self.dir, base, &stale)? {
+                Merged::Stale(why) => Some(prompt::Merge::Without(why)),
                 Merged::No(why) => Some(prompt::Merge::Failed(base.to_owned(), why)),
                 _ => None,
             }
@@ -236,12 +239,17 @@ impl Checkout {
             }
             None => not,
         };
+        Ok(merge)
+    }
+
+    /// The run that was shown the merge ended well: what it left is its resolution, also
+    /// where it changed nothing.
+    fn accept_merge(&self) -> Result<()> {
         self.journal(|rec| {
             if let Some(merging) = &mut rec.merging {
-                merging.shown = true;
+                merging.accepted = merging.shown;
             }
-        })?;
-        Ok(merge)
+        })
     }
 
     /// Merge the tip of origin's main (hgl-ai#3793), else say why the branch goes on
@@ -259,7 +267,9 @@ impl Checkout {
         };
         Ok(match self.trees.merge_main(&self.dir, &tip, purpose)? {
             Merged::Yes => None,
-            Merged::No(why) => Some(format!("{tip} was not merged, because {why}")),
+            Merged::No(why) | Merged::Stale(why) => {
+                Some(format!("{tip} was not merged, because {why}"))
+            }
         })
     }
 
@@ -285,7 +295,7 @@ impl Checkout {
         tracing::warn!("the Ready build goes on without the newest main: {why}");
         // A merge without its commit is nobody's work. One with it in the journal stays, and
         // the step below finishes it.
-        if let Err(e) = self.trees.drop_merge(&self.dir, false) {
+        if let Err(e) = self.trees.drop_merge(&self.dir) {
             let why = format!("the merge of main could not be undone: {e}");
             let end = self.ended(start, end["head"].as_str(), Some(why), true);
             return (end, committed);
@@ -591,8 +601,11 @@ pub async fn turn(
     control.stop = crate::child::Stop::new(env);
     match execute(env, j, out, &mut control).await {
         Ok(v) => v,
+        Err(e) if e.to_string() == "in-use" => {
+            json!({"messages":[],"outcome":"busy","why":single_line(&format!("{e:#}"),512)})
+        }
         Err(e) => {
-            json!({"messages":[],"outcome":if e.to_string()=="in-use"{"busy"}else{"prep-failed"},"why":single_line(&e.to_string(),512)})
+            json!({"messages":[],"outcome":"prep-failed","why":single_line(&e.to_string(),512)})
         }
     }
 }
@@ -745,9 +758,13 @@ async fn run_held(
             &way::renew(&j.key())
         )
     );
-    // Nobody has seen a merge that a dead role left before its launch. One that it was
-    // committing is its round end's.
-    ck.trees.drop_merge(&ck.dir, false)?;
+    // Nobody has settled a merge that a dead role left as Git made it, unless its run ended
+    // well. One that it was committing is its round end's.
+    ck.trees.drop_merge(&ck.dir).map_err(|e| match e {
+        // The branch moved in that merge, and the files can be somebody's.
+        TreeError::Invalid(why) => anyhow::anyhow!(way::with(&why, &way::renew(&j.key()))),
+        e => e.into(),
+    })?;
     // Refuse a wrong base before anything is committed or merged.
     if let Some(base) = j.conflict() {
         control.step(ck.trees.on_main(base)).await?;
@@ -1029,6 +1046,7 @@ async fn run_held(
         scope: None,
         kept: &kept,
         tests: None,
+        debug: None,
         out: Default::default(),
     };
     let mut run = Run::default();
@@ -1067,26 +1085,25 @@ async fn run_held(
     let (end, committed) = match runs.settle().await {
         Ok(_idle) => {
             // Without a model that looked at it, a conflict without markers is not settled.
-            let undone = if run.error.is_some() || run.quota {
-                ck.trees.drop_merge(&ck.dir, true)
+            let well = run.error.is_none() && !run.quota && control.ended().is_none();
+            let settled = if well {
+                ck.accept_merge()
             } else {
-                Ok(())
+                ck.trees.drop_merge(&ck.dir).map_err(Into::into)
             };
-            match undone {
+            match settled {
                 // Without a build to come, a head that moved again serves nobody.
-                Ok(())
-                    if handler.out.borrow().ready.is_some()
-                        && run.error.is_none()
-                        && !run.quota
-                        && control.ended().is_none() =>
-                {
+                Ok(()) if handler.out.borrow().ready.is_some() && well => {
                     control.step(ck.ready_end(env, &start)).await
                 }
                 Ok(()) => control.step(ck.round_end(&start, Until::Push)).await,
                 Err(e) => unpaid(&start, &format!("no commit: {e}")),
             }
         }
-        Err(_) => unpaid(&start, "no commit: a process of this turn is still running"),
+        Err(e) => unpaid(
+            &start,
+            &format!("no commit: this turn's run may go on: {e:#}"),
+        ),
     };
     draft.round_end(&end, committed);
     let unmade = ck.unmade.take();
@@ -1346,6 +1363,7 @@ async fn review_turn(
         scope: Some(&scope),
         kept: &prior,
         tests: None,
+        debug: None,
         out: Default::default(),
     };
     let limits = Limits::read(env);
@@ -1353,7 +1371,7 @@ async fn review_turn(
     let task = match review.kind {
         Kind::Review => {
             let given = prior.given.get(&j.session_name());
-            prompt::review(j, review, &scope, given, &limits)
+            prompt::review(j, review, &scope, given, &limits, relay)
         }
         Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
         Kind::Read => prompt::read(j, review, &scope, &limits, relay),

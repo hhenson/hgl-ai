@@ -1150,8 +1150,11 @@ async fn recorded(
                     let good = m.env.sender == "lander"
                         && m.env.v == 1
                         && reader::accepts("evt.lander.landed.v1", &m.body);
+                    // Each landing of a train names the train's `main`. Until its last one
+                    // is there, some of them are not stated.
+                    let whole = m.body.get("train_remaining").is_none();
                     let is = m.body["merge"]["resulting_main"].as_str();
-                    read.stated = is.filter(|_| good).map(str::to_owned);
+                    read.stated = is.filter(|_| good && whole).map(str::to_owned);
                 }
             }
             EventStep::Unread(_) | EventStep::Gap { .. } => read.stated = None,

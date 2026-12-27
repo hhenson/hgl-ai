@@ -115,6 +115,8 @@ struct Forge {
     fail_after_post: bool,
     oversize: bool,
     criss_cross: bool,
+    /// Additional older `main` boundary commits on the head merge, dominated by `BASE`.
+    merges: usize,
     /// Comparison reads get a proxy's page or lose their count, with HTTP 200.
     corrupt: bool,
     capped: bool,
@@ -182,6 +184,7 @@ impl Default for Forge {
             fail_after_post: false,
             oversize: false,
             criss_cross: false,
+            merges: 0,
             corrupt: false,
             capped: false,
             unavailable: false,
@@ -445,6 +448,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
+            "issues/40" if !f.pulls.iter().any(|p| p["number"] == task.pr) => {
+                return Ok(Reply::new(404, ""));
+            }
             "issues/40" => json!({"number":task.pr,"pull_request":{}}),
             _ if path.starts_with("activities/feeds?page=") => {
                 let page = path["activities/feeds?page=".len()..]
@@ -464,7 +470,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             }
             "pulls/40/reviews?page=0" => json!([]),
             // As Forgejo: of any state, and one of several.
-            _ if path == format!("pulls/main/{}", task.branch) => {
+            _ if path.starts_with("pulls/main/") => {
+                let branch = &path["pulls/main/".len()..];
                 if f.fail_after_post && f.posts > 0 {
                     return Ok(Reply::new(503, ""));
                 }
@@ -472,7 +479,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 let found = f.pulls.iter().find(|p| {
                     p["base"]["ref"] == "main"
                         && p["base"]["repo"]["full_name"] == full
-                        && p["head"]["ref"] == task.branch
+                        && p["head"]["ref"] == branch
                         && p["head"]["repo"]["full_name"] == full
                 });
                 match found {
@@ -498,7 +505,10 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
             "pulls/40" => {
                 let mut pulls = f.pulls.iter();
-                pulls.find(|p| p["number"] == task.pr).unwrap().clone()
+                let Some(pull) = pulls.find(|p| p["number"] == task.pr) else {
+                    return Ok(Reply::new(404, ""));
+                };
+                pull.clone()
             }
             "git/refs/pull/40/head" => {
                 json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":head}}])
@@ -543,6 +553,21 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     json!([{"sha":BASE}])
                 } else {
                     json!([{"sha":head,"parents":[{"sha":BASE},{"sha":NEXT}]}])
+                }
+            }
+            _ if path.starts_with("commits?") && f.merges > 0 => {
+                if path.contains("&limit=1&") {
+                    if path.contains(&format!("&not={BASE}&")) {
+                        json!([])
+                    } else {
+                        json!([{"sha":BASE}])
+                    }
+                } else {
+                    let mut parents: Vec<Value> = (1..=f.merges)
+                        .map(|i| json!({"sha":format!("{i:040x}")}))
+                        .collect();
+                    parents.push(json!({"sha":BASE}));
+                    json!([{"sha":head,"parents":parents}])
                 }
             }
             _ if path.starts_with("commits?") => {
@@ -597,7 +622,7 @@ pub(super) fn following(repos: &[&str]) -> ready::Rows {
     rows(repos).following(followed::Followed::of(repos))
 }
 
-fn table(rows: Vec<Value>) -> ready::Rows {
+pub(super) fn table(rows: Vec<Value>) -> ready::Rows {
     let rows = rows.into_iter().map(serde_json::from_value);
     let rows = rows.collect::<std::result::Result<Vec<_>, _>>();
     // The landing settings are named, as an installed adaptor has them.
@@ -985,6 +1010,27 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
         assert!(bus.stored().is_empty());
         assert_eq!(state.lock().unwrap().posts, 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ours_requires_a_served_row_and_configured_repository() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let mut ingress = start(&bus, &state);
+    Arc::get_mut(&mut ingress).unwrap().rows = table(vec![
+        json!({"repo":"demo","writer_id":9}),
+        json!({"repo":"missing","writer_id":11}),
+    ]);
+    let (repo, writer) = ready::ours(&ingress, "demo").unwrap();
+    assert_eq!(repo.repo, "demo");
+    assert_eq!(writer, 9);
+    // A configured row without a matching repository is not ours.
+    assert!(ready::ours(&ingress, "missing").is_none());
+    // A configured repository without a row is not ours.
+    assert!(ready::ours(&unlisted(&bus, &state), "demo").is_none());
+    // A followed-only repository is not ours, even with a row and a repository.
+    Arc::get_mut(&mut ingress).unwrap().rows = following(&["demo"]);
+    assert!(ready::ours(&ingress, "demo").is_none());
 }
 
 mod claim;

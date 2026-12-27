@@ -26,6 +26,9 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "landing-attempt.v1" => {
             include_str!("../../../contracts/lander/landing-attempt.v1.schema.json")
         }
+        "landing-attempt.v2" => {
+            include_str!("../../../contracts/lander/landing-attempt.v2.schema.json")
+        }
         "health.v1" => include_str!("../../../contracts/common/health.v1.schema.json"),
         "cmd.seat.describe.v1" => {
             include_str!("../../../contracts/seat/cmd.seat.describe.v1.schema.json")

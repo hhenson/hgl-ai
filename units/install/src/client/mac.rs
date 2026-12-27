@@ -17,6 +17,8 @@ pub enum Role {
     Hub,
     Seat,
     Build,
+    /// The one stack of a person's own Mac (`single_user`).
+    Single,
 }
 
 const SEAT: [&str; 3] = ["logins", "queue-bridge", "queue-deploy"];
@@ -42,6 +44,12 @@ pub(super) fn adopt(root: &File) -> Result<Role> {
         }
         Ok(false)
     };
+    if any(&[single_user::MARK])? {
+        for name in single_user::DIRS {
+            private(root, name)?;
+        }
+        return Ok(Role::Single);
+    }
     match (any(&SEAT)?, any(&BUILD)?) {
         (true, true) => anyhow::bail!("this home has directories of both the seat and build roles"),
         (false, true) => {
@@ -90,6 +98,11 @@ fn requested(root: &File, job: &str) -> Result<bool> {
 }
 
 impl Role {
+    /// Whether a home of this role can have the builder and the tester of a Mac.
+    pub(crate) fn builds(self) -> bool {
+        matches!(self, Role::Build | Role::Single)
+    }
+
     /// Whether this home takes the program of `unit`.
     pub(super) fn takes(self, unit: &str, service: bool, per_host: bool) -> Result<()> {
         let worker = WORKERS.contains(&unit);
@@ -112,6 +125,10 @@ impl Role {
                     "{unit} has one identity for the whole fleet, and it runs on Linux. A second one needs a host identity (hgl-ai#2680)"
                 );
             }
+            Role::Single => ensure!(
+                !service || single_user::SERVICES.contains(&unit) && per_host,
+                "{unit} does not run on a single-user Mac, which has the bridge, the builder and the tester of its own host"
+            ),
         }
         Ok(())
     }
@@ -128,6 +145,11 @@ impl Role {
                     || s.landing.is_some()
                     || !s.program.keys().all(|name| worker(name) || tool(name))
             }
+            Role::Single => {
+                let service = |name: &String| crate::hub::APPLICATIONS.contains(&name.as_str());
+                let own = |name: &String| single_user::SERVICES.contains(&name.as_str());
+                s.landing.is_some() || s.program.keys().any(|name| service(name) && !own(name))
+            }
         };
         ensure!(!foreign, "the host file is of another role's home");
         Ok(())
@@ -135,21 +157,28 @@ impl Role {
 
     /// Refuse the inputs of the other role, before anything is read or made.
     pub(super) fn inputs(self, s: &Stage) -> Result<()> {
-        if self != Role::Build {
+        if !self.builds() {
             ensure!(
                 s.contracts.is_none() && s.build_home.is_none(),
                 "[contracts] and [build_home] are for the home of the build role"
             );
             return Ok(());
         }
+        let shared = s.tree.as_ref().is_some_and(|t| t.shared_places);
         ensure!(
-            s.landing.is_none()
-                && s.skills.is_empty()
-                && s.manifests.is_empty()
-                && s.limits.is_none()
-                && s.load.is_none()
-                && s.worker.is_none()
-                && s.tree.as_ref().is_none_or(|t| !t.shared_places),
+            self != Role::Single
+                || (s.landing.is_none() && s.manifests.is_empty() && s.worker.is_none() && !shared),
+            "landing, manifests, the workers' login and shared places do not belong on a single-user Mac"
+        );
+        ensure!(
+            self != Role::Build
+                || s.landing.is_none()
+                    && s.skills.is_empty()
+                    && s.manifests.is_empty()
+                    && s.limits.is_none()
+                    && s.load.is_none()
+                    && s.worker.is_none()
+                    && !shared,
             "landing, the workers' login, skills, manifests, limits, load and shared places do not belong in the home of the build role"
         );
         let mut units = s.program.keys().filter_map(|role| role.split('.').next());
@@ -220,6 +249,354 @@ export PATH="$bin:$toolchain:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{tools}
 pub(super) fn service_path(home: &Path) -> String {
     let h = home.display();
     format!("{h}/.local/bin/v3/bin:{h}/toolchain/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/cargo/bin")
+}
+
+/// The path of the bridge and its roles on a person's own Mac, which `Bundle::role` writes
+/// too. cap grants a seat the toolchain and `.cargo/bin`, and not the workers' `cargo/bin`.
+pub(super) fn single_path(home: &Path) -> String {
+    let h = home.display();
+    format!("{h}/.local/bin/v3/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/toolchain/bin:{h}/.cargo/bin")
+}
+
+/// 512-byte sectors per GiB, as `hdiutil attach -nomount ram://<sectors>` expects.
+const SECTORS_PER_GIB: u64 = 1 << 21;
+
+/// What a Mac tester launcher should do for `[tester] scratch` before `exec`.
+enum ScratchPlan<'a> {
+    None,
+    Volume {
+        path: &'a str,
+        name: &'a str,
+        sectors: u64,
+        bytes: u64,
+    },
+    Unsupported {
+        path: &'a str,
+    },
+}
+
+/// Inspect `[tester]` settings to decide whether a Mac launcher should make an APFS
+/// disk in memory (`scratch` set and `scratch_memory_gib > 0`). Any absolute path the
+/// tester accepts is accepted here too; unsupported layouts warn at launch rather than
+/// failing staging or stopping the tester (hgl-ai#5563).
+fn scratch_plan(settings: &toml::Table) -> Result<ScratchPlan<'_>> {
+    let scratch = match settings.get("scratch") {
+        None => None,
+        Some(value) => {
+            let path = value
+                .as_str()
+                .context("tester.scratch must be an absolute path")?;
+            ensure!(
+                Path::new(path).is_absolute(),
+                "tester.scratch must be an absolute path"
+            );
+            Some(path)
+        }
+    };
+    let gib = match settings.get("scratch_memory_gib") {
+        None => 0u32,
+        Some(value) => value
+            .as_integer()
+            .and_then(|n| u32::try_from(n).ok())
+            .context("tester.scratch_memory_gib must be a non-negative integer")?,
+    };
+    let Some(path) = scratch else {
+        return Ok(ScratchPlan::None);
+    };
+    if gib == 0 {
+        return Ok(ScratchPlan::None);
+    }
+    let valid_name = |name: &&str| {
+        let ok = |b: u8| b.is_ascii_alphanumeric() || b"._- ".contains(&b);
+        let len = (1..=255).contains(&name.len());
+        len && !name.starts_with(['.', '-', ' ']) && !name.ends_with(' ') && name.bytes().all(ok)
+    };
+    Ok(match path.strip_prefix("/Volumes/").filter(valid_name) {
+        Some(name) => ScratchPlan::Volume {
+            path,
+            name,
+            sectors: u64::from(gib) * SECTORS_PER_GIB,
+            bytes: u64::from(gib) << 30,
+        },
+        None => ScratchPlan::Unsupported { path },
+    })
+}
+
+/// Shell step for a Mac tester launcher: make an APFS disk in memory at `path` when
+/// nothing is mounted there, mode 0700. A failure warns on stderr, cleans up any newly
+/// attached disk, and never stops the tester from starting (hgl-ai#5563).
+fn render_scratch_disk(path: &str, name: &str, sectors: u64, bytes: u64) -> String {
+    let path = shell_quote(path);
+    let name = shell_quote(name);
+    format!(
+        r#"(
+    scratch={path}
+    mounted_dev() {{
+        [ -d "$1" ] && [ ! -L "$1" ] || return 1
+        line=$(df -P "$1" 2>/dev/null | awk 'NR == 2 {{ print }}') || return 1
+        [ -n "$line" ] || return 1
+        mp=$(printf '%s\n' "$line" | awk '{{ sub(/^.*[[:space:]][0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+([0-9]+%|-)[[:space:]]+/, ""); print }}')
+        [ "$mp" = "$1" ] || return 1
+        printf '%s\n' "$line" | awk '{{ print $1 }}'
+    }}
+    warn() {{
+        printf 'warning: tester scratch %s: %s\n' "$scratch" "$1" >&2
+    }}
+    detach() {{
+        hdiutil detach "$1" >/dev/null 2>&1 || hdiutil detach -force "$1" >/dev/null 2>&1 || :
+    }}
+    is_store_of() {{
+        base=$1
+        cand=$2
+        case "$cand" in
+            "$base") return 0 ;;
+            "${{base}}s"[0-9]*)
+                case "${{cand#"${{base}}s"}}" in
+                    *[!0-9]*) return 1 ;;
+                    *) return 0 ;;
+                esac ;;
+            *) return 1 ;;
+        esac
+    }}
+    owns_volume() {{
+        base=${{1#/dev/}}
+        vol=$2
+        case "$vol" in
+            /dev/*)
+                if is_store_of "$base" "${{vol#/dev/}}"; then
+                    return 0
+                fi ;;
+            *) return 1 ;;
+        esac
+        info=$(diskutil info "$vol" 2>/dev/null) || return 1
+        store=$(printf '%s\n' "$info" | awk -F: '
+            /^[[:space:]]*APFS Physical Store:/ {{
+                v = $2
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                print v
+                exit
+            }}
+        ')
+        if [ -z "$store" ]; then
+            container=$(printf '%s\n' "$info" | awk -F: '
+                /^[[:space:]]*(APFS Container|Part of Whole):/ {{
+                    v = $2
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                    print v
+                    exit
+                }}
+            ')
+            case "$container" in
+                disk[0-9]*)
+                    case "${{container#disk}}" in
+                        *[!0-9]*) container= ;;
+                    esac ;;
+                *) container= ;;
+            esac
+            if [ -n "$container" ]; then
+                cinfo=$(diskutil info "/dev/$container" 2>/dev/null) || return 1
+                store=$(printf '%s\n' "$cinfo" | awk -F: '
+                    /^[[:space:]]*APFS Physical Store:/ {{
+                        v = $2
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                        print v
+                        exit
+                    }}
+                ')
+            fi
+        fi
+        [ -n "$store" ] && is_store_of "$base" "$store"
+    }}
+    find_volume() {{
+        base=${{1#/dev/}}
+        out=$2
+        vol=$(diskutil apfs list 2>/dev/null | awk -v base="$base" '
+            /Container disk[0-9]+|APFS Container Reference:/ {{ in_ours = 0 }}
+            /APFS Physical Store Disk:/ {{
+                s = $NF
+                in_ours = (s == base || (index(s, base "s") == 1 && substr(s, length(base) + 2) ~ /^[0-9]+$/))
+            }}
+            in_ours && /APFS Volume Disk/ {{
+                for (i = 1; i <= NF; i++) {{
+                    if ($i ~ /^disk[0-9]+s[0-9]+$/) {{
+                        print "/dev/" $i
+                        exit
+                    }}
+                }}
+            }}
+        ')
+        if [ -z "$vol" ]; then
+            vol=$(printf '%s\n' "$out" | awk '
+                /Formatting disk[0-9]+s[0-9]+ / {{
+                    for (i = 1; i <= NF; i++) {{
+                        if ($i ~ /^disk[0-9]+s[0-9]+$/) {{
+                            print "/dev/" $i
+                            exit
+                        }}
+                    }}
+                }}
+            ')
+        fi
+        [ -n "$vol" ] && owns_volume "$1" "$vol" && printf '%s\n' "$vol"
+    }}
+    if mounted_dev "$scratch" >/dev/null; then
+        exit 0
+    fi
+    existing_empty=0
+    if [ -d "$scratch" ] && [ ! -L "$scratch" ]; then
+        rmdir "$scratch" 2>/dev/null || :
+    fi
+    if [ -e "$scratch" ] || [ -L "$scratch" ]; then
+        if [ -d "$scratch" ] && [ ! -L "$scratch" ]; then
+            if ! entries=$(ls -A "$scratch" 2>/dev/null); then
+                warn 'exists and cannot be read'
+                exit 0
+            fi
+            if [ -n "$entries" ]; then
+                warn 'exists, is not empty, and nothing is mounted there'
+                exit 0
+            fi
+            existing_empty=1
+        else
+            warn 'exists and nothing is mounted there'
+            exit 0
+        fi
+    fi
+    before_ok=0
+    before_disks=
+    if before_raw=$(diskutil list 2>/dev/null); then
+        before_disks=$(printf '%s\n' "$before_raw" | awk '/^\/dev\/disk[0-9]+[[:space:]]/ {{ printf " %s", $1 }}')
+        if [ -n "$before_disks" ]; then
+            before_ok=1
+        fi
+    fi
+    if ! raw=$(hdiutil attach -nomount ram://{sectors}); then
+        warn 'hdiutil attach failed'
+        exit 0
+    fi
+    dev=$(printf '%s\n' "$raw" | awk '
+        NF == 0 {{ next }}
+        {{
+            lines++
+            if (lines == 1 && NF == 1 && $1 ~ /^\/dev\/disk[0-9]+$/) {{
+                ok = $1
+            }} else {{
+                bad = 1
+            }}
+        }}
+        END {{ if (lines == 1 && !bad) print ok }}
+    ')
+    if [ -z "$dev" ]; then
+        cand=$(printf '%s\n' "$raw" | awk '
+            {{
+                for (i = 1; i <= NF; i++) {{
+                    if ($i ~ /^\/dev\/r?disk[0-9]+(s[0-9]+)?$/) {{
+                        d = $i
+                        sub(/^\/dev\/r?disk/, "/dev/disk", d)
+                        sub(/s[0-9]+$/, "", d)
+                        if (!seen[d]++) {{
+                            count++
+                            only = d
+                        }}
+                    }}
+                }}
+            }}
+            END {{ if (count == 1) print only }}
+        ')
+        identified=0
+        if [ -n "$cand" ] && [ "$before_ok" = 1 ]; then
+            case "$before_disks " in
+                *" $cand "*) ;;
+                *)
+                    if cinfo=$(diskutil info "$cand" 2>/dev/null) && printf '%s\n' "$cinfo" | awk -v bytes={bytes} '
+                        /^[[:space:]]*Whole:[[:space:]]*Yes[[:space:]]*$/ {{ whole = 1 }}
+                        /^[[:space:]]*Protocol:[[:space:]]*Disk Image[[:space:]]*$/ {{ proto = 1 }}
+                        /^[[:space:]]*Disk Size:/ && index($0, "(" bytes " Bytes)") > 0 {{ size = 1 }}
+                        /^[[:space:]]*Mounted:[[:space:]]*(No|Not applicable( \([^)]*\))?)[[:space:]]*$/ {{ unmounted = 1 }}
+                        END {{ exit !(whole && proto && size && unmounted) }}
+                    '; then
+                        identified=1
+                    fi ;;
+            esac
+        fi
+        if [ "$identified" = 1 ]; then
+            if hdiutil detach "$cand" >/dev/null 2>&1; then
+                warn "unexpected hdiutil output (detached $cand)"
+            else
+                warn "unexpected hdiutil output; failed to detach $cand (memory disk may remain attached)"
+            fi
+        else
+            warn 'unexpected hdiutil output; memory disk may remain attached'
+        fi
+        exit 0
+    fi
+    if ! erase_out=$(diskutil erasevolume APFS {name} "$dev"); then
+        detach "$dev"
+        warn 'diskutil erasevolume failed'
+        exit 0
+    fi
+    if [ "$existing_empty" = 1 ]; then
+        new_vol=$(find_volume "$dev" "$erase_out") || new_vol=
+        if [ -z "$new_vol" ] || ! diskutil unmount "$new_vol" >/dev/null || ! diskutil mount -mountPoint "$scratch" "$new_vol" >/dev/null; then
+            detach "$dev"
+            warn 'could not mount volume on existing empty scratch directory'
+            exit 0
+        fi
+    fi
+    if ! vol=$(mounted_dev "$scratch"); then
+        detach "$dev"
+        warn 'volume did not mount there'
+        exit 0
+    fi
+    if ! owns_volume "$dev" "$vol"; then
+        detach "$dev"
+        warn 'volume at scratch does not belong to the new memory disk'
+        exit 0
+    fi
+    if ! chmod 700 "$scratch"; then
+        detach "$dev"
+        warn 'chmod 700 failed'
+        exit 0
+    fi
+) || :
+"#
+    )
+}
+
+/// Shell step when `[tester]` requests an in-memory disk at a path that cannot be mounted
+/// directly by `diskutil erasevolume APFS`: warn if nothing is mounted there and still
+/// start the tester (hgl-ai#5563).
+fn render_unsupported_scratch(path: &str) -> String {
+    let path = shell_quote(path);
+    format!(
+        r#"(
+    scratch={path}
+    mounted() {{
+        [ -d "$1" ] && [ ! -L "$1" ] || return 1
+        mp=$(df -P "$1" 2>/dev/null | awk 'NR == 2 {{ sub(/^.*[[:space:]][0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+([0-9]+%|-)[[:space:]]+/, ""); print }}') || return 1
+        [ "$mp" = "$1" ]
+    }}
+    if ! mounted "$scratch"; then
+        printf 'warning: tester scratch %s: automatic memory disk requires /Volumes/<name>\n' "$scratch" >&2
+    fi
+) || :
+"#
+    )
+}
+
+/// Optional shell block before `exec` in a Mac tester's launcher, when `[tester]` sets
+/// `scratch` and a non-zero `scratch_memory_gib` (hgl-ai#5563).
+pub(super) fn scratch_disk(settings: &toml::Table) -> Result<String> {
+    Ok(match scratch_plan(settings)? {
+        ScratchPlan::None => String::new(),
+        ScratchPlan::Volume {
+            path,
+            name,
+            sectors,
+            bytes,
+        } => render_scratch_disk(path, name, sectors, bytes),
+        ScratchPlan::Unsupported { path } => render_unsupported_scratch(path),
+    })
 }
 
 /// The files of a contract tree by their path in it. An installed one is
@@ -382,12 +759,15 @@ enum Job {
     Unknown,
 }
 
+/// The first value of `key` in what `launchctl print` says: that of the job itself.
+pub(super) fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
+    rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
+}
+
 /// The bootstrap's own reading of `launchctl print` (`loaded` there).
 fn printed(text: &str, program: &Path, user: &str) -> Job {
-    let field = |key: &str| {
-        let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
-        rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
-    };
+    let field = |key: &str| field(text, key);
     let Some(state) = field("state") else {
         return Job::Unknown;
     };
@@ -454,6 +834,9 @@ fn local(sys: &dyn System, host: &Host, user: &str, app: &str) -> (Job, Option<b
 }
 
 pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
+    if host.role == Role::Single {
+        return single_user::stopped(sys, host, app);
+    }
     identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
 }
 
@@ -507,7 +890,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
 
 /// The worker's report on its own settings, asked of its program and not of
 /// the hub.
-fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
+pub(super) fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
     let group = if app == "tester" { "test" } else { app };
     let run = || -> Result<Vec<Check>> {
         let exe = host.base.join("services/bin").join(app);
@@ -541,6 +924,10 @@ pub(super) mod home {
     pub const BUILD_DIRS: &str =
         "work logs cache credentials bin cargo queue-builder queue-tester toolchain toolchain/bin";
 
+    /// Those of `install prepare --single-user`, and the person's own toolchain.
+    pub const SINGLE_DIRS: &str =
+        "single-user work logs cache credentials bin cargo logins toolchain toolchain/bin";
+
     pub struct Home {
         pub dir: OwnedDir,
         pub path: PathBuf,
@@ -551,15 +938,27 @@ pub(super) mod home {
         Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
     }
 
+    /// Set a mode with a bit above 0777, and say whether it is there: Seatbelt can drop such
+    /// a bit without an error, or refuse it.
+    pub fn keeps(path: &Path, mode: u32) -> Result<bool> {
+        match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(false),
+            done => done?,
+        }
+        Ok(path.metadata()?.mode() & 0o7777 == mode)
+    }
+
     impl Home {
         pub fn new(dirs: &str) -> Result<Self> {
             let dir = OwnedDir::new("mac")?;
-            let path = dir.path().canonicalize()?.join("role");
+            let parent = dir.path().canonicalize()?;
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+            let path = parent.join("role");
             files::directory(&path, true)?;
             for name in dirs.split(' ') {
                 files::directory(&path.join(name), true)?;
             }
-            if dirs == BUILD_DIRS {
+            if dirs.ends_with("toolchain/bin") {
                 for tool in ["cargo", "rustc"] {
                     put(&path.join("toolchain/bin").join(tool), "#!/bin/sh\n", 0o755)?;
                 }
@@ -585,6 +984,7 @@ mod tests {
         assert_eq!(Home::new(SEAT_DIRS)?.open()?.role, Role::Seat);
         let build = Home::new(BUILD_DIRS)?;
         assert_eq!(build.open()?.role, Role::Build);
+        assert_eq!(Home::new(SINGLE_DIRS)?.open()?.role, Role::Single);
         for (role, dirs, other) in [
             ("seat", SEAT_DIRS, "queue-tester"),
             ("build", BUILD_DIRS, "logins"),
@@ -614,6 +1014,15 @@ mod tests {
         fs::remove_file(queue.join("ready"))?;
         std::os::unix::fs::symlink("/dev/null", queue.join("ready"))?;
         assert!(build.open().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn home_fixture_parent_is_private_for_managed_checks() -> Result<()> {
+        let home = Home::new(SINGLE_DIRS)?;
+        let parent = home.path.parent().context("parent")?;
+        assert_eq!(parent.metadata()?.mode() & 0o777, 0o700);
+        Managed::new(parent, parent.metadata()?.uid()).dir(parent)?;
         Ok(())
     }
 
@@ -734,650 +1143,77 @@ mod tests {
         }
         Ok(())
     }
-}
-
-#[cfg(all(test, feature = "integration"))]
-mod fixtures {
-    use super::home::*;
-    use super::*;
-    use crate::client::launch::{INTERRUPT, fixtures::Run};
-    use crate::sys::Output;
-    use hgl_ai_kit::testing::layout::Layout;
-    use std::process::Command;
-
-    const BUILDER: &str = r#"#!/bin/sh
-set -eu
-[ "$*" = "builder serve" ]
-[ "$HGL_AI_HOST_FILE" = "$HOME/services/builder.toml" ]
-"$HGL_AI_CAP" 2G -- true
-tree list --json
-checks change
-"#;
-    const TESTER: &str = r#"#!/bin/sh
-set -eu
-[ "$*" = "test serve" ]
-[ "$HGL_AI_HOST_FILE" = "$HOME/services/tester.toml" ]
-"$HGL_AI_CAP" 2G -- true
-tree list --json
-"#;
-    // What a launcher's program finds, for the test to compare.
-    const FOUND: &str =
-        "echo \"$(command -v git) $(command -v cargo) $(command -v rustc) $CARGO_HOME\"\n";
-    const CAP: &str = r#"#!/bin/sh
-set -eu
-if [ "$*" = "cap 2G -- true" ]; then exit 0; fi
-[ "$5" = --profile ] && [ "$7" = --writable ] && [ -d "$8" ] && [ "$9" = -- ]
-shift 13
-[ -f "$1" ] && [ -f "$2" ]
-echo confined
-"#;
-
-    struct Fixture {
-        home: Home,
-        contracts: PathBuf,
-    }
-
-    impl Fixture {
-        fn new(dirs: &str) -> Result<Self> {
-            let home = Home::new(dirs)?;
-            for role in [
-                "builder.one",
-                "tester.one",
-                "builder",
-                "tester",
-                "bridge.one",
-            ] {
-                let key = Credential::generate(role)?.render();
-                put(
-                    &home.path.join(format!("credentials/{role}.cred")),
-                    &key,
-                    0o600,
-                )?;
-            }
-            let contracts = home.dir.path().canonicalize()?.join("contracts");
-            fs::create_dir_all(contracts.join("common"))?;
-            put(&contracts.join("common/a.json"), "{}\n", 0o644)?;
-            Ok(Self { home, contracts })
-        }
-
-        fn table(&self, role: &str, code: &str, more: &str) -> Result<String> {
-            let unit = match role.split('.').next().unwrap() {
-                "deploy-agent" => "deploy",
-                unit => unit,
-            };
-            let at = |name: String| self.home.dir.path().join(name);
-            let (sha, manifest) = (digest(code.as_bytes()), at(format!("{unit}.toml")));
-            let path = at(format!("{unit}-{}", &sha[..12]));
-            put(&path, code, 0o600)?;
-            let commands = match unit {
-                "cap" | "tree" | "checks" => format!("commands=['{unit}']\n"),
-                _ => String::new(),
-            };
-            let platforms = "platforms=['linux-x86_64','linux-arm64','macos-arm64']";
-            put(
-                &manifest,
-                &format!("name='{unit}'\njob='x'\n{platforms}\n{commands}"),
-                0o600,
-            )?;
-            Ok(format!(
-                "[program.'{role}']\npath='{}'\nsha256='{sha}'\nmanifest='{}'\n{more}",
-                path.display(),
-                manifest.display()
-            ))
-        }
-
-        fn tools(&self) -> Result<String> {
-            let tree = "#!/bin/sh\n[ \"$*\" = 'tree list --json' ]\n";
-            Ok(self.table("cap", CAP, "")?
-                + &self.table("tree", tree, "")?
-                + &self.table("checks", "#!/bin/sh\n[ \"$*\" = change ]\n", "")?)
-        }
-
-        fn workers(&self, end: &str, replace: &str) -> Result<String> {
-            let builder = format!("{replace}[program.'builder.one'.settings]\ntoolchain='rust'\n");
-            let tester = format!("includes=['hgl-ai#3193']\n{replace}");
-            Ok(
-                self.table("builder.one", &format!("{BUILDER}{end}"), &builder)?
-                    + &self.table("tester.one", &format!("{TESTER}{end}"), &tester)?
-                    + &self.shared()?,
-            )
-        }
-
-        fn shared(&self) -> Result<String> {
-            Ok(format!(
-                "[tree]\nclone_url='https://example.invalid/{{repo}}'\n[contracts]\npath='{}'\nsha256='{}'\n",
-                self.contracts.display(),
-                tree_digest(&tree(&self.contracts, false)?)
-            ))
-        }
-
-        fn stage(&self, layout: &Layout, tables: &str, stopped: bool) -> Result<()> {
-            self.stage_by(layout, tables, |_, _| stopped)
-        }
-
-        fn stage_by(
-            &self,
-            layout: &Layout,
-            tables: &str,
-            stopped: impl Fn(&Host, &str) -> bool,
-        ) -> Result<()> {
-            let s = toml::from_str(&format!(
-                "host='one'\nmachine='{}'\nuser='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
-                identity("uname", "-n")?,
-                identity("id", "-un")?
-            ))?;
-            self.home.open()?.stage_on(layout, s, stopped)
-        }
-
-        fn refused(&self, layout: &Layout, tables: &str, why: &str) -> Result<()> {
-            let e = self.stage(layout, tables, true).err();
-            let e = format!("{:#}", e.with_context(|| format!("not refused: {why}"))?);
-            assert!(e.contains(why), "{why}: {e}");
-            Ok(())
-        }
-
-        /// Each file of the home, with its content and inode.
-        fn state(&self) -> Result<BTreeMap<PathBuf, (u64, Vec<u8>)>> {
-            let (mut out, mut dirs) = (BTreeMap::new(), vec![self.home.path.clone()]);
-            while let Some(dir) = dirs.pop() {
-                for entry in fs::read_dir(dir)? {
-                    let path = entry?.path();
-                    let m = path.symlink_metadata()?;
-                    if m.is_dir() {
-                        dirs.push(path);
-                    } else {
-                        out.insert(path.clone(), (m.ino(), fs::read(path)?));
-                    }
-                }
-            }
-            Ok(out)
-        }
-
-        fn launch(&self, app: &str, path: &str) -> Result<String> {
-            let mut cmd = Command::new(self.home.path.join("bin").join(app));
-            let out = self.home.dir.path().join("out");
-            cmd.env_clear()
-                .env("HOME", &self.home.path)
-                .env("PATH", path)
-                .stdout(File::create(&out)?);
-            ensure!(cmd.run()?.success(), "{app} failed");
-            ensure!(!cmd.arg("extra").run()?.success(), "{app} took a word");
-            Ok(fs::read_to_string(out)?)
-        }
-    }
 
     #[test]
-    fn both_workers_are_staged_in_the_bootstrap_home_and_find_their_tools() -> Result<()> {
-        let f = Fixture::new(BUILD_DIRS)?;
-        let layout = crate::hub::workers(true)?;
-        let home = &f.home.path;
-        let all = f.tools()? + &f.workers(FOUND, "")?;
-        f.refused(&crate::hub::workers(false)?, &all, "hgl-ai#2680")?;
-        assert!(!home.join("host.toml").exists() && !home.join("services").exists());
-        f.stage(&layout, &all, false)?;
-        let first = f.state()?;
-        f.stage(&layout, &all, false)?;
-        assert_eq!(f.state()?, first);
-
-        // Nothing of a seat, no request, and no secret in what a step may read.
-        for name in ["logins", "queue-bridge", "queue-deploy", "bridge"] {
-            assert!(!home.join(name).exists(), "{name}");
-        }
-        for app in WORKERS {
-            assert_eq!(fs::read_dir(home.join(format!("queue-{app}")))?.count(), 0);
-        }
-        let text = fs::read_to_string(home.join("host.toml"))?;
-        assert!(
-            !text.contains("[bridge") && !text.contains(".cred") && !text.contains("hub_store"),
-            "{text}"
-        );
-        for (app, root) in [("builder", "build"), ("tester", "test")] {
-            let file = fs::read_to_string(home.join(format!("services/{app}.toml")))?;
-            let cfg: toml::Table = toml::from_str(&file)?;
-            let at = |table: &str, key: &str| PathBuf::from(cfg[table][key].as_str().unwrap());
-            let key = format!("credentials/{app}.one.cred");
-            assert_eq!(at("hub", "credential"), home.join(key));
-            assert_eq!(at(app, "root"), home.join(root));
-            assert_eq!(home.join(root).metadata()?.mode() & 0o777, 0o700);
-            assert!(at(app, "contracts").join("common/a.json").is_file());
-            assert_eq!(at("tree", "work_root"), home.join("work"));
-        }
-
-        // The bootstrap's launchd job gives this path.
-        let git = f.home.dir.path().canonicalize()?.join("git-tools");
-        let v2 = f.home.dir.path().canonicalize()?.join("v2");
-        for (dir, tool) in [(&git, "git"), (&v2, "git"), (&v2, "cargo")] {
-            fs::create_dir_all(dir)?;
-            put(&dir.join(tool), "#!/bin/sh\nexit 1\n", 0o755)?;
-        }
-        let own = home.join("toolchain/bin");
-        let [own, git, v2] = [&own, &git, &v2].map(|p| p.display().to_string());
-        let tools = format!("{own}/cargo {own}/rustc {}/cargo\n", home.display());
-        for app in WORKERS {
-            let found = f.launch(app, &format!("{own}:{git}:{SYSTEM_PATH}"))?;
-            assert_eq!(found, format!("{git}/git {tools}"));
-            // A caller's own path brings in neither its Git nor its Cargo.
-            let found = f.launch(app, &format!("{v2}:{SYSTEM_PATH}"))?;
-            assert!(found.ends_with(&tools) && !found.contains(&v2), "{found}");
-        }
-
-        // Doctor's runner does not retry a program that a sibling test's fork
-        // still holds open for writing (hgl-ai#3306). Once it ran, none does.
-        let mut cap = Command::new(home.join("bin/cap"));
-        assert!(cap.args(["cap", "2G", "--", "true"]).run()?.success());
-        let host = f.home.open()?;
-        let checks = crate::isolation::worker_checks(&host, &host.settings()?);
-        assert_eq!(checks.len(), 2);
-        assert!(!hgl_ai_kit::way::any_fail(&checks), "{checks:?}");
-        drop(host);
-        // Only the credential of this host counts.
-        fs::rename(home.join("credentials/builder.one.cred"), home.join("kept"))?;
-        let host = f.home.open()?;
-        let checks = crate::isolation::worker_checks(&host, &host.settings()?);
-        assert!(hgl_ai_kit::way::any_fail(&checks), "{checks:?}");
-        drop(host);
-        fs::rename(home.join("kept"), home.join("credentials/builder.one.cred"))?;
-
-        let tree = home
-            .join("contracts")
-            .join(tree_digest(&tree(&f.contracts, false)?));
-        for path in [
-            home.join("bin/builder"),
-            home.join("services/bin/tester"),
-            home.join("services/tester.toml"),
-            tree.join("common/a.json"),
-        ] {
-            let (text, mode) = (fs::read_to_string(&path)?, path.metadata()?.mode());
-            put(&path, "changed\n", mode)?;
-            assert!(f.home.open().is_err(), "{path:?}");
-            put(&path, &text, mode)?;
-            f.home.open()?;
-        }
-        fs::remove_file(home.join("toolchain/bin/cargo"))?;
-        f.refused(&layout, &all, "no cargo in toolchain/bin")
-    }
-
-    #[test]
-    fn a_missing_tool_is_a_warning_of_the_stage_and_its_list_is_a_setting() -> Result<()> {
-        let f = Fixture::new(BUILD_DIRS)?;
-        let layout = crate::hub::workers(true)?;
-        let stage = |tables: &str| -> Result<String> {
-            crate::MESSAGES.set(Some(vec![]));
-            let done = f.stage(&layout, tables, true);
-            let said = crate::MESSAGES.take().unwrap_or_default().join("\n");
-            done.map(|()| said)
+    fn tester_memory_scratch_validates_settings_and_computes_sectors() -> Result<()> {
+        let parse = |text: &str| -> Result<String> {
+            let table: toml::Table = toml::from_str(text)?;
+            scratch_disk(&table)
         };
-        let own = "[build_home]\ntools=['cargo','hgl-absent']\n";
-        let said = stage(&(f.tools()? + own))?;
-        assert!(
-            said.contains("WARNING: build tools: no hgl-absent on the workers' PATH"),
-            "{said}"
-        );
-        // A bad value is refused and leaves the last one, which a later stage keeps.
-        let state = f.state()?;
-        f.refused(&layout, "[build_home]\ntools=[]\n", "build_home.tools")?;
-        f.refused(&layout, "[build_home]\n", "no reviewed programs")?;
-        assert_eq!(f.state()?, state);
-        assert!(stage(&f.tools()?)?.contains("hgl-absent"));
-        // It can be staged alone.
-        let said = stage("[build_home]\ntools=['cargo']\n")?;
-        assert!(!said.contains("WARNING"), "{said}");
-        Ok(())
-    }
-
-    #[test]
-    fn neither_home_takes_what_belongs_to_the_other() -> Result<()> {
-        let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
-        let layout = crate::hub::workers(true)?;
-        let code = "#!/bin/sh\nexit 0\n";
-        for unit in [
-            "bridge.one",
-            "roles",
-            "seat-claude",
-            "deploy",
-            "rules",
-            "release",
+        for empty in [
+            "",
+            "scratch_memory_gib = 32",
+            "scratch = '/srv/scratch'",
+            "scratch = '/srv/scratch'\nscratch_memory_gib = 0",
+            "scratch = '/Volumes/hgl-scratch'\nscratch_memory_gib = 0",
         ] {
-            let table = build.table(unit, code, "")? + "[tree]\nclone_url='https://e/{repo}'\n";
-            build.refused(&layout, &table, "not belong in the home of the build role")?;
+            assert_eq!(parse(empty)?, "", "{empty}");
         }
-        let tools = build.tools()?;
-        for more in [
-            "[limits]\nadaptor_seconds=600\n",
-            "[worker]\nuser='w'\nfile='/w'\napi='a'\nmain='m'\nwrites=[]\nreads=[]\n",
-            "[landing]\npath='/p'\nsha256='0'\n",
-            "[skills.a]\npath='/p'\nsha256='0'\n",
-            "[tree]\nclone_url='https://e/{repo}'\nshared_places=true\n",
+        let script = parse("scratch = '/Volumes/hgl-scratch'\nscratch_memory_gib = 32")?;
+        for part in [
+            "scratch=/Volumes/hgl-scratch",
+            "ram://67108864",
+            "diskutil erasevolume APFS hgl-scratch \"$dev\"",
+            "chmod 700 \"$scratch\"",
+            ") || :\n",
         ] {
-            build.refused(&layout, &format!("{tools}{more}"), "do not belong")?;
+            assert!(script.contains(part), "{part}\n{script}");
         }
-        build.refused(
-            &layout,
-            &(tools.clone() + &build.shared()?),
-            "together with",
-        )?;
-        // The workers need their commands, and one identity is not another's.
-        let workers = build.workers("", "")?;
-        build.refused(&layout, &workers, "missing worker command cap")?;
-        let other = workers.replace("builder.one", "builder.two");
-        build.refused(&layout, &(tools.clone() + &other), "role does not match")?;
-        assert!(!build.home.path.join("host.toml").exists());
-
-        for role in ["builder.one", "tester.one"] {
-            let table = seat.table(role, code, "includes=['hgl-ai#3193']\n")?;
-            seat.refused(&layout, &table, "belongs in the home of the build role")?;
-        }
-        // Not the command alone either: only the hub's login has the operator's key.
-        let table = seat.table("release", code, "")?;
-        seat.refused(&layout, &table, "need host-specific issuance")?;
-        assert!(!seat.home.path.join("host.toml").exists());
-        let shared = seat.tools()? + &seat.shared()?;
-        seat.refused(&layout, &shared, "are for the home of the build role")?;
-        let own = seat.tools()? + "[build_home]\ntools=['jq']\n";
-        seat.refused(&layout, &own, "are for the home of the build role")?;
-
-        // A staged home does not change its role.
-        build.stage(&layout, &(tools + &workers), true)?;
-        let home = &build.home.path;
-        for app in WORKERS {
-            fs::remove_dir(home.join(format!("queue-{app}")))?;
-        }
-        for dir in ["logins", "queue-bridge"] {
-            files::directory(&home.join(dir), true)?;
-        }
-        let e = build.home.open().err().context("another role")?;
-        assert!(e.to_string().contains("another role"), "{e}");
-        Ok(())
-    }
-
-    #[test]
-    fn staging_starts_no_worker_and_replaces_only_a_stopped_one() -> Result<()> {
-        let f = Fixture::new(BUILD_DIRS)?;
-        let layout = crate::hub::workers(true)?;
-        let ready = f.home.path.join("queue-tester/ready");
-        let first = f.tools()? + &f.workers("", "")?;
-        put(&ready, "", 0o600)?;
-        f.refused(&layout, &first, "queue-tester holds a request")?;
-        assert!(!f.home.path.join("bin/tester").exists());
-        fs::remove_file(&ready)?;
-        f.stage(&layout, &first, false)?;
-        // The same table does not disturb a tester that was started since.
-        put(&ready, "", 0o600)?;
-        f.stage(&layout, &first, false)?;
-        fs::remove_file(&ready)?;
-
-        // A newer build comes with its contracts. The older tree stays, so a
-        // cut-off replacement leaves each settings file with the tree it names.
-        put(&f.contracts.join("common/a.json"), "{\"v\":2}\n", 0o644)?;
-        let next = f.workers("exit 0\n", "replace=true\n")?;
-        f.refused(&layout, &f.workers("exit 0\n", "")?, "say replace = true")?;
-        let e = f.stage(&layout, &next, false).unwrap_err().to_string();
+        assert!(!script.contains("<<"), "{script}");
+        let one = parse("scratch = '/Volumes/HGL_Scratch.1'\nscratch_memory_gib = 1")?;
+        assert!(one.contains("ram://2097152"), "{one}");
+        assert!(one.contains("APFS HGL_Scratch.1"), "{one}");
+        let spaced = parse("scratch = '/Volumes/Build Scratch'\nscratch_memory_gib = 16")?;
+        assert!(spaced.contains("ram://33554432"), "{spaced}");
         assert!(
-            e.contains("builder is not seen stopped") && e.contains("queue-builder"),
-            "{e}"
+            spaced.contains("scratch='/Volumes/Build Scratch'"),
+            "{spaced}"
         );
-        INTERRUPT.set(Some("services/tester.toml"));
-        let cut = f.stage(&layout, &next, true);
-        INTERRUPT.set(None);
-        assert!(cut.is_err());
-        f.refused(&layout, &f.tools()?, "Repeat its stage first")?;
-        f.stage(&layout, &next, true)?;
-        let state = f.state()?;
-        f.stage(&layout, &next, false)?;
-        assert_eq!(f.state()?, state);
-        assert_eq!(fs::read_dir(f.home.path.join("contracts"))?.count(), 2);
-        for app in WORKERS {
-            let file = fs::read_to_string(f.home.path.join(format!("services/{app}.toml")))?;
+        assert!(
+            spaced.contains("diskutil erasevolume APFS 'Build Scratch' \"$dev\""),
+            "{spaced}"
+        );
+        for (bad, why) in [
+            ("scratch = 123", "absolute path"),
+            ("scratch = ''", "absolute path"),
+            ("scratch = 'Volumes/hgl-scratch'", "absolute path"),
+            ("scratch_memory_gib = -1", "non-negative integer"),
+            ("scratch_memory_gib = '32'", "non-negative integer"),
+            ("scratch_memory_gib = 4294967296", "non-negative integer"),
+        ] {
+            let err = parse(bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        // Unsupported layouts warn at launch rather than failing staging.
+        for unsupported in [
+            "/srv/scratch",
+            "/Volumes/",
+            "/Volumes/build/scratch",
+            "/Volumes/hgl-scratch/",
+            "/Volumes/.hidden",
+            "/Volumes/-flag",
+            "/Volumes/bad;cmd",
+        ] {
+            let text = format!("scratch = '{unsupported}'\nscratch_memory_gib = 16");
+            let script = parse(&text)?;
             assert!(
-                file.contains(&tree_digest(&tree(&f.contracts, false)?)),
-                "{file}"
+                script.contains("automatic memory disk requires /Volumes/<name>"),
+                "{unsupported}: {script}"
             );
-            f.launch(app, SYSTEM_PATH)?;
+            assert!(!script.contains("hdiutil"), "{unsupported}: {script}");
         }
-        Ok(())
-    }
-
-    const AGENT: &str = "#!/bin/sh\n[ \"$*\" = agent ] && \
-                         [ \"$HGL_AI_HOST_FILE\" = \"$HOME/services/deploy.toml\" ]\n";
-
-    /// A home with the key that the hub issued for the agent of host `one`.
-    fn agent_home() -> Result<Fixture> {
-        let f = Fixture::new(SEAT_DIRS)?;
-        for role in ["deploy-agent.one", "deploy"] {
-            let key = Credential::generate("deploy")?.render();
-            let file = f.home.path.join(format!("credentials/{role}.cred"));
-            put(&file, &format!("# issued by A for {role}\n{key}"), 0o600)?;
-        }
-        Ok(f)
-    }
-
-    /// The program table of `role`, with the places that root makes for its two units.
-    fn agent_table(f: &Fixture, role: &str, code: &str, replace: &str) -> Result<String> {
-        let platform = platform();
-        let key = nkeys::KeyPair::new_user().public_key();
-        let at = format!("program.'{role}'.settings");
-        let lock = f.home.path.join("work/agent.lock");
-        let mut more = format!(
-            "{replace}[{at}]\nrepo='example'\n[{at}.keys]\ninstall=['{key}']\n\
-             [{at}.agent]\nplatform='{platform}'\nlock='{}'\nreboot='/fixture/reboot'\n",
-            lock.display()
-        );
-        let mut archive = format!("[manifests.{}]\n", "a".repeat(40));
-        for unit in ["bridge", "deploy"] {
-            let dir = units(&f.home.path)?.join(unit);
-            let (dir, service) = (dir.display(), unit == "bridge");
-            more += &format!(
-                "[{at}.agent.units.{unit}]\nhelper='{dir}/hgl-ai-deploy'\nstage='{dir}/stage'\n\
-                 binary='{dir}/bin/{unit}'\nartifact='bin/{unit}'\nservice={service}\n"
-            );
-            let text = format!("name='{unit}'\njob='x'\nplatforms=['{platform}']\n");
-            let manifest = f.home.dir.path().join(format!("archived-{unit}"));
-            put(&manifest, &text, 0o600)?;
-            archive += &format!(
-                "'{unit}/unit.toml'={{path='{}',sha256='{}'}}\n",
-                manifest.display(),
-                digest(text.as_bytes())
-            );
-        }
-        f.table(role, code, &(more + &archive))
-    }
-
-    #[test]
-    fn a_seat_home_takes_the_agent_of_its_own_host_and_no_other_part_of_deploy() -> Result<()> {
-        let f = agent_home()?;
-        let layout = crate::hub::workers(true)?;
-        let table = agent_table(&f, "deploy-agent.one", AGENT, "")?;
-        for role in ["deploy", "deploy-agent", "deploy-agent.two"] {
-            let other = table.replace("deploy-agent.one", role);
-            f.refused(
-                &layout,
-                &other,
-                "runs the agent of deploy and not its service",
-            )?;
-        }
-        let signer = table.replace("repo='example'", "repo='example'\nsigner='/fixture/signer'");
-        f.refused(&layout, &signer, "agent cannot sign")?;
-        // Another key of deploy has the same identity, and is not this agent's.
-        let creds = f.home.path.join("credentials");
-        let own = creds.join("deploy-agent.one.cred");
-        let kept = fs::read_to_string(&own)?;
-        let service = fs::read_to_string(creds.join("deploy.cred"))?;
-        put(&own, &service, 0o600)?;
-        f.refused(&layout, &table, "issued for deploy-agent.one")?;
-        fs::remove_file(&own)?;
-        assert!(f.stage(&layout, &table, true).is_err());
-        put(&own, &kept, 0o600)?;
-        assert!(!f.home.path.join("bin/deploy").exists());
-
-        // The build home of the same Mac has none.
-        let build = Fixture::new(BUILD_DIRS)?;
-        let table = agent_table(&build, "deploy-agent.one", AGENT, "")?;
-        let why = "not belong in the home of the build role";
-        build.refused(&layout, &table, why)
-    }
-
-    #[test]
-    fn staging_the_agent_starts_nothing_and_root_takes_it_over_once() -> Result<()> {
-        let f = agent_home()?;
-        let layout = crate::hub::workers(true)?;
-        let home = &f.home.path;
-        let first = agent_table(&f, "deploy-agent.one", AGENT, "")?;
-        let ready = home.join("queue-deploy/ready");
-        put(&ready, "", 0o600)?;
-        f.refused(&layout, &first, "queue-deploy holds a request")?;
-        for file in ["bin/deploy", "services/bin/deploy", "services/deploy.toml"] {
-            assert!(!home.join(file).exists(), "{file}");
-        }
-        fs::remove_file(&ready)?;
-        // Nor does the bridge start, if both come in one stage.
-        let ready = home.join("queue-bridge/ready");
-        put(&ready, "", 0o600)?;
-        let both = f.table("bridge.one", "#!/bin/sh\nexit 0\n", "")? + &first;
-        f.refused(&layout, &both, "queue-bridge holds a request")?;
-        for file in ["bin/bridge", "bin/deploy", "host.toml"] {
-            assert!(!home.join(file).exists(), "{file}");
-        }
-        fs::remove_file(&ready)?;
-
-        f.stage(&layout, &first, false)?;
-        let state = f.state()?;
-        f.stage(&layout, &first, false)?;
-        assert_eq!(f.state()?, state);
-        for queue in ["queue-bridge", "queue-deploy"] {
-            assert_eq!(fs::read_dir(home.join(queue))?.count(), 0, "{queue}");
-        }
-        // The bootstrap's job calls this without arguments.
-        f.launch("deploy", SYSTEM_PATH)?;
-        assert!(!home.join("bin/deploy-agent").exists());
-        let file = fs::read_to_string(home.join("services/deploy.toml"))?;
-        let cfg: toml::Table = toml::from_str(&file)?;
-        let set = |key: &str| cfg["deploy"][key].as_str().unwrap().to_owned();
-        let key = home.join("credentials/deploy-agent.one.cred");
-        assert_eq!(set("credential"), key.display().to_string());
-        assert_eq!(set("host"), "one");
-        assert!(cfg["deploy"].get("signer").is_none());
-        // No path to the bridge's key, and no seed.
-        assert!(
-            !file.contains("bridge.one") && !file.contains("seed"),
-            "{file}"
-        );
-
-        let next = agent_table(
-            &f,
-            "deploy-agent.one",
-            &format!("{AGENT}exit 0\n"),
-            "replace=true\n",
-        )?;
-        let e = f.stage(&layout, &next, false).unwrap_err().to_string();
-        assert!(
-            e.contains("empty queue-deploy") && e.contains("org.hgl-ai.v3.deploy"),
-            "{e}"
-        );
-        assert_eq!(f.state()?, state);
-        // Between its files the new program has the old settings. Root gets no such pair.
-        INTERRUPT.set(Some("services/deploy.toml"));
-        let cut = f.stage(&layout, &next, true);
-        INTERRUPT.set(None);
-        assert!(cut.is_err());
-        let whole = || {
-            let host = f.home.open()?;
-            host.whole(&host.settings()?)
-        };
-        let e = whole().unwrap_err().to_string();
-        assert!(e.contains("a replacement was interrupted"), "{e}");
-        f.stage(&layout, &next, true)?;
-        whole()?;
-        // Once root has it, only a roll replaces the program.
-        fs::create_dir_all(units(home)?.join("deploy"))?;
-        let state = f.state()?;
-        let last = agent_table(
-            &f,
-            "deploy-agent.one",
-            &format!("{AGENT}exit 1\n"),
-            "replace=true\n",
-        )?;
-        f.refused(&layout, &last, "runs from its protected directory")?;
-        // Settings alone may change, but for what root's guard and helpers rest on.
-        for (from, to, why) in [
-            ("work/agent.lock", "work/other.lock", "agent.lock stays"),
-            ("/deploy/stage", "/deploy/other", "agent.units.deploy.stage"),
-        ] {
-            assert!(next.contains(from));
-            f.refused(&layout, &next.replace(from, to), why)?;
-        }
-        assert_eq!(f.state()?, state);
-        let other = next.replace("/fixture/reboot", "/fixture/other");
-        f.stage(&layout, &other, false)?;
-        let file = fs::read_to_string(home.join("services/deploy.toml"))?;
-        assert!(file.contains("/fixture/other"), "{file}");
-        Ok(())
-    }
-
-    /// launchd with one answer for the bridge's job.
-    struct Launchd(Output);
-    impl System for Launchd {
-        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
-            assert_eq!(
-                cmd.line(),
-                "/bin/launchctl print system/org.hgl-ai.v3.bridge"
-            );
-            Ok(self.0.clone())
-        }
-    }
-
-    #[test]
-    fn the_bridge_of_a_seat_home_is_replaced_only_where_its_job_is_stopped() -> Result<()> {
-        let f = Fixture::new(SEAT_DIRS)?;
-        let layout = crate::hub::workers(true)?;
-        let (old, new) = ("#!/bin/sh\necho old\n", "#!/bin/sh\necho new\n");
-        let stage = |code: &str, says: &Output| -> Result<()> {
-            let table = f.table("bridge.one", code, "replace=true\n")?;
-            let launchd = Launchd(says.clone());
-            f.stage_by(&layout, &table, |host, app| stopped(&launchd, host, app))
-        };
-        let parent = f.home.path.parent().context("parent")?.display();
-        let user = identity("id", "-un")?;
-        let job = |state: &str| {
-            Output::success(format!(
-                "system/org.hgl-ai.v3.bridge = {{\n\tstate = {state}\n\tprogram = \
-                 {parent}/launch-bridge\n\tusername = {user}\n}}\n"
-            ))
-        };
-        let (dormant, running) = (job("not running"), job("running\n\tpid = 41"));
-        let program = || fs::read_to_string(f.home.path.join("services/bin/bridge"));
-        // The first stage replaces nothing, so nothing has to be stopped.
-        stage(old, &Output::failure(1, ""))?;
-        assert_eq!(program()?, old);
-
-        let ready = f.home.path.join("queue-bridge/ready");
-        for (what, asked, says) in [
-            ("it runs", true, running.clone()),
-            ("it runs on after its request went", false, running),
-            ("launchd is about to start it", true, dormant.clone()),
-            ("launchd gives no answer", false, Output::failure(1, "")),
-            ("launchd says nothing of it", false, Output::success("")),
-        ] {
-            if asked {
-                put(&ready, "", 0o600)?;
-            }
-            let before = f.state()?;
-            let e = stage(new, &says).err().context(what)?.to_string();
-            assert!(e.contains("bridge is not seen stopped"), "{what}: {e}");
-            assert!(
-                e.contains("empty queue-bridge and stop the launchd job org.hgl-ai.v3.bridge")
-                    && !e.contains("systemctl"),
-                "{what}: {e}"
-            );
-            assert_eq!(f.state()?, before, "{what}");
-            if asked {
-                fs::remove_file(&ready)?;
-            }
-        }
-        stage(new, &dormant)?;
-        assert_eq!(program()?, new);
-        // Nor does a job run that launchd does not know.
-        stage(old, &Output::failure(113, ""))?;
-        assert_eq!(program()?, old);
         Ok(())
     }
 }
+
+crate::integration_items!("src_client_mac.rs");

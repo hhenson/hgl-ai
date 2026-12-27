@@ -110,6 +110,10 @@ pub struct Plan {
     // Unit to the command that gets it past what `blocked` or `stalled` says.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub ways: Map<String, String>,
+    // Unit to the order whose rollback needs the pin command in ways.
+    // Another host may already be rolling the same unit.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub pin_orders: Map<String, String>,
     // Of this round: the units that wait for a host, and the override that it tries.
     #[serde(skip)]
     pub no_way: Set<String>,

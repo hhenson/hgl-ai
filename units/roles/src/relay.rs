@@ -115,8 +115,9 @@ fn closing_refusal(role: &str, operation: &str, value: &Value) -> Option<String>
 /// The commands that [`closing_refusal`] leaves, for the prompt.
 pub fn lookups() -> String {
     format!(
-        "Commands that reach the hub from this turn\n{}{}",
+        "Commands that reach the hub from this turn\n{}{}{}",
         include_str!("../skills/control.md"),
+        include_str!("../skills/issue-show.md"),
         include_str!("../skills/relay.md")
     )
 }
@@ -124,8 +125,9 @@ pub fn lookups() -> String {
 /// The commands of a run that has the relay, for its prompt, and triage's rule on bundles.
 pub fn commands(role: &str, limits: &Limits) -> String {
     let mut text = format!(
-        "Commands that reach the hub from this turn\n{}",
-        include_str!("../skills/control.md")
+        "Commands that reach the hub from this turn\n{}{}",
+        include_str!("../skills/control.md"),
+        include_str!("../skills/issue-show.md")
     );
     if role == "controller" {
         text += include_str!("../skills/controller.md");
@@ -228,7 +230,10 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
     use tokio::{
-        io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, duplex},
+        io::{
+            AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream,
+            duplex,
+        },
         time::Instant,
     };
 
@@ -402,6 +407,9 @@ mod tests {
 
     #[test]
     fn the_prompt_names_the_commands_of_the_row() {
+        for text in [lookups(), commands("triage", &Limits::default())] {
+            assert_eq!(text.matches("hgl-ai issues show").count(), 1, "{text}");
+        }
         for (role, more) in [("controller", true), ("architect", false)] {
             let text = commands(role, &Limits::default());
             assert!(!text.contains("bundle"), "{role}: {text}");
@@ -410,6 +418,7 @@ mod tests {
                 "hgl-ai build log",
                 "hgl-ai test log",
                 "hgl-ai issues find",
+                "hgl-ai issues show REPO#N",
             ] {
                 assert!(text.contains(command), "{role}: {text}");
             }
@@ -560,5 +569,34 @@ mod tests {
             assert!(why.contains("nothing was sent"), "{why}");
             assert!(!why.contains("secret"), "{why}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forge_write_stalled_at_its_newline_has_no_definite_outcome() {
+        let state = tempfile::tempdir().unwrap();
+        let env = Env::from([("XDG_STATE_HOME".into(), state.path().into())]);
+        let value = json!({
+            "kind": WRITE,
+            "body": {
+                "op": "create_issue",
+                "key": "layer-issue",
+                "repo": "demo",
+                "title": "Record the layer issue",
+                "body": "The layer needs a follow-up.",
+                "labels": [],
+                "first_attempt": "2026-12-26T12:00:00Z"
+            }
+        });
+        let object = json!({"token":"secret","send":value}).to_string();
+        let (mut bridge, stream) = duplex(object.len());
+
+        let reply = ask(&env, async { Ok(stream) }, "secret", "send", &value)
+            .await
+            .unwrap();
+        assert_eq!(reply, None);
+
+        let mut received = Vec::new();
+        bridge.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.as_slice(), object.as_bytes());
     }
 }

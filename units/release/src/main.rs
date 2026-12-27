@@ -18,7 +18,7 @@ use hgl_ai_release::{
     git::{Copies, Shelf},
     github::{Client, http::Http, proof::prove},
     installed::Installed,
-    intake::Intake,
+    intake::{self, Intake},
     prepare::Preparer,
     revoked::Rules,
     service,
@@ -87,7 +87,12 @@ impl command::Command for Release {
                         wait,
                     } => prepare(hub.as_ref(), repo, version.as_deref(), *wait).await,
                     Cmd::Sync { repo, wait } => sync(hub.as_ref(), repo, *wait).await,
-                    Cmd::Status { wait } => status(hub.as_ref(), &List::own()?, *wait).await,
+                    Cmd::Status { repo, wait } => {
+                        status(hub.as_ref(), &List::own()?, repo.as_deref(), *wait).await
+                    }
+                    Cmd::Intake(repo) => {
+                        intake::show(hub.as_ref(), &List::own()?, repo.as_deref()).await
+                    }
                     Cmd::Act(asked) => act(hub.as_ref(), asked).await,
                     Cmd::Override(order) => way::send(hub.as_ref(), order).await,
                     Cmd::Serve | Cmd::Plan(_) | Cmd::Ways | Cmd::GithubProof(_) => {

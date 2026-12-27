@@ -6,7 +6,8 @@ use super::*;
 use crate::{
     Bar, Candidate,
     again::Later,
-    proof::Checked,
+    evt::At,
+    proof::{Checked, Withheld},
     redact::single_line,
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
     review_judge::{Outcome, alternatives_for, judge_held, misses_last},
@@ -30,6 +31,7 @@ mod quota;
 mod report;
 mod rerun;
 mod sendback;
+mod train;
 mod unbuilt;
 mod unserved;
 pub(super) use commit::RefusedCommit;
@@ -143,6 +145,45 @@ enum Slot {
     Review,
 }
 
+impl Row {
+    fn prospective_receipt(
+        &self,
+        key: &str,
+        worker: &Worker,
+        binding: &Binding,
+        model: &str,
+        family: &str,
+        snapshot: &Snapshot,
+    ) -> Receipt {
+        Receipt {
+            seq: u64::MAX,
+            seat: key.into(),
+            family: family.into(),
+            model: model.into(),
+            effort: self.proofs.effort(worker, binding, family, snapshot),
+            runtime: KnownFact::Unknown("not recorded by receipt".into()),
+            proof: ProofFact::Proven {
+                kind: Proof::Bridge,
+                note: None,
+            },
+            main: MainFact::Current,
+            carry: Carry::Exact,
+            verdict: "clean".into(),
+        }
+    }
+
+    fn restore_review_proofs(&self, snapshot: &mut Snapshot) {
+        self.proofs.restore(snapshot);
+        // A retry competes for its own reservation, never against it.
+        if let Some(order) = &self.routing.review
+            && let Some((w, b)) = &order.intent.reviewer
+            && snapshot.pending.get(w) == Some(b)
+        {
+            snapshot.pending.remove(w);
+        }
+    }
+}
+
 impl Routing {
     /// Whether a review or a takeover waits for a place on an account.
     pub(super) fn waits_for_room(&self) -> bool {
@@ -211,6 +252,12 @@ struct Intent {
     // What that rests on, where the forge alone states it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clash: Option<sendback::Clash>,
+    // The EVT place of the architect's objection that a send-back is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    objection: Option<u64>,
+    // The note has none of its text, so no Ready can dispute it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    untold: bool,
     stamp: Option<Value>,
     answered: Option<u64>,
     // The author's words that go with a later round's request. A second Ready
@@ -295,6 +342,8 @@ impl Intent {
             text: None,
             conflict: None,
             clash: None,
+            objection: None,
+            untold: false,
             stamp: None,
             answered: None,
             words: None,
@@ -317,6 +366,16 @@ impl Intent {
     fn refused(c: &Candidate, rules: &Rules, why: Refusal, max_bytes: usize) -> Self {
         let waits = why.wait();
         if waits.is_none() {
+            if why.word() == Some(For::Family) {
+                let reason = format!(
+                    "Configure an independent review account or change which writer families the review rule allows. {}",
+                    why.why
+                );
+                return Self {
+                    waits: Some(For::Family),
+                    ..Self::escalate(c, rules, reason.into(), max_bytes)
+                };
+            }
             return Self::escalate(c, rules, why.why.into(), max_bytes);
         }
         Self {
@@ -338,7 +397,7 @@ impl Intent {
 }
 
 impl Order {
-    fn matches(&self, want: &Intent, revision: Revision) -> bool {
+    fn matches(&self, want: &Intent, revision: Option<Revision>) -> bool {
         let old = &self.intent;
         match old.action.as_str() {
             "escalate" => (),
@@ -354,7 +413,8 @@ impl Order {
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
-        self.revision == revision
+        (want.waits == Some(For::Family) || revision.is_none_or(|r| self.revision == r))
+            && old.waits == want.waits
             && old.action == want.action
             && old.pr == want.pr
             && old.head == want.head
@@ -391,9 +451,11 @@ impl Order {
         };
         let mut body = json!({"trigger":self.trigger,"action":i.action,"rule":i.rule.as_deref().unwrap_or("ready-review"),
             "to":to,"reason":format!("rules r{}: {}",self.revision.0,i.reason),"candidates":[],
-            "state":if i.recipient.is_some()||i.waits.is_some(){"applied"}else{"not-acted"}});
+            "state":if i.recipient.is_some()||i.action=="park"&&i.waits.is_some(){"applied"}else{"not-acted"}});
         // State reads what a task waits for from an applied decision alone.
-        if let Some(word) = i.waits {
+        if i.action == "park"
+            && let Some(word) = i.waits
+        {
             body["for"] = json!(word);
         }
         if let Some((w, b)) = &i.reviewer {
@@ -568,21 +630,8 @@ fn plan_item(
                 let model = b.model.as_deref().ok_or("no reviewer model")?;
                 let family = pool.rules.family(model)?;
                 b.account.as_ref().ok_or("no reviewer account")?;
-                let prospective = Receipt {
-                    seq: u64::MAX,
-                    seat: key.clone(),
-                    family: family.into(),
-                    model: model.into(),
-                    effort: row.proofs.effort(&w, b, family, pool.snapshot),
-                    runtime: KnownFact::Unknown("not recorded by receipt".into()),
-                    proof: ProofFact::Proven {
-                        kind: Proof::Bridge,
-                        note: None,
-                    },
-                    main: MainFact::Current,
-                    carry: Carry::Exact,
-                    verdict: "clean".into(),
-                };
+                let prospective =
+                    row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
                 refuses(&prospective).map_or(Ok(()), Err)
             })?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
@@ -650,57 +699,155 @@ pub(super) async fn published(
         return Ok(None);
     };
     ensure!(
-        m.env.sender == hub.identity()
-            && m.env.kind == draft.kind
-            && m.env.v == draft.v
-            && m.env.about == draft.about
-            && to.is_none_or(|seat| m.env.recipient().as_ref() == Some(seat))
-            && m.body == draft.body,
+        matches_draft(hub, &m, draft, to),
         "review routing id already used"
     );
     Ok(Some(m.place.seq))
 }
 
-impl Handling<'_> {
-    pub(super) async fn save_main(&self, hub: &dyn Hub, m: &Message) -> Result<Option<String>> {
+pub(super) fn matches_draft(hub: &dyn Hub, m: &Message, draft: &Draft, to: Option<&Seat>) -> bool {
+    draft.id.as_deref() == Some(m.env.id.as_str())
+        && m.env.sender == hub.identity()
+        && m.env.kind == draft.kind
+        && m.env.v == draft.v
+        && m.env.about == draft.about
+        && to.is_none_or(|seat| m.env.recipient().as_ref() == Some(seat))
+        && m.body == draft.body
+}
+
+/// Proof inputs shared by ordinary routing and controller repeat admission.
+struct ReviewChecks<'a> {
+    row: &'a Row,
+    candidate: &'a Candidate,
+    rules: &'a Rules,
+    snapshot: &'a Snapshot,
+    landing: &'a crate::LandingSettings,
+    after: At,
+    denied: At,
+}
+
+impl<'a> ReviewChecks<'a> {
+    fn check(&self, main: Option<&str>, carry: Option<At>) -> Result<Checked<'a>, String> {
+        self.row.proofs.check(
+            &self.row.task,
+            self.candidate,
+            &self.row.review,
+            (self.rules, self.snapshot),
+            self.landing,
+            main,
+            carry,
+            self.after,
+        )
+    }
+
+    fn assumed_main(&self, main: Option<&str>) -> Option<String> {
+        // Until a land ask names main, go by the newest review's checkout.
+        // The lander still judges the ask against the real main (#3386).
+        if main.is_some() {
+            return None;
+        }
+        self.check(None, None).ok()?.checkout_main(self.denied)
+    }
+
+    fn carries(&self) -> [Option<At>; 2] {
+        [None, Some(self.denied)]
+    }
+}
+
+/// Validate a landing before even staging a PR without a known task.
+/// Publish its tip and remaining members together once the task agrees.
+pub(super) struct MainWrite {
+    repo: String,
+    key: String,
+    revision: Option<Revision>,
+    before_pool: Option<Value>,
+    after_pool: Option<Value>,
+}
+
+impl MainWrite {
+    pub(super) async fn prepare(hub: &dyn Hub, m: &Message, fact: &Fact) -> Result<Option<Self>> {
         let repo = m
             .env
             .about
             .as_ref()
             .and_then(|a| a.repo.as_ref())
             .context("missing lander repository")?;
-        let k = main_key(repo)?;
-        let main = if m.env.kind == "evt.lander.landed" {
-            &m.body["merge"]["resulting_main"]
-        } else {
-            &m.body["main"]
+        let mut write = Self {
+            repo: repo.clone(),
+            key: main_key(repo)?,
+            revision: None,
+            before_pool: None,
+            after_pool: None,
         };
-        let new = json!({"at":m.place.seq,"main":main});
-        let Some(old) = hub.doc_get(&k).await? else {
-            let mut value = new.clone();
-            if main.is_string() {
-                value["known"] = new;
+        let old = hub.doc_get(&write.key).await?;
+        write.revision = old.as_ref().map(|doc| doc.revision);
+        // An unskip restores the old place even after EVT is remade.
+        // Recover its task, but never order today's main by that place.
+        let created = hub.stream_state("evt.forge.pr").await?.created;
+        let current = crate::evt::holds(hub, m, created).await?;
+        // Check every landing against the live chain, including a
+        // restored delivery that cannot advance either watermark.
+        let saved = old.as_ref().map(|doc| &doc.value).filter(|value| {
+            value
+                .get("created")
+                .is_none_or(|made| *made == json!(created))
+        });
+        let mut value = saved.cloned().unwrap_or_else(|| json!({}));
+        if current {
+            value["created"] = json!(created);
+            let main = if matches!(fact, Fact::Landed(_)) {
+                &m.body["merge"]["resulting_main"]
+            } else {
+                &m.body["main"]
+            };
+            let new = json!({"at":m.place.seq,"main":main});
+            if saved.is_none() || value["at"].as_u64().context("bad main place")? < m.place.seq {
+                value["at"] = new["at"].clone();
+                value["main"] = main.clone();
             }
-            hub.doc_create(&k, value).await?;
-            return Ok(Some(repo.clone()));
-        };
-        let mut value = old.value.clone();
-        if value["at"].as_u64().context("bad main place")? < m.place.seq {
-            value = new.clone();
+            // An event that could not read main hides no earlier move.
+            let known = saved.and_then(known_main);
+            if main.is_string() && known.is_none_or(|(at, _)| at < m.place.seq) {
+                value["known"] = new;
+            } else if let Some((at, main)) = known {
+                value["known"] = json!({"at":at,"main":main});
+            }
         }
-        // An event that could not read `main` hides no move seen before it.
-        let known = known_main(&old.value);
-        if main.is_string() && known.is_none_or(|(at, _)| at < m.place.seq) {
-            value["known"] = new;
-        } else if let Some((at, main)) = known {
-            value["known"] = json!({"at":at,"main":main});
+        if let Fact::Landed(l) = fact {
+            let stream = current.then_some(created);
+            match Box::pin(train::advance(hub, &mut value, m, l, stream)).await? {
+                train::Advance::Refuse => return Ok(None),
+                train::Advance::Save => (),
+                train::Advance::Retire(retired) => write.after_pool = Some(retired),
+            }
         }
-        if value != old.value {
-            hub.doc_update(&k, value, old.revision).await?;
+        if current && saved != Some(&value) {
+            write.before_pool = Some(value);
         }
-        Ok(Some(repo.clone()))
+        Ok(Some(write))
     }
 
+    pub(super) async fn save(&mut self, hub: &dyn Hub) -> Result<()> {
+        if let Some(value) = self.before_pool.take() {
+            self.revision = Some(match self.revision {
+                None => hub.doc_create(&self.key, value).await?,
+                Some(rev) => hub.doc_update(&self.key, value, rev).await?,
+            });
+        }
+        Ok(())
+    }
+
+    /// A concurrent main write forces a retry from its newer snapshot.
+    pub(super) async fn finish(self, hub: &dyn Hub) -> Result<String> {
+        if let Some(value) = self.after_pool {
+            let revision = self.revision.context("missing train revision")?;
+            hub.doc_update(&self.key, value, revision).await?;
+        }
+        Ok(self.repo)
+    }
+}
+
+impl Handling<'_> {
     /// A proof after its sender's revocation cutoff counts once EVT shows
     /// no earlier copy of its original at or below the cutoff. All of those
     /// places precede the proof, so they can be read now, whether or not
@@ -728,15 +875,21 @@ impl Handling<'_> {
                     if let Ok(Fact::Receipt(t, seen)) = fact(&m)
                         && t == *task
                     {
-                        found.push((m.env.id, *seen));
+                        found.push((m, *seen));
                     }
                 })
                 .await?;
+            // They are judged at once, so they need their EVT now.
+            let mut dated = Vec::new();
+            for (m, mut seen) in found {
+                seen.origin = Some(crate::evt::Origin::read(hub, &m).await?);
+                dated.push((m.env.id, seen));
+            }
             j.row.proofs.folded(
                 next.from,
                 next.cutoff,
                 gap,
-                found,
+                dated,
                 tuning.round_evidence_bytes,
             );
             changed = true;
@@ -845,7 +998,7 @@ impl Handling<'_> {
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
         // would choose a different reviewer, or the PR has moved on.
-        if let Some(order) = &mut j.row.routing.review
+        let recovered = if let Some(order) = &mut j.row.routing.review
             && !order.sent
             && let Some((w, b)) = &order.intent.reviewer
             && let Some(to) = &order.intent.recipient
@@ -857,6 +1010,11 @@ impl Handling<'_> {
                 .proofs
                 .sent(seq, order.trigger, &order.intent.head, order.visit, w, b);
             order.sent = true;
+            true
+        } else {
+            false
+        };
+        if j.row.routing.retire_review_retry() || recovered {
             rev = j.save(hub, Some(rev)).await?;
         }
         if let Some(order) = &mut j.row.routing.signoff
@@ -969,7 +1127,11 @@ impl Handling<'_> {
         // Ready that a review asked for now is for.
         let mut known_reviewers = BTreeSet::new();
         let mut said_at = 0;
+        // The objection that a new sign-off request names, and the Ready that
+        // disputes it.
+        let mut contested = None;
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
+        let pending = main.as_ref().filter(|d| d.value.get("train").is_some());
         let known = main.as_ref().and_then(|d| known_main(&d.value));
         let main = main.as_ref().and_then(|d| d.value["main"].as_str());
         // Read the queue even without a step, as before the signoff (#3389).
@@ -977,9 +1139,14 @@ impl Handling<'_> {
         if let Some(now) = &visit {
             let listed = landing::listed(hub, task, now.pr, &now.head).await?;
             newer = landing::in_force(listed.as_ref(), &j.row, now);
-            if self.follow(&mut j.row, now, listed) {
+            if self.follow(hub, &mut j.row, now, listed).await? {
                 rev = j.save(hub, Some(rev)).await?;
             }
+        }
+        if let Some(saved) = pending
+            && Box::pin(train::defers(hub, &saved.value, &j.row, newer.as_deref())).await?
+        {
+            return Ok(ControlFlow::Break(None));
         }
         let newer = newer.as_deref();
         if sendback.is_some()
@@ -1014,14 +1181,7 @@ impl Handling<'_> {
                 .as_ref()
                 .and_then(|s| s.key().ok())
                 .is_some_and(|key| contributors.as_ref().is_ok_and(|a| !a.contains(&key)));
-            j.row.proofs.restore(&mut snapshot);
-            // A retry competes for its own reservation, never against it.
-            if let Some(order) = &j.row.routing.review
-                && let Some((w, b)) = &order.intent.reviewer
-                && snapshot.pending.get(w) == Some(b)
-            {
-                snapshot.pending.remove(w);
-            }
+            j.row.restore_review_proofs(&mut snapshot);
             let mut work = j.row.work.clone();
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
@@ -1029,34 +1189,30 @@ impl Handling<'_> {
             self.reading.restore(hub, task, &mut snapshot).await?;
             let usage = self.reading.usage(hub).await?;
             let signed_out = allowance::signed_out(hub).await?;
+            // List waits using the same instant at which the picker saw the limit.
+            let now = hub.clock().now();
             if j.row.routing.quota.is_some() {
-                spent = rules.spent(&usage, &signed_out, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, now);
             }
             let pool = Pool {
                 rules: &rules,
                 snapshot: &snapshot,
                 usage: &usage,
                 signed_out: &signed_out,
-                now: hub.clock().now(),
+                now,
             };
-            let check = |main, carry| {
-                let (row, landing) = (&j.row, &self.landing);
-                let after = row.routing.signoff_after(visit.as_ref());
-                row.proofs
-                    .check(task, c, &row.review, &pool, landing, main, carry, after)
+            let checks = ReviewChecks {
+                row: &j.row,
+                candidate: c,
+                rules: &rules,
+                snapshot: &snapshot,
+                landing: &self.landing,
+                after: j.row.routing.signoff_after(visit.as_ref()),
+                denied: j.row.routing.denied(visit.as_ref()),
             };
-            let denied = j.row.routing.denied(visit.as_ref());
-            // The lander names `main` only for an ask, and the first ask needs
-            // a review (#3386). Until it does, go by the newest review's own
-            // checkout. The lander judges the ask against the real `main`.
-            let assumed = match main {
-                Some(_) => None,
-                None => check(None, None)
-                    .ok()
-                    .and_then(|facts| facts.checkout_main(denied)),
-            };
+            let assumed = checks.assumed_main(main);
             let base = main.or(assumed.as_deref());
-            let checked = check(base, None);
+            let checked = checks.check(base, None);
             if !j.row.routing.repeated.is_empty() {
                 let found = j.row.disputes(c, checked.as_ref().ok(), (known, newer));
                 let later = std::mem::take(&mut j.row.routing.repeated);
@@ -1082,14 +1238,26 @@ impl Handling<'_> {
             if let Some(d) = dispute {
                 // No other account can answer it.
                 let own = d.offer(task, &snapshot);
-                spent = rules.spent(&usage, &signed_out, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, now);
                 spent.retain(|o| own.as_ref() == Some(o));
             }
             if let Ok(facts) = &checked {
                 known_reviewers = facts.reviewers();
             }
+            // Under any other bar the lander wants no sign-off, so an objection
+            // holds nothing.
+            let withheld = match &checked {
+                Ok(facts) => facts.withheld,
+                Err(_) => {
+                    let after = j.row.review.evidence_after();
+                    j.row.proofs.withheld(c.pr, &c.head, after)
+                }
+            };
+            let withheld = withheld
+                .filter(|_| c.assessment.bar == Some(Bar::Architect))
+                .cloned();
             if sendback.is_none() {
-                let objections: Vec<_> = checked
+                let mut objections: Vec<_> = checked
                     .as_ref()
                     .ok()
                     .filter(|facts| !facts.conflict)
@@ -1101,6 +1269,9 @@ impl Handling<'_> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(o.place());
+                let told = withheld.as_ref().filter(undisputed);
+                objections.extend(told.map(Withheld::objection));
                 // The implementor that takes over must leave the reviewer
                 // that may still be bound independent. Settle that bind first.
                 if let Some(order) = &j.row.routing.review
@@ -1127,16 +1298,35 @@ impl Handling<'_> {
                     &tuning,
                 )
                 .await?;
+                // An objection that the author cannot answer, sent alone, would
+                // keep the reviewer from the answer to a dispute. It waits.
+                let alone = objections.len() == 1 && j.row.faults(entry).is_empty();
+                if dispute.is_some() && alone {
+                    sendback = sendback.filter(|back| !back.untold);
+                }
                 let at = rules_doc.revision;
                 sendback = j.row.or_told(sendback, c, &rules, at, &tuning);
             }
+            let objected = withheld.is_some();
+            contested = withheld.and_then(|o| {
+                let ready = j.row.routing.contested(o.place())?;
+                Some((o, ready))
+            });
             let signed = c.assessment.bar != Some(Bar::Architect)
                 || checked.as_ref().is_ok_and(|v| v.signed);
-            if !signed {
+            // The author has an objection that no Ready disputes. The architect
+            // is asked again at a new head, or once a Ready at this one does.
+            if !signed && (contested.is_some() || !objected) {
                 signoff = Some(if independent {
-                    let mut why = "architect bar applies".to_owned();
-                    let after = j.row.routing.signoff_after(visit.as_ref());
-                    if after > 0 {
+                    let mut why = match &contested {
+                        Some((o, ready)) => dispute::sign_again(o, *ready),
+                        None => "architect bar applies".to_owned(),
+                    };
+                    let after = j.row.routing.signoff_after(visit.as_ref()).seq;
+                    // With an objection, that is why the lander finds none,
+                    // unless a signoff has answered it since.
+                    let refused = checked.as_ref().is_ok_and(|v| v.signoff_refused);
+                    if after > 0 && (contested.is_none() || refused) {
                         why += &format!(
                             "; the lander finds no signoff that counts (EVT {after}): sign again, a copy of the same text does not count"
                         );
@@ -1167,10 +1357,11 @@ impl Handling<'_> {
                 None
             };
             // Ask the lander before another review of what may still carry.
-            let reviewed = [None, Some(denied)]
+            let reviewed = checks
+                .carries()
                 .into_iter()
                 .filter(|_| sendback.is_none() && dispute.is_none())
-                .filter_map(|carry| check(base, carry).ok())
+                .filter_map(|carry| checks.check(base, carry).ok())
                 .find(|facts| {
                     let held = contract_read::held(read, facts);
                     landing::reviewed(doc.as_ref(), facts, &tuning, &held)
@@ -1179,7 +1370,7 @@ impl Handling<'_> {
             let mut last = false;
             evidence = reviewed
                 .filter(|_| signed && read.is_none_or(|r| r.open()))
-                .map(|facts| facts.evidence.max(c.ready_at));
+                .map(|facts| (facts.evidence.max(c.ready_at), facts.newest));
             if sendback.is_none()
                 && let Some(why) = j.row.routing.broken(visit.as_ref())
             {
@@ -1195,7 +1386,7 @@ impl Handling<'_> {
                     if let Some(d) = dispute {
                         return Ok(Some(dispute::ask(&j.row, c, d, &facts, &pool, &tuning)));
                     }
-                    let open = facts.open_finding.then(|| facts.last_finding()).flatten();
+                    let open = facts.open_finding;
                     let next = match &doc {
                         Some(doc) => {
                             plan_item(&j.row, c, doc, &facts, &pool, base, tuning, read, &mut last)?
@@ -1239,8 +1430,10 @@ impl Handling<'_> {
             // Any account that is back can help, also where a full one is the
             // first cause. A dispute waits for its own.
             let mut asked = [&review, &sendback].into_iter().flatten();
-            if dispute.is_none() && asked.any(|i| i.waits.is_some()) {
-                spent = rules.spent(&usage, &signed_out, hub.clock().now());
+            if dispute.is_none()
+                && asked.any(|i| matches!(i.waits, Some(For::Room | For::Allowance)))
+            {
+                spent = rules.spent(&usage, &signed_out, now);
             }
         }
         if j.row.routing.waits_for_account() || !spent.is_empty() {
@@ -1254,27 +1447,49 @@ impl Handling<'_> {
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;
         }
-        let ask = candidate.as_ref().zip(evidence).map(|(c, evidence)| Ask {
-            change: c,
-            evidence,
-            rules: rules_doc.revision,
-            main,
-            known,
-            limits: Limits::new(&rules, &tuning),
-            now: hub.clock().now(),
-        });
+        let ask = candidate
+            .as_ref()
+            .zip(evidence)
+            .map(|(c, (evidence, newest))| Ask {
+                change: c,
+                evidence,
+                newest: newest.or_newer(j.row.review.ready_place(task, &rules, c)),
+                rules: rules_doc.revision,
+                main,
+                known,
+                limits: Limits::new(&rules, &tuning),
+                now: hub.clock().now(),
+            });
+        let mut unrun_alert = false;
         if !held
             && let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
-            && let Some(why) = j.row.routing.attention(task, ask, visit.as_ref(), dropped)
+            && let Some(why) = j.row.routing.attention(task, ask, Some(now), dropped)
         {
-            j.row.routing.told_controller();
-            review = Some(Intent::escalate(
-                ask.change,
-                &rules,
-                why.into(),
-                tuning.escalation_bytes,
-            ));
+            let intent = Intent::escalate(ask.change, &rules, why.into(), tuning.escalation_bytes);
+            let told = j.row.routing.unrun_told(now);
+            let saved = j.row.routing.review.as_ref().filter(|order| {
+                if !now.holds(order.visit) {
+                    return false;
+                }
+                let mut want = intent.clone();
+                want.recipient = order.intent.recipient.clone();
+                order.matches(&want, None)
+            });
+            let due = match saved {
+                _ if told != Some(true) => true,
+                Some(order) if order.intent.recipient == intent.recipient => true,
+                // A new controller may take an alert whose decision is still
+                // unpublished. Once published, the decision fixes its recipient.
+                Some(order) if !order.sent => {
+                    published(hub, &order.decision(task), None).await?.is_none()
+                }
+                _ => false,
+            };
+            if due {
+                unrun_alert = told.is_some();
+                review = Some(intent);
+            }
         }
         for (slot, want) in [
             (Slot::Signoff, signoff),
@@ -1312,12 +1527,12 @@ impl Handling<'_> {
             }
             // Its turn is over with no answer, so the same request is due again.
             let unread = reviewing && j.row.routing.unread(old.as_ref());
+            let unrun_alert = reviewing && unrun_alert;
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    !(reviewing && early)
-                        && !unread
-                        && visit.as_ref().is_some_and(|v| v.holds(o.visit))
-                        && o.matches(i, rules_doc.revision)
+                    visit.as_ref().is_some_and(|v| v.holds(o.visit))
+                        && (unrun_alert || !(unread || reviewing && early))
+                        && o.matches(i, (!unrun_alert).then_some(rules_doc.revision))
                 }
                 (None, None) => true,
                 _ => false,
@@ -1416,6 +1631,14 @@ impl Handling<'_> {
                 {
                     i.words = Some(dispute::words(hub, said_at, &i.head, &tuning).await?);
                 }
+                if let Some(i) = &mut want
+                    && i.action == "signoff"
+                    && let Some((o, ready)) = &contested
+                {
+                    let objection = dispute::objected(hub, o, &tuning).await?;
+                    let answer = dispute::words(hub, *ready, &i.head, &tuning).await?;
+                    i.words = Some(objection + &answer);
+                }
                 let next = want.map(|intent| {
                     let bind = intent.reviewer.as_ref().is_some_and(|(w, b)| {
                         snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
@@ -1462,6 +1685,9 @@ impl Handling<'_> {
                 j.row.routing.waiting = None;
                 j.row.routing.blocked = None;
             }
+            if unrun_alert {
+                j.row.routing.told_controller();
+            }
             rev = j.save(hub, Some(rev)).await?;
             let revision = rules_doc.revision;
             let done =
@@ -1471,7 +1697,7 @@ impl Handling<'_> {
                     j.row.routing.slot(slot).as_mut().unwrap().sent = true;
                     j.row.sent_back(&order);
                     if reviewing && order.intent.action == "review" {
-                        j.row.routing.quota = None;
+                        j.row.routing.retire_review_retry();
                     }
                 }
                 Delivery::Pending => continue,
@@ -1678,6 +1904,22 @@ impl Handling<'_> {
                 j.row
                     .proofs
                     .sent(seq, order.trigger, &order.intent.head, order.visit, w, b)
+            }
+        }
+        if order.intent.action == "escalate" && order.intent.waits == Some(For::Family) {
+            // Record the family wait after the alarm so it is the visible wait.
+            let park = Draft::new(
+                "evt.coordinator.decision",
+                json!({"trigger":order.trigger,"action":"park","rule":"ready-review",
+                    "state":"applied","for":"family","to":null,"candidates":[],
+                    "reason":order.intent.reason}),
+            )
+            .v(2)
+            .id(format!("family-{}", order.id))
+            .about(order.about(&j.row.task));
+            if published(hub, &park, None).await?.is_none() {
+                check(*rev).await?;
+                hub.publish(park).await?;
             }
         }
         Ok(Delivery::Sent)

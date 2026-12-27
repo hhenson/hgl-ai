@@ -17,7 +17,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use hgl_ai_kit::adaptor::stamp::account_fingerprint;
-use hgl_ai_kit::adaptor::unattended;
 use hgl_ai_kit::clock::utc_stamp;
 
 /// Source lines kept that did not parse, at most (v2 `MAX_UNPARSED`).
@@ -290,6 +289,7 @@ pub struct Sources<'a> {
     pub claude: &'a Path,
     pub dir: &'a Path,
     pub timeout: Duration,
+    pub cleanup: super::child::Cleanup,
 }
 
 /// `usage`: the login's record. A login with no saved credentials is not signed in,
@@ -319,36 +319,39 @@ pub async fn collect(src: &Sources<'_>, host: &str, login: &str) -> Result<Usage
     })
 }
 
+/// The home directory of `env`, where a call apart from a turn runs.
+pub(super) fn home(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Option<&Path> {
+    env.iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| Path::new(v))
+        .filter(|h| h.is_dir())
+}
+
 /// Run the CLI (stdin closed, in the home directory) under the login and return its
 /// standard output. Never relay a CLI diagnostic, which may contain an OAuth URL or
 /// credential.
 pub(super) async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped> {
     use super::child::{Failure, output};
     const LIMIT: usize = 128 * 1024;
-    let mut cmd = unattended::command(src.claude, src.env, super::UNATTENDED)
+    let mut cmd = super::keychain::command(src.claude, src.env, home(src.env))
         .map_err(|_| Skipped::new("cannot prepare CLI"))?;
     cmd.env(super::VARIABLE, src.dir)
         .args(args)
         .stderr(std::process::Stdio::null());
-    if let Some(h) = src
-        .env
-        .iter()
-        .find(|(k, _)| k == "HOME")
-        .map(|(_, v)| v)
-        .filter(|h| Path::new(h).is_dir())
-    {
-        cmd.current_dir(h);
-    }
-    let (ok, bytes) = output(cmd, LIMIT, src.timeout).await.map_err(|e| {
-        Skipped::new(match e {
-            Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => "CLI is not installed",
-            Failure::Start(_) => "could not start CLI",
-            Failure::Read(_) => "could not read CLI output",
-            Failure::Wait(_) => "could not wait for CLI",
-            Failure::TooLarge => "CLI output too large",
-            Failure::TimedOut => "CLI check timed out",
-        })
-    })?;
+    let (ok, bytes) = output(cmd, LIMIT, src.timeout, src.cleanup)
+        .await
+        .map_err(|e| {
+            Skipped::new(match e {
+                Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    "CLI is not installed"
+                }
+                Failure::Start(_) => "could not start CLI",
+                Failure::Read(_) => "could not read CLI output",
+                Failure::Wait(_) => "could not wait for CLI",
+                Failure::TooLarge => "CLI output too large",
+                Failure::TimedOut => "CLI check timed out",
+            })
+        })?;
     if !ok {
         return Err(Skipped::new(if args == ["auth", "status"] {
             "not signed in"

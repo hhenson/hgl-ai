@@ -1,4 +1,3 @@
-//! Shared bare clones, worktrees, local task records and salvage.
 mod checkout;
 pub mod command;
 mod confined;
@@ -182,6 +181,7 @@ struct ReviewOf<'a> {
     head: &'a str,
     base: Option<&'a str>,
     stamp: Option<&'a crate::ReviewStamp>,
+    staged: Option<&'a place::Place>,
 }
 
 impl Trees {
@@ -341,6 +341,7 @@ impl Trees {
                     head,
                     base: base.as_deref(),
                     stamp: stamp.as_ref(),
+                    staged: None,
                 },
             ),
         };
@@ -633,7 +634,12 @@ impl Trees {
         task: &TaskKey,
         review: ReviewOf<'_>,
     ) -> Result<TaskFile> {
-        let ReviewOf { head, base, stamp } = review;
+        let ReviewOf {
+            head,
+            base,
+            stamp,
+            staged,
+        } = review;
         crate::check_head(head).map_err(|e| TreeError::Invalid(e.to_string()))?;
         let src = dir.join("src");
         if !self.has_commit(clone, head)? {
@@ -688,7 +694,15 @@ impl Trees {
             ));
         }
         let mut conflicts = Vec::new();
-        if main != head {
+        if let Some(place) = staged {
+            // HEAD is now on main, so replacing the previous proof is safe.
+            // A stop after the fast-forward can precede even task.json.
+            if place.suffix.is_none() {
+                place.keep_head(head)?;
+            }
+            self.git
+                .run(&src, ["--no-replace-objects", "merge", "--ff-only", head])?;
+        } else if main != head {
             let msg = format!("Review merge of {} onto {}", &head[..12], &main[..12]);
             let args = [
                 "-c",
@@ -2373,9 +2387,11 @@ pub mod testing {
     }
 }
 
-#[cfg(all(test, feature = "integration"))]
-#[path = "tests.rs"]
-mod integration;
+crate::integration_items! {
+    #[cfg(all(test, feature = "integration"))]
+    #[path = "../integration/repository.rs"]
+    mod integration;
+}
 #[cfg(all(test, feature = "integration"))]
 mod legacy_fixture;
 #[cfg(all(test, feature = "integration"))]
@@ -2399,3 +2415,5 @@ mod tests {
         assert!(!held_open_or_age(Ok(false), None));
     }
 }
+
+include!("../../../ci/v3-unit.rs");

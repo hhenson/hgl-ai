@@ -147,7 +147,7 @@ impl Worker {
             ensure!(self.leads(h).await?, "successor took over");
             let mut d = get(h, id).await?;
             if !pending(&d.value) {
-                self.kept.add(&d.value);
+                self.keep(h, &d.value).await;
                 return publish(h, &d.value).await;
             }
             self.check_owner(&d.value)?;

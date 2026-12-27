@@ -64,7 +64,7 @@ pub struct Mark {
     pub at: String,
     /// The repository's receiver that it was made for.
     pub receiver: String,
-    /// It came with a landing (`landing-attempt.v1`). Else it moved alone, as a fence.
+    /// It came with a landing (`landing-attempt.v1`, or v2 for a train). Else it moved alone, as a fence.
     pub lands: bool,
 }
 
@@ -135,7 +135,10 @@ impl Request {
         let stated = text.strip_prefix("lander mark\n\n");
         let stated = stated.and_then(|t| serde_json::from_str::<Value>(t.trim()).ok());
         let stated = stated
-            .filter(|s| crate::reader::accepts("landing-attempt.v1", s))
+            .filter(|s| {
+                let known = ["landing-attempt.v1", "landing-attempt.v2"];
+                known.iter().any(|id| crate::reader::accepts(id, s))
+            })
             .context("v3's mark states no attempt that this version knows")?;
         Ok(Some(Mark {
             at,
@@ -434,9 +437,23 @@ mod tests {
             "by": "override",
         });
         assert!(step(&forge, &r).unwrap().mark.unwrap().lands);
+        // A train is a landing too.
+        let train =
+            include_str!("../../../../contracts/lander/landing-attempt.v2.examples/ok/train.json");
+        let train: Value = serde_json::from_str(train).unwrap();
+        forge.mark.replace(train.clone());
+        let mark = step(&forge, &r).unwrap().mark.unwrap();
+        assert!(mark.lands);
+        assert_eq!(mark.receiver, train["receiver"].as_str().unwrap());
         // One that says nothing is not taken for a fence.
-        forge.mark.replace(json!({"v": 2, "nonce": "n"}));
-        assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
+        let mut later = train.clone();
+        later["v"] = 3.into();
+        let mut empty = train;
+        empty.as_object_mut().unwrap().remove("land");
+        for unknown in [later, empty, json!({"v": 2, "nonce": "n"})] {
+            forge.mark.replace(unknown);
+            assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
+        }
         forge.mark.replace(Value::Null);
         assert_eq!(step(&forge, &r).unwrap().mark, None);
     }

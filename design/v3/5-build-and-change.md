@@ -304,6 +304,6 @@ To be measured on the first units; none of this is measured yet.
   inside it (page 1).
 - A unit owns a few of today's steps, not 57 of them. No single step of today's recipe has
   a median over 4.6 minutes on Linux or 7.9 on macOS.
-- The 13 units that run only on the hub host have no macOS gate, once their records have
+- The 14 units that run only on the hub host have no macOS gate, once their records have
   landed and their rows are set in the landing settings. Today the median change waits 44
   to 49 minutes for it.

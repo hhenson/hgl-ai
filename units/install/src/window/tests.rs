@@ -1133,3 +1133,36 @@ fn the_record_has_both_lists_before_and_after_each_write() {
     w.record.read_back(&w.seen.rule);
     assert_ne!(w.record.writes[1].after, Some(lists(&[], &["v2-bot"])));
 }
+
+/// Each landing of a train names the `main` after all of them.
+#[tokio::test]
+async fn a_train_is_stated_only_with_its_last_landing() {
+    let (memory, _) = MemoryHub::scripted();
+    let hub = memory.connect("lander");
+    let examples = [
+        include_str!(
+            "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/train-first.json"
+        ),
+        include_str!(
+            "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/train-second.json"
+        ),
+        include_str!(
+            "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/train-final.json"
+        ),
+    ];
+    let mut read = Checkpoint::default();
+    for (n, text) in examples.into_iter().enumerate() {
+        let event: Value = serde_json::from_str(text).unwrap();
+        let body = event["body"].clone();
+        let main = body["merge"]["resulting_main"].as_str().map(str::to_owned);
+        assert!(main.is_some() && reader::accepts("evt.lander.landed.v1", &body));
+        let draft = Draft::new(LANDED, body).about(About {
+            repo: Some("one".into()),
+            ..About::default()
+        });
+        hub.publish(draft).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+        read = statements(&hub, "one", &read, deadline).await.unwrap().read;
+        assert_eq!(read.stated, main.filter(|_| n == 2), "landing {n}");
+    }
+}

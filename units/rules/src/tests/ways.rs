@@ -111,7 +111,9 @@ async fn each_check_of_a_wake_refuses_with_its_reason() {
     {
         let m = set(&format!("bad{i}"), "wakes", wakes(row));
         refused(&ctx, &m, why).await;
-        refused(&ctx, &tapped(m), why).await;
+        let mut approved = tapped(m);
+        approved.env.id.push_str("-tap");
+        refused(&ctx, &approved, why).await;
     }
     // The shape's own checks still hold.
     let shape = json!({"event":"evt.deploy.rolled_back","stage":"beside"});
@@ -156,7 +158,8 @@ async fn only_the_owners_tap_and_the_operator_set_a_line() {
     ] {
         let only = format!("only the owner and the operator may set {section}");
         refused(&ctx, &controller(m.clone()), &only).await;
-        let m = from("owner", m);
+        let mut m = from("owner", m);
+        m.env.id.push_str("-table");
         refused(&ctx, &m, "needs a tap by the owner").await;
         let reply = Rules.request(&ctx, &m).await;
         assert_eq!(reply.value, Some(json!({"needs":"tap"})));

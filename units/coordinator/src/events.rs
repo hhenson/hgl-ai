@@ -42,6 +42,7 @@ pub(crate) struct NotRun {
     pub test: bool,
     /// The build or the run.
     pub id: String,
+    pub retry_of: Option<String>,
     /// The worker's first ask. It is the same after each new try.
     pub ask: Option<String>,
     pub head: Option<String>,
@@ -116,6 +117,18 @@ impl Said {
     }
 }
 
+/// A role's ask for a debugger or a test writer.
+pub(crate) struct HelperAsk {
+    /// The envelope ID, by which the bridge knows the wait.
+    pub id: String,
+    pub task: Task,
+    pub asker: Seat,
+    /// For tests, and not for a debug.
+    pub tests: bool,
+    /// `build` or `run`, and its ID.
+    pub work: (&'static str, String),
+}
+
 pub(crate) enum Fact {
     Rules,
     Receipt(Task, Box<crate::proof::Seen>),
@@ -139,6 +152,8 @@ pub(crate) enum Fact {
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
+    /// An architect objects to a head. Without a task its PR names it.
+    Withheld(Option<Task>, Box<crate::proof::Withheld>),
     // A worker's own build or test run was not run.
     NotRun(Box<NotRun>),
     /// The designer's answer to a contract read.
@@ -163,6 +178,8 @@ pub(crate) enum Fact {
     /// A question to the owner holds the task, which has a worker.
     Asked(Task),
     Done(Worker, String),
+    /// A role asks for a helper.
+    HelperAsked(Box<HelperAsk>),
     Other,
 }
 
@@ -186,8 +203,10 @@ impl Fact {
             | Self::Asked(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
+            Self::Withheld(t, _) => t.as_ref(),
             Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::NotRun(n) => Some(&n.worker.task),
+            Self::HelperAsked(a) => Some(&a.task),
             Self::Rules
             | Self::Allowance
             | Self::Reading(_)
@@ -649,6 +668,9 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             if let Some((task, said)) = Said::read(m, true)? {
                 return Ok(Fact::Said(task, Box::new(said)));
             }
+            if let Some((task, said)) = crate::proof::Withheld::read(m) {
+                return Ok(Fact::Withheld(task, Box::new(said)));
+            }
             // A control seat's own words must never be escalated back to it.
             let Some(seat @ Seat::Worker { .. }) = m.env.seat_parts.as_ref().map(|p| &p.seat)
             else {
@@ -680,6 +702,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 worker,
                 test,
                 id: text("id").filter(|id| is_id(id)).context("missing id")?,
+                retry_of: text("retry_of"),
                 ask: a.ask.clone(),
                 head: a.head.clone(),
                 cause: text("not_run_cause"),
@@ -709,6 +732,30 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 _ => bail!("wrong role for completion"),
             };
             Ok(Fact::Done(task(about.issue)?.worker(role), ask.into()))
+        }
+        ("evt.roles.asked", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.roles.asked.v1", b),
+                "invalid ask for a helper"
+            );
+            let task = task(about()?.issue)?;
+            let asker = m.env.from_seat().context("missing asker")?;
+            if let Seat::Worker { repo, issue, .. } | Seat::Topic { repo, issue, .. } = &asker {
+                ensure!(
+                    *repo == task.repo && *issue == task.issue,
+                    "ask for another task"
+                );
+            }
+            let work = ["build", "run"]
+                .into_iter()
+                .find_map(|field| Some((field, b[field].as_str()?.to_owned())));
+            Ok(Fact::HelperAsked(Box::new(HelperAsk {
+                id: m.env.id.clone(),
+                task,
+                asker,
+                tests: b["ask"] == "tests",
+                work: work.context("missing work")?,
+            })))
         }
         ("evt.coordinator.decision", 2) if m.env.sender == "coordinator" => {
             ensure!(

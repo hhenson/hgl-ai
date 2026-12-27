@@ -1,6 +1,6 @@
-//! `hgl-ai release status`, `plan REPO`, `prepare REPO [VERSION]`, `sync REPO`, `again REPO`,
-//! `withdraw REPO`, `abandon REPO VERSION`, `override` ([`crate::way`]) and `github-proof REPO`.
-//! The first two only read; the last runs in the unit's login, which has the App's
+//! `hgl-ai release status [REPO]`, `intake [REPO]`, `plan REPO`, `prepare REPO [VERSION]`,
+//! `sync REPO`, `again REPO`, `withdraw REPO`, `abandon REPO VERSION`, `override`
+//! ([`crate::way`]) and `github-proof REPO`. The first three only read; the last runs in the unit's login, which has the App's
 //! key ([`crate::github::proof`]). The others ask the service.
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -21,7 +21,8 @@ use crate::{
     way::{self, Order},
 };
 
-const TEXT: &str = "usage: hgl-ai release <serve|status [--wait 10s]|plan REPO\
+const TEXT: &str = "usage: hgl-ai release <serve|status [REPO] [--wait 10s] [--json]\
+     |intake [REPO] [--json]|plan REPO\
      |prepare REPO [VERSION] [--wait 15m]|sync REPO [--wait 15m]|again REPO [--wait 15m]\
      |withdraw REPO [--reason REASON] [--wait 15m]\
      |abandon REPO VERSION [--reason REASON] [--wait 15m]|override [WAY ITEM ...]\
@@ -31,9 +32,13 @@ const TEXT: &str = "usage: hgl-ai release <serve|status [--wait 10s]|plan REPO\
 pub enum Cmd {
     Serve,
     Status {
+        /// Only this one. `None`: every repository.
+        repo: Option<String>,
         /// How long the service has to say how the sync stands.
         wait: Duration,
     },
+    /// What was taken in from GitHub, of one repository or of all.
+    Intake(Option<String>),
     Plan(String),
     Prepare {
         repo: String,
@@ -77,10 +82,12 @@ pub fn parse(ctx: &Ctx) -> Result<Cmd> {
     match args.strip_prefix(&["release"]).unwrap_or(&args) {
         [] if args.is_empty() => Ok(Cmd::Serve),
         ["serve"] => Ok(Cmd::Serve),
-        ["status", rest @ ..] => match words(rest, Duration::seconds(10)).map_err(usage)? {
-            (names, wait) if names.is_empty() => Ok(Cmd::Status { wait }),
-            _ => Err(usage("status takes no name".into())),
-        },
+        ["status", rest @ ..] => {
+            let (names, wait) = words(rest, Duration::seconds(10)).map_err(usage)?;
+            let repo = one_or_all("status", &names).map_err(usage)?;
+            Ok(Cmd::Status { repo, wait })
+        }
+        ["intake", rest @ ..] => one_or_all("intake", rest).map(Cmd::Intake).map_err(usage),
         ["plan", repo] if is_repo(repo) => Ok(Cmd::Plan((*repo).to_owned())),
         ["plan", _] => Err(usage("REPO is not a repository name".into())),
         ["plan"] => Err(usage("plan needs a repository".into())),
@@ -101,6 +108,18 @@ pub fn parse(ctx: &Ctx) -> Result<Cmd> {
         ["github-proof", ..] => Err(usage("github-proof needs a scratch repository".into())),
         [] => Err(usage("release needs a command".into())),
         _ => Err(usage("unknown command".into())),
+    }
+}
+
+/// The one repository that a view is narrowed to, or `None` for all.
+fn one_or_all(command: &str, names: &[&str]) -> Result<Option<String>, String> {
+    match names {
+        // A repository name can begin so, and an option that is not known is none.
+        _ if names.iter().any(|name| name.starts_with('-')) => Err("unknown option".into()),
+        [] => Ok(None),
+        [repo] if is_repo(repo) => Ok(Some((*repo).to_owned())),
+        [_] => Err("REPO is not a repository name".into()),
+        _ => Err(format!("{command} takes at most one repository")),
     }
 }
 
@@ -252,8 +271,13 @@ pub fn plan(list: &List, repo: &str) -> Result<Done> {
 }
 
 /// The runs are on the hub. How the sync stands only the service knows, so it is asked, and
-/// the runs are shown also where it does not answer.
-pub async fn status(hub: &dyn Hub, list: &List, wait: Duration) -> Result<Done> {
+/// the runs are shown also where it does not answer. `repo`: only this one.
+pub async fn status(
+    hub: &dyn Hub,
+    list: &List,
+    repo: Option<&str>,
+    wait: Duration,
+) -> Result<Done> {
     let synced = status::synced(hub, wait).await;
-    status::status(hub, list, &synced).await
+    status::narrowed(hub, list, &synced, repo).await
 }

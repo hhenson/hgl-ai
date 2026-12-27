@@ -1,4 +1,4 @@
-//! v2 picker, rotation and admission scenarios on the v3 rows.
+// v2 picker, rotation and admission scenarios on the v3 rows.
 use hgl_ai_coordinator::*;
 use hgl_ai_kit::clock::parse_stamp;
 use serde_json::{Value, json};
@@ -6,10 +6,20 @@ use std::collections::BTreeSet;
 
 #[path = "unit/accounts.rs"]
 mod accounts;
+#[path = "unit/accounts_cli.rs"]
+mod accounts_cli;
+#[path = "unit/blocked_cli.rs"]
+mod blocked_cli;
 #[path = "unit/cause.rs"]
 mod cause;
+#[path = "unit/faulty_read_hub.rs"]
+mod faulty_read_hub;
+#[path = "unit/health_cli.rs"]
+mod health_cli;
 #[path = "unit/review_failover.rs"]
 mod review_failover;
+#[path = "unit/triage_cli.rs"]
+mod triage_cli;
 
 const NOW: &str = "20261214T180000Z";
 const CLASS: Complexity = Complexity::Standard;
@@ -1115,6 +1125,22 @@ fn an_existing_review_conflict_allows_an_unrelated_replacement_author() {
 }
 
 #[test]
+fn a_bound_review_conflict_does_not_park_an_unrelated_assignment() {
+    for role in ["review", "review-retired"] {
+        let mut f = fixtures();
+        f.bound(1, "impl", "a", "balanced");
+        f.bound(1, role, "c", "frontier");
+        f.wrote("two");
+        // The current role has an independent replacement on c. The retired
+        // role has no offers. Neither binding can be moved by task 2's pick.
+        f.rules.mix[1]
+            .models
+            .push(serde_json::from_value(offer("final", &["c"])).unwrap());
+        assert!(f.select(2, "impl").is_ok(), "{role}");
+    }
+}
+
+#[test]
 fn a_fresh_reading_at_or_over_the_limit_blocks_until_it_drops() {
     let mut f = fixtures();
     f.rotation();
@@ -1558,3 +1584,5 @@ fn a_row_of_the_mix_without_a_stage_holds_no_change_up_once_the_writer_may_revie
         assert_eq!(f.select(1, "impl").is_ok(), admits);
     }
 }
+
+include!("../../../ci/v3-unit.rs");
