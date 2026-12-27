@@ -2537,7 +2537,10 @@ mod tests {
         let matched = &job.request["notes"][0]["matched"];
         assert_eq!(matched["id"], "ask-a");
         assert_eq!(matched["ref"], id);
-        assert_eq!(&admitted.value["turn"]["matched"]["current-result"], matched);
+        assert_eq!(
+            &admitted.value["turn"]["matched"]["current-result"],
+            matched
+        );
 
         // Simulate the seat after the turn ends, keeping the note's durable end.
         let mut idle = admitted.value;
