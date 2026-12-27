@@ -1401,6 +1401,7 @@ impl Sorter<'_> {
         // Without its row the gate is asked for again.
         let sound = |gate: &AskedOn| crate::git::full_head(&gate.main);
         kept.gates = last_of_each(rows(raw, "gates", sound, dropped), dropped);
+        kept.train_place = raw["train_place"] == true;
         kept.train = rows(
             raw,
             "train",

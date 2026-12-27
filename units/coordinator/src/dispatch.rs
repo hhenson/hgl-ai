@@ -366,6 +366,15 @@ impl Row {
         }
     }
 
+    /// Find the EVT of each place that an earlier version saved without it,
+    /// where a step compares it with the lander's answers.
+    async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+        self.refusals.date(hub).await?;
+        self.proofs.date(hub, &self.task).await?;
+        self.review.date(hub).await?;
+        self.routing.date(hub, &self.refusals).await
+    }
+
     /// State reads the same events and can be behind. That ends by itself, so
     /// it holds up no other task (#3559). An offer of room tries it too.
     fn await_state(&mut self, through: u64) {
@@ -559,6 +568,7 @@ impl Journal {
         };
         journal.reading = reading.clone();
         journal.loaded = loaded;
+        journal.row.date(hub).await?;
         // A stop after saving a refusal leaves its timer or the next request
         // to publish the wake before anything can replace the wait.
         journal.row.renew_wait(hub).await?;
@@ -2076,7 +2086,7 @@ impl Handling<'_> {
             Some(first) => first,
             None => m,
         };
-        let fact = match fact(m) {
+        let mut fact = match fact(m) {
             Ok(Fact::Pull(mut o)) => {
                 o.indexed = original.is_some();
                 Fact::Pull(o)
@@ -2084,6 +2094,18 @@ impl Handling<'_> {
             Ok(f) => f,
             Err(e) => return Err(Handled::Refused(e.to_string())),
         };
+        // Their order is told across a remade EVT.
+        let origin = match &mut fact {
+            Fact::Lander(a) => Some(&mut a.origin),
+            Fact::Refusal(r) => Some(&mut r.origin),
+            Fact::Receipt(_, seen) => Some(&mut seen.origin),
+            Fact::Withheld(_, said) => Some(&mut said.origin),
+            _ => None,
+        };
+        if let Some(origin) = origin {
+            let read = crate::evt::Origin::read(hub, m).await;
+            *origin = Some(read.map_err(|e| Handled::Stuck(e.to_string()))?);
+        }
         Ok(vec![(m.clone(), fact)])
     }
 
@@ -2537,7 +2559,8 @@ impl Handling<'_> {
                 false
             }
             Fact::Ready(_) => {
-                match row.review.ready(m) {
+                let origin = crate::evt::Origin::read(hub, m).await?;
+                match row.review.ready(m, origin) {
                     Err(why) => {
                         journal.save(hub, revision).await?;
                         return Ok(Handled::Refused(why.into()));
@@ -2551,7 +2574,7 @@ impl Handling<'_> {
                 false
             }
             Fact::Pull(o) => {
-                let staged = initial.context("missing staged PR")?;
+                let mut staged = initial.context("missing staged PR")?;
                 let pull = if row.closing.retires(Some(o.number)) {
                     let began = row.closing.started;
                     let Some(pull) = row.review.returns(hub, &o, began).await? else {
@@ -2563,6 +2586,7 @@ impl Handling<'_> {
                 } else if row.review.knows(o.number) {
                     staged.pull
                 } else {
+                    staged.date(hub).await?;
                     row.absorb(staged)
                 };
                 match row.review.observe(hub, &o, pull).await? {

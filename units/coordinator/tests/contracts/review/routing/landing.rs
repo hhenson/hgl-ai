@@ -120,12 +120,16 @@ pub(super) fn keeps_contracts(p: &mut Player, unit: &UnitToml) {
 }
 /// A reviewed candidate at HEAD whose land ask the lander accepted and lists.
 async fn queued(edit: impl FnOnce(&mut Value)) -> (Player, UnitToml, Ctx, Answering) {
+    queued_at(edit, 41).await
+}
+/// The same, with its clean receipt at this place.
+async fn queued_at(edit: impl FnOnce(&mut Value), seq: u64) -> (Player, UnitToml, Ctx, Answering) {
     let (p, unit, ctx, m) = setup_route(14, true, false).await;
     revise(&p, "rules", "doc.rules.rules", edit).await;
     let answering = p.answer_requests(&unit).await;
     give(&ctx, &m).await;
     assert!(asked(&p).is_empty());
-    give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    give(&ctx, &receipt(&asks(&p)[0], seq, NEON, "clean")).await;
     assert_eq!(asked(&p).len(), 1);
     queue(&p, asked(&p).first()).await;
     (p, unit, ctx, answering)
@@ -1415,6 +1419,8 @@ mod drops;
 mod entries;
 #[path = "landing_reconcile.rs"]
 mod reconcile;
+#[path = "landing_restored.rs"]
+mod restored;
 #[path = "landing_silence.rs"]
 mod silence;
 #[path = "landing_train.rs"]

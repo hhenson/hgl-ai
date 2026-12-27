@@ -492,3 +492,56 @@ async fn an_objection_with_no_text_leaves_the_reviewer_its_answer_to_a_dispute()
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }
+
+#[tokio::test]
+async fn an_old_signoff_does_not_answer_an_objection_after_evt_is_remade() {
+    let (mut p, unit, ctx, _a) = reviewed().await;
+    give(&ctx, &arch(81, HEAD)).await;
+    assert_eq!(asked(&p).len(), 1);
+    p.clock.advance(chrono::Duration::seconds(1));
+    p.hub.remake_stream("EVT");
+    // Its place is below that of the signoff.
+    let mut objection = against("objection-1");
+    objection.place.seq = 40;
+    give(&ctx, &objection).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert_eq!(requests(&p).len(), 1);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_objection_for_another_task_under_an_old_id_does_not_date_the_unmarked_one() {
+    for issue in [12, 13] {
+        let (mut p, unit, ctx, _a) = reviewed().await;
+        let mut objection = against("objection-1");
+        objection.env.about.as_mut().unwrap().pr = None;
+        objection.place.seq = 81;
+        give(&ctx, &objection).await;
+        assert_eq!(all(&p, "note.sendback").len(), 1);
+        // An earlier version did not save its EVT.
+        revise(&p, "coordinator", "doc.coordinator.pool", |v| {
+            let said = &mut v["row"]["proofs"]["withheld"]["objection-1"];
+            assert!(said.as_object_mut().unwrap().remove("origin").is_some());
+        })
+        .await;
+        p.clock.advance(chrono::Duration::seconds(1));
+        p.hub.remake_stream("EVT");
+        upgrade(&p, 79);
+        objection.env.about.as_mut().unwrap().issue = Some(issue);
+        inject(&p, &mut objection);
+        assert_eq!(objection.place.seq, 81);
+        give(&ctx, &arch(40, HEAD)).await;
+        // The signoff answers the objection only if that is of an earlier EVT.
+        let pool = p
+            .connect("coordinator")
+            .doc_get("doc.coordinator.pool")
+            .await;
+        let row = pool.unwrap().unwrap().value["row"].clone();
+        let origin = &row["proofs"]["withheld"]["objection-1"]["origin"];
+        assert!(origin.is_object());
+        assert_eq!(origin["created"].is_string(), issue == 12, "{issue}");
+        give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+        assert_eq!(asked(&p).len(), usize::from(issue == 13), "{issue}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}

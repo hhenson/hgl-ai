@@ -164,7 +164,7 @@ async fn a_status_before_the_prs_task_is_proved_reaches_the_step() {
 }
 
 /// The lander finds the review to hold, and the signoff so.
-fn signs(seq: u64, signoff: &str) -> Message {
+pub(super) fn signs(seq: u64, signoff: &str) -> Message {
     let mut m = status(seq, MAIN);
     let lines = m.body["lines"].as_array_mut().unwrap();
     let line = lines.iter_mut().find(|l| l["name"] == "sign-off").unwrap();

@@ -1,0 +1,435 @@
+//! Select trains through the normal service loop and live host settings.
+use super::*;
+
+const ROSTER: &str = "doc.lander.trains";
+
+fn enable(run: &Run, batch: u32, trains: u32) -> Result<()> {
+    let file = run.fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&file)?;
+    let text = text.split("[lander.figures]").next().unwrap();
+    let text = text.split("train_repositories").next().unwrap();
+    std::fs::write(file, format!("{text}train_repositories=['demo']\n"))?;
+    run.fleet.figures(&format!(
+        "batch={batch}\ntrains={trains}\nretry_seconds={RETRY}\nlease_seconds={}",
+        3 * RETRY
+    ))
+}
+
+#[tokio::test]
+async fn normal_loop_limits_the_batch_and_waits_for_a_place() -> Result<()> {
+    let work = Work::Planned(TESTS, &[("unit", false)]);
+    let (run, _) = repository_play(TESTS, &["src/a", "src/b", "src/c"], 3, work).await?;
+    enable(&run, 2, 0)?;
+    run.until(|h| {
+        told(h, 36)
+            .last()
+            .is_some_and(|m| row(m, 5).1.contains("figures.trains"))
+    })
+    .await?;
+    assert!(gates(&run.hub).is_empty());
+    enable(&run, 2, 4)?;
+    run.until(|h| {
+        landed(h)
+            && h.writes()
+                .iter()
+                .any(|w| w.name == ROSTER && w.value == json!([]))
+    })
+    .await?;
+    assert_eq!(landings(&run.hub), [34, 35, 36]);
+    let sent = attempts(&run.fleet.rig.primary);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["land"]["members"].as_array().unwrap().len(), 2);
+    assert_eq!(sent[1]["land"]["pr"], 36);
+    let jobs = stated(&run.hub, GATE);
+    assert_eq!(jobs.len(), 4);
+    for job in &jobs[2..] {
+        assert_eq!(job.body["base"], sent[0]["land"]["tip"]);
+    }
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pause_after_restart_drains_before_releasing_the_repository() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    enable(&run, 16, 4)?;
+    run.until(|h| !told(h, 35).is_empty()).await?;
+    let hub = run.fleet.hub("lander");
+    let tip = saved_tip(&run).await?;
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
+    enable(&run, 0, 4)?;
+    let run = run.restarted().await?;
+    idle(&run).await;
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
+    assert!(hub.doc_get(KEY).await?.unwrap().value["train_gate"].is_object());
+    pass_tip(&run, &tip).await?;
+    run.until(|h| {
+        h.writes()
+            .iter()
+            .any(|w| w.name == ROSTER && w.value == json!([]))
+    })
+    .await?;
+    assert!(hub.doc_get(KEY).await?.unwrap().value["train_gate"].is_null());
+    assert_eq!(run.fleet.asks().await?.as_array().unwrap().len(), 2);
+    assert_eq!(gates(&run.hub).len(), 2);
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replacement_pass_does_not_free_a_running_release_test() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    let (members, _) = run.lander.preview_train_gate("demo").await?;
+    let tip = &members[1];
+    pass_tip(&run, tip).await?;
+    let builder = run.fleet.hub("builder");
+    let tester = run.fleet.hub("tester");
+    let first = &stated(&run.hub, GATE)[0];
+    let id = first.body["id"].as_str().unwrap();
+    let key = format!("doc.builder.build.{id}");
+    let mut build = builder.doc_get(&key).await?.unwrap();
+    let verdict = stated(&run.hub, "evt.tester.verdict")
+        .into_iter()
+        .find(|m| m.body["build"] == id)
+        .unwrap();
+    let run_key = format!("doc.tester.run.{}", verdict.body["id"].as_str().unwrap());
+    let mut old = tester.doc_get(&run_key).await?.unwrap();
+    old.value["status"] = json!("running");
+    let revision = tester
+        .doc_update(&run_key, old.value.clone(), old.revision)
+        .await?;
+    build.value["replaced"] = json!("20261218-010000-000004");
+    builder
+        .doc_update(&key, build.value, build.revision)
+        .await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let jobs = stated(&run.hub, GATE);
+    assert_eq!(jobs.len(), 3);
+    let replacement = &jobs[2];
+    assert_eq!(replacement.body["platform"], first.body["platform"]);
+    answer_gate(
+        builder.as_ref(),
+        tester.as_ref(),
+        Work::Planned(TESTS, &[("unit", false)]),
+        replacement,
+        replacement.body["id"].as_str().unwrap(),
+        &tip.tree,
+    )
+    .await?;
+    caught_up(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert_eq!(stated(&run.hub, GATE).len(), 3);
+    assert!(
+        row(told(&run.hub, 34).last().unwrap(), 5)
+            .1
+            .contains("earlier gate")
+    );
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    old.value["status"] = json!("stopped");
+    tester.doc_update(&run_key, old.value, revision).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(landings(&run.hub), [34, 35]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_negative_reply_cannot_hide_an_owned_build_on_a_main_move() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    let (members, _) = run.lander.preview_train_gate("demo").await?;
+    let jobs = stated(&run.hub, GATE);
+    let linux = jobs.iter().find(|m| m.body["platform"] == "linux").unwrap();
+    let mac = jobs.iter().find(|m| m.body["platform"] == "macos").unwrap();
+    super::super::super::queue_renew::edit(&run.fleet, |raw| {
+        raw["train_answers"][&linux.env.id][1] = json!({"Late":{"again":run.fleet.clock.now()}});
+        raw["train_answers"][&mac.env.id][1] =
+            json!({"Refused":{"why":"damaged","again":run.fleet.clock.now()}});
+    })
+    .await?;
+    let run = run.restarted().await?;
+    caught_up(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert_eq!(stated(&run.hub, GATE).len(), 2);
+    answer_gate(
+        run.fleet.hub("builder").as_ref(),
+        run.fleet.hub("tester").as_ref(),
+        Work::BuildFails,
+        mac,
+        mac.body["id"].as_str().unwrap(),
+        &members[0].tree,
+    )
+    .await?;
+    let ws = &run.fleet.rig.primary;
+    let main = with_text(ws, &members[0].main, "manual", "moved\n").await?;
+    ws.run_checked(&["update-ref", MAIN, &main], None, None)
+        .await?;
+    caught_up(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert_eq!(stated(&run.hub, GATE).len(), 2);
+    let builder = run.fleet.hub("builder");
+    let key = format!("doc.builder.build.{}", linux.body["id"].as_str().unwrap());
+    let mut build = builder.doc_get(&key).await?.unwrap();
+    build.value["status"] = json!("stopped");
+    builder
+        .doc_update(&key, build.value, build.revision)
+        .await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    assert_eq!(stated(&run.hub, GATE).len(), 4);
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// Let the service reach its first wait without advancing scripted time.
+async fn idle(run: &Run) {
+    tokio::select! {
+        () = run.idle.notified() => {}
+        ended = run.lander.work() => panic!("{ended:?}"),
+    }
+}
+
+async fn saved_tip(run: &Run) -> Result<Staged> {
+    let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+    let members = doc.value["train_gate"]["members"].as_array().unwrap();
+    Ok(serde_json::from_value(
+        members.last().unwrap()["staged"].clone(),
+    )?)
+}
+
+async fn pass_jobs(run: &Run, jobs: &[Message], tree: &str) -> Result<()> {
+    for m in jobs {
+        answer_gate(
+            run.fleet.hub("builder").as_ref(),
+            run.fleet.hub("tester").as_ref(),
+            Work::Planned(TESTS, &[("unit", false)]),
+            m,
+            m.body["id"].as_str().unwrap(),
+            tree,
+        )
+        .await?;
+    }
+    caught_up(run).await
+}
+
+#[tokio::test]
+async fn individual_work_drains_but_its_history_and_pass_do_not_control_handoff() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    idle(&run).await;
+    let jobs = stated(&run.hub, GATE);
+    assert_eq!(jobs.len(), 2);
+    let hub = run.fleet.hub("lander");
+    assert!(hub.doc_get(KEY).await?.unwrap().value["gates"].is_array());
+    enable(&run, 16, 4)?;
+    idle(&run).await;
+    assert!(
+        row(told(&run.hub, 34).last().unwrap(), 5)
+            .1
+            .contains("individual")
+    );
+    assert!(hub.doc_get(ROSTER).await?.is_none());
+    pass_jobs(&run, &jobs, &run.fleet.rig.staged.tree).await?;
+    let tester = run.fleet.hub("tester");
+    let verdict = &stated(&run.hub, "evt.tester.verdict")[0];
+    let key = format!("doc.tester.run.{}", verdict.body["id"].as_str().unwrap());
+    let mut release = tester.doc_get(&key).await?.unwrap();
+    release.value["status"] = json!("running");
+    let revision = tester
+        .doc_update(&key, release.value.clone(), release.revision)
+        .await?;
+    idle(&run).await;
+    assert_eq!(gates(&run.hub).len(), 2);
+    release.value["status"] = json!("pass");
+    tester.doc_update(&key, release.value, revision).await?;
+    enable(&run, 0, 4)?;
+    idle(&run).await;
+    assert!(
+        row(told(&run.hub, 34).last().unwrap(), 5)
+            .1
+            .contains("figures.batch")
+    );
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    let ws = &run.fleet.rig.primary;
+    let main = with_text(ws, &run.fleet.rig.staged.main, "manual", "moved\n").await?;
+    super::super::super::follow::moved(&run.fleet, &main).await?;
+    enable(&run, 16, 4)?;
+    idle(&run).await;
+    assert_eq!(saved_tip(&run).await?.main, main);
+    assert_eq!(gates(&run.hub).len(), 4);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_roster_does_not_stop_single_landings() -> Result<()> {
+    let work = Work::Planned(TESTS, &[("unit", false)]);
+    let (run, _) = repository_play(TESTS, &["src/a"], 1, work).await?;
+    let hub = run.fleet.hub("lander");
+    let revision = hub.doc_create(ROSTER, json!({"broken":true})).await?;
+    run.until(landed).await?;
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().revision, revision);
+    assert_eq!(landings(&run.hub), [34]);
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn following_after_restart_releases_only_after_the_gate_finishes() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    enable(&run, 16, 4)?;
+    idle(&run).await;
+    let tip = saved_tip(&run).await?;
+    super::super::super::follow::settings(&run.fleet, "followed=true")?;
+    let run = run.restarted().await?;
+    let hub = run.fleet.hub("lander");
+    idle(&run).await;
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!(["demo"]));
+    pass_tip(&run, &tip).await?;
+    idle(&run).await;
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert_eq!(run.fleet.asks().await?.as_array().unwrap().len(), 1);
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn id_taken_retries_and_lands_without_waiting_for_or_stopping_the_foreign_build() -> Result<()>
+{
+    let (run, _) = repository(&["src/a"], 1).await?;
+    let (members, _) = run.lander.preview_train_gate("demo").await?;
+    let first = &stated(&run.hub, GATE)[0];
+    let id = first.body["id"].as_str().unwrap();
+    let key = format!("doc.builder.build.{id}");
+    let builder = run.fleet.hub("builder");
+    let mut foreign = builder.doc_get(&key).await?.unwrap();
+    foreign.value["asked"]["request"]["env"]["id"] = json!("another-request");
+    let revision = builder
+        .doc_update(&key, foreign.value, foreign.revision)
+        .await?;
+    super::super::super::queue_renew::edit(&run.fleet, |raw| {
+        raw["train_answers"][&first.env.id][1] = json!({"Refused":{
+            "why":"build id is already taken", "again":run.fleet.clock.now()
+        }});
+    })
+    .await?;
+    let run = run.restarted().await?;
+    caught_up(&run).await?;
+    assert!(!run.lander.exercise_train("demo").await?);
+    let jobs = stated(&run.hub, GATE);
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].body["platform"], first.body["platform"]);
+    pass_jobs(&run, &jobs[1..], &members[0].tree).await?;
+    assert!(run.lander.exercise_train("demo").await?);
+    assert_eq!(builder.doc_get(&key).await?.unwrap().revision, revision);
+    assert!(
+        builder
+            .doc_get(&format!("doc.lander.cancel.{id}"))
+            .await?
+            .is_none()
+    );
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn isolation_runs_the_next_probe_before_waiting_and_honours_a_pause() -> Result<()> {
+    for pause in [false, true] {
+        let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+        enable(&run, 16, 4)?;
+        idle(&run).await;
+        let tip = saved_tip(&run).await?;
+        answer_tip(&run, &tip, Work::BuildFails).await?;
+        if pause {
+            let drain = run.hub.gate("newest:doc.builder.build.");
+            let change = async {
+                drain.reached().await;
+                enable(&run, 0, 4).unwrap();
+                drain.open();
+            };
+            tokio::join!(idle(&run), change);
+        } else {
+            idle(&run).await;
+        }
+        let doc = run.fleet.hub("lander").doc_get(KEY).await?.unwrap();
+        assert_eq!(doc.value["train_gate"]["search"].is_object(), !pause);
+        assert_eq!(gates(&run.hub).len(), if pause { 2 } else { 4 });
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pausing_during_the_send_fence_leaves_no_unsent_job_to_drain() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    enable(&run, 16, 4)?;
+    let roster = run.hub.gate(&format!("create:{ROSTER}"));
+    let pause = async {
+        roster.reached().await;
+        // Save the gate, refresh the lease, then save the send.
+        let [gate, refresh, send] = [(); 3].map(|()| run.hub.gate(&format!("wrote:{KEY}")));
+        gate.open();
+        refresh.open();
+        roster.open();
+        send.reached().await;
+        let hub = run.fleet.hub("lander");
+        assert!(hub.doc_get(KEY).await.unwrap().unwrap().value["train_sent"].is_object());
+        enable(&run, 0, 4).unwrap();
+        send.open();
+    };
+    tokio::join!(idle(&run), pause);
+    let hub = run.fleet.hub("lander");
+    assert!(hub.doc_get(KEY).await?.unwrap().value["train_sent"].is_null());
+    idle(&run).await;
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert!(hub.doc_keys("doc.lander.cancel.").await?.is_empty());
+    assert!(gates(&run.hub).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn draining_shows_an_unrecorded_hand_merge() -> Result<()> {
+    let (run, _) = repository(&["src/a"], 1).await?;
+    enable(&run, 16, 4)?;
+    idle(&run).await;
+    enable(&run, 0, 4)?;
+    super::super::super::follow::told(&run.fleet, "pr-36", 36, &"e".repeat(40), &"d".repeat(40))
+        .await?;
+    caught_up(&run).await?;
+    idle(&run).await;
+    let shown = health(&run.fleet).await?;
+    assert!(shown.contains("the merge of #36 is not on main"), "{shown}");
+    assert!(saved_tip(&run).await.is_ok());
+    run.running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_front_refusal_and_a_withdrawn_gate_each_continue_without_a_clock_tick() -> Result<()> {
+    let (run, _) = repository(&["src/a", "src/b"], 2).await?;
+    enable(&run, 16, 4)?;
+    let rig = &run.fleet.rig;
+    let other = with_text(&rig.primary, &rig.staged.main, "src/a", "other\n").await?;
+    rig.primary
+        .run_checked(&["update-ref", "refs/pull/34/head", &other], None, None)
+        .await?;
+    idle(&run).await;
+    assert_eq!(stated(&run.hub, REFUSED).len(), 1);
+    assert_eq!(saved_tip(&run).await?.pr, 35);
+    assert_eq!(gates(&run.hub).len(), 2);
+    stack::leaves(&run, 35).await?;
+    let builder = run.fleet.hub("builder");
+    for m in stated(&run.hub, GATE) {
+        let key = format!("doc.builder.build.{}", m.body["id"].as_str().unwrap());
+        let mut job = builder.doc_get(&key).await?.unwrap();
+        job.value["status"] = json!("stopped");
+        builder.doc_update(&key, job.value, job.revision).await?;
+    }
+    idle(&run).await;
+    let hub = run.fleet.hub("lander");
+    assert_eq!(hub.doc_get(ROSTER).await?.unwrap().value, json!([]));
+    assert!(attempts(&run.fleet.rig.primary).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
