@@ -13,7 +13,7 @@ use std::time::Duration;
 
 // Unlike an Instant relative to service startup this epoch is shared by
 // the incoming and outgoing process on the same host.
-fn monotonic() -> Duration {
+pub(super) fn monotonic() -> Duration {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -289,33 +289,6 @@ pub struct Host {
     pub(crate) blocked: tokio::sync::Notify,
 }
 
-// The cap command owns the cgroup name. The private record nonce
-// identifies the processes of one reservation across launcher restarts.
-fn live_rss(nonce: &str) -> Option<u64> {
-    if !cfg!(target_os = "linux") || !crate::container::valid_nonce(nonce) {
-        return None;
-    }
-    let mut bytes = 0u64;
-    for process in crate::container::nonce_carriers(nonce) {
-        let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", process.pid())) else {
-            continue;
-        };
-        if let Some(kib) = status.lines().find_map(|l| {
-            l.strip_prefix("RssAnon:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        }) && process
-            .carries(crate::container::NONCE_ENV, nonce)
-            .unwrap_or(false)
-        {
-            bytes = bytes.saturating_add(kib.saturating_mul(1024));
-        }
-    }
-    Some(bytes)
-}
-
 /// The host's memory, which bounds the pool.
 pub(crate) fn physical_memory() -> std::io::Result<u64> {
     // SAFETY: sysconf reads immutable host properties and takes no pointers.
@@ -493,7 +466,7 @@ impl Host {
         let scopes = crate::cap::Method::detect() == crate::cap::Method::Scope;
         let mut pool = Self::with_rules(rules, sample, scopes, Some(Ledger::open(ledger)?));
         let host = Arc::get_mut(&mut pool).expect("new pool");
-        host.rss = live_rss;
+        host.rss = super::resident::bytes;
         host.profiles = profiles;
         #[cfg(target_os = "macos")]
         {
