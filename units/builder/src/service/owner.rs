@@ -1,6 +1,7 @@
 //! Fence the v2 remote owner before reclaiming interrupted work.
 use super::*;
 use crate::waits::{Live, Shown};
+use hgl_ai_kit::clock::Time;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -76,9 +77,13 @@ pub(super) fn place(r: &Value) -> Place {
 }
 
 /// The ended builds whose checkout an unproven command may still write. Each one's record
-/// keeps `taking_tree`, so a restart finds it again.
+/// keeps `taking_tree`, so a restart finds it again. With when each one ended. The sender
+/// tells of each one that is added, as nothing else may change at that time.
 #[derive(Default)]
-pub(super) struct Kept(Mutex<BTreeMap<String, Place>>);
+pub(super) struct Kept(
+    Mutex<BTreeMap<String, (Place, Option<Time>)>>,
+    tokio::sync::watch::Sender<()>,
+);
 
 impl Kept {
     /// Keep the build of the ended row `r` if its checkout is not free yet.
@@ -91,12 +96,24 @@ impl Kept {
     /// Keep the build of `r`, whose checkout tree lists, whatever its row says.
     fn hold(&self, r: &Value) {
         if let Some(id) = r["id"].as_str() {
-            self.0.lock().unwrap().insert(id.into(), place(r));
+            let ended = r["ended_at"].as_str().and_then(crate::parse_stamp);
+            self.0.lock().unwrap().insert(id.into(), (place(r), ended));
+            self.1.send_replace(());
         }
     }
 
     pub(super) fn has(&self, id: &str) -> bool {
         self.0.lock().unwrap().contains_key(id)
+    }
+
+    /// Changes after a build was added.
+    pub(super) fn added(&self) -> tokio::sync::watch::Receiver<()> {
+        self.1.subscribe()
+    }
+
+    /// When the build `id` ended, if its checkout is still not free.
+    pub(super) fn since(&self, id: &str) -> Option<Time> {
+        self.0.lock().unwrap().get(id)?.1
     }
 }
 
@@ -115,15 +132,6 @@ pub(crate) async fn restore_waits(h: &dyn Hub, host: &str, waits: &Live) -> Resu
         waits.restore(last.shown.in_force);
     }
     Ok(())
-}
-
-/// Keep the restored waits of a standby as the host file has them. It shows none: the document is
-/// the other builder's until this one takes over. Never returns.
-pub(crate) async fn follow_waits(clock: &dyn hgl_ai_kit::Clock, waits: &Live) {
-    loop {
-        waits.pause(clock, |w| w.reread).await;
-        waits.reread();
-    }
 }
 
 /// Show the waits in force, unless a later start has shown its own.
@@ -198,6 +206,10 @@ impl Worker {
 
     /// A pending record that a later owner took is no longer this worker's to end.
     pub(super) fn check_owner(&self, r: &Value) -> Result<()> {
+        ensure!(
+            r["host"] == self.lane.cfg.host,
+            "another builder has this build now"
+        );
         let later = r["owner"].as_u64().is_some_and(|n| n > self.generation());
         ensure!(self.generation() == 0 || !later, "successor took over");
         Ok(())
@@ -205,10 +217,16 @@ impl Worker {
 
     /// Whether build `id`, which has stopped here, is a successor's now.
     pub(super) async fn lost(&self, h: &dyn Hub, id: &str) -> bool {
-        self.fenced.is_cancelled()
-            || get(h, id)
-                .await
-                .is_ok_and(|d| self.check_owner(&d.value).is_err())
+        self.owns(h, id).await == Some(false)
+    }
+
+    /// Whether build `id` is still this worker's. `None`: the hub does not say.
+    pub(super) async fn owns(&self, h: &dyn Hub, id: &str) -> Option<bool> {
+        if self.fenced.is_cancelled() {
+            return Some(false);
+        }
+        let d = get(h, id).await.ok()?;
+        Some(self.check_owner(&d.value).is_ok())
     }
 
     /// Have the successor look again at the queue and at the checkouts.
@@ -333,12 +351,12 @@ impl Worker {
     /// not free stays for the next try.
     pub(super) async fn free_kept(&self, h: &dyn Hub, only: Option<&Place>) {
         let mut builds = self.kept.0.lock().unwrap().clone();
-        builds.retain(|_, place| only.is_none_or(|only| only == place));
+        builds.retain(|_, (place, _)| only.is_none_or(|only| only == place));
         // After restart an ended owner can sort before its ended readers.
         // Revisit it once if this pass released another build of its place.
         let mut lent = Vec::new();
         let mut freed = BTreeSet::new();
-        for (id, place) in builds {
+        for (id, (place, _)) in builds {
             match self.free_kept_build(h, &id).await {
                 Outcome::Lent => lent.push((id, place)),
                 Outcome::Freed => {
@@ -418,6 +436,10 @@ impl Worker {
     /// The last reader may already have returned the tree while the owner
     /// was still publishing its result. Only change an ended record.
     pub(super) async fn keep(&self, h: &dyn Hub, r: &Value) {
+        // The checkout that a moved build names is on its new host.
+        if r["host"] != self.lane.cfg.host {
+            return;
+        }
         self.kept.add(r);
         if r["taking_tree"] == true
             && let Some(id) = r["id"].as_str()
@@ -470,6 +492,10 @@ impl Worker {
     async fn clear_claim(&self, h: &dyn Hub, id: &str) -> Result<()> {
         loop {
             let mut d = get(h, id).await?;
+            // What it says of a checkout is of the one on its new host.
+            if d.value["host"] != self.lane.cfg.host {
+                return Ok(());
+            }
             ensure!(
                 !pending(&d.value),
                 "cannot clear an active build's checkout"
@@ -504,12 +530,17 @@ impl Worker {
                 handled.push(id.clone());
                 continue;
             };
-            if d.value["host"] == self.lane.cfg.host
-                && !pending(&d.value)
+            // A peer has a build that moved, but not the checkout that it had here.
+            let here = d.value["host"] == self.lane.cfg.host;
+            let moved = !here && had(&d.value, &self.lane.cfg.host);
+            if (moved || here && !pending(&d.value))
                 && !self.held_beside(id)
                 && !self.active.lock().unwrap().contains_key(id)
             {
                 self.kept.hold(&d.value);
+                if moved {
+                    self.forget_moved(h, id).await;
+                }
                 handled.push(id.clone());
                 held = true;
             }
@@ -692,7 +723,9 @@ impl Worker {
                         worker.resume_artifacts(h.clone(), false).await?;
                     }
                     if look.queue {
-                        look.queue = worker.looked("queue", worker.adopt(&h).await);
+                        let moved = worker.stop_moved(h.as_ref()).await;
+                        let adopted = worker.adopt(&h).await;
+                        look.queue = worker.looked("queue", moved.and(adopted));
                     }
                     if look.checkouts {
                         look.checkouts =
@@ -721,6 +754,7 @@ impl Worker {
                 () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
                 () = worker.follow_kept() => unreachable!("the kept commands are followed for ever"),
                 () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
+                () = worker.follow_absent(&h) => unreachable!("the others are watched for ever"),
             }
         }))
     }

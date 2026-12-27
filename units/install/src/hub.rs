@@ -60,7 +60,11 @@ pub const APPLICATIONS: &[&str] = &[
     "deploy-agent",
     "notifier",
     "console",
+    SCHEDULER,
 ];
+
+/// One generator for the fleet, wherever the operator stages it.
+pub const SCHEDULER: &str = "scheduler";
 
 /// Services that send no request yet, whatever the contracts let them ask. The console
 /// stays here until the corrections to its sign-in are read again (hgl-ai#3931).
@@ -262,6 +266,15 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// Every registered host has a bridge key, including hosts without a bridge process.
+    pub fn host_registration(&self, host: &str) -> Option<String> {
+        let id = format!("bridge.{host}");
+        self.users
+            .iter()
+            .find(|key| key.identity == id)
+            .map(Credential::public_key)
+    }
+
     // v2 render_conf_ws without a console, with a private monitor and server-wide limits.
     pub fn render(&self, layout: &Layout, profile: &Profile, root: &Path) -> Result<String> {
         let accounts = self.accounts(layout)?;

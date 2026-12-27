@@ -80,6 +80,9 @@ struct Word {
     /// before #6151 do not have it until [`Word::classify`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unread: Option<bool>,
+    /// Older rows used an ellipsis as their only truncation marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cut: Option<bool>,
 }
 
 impl Word {
@@ -185,6 +188,37 @@ pub(super) fn held(gate: Option<&Gate>, facts: &Checked<'_>) -> Held {
     }
 }
 
+pub(super) fn claim_gate(
+    row: &Row,
+    candidate: &Candidate,
+    rules: &Rules,
+    landing: &crate::LandingSettings,
+    reason_bytes: usize,
+) -> Option<Gate> {
+    if !candidate.area.needs_read() {
+        return None;
+    }
+    let to = match reader(row, candidate, rules) {
+        Ok(to) => to,
+        Err(why) => return Some(Gate::Refused(why)),
+    };
+    let gate = row
+        .routing
+        .read
+        .as_ref()
+        .filter(|read| read.order.sent && row.visits(&read.order))
+        .filter(|read| read.order.intent.recipient.as_ref() == Some(&to))
+        .map_or(Gate::Waits, |read| {
+            read.judge(
+                landing,
+                subject(candidate),
+                row.proofs.last_request(),
+                reason_bytes,
+            )
+        });
+    Some(gate)
+}
+
 /// The designer's topic of the task, if the designer can read this change.
 fn reader(row: &Row, c: &Candidate, rules: &Rules) -> Result<Seat, String> {
     let designer = control(rules, "designer").ok_or_else(|| {
@@ -232,6 +266,10 @@ impl Read {
         }
     }
 
+    pub(super) fn order_mut(&mut self) -> &mut Order {
+        &mut self.order
+    }
+
     /// Whether a new request for this pull request comes after a round of its
     /// author.
     fn answered(&self, pr: u64) -> bool {
@@ -252,8 +290,14 @@ impl Read {
     }
 
     /// How the read stands. `newest` is the place of the newest review request.
-    fn judge(&self, landing: &crate::LandingSettings, what: &str, newest: u64) -> Gate {
-        match self.holds(landing, what) {
+    fn judge(
+        &self,
+        landing: &crate::LandingSettings,
+        what: &str,
+        newest: u64,
+        reason_bytes: usize,
+    ) -> Gate {
+        match self.holds(landing, what, reason_bytes) {
             Ok(true) => Gate::Open(self.through.unwrap_or(newest)),
             Ok(false) => Gate::Waits,
             Err(gate) => gate,
@@ -261,7 +305,12 @@ impl Read {
     }
 
     /// True once the read holds, false while the designer has yet to finish.
-    fn holds(&self, landing: &crate::LandingSettings, what: &str) -> Result<bool, Gate> {
+    fn holds(
+        &self,
+        landing: &crate::LandingSettings,
+        what: &str,
+        reason_bytes: usize,
+    ) -> Result<bool, Gate> {
         // Until the turn is over a later done of it can lift what it said.
         let Some(end) = &self.end else {
             return Ok(false);
@@ -279,7 +328,16 @@ impl Read {
         let objection = objection.filter(|o| done.is_none_or(|d| d.seq < o.seq));
         let refused = |why: String| {
             Err(Gate::Refused(match objection {
-                Some(o) => format!("{}{why}: {}", whole_at(o.seq), o.text),
+                Some(o) => {
+                    let text = format!("{}{why}: {}", whole_at(o.seq), o.text);
+                    if o.cut.unwrap_or_else(|| o.text.ends_with('…'))
+                        || crate::redact::line(&text).len() > reason_bytes
+                    {
+                        format!("Excerpt: {text}")
+                    } else {
+                        text
+                    }
+                }
                 None => why,
             }))
         };
@@ -352,9 +410,11 @@ impl Routing {
             .as_ref()
             .is_none_or(|old| old.id != s.id && old.seq < s.seq)
         {
+            let line = crate::redact::line(&s.text);
             *kept = Some(Word {
                 unread: Some(UNREAD.is_match(&s.text)),
-                text: single_line(&s.text, max_bytes),
+                cut: Some(line.len() > max_bytes),
+                text: crate::redact::bound(line, max_bytes),
                 id: s.id,
                 seq: s.seq,
                 sender: s.sender,
@@ -485,7 +545,9 @@ impl Handling<'_> {
                 },
                 None => {
                     let supersedes = old.filter(|o| o.sent).map(|o| o.id.clone());
-                    request(&j.row.task, c, to, (trigger, *rev, at), supersedes)
+                    let ready = j.row.review.ready_place(&j.row.task, rules, c);
+                    let from = self.place_of(hub, trigger).await?;
+                    request(&j.row.task, (c, ready), to, (from, *rev, at), supersedes)
                 }
             };
             let earlier = j.row.routing.read.as_ref();
@@ -506,7 +568,12 @@ impl Handling<'_> {
             None => false,
         };
         let before = read.through;
-        let gate = read.judge(&self.landing, subject(c), newest);
+        let gate = read.judge(
+            &self.landing,
+            subject(c),
+            newest,
+            self.tuning.get().escalation_bytes,
+        );
         read.through = gate.through();
         if judged || read.through != before {
             *rev = j.save(hub, Some(*rev)).await?;
@@ -517,11 +584,12 @@ impl Handling<'_> {
 
 fn request(
     task: &Task,
-    c: &Candidate,
+    (c, ready): (&Candidate, At),
     to: Seat,
-    (trigger, pool, rules): (u64, Revision, Revision),
+    (from, pool, rules): (At, Revision, Revision),
     supersedes: Option<String>,
 ) -> Order {
+    let trigger = from.seq;
     let id = format!("read-{trigger}-{}-{}", pool.0, crate::review::scope(task));
     let (why, title) = if c.area.contracts {
         (
@@ -539,7 +607,9 @@ fn request(
     let mut order = Order {
         id,
         trigger,
-        visit: c.ready_at,
+        trigger_origin: from.origin,
+        visit: ready.seq,
+        visit_origin: ready.origin,
         intent,
         revision: rules,
         supersedes,

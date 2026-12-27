@@ -9,8 +9,6 @@ pub(super) const WAITS_FOR_RUN: &str = "waits for test run ";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum At {
-    /// Another run of the same task goes first.
-    Task,
     /// Every place of this host is taken.
     Place,
     Runs,
@@ -18,7 +16,7 @@ pub(super) enum At {
 
 struct Entry {
     id: String,
-    task: Option<String>,
+    gate: bool,
     at: At,
 }
 
@@ -64,15 +62,28 @@ impl Line {
         true
     }
 
-    fn step(&mut self, id: &str, at: At) {
-        if let Some(i) = self.entries.iter().position(|e| e.id == id) {
-            let e = self.entries.remove(i);
-            self.entries.push(Entry { at, ..e });
-        }
+    fn insert(&mut self, entry: Entry) {
+        // Keep arrival order within each class. A promoted leader joins the other gates.
+        let at = self.entries.partition_point(|e| e.gate || !entry.gate);
+        self.entries.insert(at, entry);
+    }
+
+    fn promote(&mut self, id: &str) -> bool {
+        let Some(i) = self.entries.iter().position(|e| e.id == id && !e.gate) else {
+            return false;
+        };
+        let mut leader = self.entries.remove(i);
+        leader.gate = true;
+        self.insert(leader);
+        true
+    }
+
+    fn leave(&mut self, id: &str) {
+        self.entries.retain(|e| e.id != id);
     }
 
     /// The position of a run that waits, from 1, and what it waits for.
-    fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
+    pub(super) fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
         let own = self.entries.iter().find(|e| e.id == id)?;
         let ahead = |at| {
             let same = self.entries.iter().filter(move |e| e.at == at);
@@ -86,21 +97,13 @@ impl Line {
                     format!("waits for a free place: {host} has {places} test {runs} at a time");
                 Some((ahead(At::Place) + 1, why))
             }
-            // It joins the others only once its task is free.
-            At::Task => {
-                let mut others = self.entries.iter().filter(|e| e.task == own.task);
-                let why = match others.find(|e| e.at != At::Task) {
-                    Some(first) => format!("{WAITS_FOR_RUN}{} of the same task", first.id),
-                    None => "waits for another test run of the same task".into(),
-                };
-                Some((ahead(At::Place) + ahead(At::Task) + 1, why))
-            }
         }
     }
 }
 
 /// A run in the line, until it is dropped.
 pub(super) struct Turn {
+    pool: Option<Arc<crate::driver::admission::Host>>,
     line: Arc<tokio::sync::watch::Sender<Line>>,
     id: String,
 }
@@ -121,16 +124,14 @@ impl Turn {
             }
         }
     }
-
-    pub fn step(&self, at: At) {
-        self.line.send_modify(|line| line.step(&self.id, at));
-    }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.line
-            .send_modify(|line| line.entries.retain(|e| e.id != self.id));
+        self.line.send_modify(|line| line.leave(&self.id));
+        if let Some(pool) = &self.pool {
+            pool.forget_gate(&self.id);
+        }
     }
 }
 
@@ -150,6 +151,8 @@ pub(super) fn clear(r: &mut Value) {
     if let Some(r) = r.as_object_mut() {
         r.remove("waiting_jobs");
         r.remove("held_jobs");
+        r.remove("admission");
+        r.remove("fetching");
         r.remove("queue_position");
         r.remove("reason");
     }
@@ -171,16 +174,33 @@ pub(super) async fn state(h: &dyn Hub, id: &str, at: Option<usize>, why: &str) -
 }
 
 impl Worker {
-    pub(super) fn enter(&self, id: &str, task: Option<String>) -> Turn {
-        let at = if task.is_some() { At::Task } else { At::Place };
+    pub(super) fn promote(&self, id: &str) {
+        self.line.send_if_modified(|line| {
+            if !line.promote(id) {
+                return false;
+            }
+            if let Some(pool) = self.lane.pool() {
+                pool.promote(id);
+            }
+            true
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn enter(&self, id: &str) -> Turn {
+        self.enter_run(id, false)
+    }
+
+    pub(super) fn enter_run(&self, id: &str, gate: bool) -> Turn {
         let id = id.to_owned();
         let entry = Entry {
             id: id.clone(),
-            task,
-            at,
+            gate,
+            at: At::Place,
         };
-        self.line.send_modify(|line| line.entries.push(entry));
+        self.line.send_modify(|line| line.insert(entry));
         Turn {
+            pool: self.lane.pool().cloned(),
             line: self.line.clone(),
             id,
         }
@@ -188,16 +208,6 @@ impl Worker {
 
     /// `acquire`, and until then the record states what the run waits for. A
     /// hub that does not take that holds up no run.
-    pub(super) async fn wait_for<'a>(
-        &self,
-        h: &dyn Hub,
-        id: &str,
-        permits: &'a tokio::sync::Semaphore,
-        cancel: &Cancel,
-    ) -> Result<tokio::sync::SemaphorePermit<'a>> {
-        beside(acquire(permits, cancel), self.keep_stated(h, id)).await
-    }
-
     pub(super) async fn wait_for_place(
         &self,
         h: &dyn Hub,
@@ -238,33 +248,132 @@ impl Worker {
 }
 
 #[test]
+fn queue_times_with_and_without_the_task_lock() {
+    // One task on one host, in arrival order. The old task permit had to
+    // be acquired before joining the host line and lasted until completion.
+    fn waits(slots: u32, trace: &[(u64, u64)], task_lock: bool) -> Vec<u64> {
+        let mut line = Line::new(slots);
+        let mut ends = HashMap::<String, u64>::new();
+        let mut next_start = 0;
+        let mut waits = Vec::new();
+        for (n, &(arrival, duration)) in trace.iter().enumerate() {
+            let id = n.to_string();
+            let mut start = arrival.max(next_start);
+            line.insert(Entry {
+                id: id.clone(),
+                gate: false,
+                at: At::Place,
+            });
+            loop {
+                ends.retain(|_, end| *end > start);
+                let active = |e: &Entry| e.id == id || ends.contains_key(&e.id);
+                line.entries.retain(active);
+                if line.take(&id) {
+                    break;
+                }
+                start = *ends.values().min().unwrap();
+            }
+            waits.push(start - arrival);
+            let end = start + duration;
+            ends.insert(id, end);
+            // FIFO permits simultaneous starts, but once a completion has
+            // freed places the next arrival cannot use them in the past.
+            next_start = if task_lock { end } else { start };
+        }
+        waits
+    }
+
+    // Staggered arrivals, a short run freeing the second place, then a gap.
+    let trace = [(0, 10), (2, 3), (3, 1), (20, 4)];
+    assert_eq!(waits(2, &trace, true), [0, 8, 10, 0]);
+    assert_eq!(waits(2, &trace, false), [0, 0, 2, 0]);
+    assert_eq!(waits(1, &trace, true), waits(1, &trace, false));
+
+    // Synthetic replay: thirteen distinct units arrive together and each
+    // occupies a place for one tick. Compare at identical host capacity.
+    let trace = [(0, 1); 13];
+    for (slots, total) in [(1, 78), (2, 36), (13, 0)] {
+        let before = waits(slots, &trace, true);
+        let after = waits(slots, &trace, false);
+        for (n, (&old, &new)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(old, n as u64);
+            assert_eq!(new, n as u64 / u64::from(slots));
+        }
+        assert_eq!(before.iter().sum::<u64>(), 78);
+        assert_eq!(after.iter().sum::<u64>(), total);
+    }
+}
+
+#[test]
 fn each_run_that_waits_has_its_own_position_and_reason() {
-    let mut line = Line::default();
-    let mut add = |id: &str, task: &str, at| {
-        line.entries.push(Entry {
+    let mut line = Line::new(1);
+    for id in ["a", "b", "c"] {
+        line.insert(Entry {
             id: id.into(),
-            task: Some(task.into()),
-            at,
-        })
-    };
-    add("a", "one", At::Runs);
-    add("b", "one", At::Task);
-    add("c", "two", At::Place);
-    add("d", "three", At::Place);
+            gate: false,
+            at: At::Place,
+        });
+    }
+    assert!(line.take("a"));
     let of = |line: &Line, id: &str| line.of(id, "test-a", 1);
     let place = "waits for a free place: test-a has 1 test run at a time";
     assert_eq!(of(&line, "a"), None);
-    let task = "waits for test run a of the same task";
-    assert_eq!(of(&line, "b"), Some((3, task.into())));
+    assert_eq!(of(&line, "b"), Some((1, place.into())));
+    assert_eq!(of(&line, "c"), Some((2, place.into())));
+    line.leave("a");
+    assert!(!line.take("c"));
+    assert!(line.take("b"));
     assert_eq!(of(&line, "c"), Some((1, place.into())));
-    assert_eq!(of(&line, "d"), Some((2, place.into())));
-    // Free of its task, a run goes behind those that waited for a place.
-    line.entries.retain(|e| e.id != "a");
-    line.step("c", At::Runs);
-    line.step("b", At::Place);
-    assert_eq!(of(&line, "c"), None);
-    assert_eq!(of(&line, "d"), Some((1, place.into())));
-    assert_eq!(of(&line, "b"), Some((2, place.into())));
-    let two = line.of("d", "test-a", 2).unwrap().1;
+    let two = line.of("c", "test-a", 2).unwrap().1;
     assert!(two.ends_with("test-a has 2 test runs at a time"), "{two}");
+}
+
+#[test]
+fn gates_and_promoted_leaders_take_free_places_in_order() {
+    let mut line = Line::new(1);
+    for id in ["used", "ordinary", "gate", "leader", "other", "second"] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: matches!(id, "gate" | "second"),
+            at: At::Place,
+        });
+        if id == "used" {
+            assert!(line.take(id));
+        }
+    }
+    assert!(line.promote("leader"));
+    assert!(!line.promote("leader"));
+    assert!(!line.take("gate"));
+    assert_eq!(line.of("used", "test-a", 1), None);
+    let order = ["gate", "second", "leader", "ordinary", "other"];
+    for (i, id) in order.iter().enumerate() {
+        assert_eq!(line.of(id, "test-a", 1).unwrap().0, i + 1);
+    }
+    line.leave("used");
+    for id in order {
+        assert!(line.take(id));
+        line.leave(id);
+    }
+}
+
+#[test]
+fn promoting_a_running_leader_keeps_its_place() {
+    let mut line = Line::new(2);
+    for id in ["leader", "ordinary", "gate"] {
+        line.insert(Entry {
+            id: id.into(),
+            gate: id == "gate",
+            at: At::Place,
+        });
+        if id == "leader" {
+            assert!(line.take(id));
+        }
+    }
+    assert!(line.promote("leader"));
+    assert_eq!(line.counts(), (1, 2));
+    assert!(!line.take("ordinary"));
+    assert!(line.take("gate"));
+    assert!(!line.take("ordinary"));
+    line.leave("leader");
+    assert!(line.take("ordinary"));
 }

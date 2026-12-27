@@ -480,7 +480,7 @@ pub(crate) fn new_build_id() -> String {
 }
 
 /// `build` names the unit and its platform at `head`.
-pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
+pub fn ready_build(job: &Job, head: &str, build: Value, format_warnings: Option<&str>) -> Value {
     let id = new_build_id();
     let mut about = job.task();
     about["head"] = json!(head);
@@ -488,6 +488,9 @@ pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
     body["id"] = json!(id);
     for (key, value) in build.as_object().unwrap() {
         body[key] = value.clone();
+    }
+    if let Some(warnings) = format_warnings {
+        body["format_warnings"] = json!(warnings);
     }
     body["purpose"] = json!("ready");
     body["test"] = json!({"release":true});

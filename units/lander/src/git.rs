@@ -9,7 +9,7 @@ use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::standing::fails;
@@ -326,6 +326,8 @@ impl GitWorkspace {
     }
 
     /// Create a commit directly from `tree` and `parents` with `message` and `identity` (FORGE-6).
+    /// Its date is `timestamp`, or its newest parent's where that is later: Git walks a range
+    /// by date, and stops too early at a commit older than its parents (#6223).
     pub async fn commit_tree(
         &self,
         tree: &str,
@@ -341,7 +343,19 @@ impl GitWorkspace {
             args.push("-p");
             args.push(p);
         }
-        let stamp = timestamp.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mut timestamp = timestamp;
+        if !parents.is_empty() {
+            let mut dates = vec!["show", "-s", "--no-notes", "--format=%ct"];
+            dates.extend(parents);
+            dates.push("--");
+            for date in self.run_checked(&dates, None, None).await?.lines() {
+                let date = date.parse().ok();
+                let date = date.and_then(|date| DateTime::from_timestamp(date, 0));
+                timestamp = timestamp.max(date.ok_or_else(|| invalid("invalid commit date"))?);
+            }
+        }
+        // Git refuses to read a later year than 2099, though it takes a parent that has one.
+        let stamp = format!("@{} +0000", timestamp.timestamp());
         let out = self
             .run_commit_tree(&args, message, identity, &stamp)
             .await?;
@@ -567,7 +581,7 @@ impl GitWorkspace {
         let range = format!("{base}..{head}");
         let log = self
             .run_raw_limited(
-                &["log", "-z", "--format=%H%n%B", &range],
+                &["log", "--topo-order", "-z", "--format=%H%n%B", &range],
                 "the change's commit log",
                 MOST_LIST,
             )
@@ -861,6 +875,9 @@ impl GitWorkspace {
                 "credential.helper=",
                 "-c",
                 "commit.gpgSign=false",
+                // With it `--topo-order` walks a range right whatever the dates (#6223).
+                "-c",
+                "fetch.writeCommitGraph=true",
             ])
             .env_remove("GIT_DIR")
             .env_remove("GIT_COMMON_DIR")

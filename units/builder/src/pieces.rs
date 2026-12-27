@@ -1,0 +1,121 @@
+//! Portable byte ranges, file replies and redaction of XML in logs.
+#[cfg(unix)]
+use crate::parse::xml;
+use crate::redact::{Masked, sensitive_ranges};
+#[cfg(windows)]
+use crate::xml;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{
+    borrow::Cow,
+    io::{Read, Seek, SeekFrom},
+    ops::Range,
+};
+
+// Hub reads must be bounded even if a different root reuses the build ID.
+pub(crate) const MAX_STATUS: u64 = 4 << 20;
+
+/// Local fetch results include every step's inventory and the combined list.
+/// Only individual steps have artifact limits.
+#[cfg(any(windows, test))]
+pub(crate) fn read_local_result(file: &mut std::fs::File) -> serde_json::Result<serde_json::Value> {
+    serde_json::from_reader(std::io::BufReader::new(file))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn read_hub_result(file: &mut std::fs::File) -> anyhow::Result<serde_json::Value> {
+    use anyhow::Context;
+    read_status(file)?.context("invalid result manifest")
+}
+
+pub(crate) fn read_status<T: serde::de::DeserializeOwned>(
+    file: &mut std::fs::File,
+) -> std::io::Result<Option<T>> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_STATUS {
+        return Ok(None);
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_STATUS + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_STATUS {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&data).ok())
+}
+
+pub const MAX: u64 = 64 << 10;
+
+pub(crate) fn requested_range(bytes: &str) -> Result<(u64, u64), String> {
+    let (a, b) = bytes.split_once('-').ok_or("--bytes START-END")?;
+    let start = a.parse().map_err(|_| "--bytes START-END")?;
+    let end = b.parse().map_err(|_| "--bytes START-END")?;
+    Ok((start, end))
+}
+
+pub(crate) fn byte_range(bytes: Option<&str>, len: u64, limit: u64) -> Result<Range<u64>, String> {
+    let (start, end) = if let Some(r) = bytes {
+        let (a, b) = requested_range(r)?;
+        (a.min(len), b.min(len).max(a.min(len)))
+    } else {
+        (len.saturating_sub(MAX), len)
+    };
+    Ok(start..end.min(start.saturating_add(limit)))
+}
+
+pub(crate) fn reply(
+    mut file: std::fs::File,
+    bytes: Option<&str>,
+    mode: Option<u32>,
+    limit: u64,
+) -> anyhow::Result<serde_json::Value> {
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "not a file");
+    let range = byte_range(bytes, meta.len(), limit).map_err(anyhow::Error::msg)?;
+    file.seek(SeekFrom::Start(range.start))?;
+    let mut data = vec![0; (range.end - range.start) as usize];
+    file.read_exact(&mut data)?;
+    let mut reply = serde_json::json!({"data":STANDARD.encode(data)});
+    if let Some(mode) = mode {
+        reply["size"] = meta.len().into();
+        reply["mode"] = mode.into();
+    }
+    Ok(reply)
+}
+
+pub(crate) fn masked(source: &str) -> Masked<'_> {
+    let Cow::Owned(decoded) = xml::unescape(source) else {
+        return Masked::new(source, std::iter::empty());
+    };
+    let mut offset = xml::original_offsets(source);
+    Masked::new(
+        source,
+        sensitive_ranges(&decoded).map(|m| offset(m.start)..offset(m.end)),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn only_hub_reads_of_a_fetch_result_have_a_status_limit() {
+    use std::io::Write;
+    let mut file = tempfile::tempfile().unwrap();
+    let mut bytes = vec![b' '; MAX_STATUS as usize];
+    bytes[..2].copy_from_slice(b"{}");
+    file.write_all(&bytes).unwrap();
+    file.rewind().unwrap();
+    assert_eq!(read_hub_result(&mut file).unwrap(), serde_json::json!({}));
+    file.write_all(b" ").unwrap();
+    file.rewind().unwrap();
+    assert!(read_hub_result(&mut file).is_err());
+    file.rewind().unwrap();
+    assert_eq!(read_local_result(&mut file).unwrap(), serde_json::json!({}));
+}
+
+#[cfg(test)]
+#[test]
+fn slices_share_multiline_and_encoded_masks() {
+    let text = "before password=&quot;REVIEW_ONLY_SAMPLE WIDER_MARKER&quot; after\n-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----";
+    let masked = masked(text);
+    for label in ["WIDER_MARKER", "secret"] {
+        let start = text.find(label).unwrap();
+        assert_eq!(masked.excerpt(start..start + label.len()), b"[redacted]");
+    }
+}

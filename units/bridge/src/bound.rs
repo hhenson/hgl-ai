@@ -141,7 +141,7 @@ fn runnable(name: &str, value: &Value, rules: &Value) -> Result<()> {
     let Seat::Worker { role, .. } = seat::parts(name)? else {
         anyhow::bail!("not a worker");
     };
-    let login = ["account", "model", "session"].map(|key| binding.get(key).is_some());
+    let login = ["account", "model", "effort", "session"].map(|key| binding.get(key).is_some());
     if role == "pin" {
         ensure!(
             !login.iter().any(|named| *named),
@@ -171,6 +171,7 @@ pub(super) fn seat_event(name: &str, binding: &Value, rules: &Value, state: &str
         for (key, value) in [
             ("runtime", &rules["accounts"][account]["runtime"]),
             ("family", &rules["models"][model]["family"]),
+            ("effort", &binding["effort"]),
         ] {
             if value.is_string() {
                 body[key] = value.clone();
@@ -2176,38 +2177,38 @@ impl Bridge {
                 // is fenced, and the start of one that ran is published.
                 // Whether it would write at all builds no end: that needs the
                 // turn's start, which the cut may have to rebuild.
-                let mut admitted = true;
+                let mut decision =
+                    bindings::bind(old.as_ref(), body, &msg.env.id, host, false, now)?;
+                if !void && matches!(decision, bindings::Bind::Write(_)) {
+                    if self.state.invalid || self.state.rules.is_null() {
+                        return Ok(Reply::refused("the rules could not be read"));
+                    }
+                    if let Err(why) = bindings::fits(&self.state.rules, body, host) {
+                        return Ok(Reply::refused(why));
+                    }
+                }
                 // A void number leaves the turn as it is, for the bridge that runs it.
-                let displaces = !void
-                    && matches!(
-                        bindings::bind(old.as_ref(), body, &msg.env.id, host, false, now)?,
-                        bindings::Bind::Write(_)
-                    )
-                    && old.as_ref().is_some_and(|v| v.get("turn").is_some());
-                if displaces && let Some(value) = &mut old {
+                if !void
+                    && matches!(decision, bindings::Bind::Write(_))
+                    && let Some(value) = &mut old
+                    && value.get("turn").is_some()
+                {
                     match work::cut(&self.bus, value, &self.state.rules, ours).await? {
                         Some(work::Cut::Admitted(turn)) => {
                             // The note ran: what it answered is settled here,
                             // and not what its turn asked since.
                             value["turn"] = turn;
                             replies::commit(&seat::document(&name), value);
+                            decision =
+                                bindings::bind(Some(value), body, &msg.env.id, host, true, now)?;
                         }
-                        Some(work::Cut::Not) => admitted = false,
-                        None => {}
+                        Some(work::Cut::Not) | None => {}
                     }
                 }
-                match bindings::bind(old.as_ref(), body, &msg.env.id, host, admitted, now)? {
+                match decision {
                     bindings::Bind::Done => break,
                     bindings::Bind::Refused(why) => return Ok(Reply::refused(why)),
                     bindings::Bind::Write(next) => {
-                        if !void {
-                            if self.state.invalid || self.state.rules.is_null() {
-                                return Ok(Reply::refused("the rules could not be read"));
-                            }
-                            if let Err(why) = bindings::fits(&self.state.rules, body, host) {
-                                return Ok(Reply::refused(why));
-                            }
-                        }
                         if save_binding(&self.bus, &mut doc, next).await? {
                             break;
                         }

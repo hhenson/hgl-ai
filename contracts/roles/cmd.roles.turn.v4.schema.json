@@ -31,28 +31,7 @@
                 ],
                 "properties": {
                   "warning": {
-                    "type": "object",
-                    "properties": {
-                      "id": {
-                        "type": "string",
-                        "pattern": "^soft-limit-[A-Za-z0-9_-]{1,149}$",
-                        "description": "The warning: its evt.roles.limit envelope id (v2 Event::for_soft_limit_warning)."
-                      },
-                      "kind": {
-                        "const": "evt.roles.limit"
-                      },
-                      "body": {
-                        "$ref": "evt.roles.limit.v2.schema.json"
-                      },
-                      "about": {
-                        "type": "object"
-                      }
-                    },
-                    "required": [
-                      "id",
-                      "kind",
-                      "body"
-                    ]
+                    "$ref": "./cmd.roles.turn.v3.schema.json#/properties/control/properties/out/items/properties/warning"
                   },
                   "silent": {
                     "enum": []
@@ -214,106 +193,15 @@
             "type": "object",
             "oneOf": [
               {
-                "description": "v2 SoftLimitAnswer (crates/proto/src/soft_limit.rs), `warning` optional for an end: the decision that req.bridge.run carried to the bridge.",
+                "$ref": "./cmd.roles.turn.v3.schema.json#/properties/control/properties/in/items",
                 "properties": {
-                  "v": {
-                    "const": 1
-                  },
-                  "turn": {
-                    "type": "string",
-                    "pattern": "^[A-Za-z0-9._@-]{1,256}$",
-                    "description": "The request's turn_id (v2 SoftLimitAnswer.turn)."
-                  },
-                  "warning": {
-                    "type": "string",
-                    "pattern": "^soft-limit-[A-Za-z0-9_-]{1,149}$",
-                    "description": "A warning-scoped answer: the warning's evt.roles.limit envelope id (v2 Event::for_soft_limit_warning). Absent: a turn-level end."
-                  },
-                  "decision": {
-                    "type": "object",
-                    "properties": {
-                      "action": {
-                        "enum": [
-                          "go-on",
-                          "end"
-                        ]
-                      },
-                      "after_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "go-on: the next soft deadline, this many seconds after the answer is applied."
-                      }
-                    },
-                    "required": [
-                      "action"
-                    ],
-                    "description": "v2 SoftLimitDecision.",
-                    "oneOf": [
-                      {
-                        "properties": {
-                          "action": {
-                            "const": "go-on"
-                          }
-                        },
-                        "required": [
-                          "after_secs"
-                        ]
-                      },
-                      {
-                        "properties": {
-                          "action": {
-                            "const": "end"
-                          }
-                        }
-                      }
-                    ]
-                  },
-                  "reason": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 512
-                  },
-                  "by": {
-                    "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
-                    "description": "Added (card): the hub identity that sent the req.bridge.run, as the hub checked it: the coordinator, the controller's bridge (bridge.<host>) or the operator."
-                  },
                   "silent_turn_minutes": {
                     "enum": []
                   },
                   "kill_child": {
                     "enum": []
                   }
-                },
-                "required": [
-                  "turn",
-                  "decision",
-                  "reason"
-                ],
-                "oneOf": [
-                  {
-                    "required": [
-                      "warning"
-                    ],
-                    "description": "A warning-scoped answer, go-on or end (v2 SoftLimitAnswer): applied only where `warning` is the turn's newest warning, not yet answered, before the hard limit."
-                  },
-                  {
-                    "properties": {
-                      "warning": {
-                        "maxLength": 0,
-                        "description": "Absent: a present warning is never empty."
-                      },
-                      "decision": {
-                        "properties": {
-                          "action": {
-                            "const": "end"
-                          }
-                        }
-                      }
-                    },
-                    "description": "A turn-level end (req.bridge.run `end` with `turn` and no `warning`): applied whenever the turn runs, before its first warning or after any, from any sender that req.bridge.run admits. Added (card): v2 ends a turn only from a warning."
-                  }
-                ]
+                }
               },
               {
                 "description": "Added (hgl-ai#5886, v2 #5709): live update to the silent-turn alert threshold from doc.rules.v2 `stall_limits.silent_turn_minutes`. Shifts the deadline relative to the last agent event without manufacturing another event.",

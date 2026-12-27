@@ -156,7 +156,7 @@ impl Site {
         // The one checkout that tree gives.
         let support = Path::new("tests/support").canonicalize().unwrap();
         std::os::unix::fs::symlink(support.join("tree"), root.join("tree")).unwrap();
-        let key = "host-a=demo";
+        let key = "host-a=demo=9300000000000000000";
         for (name, answer) in [
             ("list.json", json!([])),
             ("response.json", json!({"key":key,"dir":root})),

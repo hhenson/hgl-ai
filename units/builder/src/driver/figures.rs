@@ -9,12 +9,13 @@ use std::time::Duration;
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 20] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 21] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_idle_min_percent", 1, 100),
     ("step_idle_wait_seconds", 1, u32::MAX),
     ("step_backfill_seconds", 0, u32::MAX),
+    ("step_count_percent", 1, 100),
     ("step_small_mib", 0, 1 << 20),
     ("step_small_total_mib", 0, 1 << 20),
     ("step_growth_percent", 0, 100),
@@ -48,6 +49,7 @@ pub(crate) struct Rules {
     pub idle_min_percent: u32,
     /// How long smaller requests may pass a waiting one. `MAX`: always.
     pub backfill: Duration,
+    pub count_percent: u32,
     /// A step that asks at most `small` may pass a request that does not fit after
     /// that, while such steps hold at most `passed` together (hgl-ai#3155).
     pub small: u64,
@@ -99,6 +101,7 @@ impl Rules {
             idle_min_percent: 50,
             idle_wait: Duration::from_secs(30 * 60),
             backfill: Duration::from_secs(120),
+            count_percent: 100,
             small: 1 << 30,
             passed: 4 << 30,
             growth_percent: 25,
@@ -167,6 +170,7 @@ impl Rules {
                 Some(0) => Duration::MAX,
                 set => set.map_or(was.backfill, |n| Duration::from_secs(n.into())),
             },
+            count_percent: cfg.step_count_percent.unwrap_or(was.count_percent),
             small: mib(cfg.step_small_mib, was.small),
             passed: mib(cfg.step_small_total_mib, was.passed),
             growth_percent: cfg.step_growth_percent.unwrap_or(was.growth_percent),
@@ -232,6 +236,7 @@ impl Rules {
             "step_idle_min_percent": self.idle_min_percent,
             "step_idle_wait_seconds": self.idle_wait.as_secs(),
             "step_backfill_seconds": backfill,
+            "step_count_percent": self.count_percent,
             "step_small_mib": self.small >> 20,
             "step_small_total_mib": self.passed >> 20,
             "step_growth_percent": self.growth_percent,
@@ -472,7 +477,7 @@ mod tests {
         assert_eq!(
             rules.report(),
             json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,"step_idle_wait_seconds":1800,"step_idle_min_percent":50,
-                "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
+                "step_count_percent":100,"step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
                 "step_growth_largest_percent":100,
                 "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,
                 "step_peak_runs":10,"step_peaks_kept":50,"slots":1,"step_jobs":8,

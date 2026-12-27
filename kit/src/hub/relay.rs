@@ -20,12 +20,14 @@ use super::{
     Answer, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Result, Revision, Revisions,
     Seat, SendReceipt, check_name, is_id, reply_kind, token, unit_of,
 };
-use crate::adaptor::proc::NOTE_TOKEN_ENV;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::way::{Reply, State};
 
 /// Set by roles in a control seat's turn: the address of the turn's relay.
 pub const RELAY_ENV: &str = "HGL_AI_RELAY";
+
+/// Environment variable for the per-turn bridge note credential.
+pub const NOTE_TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 
 /// [`Hub::identity`] here. The bridge publishes as itself, and does not say its name.
 pub const IDENTITY: &str = "relay";
@@ -461,7 +463,7 @@ mod tests {
         ];
         assert!(of(&v2).unwrap().is_none());
         for address in ["127.0.0.1:9", "[::1]:9"] {
-            let relay = of(&[(RELAY_ENV, address), (NOTE_TOKEN_ENV, "a_-9")]).unwrap();
+            let relay = of(&[(RELAY_ENV, address), ("HGL_AI_NOTE_TOKEN", "a_-9")]).unwrap();
             assert_eq!(relay.unwrap().address.to_string(), address);
         }
         for address in ["", "127.0.0.1", "localhost:9", "10.0.0.1:9", "0.0.0.0:9"] {

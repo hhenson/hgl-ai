@@ -14,6 +14,7 @@ provides = [
   "receiver-answer.v1", "receiver-refusal.v1"
 ]
 consumes = [
+  "evt.roles.blocked.v1", "evt.roles.done.v2",
   "evt.roles.ready.v1", "evt.roles.receipt.v2", "doc.bridge.seat.v3", "evt.coordinator.decision.v2",
   "evt.lander.landed.v1", "file.lander.landing.v1", "landing-attempt.v1", "landing-attempt.v2",
   "receiver-question.v1",

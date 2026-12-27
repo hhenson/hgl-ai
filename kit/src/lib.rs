@@ -8,16 +8,22 @@
 extern crate self as hgl_ai_kit;
 
 pub mod adaptor;
+pub mod admission;
 pub mod clock;
 pub mod command;
 pub mod hub;
 pub mod lease;
 pub mod log;
+pub mod powershell;
 pub mod redact;
 pub mod service;
 pub mod settings;
+#[cfg(target_os = "linux")]
+pub mod slice_record;
 pub mod testing;
 pub mod way;
+#[cfg(windows)]
+pub mod windows;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
 pub use hub::{

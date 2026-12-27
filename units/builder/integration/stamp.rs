@@ -1,4 +1,4 @@
-#![cfg(feature = "integration")]
+#![cfg(all(unix, feature = "integration"))]
 //! Deploy verifies a roll by `running_commit` in the started service's `up`
 //! (hgl-ai#3467). A real service of this tree is built, packed and started.
 //! The kit and the contracts of this tree are built by their reviewed plans, and their
@@ -131,7 +131,7 @@ impl Rig {
     async fn build(&mut self, purpose: &str, head: &str) -> Value {
         let key = match purpose {
             "gate" => format!("host-a={}=12", self.repo),
-            _ => format!("host-a={}", self.repo),
+            _ => format!("host-a={}=9300000000000000000", self.repo),
         };
         let answer = |name: &str, body: Value| {
             fs::write(self.root.join(name), body.to_string()).unwrap();

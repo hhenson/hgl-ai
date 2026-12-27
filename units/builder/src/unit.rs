@@ -5,6 +5,7 @@
 pub(crate) const REPOSITORY: &str = "repository";
 
 /// The repository whose recipes are activated where none is named.
+#[cfg(unix)]
 pub(crate) const HOME: &str = "hgl-ai";
 
 /// The kit: a target that is no unit.
@@ -15,6 +16,7 @@ pub(crate) const CONTRACTS: &str = "contracts";
 
 /// Whether `unit` is the kit or the contracts. They have no recipe of their own: main has
 /// a reviewed plan for each.
+#[cfg(any(unix, test))]
 pub(crate) fn is_area(unit: &str) -> bool {
     matches!(unit, KIT | CONTRACTS)
 }
@@ -29,6 +31,7 @@ pub(crate) fn dir(unit: &str) -> String {
 }
 
 /// `path` of `unit`, from the root. A Git object name (`HEAD:PATH`) takes no `./`.
+#[cfg(any(unix, test))]
 pub(crate) fn path(unit: &str, path: &str) -> String {
     match unit {
         REPOSITORY => path.into(),
@@ -37,11 +40,13 @@ pub(crate) fn path(unit: &str, path: &str) -> String {
 }
 
 /// The unit in whose directory the steps of `unit` run and its Cargo package is.
+#[cfg(any(unix, test))]
 pub(crate) fn package(unit: &str) -> &str {
     if unit == CONTRACTS { KIT } else { unit }
 }
 
 /// The directory of the reviewed plan of `unit` of `repo`, from the root.
+#[cfg(any(unix, test))]
 pub(crate) fn plan(repo: &str, unit: &str) -> String {
     format!("units/builder/plans/{repo}/{unit}")
 }

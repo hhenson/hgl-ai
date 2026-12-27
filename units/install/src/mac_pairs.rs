@@ -1,23 +1,29 @@
 //! `install mac-pairs < FILE`: print root's one step on a Mac, for a review (hgl-ai#2777). It
-//! makes the protected directories of units/deploy, "The helper of a Mac", for the bridge
-//! and for deploy itself, from what is staged here, and moves both there from the jobs of
-//! the bootstrap. Nothing here changes the host or asks for a right.
+//! makes the protected directories of units/deploy, "The helper of a Mac", for deploy itself
+//! and for the services that FILE names (hgl-ai#6172), from what is staged, and moves them
+//! there from the jobs of the bootstrap. The home of the build role cannot be read here, so
+//! `install mac-pairs --build` prints its part there. Nothing here changes the host or asks
+//! for a right.
 //!
 //! The definitions and their place in the script come from v2's `write_plist_function` and
 //! `pair_config` (`crates/install/src/client/`).
 use crate::{
     client::{Host, Policy, Role, SYSTEM_PATH, digest, installed_program, mac, service_path},
     hub::{AGENT, DEPLOY},
-    pair::is_release,
+    pair::{arguments, is_release},
+    requests::WORKERS,
 };
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use std::{fmt::Write as _, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
 const BRIDGE: &str = "bridge";
-const OWN: &str = "org.hgl-ai.v3";
+/// What can be a pair on a Mac, in the order in which root moves them.
+const SERVICES: [&str; 3] = [BRIDGE, "builder", "tester"];
+pub(crate) const OWN: &str = "org.hgl-ai.v3";
 
-fn bridge_exit_seconds() -> u32 {
+/// A turn, a build or a test run that is under way may end.
+fn work_seconds() -> u32 {
     86400
 }
 fn agent_exit_seconds() -> u32 {
@@ -26,7 +32,7 @@ fn agent_exit_seconds() -> u32 {
 fn manager_seconds() -> u32 {
     540
 }
-fn verify_seconds() -> u32 {
+pub(crate) fn verify_seconds() -> u32 {
     60
 }
 
@@ -35,44 +41,80 @@ fn verify_seconds() -> u32 {
 pub struct Plan {
     /// As in the profile of the bootstrap.
     git_dir: String,
-    /// `COMMIT.BUILD` of the programs that are staged now, the start of each journal.
-    bridge: String,
+    /// `COMMIT.BUILD` of the program that is staged now, the start of its journal. A service
+    /// without one stays as it is.
     deploy: String,
-    /// How long launchd lets the bridge end its work, before it kills it.
-    #[serde(default = "bridge_exit_seconds")]
+    bridge: Option<String>,
+    builder: Option<String>,
+    tester: Option<String>,
+    /// How long launchd lets each end its work, before it kills it.
+    #[serde(default = "work_seconds")]
     bridge_exit_seconds: u32,
+    #[serde(default = "work_seconds")]
+    builder_exit_seconds: u32,
+    #[serde(default = "work_seconds")]
+    tester_exit_seconds: u32,
     /// The same for deploy's agent.
     #[serde(default = "agent_exit_seconds")]
     agent_exit_seconds: u32,
-    /// How long one verb of the bridge's helper may wait for launchd.
+    /// How long one verb of a service's helper may wait for launchd.
     #[serde(default = "manager_seconds")]
     manager_seconds: u32,
     /// How long the script waits for the word that a unit is ready to roll.
     #[serde(default = "verify_seconds")]
     verify_seconds: u32,
+    /// What `--build` printed in the home of the build role.
+    build: Option<Part>,
     /// The reviewed `hgl-ai-deploy-mac`, which the seat login can read.
     helper: Policy,
     /// The same for `hgl-ai-reboot-mac`.
     reboot: Policy,
 }
 
-/// What the staged home says.
-struct Facts {
+/// What the home of the build role says of itself.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
     user: String,
     uid: u32,
     home: String,
+    /// The digests of the staged programs.
+    programs: BTreeMap<String, String>,
+}
+
+#[derive(Clone)]
+struct Login {
+    user: String,
+    uid: u32,
+    home: String,
+}
+
+/// What the staged homes say.
+struct Facts {
+    seat: Login,
+    build: Option<Login>,
     units: String,
     /// `lock` of `[deploy.agent]`.
     lock: String,
     /// The digest of the agent's settings, which name that lock.
     settings: String,
     /// The digests of the staged programs.
-    bridge: String,
-    deploy: String,
+    programs: BTreeMap<String, String>,
+}
+
+impl Facts {
+    /// The login that runs `unit`.
+    fn role(&self, unit: &str) -> Result<&Login> {
+        if WORKERS.contains(&unit) {
+            self.build.as_ref().context("missing [build]")
+        } else {
+            Ok(&self.seat)
+        }
+    }
 }
 
 /// A path that means the same to the shell, launchd, sudo and the helper.
-fn plain(path: &str) -> Result<&str> {
+pub(crate) fn plain(path: &str) -> Result<&str> {
     let part = |part: &str| {
         !matches!(part, "" | "." | "..")
             && part
@@ -91,16 +133,20 @@ fn text(path: &Path) -> Result<&str> {
     plain(path.to_str().context("invalid path")?)
 }
 
-/// The agent that is staged rolls the two units from the places that the script makes, and
-/// no other one: it does not start without the helper of each. Its lock.
-fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<String> {
+/// The staged agent rolls deploy itself and services of this Mac, each from the place that the
+/// script makes. Its lock, and those services in the order of their names.
+fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<(String, Vec<String>)> {
     let agent = settings.get(DEPLOY).and_then(|d| d.get("agent"));
     let agent = agent.context("the staged deploy has no agent settings")?;
     let named = agent.get("units").and_then(|u| u.as_table());
     let named = named.context("missing agent units")?;
     ensure!(
-        named.keys().eq([BRIDGE, DEPLOY]),
-        "agent.units of the staged agent must be {BRIDGE} and {DEPLOY}"
+        named.contains_key(DEPLOY)
+            && named
+                .keys()
+                .all(|name| name == DEPLOY || SERVICES.contains(&name.as_str())),
+        "agent.units of the staged agent must be {DEPLOY} and any of {}",
+        SERVICES.join(", ")
     );
     for (name, unit) in named {
         let dir = format!("{units}/{name}");
@@ -114,7 +160,7 @@ fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<String>
                 "agent.units.{name}.{key} of the staged agent must be {wanted}"
             );
         }
-        let service = name == BRIDGE;
+        let service = name != DEPLOY;
         ensure!(
             unit.get("service").and_then(|v| v.as_bool()) == Some(service),
             "agent.units.{name}.service of the staged agent must be {service}"
@@ -126,7 +172,9 @@ fn agent_lock(settings: &toml::Table, home: &str, units: &str) -> Result<String>
         lock.strip_prefix(home).is_some_and(|l| l.starts_with('/')),
         "agent.lock of the staged agent belongs under this home"
     );
-    Ok(lock.into())
+    let mut services: Vec<_> = named.keys().filter(|n| *n != DEPLOY).cloned().collect();
+    services.sort();
+    Ok((lock.into(), services))
 }
 
 /// Where the script puts the helper of a planned restart.
@@ -146,10 +194,71 @@ fn calls_reboot(settings: &toml::Table, units: &str) -> Result<()> {
     Ok(())
 }
 
-/// The lock in the settings of the agent in the seat home of `host`.
-pub fn lock(host: &Host, settings: &toml::Table) -> Result<String> {
+/// What root's step rests on in the settings of the agent in the seat home of `host`: its lock,
+/// and the services that it rolls.
+pub fn places(host: &Host, settings: &toml::Table) -> Result<(String, Vec<String>)> {
     let units = mac::units(&host.home)?;
     agent_lock(settings, text(&host.home)?, text(&units)?)
+}
+
+/// This login, by the names that go into the script.
+fn login(host: &Host, user: String) -> Result<Login> {
+    let login = Login {
+        user,
+        uid: unsafe { libc::geteuid() },
+        home: text(&host.home)?.into(),
+    };
+    login.check()?;
+    Ok(login)
+}
+
+impl Login {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.uid != 0
+                && !self.user.is_empty()
+                && self
+                    .user
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c)),
+            "invalid account"
+        );
+        plain(&self.home)?;
+        Ok(())
+    }
+}
+
+fn staged(host: &Host, name: &str) -> Result<String> {
+    let program = host.base.join("services/bin").join(name);
+    Ok(digest(&installed_program(&program)?))
+}
+
+/// The part of the build role, for the input of [`script`].
+pub fn build_part(host: &Host) -> Result<String> {
+    ensure!(
+        host.role == Role::Build,
+        "mac-pairs --build is for the build home of a Mac"
+    );
+    let settings = host.settings()?;
+    host.whole(&settings)?;
+    let mut programs = BTreeMap::new();
+    for name in WORKERS {
+        if settings.program.contains_key(name) {
+            programs.insert(name.to_owned(), staged(host, name)?);
+        }
+    }
+    ensure!(
+        !programs.is_empty(),
+        "stage the builder or the tester here first"
+    );
+    let Login { user, uid, home } = login(host, settings.user)?;
+    let part = Part {
+        user,
+        uid,
+        home,
+        programs,
+    };
+    Ok(toml::to_string(&BTreeMap::from([("build", part)]))?)
 }
 
 pub fn script(host: &Host, plan: &Plan) -> Result<String> {
@@ -159,49 +268,120 @@ pub fn script(host: &Host, plan: &Plan) -> Result<String> {
     );
     let settings = host.settings()?;
     host.whole(&settings)?;
-    let home = text(&host.home)?;
     let units = mac::units(&host.home)?;
     let units = text(&units)?;
-    let staged = |name: &str| -> Result<String> {
+    let mut programs = BTreeMap::new();
+    for (name, _) in plan.units() {
+        if WORKERS.contains(&name) {
+            continue;
+        }
         ensure!(
             settings.program.contains_key(name),
             "stage {name} here first"
         );
-        let program = host.base.join("services/bin").join(name);
-        Ok(digest(&installed_program(&program)?))
-    };
-    let (bridge, deploy) = (staged(BRIDGE)?, staged(DEPLOY)?);
+        programs.insert(name.to_owned(), staged(host, name)?);
+    }
+    let build = plan.build.as_ref();
+    if let Some(build) = build {
+        programs.extend(plan.of_build(build)?);
+    }
     let file = host.base.join("services").join(format!("{DEPLOY}.toml"));
     let file = host.managed.read(&file)?.context("missing service file")?;
     let table = toml::from_str(&file).map_err(|_| anyhow::anyhow!("invalid service file"))?;
     calls_reboot(&table, units)?;
+    let seat = login(host, settings.user)?;
+    let (lock, services) = agent_lock(&table, &seat.home, units)?;
+    let mut named: Vec<_> = plan.services().into_iter().map(|(name, _)| name).collect();
+    named.sort();
     ensure!(
-        !settings.user.is_empty()
-            && settings
-                .user
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c)),
-        "invalid account"
+        named == services,
+        "the input names {named:?}, and agent.units of the staged agent {services:?}"
     );
     plan.render(&Facts {
-        lock: lock(host, &table)?,
+        lock,
         settings: digest(file.as_bytes()),
-        home: home.into(),
         units: units.into(),
-        uid: unsafe { libc::geteuid() },
-        user: settings.user,
-        bridge,
-        deploy,
+        seat,
+        build: build.map(|b| Login {
+            user: b.user.clone(),
+            uid: b.uid,
+            home: b.home.clone(),
+        }),
+        programs,
     })
 }
 
+/// The same definitions, grants, checks and handover as a migration, but
+/// neither direction runs an intermediate bootstrap job on a new Mac.
+pub(crate) fn fresh(
+    parent: &str,
+    roles: [(&str, u32); 2],
+    agent: &toml::Table,
+    releases: &BTreeMap<String, String>,
+    programs: BTreeMap<String, String>,
+    helpers: (&str, &str),
+    (exit, verify_seconds): (u32, u32),
+) -> Result<String> {
+    let login = |(user, uid): (&str, u32), role: &str| Login {
+        user: user.to_owned(),
+        uid,
+        home: format!("{parent}/{role}"),
+    };
+    let seat = login(roles[0], "deploy");
+    seat.check()?;
+    let units = format!("{parent}/units");
+    calls_reboot(agent, &units)?;
+    let (lock, services) = agent_lock(agent, &seat.home, &units)?;
+    let policy = |name: &str, hash: &str| Policy {
+        path: Path::new(parent).join(name),
+        sha256: hash.to_owned(),
+    };
+    let plan = Plan {
+        git_dir: "/usr/bin".into(),
+        bridge: releases.get(BRIDGE).cloned(),
+        builder: releases.get("builder").cloned(),
+        tester: releases.get("tester").cloned(),
+        deploy: releases
+            .get(DEPLOY)
+            .context("missing deploy release")?
+            .clone(),
+        bridge_exit_seconds: exit,
+        builder_exit_seconds: exit,
+        tester_exit_seconds: exit,
+        manager_seconds: manager_seconds(),
+        verify_seconds,
+        agent_exit_seconds: agent_exit_seconds(),
+        build: None,
+        helper: policy("helper", helpers.0),
+        reboot: policy("reboot", helpers.1),
+    };
+    ensure!(
+        plan.services()
+            .iter()
+            .map(|(name, _)| *name)
+            .eq(services.iter().map(String::as_str)),
+        "unexpected agent service set"
+    );
+    plan.render_for(
+        &Facts {
+            seat,
+            build: Some(login(roles[1], "build")),
+            units,
+            lock,
+            settings: digest(toml::to_string(agent)?.as_bytes()),
+            programs,
+        },
+        true,
+    )
+}
+
 /// One definition for launchd. All values are plain words, so none needs an escape.
-fn plist(facts: &Facts, label: &str, args: &[&str], more: &[(&str, &str)], exit: u32) -> String {
+fn plist(role: &Login, label: &str, args: &[&str], more: &[(&str, &str)], exit: u32) -> String {
     let args: String = args
         .iter()
         .map(|a| format!("<string>{a}</string>"))
         .collect();
-    let first = [("HOME", facts.home.as_str())];
+    let first = [("HOME", role.home.as_str())];
     let env: String = first
         .iter()
         .chain(more)
@@ -227,13 +407,13 @@ fn plist(facts: &Facts, label: &str, args: &[&str], more: &[(&str, &str)], exit:
          \x20 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
          \x20 <key>ExitTimeOut</key><integer>{exit}</integer>\n\
          </dict></plist>\n",
-        user = facts.user,
-        home = facts.home,
+        user = role.user,
+        home = role.home,
     )
 }
 
 /// The words of the helpers that the agent uses. Each line is one whole command.
-fn rules(facts: &Facts) -> String {
+fn rules(facts: &Facts, services: &[&str]) -> String {
     let all = [
         "--supervised status",
         "--supervised check",
@@ -243,12 +423,13 @@ fn rules(facts: &Facts) -> String {
     let pair = ["selection", "start-a", "start-b", "drain", "abandon"];
     let none: &[&str] = &[];
     let mut out = String::from("# Written by the script of hgl-ai install mac-pairs.\n");
-    for (name, more) in [(BRIDGE, &pair[..]), (DEPLOY, none)] {
+    let services = services.iter().map(|name| (*name, &pair[..]));
+    for (name, more) in services.chain([(DEPLOY, none)]) {
         for words in all.iter().chain(more) {
             writeln!(
                 out,
                 "#{} ALL=(root) NOPASSWD: NOSETENV: {}/{name}/hgl-ai-deploy {words}",
-                facts.uid, facts.units
+                facts.seat.uid, facts.units
             )
             .unwrap();
         }
@@ -256,7 +437,7 @@ fn rules(facts: &Facts) -> String {
     writeln!(
         out,
         "#{} ALL=(root) NOPASSWD: NOSETENV: {} reboot",
-        facts.uid,
+        facts.seat.uid,
         reboot_helper(&facts.units)
     )
     .unwrap();
@@ -264,8 +445,48 @@ fn rules(facts: &Facts) -> String {
 }
 
 impl Plan {
-    fn render(&self, facts: &Facts) -> Result<String> {
-        for (name, release) in [(BRIDGE, &self.bridge), (DEPLOY, &self.deploy)] {
+    /// The services that become a pair, each with its release.
+    fn services(&self) -> Vec<(&'static str, &str)> {
+        let given = [&self.bridge, &self.builder, &self.tester];
+        SERVICES
+            .into_iter()
+            .zip(given)
+            .filter_map(|(name, release)| Some((name, release.as_deref()?)))
+            .collect()
+    }
+
+    fn units(&self) -> Vec<(&'static str, &str)> {
+        let mut units = self.services();
+        units.push((DEPLOY, &self.deploy));
+        units
+    }
+
+    /// The digests that `part` has for the workers of this plan. It says nothing of a program
+    /// of the seat home, which is measured there.
+    fn of_build(&self, part: &Part) -> Result<BTreeMap<String, String>> {
+        for name in part.programs.keys() {
+            ensure!(
+                WORKERS.contains(&name.as_str()),
+                "build.programs has {name}, which is not of the build home"
+            );
+        }
+        let asked = self.services();
+        let asked = asked.iter().map(|(name, _)| *name);
+        Ok(asked
+            .filter_map(|name| Some((name.to_owned(), part.programs.get(name)?.clone())))
+            .collect())
+    }
+
+    fn exit_seconds(&self, service: &str) -> u32 {
+        match service {
+            BRIDGE => self.bridge_exit_seconds,
+            "builder" => self.builder_exit_seconds,
+            _ => self.tester_exit_seconds,
+        }
+    }
+
+    fn check(&self, facts: &Facts) -> Result<()> {
+        for (name, release) in self.units() {
             ensure!(
                 is_release(release),
                 "{name} must be COMMIT.BUILD, 40 hex digits and the builder's ID"
@@ -273,6 +494,8 @@ impl Plan {
         }
         for (name, seconds) in [
             ("bridge_exit_seconds", self.bridge_exit_seconds),
+            ("builder_exit_seconds", self.builder_exit_seconds),
+            ("tester_exit_seconds", self.tester_exit_seconds),
             ("agent_exit_seconds", self.agent_exit_seconds),
             ("verify_seconds", self.verify_seconds),
         ] {
@@ -283,89 +506,175 @@ impl Plan {
             (1..=99999).contains(&self.manager_seconds),
             "manager_seconds must be 1 to 99999"
         );
-        for (name, file) in [("helper", &self.helper), ("reboot", &self.reboot)] {
-            let sha = &file.sha256;
+        let hex = |sha: &str| {
+            sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        for (name, sha) in [
+            ("helper", &self.helper.sha256),
+            ("reboot", &self.reboot.sha256),
+        ]
+        .into_iter()
+        .chain(
+            facts
+                .programs
+                .iter()
+                .map(|(name, sha)| (name.as_str(), sha)),
+        ) {
+            ensure!(hex(sha), "{name}.sha256 must be 64 lowercase hex digits");
+        }
+        let workers = self.services().iter().any(|(n, _)| WORKERS.contains(n));
+        ensure!(
+            workers == facts.build.is_some(),
+            "give the builder or the tester together with [build], which install mac-pairs --build prints in their home"
+        );
+        if let Some(build) = &facts.build {
+            build.check()?;
+            let beside = |home: &str| Path::new(home).parent().map(Path::to_owned);
             ensure!(
-                sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-                "{name}.sha256 must be 64 lowercase hex digits"
+                build.uid != facts.seat.uid
+                    && build.user != facts.seat.user
+                    && build.home != facts.seat.home
+                    && beside(&build.home) == beside(&facts.seat.home),
+                "[build] must be another login, with its home beside this one"
             );
         }
+        Ok(())
+    }
+
+    /// The definition of one slot, which starts the program with what its launcher sets.
+    fn slot(&self, facts: &Facts, unit: &str, label: &str) -> Result<String> {
+        let role = facts.role(unit)?;
+        let git = plain(&self.git_dir)?;
+        let home = &role.home;
+        let program = format!("{}/{unit}/bin/{unit}", facts.units);
+        let args: Vec<_> = [program.as_str()]
+            .into_iter()
+            .chain(arguments(unit).split_whitespace())
+            .collect();
+        let exit = self.exit_seconds(unit);
+        if unit == BRIDGE {
+            let file = format!("{home}/host.toml");
+            let path = format!(
+                "{home}/.local/bin/v3/bin:{git}:{SYSTEM_PATH}:{home}/.local/bin:{home}/.cargo/bin"
+            );
+            let env = [("HGL_AI_HOST_FILE", &*file), ("PATH", &*path)];
+            return Ok(plist(role, label, &args, &env, exit));
+        }
+        let file = format!("{home}/services/{unit}.toml");
+        let cap = format!("{home}/.local/bin/v3/bin/cap");
+        let cargo = format!("{home}/cargo");
+        let path = mac::worker_path(home, git);
+        let env = [
+            ("HGL_AI_HOST_FILE", &*file),
+            ("HGL_AI_CAP", &*cap),
+            ("CARGO_HOME", &*cargo),
+            ("PATH", &*path),
+        ];
+        Ok(plist(role, label, &args, &env, exit))
+    }
+
+    fn render(&self, facts: &Facts) -> Result<String> {
+        self.render_for(facts, false)
+    }
+
+    fn render_for(&self, facts: &Facts, fresh: bool) -> Result<String> {
+        self.check(facts)?;
         let helper = text(&self.helper.path)?;
         let reboot = text(&self.reboot.path)?;
-        let git = plain(&self.git_dir)?;
-        let Facts {
-            user, home, units, ..
-        } = facts;
-
-        let profile = |name: &str, more: &str| {
-            let dir = format!("{units}/{name}");
-            format!("deploy_user {user}\nbinary {dir}/bin/{name}\nstage {dir}/stage\n{more}")
-        };
-        let digests = |name: &str, profile: &str, program: &str| {
-            format!(
-                "{}  {units}/{name}/profile\n{program}  {units}/{name}/bin/{name}\n",
-                digest(profile.as_bytes())
-            )
-        };
-        let bridge = profile(BRIDGE, "manager launchd-pair\nhands_over yes\n");
-        let deploy = profile(DEPLOY, "");
-        let labels = ["a", "b"].map(|slot| format!("{OWN}.{BRIDGE}-{slot}"));
-        // What the launchers of the staged programs set.
-        let host_file = format!("{home}/host.toml");
-        let path = format!(
-            "{home}/.local/bin/v3/bin:{git}:{SYSTEM_PATH}:{home}/.local/bin:{home}/.cargo/bin"
-        );
-        let slots = labels.each_ref().map(|label| {
-            let program = format!("{units}/{BRIDGE}/bin/{BRIDGE}");
-            let env = [("HGL_AI_HOST_FILE", &*host_file), ("PATH", &*path)];
-            plist(facts, label, &[&program], &env, self.bridge_exit_seconds)
-        });
-        let agent = {
-            let helper = format!("{units}/{DEPLOY}/hgl-ai-deploy");
-            let marker = format!("{}.rolling", facts.lock);
-            let file = format!("{home}/services/{DEPLOY}.toml");
-            let path = service_path(Path::new(home));
-            let env = [("HGL_AI_HOST_FILE", &*file), ("PATH", &*path)];
-            let args = [&*helper, "guard", &*marker];
-            let label = format!("{OWN}.{AGENT}");
-            plist(facts, &label, &args, &env, self.agent_exit_seconds)
+        let (seat, units) = (&facts.seat, &facts.units);
+        let sha = |unit: &str| {
+            let sha = facts.programs.get(unit);
+            sha.with_context(|| format!("stage {unit} first"))
         };
         let mut texts = String::new();
-        for (name, text) in [
-            ("bridge/profile", &bridge),
-            ("bridge/digests", &digests(BRIDGE, &bridge, &facts.bridge)),
-            ("bridge/labels", &format!("{}\n", labels.join(" "))),
-            ("bridge/service-user", &format!("{user} {}\n", facts.uid)),
-            (
-                "bridge/manager_seconds",
-                &format!("{}\n", self.manager_seconds),
-            ),
-            ("bridge/a.plist", &slots[0]),
-            ("bridge/b.plist", &slots[1]),
-            ("deploy/profile", &deploy),
-            ("deploy/digests", &digests(DEPLOY, &deploy, &facts.deploy)),
-            ("guard", &agent),
-            ("rules", &rules(facts)),
-        ] {
+        let mut text = |name: &str, text: &str| -> Result<()> {
             // No here-document: the shell of a Mac writes each to a shared temporary directory.
             ensure!(!text.contains('\''), "{name} has a quote");
             writeln!(texts, "    {name}) printf %s '{text}'\n        ;;")?;
+            Ok(())
+        };
+        let mut staged = String::new();
+        for (unit, release) in self.units() {
+            let service = unit != DEPLOY;
+            let dir = format!("{units}/{unit}");
+            // The agent's login stages each program, whoever runs it.
+            let mut profile = format!(
+                "deploy_user {}\nbinary {dir}/bin/{unit}\nstage {dir}/stage\n",
+                seat.user
+            );
+            if service {
+                profile += "manager launchd-pair\nhands_over yes\n";
+            }
+            let digests = format!(
+                "{}  {dir}/profile\n{}  {dir}/bin/{unit}\n",
+                digest(profile.as_bytes()),
+                sha(unit)?
+            );
+            text(&format!("{unit}/profile"), &profile)?;
+            text(&format!("{unit}/digests"), &digests)?;
+            writeln!(
+                staged,
+                "    {unit}) sha={} release={release} ;;",
+                sha(unit)?
+            )?;
+            if !service {
+                continue;
+            }
+            let role = facts.role(unit)?;
+            let labels = ["a", "b"].map(|slot| format!("{OWN}.{unit}-{slot}"));
+            text(
+                &format!("{unit}/labels"),
+                &format!("{}\n", labels.join(" ")),
+            )?;
+            let user = format!("{} {}\n", role.user, role.uid);
+            text(&format!("{unit}/service-user"), &user)?;
+            let seconds = format!("{}\n", self.manager_seconds);
+            text(&format!("{unit}/manager_seconds"), &seconds)?;
+            for (slot, label) in ["a", "b"].iter().zip(&labels) {
+                text(
+                    &format!("{unit}/{slot}.plist"),
+                    &self.slot(facts, unit, label)?,
+                )?;
+            }
         }
+        // The agent notes a roll of itself there.
+        let marker = format!("{}.rolling", facts.lock);
+        let agent = {
+            let helper = format!("{units}/{DEPLOY}/hgl-ai-deploy");
+            let file = format!("{}/services/{DEPLOY}.toml", seat.home);
+            let path = service_path(Path::new(&seat.home));
+            let env = [("HGL_AI_HOST_FILE", &*file), ("PATH", &*path)];
+            let args = [&*helper, "guard", &*marker];
+            let label = format!("{OWN}.{AGENT}");
+            plist(seat, &label, &args, &env, self.agent_exit_seconds)
+        };
+        text("guard", &agent)?;
+        let services: Vec<_> = self.services().into_iter().map(|(name, _)| name).collect();
+        text("rules", &rules(facts, &services))?;
+        let none = Login {
+            user: String::new(),
+            uid: 0,
+            home: String::new(),
+        };
+        let build = facts.build.as_ref().unwrap_or(&none);
         Ok(include_str!("mac-pairs.sh")
-            .replace("@USER@", user)
-            .replace("@UID@", &facts.uid.to_string())
-            .replace("@HOME@", home)
+            .replace("@FRESH@", if fresh { "yes" } else { "no" })
+            .replace("@SERVICES@", &services.join(" "))
+            .replace("@USER@", &seat.user)
+            .replace("@UID@", &seat.uid.to_string())
+            .replace("@HOME@", &seat.home)
+            .replace("@BUILD_USER@", &build.user)
+            .replace("@BUILD_UID@", &build.uid.to_string())
+            .replace("@BUILD_HOME@", &build.home)
             .replace("@UNITS@", units)
+            .replace("@MARKER@", &marker)
             .replace("@HELPER@", helper)
             .replace("@HELPER_SHA@", &self.helper.sha256)
             .replace("@REBOOT@", reboot)
             .replace("@REBOOT_SHA@", &self.reboot.sha256)
             .replace("@SETTINGS_SHA@", &facts.settings)
-            .replace("@BRIDGE_SHA@", &facts.bridge)
-            .replace("@BRIDGE_RELEASE@", &self.bridge)
-            .replace("@DEPLOY_SHA@", &facts.deploy)
-            .replace("@DEPLOY_RELEASE@", &self.deploy)
             .replace("@VERIFY_SECONDS@", &self.verify_seconds.to_string())
+            .replace("@STAGED@\n", &staged)
             .replace("@TEXTS@\n", &texts))
     }
 }
@@ -374,7 +683,7 @@ impl Plan {
 mod tests {
     use super::*;
 
-    const ONE: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
+    pub(super) const ONE: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
 
     pub(super) fn plan(helper: &str, sha256: &str) -> Plan {
         let reboot = digest(b"reboot 1");
@@ -386,15 +695,33 @@ mod tests {
     }
 
     pub(super) fn facts(parent: &str, bridge: &str, deploy: &str) -> Facts {
+        let of = |(name, text): (&str, &str)| (name.to_owned(), digest(text.as_bytes()));
         Facts {
-            user: "_seat".into(),
-            uid: 471,
-            home: format!("{parent}/seat"),
+            seat: Login {
+                user: "_seat".into(),
+                uid: 471,
+                home: format!("{parent}/seat"),
+            },
+            build: None,
             units: format!("{parent}/units"),
             lock: format!("{parent}/seat/work/agent.lock"),
             settings: digest(b"lock"),
-            bridge: digest(bridge.as_bytes()),
-            deploy: digest(deploy.as_bytes()),
+            programs: [(BRIDGE, bridge), (DEPLOY, deploy)].map(of).into(),
+        }
+    }
+
+    /// The builder and the tester beside them, in the home of the build role.
+    pub(super) fn with_workers(plan: &mut Plan, facts: &mut Facts) {
+        let home = Path::new(&facts.seat.home).with_file_name("build");
+        (plan.builder, plan.tester) = (Some(ONE.into()), Some(ONE.into()));
+        facts.build = Some(Login {
+            user: "_build".into(),
+            uid: 472,
+            home: home.to_str().unwrap().into(),
+        });
+        for name in WORKERS {
+            let sha = digest(format!("{name} 1").as_bytes());
+            facts.programs.insert(name.into(), sha);
         }
     }
 
@@ -422,7 +749,7 @@ mod tests {
         let digests = format!(
             "{}  /srv/v3/units/bridge/profile\n{}  /srv/v3/units/bridge/bin/bridge\n",
             digest(profile.as_bytes()),
-            facts.bridge
+            facts.programs[BRIDGE]
         );
         assert_eq!(text("bridge/digests"), digests);
         assert_eq!(text("bridge/service-user"), "_seat 471\n");
@@ -484,12 +811,112 @@ mod tests {
     }
 
     #[test]
+    fn the_workers_run_as_the_build_login_with_what_their_launchers_set() {
+        let mut facts = facts("/srv/v3", "bridge 1", "deploy 1");
+        let mut plan = plan("/srv/reviewed/helper", &digest(b"helper"));
+        with_workers(&mut plan, &mut facts);
+        plan.builder_exit_seconds = 7200;
+        let script = plan.render(&facts).unwrap();
+        assert!(!script.contains("=@") && !script.contains(" @"), "{script}");
+        let text = |name: &str| {
+            let from = format!("    {name}) printf %s '");
+            between(&script, &from, "'\n        ;;\n").to_owned()
+        };
+        assert!(script.contains("services='bridge builder tester'\n"));
+        // The agent's login stages, the build login runs.
+        assert!(text("builder/profile").starts_with("deploy_user _seat\n"));
+        assert!(text("builder/profile").ends_with("launchd-pair\nhands_over yes\n"));
+        assert_eq!(text("builder/service-user"), "_build 472\n");
+        assert_eq!(text("bridge/service-user"), "_seat 471\n");
+        for (unit, args, exit) in [
+            ("builder", ["builder", "serve"], 7200),
+            ("tester", ["test", "serve"], 86400),
+        ] {
+            let plist = text(&format!("{unit}/b.plist"));
+            let path = "/srv/v3/build/.local/bin/v3/bin:/srv/v3/build/toolchain/bin:/opt/git/bin:\
+                        /usr/bin:/bin:/usr/sbin:/sbin:/srv/v3/build/.local/bin:/srv/v3/build/cargo/bin";
+            let [group, verb] = args;
+            for part in [
+                format!("<string>org.hgl-ai.v3.{unit}-b</string>"),
+                "<key>UserName</key><string>_build</string>".into(),
+                "<key>WorkingDirectory</key><string>/srv/v3/build</string>".into(),
+                format!(
+                    "<array><string>/srv/v3/units/{unit}/bin/{unit}</string>\
+                     <string>{group}</string><string>{verb}</string></array>"
+                ),
+                format!("<string>/srv/v3/build/services/{unit}.toml</string>"),
+                "<key>HGL_AI_CAP</key><string>/srv/v3/build/.local/bin/v3/bin/cap</string>".into(),
+                "<key>CARGO_HOME</key><string>/srv/v3/build/cargo</string>".into(),
+                format!("<key>PATH</key><string>{path}</string>"),
+                format!("<key>ExitTimeOut</key><integer>{exit}</integer>"),
+            ] {
+                assert!(plist.contains(&part), "{unit}: {part}\n{plist}");
+            }
+            assert!(!plist.contains("SessionCreate"));
+        }
+        // The part of the build home gives the digests of the plan's workers, and no other.
+        let part = |names: &[&str]| Part {
+            user: "_build".into(),
+            uid: 472,
+            home: "/srv/v3/build".into(),
+            programs: names.iter().map(|n| (n.to_string(), "1".into())).collect(),
+        };
+        let given = |plan: &Plan, names: &[&str]| {
+            let programs = plan.of_build(&part(names)).map_err(|e| e.to_string())?;
+            Ok::<_, String>(programs.into_keys().collect::<Vec<_>>())
+        };
+        assert_eq!(given(&plan, &WORKERS).unwrap(), ["builder", "tester"]);
+        plan.tester = None;
+        assert_eq!(given(&plan, &WORKERS).unwrap(), ["builder"]);
+        for name in [DEPLOY, BRIDGE] {
+            let e = given(&plan, &["builder", name]).unwrap_err();
+            assert!(e.contains(&format!("build.programs has {name}")), "{e}");
+        }
+
+        // No right for the login that runs builds.
+        let rules = text("rules");
+        let rows = rules.lines().filter(|l| !l.starts_with("# "));
+        assert_eq!(rows.clone().count(), 3 * 9 + 4 + 1);
+        assert!(rows.into_iter().all(|l| l.starts_with("#471 ALL=(root)")));
+
+        type Change = fn(&mut Plan, &mut Facts);
+        let cases: [(Change, &str); 6] = [
+            (|_, f| f.build = None, "together with [build]"),
+            (
+                |p, _| (p.builder, p.tester) = (None, None),
+                "together with [build]",
+            ),
+            (|_, f| f.build.as_mut().unwrap().uid = 471, "another login"),
+            (
+                |_, f| f.build.as_mut().unwrap().home = "/srv/other/build".into(),
+                "beside this one",
+            ),
+            (
+                |_, f| f.build.as_mut().unwrap().user = "$(id)".into(),
+                "invalid account",
+            ),
+            (
+                |_, f| drop(f.programs.remove("tester")),
+                "stage tester first",
+            ),
+        ];
+        for (change, why) in cases {
+            let mut facts = super::tests::facts("/srv/v3", "bridge 1", "deploy 1");
+            let mut plan = super::tests::plan("/srv/reviewed/helper", &digest(b"helper"));
+            with_workers(&mut plan, &mut facts);
+            change(&mut plan, &mut facts);
+            let e = plan.render(&facts).unwrap_err().to_string();
+            assert!(e.contains(why), "{why}: {e}");
+        }
+    }
+
+    #[test]
     fn a_plan_with_a_wrong_figure_path_or_release_prints_nothing() {
         let facts = facts("/srv/v3", "", "");
         let sha = digest(b"helper");
         type Change = fn(&mut Plan);
         let cases: [(Change, &str); 9] = [
-            (|p| p.bridge = "1.2".into(), "COMMIT.BUILD"),
+            (|p| p.bridge = Some("1.2".into()), "COMMIT.BUILD"),
             (|p| p.git_dir = "/opt/$(id)".into(), "absolute path"),
             (|p| p.helper.path = "/srv/../x".into(), "absolute path"),
             (|p| p.helper.sha256 = "0".into(), "helper.sha256"),
@@ -522,15 +949,25 @@ mod tests {
             let settings = toml::from_str(text).unwrap();
             agent_lock(&settings, "/srv/v3/seat", "/srv/v3/units").map_err(|e| e.to_string())
         };
-        assert_eq!(lock(&good).unwrap(), "/srv/v3/seat/work/agent.lock");
+        let at = "/srv/v3/seat/work/agent.lock";
+        assert_eq!(lock(&good).unwrap(), (at.into(), vec!["bridge".into()]));
+        // A Mac without a bridge, and one with the workers.
+        let alone = format!("{head}{}", unit("deploy", false));
+        assert_eq!(lock(&alone).unwrap().1, Vec::<String>::new());
+        let all = format!("{good}{}{}", unit("builder", true), unit("tester", true));
+        assert_eq!(lock(&all).unwrap().1, ["bridge", "builder", "tester"]);
         for (text, why) in [
             (
                 format!("{head}{}", unit("bridge", true)),
-                "must be bridge and deploy",
+                "must be deploy and any of",
             ),
             (
                 format!("{good}{}", unit("tree", false)),
-                "must be bridge and deploy",
+                "must be deploy and any of",
+            ),
+            (
+                format!("{good}{}", unit("builder", false)),
+                "units.builder.service",
             ),
             (
                 good.replace("bin/bridge", "bin/other"),

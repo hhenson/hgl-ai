@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 pub(crate) mod sdk;
 
+const POOLED: &str = "host-a=hgl-ai=9300000000000000000";
+
 pub(crate) fn git(src: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args([
@@ -381,10 +383,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     // the intermediate statement. The build of main has a stamp, so it is new work.
     let examples = p.contracts.examples("req.builder.run.v2").unwrap().0;
     let mut artifact_id = Value::Null;
-    for (purpose, key) in [
-        ("gate", "host-a=hgl-ai=12=gate"),
-        ("artifact", "host-a=hgl-ai"),
-    ] {
+    for (purpose, key) in [("gate", "host-a=hgl-ai=12=gate"), ("artifact", POOLED)] {
         play_tree(key);
         let mut next = examples
             .iter()
@@ -1200,8 +1199,9 @@ async fn each_checkout_of_a_task_is_asked_for_in_the_life_of_its_build() {
         assert!(first.get("life").is_none(), "{purpose} {command}");
     }
     // The checkout of main is of no task.
-    let of_main = asked("artifact", "make", "host-a=hgl-ai", &none, Some(118204));
-    assert!(of_main["kind"] == "main" && of_main.get("life").is_none());
+    let of_main = asked("artifact", "make", POOLED, &none, Some(118204));
+    assert_eq!(of_main["task"]["issue"], crate::lane::FIRST_POOL_TREE);
+    assert!(of_main.get("life").is_none());
 }
 
 /// hgl-ai#2913: an unbased fallback reads the shared `origin/main` while
@@ -1697,7 +1697,7 @@ printf '{"reason":"compiler-artifact","target":{"name":"hgl-ai-demo","kind":["bi
         let fetch = ["-c", "fetch.unpackLimit=100", "fetch", "origin"];
         git(&fixture.common, &fetch);
         let main = fixture.linked("main", ".main/hgl-ai", &head);
-        fixture.play("make", "host-a=hgl-ai", &main);
+        fixture.play("make", POOLED, &main);
         let id = "20261218-163500-4c2a42";
         let record = json!({"id":id,"repo":"hgl-ai","head":head,"unit":"demo",
             "purpose":"artifact","asked":{"request":{"body":{"id":id,"repo":"hgl-ai",
@@ -1761,7 +1761,7 @@ async fn a_unit_whose_scripts_name_the_stamp_is_refused_before_it_runs() {
             fixture.change();
             let (at, dir, key) = match purpose {
                 "ready" => (&fixture.head, ".tasks/hgl-ai#12", "host-a=hgl-ai=12"),
-                _ => (&main, ".main/hgl-ai", "host-a=hgl-ai"),
+                _ => (&main, ".main/hgl-ai", POOLED),
             };
             let src = fixture.linked("work", dir, at);
             fixture.play("make", key, &src);

@@ -130,6 +130,7 @@ async fn serve_drains_then_releases_lock_and_returns_the_runner_error() {
     let writing = p.hub.gate(&format!("put:{successor}"));
     let mut served = tokio::spawn(crate::cli::serve(
         h.clone(),
+        crate::exec::own::running().unwrap(),
         cfg,
         futures::stream::pending(),
     ));
@@ -171,6 +172,7 @@ async fn serve_gives_the_same_host_boot_at_each_start() {
         let cfg = serde_json::from_value(cfg.clone()).unwrap();
         let mut served = tokio::spawn(crate::cli::serve(
             p.connect("tester"),
+            crate::exec::own::running().unwrap(),
             cfg,
             futures::stream::pending(),
         ));
