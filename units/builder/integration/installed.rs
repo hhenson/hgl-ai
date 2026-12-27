@@ -1,3 +1,5 @@
+mod revision;
+
 #[cfg(unix)]
 #[test]
 fn installed_program_reads_a_unit_recipe() {

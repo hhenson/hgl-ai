@@ -90,8 +90,14 @@ fn plan(
     );
     let compared = base.filter(|_| compared);
     let mut all = recipe.steps.iter().chain(&tests.steps);
-    let input = (release.is_some() || all.any(|s| s.paths.is_some()))
-        .then(|| json!({"compared":compared,"full":full}));
+    let input = (release.is_some() || all.any(|s| s.paths.is_some())).then(|| {
+        let mut input = json!({"compared":compared,"full":full});
+        if release.is_some() && compared.is_none() {
+            // Work from the old nightly-only fallback cannot prove this plan.
+            input["triggers"] = json!(["pull-request", "nightly"]);
+        }
+        input
+    });
     let (builds, tests) = rows.split_at(builds);
     Whole {
         compared,
@@ -299,6 +305,51 @@ arch = ["aarch64"]
         }
         let w = whole(&release, &failing(":(top,glob)releases"), base(), false);
         assert_eq!((w.compared, w.steps["sdk"].is_skipped()), (None, false));
+    }
+
+    #[test]
+    fn a_failed_release_diff_keeps_both_triggers_in_the_test_plan() {
+        let build = "repo = 'demo'\n[[step]]\nname = 'compile'\nrun = 'true'\n";
+        let tests = "
+repo = 'demo'
+[release]
+paths = ['releases']
+steps = ['full']
+[[step]]
+name = 'full'
+on = ['nightly']
+run = 'true'
+[[step]]
+name = 'quick'
+on = ['pull-request']
+run = 'true'
+[[step]]
+name = 'publish'
+on = ['release']
+run = 'true'
+";
+        let files = [build, tests].map(|text| Recipe::parse(text).unwrap());
+        let exec = FakeExec {
+            fail: Some(":(top,glob)releases"),
+            ..change(&["src/a", "src/b"])
+        };
+        let w = plan(
+            &exec,
+            &ws(),
+            "x86_64",
+            (&files[0], &files[1]),
+            base(),
+            false,
+        );
+        assert_eq!(w.compared, None);
+        assert_eq!(runs(&w), ["compile", "full", "quick"]);
+        let publish = &w.test_plan[2];
+        assert_eq!(publish["name"], "publish");
+        assert_eq!(publish["trigger_skip"], "release-only");
+        let input = w.input.unwrap();
+        assert!(input["compared"].is_null());
+        assert_eq!(input["full"], false);
+        assert_eq!(input["triggers"], json!(["pull-request", "nightly"]));
     }
 
     #[test]
