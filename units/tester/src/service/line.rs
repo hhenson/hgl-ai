@@ -77,16 +77,40 @@ impl Line {
         if entry.task.is_some()
             && let Some(owner) = self
                 .entries
-                .iter_mut()
-                .find(|e| e.task == entry.task && e.at != At::Task)
+                .iter()
+                .position(|e| e.task == entry.task && e.at != At::Task)
         {
-            if entry.gate && !owner.gate && owner.at == At::Place {
-                owner.at = At::Task;
+            if entry.gate && !self.entries[owner].gate && self.entries[owner].at == At::Place {
+                // Leaving a task moves its next owner to the tail of the place
+                // line. On demotion it still comes before all its task followers.
+                let mut old = self.entries.remove(owner);
+                old.at = At::Task;
+                let first = self
+                    .entries
+                    .iter()
+                    .position(|e| e.task == old.task)
+                    .unwrap_or(self.entries.len());
+                self.entries.insert(first, old);
             } else {
                 entry.at = At::Task;
             }
         }
         self.insert(entry);
+    }
+
+    fn promote(&mut self, id: &str) -> bool {
+        let Some(i) = self.entries.iter().position(|e| e.id == id && !e.gate) else {
+            return false;
+        };
+        let mut leader = self.entries.remove(i);
+        leader.gate = true;
+        if leader.at == At::Runs {
+            self.insert(leader);
+        } else {
+            leader.at = At::Place;
+            self.join(leader);
+        }
+        true
     }
 
     fn leave(&mut self, id: &str) {
@@ -104,7 +128,7 @@ impl Line {
     }
 
     /// The position of a run that waits, from 1, and what it waits for.
-    fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
+    pub(super) fn of(&self, id: &str, host: &str, places: usize) -> Option<(usize, String)> {
         let own = self.entries.iter().find(|e| e.id == id)?;
         let ahead = |at| {
             let same = self.entries.iter().filter(move |e| e.at == at);
@@ -133,6 +157,7 @@ impl Line {
 
 /// A run in the line, until it is dropped.
 pub(super) struct Turn {
+    pool: Option<Arc<crate::driver::admission::Host>>,
     line: Arc<tokio::sync::watch::Sender<Line>>,
     id: String,
 }
@@ -158,6 +183,9 @@ impl Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         self.line.send_modify(|line| line.leave(&self.id));
+        if let Some(pool) = &self.pool {
+            pool.forget_gate(&self.id);
+        }
     }
 }
 
@@ -199,6 +227,18 @@ pub(super) async fn state(h: &dyn Hub, id: &str, at: Option<usize>, why: &str) -
 }
 
 impl Worker {
+    pub(super) fn promote(&self, id: &str) {
+        self.line.send_if_modified(|line| {
+            if !line.promote(id) {
+                return false;
+            }
+            if let Some(pool) = self.lane.pool() {
+                pool.promote(id);
+            }
+            true
+        });
+    }
+
     #[cfg(test)]
     pub(super) fn enter(&self, id: &str, task: Option<String>) -> Turn {
         self.enter_run(id, task, false)
@@ -215,6 +255,7 @@ impl Worker {
         };
         self.line.send_modify(|line| line.join(entry));
         Turn {
+            pool: self.lane.pool().cloned(),
             line: self.line.clone(),
             id,
         }
@@ -292,6 +333,29 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
     assert_eq!(of(&line, "b"), Some((2, place.into())));
     let two = line.of("d", "test-a", 2).unwrap().1;
     assert!(two.ends_with("test-a has 2 test runs at a time"), "{two}");
+}
+
+#[test]
+fn demoting_a_place_owner_keeps_the_task_fifo() {
+    let mut line = Line::new(1);
+    for id in ["a", "b", "c", "gate"] {
+        if id == "gate" {
+            line.leave("a");
+        }
+        line.join(Entry {
+            id: id.into(),
+            task: Some("same".into()),
+            gate: id == "gate",
+            at: At::Place,
+        });
+        if id == "a" {
+            assert!(line.take("a"));
+        }
+    }
+    for id in ["gate", "b", "c"] {
+        assert!(line.take(id));
+        line.leave(id);
+    }
 }
 
 #[test]

@@ -42,6 +42,7 @@ struct State {
     running: BTreeMap<u64, Running>,
     // Each ready step keeps its place across backfills, even within one build.
     queue: VecDeque<Waiting>,
+    promoted: std::collections::BTreeSet<String>,
     // Time already spent eligible, saved across changes in group eligibility.
     paused: BTreeMap<(u64, usize), WaitTime>,
     waiter_dirty: bool,
@@ -236,6 +237,7 @@ impl WaitTime {
 }
 
 struct Waiting {
+    run: String,
     gate: bool,
     source: Option<(String, Box<Step>)>,
     key: (u64, usize),
@@ -865,6 +867,25 @@ impl Host {
         state.notify();
     }
 
+    /// A gate attached to an ordinary leader. Reorder its pending requests
+    /// now and carry the priority to later steps of the same run.
+    pub(crate) fn promote(&self, run: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.promoted.insert(run.to_owned()) {
+            for waiter in &mut state.queue {
+                waiter.gate |= waiter.run == run;
+            }
+            state.queue.make_contiguous().sort_by_key(|w| !w.gate);
+            state.waiter_dirty = true;
+            self.publish_dirty_waiter(&mut state);
+            state.notify();
+        }
+    }
+
+    pub(crate) fn forget_gate(&self, run: &str) {
+        self.state.lock().unwrap().promoted.remove(run);
+    }
+
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
         BuildAdmission {
             host: self.clone(),
@@ -1128,11 +1149,13 @@ impl Client {
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
                 waiter.need = need;
             } else if queue {
-                let at = state.queue.partition_point(|w| w.gate || !self.gate);
+                let gate = self.gate || state.promoted.contains(&self.run);
+                let at = state.queue.partition_point(|w| w.gate || !gate);
                 state.queue.insert(
                     at,
                     Waiting {
-                        gate: self.gate,
+                        run: self.run.clone(),
+                        gate,
                         source: source.map(|(scope, s)| (scope.to_owned(), Box::new(s.clone()))),
                         key,
                         need,
@@ -1178,7 +1201,8 @@ impl Client {
         let rules = self.host.rules();
         let total = rules.total;
         let since = state.queue.iter().find(|w| w.key == key).map(|w| w.since);
-        let (mut free, left, peers) = self.host.free_in_pool(state, since, now, self.gate)?;
+        let gate = self.gate || state.promoted.contains(&self.run);
+        let (mut free, left, peers) = self.host.free_in_pool(state, since, now, gate)?;
         if peers.paused {
             return Ok(None);
         }
@@ -1207,8 +1231,8 @@ impl Client {
         let ahead = state.queue.iter().take_while(|w| w.key != key).find(|w| {
             w.need.minimum <= total
                 && (if need.small {
-                    !self.gate && w.gate && (w.need.small || request(&w.need) <= free.bytes)
-                } else if self.gate != w.gate {
+                    !gate && w.gate && (w.need.small || request(&w.need) <= free.bytes)
+                } else if gate != w.gate {
                     w.gate
                 } else {
                     request(&w.need) <= free.bytes || w.elapsed(now).queued >= rules.backfill
@@ -2397,6 +2421,24 @@ mod tests {
         };
         assert!(!blocks(120));
         assert!(blocks(122));
+    }
+
+    #[test]
+    fn an_attached_gate_promotes_queued_and_later_steps_of_its_leader() {
+        let (host, at, _) = sampled(12);
+        let ordinary = host.build().client(|| {}).for_run("other");
+        let leader = host.build().client(|| {}).for_run("ready");
+        let held = ordinary.take(12 << 30, false).unwrap();
+        assert!(ordinary.take(12 << 30, true).is_none());
+        at(121);
+        assert!(leader.take(8 << 30, true).is_none());
+        host.promote("ready");
+        drop(held);
+        assert!(ordinary.take(12 << 30, true).is_none());
+        let _first = leader.take(8 << 30, true).unwrap();
+        assert!(leader.take(4 << 30, true).is_some());
+        host.forget_gate("ready");
+        assert!(leader.take(4 << 30, true).is_none());
     }
 
     #[test]
