@@ -32,7 +32,7 @@ use crate::{
     finding::{Finding, Report},
     options::Options,
     schema,
-    source::{Input, Source, git, nul_fields},
+    source::{Input, Source, checkout_path, git, nul_fields},
 };
 
 const DIR: &str = "contracts/";
@@ -101,12 +101,23 @@ struct ReferenceTarget {
     traversable: bool,
 }
 
+impl ReferenceTarget {
+    fn reachable(&self, paths: &BTreeSet<&str>) -> bool {
+        // The kit joins references to a canonical parent. On Windows, that
+        // folds sub/.. before opening a present file, even if sub is absent.
+        // For a missing file we still require evidence from the base.
+        self.traversable || (cfg!(windows) && paths.contains(self.path.as_str()))
+    }
+}
+
 impl ReferencePaths<'_> {
     fn is_link(&self, path: &str) -> bool {
         self.links.contains(path)
-            || self
-                .checkout
-                .is_some_and(|root| root.join(path).is_symlink())
+            || self.checkout.is_some_and(|root| {
+                !checkout_path(path)
+                    || std::fs::symlink_metadata(root.join(path))
+                        .is_ok_and(|meta| crate::link::is_link(&meta))
+            })
     }
 
     fn contains_link(&self, path: &str) -> bool {
@@ -120,7 +131,7 @@ impl ReferencePaths<'_> {
 
     fn is_directory(&self, path: &str) -> bool {
         match self.checkout {
-            Some(root) => root.join(path).is_dir(),
+            Some(root) => checkout_path(path) && root.join(path).is_dir(),
             None => self.directories.contains(path),
         }
     }
@@ -228,7 +239,7 @@ impl ReferencePaths<'_> {
     fn link_text(&self, tree: &dyn Source, path: &str) -> Result<Option<String>> {
         if self
             .checkout
-            .is_some_and(|root| !root.join(path).is_symlink())
+            .is_some_and(|root| !checkout_path(path) || !root.join(path).is_symlink())
         {
             return Ok(None);
         }
@@ -280,14 +291,15 @@ fn aliases(
                 references.follow(tree, &caller, &file)?
             }
         };
-        let Some(ReferenceTarget { path, traversable }) = target else {
+        let Some(target) = target else {
             continue;
         };
-        if !traversable {
+        if !target.reachable(paths) {
             result.incomplete = true;
             result.blocked.insert((caller, file));
             continue;
         }
+        let path = target.path;
         if !paths.contains(path.as_str()) {
             result.incomplete = true;
             result.missing.insert((caller, path));
@@ -569,7 +581,7 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
             && schema::requires_level_with(path, schema, &new_schemas, &|caller, file| {
                 head_refs
                     .target(caller, file)
-                    .filter(|target| target.traversable)
+                    .filter(|target| target.reachable(&present))
                     .map(|target| target.path)
             });
         if carries_state || prior_major_has_level(base.as_ref(), &base_paths, path)? {

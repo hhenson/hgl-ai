@@ -160,7 +160,8 @@ fn an_unreadable_base_blob_is_no_pass() {
         .join(".git/objects")
         .join(&blob[..2])
         .join(&blob[2..]);
-    std::fs::remove_file(&object).unwrap();
+    // Loose objects may be read-only on Windows. Take it out of the object store.
+    std::fs::rename(&object, repo.root().join(".git/removed-blob")).unwrap();
     assert_output(
         repo.check("contracts", &["--base", "main"]),
         1,
@@ -329,7 +330,8 @@ fn an_already_broken_reference_does_not_prevent_removing_an_unused_file() {
 
     let schema = r#"{"type":"string"}"#;
     for (intermediate_is_directory, payload_text, valid_in_base) in [
-        (false, schema, false),
+        // Windows folds a canceled directory before looking it up.
+        (false, schema, cfg!(windows)),
         (true, schema, true),
         (true, "legacy notes", false),
     ] {
