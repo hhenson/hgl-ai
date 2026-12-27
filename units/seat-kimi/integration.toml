@@ -1,0 +1,5 @@
+repo = "hgl-ai"
+unit = "seat-kimi"
+
+[pack]
+targets = ["integration_seat"]

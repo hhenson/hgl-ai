@@ -23,9 +23,12 @@ a search of the threads, which changes nothing.
     for an account that also has a hold with no end or a limit of 0, or that no row of the
     mix offers, as one of control seats alone.
   - The active tasks, each with its title, its place on the way (write, build, test, review,
-    land), the step in words, the round from the second on, and since when. First those that
-    wait for a person, then the nearest to landing. A hold or a question does not state the
-    place, so none is marked.
+    land), the step in words, the round from the second on, since when, and the step's usual
+    duration from `doc.state.usual.<repo>`, marking tasks running longer than usual as late.
+    If the issue title names no single unit with a matching duration, the page uses the
+    repository-wide duration for that step when available.
+    First those that wait for a person, then the nearest to landing. A hold or a question does
+    not state the place, so none is marked.
   - Each build and test run that goes on: what it is for, its machine and step, its time
     against the usual one where that is stated. Then those that wait, with the reason.
   - The queue in its order, and what landed that day by project.
@@ -37,7 +40,9 @@ a search of the threads, which changes nothing.
   - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use, with a bar for
     each volume that the bridge names (`now.volumes`), else one for the work root's. The hub's
     machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
-    states it, which is `doctor`'s.
+    states it, which is `doctor`'s. The machine also shows load and the builder and tester
+    queues, with slots in use, total slots, work waiting and CPUs per step from
+    `doc.builder.resources` and `doc.tester.resources`.
 - **The chat**, on the first screen and at the end of each thread (below).
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
@@ -64,7 +69,9 @@ a search of the threads, which changes nothing.
   recorded (`doc.state.task.<repo>.<n>`); the rounds, newest first, each step with how long it
   took, what it waited for before, how it ended and what the reviews found; and where the time
   went. The lengths are between the hub's own times.
-  The raw events are one click further. It is read again when the task's document changes.
+  The raw events are one click further. The page reads the timeline again when the task
+  changes and waits for its last event to match the task before showing the story.
+  A saved link still shows a timeline ending in `DONE` after the task leaves the feed.
   Of the task's thread the page is given the title and, for this, the reviews of the pull
   request; no comment and no issue text.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
@@ -98,7 +105,14 @@ It derives nothing. A row is put in a group by its own fields and in the queue i
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
-never shown as a question to a person. `for: owner` is one for a person, with a worker or
+never shown as a question to a person. A dispatch pause (`state.paused`) keeps
+its place there too. The status counts these waits separately. A timeline row
+marked `paused` starts a dispatch pause even if it follows an ordinary hold.
+The task page uses the current `queue` entry to distinguish “In the queue”
+from “Not ready” when the state is `QUEUED` or absent. Eligibility can change
+without a state change. History shows `QUEUED` as “Idle” and counts only
+the recorded waits toward Waiting.
+`for: owner` is one for a person, with a worker or
 without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
 "Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
 nobody can tell here whether other work or a person ends it. It is not counted for a person.
@@ -117,7 +131,7 @@ Missing in the documents, asked for on hgl-ai#3825:
   its own, with the issues that it waits for; and the text of a reported block (hgl-ai#4414).
   Until then the page names no such issue and says "Blocked by other work" of no task. A
   timeline has no detail: in a story a reported block that is over is a wait for a person.
-- How long a step usually takes, so no task is marked as late (hgl-ai#3880).
+- `doc.state.task`: the issue's `unit:*` labels for matching usual step durations (hgl-ai#5383).
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.

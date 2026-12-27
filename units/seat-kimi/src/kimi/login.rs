@@ -260,7 +260,10 @@ mod tests {
     #[test]
     fn device_challenge_extracts_url_and_code_without_control_characters() {
         let mut c = Challenge::default();
-        assert_eq!(c.line("Open \x1b[36mhttps://login.example/device\x1b[0m"), None);
+        assert_eq!(
+            c.line("Open \x1b[36mhttps://login.example/device\x1b[0m"),
+            None
+        );
         assert_eq!(
             c.line("Enter code: ABCD-EFGH"),
             Some(("https://login.example/device", "ABCD-EFGH"))
@@ -268,7 +271,9 @@ mod tests {
 
         let mut q = Challenge::default();
         assert_eq!(
-            q.line("\x1b]8;;https://login.example/device?user_code=WXYZ-1234\x07Sign in\x1b]8;;\x07"),
+            q.line(
+                "\x1b]8;;https://login.example/device?user_code=WXYZ-1234\x07Sign in\x1b]8;;\x07"
+            ),
             None
         );
         let mut q2 = Challenge::default();

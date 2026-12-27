@@ -1727,6 +1727,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "integration"))]
-#[path = "tests.rs"]
-mod fixtures;
+crate::integration_items! {
+    #[cfg(all(test, feature = "integration"))]
+    #[path = "../integration/fixtures.rs"]
+    mod fixtures;
+}

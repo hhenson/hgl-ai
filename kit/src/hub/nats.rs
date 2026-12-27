@@ -59,11 +59,11 @@ use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
-    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision,
-    Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable,
-    check_event_filters, check_inbox_filters, check_kv_key, check_message_stream, check_name,
-    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_sender,
-    is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
+    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, ReplyTarget,
+    Result, Revision, Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again,
+    check_durable, check_event_filters, check_inbox_filters, check_kv_key, check_message_stream,
+    check_name, control_inbox_filters, covers, event_step, first_after, gap_before, is_host,
+    is_sender, is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 use crate::way::is_late;
@@ -669,7 +669,9 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
     ) -> Result<SendReceipt> {
-        let sent = self.put_where(subject, msg_id, msg, headers, false).await?;
+        let sent = self
+            .put_where(subject, msg_id, msg, headers, false, None)
+            .await?;
         Ok(sent.expect("a put on no condition is stored"))
     }
 
@@ -683,6 +685,7 @@ impl NatsHub {
         msg: &Message,
         headers: Option<async_nats::HeaderMap>,
         first: bool,
+        expected_events_tail: Option<u64>,
     ) -> Result<Option<SendReceipt>> {
         msg.env
             .check()
@@ -700,6 +703,10 @@ impl NatsHub {
             None => Publish::build(),
         };
         let publish = publish.message_id(msg_id).payload(bytes.into());
+        let publish = match expected_events_tail {
+            Some(seq) => publish.expected_last_sequence(seq),
+            None => publish,
+        };
         let publish = match first {
             true => publish.expected_last_subject_sequence(0),
             false => publish,
@@ -710,8 +717,12 @@ impl NatsHub {
             .guarded(subject, async {
                 let ack = conn.js.send_publish(subject.to_owned(), publish).await;
                 let ack = ack.map_err(|e| conn.failed(&what, e))?.await;
+                if let Some(expected) = expected_events_tail
+                    && matches!(&ack, Err(e) if e.kind() == jetstream::context::PublishErrorKind::WrongLastSequence)
+                {
+                    return self.duplicate_event_ack(subject, msg_id, expected).await;
+                }
                 ack.map_err(|e| match e.kind() {
-                    // Not a fault: the subject holds a message.
                     jetstream::context::PublishErrorKind::WrongLastSequence if first => {
                         HubError::Conflict {
                             key: subject.to_owned(),
@@ -733,13 +744,56 @@ impl NatsHub {
         }))
     }
 
-    /// [`Hub::answer`].
-    async fn answer_to(&self, request: &Message, body: Value) -> Result<()> {
-        let first = is_late(&body);
-        let (id, kind) = (&request.env.id, &request.env.kind);
-        let subject = request.env.reply.clone();
-        let subject =
-            subject.ok_or_else(|| HubError::NoRoute(format!("request {id} has no reply")))?;
+    /// Some JetStream versions check the expected sequence before looking up the id.
+    /// An invalid rollup is rejected after that lookup, so this publish can recover
+    /// a live duplicate receipt without storing an event if the id has expired.
+    async fn duplicate_event_ack(
+        &self,
+        subject: &str,
+        id: &str,
+        expected: u64,
+    ) -> Result<jetstream::publish::PublishAck> {
+        use std::error::Error as _;
+
+        let probe = Publish::build()
+            .message_id(id)
+            .header("Nats-Rollup", "invalid");
+        let conn = &self.conn;
+        let what = format!("checking the duplicate receipt for {subject}");
+        let ack = conn
+            .js
+            .send_publish(subject.to_owned(), probe)
+            .await
+            .map_err(|e| conn.failed(&what, e))?
+            .await;
+        match ack {
+            Ok(ack) if ack.duplicate => Ok(ack),
+            Err(e)
+                if e.source()
+                    .and_then(|source| source.downcast_ref::<jetstream::Error>())
+                    .is_some_and(|error| error.error_code() == ErrorCode::STREAM_ROLLUP_FAILED) =>
+            {
+                Err(HubError::Conflict {
+                    key: subject.to_owned(),
+                    expected,
+                })
+            }
+            Err(e) => Err(conn.failed(&what, e)),
+            Ok(_) => Err(HubError::Invalid(format!(
+                "{what}: the hub stored the probe"
+            ))),
+        }
+    }
+
+    async fn answer_to(&self, request: &Message, body: Value, first: bool) -> Result<()> {
+        let mut target = request.reply_target()?;
+        target.about.clone_from(&request.env.about);
+        self.answer_target(&target, body, first).await
+    }
+
+    async fn answer_target(&self, target: &ReplyTarget, body: Value, first: bool) -> Result<()> {
+        target.check()?;
+        let (id, kind, subject) = (&target.id, &target.kind, &target.subject);
         // `reply.v1`: it names the request it answers.
         if body.get("id").and_then(Value::as_str) != Some(id.as_str()) {
             let why = format!("a reply to {id} names another request");
@@ -751,9 +805,7 @@ impl NatsHub {
         let rest = subject.strip_prefix(&format!("{REPLY_PREFIX}.{unit}."));
         let tokens: Vec<&str> = rest.unwrap_or_default().split('.').collect();
         let ours = match tokens[..] {
-            [nkey, _] if kind.starts_with("req.") && is_token(nkey) => {
-                subject == reply_subject(unit, nkey, kind, id)
-            }
+            [nkey, _] if is_token(nkey) => *subject == reply_subject(unit, nkey, kind, id),
             _ => false,
         };
         if !ours {
@@ -761,11 +813,11 @@ impl NatsHub {
             return Err(HubError::Invalid(why));
         }
         let mut draft = Draft::new(reply_kind(kind), body);
-        draft.about = request.env.about.clone();
+        draft.about = target.about.clone();
         let reply = self.message(draft);
         let mut headers = async_nats::HeaderMap::new();
-        headers.insert(REQUEST_HEADER, binding(request).as_str());
-        self.put_where(&subject, &reply.env.id, &reply, Some(headers), first)
+        headers.insert(REQUEST_HEADER, target.binding.as_str());
+        self.put_where(subject, &reply.env.id, &reply, Some(headers), first, None)
             .await
             .map(drop)
     }
@@ -1839,8 +1891,15 @@ impl Hub for NatsHub {
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
         check_name("evt", &event.kind)?;
         let subject = event.kind.clone();
+        let expected = event.expected_events_tail;
         let msg = self.message(event);
-        self.put_once(&subject, &msg.env.id, &msg).await
+        if expected.is_none() {
+            return self.put_once(&subject, &msg.env.id, &msg).await;
+        }
+        let sent = self
+            .put_where(&subject, &msg.env.id, &msg, None, false, expected)
+            .await?;
+        Ok(sent.expect("an event publish returns a receipt or a conflict"))
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
@@ -1929,7 +1988,16 @@ impl Hub for NatsHub {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_to(request, body).await
+        let first = is_late(&body);
+        self.answer_to(request, body, first).await
+    }
+
+    async fn answer_if_empty(&self, request: &Message, body: Value) -> Result<()> {
+        self.answer_to(request, body, true).await
+    }
+
+    async fn replace_reply(&self, target: &ReplyTarget, body: Value) -> Result<()> {
+        self.answer_target(target, body, false).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {

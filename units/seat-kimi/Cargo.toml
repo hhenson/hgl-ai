@@ -18,6 +18,11 @@ path = "src/main.rs"
 # The integration tier: the built program with a stand-in for the `kimi` CLI.
 integration = []
 
+[[test]]
+name = "integration_seat"
+path = "integration/seat.rs"
+required-features = ["integration"]
+
 [dependencies]
 hgl-ai-kit = { path = "../../kit" }
 anyhow = "1"

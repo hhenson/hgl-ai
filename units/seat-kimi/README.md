@@ -92,7 +92,7 @@ Copied from v2 at `96f595fd` (with shared kit adaptor from `4426287d`).
   `account`, `usage_base` from `crates/usage/src/kimi.rs` and `KimiUsage`/`KimiRegion`/
   `https_origin` from `crates/config/src/usage.rs`, with inline tests.
 - `src/kimi/mod.rs`: `default_program` from `runtime_program` of `crates/seats/src/lib.rs`.
-- `tests/seat.rs`, `tests/examples/mod.rs`, `tests/stand-in/kimi`: contract player tests
+- `integration/seat.rs`, `integration/examples/mod.rs`, `tests/stand-in/kimi`: contract player tests
   and integration tests with a stand-in CLI (no real CLI, sign-in or fleet login).
 
 The v2 role tests are covered here at the adaptor boundary:

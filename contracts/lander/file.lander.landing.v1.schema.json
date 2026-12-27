@@ -10,7 +10,7 @@
           "type": "object",
           "additionalProperties": {
             "type": "object",
-            "description": "v2's RepoGate ([github.gate.<repo>], crates/config/src/github.rs). Every key is optional with v2's default.",
+            "description": "v2's RepoGate ([github.gate.<repo>], crates/config/src/github.rs). Every key is optional with v2's default. Tier paths must be repository-relative, with no backslash, leading slash, empty segment, `.` or `..` segment (reader check). Only prefixes (`tier3_paths`, `tier3_raises.sensitive` and `tier_paths` of kind `prefix`) may end in a single slash. Whole paths (`tier3_new_exceptions`, `tier3_raises.baseline`, both `path` and `origin` in `tier3_raises.origins`, and `tier_paths` of kind `exact`) must name files. Invalid settings make the coordinator wait and the lander refuse.",
             "properties": {
               "review_receipt": {
                 "type": "boolean",

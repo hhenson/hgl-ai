@@ -10,7 +10,7 @@ The builder keeps the remote helper, fetch and cache layout. There is no hub cli
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
     [--readable DIR]... [--sockets DIR] [--terminal]
-    [--dry-run [--json]] -- CMD...
+    [--slice-record PATH] [--dry-run [--json]] -- CMD...
 hgl-ai cap health [--json] [--host-file PATH] [--profile NAME]
 ```
 
@@ -53,6 +53,22 @@ On Linux a cap may wait until the host has room for it. Where the host refuses i
 with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSION.md).
 A 125 without a result is v2's alone; a reader of v1 takes it as a failure. Cap provides
 v1 beside v2 until its last reader, installed or kept, has gone (hgl-ai#5003).
+
+`--slice-record PATH` (Linux, hgl-ai#6111) tells the caller the control group of the run
+before the command starts. Cap makes the slice, writes `PATH` and only then starts the
+command in it: `{"slice":NAME,"cgroup":PATH,"boot_id":ID}`, the cgroup as below
+`/sys/fs/cgroup`. The file is written whole or not at all, and replaces what `PATH` names,
+also a link. A link in the directories before it is refused, so a caller resolves its path
+first. With the flag the command runs in that slice or not at all. If the slice
+cannot be made, its cgroup cannot be read, the record cannot be written or the scope fails
+first, cap ends with status 1 and an error line that says which and ends with
+`; the command did not run`. The flag does not go with `--dry-run`, and macOS refuses it.
+
+`slice_record::SliceRecord` of the library reads the file. `state` gives `Empty` (no such
+cgroup, no process in it, or another boot), `Populated` or `Unknown` with the reason. `end`
+kills all that is in the group and waits for it to be empty, up to a given time. While cap
+itself runs, `Empty` can also mean that the command is still to start. Once cap has ended
+or was killed it is final: a scope that is not there by then does not come.
 
 With no profile, no directory and no `--terminal` the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
@@ -149,7 +165,7 @@ to the resolver file even when the system keeps it outside `/etc`.
 
 On Linux a sandboxed run, in every profile, can signal only its own processes and those
 of a sandbox inside it (hgl-ai#3067). A signal to any other process of the account, cap
-and the shell of its scope included, fails with `EPERM`, so a `pkill` by pattern in one
+and its scope reporter included, fails with `EPERM`, so a `pkill` by pattern in one
 turn leaves the other turns alone. Cap itself still signals the whole tree. The macOS
 profiles allow a signal to the same sandbox only. A run with no sandbox has no such limit.
 
@@ -227,6 +243,13 @@ live host file itself (it stays readable only if another grant such as `--cwd` o
 a running turn. Snapshotting requires a regular file of at most 4 MiB and refuses
 to start if the snapshot directory (under `TMPDIR`) overlaps any writable grant.
 
+On macOS, roles can set `HGL_AI_RUN_GROUPS` to the absolute path of the
+task’s `.run.groups` file. Cap checks the sibling `.run.lock` against
+`HGL_AI_RUN` and takes `.run.register` exclusively without waiting. Before
+exec, the new session leader adds its group alongside the supervisor’s.
+A busy lock, stale record or failed update stops the launch. The command
+receives no groups variable or sandbox grant for the record.
+
 macOS uses Seatbelt and a per-run process marker. The child gets private
 scratch and, except for `seat-agy run`, a temporary home. Seat adaptors receive the granted
 host file through `HGL_AI_HOST_FILE`. Build and test allow loopback except
@@ -272,10 +295,6 @@ user systemd. Set `HGL_AI_OOM_TESTS=1` for v2's optional over-limit cases.
 Inside a macOS builder the tests check the generated grants and refusal of
 nested launches. The same tests exercise live grants on an unconfined Mac.
 
-`tests.toml` runs `tests/hgl_ai_cap`, `tests/contracts`, `tests/cap` and
-`tests/integration` from an extracted pack, with `bin/hgl-ai` beside `tests/`.
-The test programs embed the contracts (`build.rs`) and `unit.toml`, so they need
-no checkout or compiler. Library cases that start a process or read live OS state
-(the process table, sessions, cgroups or this process's limits) are behind the
-integration feature in a module named `integration`: the unit and integration
-steps select them by it.
+`tests.toml` runs `tests/hgl_ai_cap` and `tests/contracts` from the normal pack.
+`integration.toml` builds the command tests and the cases that start a process
+or read live OS state. Run them with `sh ci/v3-gate.sh --integration cap`.

@@ -248,7 +248,8 @@ pub async fn run(
         spec.env
             .push(("RUSTUP_HOME".into(), cfg.home.join(".rustup").into()));
     }
-    spec.env.retain(|(key, _)| key != "HOME" && key != KIMI_CODE_HOME);
+    spec.env
+        .retain(|(key, _)| key != "HOME" && key != KIMI_CODE_HOME);
     spec.env.push(("HOME".into(), dir.to_path_buf().into()));
     spec.env
         .push((KIMI_CODE_HOME.into(), dir.join(auth::NATIVE).into()));

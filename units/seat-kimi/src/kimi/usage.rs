@@ -740,9 +740,14 @@ key = "oauth/kimi-code-env-test"
             server.write_all(response.as_bytes()).await.unwrap();
             server.shutdown().await.unwrap();
         });
-        let got = http_get_json(&mut client, "api.kimi.example.test", "/coding/v1/me", "tok-123")
-            .await
-            .unwrap();
+        let got = http_get_json(
+            &mut client,
+            "api.kimi.example.test",
+            "/coding/v1/me",
+            "tok-123",
+        )
+        .await
+        .unwrap();
         srv.await.unwrap();
         assert_eq!(got["user_id"], "u1");
 
@@ -754,9 +759,14 @@ key = "oauth/kimi-code-env-test"
             server.write_all(chunked.as_bytes()).await.unwrap();
             server.shutdown().await.unwrap();
         });
-        let got = http_get_json(&mut client, "api.kimi.example.test", "/coding/v1/usages", "tok")
-            .await
-            .unwrap();
+        let got = http_get_json(
+            &mut client,
+            "api.kimi.example.test",
+            "/coding/v1/usages",
+            "tok",
+        )
+        .await
+        .unwrap();
         srv.await.unwrap();
         assert!(got["usages"].is_object());
     }
@@ -764,8 +774,14 @@ key = "oauth/kimi-code-env-test"
     #[tokio::test]
     async fn http_get_rejects_redirects_errors_and_oversized_bodies() {
         for (raw, want) in [
-            ("HTTP/1.1 302 Found\r\nLocation: https://other.example.test\r\n\r\n", "HTTP 302"),
-            ("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n", "HTTP 401"),
+            (
+                "HTTP/1.1 302 Found\r\nLocation: https://other.example.test\r\n\r\n",
+                "HTTP 302",
+            ),
+            (
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                "HTTP 401",
+            ),
             (
                 "HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\n{}",
                 "exceeded 256 KiB",

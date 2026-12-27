@@ -8,7 +8,15 @@
 //! `required-features` are not enabled by default) is excluded. An approved exception is
 //! marked `// test-time: exception: <why>` on its line or above it.
 
-use std::collections::{BTreeMap, BTreeSet};
+pub mod paused;
+
+pub use crate::test_code::imports::Imports;
+
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use anyhow::Result;
 
@@ -17,7 +25,11 @@ use crate::{
     finding::Finding,
     rust_source::{line_comments, re, strip_comments},
     source::Source,
-    test_code::{rust_target, unit_test_code},
+    test_code::{
+        UnitTestView,
+        imports::{extract_path_before, is_ident_continue},
+        rust_target, unit_test_code,
+    },
 };
 
 const RULE: &str = "test-time";
@@ -28,329 +40,6 @@ fn line_of(text: &str, offset: usize) -> usize {
         .iter()
         .filter(|&&c| c == b'\n')
         .count()
-}
-
-fn is_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn split_top_level(text: &str, sep: u8) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut depth = 0usize;
-    for (i, byte) in text.bytes().enumerate() {
-        match byte {
-            b'{' | b'(' | b'[' => depth += 1,
-            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
-            b if b == sep && depth == 0 => {
-                parts.push(&text[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if !text[start..].trim().is_empty() {
-        parts.push(&text[start..]);
-    }
-    parts
-}
-
-fn clean_path(raw: &str) -> String {
-    raw.split("::")
-        .map(str::trim)
-        .filter(|seg| !seg.is_empty())
-        .collect::<Vec<_>>()
-        .join("::")
-}
-
-fn join_path(prefix: &str, tail: &str) -> String {
-    let tail = clean_path(tail);
-    if prefix.is_empty() {
-        tail
-    } else if tail.is_empty() {
-        prefix.to_owned()
-    } else {
-        format!("{prefix}::{tail}")
-    }
-}
-
-/// Expands a Rust `use` tree (after `use` and before `;`) into `(canonical_path, local_name)`.
-fn expand_use_tree(prefix: &str, tree: &str, out: &mut Vec<(String, String)>) {
-    let tree = tree.trim();
-    if tree.is_empty() {
-        return;
-    }
-    if let Some(inner) = tree.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        for part in split_top_level(inner, b',') {
-            expand_use_tree(prefix, part, out);
-        }
-        return;
-    }
-    if let Some(brace) = tree.find('{')
-        && let Some(close) = tree.rfind('}')
-        && close > brace
-    {
-        let head = tree[..brace].trim().trim_end_matches("::").trim();
-        let next_prefix = join_path(prefix, head);
-        for part in split_top_level(&tree[brace + 1..close], b',') {
-            expand_use_tree(&next_prefix, part, out);
-        }
-        return;
-    }
-    let (raw_path, alias) = if let Some(m) = re!(r"\s+as\s+").find(tree) {
-        (tree[..m.start()].trim(), Some(tree[m.end()..].trim()))
-    } else {
-        (tree, None)
-    };
-    if alias == Some("_") {
-        return;
-    }
-    let cleaned = clean_path(raw_path);
-    if cleaned == "self" {
-        if !prefix.is_empty() {
-            let local = alias.unwrap_or_else(|| prefix.rsplit("::").next().unwrap_or(prefix));
-            out.push((prefix.to_owned(), local.to_owned()));
-        }
-        return;
-    }
-    if cleaned == "*" {
-        if !prefix.is_empty() {
-            out.push((format!("{prefix}::*"), "*".to_owned()));
-        }
-        return;
-    }
-    let full = join_path(prefix, &cleaned);
-    if let Some(local) = alias {
-        out.push((full, local.to_owned()));
-    } else if let Some(last) = full.rsplit("::").next() {
-        out.push((full.clone(), last.to_owned()));
-    }
-}
-
-struct Block {
-    open: usize,
-    close: usize,
-    is_mod: bool,
-}
-
-/// Lexical brace blocks and scoped `use` bindings extracted from comment/literal-blanked code.
-struct Imports {
-    blocks: Vec<Block>,
-    by_scope: BTreeMap<Option<usize>, Vec<(String, String)>>,
-}
-
-impl Imports {
-    fn parse(full_code: &str) -> Self {
-        let mut blocks = Vec::new();
-        let mut stack = Vec::new();
-        for (i, byte) in full_code.bytes().enumerate() {
-            match byte {
-                b'{' => {
-                    let is_mod = re!(r"\bmod\s+[A-Za-z_]\w*\s*$").is_match(&full_code[..i]);
-                    stack.push((i, is_mod));
-                }
-                b'}' => {
-                    if let Some((open, is_mod)) = stack.pop() {
-                        blocks.push(Block {
-                            open,
-                            close: i,
-                            is_mod,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut imports = Self {
-            blocks,
-            by_scope: BTreeMap::new(),
-        };
-        for cap in re!(r"\buse\s+([^;]+);").captures_iter(full_code) {
-            let Some(whole) = cap.get(0) else {
-                continue;
-            };
-            let before = full_code[..whole.start()].trim_end();
-            if before.ends_with(['.', ':', '#']) {
-                continue;
-            }
-            let tree = cap[1].trim();
-            if tree.starts_with('<') {
-                continue;
-            }
-            let scope = imports.immediate_scope(whole.start());
-            let entry = imports.by_scope.entry(scope).or_default();
-            expand_use_tree("", tree, entry);
-        }
-        imports
-    }
-
-    fn enclosing_scopes(&self, offset: usize) -> Vec<Option<usize>> {
-        let mut inner: Vec<(usize, usize)> = self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.open < offset && offset < b.close)
-            .map(|(idx, b)| (b.close - b.open, idx))
-            .collect();
-        inner.sort_unstable();
-        let mut scopes = Vec::with_capacity(inner.len() + 1);
-        scopes.extend(inner.into_iter().map(|(_, idx)| Some(idx)));
-        scopes.push(None);
-        scopes
-    }
-
-    fn immediate_scope(&self, offset: usize) -> Option<usize> {
-        self.blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.open < offset && offset < b.close)
-            .min_by_key(|(_, b)| b.close - b.open)
-            .map(|(idx, _)| idx)
-    }
-
-    fn scope_has_super_glob(&self, scope: Option<usize>) -> bool {
-        let Some(items) = self.by_scope.get(&scope) else {
-            return false;
-        };
-        items.iter().any(|(p, l)| p == "super::*" && l == "*")
-    }
-
-    /// Resolves a Rust path (e.g. `Instant`, `wall::Instant`, `Cmd`) in the lexical scope
-    /// enclosing `offset`.
-    fn resolve(&self, offset: usize, raw_path: &str) -> String {
-        let trimmed = raw_path.trim();
-        let cleaned = clean_path(trimmed);
-        if trimmed.starts_with("::") || cleaned.is_empty() {
-            return cleaned;
-        }
-        let scopes = self.enclosing_scopes(offset);
-        self.resolve_in(&scopes, 0, &cleaned, 0)
-    }
-
-    fn resolve_in(
-        &self,
-        scopes: &[Option<usize>],
-        start: usize,
-        path: &str,
-        depth: usize,
-    ) -> String {
-        if depth >= 8 {
-            return path.to_owned();
-        }
-        let (first, rest) = match path.split_once("::") {
-            Some((first, rest)) => (first, Some(rest)),
-            None => (path, None),
-        };
-        if matches!(first, "std" | "tokio" | "core" | "crate") {
-            return path.to_owned();
-        }
-        if first == "super" {
-            let Some(rest) = rest else {
-                return path.to_owned();
-            };
-            let parent = self.parent_mod_scope(scopes, start);
-            return self.resolve_in(scopes, parent, rest, depth + 1);
-        }
-        let mut tokio_time_glob = false;
-        let mut std_time_glob = false;
-        for (i, &scope) in scopes.iter().enumerate().skip(start) {
-            if let Some(items) = self.by_scope.get(&scope) {
-                let bound = items.iter().rev().find(|(_, local)| local == first);
-                if let Some((canonical, _)) = bound {
-                    let resolved = if let Some(after_super) = canonical.strip_prefix("super::") {
-                        let parent = self.parent_mod_scope(scopes, i);
-                        self.resolve_in(scopes, parent, after_super, depth + 1)
-                    } else if canonical.split("::").next() != Some(first) {
-                        self.resolve_in(scopes, i, canonical, depth + 1)
-                    } else {
-                        canonical.clone()
-                    };
-                    return match rest {
-                        Some(tail) => join_path(&resolved, tail),
-                        None => resolved,
-                    };
-                }
-                for (canonical, local) in items {
-                    if local == "*" {
-                        if canonical == "tokio::time::*" {
-                            tokio_time_glob = true;
-                        } else if canonical == "std::time::*" {
-                            std_time_glob = true;
-                        }
-                    }
-                }
-            }
-            if let Some(block_idx) = scope
-                && self.blocks[block_idx].is_mod
-                && !self.scope_has_super_glob(scope)
-            {
-                break;
-            }
-        }
-        if first == "Instant" && rest.is_none() {
-            if tokio_time_glob && !std_time_glob {
-                return "tokio::time::Instant".to_owned();
-            }
-            if std_time_glob {
-                return "std::time::Instant".to_owned();
-            }
-        }
-        path.to_owned()
-    }
-
-    fn parent_mod_scope(&self, scopes: &[Option<usize>], from: usize) -> usize {
-        for (i, &scope) in scopes.iter().enumerate().skip(from) {
-            if let Some(block_idx) = scope
-                && self.blocks[block_idx].is_mod
-            {
-                return (i + 1).min(scopes.len());
-            }
-        }
-        scopes.len()
-    }
-}
-
-/// Rust keywords that cannot start a path segment before `::` (unlike `crate`, `super`,
-/// `self`, and `Self`), so a `::` after them begins an absolute path.
-const NON_PATH_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "box", "break", "const", "continue", "dyn", "else", "enum", "extern",
-    "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
-    "pub", "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where",
-    "while", "yield",
-];
-
-/// Extracts the Rust path immediately preceding `sep_start` (the `::` before a call).
-fn extract_path_before(code: &str, sep_start: usize) -> Option<(usize, &str)> {
-    let bytes = code.as_bytes();
-    let end = code[..sep_start].trim_end().len();
-    if end == 0 || !is_ident_continue(bytes[end - 1]) {
-        return None;
-    }
-    let mut start = end;
-    while start > 0 && is_ident_continue(bytes[start - 1]) {
-        start -= 1;
-    }
-    loop {
-        let before = code[..start].trim_end();
-        let Some(before_sep) = before.strip_suffix("::") else {
-            break;
-        };
-        let prev = before_sep.trim_end();
-        if prev.is_empty() || !is_ident_continue(prev.as_bytes()[prev.len() - 1]) {
-            start = before_sep.len();
-            break;
-        }
-        let mut seg_start = prev.len();
-        while seg_start > 0 && is_ident_continue(bytes[seg_start - 1]) {
-            seg_start -= 1;
-        }
-        if NON_PATH_KEYWORDS.contains(&&code[seg_start..prev.len()]) {
-            start = before_sep.len();
-            break;
-        }
-        start = seg_start;
-    }
-    Some((start, &code[start..end]))
 }
 
 fn backward_matching(bytes: &[u8], close: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
@@ -441,12 +130,10 @@ fn extract_receiver(code: &str, expr_end: usize) -> Option<Receiver<'_>> {
             }
             return None;
         }
-        if is_ident_continue(bytes[end - 1]) {
-            let mut name_start = end;
-            while name_start > 0 && is_ident_continue(bytes[name_start - 1]) {
-                name_start -= 1;
-            }
-            let name = &code[name_start..end];
+        // Use the same Unicode word boundaries as the local binding scanner.
+        if let Some(ident) = re!(r"\w+$").find(&code[..end]) {
+            let name_start = ident.start();
+            let name = ident.as_str();
             let before_name = code[..name_start].trim_end();
             if name == "await"
                 && let Some(before_dot) = before_name.strip_suffix('.')
@@ -685,7 +372,7 @@ fn closure_param_hub_options(
         let is_hub = ty.is_some_and(|(ty_rel, ty_str)| {
             let trimmed = ty_str.trim();
             let ty_pos = params_start + rel + ty_rel;
-            !trimmed.is_empty() && is_hub_options_type(&imports.resolve(ty_pos, trimmed))
+            !trimmed.is_empty() && is_hub_options_type(&imports.resolve_type_name(ty_pos, trimmed))
         });
         return Some(is_hub);
     }
@@ -720,7 +407,7 @@ fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Impo
     for cap in pat.captures_iter(params) {
         if &cap[1] == var
             && let Some(m) = cap.get(2)
-            && is_hub_options_type(&imports.resolve(open + 1 + m.start(), m.as_str()))
+            && is_hub_options_type(&imports.resolve_type_name(open + 1 + m.start(), m.as_str()))
         {
             return true;
         }
@@ -788,7 +475,7 @@ fn rhs_is_hub_options(
         return false;
     }
     match extract_receiver(code, semi) {
-        Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
+        Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve_type_name(pos, ty)),
         Some(Receiver::Var(pos, other)) => {
             let next_pos = if other == var { before_pos } else { pos };
             is_hub_options_var(code, next_pos, other, imports, depth + 1)
@@ -826,7 +513,7 @@ fn is_hub_options_var(
             if let Some(colon) = ann.find(':') {
                 let ty = ann[colon + 1..].trim();
                 let ty_pos = after_name + colon + 1;
-                if !ty.is_empty() && is_hub_options_type(&imports.resolve(ty_pos, ty)) {
+                if !ty.is_empty() && is_hub_options_type(&imports.resolve_type_name(ty_pos, ty)) {
                     return true;
                 }
             }
@@ -904,6 +591,29 @@ fn is_hub_options_type(resolved: &str) -> bool {
     resolved.rsplit("::").next() == Some("HubOptions")
 }
 
+/// Keep receiver and import offsets relative to the file even for a single test body.
+fn hub_starts<'a>(
+    code: &'a str,
+    imports: &'a Imports,
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = usize> + 'a {
+    let base = range.start;
+    re!(r"(?:::|\.)\s*(?:start|try_start)\s*\(")
+        .find_iter(&code[range])
+        .filter_map(move |call| {
+            let at = base + call.start();
+            if call.as_str().starts_with("::") {
+                let (start, ty) = extract_path_before(code, at)?;
+                return is_real_hub_type(&imports.resolve_type_name(start, ty)).then_some(start);
+            }
+            let is_hub = match extract_receiver(code, at)? {
+                Receiver::Type(pos, ty) => is_hub_options_type(&imports.resolve_type_name(pos, ty)),
+                Receiver::Var(pos, var) => is_hub_options_var(code, pos, var, imports, 0),
+            };
+            is_hub.then_some(at)
+        })
+}
+
 /// The lines that a line-comment exception leaves out: its own, where code stands beside it,
 /// else the next line that holds code. Block comments and string literals never match.
 fn excepted(raw: &str) -> BTreeSet<usize> {
@@ -924,19 +634,138 @@ fn excepted(raw: &str) -> BTreeSet<usize> {
 type Sites = BTreeMap<String, [Vec<usize>; KINDS.len()]>;
 type Tree = BTreeMap<String, String>;
 
+fn view_imports<'a>(
+    views: &[UnitTestView],
+    cache: &'a [OnceCell<Rc<Imports>>],
+    index: usize,
+) -> &'a Rc<Imports> {
+    cache[index].get_or_init(|| {
+        let view = &views[index];
+        let (_, full_code) = strip_comments(&view.active_full);
+        let mut imports = Imports::parse(&full_code);
+        imports.parent = view
+            .parent
+            .map(|(parent, offset)| (Rc::clone(view_imports(views, cache, parent)), offset));
+        Rc::new(imports)
+    })
+}
 fn sites(files: &Tree, manifests: &Tree) -> Sites {
-    let mut found = Sites::new();
-    for (path, views) in unit_test_code(files, manifests) {
-        let raw = &files[&path];
-        let mut clock_offsets = BTreeSet::new();
-        let mut process_offsets = BTreeSet::new();
-        let mut hub_offsets = BTreeSet::new();
+    scan(files, manifests, false)
+}
 
-        for (test, active_full) in views {
-            let (_, full_code) = strip_comments(&active_full);
-            let (_, code) = strip_comments(&test);
-            let imports = Imports::parse(&full_code);
+// Trace a request builder back through method calls and local bindings.
+// A channel's send or a map's get alone says nothing about the network.
+fn http_request(code: &str, mut end: usize, imports: &Imports) -> bool {
+    loop {
+        match extract_receiver(code, end) {
+            Some(Receiver::Type(pos, ty)) => {
+                return matches!(
+                    imports.resolve(pos, ty).as_str(),
+                    "reqwest::Client" | "reqwest::blocking::Client" | "ureq::Agent"
+                );
+            }
+            Some(Receiver::Var(pos, name)) => {
+                let Some(semi) = binding_let_pos(code, pos, name, imports)
+                    .and_then(|start| statement_semi(code, start))
+                    .filter(|&semi| semi < pos)
+                else {
+                    return false;
+                };
+                end = semi;
+            }
+            None => return false,
+        }
+    }
+}
 
+fn http_sites(code: &str, imports: &Imports, offsets: &mut BTreeSet<usize>) {
+    let mut names = BTreeSet::from(["get"]);
+    for (path, name) in imports.bindings.values().flatten() {
+        if path.ends_with("::get") {
+            names.insert(name);
+        }
+    }
+    for call in re!(r"\b([a-zA-Z_]\w*)\s*\(").captures_iter(code) {
+        if names.contains(&call[1])
+            && let Some((start, path)) = extract_path_before(code, call.get(0).unwrap().end() - 1)
+            && !code[..start].trim_end().ends_with('.')
+            && matches!(
+                imports.resolve_value(start, path).as_str(),
+                "reqwest::get" | "reqwest::blocking::get" | "ureq::get"
+            )
+        {
+            offsets.insert(start);
+        }
+    }
+    for m in re!(r"\.\s*(?:send|execute|call)\s*\(").find_iter(code) {
+        if http_request(code, m.start(), imports) {
+            offsets.insert(m.start());
+        }
+    }
+}
+
+/// Absolute boundary of the change tier. The test-time ratchet's local
+/// exceptions apply only to the ratchet, never to this check.
+pub(crate) fn integration_sites(files: &Tree, manifests: &Tree) -> BTreeMap<String, Vec<usize>> {
+    scan(files, manifests, true)
+        .into_iter()
+        .filter_map(|(path, [_, mut process, servers])| {
+            process.extend(servers);
+            process.sort_unstable();
+            process.dedup();
+            (!process.is_empty()).then_some((path, process))
+        })
+        .collect()
+}
+
+fn scan(files: &Tree, manifests: &Tree, boundary: bool) -> Sites {
+    let mut offsets = BTreeMap::<String, [BTreeSet<usize>; KINDS.len()]>::new();
+    for views in unit_test_code(files, manifests) {
+        let cache = vec![OnceCell::new(); views.len()];
+        for (index, view) in views.iter().enumerate() {
+            if view.test.trim().is_empty() {
+                continue;
+            }
+            let [clock_offsets, process_offsets, hub_offsets] =
+                offsets.entry(view.path.clone()).or_default();
+            let (_, code) = strip_comments(&view.test);
+            let imports = view_imports(&views, &cache, index);
+
+            if boundary {
+                for m in
+                    re!(r"::\s*(bind|connect|serve|connect_with_options)\s*\(").find_iter(&code)
+                {
+                    if let Some((start, path)) = extract_path_before(&code, m.start()) {
+                        let resolved = imports.resolve(start, path);
+                        let ty = resolved.rsplit("::").next().unwrap_or_default();
+                        if matches!(
+                            ty,
+                            "TcpListener"
+                                | "TcpStream"
+                                | "UnixListener"
+                                | "UnixStream"
+                                | "PlayedRelay"
+                                | "NatsHub"
+                                | "async_nats"
+                                | "axum"
+                                | "Endpoint"
+                        ) || (resolved.is_empty()
+                            && matches!(
+                                imports.resolve_type_name(start, path).rsplit("::").next(),
+                                Some("NatsHub" | "PlayedRelay" | "Endpoint")
+                            ))
+                        {
+                            hub_offsets.insert(start);
+                        }
+                    }
+                }
+                if view.active_full.contains("reqwest") || view.active_full.contains("ureq") {
+                    http_sites(&code, imports, hub_offsets);
+                }
+                for m in re!(r"\b(?:nats_server|axum\s*::\s*serve)\s*\(").find_iter(&code) {
+                    hub_offsets.insert(m.start());
+                }
+            }
             for m in re!(r"::\s*now\s*\(").find_iter(&code) {
                 if let Some((start, raw_path)) = extract_path_before(&code, m.start())
                     && is_wall_clock(&imports.resolve(start, raw_path))
@@ -953,36 +782,22 @@ fn sites(files: &Tree, manifests: &Tree) -> Sites {
                 }
             }
 
-            for m in re!(r"::\s*(?:start|try_start)\s*\(").find_iter(&code) {
-                if let Some((start, raw_path)) = extract_path_before(&code, m.start())
-                    && is_real_hub_type(&imports.resolve(start, raw_path))
-                {
-                    hub_offsets.insert(start);
-                }
-            }
-            for m in re!(r"\.\s*(?:start|try_start)\s*\(").find_iter(&code) {
-                let is_hub = match extract_receiver(&code, m.start()) {
-                    Some(Receiver::Type(pos, ty)) => is_hub_options_type(&imports.resolve(pos, ty)),
-                    Some(Receiver::Var(pos, var)) => {
-                        is_hub_options_var(&code, pos, var, &imports, 0)
-                    }
-                    None => false,
-                };
-                if is_hub {
-                    hub_offsets.insert(m.start());
-                }
-            }
+            hub_offsets.extend(hub_starts(&code, imports, 0..code.len()));
         }
+    }
 
+    let mut found = Sites::new();
+    for (path, offsets) in offsets {
+        let raw = &files[&path];
         let lines = |offsets: BTreeSet<usize>| -> Vec<usize> {
             offsets.into_iter().map(|at| line_of(raw, at)).collect()
         };
-        let mut at = [
-            lines(clock_offsets),
-            lines(process_offsets),
-            lines(hub_offsets),
-        ];
-        let excepted = excepted(raw);
+        let mut at = offsets.map(lines);
+        let excepted = if boundary {
+            BTreeSet::new()
+        } else {
+            excepted(raw)
+        };
         for lines in &mut at {
             lines.retain(|line| !excepted.contains(line));
             lines.sort_unstable();
@@ -1152,6 +967,262 @@ mod tests {
             .filter(|f| f.rule == RULE)
             .map(|f| (f.file.clone(), f.line.unwrap(), f.message.clone()))
             .collect()
+    }
+
+    #[test]
+    fn test_files_require_active_ancestor_modules() {
+        let lib = "units/demo/src/lib.rs";
+        let child = "units/demo/src/outer/timing.rs";
+        let before = "#[test]\nfn check() {}\n";
+        let after = "#[test]\nfn check() {\n    std::time::Instant::now();\n}\n";
+        let shared = "mod outer { mod timing; }\n";
+
+        for production in [
+            "#[cfg(not(test))]\nmod outer { mod timing; }\n",
+            "mod outer { #![cfg(not(test))] mod timing; }\n",
+        ] {
+            assert_eq!(
+                judged(
+                    &[(lib, production), (child, before)],
+                    &[(lib, production), (child, after)]
+                ),
+                []
+            );
+        }
+        let found = judged(
+            &[(lib, shared), (child, before)],
+            &[(lib, shared), (child, after)],
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].0.as_str(), found[0].1), (child, 3));
+        assert!(
+            found[0]
+                .2
+                .starts_with("clock: 1 in this file, 0 at the base")
+        );
+    }
+
+    fn assert_out_of_line_clock_alias(before: &str, after: &str) {
+        let lib = "units/demo/src/lib.rs";
+        let child = "units/demo/src/tests/timing.rs";
+        for (clock, count) in [("std", 1), ("tokio", 0)] {
+            let parent = format!(
+                "#[cfg(test)] mod tests {{ use {clock}::time::Instant as Wall; mod timing; }}"
+            );
+            let found = judged(
+                &[(lib, &parent), (child, before)],
+                &[(lib, &parent), (child, after)],
+            );
+            assert_eq!(found.len(), count, "{clock}: {found:?}");
+            if let [finding] = found.as_slice() {
+                assert_eq!((finding.0.as_str(), finding.1), (child, 4));
+                assert!(
+                    finding
+                        .2
+                        .starts_with("clock: 1 in this file, 0 at the base")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_line_tests_resolve_imports_through_their_declaring_modules() {
+        assert_out_of_line_clock_alias(
+            "use super::Wall;\n#[tokio::test(start_paused = true)]\nasync fn check() {}\n",
+            "use super::Wall;\n#[tokio::test(start_paused = true)]\nasync fn check() {\n    Wall::now();\n}\n",
+        );
+    }
+
+    #[test]
+    fn a_shared_module_uses_each_parent_scope_and_counts_a_site_once() {
+        let lib = r#"
+#[cfg(test)]
+mod cases {
+    use std::time::Instant as Wall;
+    mod wall {
+        #[path = "../../shared.rs"]
+        mod timing;
+    }
+}
+#[cfg(test)]
+mod other {
+    use tokio::time::Instant as Wall;
+    mod paused {
+        #[path = "../../shared.rs"]
+        mod timing;
+    }
+}
+"#;
+        let shared = "use super::super::Wall;\nfn helper() { Wall::now(); }\n";
+        assert_eq!(
+            counted(&[
+                ("units/demo/src/lib.rs", lib),
+                ("units/demo/src/shared.rs", shared),
+            ]),
+            ["clock units/demo/src/shared.rs 1"]
+        );
+    }
+
+    #[test]
+    fn function_local_parent_globs_resolve_imports_in_another_file() {
+        assert_out_of_line_clock_alias(
+            "#[test]\nfn check() { use super::*; }\n",
+            "#[test]\nfn check() {\n    use super::*;\n    Wall::now();\n}\n",
+        );
+    }
+
+    #[test]
+    fn local_type_alias_shadows_a_parent_glob() {
+        let parent = (
+            "units/demo/src/lib.rs",
+            "#[cfg(test)] mod tests { use tokio::time::Instant; mod timing; }",
+        );
+        let child = "units/demo/src/tests/timing.rs";
+        for (local, count) in [("", 0), ("type Instant = std::time::Instant;\n", 1)] {
+            let before = format!("use super::*;\n{local}#[test]\nfn check() {{}}\n");
+            let after =
+                format!("use super::*;\n{local}#[test]\nfn check() {{\n    Instant::now();\n}}\n");
+            let found = judged(&[parent, (child, &before)], &[parent, (child, &after)]);
+            assert_eq!(found.len(), count, "{found:?}");
+            if let [finding] = found.as_slice() {
+                assert_eq!((finding.0.as_str(), finding.1), (child, 5));
+                assert!(
+                    finding
+                        .2
+                        .starts_with("clock: 1 in this file, 0 at the base")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_is_a_valid_clock_module_alias() {
+        let at = "units/demo/src/lib.rs";
+        for (module, wanted) in [
+            ("tokio", None),
+            ("std", Some("clock units/demo/src/lib.rs 1")),
+        ] {
+            let source = format!(
+                "use {module}::time as local;\n#[test]\nfn check() {{ local::Instant::now(); }}"
+            );
+            assert_eq!(
+                counted(&[(at, &source)]),
+                wanted.into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn clock_module_alias_survives_a_same_named_function() {
+        let at = "units/demo/src/lib.rs";
+        for name in ["different", "clock"] {
+            let source = format!(
+                "use std::time as clock;\n#[test]\nfn {name}() {{ clock::Instant::now(); }}"
+            );
+            assert_eq!(
+                counted(&[(at, &source)]),
+                ["clock units/demo/src/lib.rs 1"],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn clock_qualifiers_skip_value_only_imports() {
+        let at = "units/demo/src/lib.rs";
+        let actual = [
+            "use std::mem::drop as clock;",
+            "mod inner { pub fn clock(_: std::time::Instant) {} } use inner::clock;",
+        ].map(|import| {
+            let source = format!(
+                "use std::time as clock; {import}\n#[test]\nfn check() {{ clock(clock::Instant::now()); }}"
+            );
+            counted(&[(at, &source)])
+        });
+        assert_eq!(actual, [["clock units/demo/src/lib.rs 1"]; 2]);
+    }
+
+    #[test]
+    fn a_clock_without_a_compatible_explicit_import_keeps_its_name() {
+        let at = "units/demo/src/lib.rs";
+        let source = "use std::time::*; use std::thread::sleep as SystemTime;\n#[test]\nfn check() { SystemTime::now(); }";
+        assert_eq!(counted(&[(at, source)]), ["clock units/demo/src/lib.rs 1"]);
+    }
+
+    #[test]
+    fn local_repo_types_still_trigger_the_integration_boundary() {
+        let hub = "kit/src/hub/nats.rs";
+        let relay = "kit/src/testing/relay.rs";
+        let endpoint = "units/bridge/src/note_send.rs";
+        let (files, manifests) = tree(&[
+            ("kit/src/lib.rs", "mod hub; mod testing;"),
+            ("kit/src/hub.rs", "mod nats;"),
+            ("kit/src/testing.rs", "mod relay;"),
+            ("units/bridge/src/lib.rs", "mod note_send;"),
+            (
+                hub,
+                "pub struct NatsHub;\n#[cfg(test)] mod tests { use super::*; #[test] fn check() { NatsHub::connect(settings); } }",
+            ),
+            (
+                relay,
+                "pub struct PlayedRelay;\nstruct TcpListener;\n#[test] fn check() {\n    PlayedRelay::serve(settings);\n    TcpListener::bind(settings);\n}",
+            ),
+            (
+                endpoint,
+                "pub struct Endpoint;\n#[cfg(test)] mod tests { use super::*; #[test] fn check() { Endpoint::bind(); } }",
+            ),
+        ]);
+        let expected = BTreeMap::from([
+            (hub.to_owned(), vec![2]),
+            (relay.to_owned(), vec![4]),
+            (endpoint.to_owned(), vec![2]),
+        ]);
+        assert_eq!(integration_sites(&files, &manifests), expected);
+    }
+
+    #[test]
+    fn parent_process_globs_keep_the_process_type_in_unit_checks() {
+        let at = "units/demo/src/lib.rs";
+        for (parent, expected) in [
+            (
+                "use std::process::Command;",
+                Some("process units/demo/src/lib.rs 1"),
+            ),
+            (
+                "use std::process::*;",
+                Some("process units/demo/src/lib.rs 1"),
+            ),
+            (
+                "use std::process as proc; use proc::*;",
+                Some("process units/demo/src/lib.rs 1"),
+            ),
+            ("struct Command;", None),
+        ] {
+            let source = format!(
+                "{parent}\n#[cfg(test)] mod cases {{\nuse super::Command;\n#[test]\nfn check() {{ Command::new(tool).status(); }}\n}}"
+            );
+            let input = [(at, source.as_str())];
+            assert_eq!(
+                counted(&input),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{parent}"
+            );
+            let (files, manifests) = tree(&input);
+            assert_eq!(
+                integration_sites(&files, &manifests).contains_key(at),
+                expected.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_beside_its_local_test_hub_definition_counts_the_start() {
+        let at = "kit/src/testing/hub_process.rs";
+        let source = "struct TestHub;\n#[test]\nfn check() { TestHub::start(); }";
+        assert_eq!(
+            counted(&[(at, source)]),
+            ["hub kit/src/testing/hub_process.rs 1"]
+        );
     }
 
     #[test]

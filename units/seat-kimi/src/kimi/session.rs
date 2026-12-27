@@ -1124,7 +1124,10 @@ pub fn forget(login: &Path, b: &Binding, now: DateTime<Utc>) -> io::Result<bool>
         private_dir(parent)?;
     }
     if let Some(tag) = &tag {
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(&mark)?;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&mark)?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
     keep(login, &dir, now)?;
@@ -1178,7 +1181,11 @@ mod tests {
             model: "kimi-code/k3.1-pro".into(),
             runtime_version: Some("2.8.1".into()),
         };
-        fs::write(session_file(&dir, &tag.id).unwrap(), sample_bundle("sess_1")).unwrap();
+        fs::write(
+            session_file(&dir, &tag.id).unwrap(),
+            sample_bundle("sess_1"),
+        )
+        .unwrap();
         save(login, &b1, &dir, &tag).unwrap();
         drop(dir);
 
@@ -1215,7 +1222,9 @@ mod tests {
         .unwrap();
         assert_eq!(full.id, "sess_1");
         assert_eq!(
-            resume(login, &b2, &full.name, "kimi-code/k3.1-pro").unwrap().1,
+            resume(login, &b2, &full.name, "kimi-code/k3.1-pro")
+                .unwrap()
+                .1,
             "sess_1"
         );
 
@@ -1232,10 +1241,9 @@ mod tests {
         .unwrap();
         assert_ne!(rep.id, "sess_1");
         assert_eq!(rep.model, "kimi-code/k3");
-        let replayed = fs::read_to_string(
-            session_file(&directory(login, &b3).unwrap(), &rep.id).unwrap(),
-        )
-        .unwrap();
+        let replayed =
+            fs::read_to_string(session_file(&directory(login, &b3).unwrap(), &rep.id).unwrap())
+                .unwrap();
         assert!(replayed.contains("\"fix it\"") && replayed.contains("\"done\""));
         assert!(!replayed.contains("private") && !replayed.contains("tool output"));
         assert_eq!(

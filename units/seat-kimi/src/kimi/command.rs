@@ -174,11 +174,7 @@ mod tests {
         };
         let c = command(Path::new("kimi"), &plain, &[], None);
         assert!(!strs(&c).iter().any(|a| a.starts_with("--session=")));
-        assert!(
-            !c.env
-                .iter()
-                .any(|(k, _)| k == "KIMI_MODEL_THINKING_EFFORT")
-        );
+        assert!(!c.env.iter().any(|(k, _)| k == "KIMI_MODEL_THINKING_EFFORT"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::{
     Env, Git, Trees, base, check_head,
     close::addressed,
     distil::document,
-    job::{Item, Job, build_id, id, matches},
+    job::{Item, Job, build_id, id, matches, turn_id},
     launch::{self, Run},
     limits::Limits,
     note_send::{TurnHandler, TurnSend, new_build_id},
@@ -26,7 +26,7 @@ use crate::{
     work::WorkRecord,
 };
 use anyhow::{Context as _, Result, bail, ensure};
-use hgl_ai_kit::command::Done;
+use hgl_ai_kit::{command::Done, hub::Seat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -356,13 +356,17 @@ impl Tree {
         let Some(row) = rows.iter().find(|row| row["key"] == self.key) else {
             return Ok(Holder::Gone);
         };
-        let ours = &self.now.ask["user"];
-        // The ID of a turn is of that turn alone.
         Ok(match &row["user"] {
             Value::Null => Holder::Unnamed,
-            user if user["kind"] == ours["kind"] && user["turn"] == ours["turn"] => Holder::Ours,
+            user if self.own_user(user) => Holder::Ours,
             _ => Holder::Other,
         })
+    }
+
+    fn own_user(&self, user: &Value) -> bool {
+        let ours = &self.now.ask["user"];
+        // The ID of a turn is of that turn alone.
+        user["kind"] == ours["kind"] && user["turn"] == ours["turn"]
     }
 
     /// End what a killed turn left, if anything. Its claim can have been released since, and
@@ -493,11 +497,20 @@ impl Tree {
         let free = json!({"key":self.key,"user":self.now.ask["user"]});
         let stop = control.stop.clone();
         let asked = launch::request(env, "hgl-ai", &["tree", "free"], &free, &stop);
-        if let Err(e) = control.step(asked).await {
-            // Only a named holder proves that this user owes no free (cmd.tree.free.v1).
-            let other = e.downcast_ref::<launch::InUse>();
-            if other.is_none_or(|e| e.holder.is_none()) {
-                return Err(e);
+        match control.step(asked).await {
+            Ok(answer) => ensure!(
+                answer["key"] == self.key && answer["freed"].is_boolean(),
+                "tree free did not confirm release of {}",
+                self.key
+            ),
+            Err(e) => {
+                let other = e
+                    .downcast_ref::<launch::InUse>()
+                    .and_then(|busy| busy.holder.as_ref())
+                    .is_some_and(|user| identified_user(user) && !self.own_user(user));
+                if !other {
+                    return Err(e);
+                }
             }
         }
         self.close()
@@ -511,6 +524,30 @@ impl Tree {
             work.owes = None;
         }
         self.keep(now)
+    }
+}
+
+fn identified_user(user: &Value) -> bool {
+    match user["kind"].as_str() {
+        Some("turn") => {
+            user["turn"].as_str().is_some_and(turn_id)
+                && serde_json::from_value::<Seat>(user["seat"].clone()).is_ok()
+                && user["build"].is_null()
+                && user["run"].is_null()
+        }
+        Some("build") => {
+            user["build"].as_str().is_some_and(build_id)
+                && user["seat"].is_null()
+                && user["turn"].is_null()
+                && user["run"].is_null()
+        }
+        Some("run") => {
+            user["run"].as_str().is_some_and(build_id)
+                && user["seat"].is_null()
+                && user["turn"].is_null()
+                && user["build"].is_null()
+        }
+        _ => false,
     }
 }
 
@@ -655,6 +692,7 @@ pub async fn turn(
             } else {
                 let busy = why == "in-use";
                 result["outcome"] = json!(if busy { "busy" } else { "prep-failed" });
+                let why = if busy { format!("{e:#}") } else { why };
                 result["why"] = json!(single_line(&why, 512));
             }
         }
@@ -671,7 +709,7 @@ pub async fn turn(
     // bridge has a turn try this again: tree does not remove the place until it is done.
     let ended = match runs.settle().await {
         Ok(_idle) => tree.end(env, j, build.is_some(), control).await,
-        Err(_) => Err(anyhow::anyhow!("a process of this turn is still running")),
+        Err(e) => Err(e.context("this turn's run may go on")),
     };
     let paid = tree.paid.take();
     let committed = paid.as_ref().is_some_and(|p| p.committed);

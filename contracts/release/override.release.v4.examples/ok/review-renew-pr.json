@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFX524400000000000000022",
+    "kind": "req.release.override",
+    "v": 4,
+    "time": "20261225T080000Z",
+    "sender": "operator",
+    "until": "20261225T080500Z"
+  },
+  "body": {
+    "way": "review-renew",
+    "item": {
+      "repo": "demo",
+      "row": "42",
+      "at": 17
+    },
+    "reason": "Replace the unreadable row. The merge's second parent identifies the head for a fresh review."
+  }
+}

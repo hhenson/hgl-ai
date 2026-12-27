@@ -38,7 +38,12 @@ impl Parser {
             self.p.activity = true;
             return;
         };
-        event(&v, &mut self.p, &mut self.quota_retry, &mut self.stream_version);
+        event(
+            &v,
+            &mut self.p,
+            &mut self.quota_retry,
+            &mut self.stream_version,
+        );
     }
 
     pub fn finish(mut self, exited_ok: bool, stderr_tail: &str) -> Parsed {

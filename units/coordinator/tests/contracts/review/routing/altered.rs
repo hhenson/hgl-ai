@@ -264,6 +264,10 @@ impl hgl_ai_kit::Hub for Altered {
     async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
         self.hub.events_tail().await
     }
+    async fn stream_state(&self, of: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::StreamState> {
+        self.call("stream_state", of);
+        self.hub.stream_state(of).await
+    }
     async fn event_next(
         &self,
         filters: &[String],
@@ -294,6 +298,7 @@ impl hgl_ai_kit::Hub for Altered {
         revision: hgl_ai_kit::Revision,
     ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
         self.call("doc_get_at", name);
+        self.meet(name, &json!(revision.0)).await;
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(

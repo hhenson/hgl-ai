@@ -116,7 +116,7 @@ impl Worker {
             platform: lane.exec.platform(),
             arch: lane.arch.clone(),
             sdks: lane.exec.sdk_names().into_iter().collect(),
-            slots: lane.cfg.resources.concurrency,
+            slots: self.slots.limit(),
         };
         let now = match lane.cfg.peers.is_empty() {
             true => h.clock().now(),
@@ -456,6 +456,31 @@ impl Worker {
                 {
                     row.change_slots
                         .push(ChangeSlot::of(repo, task_issue(&r).unwrap_or(0), head));
+                }
+            }
+            if rows.len() > 1 {
+                for row in &mut rows {
+                    row.load = resources::load(h, &row.label).await;
+                    if row.label == self.lane.cfg.host {
+                        let (slots, used, _) = self.slots.counts();
+                        row.slots = slots;
+                        row.busy = used as u32;
+                        continue;
+                    }
+                    let name = format!("{}{}", resources::IN_FORCE, row.label);
+                    if let Ok(Some(doc)) = h.doc_get(&name).await
+                        && let Some(epoch) = doc.value["owner"].as_i64()
+                        && let Ok(Some(owner)) = h.doc_get(&owner::owner_doc(&row.label)).await
+                        && owner.value["epoch"] == epoch
+                    {
+                        let v = doc.value;
+                        if let Some(slots) = v["in_force"]["figures"]["slots"].as_u64() {
+                            row.slots = slots.clamp(1, u32::MAX.into()) as u32;
+                        }
+                        if let Some(used) = v["used"].as_u64() {
+                            row.busy = used.min(u32::MAX.into()) as u32;
+                        }
+                    }
                 }
             }
         }

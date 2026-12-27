@@ -1,5 +1,5 @@
 //! What the lander and the forge's receiver say to each other (#2962):
-//! `landing-attempt.v1`, `receiver-question.v1`, `receiver-answer.v1` and
+//! `landing-attempt.v1`, `landing-attempt.v2`, `receiver-question.v1`, `receiver-answer.v1` and
 //! `receiver-refusal.v1`. A field that is not known here is ignored.
 use crate::schema;
 use anyhow::{Context, Result, ensure};
@@ -7,6 +7,9 @@ use hgl_ai_kit::Time;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+mod train;
+pub(crate) use train::{Batch, Bounds, Mark, Member, Train};
 
 /// The first line of every mark commit, before the attempt.
 const TITLE: &str = "lander mark";
@@ -84,8 +87,10 @@ impl Attempt {
     }
 
     pub fn of_message(text: &str) -> Result<Self> {
-        let body = text.strip_prefix(TITLE).context("not a lander mark")?;
-        Ok(serde_json::from_str(body.trim())?)
+        match Mark::read(text)? {
+            Mark::Single(attempt) => Ok(attempt),
+            Mark::Train(_) => anyhow::bail!("expected a v1 mark"),
+        }
     }
 }
 

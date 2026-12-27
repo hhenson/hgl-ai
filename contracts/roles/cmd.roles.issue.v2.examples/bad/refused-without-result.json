@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--title",
+    "Lost log",
+    "--body",
+    "A restart lost the build log.",
+    "--json"
+  ],
+  "exit": 1
+}

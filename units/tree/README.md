@@ -59,8 +59,14 @@ commits against Git and requires the replay base to be on the forge's
 The `base` of a build's merge can be a commit that no branch holds, such as a staged
 merge that the lander keeps under a ref of its own (#4867). It counts if the forge hands
 it over by its id to an empty repository. One that only the clone has is refused as
-`not-clean`. `head` still needs its branch, and a replay a base on `main`. A checkout
-that stopped before its record was written also passes at a commit that the forge serves.
+`not-clean`. A checkout that stopped before its record was written also passes at a
+commit that the forge serves.
+
+Only a builder's gate merge (task `make` or `copy` with purpose `gate`) can use a
+head T outside the pushed branches (#6021). The forge must advertise
+`refs/landing/ahead/<T>` at T. The base must be on `main` and ancestral to T.
+Tree fetches the commits and fast-forwards to T. A replay still needs a pushed
+head and a base on `main`.
 
 Git keeps one stash for all worktrees of a clone, so one task could take the
 entry of another. Before a user has a tree, `make` and `copy` see to it that
@@ -120,6 +126,9 @@ of a legacy tree keep the place whole ([ways out](#ways-out)).
 `free` keeps a clean task, test or debug tree's verified head in
 `pushed-head.json` beside `user.json`. A gate merge or replay qualifies
 when its recorded head is pushed and its base is pushed or served by its id.
+For a staged gate in the task tree, Tree keeps T before the fast-forward. Even
+if creation stops before `task.json`, that proof covers cleanup of the exact
+checkout after the ref goes. Every new request checks the forge again.
 An unchanged clean head needs no forge lookup unless the local branch points elsewhere. Edits or a failed
 proof clear the record and still free the tree. `make` and `copy` at a named
 commit keep that proved head too, so a tree whose pull request closes and
@@ -265,14 +274,8 @@ short goes on to the same directory.
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.
 
-`tests.toml` runs `tests/hgl_ai_tree`, `tests/contracts` and `tests/integration`
-from an extracted pack, with `bin/tree` beside `tests/`. The test programs embed
-the contracts (`build.rs`), `unit.toml` and the Git wrapper, so they need no
-checkout or compiler. Library cases that start a process belong in a module named
-`integration`, and those that need podman in `integration::podman`: the steps
-select them by these names.
-
-`tests.toml` leaves out `integration::podman`. Rootless Podman cannot start in
+`tests.toml` runs `tests/hgl_ai_tree` and `tests/contracts` from the normal pack.
+`integration.toml` builds the command tests and Git and Podman cases. Rootless Podman cannot start in
 the profile that the tester gives each step (hgl-ai#3921). These cases run from
 a checkout on Linux, by `sh ci/v3-gate.sh --integration tree`, or for one head
 by `hgl-ai build run --platform linux --steps v3-integration --head SHA`. A pull

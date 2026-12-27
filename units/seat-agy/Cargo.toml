@@ -37,3 +37,13 @@ tokio = { version = "1", features = ["test-util"] }
 
 [lints.clippy]
 large_futures = "deny"
+
+[[test]]
+name = "integration_seat"
+path = "integration/seat.rs"
+required-features = ["integration"]
+
+[[test]]
+name = "integration_engine"
+path = "integration/engine.rs"
+required-features = ["integration"]
