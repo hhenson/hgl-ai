@@ -240,6 +240,7 @@ enum Wait {
     Owner {
         place: u64,
         ask: Option<String>,
+        question_trigger: Option<u64>,
     },
     // Only an automatic queue park expires when the issue loses eligibility.
     Admission {
@@ -294,6 +295,8 @@ pub(super) struct Work {
     // of the decision itself can lag a withdrawal or a new owner hold.
     #[serde(default)]
     admit_from: u64,
+    // A question can hold a task across changes of queue eligibility.
+    question_from: u64,
     // The units that the issue's labels name.
     units: BTreeSet<String>,
     timeline: Vec<Value>,
@@ -568,11 +571,40 @@ impl Work {
         if ask.as_ref().is_some_and(closed) {
             return;
         }
+        // The coordinator checks its question list before each automatic offer.
+        // Its unnamed park can arrive after the offer that superseded it.
+        let question_trigger = if ask.is_none()
+            && e.kind == "evt.coordinator.decision"
+            && e.b["rule"] == "owner-question"
+            && e.b["action"] == "park"
+            && let Some(trigger) = e.b["trigger"].as_u64()
+        {
+            if trigger < self.question_from {
+                return;
+            }
+            self.question_from = trigger.saturating_add(1);
+            self.admit_from = self.admit_from.max(self.question_from);
+            Some(trigger)
+        } else {
+            None
+        };
         self.waiting.retain(|key, _| match key {
+            Wait::Owner {
+                question_trigger: None,
+                ..
+            } if question_trigger.is_some() => true,
             Wait::Owner { place: at, .. } | Wait::Admission { place: at, .. } => *at >= place,
             _ => true,
         });
-        self.wait(Wait::Owner { place, ask }, on, detail);
+        self.wait(
+            Wait::Owner {
+                place,
+                ask,
+                question_trigger,
+            },
+            on,
+            detail,
+        );
     }
     // The same tree is refused again, so only a change of the files helps.
     fn refuse(&mut self, place: u64, turn: &str, detail: &str) {
@@ -610,7 +642,7 @@ impl Work {
     }
     fn resolve_ask(&mut self, ask: &str, origin: u64) {
         self.waiting.retain(|key, _| {
-            !matches!(key, Wait::Owner { ask: Some(id), place } if id == ask && *place < origin)
+            !matches!(key, Wait::Owner { ask: Some(id), place, .. } if id == ask && *place < origin)
         });
     }
     fn take_origin(&mut self, id: &str, place: u64) -> Option<(u64, NoteTarget)> {
@@ -651,7 +683,7 @@ impl Work {
         }
         // An automatic offer got past admission, but the bridge refused
         // the bind. Its trigger predates any retry that reported the result.
-        // Retire only the queue wait and fence delayed parks across restart.
+        // Retire the admission wait and any older coordinator question park.
         if current
             && b["rule"] == "queue-bind-refused"
             && b["state"] == "not-acted"
@@ -661,8 +693,15 @@ impl Work {
             && trigger >= self.admit_from
         {
             self.admit_from = trigger.saturating_add(1);
-            self.waiting
-                .retain(|key, _| !matches!(key, Wait::Admission { .. }));
+            self.question_from = self.question_from.max(self.admit_from);
+            self.waiting.retain(|key, _| match key {
+                Wait::Admission { .. } => false,
+                Wait::Owner {
+                    question_trigger: Some(at),
+                    ..
+                } => *at >= trigger,
+                _ => true,
+            });
         }
         if b["state"] != "applied" {
             return;
@@ -701,8 +740,7 @@ impl Work {
             {
                 // A delayed refusal cannot put a withdrawn task back in the queue.
                 // Admission checks the question list before picking a worker.
-                // A fresh refusal replaces an earlier unnamed park, never a
-                // separate question that still awaits its own answer.
+                // A fresh refusal replaces the coordinator's question park.
                 let trigger = b["trigger"].as_u64().unwrap_or_default();
                 if self.row["queue"].is_object()
                     && trigger >= self.admit_from
@@ -712,8 +750,13 @@ impl Work {
                         .any(|k| matches!(k, Wait::Owner { ask: Some(_), .. }))
                 {
                     self.admit_from = trigger;
+                    self.question_from = self.question_from.max(trigger);
                     self.waiting.retain(|key, _| {
-                        !matches!(key, Wait::Admission { .. } | Wait::Owner { ask: None, .. })
+                        !matches!(
+                            key,
+                            Wait::Admission { .. }
+                                | Wait::Owner { question_trigger: Some(_), .. }
+                        )
                     });
                     let paused = b["paused"] == true;
                     self.wait(
@@ -724,14 +767,6 @@ impl Work {
                 }
             }
             "block" | "park" | "escalate" => {
-                // The coordinator checks all questions before each offer.
-                // Its question park carries no ask. Only a later trigger
-                // can have seen the answer and refused for another cause.
-                if b["rule"] == "owner-question"
-                    && let Some(at) = b["trigger"].as_u64()
-                {
-                    self.admit_from = self.admit_from.max(at.saturating_add(1));
-                }
                 // The contract has `for` on a park alone.
                 let on = b["for"].as_str().unwrap_or("owner");
                 self.block(e, on, text(&b["reason"]), fleet)
