@@ -11,8 +11,13 @@
 //! restart neither loses the round nor gives a second one.
 use super::sendback::{CUT, Item, encoded, fit};
 use super::*;
-use crate::{allowance::Offered, proof::ARCHITECT, redact::quoted, review::Visit};
-use hgl_ai_kit::{Place, hub};
+use crate::{
+    allowance::Offered,
+    evt::{event_at, in_order},
+    proof::{ARCHITECT, Named},
+    redact::quoted,
+    review::Visit,
+};
 
 /// The findings of one reviewer, or an architect's objection, at one head. It
 /// is kept once it is answered: each head and stage has one such round.
@@ -23,18 +28,55 @@ pub(super) struct Dispute {
     /// The reviewer's role, which names its stage, or [`ARCHITECT`].
     role: String,
     /// The EVT place of the author's Ready.
-    pub(super) ready: u64,
+    ready: u64,
+    /// The EVT that `ready` is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ready_origin: Option<Origin>,
     /// The EVT places of the receipts with the findings, or of the objection.
     findings: BTreeSet<u64>,
+    /// The same with the EVT of each, oldest first. Two EVTs can each give one
+    /// place. An earlier version saved the places alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    finding_places: Vec<Named>,
 }
 
 impl Dispute {
     fn open(&self, now: &Visit, task: &Task, facts: &Checked<'_>) -> bool {
-        let last = self.findings.last().copied().unwrap_or_default();
+        let last = self.finding_places.last();
+        let last = last.map(|named| named.at).unwrap_or_default();
         self.pr == now.pr
             && self.head == now.head
-            && now.holds(self.ready)
+            && now.holds(self.ready())
             && !facts.answered_after(&task.worker(&self.role).seat(), last)
+    }
+
+    /// The EVT place of the author's Ready.
+    pub(super) fn ready(&self) -> At {
+        At {
+            seq: self.ready,
+            origin: self.ready_origin,
+        }
+    }
+
+    fn has(&self, item: &Named) -> bool {
+        self.finding_places.iter().any(|named| named.is(item))
+    }
+
+    /// Find the EVT of its places if an earlier version saved it without them.
+    pub(super) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        history: &History,
+        proofs: &Proofs,
+    ) -> Result<()> {
+        if self.ready_origin.is_none() {
+            self.ready_origin = history.ready_origin(hub, &self.head, self.ready).await?;
+        }
+        if self.finding_places.is_empty() {
+            let place = |&seq| proofs.said(self.pr, &self.head, &self.role, seq);
+            self.finding_places = self.findings.iter().map(place).collect();
+        }
+        Ok(())
     }
 
     /// The account and model that its reviewer is bound to.
@@ -57,15 +99,15 @@ impl Routing {
 
     /// Whether the receipt at this EVT place was disputed. It sends nothing
     /// back again: the answer to the dispute does.
-    pub(super) fn in_dispute(&self, seq: u64) -> bool {
-        self.disputes.iter().any(|d| d.findings.contains(&seq))
+    pub(super) fn in_dispute(&self, item: &Named) -> bool {
+        self.disputes.iter().any(|d| d.has(item))
     }
 
     /// The EVT place of the Ready that disputes the objection at this one.
-    pub(super) fn contested(&self, seq: u64) -> Option<u64> {
+    pub(super) fn contested(&self, item: &Named) -> Option<At> {
         let mut all = self.disputes.iter();
-        all.find(|d| d.role == ARCHITECT && d.findings.contains(&seq))
-            .map(|d| d.ready)
+        all.find(|d| d.role == ARCHITECT && d.has(item))
+            .map(Dispute::ready)
     }
 
     /// The dispute of this visit that its reviewer has yet to answer. An
@@ -93,22 +135,40 @@ impl Row {
 
     /// What the Readies kept after the send-back dispute, or nothing if only a
     /// new head goes on: a fault of the head or an edit of the designer stands
-    /// beside the findings, or a reviewer has answered a dispute here before. It is empty if the objection
-    /// that was sent back is over: the send-back ends, and nobody is asked for it.
+    /// beside the findings, or a reviewer has answered a dispute here before. It is
+    /// empty if the send-back ends and nobody is asked for it: its objection is over,
+    /// or a finding of another EVT is not in it. That goes to the author first.
     pub(super) fn disputes(
         &self,
         c: &Candidate,
         facts: Option<&Checked<'_>>,
-        entry: (Option<(u64, &str)>, Option<&str>),
+        entry: (Option<(At, &str)>, Option<&str>),
     ) -> Option<Vec<Dispute>> {
         let facts = facts.filter(|f| !f.conflict)?;
         if !self.faults(entry).is_empty() {
             return None;
         }
-        let mut found: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+        let sent = self.routing.sendback.as_ref();
+        // A finding of another EVT than the send-back's goes to the author first,
+        // unless the note has it. So does one whose EVT is not known.
+        let made = sent.and_then(|order| order.trigger_origin);
+        let told = sent.and_then(|order| order.intent.told_findings.as_ref());
+        let untold_yet = |item: &Named| {
+            let evts = item.at.origin.zip(made);
+            !evts.is_some_and(|(origin, made)| origin.same_evt(&made))
+                && !told.is_some_and(|told| told.iter().any(|t| t.is(item)))
+        };
+        let mut found: BTreeMap<&str, Vec<Named>> = BTreeMap::new();
+        let mut news = false;
         for s in &facts.objections {
-            if !self.routing.in_dispute(s.place()) {
-                found.entry(s.role()?).or_default().insert(s.place());
+            let item = s.named();
+            if self.routing.in_dispute(&item) {
+                continue;
+            }
+            if untold_yet(&item) {
+                news = true;
+            } else {
+                found.entry(s.role()?).or_default().push(item);
             }
         }
         // Only the objection that the author has can be disputed. One that came
@@ -116,23 +176,34 @@ impl Row {
         let live = facts
             .withheld
             .filter(|_| c.assessment.bar == Some(Bar::Architect))
-            .map(Withheld::place);
-        let sent = self.routing.sendback.as_ref();
+            .map(Withheld::named);
         if sent.is_some_and(|order| order.intent.edits.is_some()) {
             return None;
         }
         let untold = sent.is_some_and(|order| order.intent.untold);
-        let sent = sent.and_then(|order| order.intent.objection);
-        if let Some(at) = sent.filter(|_| sent == live && !untold) {
-            found.entry(ARCHITECT).or_default().insert(at);
+        let sent = sent.and_then(|order| order.intent.objected.as_ref());
+        let stands = sent.zip(live).is_some_and(|(sent, live)| sent.is(&live));
+        if let Some(item) = sent.filter(|_| stands && !untold) {
+            found.entry(ARCHITECT).or_default().push(item.clone());
         }
         // Without findings the objection was signed away or has a newer one.
         // One that stands and was not told keeps its send-back.
-        let over = sent.filter(|_| sent != live);
-        let last = found.values().flatten().copied().max().or(over)?;
-        // One that was sent before the findings came disputes none of them.
-        let claims = self.routing.repeated.iter().map(|(ready, _)| *ready);
-        let ready = claims.filter(|ready| *ready > last).min()?;
+        let over = sent.filter(|_| !stands || news).map(|item| item.at);
+        let known = found.values().flatten().map(|item| item.at);
+        let last = known.reduce(At::or_newer).or(over);
+        // One that was sent before the findings came disputes none of them. Nor
+        // does one of an EVT that has gone, however high its place is.
+        let claims = self.routing.repeated_at().into_iter();
+        let mut claims = claims.filter(|ready| match &last {
+            Some(last) => ready.newer(last),
+            // All that was sent back is answered. The news is all there is.
+            None => news,
+        });
+        let first = claims.next()?;
+        let ready = claims.fold(first, |a, b| if a.newer(&b) { b } else { a });
+        if news {
+            return Some(Vec::new());
+        }
         if found
             .keys()
             .any(|role| self.routing.disputed(c.pr, &c.head, role))
@@ -143,8 +214,10 @@ impl Row {
             pr: c.pr,
             head: c.head.clone(),
             role: role.to_owned(),
-            ready,
-            findings,
+            ready: ready.seq,
+            ready_origin: ready.origin,
+            findings: findings.iter().map(|item| item.at.seq).collect(),
+            finding_places: in_order(findings, |item| item.at),
         });
         Some(each.collect())
     }
@@ -164,7 +237,8 @@ pub(super) fn ask(
 ) -> Intent {
     let w = row.task.worker(&d.role);
     let seat = w.seat();
-    let stamp = facts.stamp_dispute(&seat, c, &row.task, &d.findings);
+    let items = &d.finding_places;
+    let stamp = facts.stamp_dispute(&seat, c, &row.task, items);
     // A request that is out stands, whatever becomes of its account, unless
     // its turn ran out with no answer.
     let out = row.routing.review.as_ref().filter(|o| {
@@ -178,7 +252,7 @@ pub(super) fn ask(
         return order.intent.planned();
     }
     let picked = pool.pick_reviewer(&w, c.class.complexity, |b| {
-        if facts.found_by(&seat, b, &d.findings) {
+        if facts.found_by(&seat, b, items) {
             Ok(())
         } else {
             Err(
@@ -187,7 +261,7 @@ pub(super) fn ask(
             )
         }
     });
-    let places: Vec<_> = d.findings.iter().map(u64::to_string).collect();
+    let places: Vec<_> = items.iter().map(|item| item.at.seq.to_string()).collect();
     let what = format!(
         "the Ready at EVT {} disputes the findings at EVT {}",
         d.ready,
@@ -222,19 +296,20 @@ pub(super) fn sign_again(o: &Withheld, ready: u64) -> String {
         "architect bar applies; {} objected to this head at EVT {}, and the Ready at EVT {ready} \
          disputes that: sign off only if the objection is settled, else object again",
         o.seat(),
-        o.place()
+        o.at().seq
     )
 }
 
 /// The objection, for the note of the request that names it.
 pub(super) async fn objected(hub: &dyn Hub, o: &Withheld, tuning: &Tuning) -> Result<String> {
-    let whole = hub.read_at(&Place::new(hub::EVENTS, o.place())).await?;
+    let place = o.at();
+    let whole = event_at(hub, place).await?;
     let whole = whole.filter(|m| m.env.kind == "evt.roles.blocked");
     let text = whole.as_ref().and_then(|m| m.body["text"].as_str());
-    let head = format!("\nThe objection of {}, at EVT {}:\n\n", o.seat(), o.place());
+    let head = format!("\nThe objection of {}, at EVT {}:\n\n", o.seat(), place.seq);
     let room = tuning.sendback_evidence_bytes + encoded(&head) + encoded(CUT);
     let item = Item {
-        seq: o.place(),
+        seq: place.seq,
         head,
         parts: vec![quoted(text.unwrap_or(o.text()).trim_start(), usize::MAX)],
     };
@@ -243,8 +318,9 @@ pub(super) async fn objected(hub: &dyn Hub, o: &Withheld, tuning: &Tuning) -> Re
 
 /// The author's text of the Ready at this EVT place, for the note of a round
 /// after the reviewer's first.
-pub(super) async fn words(hub: &dyn Hub, at: u64, head: &str, tuning: &Tuning) -> Result<String> {
-    let m = hub.read_at(&Place::new(hub::EVENTS, at)).await?;
+pub(super) async fn words(hub: &dyn Hub, at: At, head: &str, tuning: &Tuning) -> Result<String> {
+    let m = event_at(hub, at).await?;
+    let at = at.seq;
     let m = m.filter(|m| {
         let about = m.env.about.as_ref();
         m.env.kind == "evt.roles.ready" && about.and_then(|a| a.head.as_deref()) == Some(head)

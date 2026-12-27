@@ -881,7 +881,9 @@ impl Handling<'_> {
                 crate::review::scope(&j.row.task)
             ),
             trigger: at,
+            trigger_origin: None,
             visit: at,
+            visit_origin: None,
             intent,
             revision,
             supersedes: old.or(last),
