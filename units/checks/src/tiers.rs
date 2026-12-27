@@ -303,8 +303,11 @@ pub(crate) fn check(head: &dyn Source, paths: &[String], out: &mut Report) -> Re
                         let pack = path.strip_suffix(rel).unwrap().to_owned() + "pack.sh";
                         callers.entry(pack).or_default().push(env);
                     }
-                    let kit_program =
-                        unit == "kit" && matches!(run.as_str(), "tests/nats" | "tests/proc");
+                    let kit_program = unit == "kit"
+                        && matches!(
+                            run.as_str(),
+                            "tests/command_main" | "tests/nats" | "tests/proc"
+                        );
                     let restricted = kit_program || opts_in(&run, indirect);
                     let entry = (path.clone(), command.to_owned());
                     if restricted && exceptions.contains(&entry) {

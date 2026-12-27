@@ -35,13 +35,14 @@ mod inventory;
 mod landing;
 pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
+pub(crate) use crate::waits::follow_waits;
 #[cfg(test)]
 pub(crate) use owner::replace;
-pub(crate) use owner::{follow_waits, restore_waits, waits_doc};
+pub(crate) use owner::{restore_waits, waits_doc};
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
 mod queue;
-mod replies;
+pub(crate) mod replies;
 pub(crate) mod resources;
 mod routing;
 pub(crate) use routing::check_identity;
@@ -50,8 +51,10 @@ pub(crate) mod standby;
 pub(crate) use stalls::note_written;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::faulty::{Fault, Faulty};
 type Bus = Arc<dyn Hub>;
-const PREFIX: &str = "doc.builder.build.";
+pub(crate) const PREFIX: &str = "doc.builder.build.";
 /// What a record says of the plan of a whole repository (hgl-ai#3548).
 const PLAN: [&str; 2] = ["compared", "test_plan"];
 fn key(id: &str) -> String {
@@ -59,6 +62,12 @@ fn key(id: &str) -> String {
 }
 fn judged(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("pass" | "fail"))
+}
+fn unstamped(r: &Value) -> Result<bool> {
+    Ok(r["status"] == "pass"
+        && crate::lane::stamped(field(r, "repo")?, field(r, "purpose")?)
+        && !r["stamp"].is_string()
+        && r["replaced"].is_null())
 }
 fn turn(r: &Value) -> Turn {
     Turn::of(r["purpose"].as_str().unwrap_or_default())
@@ -362,7 +371,10 @@ impl Unit for Builder {
                     .until
                     .is_some_and(|until| until <= ctx.hub.clock().now())
                 {
-                    self.jobs.late_piece(&ctx.hub, m).await
+                    match self.jobs.check_identity(ctx.hub.as_ref()) {
+                        Ok(()) => self.jobs.journal().late_piece(&ctx.hub, m).await,
+                        Err(e) => Err(e),
+                    }
                 } else {
                     self.jobs.request(ctx.hub.clone(), m).await
                 };
@@ -374,7 +386,7 @@ impl Unit for Builder {
             } else {
                 reply
             };
-        match self.jobs.answer_piece(&ctx.hub, m, reply).await {
+        match self.jobs.journal().answer_piece(&ctx.hub, m, reply).await {
             Err(HubError::Unreachable { .. }) if m.env.kind == "req.builder.artifact" => Ok(false),
             result => result.map(|()| true),
         }
@@ -403,6 +415,7 @@ impl Unit for Builder {
 pub struct Worker {
     lane: Arc<Lane>,
     admin: Arc<dyn Admin>,
+    history: Arc<tokio::sync::OnceCell<hgl_ai_kit::Held>>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: queue::Places,
     /// From taking the checkout through its verified release, even across
@@ -452,6 +465,7 @@ impl Worker {
             finished: Default::default(),
             shows: Default::default(),
             admin: lane.clone(),
+            history: Default::default(),
             lane,
             active: Default::default(),
             slots: queue::Places::new(slots),
@@ -471,6 +485,10 @@ impl Worker {
             generation: Default::default(),
             own: Default::default(),
         }
+    }
+    async fn history(&self, h: &dyn Hub) -> Result<hgl_ai_kit::HeldDocs> {
+        let held = self.history.get_or_try_init(|| h.doc_hold(PREFIX)).await?;
+        Ok(held.newest().await?)
     }
     pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
         self.admin = admin;
@@ -680,7 +698,12 @@ impl Worker {
     }
     // Only reuse successful stronger checks across purposes. A failed
     // change check must never stand in for an artifact build on main.
-    async fn successful_work(&self, h: &dyn Hub, proof: &Value) -> Result<Option<Summary>> {
+    async fn successful_work(
+        &self,
+        h: &dyn Hub,
+        proof: &Value,
+        compared: Option<&str>,
+    ) -> Result<Option<Summary>> {
         let leader = get(h, work(proof)).await?.value;
         // A Ready pass saved before #6137 can point to an iterate build.
         if leader["status"] != "pass"
@@ -689,6 +712,11 @@ impl Worker {
             || !leader["replaced"].is_null()
             || leader["removed"] == true
             || !leader["without"].is_null()
+            || compared.is_some_and(|base| {
+                proof["compared"] != base
+                    || leader["compared"] != base
+                    || (leader["purpose"] != "ready" && leader["base_sha"] != base)
+            })
             || !self
                 .lane
                 .cfg
@@ -711,24 +739,27 @@ impl Worker {
         {
             return Ok(None);
         }
-        let rows = records(h).await?;
-        let landed = self.landed_checks(&rows);
+        let history = self.history(h).await?;
+        let rows = history.values().map(|doc| &doc.value);
+        let landed = self.landed_checks(rows.clone());
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
         let checks = tokio::task::spawn_blocking(move || lane.checks_choice(&repo, &landed));
-        let Some(k) = self.lane.ready_key(b, field(r, "base")?, &checks.await??) else {
+        let base = field(r, "base")?;
+        let Some(k) = self.lane.ready_key(b, base, &checks.await??) else {
             return Ok(None);
         };
-        for proof in rows.into_iter().rev() {
+        let compared = (b["unit"] == crate::unit::REPOSITORY).then_some(base);
+        for proof in rows.rev() {
             if proof["purpose"] == "ready"
                 && proof["ready_key"] == k
                 && proof["status"] == "pass"
                 && (b["recipe_rev"].is_null() || b["recipe_rev"] == proof["recipe_rev"])
-                && let Some(leader) = self.successful_work(h, &proof).await?
+                && let Some(leader) = self.successful_work(h, proof, compared).await?
             {
                 let own: Summary = serde_json::from_value(r.clone())?;
                 let mut answer = admit::answer(own, &leader, ReuseKind::Pass, h.clock().now());
-                answer.base_sha = Some(field(r, "base")?.into());
-                return Ok(Some((answer, proof)));
+                answer.base_sha = Some(base.into());
+                return Ok(Some((answer, proof.clone())));
             }
         }
         Ok(None)
@@ -744,11 +775,13 @@ impl Worker {
         {
             return Ok(None);
         }
-        for gate in records(h).await?.into_iter().rev() {
+        let history = self.history(h).await?;
+        for doc in history.values().rev() {
+            let gate = &doc.value;
             if gate["purpose"] == "gate"
                 && gate["status"] == "pass"
                 && gate["work_key"] == r["work_key"]
-                && let Some(leader) = self.successful_work(h, &gate).await?
+                && let Some(leader) = self.successful_work(h, gate, None).await?
             {
                 return Ok(Some(leader));
             }
@@ -797,6 +830,7 @@ impl Worker {
             return Ok(false);
         };
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
+        let host = &self.lane.cfg.host;
         let rows = records(h).await?;
         let mut replaced = false;
         for p in packed {
@@ -804,7 +838,7 @@ impl Worker {
             let stands = rows.iter().any(|v| {
                 v["unit"] == unit
                     && p["build"] == work(v)
-                    && package_available(&rows, v, r, &self.lane.cfg.host, os.as_str(), arch)
+                    && package_available(rows.iter(), v, r, host, os.as_str(), arch)
             });
             if stands {
                 continue;
@@ -917,11 +951,11 @@ impl Worker {
             return self.complete(h.as_ref(), d, summary, cancel).await;
         }
         // Until preparation identifies the recipe, use the history across recipes.
-        let history = records(h.as_ref()).await?;
-        deadline::usual(progress::median(&history, r, false));
+        let history = self.history(h.as_ref()).await?;
+        let rows = || history.values().map(|doc| &doc.value);
+        deadline::usual(progress::median(rows(), r, false));
         if r["purpose"] == "gate" {
-            r["gate_place"] = history
-                .iter()
+            r["gate_place"] = rows()
                 .any(|old| {
                     old["host"] == r["host"]
                         && old["repo"] == r["repo"]
@@ -940,7 +974,7 @@ impl Worker {
         let r = &mut d.value;
         // One choice of the checks program for the whole build.
         let mut landed = if r["repo"] == crate::unit::HOME {
-            self.landed_checks(&history)
+            self.landed_checks(rows())
         } else {
             Vec::new()
         };
@@ -1004,18 +1038,26 @@ impl Worker {
             Some((leader, ReuseKind::Pass))
         } else {
             let input = r.clone();
-            let admitted = admit_while(h.as_ref(), &input, &name, cancel, &self.shutdown, async {
-                self.phase(h.as_ref(), &mut d, "cleanup").await?;
-                ensure!(
-                    self.free(h.as_ref(), &tree_key, &d.value).await?,
-                    "an earlier command may still run in the checkout"
-                );
-                self.phase(h.as_ref(), &mut d, "admission").await?;
-                drop(slot.take());
-                suspended = deadline::suspend(h.as_ref());
-                released = true;
-                Ok(())
-            })
+            let admitted = admit_while(
+                Some(self),
+                h.as_ref(),
+                &input,
+                &name,
+                cancel,
+                &self.shutdown,
+                async {
+                    self.phase(h.as_ref(), &mut d, "cleanup").await?;
+                    ensure!(
+                        self.free(h.as_ref(), &tree_key, &d.value).await?,
+                        "an earlier command may still run in the checkout"
+                    );
+                    self.phase(h.as_ref(), &mut d, "admission").await?;
+                    drop(slot.take());
+                    suspended = deadline::suspend(h.as_ref());
+                    released = true;
+                    Ok(())
+                },
+            )
             .await?;
             let r = &d.value;
             match admitted {
@@ -1179,12 +1221,15 @@ impl Worker {
         self.conclude(h, d, None).await
     }
     /// The programs of `units/checks` that passed as landed and are here, the newest last.
-    fn landed_checks(&self, rows: &[Value]) -> Vec<crate::lane::Landed> {
+    fn landed_checks<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a Value> + Clone,
+    ) -> Vec<crate::lane::Landed> {
         let home = json!({"repo":crate::unit::HOME});
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
-        let here =
-            |r: &&Value| package_available(rows, r, &home, &self.lane.cfg.host, os.as_str(), arch);
-        let mut found: Vec<_> = rows.iter().filter(here).collect();
+        let host = &self.lane.cfg.host;
+        let here = |r: &&Value| package_available(rows.clone(), r, &home, host, os.as_str(), arch);
+        let mut found: Vec<_> = rows.clone().filter(here).collect();
         // The ids begin with the time of the ask.
         found.sort_by_key(|r| r["id"].as_str());
         let landed = found.into_iter();
@@ -1267,26 +1312,25 @@ impl Worker {
         }
     }
     pub async fn reconcile_runs(&self, h: Bus) -> Result<()> {
+        let history = self.history(h.as_ref()).await?;
         // Before any build starts, so that its steps reserve what former ones used.
         if let Some(pool) = self.lane.pool() {
-            pool.learn(&records(h.as_ref()).await?, &self.lane.cfg.host);
+            pool.learn(history.values().map(|doc| &doc.value), &self.lane.cfg.host);
         }
         if h.host().is_some() {
             self.share_placements(h.as_ref(), None).await?;
         }
         let mut later = Later::default();
-        for name in h.doc_keys(PREFIX).await? {
-            let Some(d) = h.doc_get(&name).await? else {
-                continue;
-            };
-            let id = name.strip_prefix(PREFIX).unwrap_or(&name);
+        for (name, d) in history.iter() {
+            let id = name.strip_prefix(PREFIX).unwrap_or(name);
             if d.value["host"] != self.lane.cfg.host || self.held_beside(id) {
                 continue;
             }
-            if let Err(error) = self.reconcile_run(&h, d, &mut later).await {
+            if let Err(error) = self.reconcile_run(&h, d.as_ref().clone(), &mut later).await {
                 self.pass_over(h.as_ref(), id, error).await?;
             }
         }
+        drop(history);
         self.submit_later(&h, later).await?;
         self.free_kept(h.as_ref(), None).await;
         if h.host().is_some() {
@@ -1326,17 +1370,21 @@ impl Worker {
     /// Settle the build `d` of this host, which a former start left.
     async fn reconcile_run(&self, h: &Bus, d: Doc, later: &mut Later) -> Result<()> {
         let id = field(&d.value, "id")?;
-        if h.host().is_some() && d.value["status"] == "pass" && d.value["purpose"] == "artifact" {
+        if h.host().is_some()
+            && d.value["status"] == "pass"
+            && d.value["purpose"] == "artifact"
+            && d.value["package_present"] != self.has_package(work(&d.value))
+        {
             self.refresh_presence(h.as_ref(), id).await?;
         }
         let id = id.to_owned();
-        if let Some(next) = d.value["replaced"]["by"].as_str() {
-            let r = &d.value["replacement"];
+        let r = &d.value["replacement"];
+        let replaced = &d.value["replaced"];
+        let next = replaced["by"].as_str().filter(|_| r.is_object());
+        if let Some(next) = next {
             let saved = h.doc_get(&key(next)).await?;
-            // Another build can have taken the ID since. A record need not have the
-            // replacement itself, and then there is nothing to submit or to compare.
-            if r.is_object() && saved.is_none_or(|s| !same_build(&s.value, r, &self.lane.cfg.host))
-            {
+            // Another build can have taken the ID since.
+            if saved.is_none_or(|s| !same_build(&s.value, r, &self.lane.cfg.host)) {
                 later.replacements.push((id.clone(), r.clone()));
             }
         }
@@ -1349,10 +1397,18 @@ impl Worker {
             }
         } else {
             // Before its result can be published, as deploy acts on that.
-            if let Some(r) = self.replace_unstamped(h.as_ref(), &id).await? {
-                later.replacements.push((id.clone(), r));
+            let needs_stamp = unstamped(&d.value)?;
+            if needs_stamp {
+                let replacement = self.replace_unstamped(h.as_ref(), &id).await?;
+                if let Some(r) = replacement {
+                    later.replacements.push((id.clone(), r));
+                }
             }
-            self.recover(h.as_ref(), &id, None).await?;
+            if needs_stamp || pending(&d.value) || d.value["published"] != true {
+                self.recover(h.as_ref(), &id, None).await?;
+            } else {
+                self.keep(h.as_ref(), &d.value).await;
+            }
         }
         Ok(())
     }
@@ -1363,11 +1419,7 @@ impl Worker {
         loop {
             let mut d = get(h, id).await?;
             let old = &d.value;
-            if old["status"] != "pass"
-                || !crate::lane::stamped(field(old, "repo")?, field(old, "purpose")?)
-                || old["stamp"].is_string()
-                || !old["replaced"].is_null()
-            {
+            if !unstamped(old)? {
                 return Ok(None);
             }
             let by = free_id(h, id).await?;
@@ -1473,7 +1525,7 @@ impl Worker {
         if let Some(reason) = stop.as_deref().or(why) {
             let r = &mut d.value;
             r["status"] = "not-run".into();
-            r["reason"] = crate::redact::single_line(reason, 240).into();
+            r["reason"] = crate::build::not_run_reason(reason).into();
             r["ended_at"] = utc_stamp(h.clock().now()).into();
             if stop.is_some() || matches!(reason, "ended" | "builder restarted") {
                 r["not_run_cause"] = "ended".into();
@@ -1586,7 +1638,7 @@ async fn admit_work(
     cancel: &Cancel,
 ) -> Result<Option<(Summary, ReuseKind)>> {
     let running = Cancel::default();
-    match admit_while(h, r, name, cancel, &running, async { Ok(()) }).await? {
+    match admit_while(None, h, r, name, cancel, &running, async { Ok(()) }).await? {
         Admitted::Lead => Ok(None),
         Admitted::Answer(leader, how) => Ok(Some((*leader, how))),
         Admitted::Successor => bail!("left to a successor"),
@@ -1594,6 +1646,7 @@ async fn admit_work(
 }
 
 async fn admit_while(
+    worker: Option<&Worker>,
     h: &dyn Hub,
     r: &Value,
     name: &str,
@@ -1643,6 +1696,13 @@ async fn admit_while(
             if pending(&d.value)
                 && (d.value["fingerprint"].is_null() || d.value["fingerprint"] == name)
             {
+                // Give the leader priority before releasing the follower's place.
+                let _priority = match worker {
+                    Some(worker) if turn(r) == Turn::Gate && turn(&d.value) != Turn::Gate => {
+                        Some(worker.attach_gate(field(&d.value, "id")?))
+                    }
+                    _ => None,
+                };
                 if let Some(free) = release.take() {
                     free.await?;
                 }
@@ -1715,7 +1775,7 @@ fn not_run(h: &dyn Hub, r: &mut Value, reason: &str, cause: Option<&str>) {
     if let Some(cause) = cause {
         r["not_run_cause"] = cause.into();
     }
-    r["reason"] = crate::redact::single_line(reason, 240).into();
+    r["reason"] = crate::build::not_run_reason(reason).into();
     r["ended_at"] = utc_stamp(h.clock().now()).into();
 }
 
@@ -1864,8 +1924,8 @@ pub(crate) fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result
 
 // The passer can inspect saved records on all hosts. The destination
 // additionally checks the actual directory before accepting the input.
-fn package_available(
-    rows: &[Value],
+fn package_available<'a>(
+    mut rows: impl Iterator<Item = &'a Value>,
     v: &Value,
     target: &Value,
     host: &str,
@@ -1886,7 +1946,7 @@ fn package_available(
     v["purpose"] == "artifact"
         && usable(v)
         && work(v) != target["id"]
-        && (v["id"] == work(v) || rows.iter().any(|w| w["id"] == work(v) && usable(w)))
+        && (v["id"] == work(v) || rows.any(|w| w["id"] == work(v) && usable(w)))
 }
 
 impl Worker {
@@ -1899,10 +1959,11 @@ impl Worker {
         version: &str,
     ) -> Option<&'a Value> {
         let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
+        let host = &self.lane.cfg.host;
         rows.iter().rev().find(|v| {
             v["unit"] == unit
                 && v["version"] == version
-                && package_available(rows, v, r, &self.lane.cfg.host, os.as_str(), arch)
+                && package_available(rows.iter(), v, r, host, os.as_str(), arch)
                 && self.has_package(work(v))
         })
     }
@@ -2276,7 +2337,7 @@ impl Worker {
             "req.builder.log" | "req.builder.artifact" => {
                 self.owner_here(h.as_ref(), m).await?;
                 if m.env.kind == "req.builder.artifact"
-                    && let Some(reply) = self.piece_asked(&h, m).await?
+                    && let Some(reply) = self.journal().piece_asked(&h, m).await?
                 {
                     return Ok(reply);
                 }

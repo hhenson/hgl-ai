@@ -190,7 +190,8 @@ struct State {
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
-/// read and before it returns; `create:<doc>` and `put:<doc>`, a first write and an
+/// read and before it returns; `keys:<prefix>`, after listing and before returning;
+/// `create:<doc>` and `put:<doc>`, a first write and an
 /// update before it is written, and
 /// `wrote:<doc>`, after it is written and before it returns;
 /// `answer:<reply subject>`, a reply before it is stored;
@@ -1862,14 +1863,17 @@ impl Hub for MemoryClient {
             }
             (false, None) => self.check_read_as(">", prefix)?,
         }
-        let state = self.hub.lock();
-        Ok(state
+        let keys = self
+            .hub
+            .lock()
             .docs
             .range(prefix.to_owned()..)
             .map(|(k, _)| k)
             .take_while(|k| k.starts_with(prefix))
             .cloned()
-            .collect())
+            .collect();
+        self.hub.pass(&format!("keys:{prefix}")).await;
+        Ok(keys)
     }
 }
 

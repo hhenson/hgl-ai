@@ -57,6 +57,29 @@ fn verify(tree: &Path, revision: &str, wanted: &str) -> Result<()> {
 }
 
 pub fn checkout(tree: &Path, source: &OsStr, head: &OsStr) -> Result<()> {
+    fetch(tree, source, head, false)
+}
+
+/// Only hub builds need history. Keep the standalone checkout shallow.
+pub fn checkout_unit(tree: &Path, source: &OsStr, head: &OsStr, unit: &str) -> Result<String> {
+    ensure!(
+        crate::recipe::unit_ok(unit) && unit != "release",
+        "invalid artifact unit"
+    );
+    fetch(tree, source, head, true)?;
+    let query = |args: &[&str]| -> Result<String> {
+        let out = git(tree).args(args).output()?;
+        ensure!(out.status.success(), "unit history unavailable");
+        Ok(String::from_utf8(out.stdout)?.trim_end().into())
+    };
+    ensure!(
+        query(&["rev-parse", "--is-shallow-repository"])? == "false",
+        "incomplete unit history"
+    );
+    crate::history::version_at(&crate::unit::dir(unit), "HEAD", query)
+}
+
+fn fetch(tree: &Path, source: &OsStr, head: &OsStr, history: bool) -> Result<()> {
     let head = head.to_str().context("invalid revision")?;
     check_head(head)?;
     ensure!(
@@ -72,14 +95,9 @@ pub fn checkout(tree: &Path, source: &OsStr, head: &OsStr) -> Result<()> {
     );
     ensure!(
         git(tree)
-            .args([
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-recurse-submodules",
-                "--depth=1",
-                "--"
-            ])
+            .args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules",])
+            .args((!history).then_some("--depth=1"))
+            .arg("--")
             .arg(source)
             .arg(head)
             .status()?

@@ -153,7 +153,7 @@ async fn a_waiting_follower_leaves_a_queued_leader_at_a_stop_and_keeps_a_running
         let follower = record(THIRD, "running");
         let (cancel, shutdown) = (Cancel::default(), Cancel::default());
         let free = async { Ok(()) };
-        let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, free);
+        let waiting = admit_while(None, h.as_ref(), &follower, CLAIM, &cancel, &shutdown, free);
         tokio::pin!(waiting);
         assert!(waiting.as_mut().now_or_never().is_none());
         shutdown.cancel();
@@ -176,6 +176,49 @@ pub(super) async fn worker(root: &std::path::Path) -> Worker {
     .unwrap();
     cfg.script = Some(Default::default());
     Worker::new(Lane::new(cfg).await.unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leader_keeps_priority_until_its_last_gate_leaves() {
+    for keep in [true, false] {
+        let (_, h) = hub();
+        let root = tempfile::tempdir().unwrap();
+        let worker = worker(root.path()).await;
+        worker.slots.resize(1, BTreeMap::new());
+        let busy = worker.slots.acquire().await.unwrap();
+        let ready = record(FIRST, "queued");
+        h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+        h.doc_create(&key(FIRST), ready.clone()).await.unwrap();
+        let cancel = Cancel::default();
+        let other = record(SECOND, "queued");
+        let mut earlier = Box::pin(worker.slots.for_build(&other, &cancel));
+        let mut leader = Box::pin(worker.slots.for_build(&ready, &cancel));
+        assert!(earlier.as_mut().now_or_never().is_none());
+        assert!(leader.as_mut().now_or_never().is_none());
+        let mut gate = record(THIRD, "running");
+        gate["purpose"] = "gate".into();
+        let extra = worker.attach_gate(FIRST);
+        let mut waiting = Box::pin(admit_while(
+            Some(&worker),
+            h.as_ref(),
+            &gate,
+            CLAIM,
+            &cancel,
+            &worker.shutdown,
+            async { Ok(()) },
+        ));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(extra);
+        let _live = keep.then_some(waiting);
+        drop(busy);
+        let (first, mut second) = if keep {
+            (leader, earlier)
+        } else {
+            (earlier, leader)
+        };
+        assert!(second.as_mut().now_or_never().is_none());
+        first.now_or_never().unwrap().unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -814,10 +857,18 @@ async fn a_follower_yields_its_tree_before_the_fresh_build_starts() {
     let cancel = Cancel::default();
     let (released, observed) = tokio::sync::oneshot::channel();
     let running = Cancel::default();
-    let follower = admit_while(h.as_ref(), &waiting, CLAIM, &cancel, &running, async {
-        released.send(()).unwrap();
-        Ok(())
-    });
+    let follower = admit_while(
+        None,
+        h.as_ref(),
+        &waiting,
+        CLAIM,
+        &cancel,
+        &running,
+        async {
+            released.send(()).unwrap();
+            Ok(())
+        },
+    );
     let fresh = async {
         observed.await.unwrap();
         h.doc_create(&key(SECOND), record(SECOND, "pass"))
@@ -853,10 +904,18 @@ async fn a_handover_leaves_a_follower_of_unstarted_work_to_the_successor() {
                 shutdown.cancel();
             }
             let mut released = false;
-            let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, async {
-                released = true;
-                Ok(())
-            });
+            let waiting = admit_while(
+                None,
+                h.as_ref(),
+                &follower,
+                CLAIM,
+                &cancel,
+                &shutdown,
+                async {
+                    released = true;
+                    Ok(())
+                },
+            );
             let answer = {
                 tokio::pin!(waiting);
                 if !early {
@@ -881,9 +940,15 @@ async fn a_handover_still_gives_a_follower_its_running_leaders_result() {
         .unwrap();
     let follower = record(SECOND, "running");
     let (cancel, shutdown) = (Cancel::default(), Cancel::default());
-    let waiting = admit_while(h.as_ref(), &follower, CLAIM, &cancel, &shutdown, async {
-        Ok(())
-    });
+    let waiting = admit_while(
+        None,
+        h.as_ref(),
+        &follower,
+        CLAIM,
+        &cancel,
+        &shutdown,
+        async { Ok(()) },
+    );
     tokio::pin!(waiting);
     assert!(waiting.as_mut().now_or_never().is_none());
     shutdown.cancel();
@@ -1166,12 +1231,13 @@ async fn a_gate_whose_checkout_is_in_use_moves_no_other_build() {
     assert!(gate.as_mut().now_or_never().is_none());
     assert!(artifact.as_mut().now_or_never().is_none());
     let started = iterate.await.unwrap();
-    // The artifact build asked before the gate, which does not pass it.
+    // As soon as its checkout is free the gate passes even the earlier artifact.
     drop(running);
+    assert!(artifact.as_mut().now_or_never().is_none());
+    let gate = gate.await.unwrap();
     drop(started);
-    assert!(gate.as_mut().now_or_never().is_none());
     assert!(artifact.await.is_ok());
-    assert!(gate.await.is_ok());
+    drop(gate);
 }
 
 /// hgl-ai#3139: a gate goes first only among the builds that wait for its checkout.
@@ -1796,6 +1862,7 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
     let mut proof = record(FIRST, "pass");
     proof["unit"] = "repository".into();
     proof["ready_key"] = k.into();
+    proof["compared"] = main.clone().into();
     h.doc_create(&key(FIRST), proof).await.unwrap();
     for (full, answers) in [(false, true), (true, false)] {
         let mut gate = record(SECOND, "running");
@@ -1804,6 +1871,22 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
         let answer = w.ready_gate(h.as_ref(), &gate).await.unwrap();
         assert_eq!(answer.is_some(), answers);
     }
+
+    let mut gate = record(SECOND, "running");
+    gate["base"] = main.clone().into();
+    gate["asked"] = json!({"request":{"body":ask("repository", false.into())}});
+    let original = get(h.as_ref(), FIRST).await.unwrap();
+    let mut alias = original.value.clone();
+    alias["id"] = THIRD.into();
+    alias["reused"] = json!({"from":FIRST,"host":"host-a","how":"pass"});
+    let mut stale = original.value;
+    stale["ready_key"] = Value::Null;
+    stale["compared"] = "c".repeat(40).into();
+    h.doc_update(&key(FIRST), stale, original.revision)
+        .await
+        .unwrap();
+    h.doc_create(&key(THIRD), alias).await.unwrap();
+    assert!(w.ready_gate(h.as_ref(), &gate).await.unwrap().is_none());
 }
 
 /// hgl-ai#2913: a Ready pass stored before base markers bound Ready reuse
@@ -1829,24 +1912,25 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     gate["asked"] = json!({"request":{"body":
         {"repo":"demo","unit":"demo","head":head,"base":main,"purpose":"gate"}}});
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
+    let (_, h) = hub();
+    let h = h.as_ref();
+    let name = key(FIRST);
     for (stored, answers) in [(old, false), (old_pins, false), (current.clone(), true)] {
-        let (_, h) = hub();
         let mut proof = record(FIRST, "pass");
         proof["ready_key"] = stored.into();
-        h.doc_create(&key(FIRST), proof).await.unwrap();
-        let answer = w.ready_gate(h.as_ref(), &gate).await.unwrap();
+        owner::replace(h, &name, proof).await.unwrap();
+        let answer = w.ready_gate(h, &gate).await.unwrap();
         assert_eq!(answer.is_some(), answers);
     }
     // Older Ready passes could reuse an iterate build under the same fingerprint.
-    let (_, h) = hub();
     let mut test = record(FIRST, "pass");
     test["purpose"] = "iterate".into();
-    h.doc_create(&key(FIRST), test).await.unwrap();
+    owner::replace(h, &name, test).await.unwrap();
     let mut proof = record(THIRD, "pass");
     proof["ready_key"] = current.into();
     proof["reused"] = json!({"from":FIRST,"host":"host-a","how":"pass"});
     h.doc_create(&key(THIRD), proof).await.unwrap();
-    assert!(w.ready_gate(h.as_ref(), &gate).await.unwrap().is_none());
+    assert!(w.ready_gate(h, &gate).await.unwrap().is_none());
 }
 
 #[tokio::test(start_paused = true)]

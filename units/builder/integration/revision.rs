@@ -4,7 +4,7 @@ use std::{fs, path::Path, process::Command};
 
 pub const ABSENT: &str = "ffffffffffffffffffffffffffffffffffffffff";
 
-fn git(root: &Path, args: &[&str]) -> String {
+pub(crate) fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(root)
         .args([
@@ -92,4 +92,32 @@ fn requested_commit_is_detached_and_an_unavailable_commit_never_checks_out_tip()
     fs::create_dir(&unavailable).unwrap();
     assert!(checkout(&unavailable, source.as_os_str(), ABSENT.as_ref()).is_err());
     assert!(!unavailable.join("recipe.toml").exists());
+}
+
+#[test]
+fn unit_history_ignores_a_later_unrelated_commit_and_a_kit_lock_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    revisions(&source);
+    let unit = source.join("units/sample");
+    fs::create_dir_all(&unit).unwrap();
+    fs::write(unit.join("source"), "one").unwrap();
+    git(&source, &["add", "units"]);
+    git(&source, &["commit", "-qm", "unit"]);
+    let version = git(&source, &["rev-parse", "HEAD"]);
+    fs::write(unit.join("Cargo.lock"), "two").unwrap();
+    fs::create_dir(source.join("kit")).unwrap();
+    fs::write(source.join("kit/file"), "three").unwrap();
+    git(&source, &["add", "units", "kit"]);
+    git(&source, &["commit", "-qm", "kit"]);
+    let head = commit(
+        &source,
+        "repo='demo'\nunit='sample'\n[[step]]\nname='ok'\nrun='exit 0'\n",
+    );
+    let tree = dir.path().join("out");
+    fs::create_dir(&tree).unwrap();
+    let got =
+        hgl_ai_builder::revision::checkout_unit(&tree, source.as_os_str(), head.as_ref(), "sample")
+            .unwrap();
+    assert_eq!(got, version);
 }

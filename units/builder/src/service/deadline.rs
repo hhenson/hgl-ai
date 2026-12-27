@@ -7,12 +7,17 @@ use std::{panic::AssertUnwindSafe, time::Duration};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy)]
-struct Budget {
+pub(super) struct Budget {
     start: Time,
     usual: Option<u64>,
 }
 
 impl Budget {
+    /// The limit counted from `start`, without a history.
+    pub(super) fn from(start: Time) -> Self {
+        Self { start, usual: None }
+    }
+
     fn limit(self, configured: Duration) -> Duration {
         if !configured.is_zero() {
             return configured;
@@ -143,7 +148,12 @@ impl Worker {
         .await
     }
 
-    async fn limit(&self, h: &dyn Hub, mut budget: watch::Receiver<Option<Budget>>) -> Duration {
+    /// Wait until the budget is spent. Nothing counts while there is none.
+    pub(super) async fn limit(
+        &self,
+        h: &dyn Hub,
+        mut budget: watch::Receiver<Option<Budget>>,
+    ) -> Duration {
         let clock = h.clock();
         let mut settings = self.lane.cfg.waits.changes();
         loop {
@@ -179,8 +189,19 @@ impl Worker {
             if let Err(error) = self.run_job(h.clone(), id, cancel, asked).await {
                 tracing::warn!(%id,%error,"builder could not finish");
                 if !self.lost(h.as_ref(), id).await {
-                    self.insist(h.as_ref(), id, || {
-                        self.recover(h.as_ref(), id, Some(&error))
+                    let error = &error;
+                    self.insist(h.as_ref(), id, || async {
+                        loop {
+                            // A queue report that was cut short can still arrive.
+                            match self.recover(h.as_ref(), id, Some(error)).await {
+                                Err(e)
+                                    if matches!(
+                                        e.downcast_ref(),
+                                        Some(HubError::Conflict { .. })
+                                    ) => {}
+                                result => return result,
+                            }
+                        }
                     })
                     .await?;
                 }
@@ -229,10 +250,7 @@ impl Worker {
         }
         let stop = crate::exec::BuildStop::default();
         let mut guard = RecoveryStop(Some(stop.clone()));
-        let (_budget, changes) = watch::channel(Some(Budget {
-            start: h.clock().now(),
-            usual: None,
-        }));
+        let (_budget, changes) = watch::channel(Some(Budget::from(h.clock().now())));
         tokio::select! {
             biased;
             limit = self.limit(h, changes) => {

@@ -274,6 +274,7 @@ impl Lander {
         r: &Repo,
         s: &Settings,
         mut asks: Vec<(LandAsk, (usize, usize))>,
+        refused_visits: &BTreeSet<u64>,
     ) -> Result<()> {
         let (lease, order, active, jobs, answers) = {
             let mut slot = r.slot.lock().await;
@@ -305,9 +306,19 @@ impl Lander {
         asks.sort_by_key(|(ask, _)| places.get(&ask.request).copied().unwrap_or(usize::MAX));
         let mut ready = Vec::new();
         let mut statuses = Vec::new();
-        for (ask, place) in &asks {
+        for entry in &asks {
+            let (ask, place) = entry;
             self.keep_lease(&lane.repo, r, s).await?;
             self.same_evt().await?;
+            if refused_visits.contains(&ask.pr) {
+                self.hold_train(
+                    lane,
+                    std::slice::from_ref(entry),
+                    "receiver refused this pull request",
+                )
+                .await?;
+                continue;
+            }
             let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
             // A prefix can invalidate evidence that still holds on published
             // main. Only a standalone terminal judgement ends an entry.
@@ -420,13 +431,18 @@ impl Lander {
                     next.restart();
                 }
             }
+        } else if let Some(next) = &mut gate {
+            // A drained gate left its events behind but no longer owns
+            // their jobs. Only an unchanged, saved gate keeps its ID.
+            next.restart();
         }
         if let Some(old) = active.as_ref().filter(|old| gate.as_ref() != Some(*old)) {
             if train.live {
                 self.check_train_enabled(&lane.repo)?;
             }
             let withdrawn = old.members.iter().any(|m| {
-                !asks.iter().any(|(ask, _)| ask.request == m.request)
+                refused_visits.contains(&m.staged.pr)
+                    || !asks.iter().any(|(ask, _)| ask.request == m.request)
                     || lane.visits.as_ref().is_some_and(|v| {
                         v.began(m.staged.pr).is_some() && !v.same_visit(m.staged.pr, &m.visit)
                     })

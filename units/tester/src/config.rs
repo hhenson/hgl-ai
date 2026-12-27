@@ -22,6 +22,8 @@ pub struct Builder {
     pub step_jobs: Option<u32>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub jobs_by_step: std::collections::BTreeMap<String, u32>,
+    pub step_count_percent: Option<u32>,
+    pub step_small_mib: Option<u32>,
     pub step_peak_runs: Option<u32>,
     pub step_peak_margin_percent: Option<u32>,
     pub step_peak_margin_mib: Option<u32>,
@@ -261,9 +263,10 @@ impl Figures {
                 return Err("peers has an invalid host".into());
             }
             // A name that no build has would leave its artifacts untested.
-            if !matches!(peer.platform.as_str(), "linux" | "macos")
-                || !matches!(peer.arch.as_str(), "x86_64" | "aarch64")
-            {
+            if !matches!(
+                (peer.platform.as_str(), peer.arch.as_str()),
+                ("linux" | "macos", "x86_64" | "aarch64") | ("windows", "x86_64")
+            ) {
                 return Err(format!("peers.{host} has an unknown platform or arch"));
             }
         }
@@ -464,6 +467,7 @@ fn the_limits_and_waits_are_settings() {
     assert!(toml::from_str::<Figures>("after_failure='keep-going'").is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_step_takes_over_only_the_variables_that_the_settings_name() {
     let read = |text: &str| toml::from_str::<Figures>(text).unwrap();
@@ -564,7 +568,9 @@ fn a_peer_has_a_host_a_platform_and_a_processor_that_builds_name() {
     assert!(!read("").unwrap().contains("peers"));
     let good = read("[peers.test-b]\nplatform='macos'\narch='aarch64'\n").unwrap();
     assert!(good.ends_with(" peers.test-b=macos-aarch64"), "{good}");
+    assert!(read("[peers.test-b]\nplatform='windows'\narch='x86_64'\n").is_ok());
     for bad in [
+        "[peers.test-b]\nplatform='windows'\narch='aarch64'\n",
         "[peers.test-b]\nplatform='darwin'\narch='aarch64'\n",
         "[peers.test-b]\nplatform='macos'\narch='arm64'\n",
         "[peers.\"test.b\"]\nplatform='macos'\narch='aarch64'\n",
