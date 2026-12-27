@@ -160,7 +160,7 @@ type Deadline = (Duration, Duration);
 /// The fixed request published to other builders. Older records have no job count.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Ask {
-    #[serde(skip)]
+    #[serde(default)]
     small: bool,
     minimum: u64,
     #[serde(default)]
@@ -199,6 +199,24 @@ impl From<&Rules> for PeakPolicy {
 }
 
 impl Ask {
+    fn fits(&self, minimum: u64, view: PoolView, free: u64, rules: &Rules) -> bool {
+        if self.small && !view.paused {
+            return true;
+        }
+        // A whole-pool job estimate also needs the minimum idle percentage (#4491).
+        let estimate = self
+            .need
+            .as_ref()
+            .and_then(|n| n.job_bytes)
+            .unwrap_or(0)
+            .saturating_mul(self.jobs as u64)
+            .min(minimum);
+        let whole = estimate == rules.total
+            && u128::from(free) * 100
+                >= u128::from(rules.total) * u128::from(rules.idle_min_percent);
+        view.holds(minimum, free) && (estimate <= free || whole)
+    }
+
     fn peer_minimum(&self, peaks: &Peaks) -> u64 {
         let (Some(need), Some(policy)) = (&self.need, self.policy) else {
             return self.minimum;
@@ -387,12 +405,12 @@ impl State {
                 self.waiter_dirty = true;
             }
             let jobs = need.jobs(rules, processors);
-            let minimum = match jobs {
-                Ok(n) => need.reserves(&self.peaks, rules).with(n),
-                Err(_) => u64::MAX, // The step reports its invalid budget on retry.
-            };
+            let reservation = need.reserves(&self.peaks, rules);
+            let small = rules.small > 0 && reservation.peak.is_some_and(|p| p <= rules.small);
+            let minimum = jobs.as_ref().map_or(u64::MAX, |&n| reservation.with(n));
             let jobs = jobs.unwrap_or_default();
-            if (minimum, jobs) != (w.ask.minimum, w.ask.jobs) {
+            if (minimum, jobs, small) != (w.ask.minimum, w.ask.jobs, w.ask.small) {
+                w.ask.small = small;
                 w.idle_since = None;
                 (w.ask.minimum, w.ask.jobs) = (minimum, jobs);
                 self.waiter_dirty = true;
@@ -1027,6 +1045,11 @@ impl Host {
         running: &[Running],
         now: Duration,
     ) -> std::io::Result<(Capacity, Vec<Observations>)> {
+        if running.is_empty() {
+            // An idle shortfall can end a request. Sample it on every check.
+            state.reading = None;
+            return Ok((self.capacity()?, Vec::new()));
+        }
         let key = |r: &Running| Some((r.slice.clone()?, r.launched));
         if let Some(last) = &state.reading
             && now < last.until
@@ -1871,22 +1894,7 @@ impl Client {
             .iter()
             .map(|(path, p)| (Some(path.as_path()), p.clone()))
             .partition(|(path, p)| since.is_none_or(|ours| (p.since, *path) < (ours, own)));
-        // Apply #4491 to whole-pool estimates as well as peaks. A low
-        // MemAvailable reading even with no steps indicates other memory use.
-        let estimate = ask
-            .need
-            .as_ref()
-            .and_then(|n| n.job_bytes)
-            .unwrap_or(0)
-            .saturating_mul(jobs as u64)
-            .min(minimum);
-        let whole_estimate = estimate == total
-            && u128::from(free.bytes) * 100
-                >= u128::from(total) * u128::from(rules.idle_min_percent);
-        let small = ask.small && !view.paused;
-        if !small
-            && (!view.holds(minimum, free.bytes) || (estimate > free.bytes && !whole_estimate))
-        {
+        if !ask.fits(minimum, view, free.bytes, &rules) {
             return refused(view.refuses(minimum), minimum, None);
         }
         let mut mine = state.queue.iter().map(|w| (w.key, w.place(rules.backfill)));
@@ -1916,11 +1924,19 @@ impl Client {
         let mut early = None;
         let bytes = minimum;
         for (path, place) in line {
-            if small {
-                break;
-            }
+            let minimum = if path == own {
+                place.ask.minimum
+            } else {
+                place.ask.peer_minimum(&state.peaks)
+            };
             if place.turn == Turn::Gate && self.turn != Turn::Gate {
-                return behind((path, place.ask.minimum), bytes);
+                if !ask.small || place.ask.fits(minimum, view, free.bytes, &rules) {
+                    return behind((path, minimum), bytes);
+                }
+                continue;
+            }
+            if ask.small {
+                break;
             }
             let cutoff = place
                 .cutoff
@@ -1929,11 +1945,6 @@ impl Client {
             if path != own && now >= cutoff {
                 return behind((path, place.ask.minimum), bytes);
             }
-            let minimum = if path == own {
-                place.ask.minimum
-            } else {
-                place.ask.peer_minimum(&state.peaks)
-            };
             // It cannot start before the pool grows again, which wakes it.
             if minimum > total {
                 continue;
@@ -1946,7 +1957,12 @@ impl Client {
                 alone |= now >= cutoff;
                 protected.get_or_insert(first);
             }
-            if fits && path != own && !due && place.turn != Turn::Gate {
+            if fits
+                && path != own
+                && !due
+                && place.turn != Turn::Gate
+                && (jobs == 0 || place.ask.jobs == 0)
+            {
                 early.get_or_insert(first);
             } else if fits || (protected.is_some() && !may_pass(bytes)) {
                 return behind(first, bytes);
@@ -1965,7 +1981,7 @@ impl Client {
         }
         // A shared reading may defer a start, never authorize one. Recheck
         // under the same ledger gate with fresh RSS on both sides of MemAvailable.
-        if cached {
+        if cached && state.reading.is_some() {
             state.reading = None;
             return self.reserve(state, key, ask, now);
         }
@@ -3652,6 +3668,81 @@ mod tests {
             assert!(run(&ordinary).is_none());
             drop(grant);
             assert!(run(&ordinary).is_some());
+        }
+    }
+
+    #[test]
+    fn idle_memory_recovery_inside_the_last_second_starts_the_step() {
+        const G: u64 = 1 << 30;
+        let free = Arc::new(Mutex::new(14 * G));
+        let mut host = measured_pool(16 * G, free.clone(), None);
+        let end = host.rules().idle_wait.as_secs() * 1000;
+        let ticks = Arc::new(AtomicU64::new(0));
+        let read = ticks.clone();
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.cache_readings = true;
+        pool.clock = Some(Box::new(move |_| {
+            Duration::from_millis(read.load(Ordering::SeqCst))
+        }));
+        let client = host.build().client(|| {});
+        let work = step("jobs=15\nmemory_per_job_mib=1024");
+        let ask = || client.admit(0, "demo", &work, 1).unwrap();
+        assert!(ask().is_none());
+        ticks.store(end - 500, Ordering::SeqCst);
+        assert!(ask().is_none());
+        ticks.store(end, Ordering::SeqCst);
+        *free.lock().unwrap() = 16 * G;
+        assert_eq!(ask().unwrap().jobs, 15);
+    }
+
+    #[test]
+    fn an_earlier_fixed_request_on_a_peer_goes_first_before_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = Arc::new(Mutex::new(0));
+        let ([a, b], at) = sharing_pools(dir.path(), &free, (0, 0));
+        let first = a.build().client(|| {});
+        let next = b.build().client(|| {});
+        let work = step("jobs=8\nmemory_per_job_mib=1024");
+        let ask = |c: &Client| c.admit(0, "demo", &work, 1).unwrap();
+        at(1);
+        assert!(ask(&first).is_none());
+        at(2);
+        assert!(ask(&next).is_none());
+        at(3);
+        *free.lock().unwrap() = 8 << 30;
+        assert!(ask(&next).is_none());
+        assert!(ask(&first).is_some());
+    }
+
+    #[test]
+    fn an_ordinary_small_step_yields_to_a_runnable_gate_here_or_on_a_peer() {
+        for peer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let free = Arc::new(Mutex::new(0));
+            let ([a, b], _) = sharing_pools(dir.path(), &free, (1 << 30, 0));
+            let gate = if peer { &b } else { &a }
+                .build()
+                .of(Turn::Gate)
+                .client(|| {});
+            let other = a.build().client(|| {});
+            let work = step("jobs=16\nmemory_per_job_mib=1024");
+            let mut small = Ask::from(640 << 20);
+            small.small = true;
+            small.jobs = 1;
+            let try_small = || {
+                other.request(
+                    &mut a.state.lock().unwrap(),
+                    1,
+                    small.clone(),
+                    || Duration::ZERO,
+                    false,
+                )
+            };
+            assert!(gate.admit(0, "demo", &work, 1).unwrap().is_none());
+            assert!(try_small().is_some());
+            *free.lock().unwrap() = 16 << 30;
+            assert!(try_small().is_none());
+            assert!(gate.admit(0, "demo", &work, 1).unwrap().is_some());
         }
     }
 
