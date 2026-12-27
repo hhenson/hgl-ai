@@ -46,9 +46,9 @@ impl Site {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().canonicalize().unwrap();
         let task = dir.join("task");
-        let unit_dir = task.join("src").join(crate::unit::dir(unit));
-        fs::create_dir_all(&unit_dir).unwrap();
-        fs::write(unit_dir.join("tests.toml"), "").unwrap();
+        let tests = task.join("src").join(crate::unit::path(unit, "tests.toml"));
+        fs::create_dir_all(tests.parent().unwrap()).unwrap();
+        fs::write(&tests, "").unwrap();
         let mut cfg: crate::lane::Settings = serde_json::from_value(json!({
             "host":"host-a", "root":dir.join("service"), "tree":"unused", "checks":"unused",
             "toolchain":"fixture"

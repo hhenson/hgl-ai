@@ -26,6 +26,7 @@ pub(crate) struct Script {
     pub recipe: String,
     pub unit: Option<&'static str>,
     pub ready_base: Option<&'static str>,
+    pub main: Mutex<Option<&'static str>>,
     pub tree: Mutex<Tree>,
     pub make: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -63,6 +64,9 @@ impl Script {
     pub(super) fn changed_path(&self) -> String {
         if self.kit.load(Ordering::Relaxed) {
             return "kit/change".into();
+        }
+        if self.unit() == crate::unit::REPOSITORY {
+            return "README.md".into();
         }
         format!("units/{}/change", self.unit())
     }
@@ -132,14 +136,15 @@ impl Executor for Script {
     fn has_tool(&self, _: &str) -> Result<bool, HostError> {
         Ok(true)
     }
-    fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
+    fn git(&self, src: &str, args: &[&str]) -> Result<Out, HostError> {
         let unit = self.unit();
         let dir = crate::unit::dir(unit);
-        let recipe = format!("{dir}/recipe.toml");
+        let recipe = crate::unit::path(unit, "recipe.toml");
         let recipe_suffix = format!(":{recipe}");
         let head_recipe = format!("HEAD:{recipe}");
         let unit_tree = format!("040000 tree {unit}\t{dir}");
         let change = format!("A\0{}\0", self.changed_path());
+        let tests;
         let text = match args {
             ["show", "HEAD:units/release/release.toml"] => {
                 if let Some(wait) = self.release.lock().unwrap().take() {
@@ -157,8 +162,22 @@ impl Executor for Script {
             ] => &format!("{HEAD} {TREE}"),
             ["rev-parse", "HEAD"] | ["log", ..] => HEAD,
             ["rev-parse", "HEAD^{tree}"] | ["--no-replace-objects", "write-tree"] => TREE,
-            ["rev-parse", "origin/main"] => MAIN,
+            ["rev-parse", "origin/main"] => self.main.lock().unwrap().unwrap_or(MAIN),
+            [
+                "--no-replace-objects",
+                "rev-parse",
+                "--verify",
+                "HEAD^{commit}",
+            ] => HEAD,
+            [
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                _,
+                HEAD,
+            ] => "",
             ["--no-replace-objects", "merge-base", ..] => self.ready_base.unwrap_or(MAIN),
+            ["--no-replace-objects", "--no-literal-pathspecs", "diff", ..] => "",
             ["merge-base", "--is-ancestor", MAIN, HEAD]
                 if self.ready_base.is_some_and(|base| base != MAIN) =>
             {
@@ -185,6 +204,11 @@ impl Executor for Script {
             ["rev-parse", path] if path.ends_with(&recipe_suffix) => RECIPE,
             ["cat-file", "blob", RECIPE] => &self.recipe,
             ["show", path] if *path == head_recipe => &self.recipe,
+            ["show", "HEAD:tests.toml"] => {
+                tests = fs::read_to_string(Path::new(src).join("tests.toml"))
+                    .map_err(|error| HostError::Failed(error.to_string()))?;
+                &tests
+            }
             ["--literal-pathspecs", "ls-tree", _, "--", path] if *path == dir => &unit_tree,
             ["--no-replace-objects", "diff-tree", ..] => &change,
             ["ls-tree", "-r", "HEAD", "--", tests, ..] => {
