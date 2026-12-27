@@ -785,7 +785,7 @@ fn check_git(
 
 /// Status of a Git `.lock` file inspected read-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitLockState {
+pub(super) enum GitLockState {
     /// A live process currently holds the lock file open.
     Held,
     /// No live process was found holding the lock file open.
@@ -832,6 +832,27 @@ fn proc_mount_unrestricted(mountinfo: &str) -> bool {
 type ProcFdRead = std::io::Result<(Vec<PathBuf>, bool)>;
 
 #[cfg(any(target_os = "linux", test))]
+fn proc_workers_may_hold_fds(process: &Path) -> bool {
+    // An exited group leader can expose an empty fd directory while its workers
+    // still have files open. The thread count remains available in status.
+    // The process name can contain bytes that are invalid UTF-8.
+    match std::fs::read(process.join("status")) {
+        Ok(status) => {
+            status
+                .split(|byte| *byte == b'\n')
+                .find_map(|line| line.strip_prefix(b"Threads:"))
+                .and_then(|count| std::str::from_utf8(count.trim_ascii()).ok())
+                .and_then(|count| count.parse::<u32>().ok())
+                != Some(1)
+        }
+        Err(error) if is_vanished(&error) => {
+            !std::fs::metadata(process).is_err_and(|error| is_vanished(&error))
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn scan_proc_lock(
     proc_root: &Path,
     target_id: (u64, u64),
@@ -857,10 +878,13 @@ fn scan_proc_lock(
         if pid == own_pid {
             saw_own = true;
         }
-        let fd_dir = entry.path().join("fd");
-        let (fds, partial_err) = match read_fds(&fd_dir) {
+        let process = entry.path();
+        let (fds, partial_err) = match read_fds(&process.join("fd")) {
             Ok(res) => res,
-            Err(e) if is_vanished(&e) => continue,
+            Err(e) if is_vanished(&e) => {
+                incomplete |= proc_workers_may_hold_fds(&process);
+                continue;
+            }
             Err(_) => {
                 incomplete = true;
                 continue;
@@ -869,13 +893,17 @@ fn scan_proc_lock(
         if partial_err {
             incomplete = true;
         }
+        let mut fd_view_lost = fds.is_empty();
         for fd in fds {
             match stat_fd(&fd) {
                 Ok(id) if id == target_id => return GitLockState::Held,
                 Ok(_) => {}
-                Err(e) if is_vanished(&e) => {}
+                Err(e) if is_vanished(&e) => fd_view_lost = true,
                 Err(_) => incomplete = true,
             }
+        }
+        if fd_view_lost {
+            incomplete |= proc_workers_may_hold_fds(&process);
         }
     }
     if incomplete || !saw_own {
@@ -883,6 +911,37 @@ fn scan_proc_lock(
     } else {
         GitLockState::Stale
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn probe_linux_git_lock(meta: &std::fs::Metadata) -> GitLockState {
+    use std::os::unix::fs::MetadataExt as _;
+    const HOST_PIDS: &str = "pid:[4026531836]";
+    let ns = std::fs::read_link("/proc/self/ns/pid");
+    let in_host_pid_ns = ns.is_ok_and(|n| n.as_os_str() == HOST_PIDS);
+    let mount_ok = std::fs::read_to_string("/proc/self/mountinfo")
+        .is_ok_and(|text| proc_mount_unrestricted(&text));
+    let full_visibility = in_host_pid_ns && mount_ok;
+    let own_pid = std::process::id();
+    let id = (meta.dev(), meta.ino());
+    let read_fds = |dir: &Path| -> ProcFdRead {
+        let mut out = Vec::new();
+        let mut partial_err = false;
+        for entry in std::fs::read_dir(dir)? {
+            match entry {
+                Ok(e) => out.push(e.path()),
+                Err(e) if is_vanished(&e) => {}
+                Err(_) => partial_err = true,
+            }
+        }
+        Ok((out, partial_err))
+    };
+    let stat_fd = |fd: &Path| -> std::io::Result<(u64, u64)> {
+        let m = std::fs::metadata(fd)?;
+        Ok((m.dev(), m.ino()))
+    };
+    let proc = Path::new("/proc");
+    scan_proc_lock(proc, id, own_pid, full_visibility, read_fds, stat_fd)
 }
 
 /// Inspect whether some running process has `path` open, without modifying it.
@@ -895,33 +954,7 @@ fn probe_git_lock(path: &Path) -> GitLockState {
     }
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        const HOST_PIDS: &str = "pid:[4026531836]";
-        let ns = std::fs::read_link("/proc/self/ns/pid");
-        let in_host_pid_ns = ns.is_ok_and(|n| n.as_os_str() == HOST_PIDS);
-        let mount_ok = std::fs::read_to_string("/proc/self/mountinfo")
-            .is_ok_and(|text| proc_mount_unrestricted(&text));
-        let full_visibility = in_host_pid_ns && mount_ok;
-        let own_pid = std::process::id();
-        let id = (meta.dev(), meta.ino());
-        let read_fds = |dir: &Path| -> ProcFdRead {
-            let mut out = Vec::new();
-            let mut partial_err = false;
-            for entry in std::fs::read_dir(dir)? {
-                match entry {
-                    Ok(e) => out.push(e.path()),
-                    Err(e) if is_vanished(&e) => {}
-                    Err(_) => partial_err = true,
-                }
-            }
-            Ok((out, partial_err))
-        };
-        let stat_fd = |fd: &Path| -> std::io::Result<(u64, u64)> {
-            let m = std::fs::metadata(fd)?;
-            Ok((m.dev(), m.ino()))
-        };
-        let proc = Path::new("/proc");
-        scan_proc_lock(proc, id, own_pid, full_visibility, read_fds, stat_fd)
+        probe_linux_git_lock(&meta)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -3853,17 +3886,25 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let proc = temp.path();
-        std::fs::create_dir(proc.join("10")).unwrap();
-        std::fs::create_dir(proc.join("20")).unwrap();
-        std::fs::create_dir(proc.join("30")).unwrap();
+        for pid in ["10", "20", "30"] {
+            std::fs::create_dir(proc.join(pid)).unwrap();
+            std::fs::write(proc.join(pid).join("status"), "Threads:\t1\n").unwrap();
+        }
         let target = (7, 42);
         let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
         let empty = |_: &Path| Ok((vec![], false));
 
+        // A single-threaded zombie with a non-UTF-8 name cannot hide a holder.
+        std::fs::write(
+            proc.join("20/status"),
+            b"Name:\tworker\xff\nState:\tZ (zombie)\nThreads:\t1\n",
+        )
+        .unwrap();
         // All readable, own PID listed, no match -> Stale.
         let state = scan_proc_lock(proc, target, 10, true, empty, |_| Ok((1, 1)));
         assert_eq!(state, GitLockState::Stale);
+        assert!(!held_open_or_age(state, Some(std::time::Duration::ZERO)));
 
         // Own PID missing from /proc -> Unknown.
         let state = scan_proc_lock(proc, target, 99, true, empty, |_| Ok((1, 1)));
@@ -3877,6 +3918,7 @@ mod tests {
             true,
             |d| {
                 if d.parent().unwrap().ends_with("20") {
+                    std::fs::remove_dir_all(proc.join("20")).unwrap();
                     Err(gone())
                 } else {
                     Ok((vec![], false))
@@ -3885,6 +3927,8 @@ mod tests {
             |_| Ok((1, 1)),
         );
         assert_eq!(state, GitLockState::Stale);
+        std::fs::create_dir(proc.join("20")).unwrap();
+        std::fs::write(proc.join("20/status"), "Threads:\t1\n").unwrap();
 
         // Denied fd directory with no match -> Unknown (never Stale).
         let state = scan_proc_lock(
@@ -3902,6 +3946,11 @@ mod tests {
             |_| Ok((1, 1)),
         );
         assert_eq!(state, GitLockState::Unknown);
+        assert!(held_open_or_age(
+            state,
+            Some(GIT_LOCK_AGE_GUARD - std::time::Duration::from_secs(1))
+        ));
+        assert!(!held_open_or_age(state, Some(GIT_LOCK_AGE_GUARD)));
 
         // Partial fd iteration error: earlier matching fd still wins (Held),
         // while non-matching partial listing returns Unknown.
@@ -3972,6 +4021,7 @@ mod tests {
             },
         );
         assert_eq!(state, GitLockState::Held);
+        assert!(held_open_or_age(state, Some(GIT_LOCK_AGE_GUARD * 2)));
 
         // Restricted visibility (e.g. hidepid=2 or non-host PID namespace):
         // Unknown on no match, Held on positive match.
@@ -3986,6 +4036,38 @@ mod tests {
             |_| Ok(target),
         );
         assert_eq!(state, GitLockState::Held);
+    }
+
+    #[test]
+    fn proc_lock_scan_is_incomplete_when_leader_fds_are_unavailable_with_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path();
+        for (pid, threads) in [("10", 1), ("20", 2)] {
+            std::fs::create_dir(proc.join(pid)).unwrap();
+            std::fs::write(
+                proc.join(pid).join("status"),
+                format!("Threads:\t{threads}\n"),
+            )
+            .unwrap();
+        }
+
+        for missing in [false, true] {
+            let state = scan_proc_lock(
+                proc,
+                (7, 42),
+                10,
+                true,
+                |dir| {
+                    if missing && dir.ends_with("20/fd") {
+                        return Err(std::io::ErrorKind::NotFound.into());
+                    }
+                    Ok((vec![], false))
+                },
+                |_| Ok((1, 1)),
+            );
+            assert_eq!(state, GitLockState::Unknown);
+            assert!(held_open_or_age(state, Some(std::time::Duration::ZERO)));
+        }
     }
 
     #[test]

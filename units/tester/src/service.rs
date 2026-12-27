@@ -311,9 +311,10 @@ impl Unit for Tester {
             lane.rustup_check(),
         ];
         checks.extend(lane.apple_check());
-        checks.extend(lane.scratch_check());
         if self.jobs.serving.lock().unwrap().is_none() {
             checks.push(Check::ok("standby", "no work until the other tester ends"));
+        } else {
+            checks.extend(lane.scratch_check());
         }
         if lane.launcher.fenced() {
             let why = "a cap ended without its result, and no test starts";
@@ -627,6 +628,7 @@ impl Worker {
                 "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
                 survey.kept.join(" ")
             );
+            lane.prepare_scratch();
             // What a kill left: the commands of those runs have ended.
             lane.clear_scratch(None);
             Ok::<(), anyhow::Error>(())

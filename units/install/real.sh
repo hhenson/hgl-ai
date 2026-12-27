@@ -28,3 +28,6 @@ cargo test --locked --features integration \
     --bin hgl-ai-install -- --ignored --nocapture the_real_services with_the_real_release
 cargo test --locked --features integration \
     --test integration the_real_agy -- --ignored --nocapture
+cargo test --locked --features integration \
+    --test integration_engine a_worker_cannot_start_the_real_builder_or_tester_directly \
+    -- --ignored --nocapture

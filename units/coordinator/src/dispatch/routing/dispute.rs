@@ -92,8 +92,8 @@ impl Row {
     }
 
     /// What the Readies kept after the send-back dispute, or nothing if only a
-    /// new head goes on: a fault of the head stands beside the findings, or a
-    /// reviewer has answered a dispute here before. It is empty if the objection
+    /// new head goes on: a fault of the head or an edit of the designer stands
+    /// beside the findings, or a reviewer has answered a dispute here before. It is empty if the objection
     /// that was sent back is over: the send-back ends, and nobody is asked for it.
     pub(super) fn disputes(
         &self,
@@ -118,6 +118,9 @@ impl Row {
             .filter(|_| c.assessment.bar == Some(Bar::Architect))
             .map(Withheld::place);
         let sent = self.routing.sendback.as_ref();
+        if sent.is_some_and(|order| order.intent.edits.is_some()) {
+            return None;
+        }
         let untold = sent.is_some_and(|order| order.intent.untold);
         let sent = sent.and_then(|order| order.intent.objection);
         if let Some(at) = sent.filter(|_| sent == live && !untold) {

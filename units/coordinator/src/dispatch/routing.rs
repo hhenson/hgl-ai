@@ -15,6 +15,7 @@ use crate::{
     tuning::Tuning,
     unrun::Limits,
 };
+use futures::future::BoxFuture;
 use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -255,6 +256,12 @@ struct Intent {
     // The EVT place of the architect's objection that a send-back is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     objection: Option<u64>,
+    // The EVT place of the designer's edits that a send-back has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edits: Option<u64>,
+    // The note has less than the whole of them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    excerpt: bool,
     // The note has none of its text, so no Ready can dispute it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     untold: bool,
@@ -343,6 +350,8 @@ impl Intent {
             conflict: None,
             clash: None,
             objection: None,
+            edits: None,
+            excerpt: false,
             untold: false,
             stamp: None,
             answered: None,
@@ -569,6 +578,7 @@ fn plan_item(
     read: Option<&contract_read::Gate>,
     // Set to whether the review asked for is the last of its path.
     last: &mut bool,
+    waiting: &mut BTreeMap<String, BTreeSet<crate::allowance::Offered>>,
 ) -> Result<Option<Intent>, Why> {
     if checked.conflict {
         return Err("conflicting evidence for review request".into());
@@ -602,6 +612,8 @@ fn plan_item(
         return Ok(read.reason(c, pool.rules, &tuning));
     }
     let mut waits = false;
+    let mut stage_waits = BTreeMap::new();
+    let mut allowance_wait = false;
     alternatives_for(
         doc,
         &checked.change,
@@ -626,14 +638,20 @@ fn plan_item(
             let w = row.task.worker(&row_stage.role(index));
             let seat = w.seat();
             let key = seat.key()?;
-            let b = pool.pick_reviewer(&w, c.class.complexity, |b| {
-                let model = b.model.as_deref().ok_or("no reviewer model")?;
-                let family = pool.rules.family(model)?;
-                b.account.as_ref().ok_or("no reviewer account")?;
-                let prospective =
-                    row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
-                refuses(&prospective).map_or(Ok(()), Err)
-            })?;
+            let b = pool.pick_reviewer_waiting(
+                &w,
+                c.class.complexity,
+                &mut stage_waits,
+                &mut allowance_wait,
+                |b| {
+                    let model = b.model.as_deref().ok_or("no reviewer model")?;
+                    let family = pool.rules.family(model)?;
+                    b.account.as_ref().ok_or("no reviewer account")?;
+                    let prospective =
+                        row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
+                    refuses(&prospective).map_or(Ok(()), Err)
+                },
+            )?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
             let family = b.model.as_deref().map(|m| pool.rules.family(m));
             if let Some(Ok(family)) = family
@@ -659,6 +677,11 @@ fn plan_item(
             return Ok(read.reason(c, pool.rules, &tuning));
         }
         let mut pass = Intent::refused(c, pool.rules, why, tuning.escalation_bytes);
+        if allowance_wait && matches!(pass.waits, Some(For::Room | For::Allowance)) {
+            for (role, offers) in stage_waits {
+                waiting.entry(role).or_default().extend(offers);
+            }
+        }
         pass.missing = Some(Missing {
             rule: rule.clone(),
             path: path.clone(),
@@ -930,7 +953,7 @@ impl Handling<'_> {
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let routed = async {
             loop {
-                if let ControlFlow::Break(later) = self.routed(hub, task, trigger).await? {
+                if let ControlFlow::Break(later) = self.boxed_routed(hub, task, trigger).await? {
                     return Ok(later);
                 }
             }
@@ -976,6 +999,18 @@ impl Handling<'_> {
             self.see_held(hub, j, rev, trigger).await?;
         }
         Ok(j.row.held)
+    }
+
+    /// [`Self::routed`] on the heap. A debug build makes a future on the stack before
+    /// it moves it there. In a call of its own that room is free again before the
+    /// future runs, which it is not where an async function boxes it.
+    fn boxed_routed<'b>(
+        &'b self,
+        hub: &'b dyn Hub,
+        task: &'b Task,
+        trigger: u64,
+    ) -> BoxFuture<'b, Result<ControlFlow<Option<Later>>>> {
+        Box::pin(self.routed(hub, task, trigger))
     }
 
     /// Gives when to try the land ask again, if it waits for the lander, or that
@@ -1123,6 +1158,7 @@ impl Handling<'_> {
         let mut early = false;
         // What usage holds back, while a request waits that ran out of it.
         let mut spent = BTreeSet::new();
+        let mut waiting_offers = BTreeMap::new();
         // The reviewers that this is no first round for, and the place of the
         // Ready that a review asked for now is for.
         let mut known_reviewers = BTreeSet::new();
@@ -1174,6 +1210,12 @@ impl Handling<'_> {
                 return Ok(ControlFlow::Continue(()));
             };
             let read = read.as_ref();
+            // The author has a send-back from before the designer's turn was
+            // over. One more has the edits, with all that still stands.
+            let edits = read.and_then(contract_read::Gate::edits);
+            if edits.is_some_and(|e| j.row.routing.lacks(e)) {
+                sendback = None;
+            }
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
             let signer = control(&rules, "architect");
@@ -1188,7 +1230,8 @@ impl Handling<'_> {
             snapshot.tasks.insert(task.clone(), work);
             self.reading.restore(hub, task, &mut snapshot).await?;
             let usage = self.reading.usage(hub).await?;
-            let signed_out = allowance::signed_out(hub).await?;
+            let (signed_out, waiting) = allowance::state(hub).await?;
+            snapshot.waiting_offers = waiting;
             // List waits using the same instant at which the picker saw the limit.
             let now = hub.clock().now();
             if j.row.routing.quota.is_some() {
@@ -1272,12 +1315,16 @@ impl Handling<'_> {
                 let undisputed = |o: &&Withheld| !j.row.routing.in_dispute(o.place());
                 let told = withheld.as_ref().filter(undisputed);
                 objections.extend(told.map(Withheld::objection));
+                let raised = sendback::Raised {
+                    objections: &objections,
+                    edits,
+                };
                 // The implementor that takes over must leave the reviewer
                 // that may still be bound independent. Settle that bind first.
                 if let Some(order) = &j.row.routing.review
                     && !order.sent
                     && order.step().is_some()
-                    && sendback::starts(&j.row, c, &pool, &objections, (known, newer))
+                    && sendback::starts(&j.row, c, &pool, raised, (known, newer))
                 {
                     let order = order.clone();
                     self.supplant(hub, &mut j, &order).await?;
@@ -1293,14 +1340,16 @@ impl Handling<'_> {
                     &j.row,
                     c,
                     &pool,
-                    &objections,
+                    raised,
                     entry,
                     &tuning,
                 )
                 .await?;
                 // An objection that the author cannot answer, sent alone, would
                 // keep the reviewer from the answer to a dispute. It waits.
-                let alone = objections.len() == 1 && j.row.faults(entry).is_empty();
+                let alone = objections.len() == 1
+                    && raised.edits.is_none()
+                    && j.row.faults(entry).is_empty();
                 if dispute.is_some() && alone {
                     sendback = sendback.filter(|back| !back.untold);
                 }
@@ -1388,9 +1437,18 @@ impl Handling<'_> {
                     }
                     let open = facts.open_finding;
                     let next = match &doc {
-                        Some(doc) => {
-                            plan_item(&j.row, c, doc, &facts, &pool, base, tuning, read, &mut last)?
-                        }
+                        Some(doc) => plan_item(
+                            &j.row,
+                            c,
+                            doc,
+                            &facts,
+                            &pool,
+                            base,
+                            tuning,
+                            read,
+                            &mut last,
+                            &mut waiting_offers,
+                        )?,
                         // No review is due, but contradictions stop the ask.
                         None if facts.conflict => {
                             return Err("conflicting evidence for landing".into());
@@ -1441,8 +1499,9 @@ impl Handling<'_> {
             let refused = |i: &Intent| i.waits.is_some() || i.missing.is_some();
             if ![&review, &sendback].into_iter().flatten().any(refused) {
                 spent.clear();
+                waiting_offers.clear();
             }
-            if j.row.routing.await_usage(trigger, spent) {
+            if j.row.routing.await_usage(trigger, spent, waiting_offers) {
                 rev = j.save(hub, Some(rev)).await?;
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;

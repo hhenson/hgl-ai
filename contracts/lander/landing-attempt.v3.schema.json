@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "landing-attempt.v3 (hgl-ai#6024): one train whose missing gate proof an operator waived (override.lander.v4 `waive-gate`), in the message of the commit pushed to `refs/lander/mark`. An example is the JSON value following `lander mark` and a blank line. All that landing-attempt.v2 asks of the push, the mark's parent, the merge chain, the members, the locks and the receiver holds here too. Only `by`, the meaning of `tree` and `waiver` differ. Trains by the rules stay v2, and singles, their overrides and fences stay v1. Select by `v` and refuse an unknown version. Deploy the receiver first, then every recovery reader, before enabling v3 writes.",
+  "type": "object",
+  "properties": {
+    "v": {
+      "const": 3
+    },
+    "receiver": {
+      "$ref": "landing-attempt.v2.schema.json#/properties/receiver"
+    },
+    "nonce": {
+      "$ref": "landing-attempt.v2.schema.json#/properties/nonce"
+    },
+    "land": {
+      "description": "One acceptance decision, taken and locked as in landing-attempt.v2.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "description": "Never `rules`: the gate of this train did not pass in full.",
+          "const": "waiver"
+        },
+        "base": {
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/base"
+        },
+        "tip": {
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/tip"
+        },
+        "tree": {
+          "description": "The exact tree that the waiver names. The receiver checks that `tip` has it. It is no claim that this tree passed.",
+          "$ref": "doc.lander.waiver.v1.schema.json#/properties/item/properties/tree"
+        },
+        "members": {
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/members"
+        },
+        "evidence": {
+          "description": "As in landing-attempt.v2, with nothing left out for the waiver: every member's evidence, the gate proof that is still required, and the builder's and tester's event kinds. So a result that comes after the decision, pass or fail, refuses the push.",
+          "$ref": "landing-attempt.v2.schema.json#/properties/land/properties/evidence"
+        },
+        "waiver": {
+          "description": "The operator's decision. The lander has authenticated it. The receiver cannot, and checks that it fits this attempt: `plan.settings` equals `evidence.settings`, and `gate` is part of `plan`. doc.lander.waiver.v1 lists the checks against the other records.",
+          "type": "object",
+          "properties": {
+            "request": {
+              "description": "The `waive-gate` request's ID. The same on each push for it.",
+              "$ref": "doc.lander.waiver.v1.schema.json#/properties/request"
+            },
+            "by": {
+              "description": "The authenticated sender of the request.",
+              "$ref": "doc.lander.waiver.v1.schema.json#/properties/by"
+            },
+            "reason": {
+              "description": "The request's reason, unchanged.",
+              "$ref": "doc.lander.waiver.v1.schema.json#/properties/reason"
+            },
+            "plan": {
+              "$ref": "doc.lander.waiver.v1.schema.json#/properties/item/properties/plan"
+            },
+            "gate": {
+              "$ref": "doc.lander.waiver.v1.schema.json#/properties/item/properties/gate"
+            },
+            "decision": {
+              "description": "The document saved for this push, and its digest. Never that of an earlier push.",
+              "$ref": "evt.lander.landed.v1.schema.json#/properties/override/properties/waiver"
+            }
+          },
+          "required": [
+            "request",
+            "by",
+            "reason",
+            "plan",
+            "gate",
+            "decision"
+          ]
+        }
+      },
+      "required": [
+        "by",
+        "base",
+        "tip",
+        "tree",
+        "members",
+        "evidence",
+        "waiver"
+      ]
+    }
+  },
+  "required": [
+    "v",
+    "receiver",
+    "nonce",
+    "land"
+  ]
+}

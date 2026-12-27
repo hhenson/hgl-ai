@@ -1235,6 +1235,21 @@ impl Host {
                 !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
+            // The Mac seat uses these clients through the turn relay. The build
+            // home still owns the services and their credentials.
+            if self.role == Role::Seat && crate::requests::WORKERS.contains(&name) && role == name {
+                ensure!(
+                    input.settings.is_empty() && input.includes.is_empty(),
+                    "stage takes the seat's {name} command without service settings or changes"
+                );
+                let group = if name == "builder" { "build" } else { "test" };
+                ensure!(
+                    unit.commands.iter().any(|c| c == group),
+                    "missing command group"
+                );
+                bundle.command(self, name, manifest, input)?;
+                continue;
+            }
             let service = account.is_some_and(|u| u.identity.is_some());
             let per_host = account.is_some_and(|u| u.per_host);
             self.role.takes(name, service, per_host)?;

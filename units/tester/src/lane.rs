@@ -25,6 +25,8 @@ use std::{
 
 pub(crate) mod cleanup;
 mod followed;
+#[cfg(any(target_os = "macos", test))]
+mod memory_disk;
 pub(crate) mod scratch;
 use followed::{Followed, InForce};
 
@@ -389,9 +391,6 @@ impl Lane {
         fs::create_dir_all(&cfg.root)?;
         let root = cfg.root.canonicalize()?;
         let scratch = scratch::Scratch::new(&cfg, &root);
-        if let Some(scratch) = &scratch {
-            tracing::info!(check = %scratch.check().line(), "scratch of the runs");
-        }
         let roots = vec![cfg.root.clone(), root];
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
@@ -424,6 +423,14 @@ impl Lane {
             step_times: Arc::new(Mutex::new(driver::times::StepTimes::default())),
             contracts: Mutex::new(build_contracts()?),
         })
+    }
+    /// Only after takeover. Even the write probe makes a temporary file.
+    pub(crate) fn prepare_scratch(&self) {
+        #[cfg(target_os = "macos")]
+        memory_disk::prepare(&self.cfg);
+        if let Some(check) = self.scratch_check() {
+            tracing::info!(check = %check.line(), "scratch of the runs");
+        }
     }
     /// Where the scratch of the runs is, if that is set.
     pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {

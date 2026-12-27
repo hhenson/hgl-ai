@@ -740,7 +740,8 @@ impl Handling<'_> {
             s.tasks.insert(task.clone(), j.row.work.clone());
             self.reading.restore(hub, task, &mut s).await?;
             let usage = self.reading.usage(hub).await?;
-            let signed_out = allowance::signed_out(hub).await?;
+            let (signed_out, waiting) = allowance::state(hub).await?;
+            s.waiting_offers = waiting;
             let pool = Pool {
                 rules: &rules,
                 snapshot: &s,

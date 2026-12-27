@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Doc, Hub, HubError, Revision, clock::utc_stamp};
+use hgl_ai_kit::{Doc, Hub, HubError, Message, Revision, clock::utc_stamp};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -12,6 +13,7 @@ use crate::record::{
     Runtime, UsageBucket, UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name,
     label_doc_name, usage_doc_name,
 };
+use crate::task::Earlier;
 use crate::way;
 
 const ACCOUNT_PREFIX: &str = "doc.usage.account.";
@@ -569,4 +571,84 @@ pub async fn supersede(hub: &dyn Hub, rec: &UsageRecord) -> Result<Vec<String>> 
         }
     }
     Ok(marked)
+}
+
+pub(crate) async fn load<T: DeserializeOwned + Default>(
+    hub: &dyn Hub,
+    name: &str,
+) -> Result<(Option<Doc>, T)> {
+    let doc = hub.doc_get(name).await?;
+    let value = match &doc {
+        Some(doc) => {
+            serde_json::from_value(doc.value.clone()).with_context(|| format!("reading {name}"))?
+        }
+        None => T::default(),
+    };
+    Ok((doc, value))
+}
+
+/// Write `value` over `held` where it differs, returning the resulting KV revision.
+/// Returns `Ok(None)` on CAS conflict.
+pub(crate) async fn put_rev(
+    hub: &dyn Hub,
+    name: &str,
+    held: Option<&Doc>,
+    value: Value,
+) -> Result<Option<u64>> {
+    let written = match held {
+        Some(doc) if doc.value == value => return Ok(Some(doc.revision.0)),
+        Some(doc) => hub.doc_update(name, value, doc.revision).await,
+        None => hub.doc_create(name, value).await,
+    };
+    match written {
+        Ok(rev) => Ok(Some(rev.0)),
+        Err(HubError::Conflict { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Replay the retained events once, recording the history marker after the last fold.
+pub(crate) async fn count_history<T, F>(
+    hub: &dyn Hub,
+    marker: &str,
+    kinds: &[&str],
+    read: impl Fn(&Message) -> Result<Option<T>, String>,
+    count: impl Fn(T) -> F,
+) -> Result<()>
+where
+    F: Future<Output = Result<Result<(), String>>> + Send,
+{
+    if hub.doc_get(marker).await?.is_some() {
+        return Ok(());
+    }
+    let mut earlier = Earlier::open(hub, kinds).await?;
+    while let Some(msg) = earlier.next(hub).await? {
+        let id = &msg.env.id;
+        let counted = match read(&msg) {
+            Ok(Some(change)) => count(change).await,
+            Ok(None) => continue,
+            Err(why) => Ok(Err(why)),
+        };
+        match counted {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => tracing::warn!(id, why, "an earlier event is refused"),
+            Err(e) if e.is::<HubError>() => return Err(e),
+            Err(e) => tracing::warn!(id, "an earlier event is not counted: {e:#}"),
+        }
+    }
+    if earlier.gone > 0 || earlier.unread > 0 {
+        tracing::warn!(
+            marker,
+            gone = earlier.gone,
+            unread = earlier.unread,
+            "earlier events could not be counted: the hub no longer holds them, or they cannot be read"
+        );
+    }
+    match hub
+        .doc_create(marker, json!({ "through": earlier.tail.seq }))
+        .await
+    {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }

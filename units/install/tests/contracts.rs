@@ -22,8 +22,18 @@ fn installed_contracts() {
                 | "cmd.seat.usage.v1"
                 | "cmd.seat.login.v1"
                 | "file.lander.landing.v1"
+                | "doc.lander.queue.v1"
+                | "landing-attempt.v1"
+                | "landing-attempt.v2"
+                | "evt.lander.landed.v1"
+                | "receiver-answer.v1"
                 | "health.v1"
         );
+        // The reader takes the body of a message, whose example is the whole of it.
+        let own = |value: &serde_json::Value| match id.starts_with("evt.") {
+            true => value["body"].clone(),
+            false => value.clone(),
+        };
         for example in good {
             assert!(
                 contracts.check(id, &example.value).is_empty(),
@@ -32,8 +42,12 @@ fn installed_contracts() {
             );
             let future = contracts.with_unknown(id, &example.value);
             if embedded {
-                assert!(reader::accepts(id, &example.value), "{:?}", example.file);
-                assert!(reader::accepts(id, &future), "{:?}", example.file);
+                assert!(
+                    reader::accepts(id, &own(&example.value)),
+                    "{:?}",
+                    example.file
+                );
+                assert!(reader::accepts(id, &own(&future)), "{:?}", example.file);
                 if matches!(
                     id.as_str(),
                     "cmd.cli.help.v1" | "cmd.seat.describe.v1" | "cmd.seat.usage.v1"
@@ -50,7 +64,11 @@ fn installed_contracts() {
         }
         for example in bad {
             if embedded {
-                assert!(!reader::accepts(id, &example.value), "{:?}", example.file);
+                assert!(
+                    !reader::accepts(id, &own(&example.value)),
+                    "{:?}",
+                    example.file
+                );
             }
             assert!(
                 !contracts.check(id, &example.value).is_empty(),
