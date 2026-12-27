@@ -1223,10 +1223,42 @@ async fn a_watch_that_first_sees_the_final_row_stops_the_displaced_job() {
     let job = (cancel.clone(), done);
     active.lock().unwrap().insert(OLD.into(), job);
     tokio::select! {
-        _ = tester.jobs.watch_claims(h.as_ref()) => panic!("watch ended"),
+        _ = tester.jobs.watch_claims(&h) => panic!("watch ended"),
         _ = cancelled(&cancel) => {}
     }
     assert!(cancel.is_cancelled());
+}
+
+impl Two {
+    async fn former_output(
+        &self,
+        h: &Bus,
+        worker: &Worker,
+        flag: &str,
+    ) -> (Doc, Value, std::path::PathBuf) {
+        self.row(OLD, "test-b", &linux(), |r| {
+            r["about"]["issue"] = 12.into();
+            r["claims"] = json!([{"host":"test-a"}]);
+            r[flag] = true.into();
+        })
+        .await;
+        let saved = get(h.as_ref(), OLD).await.unwrap();
+        let mut local = saved.value.clone();
+        local.as_object_mut().unwrap().remove("claims");
+        local["host"] = "test-a".into();
+        let dir = worker.lane.take(&local).unwrap();
+        (saved, local, dir)
+    }
+}
+
+async fn wait_cleanup(worker: &Worker) {
+    let changed = {
+        let jobs = worker.cleanups.lock().unwrap();
+        jobs.get(OLD).map(|job| job.changed.clone())
+    };
+    if let Some(changed) = changed {
+        changed.closed().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1234,19 +1266,11 @@ async fn closure_and_restart_remove_former_output_without_touching_the_new_verdi
     for restart in [false, true] {
         let mut two = Two::new();
         let (h, tester) = two.tester("test-a", linux(), &[]);
-        two.row(OLD, "test-b", &linux(), |r| {
-            r["about"]["issue"] = 12.into();
-            r["claims"] = json!([{"host":"test-a"}]);
-            r["gone"] = true.into();
-        })
-        .await;
-        let saved = get(h.as_ref(), OLD).await.unwrap();
-        let mut former = saved.value.clone();
-        former.as_object_mut().unwrap().remove("claims");
+        let (saved, _, dir) = two.former_output(&h, &tester.jobs, "gone").await;
         let lane = &tester.jobs.lane;
-        let dir = lane.take(&former).unwrap();
         if restart {
             tester.jobs.start(h.clone()).await.unwrap();
+            wait_cleanup(&tester.jobs).await;
             tester.jobs.shutdown().await;
         } else {
             let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
@@ -1263,23 +1287,13 @@ async fn closure_and_restart_remove_former_output_without_touching_the_new_verdi
 }
 
 #[tokio::test(start_paused = true)]
-async fn reconnect_drains_and_removes_only_the_closed_attempt_after_reopening() {
+async fn reconnect_rescues_another_run_while_a_closed_attempt_drains() {
     for flag in ["closed", "gone"] {
         let mut two = Two::new();
-        let (h, tester) = two.tester("test-a", linux(), &[]);
+        let (h, tester) = two.tester("test-a", linux(), &[("test-b", linux())]);
         let worker = &tester.jobs;
-        two.row(OLD, "test-b", &linux(), |r| {
-            r["about"]["issue"] = 12.into();
-            r["claims"] = json!([{"host":"test-a"}]);
-            r[flag] = true.into();
-        })
-        .await;
-        let saved = get(h.as_ref(), OLD).await.unwrap();
+        let (saved, mut local, old) = two.former_output(&h, worker, flag).await;
         let t = task(&saved.value).unwrap();
-        let mut local = saved.value.clone();
-        local.as_object_mut().unwrap().remove("claims");
-        local["host"] = "test-a".into();
-        let old = worker.lane.take(&local).unwrap();
         let cancel = Cancel::default();
         let (ended, done) = tokio::sync::watch::channel(false);
         let job = (cancel.clone(), done);
@@ -1291,22 +1305,26 @@ async fn reconnect_drains_and_removes_only_the_closed_attempt_after_reopening() 
         local["id"] = later.into();
         let new = worker.lane.take(&local).unwrap();
 
-        // The next row in the watch proves reconciliation finished.
+        // Keep the old job draining until a different claim has transferred.
         let next = "20261219-090000-00000c";
-        two.row(next, "test-b", &linux(), |r| r["status"] = "queued".into())
-            .await;
-        let seen = two.p.hub.gate(&format!("get:{}", key(next)));
         let drain = async {
             cancelled(&cancel).await;
+            two.row(next, "test-b", &linux(), |r| r["status"] = "queued".into())
+                .await;
+            let taken = two.p.hub.gate(&format!("wrote:{}", key(next)));
+            two.p.clock.advance(chrono::Duration::seconds(300));
+            taken.reached().await;
+            let moved = get(h.as_ref(), next).await.unwrap();
+            assert_eq!(moved.value["host"], "test-a");
             assert!(old.exists());
+            taken.open();
             ended.send_replace(true);
-            seen.reached().await;
-            seen.open();
         };
         tokio::select! {
-            _ = worker.watch_claims(h.as_ref()) => panic!("watch ended"),
+            _ = worker.watch_claims(&h) => panic!("watch ended"),
             _ = drain => {}
         }
+        wait_cleanup(worker).await;
         assert!(!old.exists() && new.exists());
         assert!(!worker.lane.cfg.root.join("index").join(OLD).exists());
         assert!(worker.lane.has_output(later).unwrap());

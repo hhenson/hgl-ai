@@ -551,6 +551,11 @@ impl KeyLocks {
     }
 }
 
+struct Cleanup {
+    job: tokio::task::JoinHandle<()>,
+    changed: tokio::sync::watch::Sender<()>,
+}
+
 #[derive(Clone)]
 pub struct Worker {
     // Fixed on the clone doing a job, including its delayed outcome retries.
@@ -568,6 +573,7 @@ pub struct Worker {
     // Serialize closure and watch cleanup. A blocking removal or startup
     // takeover can outlive its caller, so shutdown also waits on this lock.
     root_cleanup: Arc<tokio::sync::Mutex<()>>,
+    cleanups: Arc<Mutex<HashMap<String, Cleanup>>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     binding_reads: Arc<tokio::sync::Semaphore>,
     binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
@@ -619,6 +625,7 @@ impl Worker {
             line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
             intake: Default::default(),
             root_cleanup: Default::default(),
+            cleanups: Default::default(),
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             binding_retries: Default::default(),
@@ -654,7 +661,6 @@ impl Worker {
         let rows = records(h.as_ref()).await?;
         for r in &rows {
             let Ok(id) = field(r, "id") else { continue };
-            self.clean_former(h.as_ref(), r).await?;
             if self.owns(r)
                 && r["status"] != "queued"
                 && let Err(e) = self.for_run(r).recover(h.as_ref(), id).await
@@ -674,6 +680,12 @@ impl Worker {
         let runs = records(h.as_ref()).await?;
         self.lane.learn(&runs);
         for r in runs {
+            if self.former(&r)
+                && task(&r).is_some()
+                && let Some(id) = r["id"].as_str()
+            {
+                self.schedule_cleanup(&h, id);
+            }
             if self.owns(&r) && r["status"] == "queued" && r["night_pending"].is_null() {
                 self.for_run(&r).dispatch(field(&r, "id")?.into())
             }
@@ -682,7 +694,7 @@ impl Worker {
             let worker = self.clone();
             let bus = h.clone();
             *self.rescue.lock().unwrap() = Some(tokio::spawn(async move {
-                worker.watch_claims(bus.as_ref()).await;
+                worker.watch_claims(&bus).await;
             }));
         }
         // Discovery can wait on historical documents. The kit must be
@@ -820,6 +832,13 @@ impl Worker {
         if let Some(task) = rescue {
             task.abort();
             let _ = task.await;
+        }
+        // No watch can schedule more cleanup. Cancel drains and backoff waits
+        // before the root lock below fences any removal already on a blocking thread.
+        let cleanups = std::mem::take(&mut *self.cleanups.lock().unwrap());
+        for cleanup in cleanups.into_values() {
+            cleanup.job.abort();
+            let _ = cleanup.job.await;
         }
         self.finish_discovery().await;
         let mut retries = std::mem::take(&mut *self.binding_retries.lock().unwrap());
@@ -1313,6 +1332,54 @@ impl Worker {
             && r["claims"]
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|row| self.owns(row)))
+    }
+
+    // Keep one retry loop per run across watch reconnects. A failed removal
+    // or a job still draining must not hold up discovery of unrelated claims.
+    fn schedule_cleanup(&self, h: &Bus, id: &str) {
+        let mut jobs = self.cleanups.lock().unwrap();
+        if *self.stop.borrow() {
+            return;
+        }
+        if let Some(cleanup) = jobs.get(id) {
+            // A closure can arrive after the startup read found the task open.
+            cleanup.changed.send_replace(());
+            return;
+        }
+        let worker = self.clone();
+        let h = h.clone();
+        let id = id.to_owned();
+        let key = id.clone();
+        let (changed, mut updates) = tokio::sync::watch::channel(());
+        let job = tokio::spawn(async move {
+            loop {
+                updates.mark_unchanged();
+                worker.clean_with_retry(h.as_ref(), &id).await;
+                // Check and unregister under the same lock as scheduling.
+                let mut jobs = worker.cleanups.lock().unwrap();
+                if !updates.has_changed().unwrap_or(false) {
+                    jobs.remove(&id);
+                    return;
+                }
+            }
+        });
+        jobs.insert(key, Cleanup { job, changed });
+    }
+
+    async fn clean_with_retry(&self, h: &dyn Hub, id: &str) {
+        let attempt = || async {
+            if let Some(row) = h.doc_get(&key(id)).await? {
+                ensure!(row.value["id"] == id, "run key mismatch");
+                self.clean_former(h, &row.value).await?;
+            }
+            Ok(Some(()))
+        };
+        if let Err(e) = attempt().await {
+            tracing::warn!(%id, %e, "former run needs cleanup");
+            let clock = h.clock();
+            let start = clock.now();
+            retry_on_clock(clock, start, id, std::future::pending(), attempt).await;
+        }
     }
 
     // A closed run stays closed even after another assignment of its task.

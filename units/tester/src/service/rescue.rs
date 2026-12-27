@@ -35,7 +35,7 @@ impl Worker {
         self.claim() == claim(r)
     }
 
-    pub(super) async fn watch_claims(&self, h: &dyn Hub) {
+    pub(super) async fn watch_claims(&self, h: &Bus) {
         tokio::select! {
             biased;
             _ = self.quieted() => {}
@@ -43,7 +43,7 @@ impl Worker {
         }
     }
 
-    async fn follow_claims(&self, h: &dyn Hub) {
+    async fn follow_claims(&self, h: &Bus) {
         let clock = h.clock();
         loop {
             if let Err(e) = self.follow_once(h).await {
@@ -53,7 +53,8 @@ impl Worker {
         }
     }
 
-    async fn follow_once(&self, h: &dyn Hub) -> Result<()> {
+    async fn follow_once(&self, bus: &Bus) -> Result<()> {
+        let h = bus.as_ref();
         let mut runs = h.doc_watch_all(PREFIX).await?;
         let mut nights = h.doc_watch_all(nightly::PLANS).await?;
         let clock = h.clock();
@@ -86,11 +87,10 @@ impl Worker {
             if d.name.starts_with(PREFIX)
                 && self.former(&d.value)
                 && (d.value["closed"] == true || d.value["gone"] == true)
+                && let Some(id) = d.value["id"].as_str()
+                && d.name == key(id)
             {
-                let id = field(&d.value, "id")?;
-                ensure!(d.name == key(id), "run key mismatch");
-                let current = get(h, id).await?;
-                self.clean_former(h, &current.value).await?;
+                self.schedule_cleanup(bus, id);
             } else if !own {
                 self.stop_displaced(h, &d.name).await?;
             }
