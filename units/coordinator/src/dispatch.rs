@@ -2209,23 +2209,29 @@ impl Handling<'_> {
             return Ok(Handled::Done);
         }
         let landed = m.env.kind == "evt.lander.landed";
-        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
-            Ok(found) => found,
-            Err(why) => return Ok(Handled::Refused(why.into())),
-        };
-        let rules = matches!(fact, Fact::Rules);
         let names_main = landed
             || match &fact {
                 Fact::Lander(a) => matches!(a.what, crate::lander::What::Status { .. }),
                 Fact::Refusal(r) => r.main.is_some(),
                 _ => false,
             };
-        if rules || names_main {
-            let repo = if names_main {
-                self.save_main(hub, m).await?
-            } else {
-                None
+        let mut main = if names_main {
+            let Some(write) = Box::pin(routing::MainWrite::prepare(hub, m, &fact)).await? else {
+                return Ok(Handled::Refused("contradictory train landing".into()));
             };
+            Some(write)
+        } else {
+            None
+        };
+        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
+            Ok(found) => found,
+            Err(why) => return Ok(Handled::Refused(why.into())),
+        };
+        let rules = matches!(fact, Fact::Rules);
+        if rules || names_main {
+            if let Some(write) = &mut main {
+                write.save(hub).await?;
+            }
             let mut began = false;
             let mut result = Handled::Done;
             // Release the landed task's reservations first so waiting
@@ -2237,9 +2243,16 @@ impl Handling<'_> {
                 if !began && !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
-                if landed || began {
-                    Box::pin(self.route(hub, task, m.place.seq)).await?;
-                }
+            }
+            let repo = if let Some(write) = main {
+                Some(write.finish(hub).await?)
+            } else {
+                None
+            };
+            if let Some(task) = &task
+                && (landed || began)
+            {
+                Box::pin(self.route(hub, task, m.place.seq)).await?;
             }
             // One that landed or began was routed above.
             let own = task.as_ref().filter(|_| !landed && !began);
