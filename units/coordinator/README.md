@@ -584,12 +584,12 @@ redacted and escaped with `redact::line`.
 | `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer. In a turn the bridge's deadline counts as well (see below) |
 | `ready_linux_weight` | 1 | 1 to 1000 | Relative Linux share for cross-platform Ready placement |
 | `ready_macos_weight` | 1 | 1 to 1000 | Relative macOS share for cross-platform Ready placement |
-
-The two Ready weights are reported by the tuning health check. Dispatch
-will start using them once cross-platform Ready placement is wired in.
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
+
+The two Ready weights are reported by the tuning health check. Dispatch
+will start using them once cross-platform Ready placement is wired in.
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a

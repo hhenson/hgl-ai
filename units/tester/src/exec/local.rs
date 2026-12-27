@@ -351,8 +351,9 @@ impl Executor for Local {
                     return Err(std::io::Error::other("invalid working directory"));
                 }
                 let env = step_env(&step.env, std::env::var("PATH").ok(), apple.as_ref())?;
+                let program = self.launcher.program()?;
                 launch.readable.extend(apple.map(|tools| tools.root));
-                super::launch::packed::command_in(&root, &cwd, &step.script, &env, &needs)
+                super::launch::packed::command_in(&program, &root, &cwd, &step.script, &env, &needs)
             },
             spec,
             log,
