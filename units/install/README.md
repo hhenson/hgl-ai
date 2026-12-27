@@ -177,6 +177,10 @@ the command line.
    retain the bootstrap Git directory before system tools. Private vendor
    programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
 
+   On a Mac seat, the build and test wrappers offer status and log, and the
+   seat has no builder or tester service credentials, so direct starts are
+   subject to the existing hub permissions and sandbox.
+
    Stage replaces nothing that it staged before, unless the program's table
    says `replace = true`. Then the program and its settings become the ones in
    the table, which has to be complete. Stop a service before its program is
