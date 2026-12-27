@@ -851,6 +851,16 @@ impl Sorter<'_> {
             first,
             mut parts,
         } = sorted;
+        // carry_out archives every row before installing this queue. A
+        // split train answer is kept beside its other half. Retrying the
+        // same move on the next save would conflict with that archive.
+        kept.drops.retain(|drop| {
+            let decision = drop
+                .aside
+                .as_ref()
+                .is_some_and(|a| a.get("decision").is_some());
+            decision == drop.confirmed.is_some()
+        });
         let mut fences = BTreeMap::new();
         for member in landed.iter().flat_map(Landed::members) {
             let under = fences_key(self.repo, member.ask.pr)?;
@@ -1139,7 +1149,14 @@ impl Sorter<'_> {
             self.confirmed_train(attempt, known, &kept, &drops, &asides)
                 .await?
         };
-        let record = self.attempt(attempt).and_then(|record| {
+        // A prior receiver's confirmation can repair the queue so the
+        // operator can set it aside again. It cannot authorize publication.
+        let prior = confirmed.as_ref().filter(|c| c.primary != self.r.receiver);
+        let candidate = match prior {
+            Some(record) => Ok(record.clone()),
+            None => self.attempt(attempt),
+        };
+        let record = candidate.and_then(|record| {
             // Do not salvage a singleton from a damaged train. Resolve
             // the entire fenced mark below before releasing any entry.
             record.check_train_gate(kept.train_gate.as_ref())?;
@@ -1156,6 +1173,10 @@ impl Sorter<'_> {
             ensure!(whole && own, "its ask does not stay as it was");
             Ok(record)
         });
+        ensure!(
+            prior.is_none() || record.is_ok(),
+            "cannot retain prior train set-aside"
+        );
         if let Err(e) = &record
             && !none
         {
@@ -2140,8 +2161,20 @@ mod tests {
         let archived = json!(row);
         row.confirmed = None;
         assert!(matches!(row.beside(&archived, "demo"), Beside::Enough));
+        let answer_only = row.clone();
         row.confirmed = Some(json!({"mark":"second"}));
         assert!(matches!(row.beside(&archived, "demo"), Beside::Other));
+        for aside in [None, Some(json!({"attempt":"train"}))] {
+            row.aside = aside;
+            assert!(matches!(
+                row.beside(&json!(answer_only), "demo"),
+                Beside::Other
+            ));
+            assert!(matches!(
+                answer_only.beside(&json!(row), "demo"),
+                Beside::Other
+            ));
+        }
     }
 
     #[test]
