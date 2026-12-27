@@ -42,8 +42,16 @@ pub(in crate::dispatch) struct Spent {
     pub(super) pause: Option<failed::Pause>,
 }
 
-fn listed(trigger: u64, spent: BTreeSet<Offered>) -> Option<Short> {
-    (!spent.is_empty()).then_some(Short { at: trigger, spent })
+fn listed(
+    trigger: u64,
+    spent: BTreeSet<Offered>,
+    waiting: BTreeMap<String, BTreeSet<Offered>>,
+) -> Option<Short> {
+    (!spent.is_empty()).then_some(Short {
+        at: trigger,
+        spent,
+        waiting,
+    })
 }
 
 impl Routing {
@@ -82,8 +90,13 @@ impl Routing {
 
     /// Keep what the request waits for: one that ran out, or one that is not
     /// out yet. Whether that is new.
-    pub(super) fn await_usage(&mut self, trigger: u64, spent: BTreeSet<Offered>) -> bool {
-        let short = listed(trigger, spent);
+    pub(super) fn await_usage(
+        &mut self,
+        trigger: u64,
+        spent: BTreeSet<Offered>,
+        waiting: BTreeMap<String, BTreeSet<Offered>>,
+    ) -> bool {
+        let short = listed(trigger, spent, waiting);
         let (kept, other) = match &mut self.quota {
             Some(unread) => (&mut unread.short, self.review_short.take()),
             None => (&mut self.review_short, None),
@@ -355,7 +368,8 @@ impl Handling<'_> {
         self.reading.restore(hub, &task, &mut s).await?;
         let rules = rules(hub).await?;
         let usage = self.reading.usage(hub).await?;
-        let signed_out = allowance::signed_out(hub).await?;
+        let (signed_out, waiting) = allowance::state(hub).await?;
+        s.waiting_offers = waiting;
         let now = hub.clock().now();
         let own = current.account.clone().zip(current.model.clone());
         // A reading for a login that moved cannot revive the old binding.
@@ -398,7 +412,7 @@ impl Handling<'_> {
         // Also for a pick: the bridge can refuse its bind.
         let mut stopped = rules.spent(&usage, &signed_out, now);
         stopped.extend(own);
-        spent.short = listed(trigger, stopped);
+        spent.short = listed(trigger, stopped, BTreeMap::new());
         match pool.recommend(&worker, class, Request::Failover, None) {
             Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {
