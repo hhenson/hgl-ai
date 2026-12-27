@@ -88,6 +88,8 @@ pub struct Lane {
     // Those that this program was built with.
     contracts: Mutex<Contracts>,
     followed: Arc<Followed>,
+    /// Looked up at the start, for every run.
+    apple: Arc<crate::exec::apple::Host>,
 }
 
 pub const BUILDS: &str = "doc.builder.build.";
@@ -379,6 +381,11 @@ impl Lane {
         let followed = Arc::new(Followed::new(&cfg, ram, processors).map_err(anyhow::Error::msg)?);
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
+        let apple = Arc::new(crate::exec::apple::Host::default());
+        apple.tools();
+        if let Some(check) = apple.check() {
+            tracing::info!(check = %check.line(), "compiler of the steps");
+        }
         fs::create_dir_all(&cfg.root)?;
         let root = cfg.root.canonicalize()?;
         let scratch = scratch::Scratch::new(&cfg, &root);
@@ -407,6 +414,7 @@ impl Lane {
             launcher: Launcher::recorded(records, method),
             task_dirs: Mutex::default(),
             followed,
+            apple,
             roots,
             scratch,
             #[cfg(all(test, feature = "integration"))]
@@ -559,6 +567,10 @@ impl Lane {
     }
     pub(crate) fn rustup_check(&self) -> hgl_ai_kit::Check {
         self.figures().rustup_check(|name| std::env::var(name).ok())
+    }
+    /// Apple's compiler for the steps, on a Mac.
+    pub(crate) fn apple_check(&self) -> Option<hgl_ai_kit::Check> {
+        self.apple.check()
     }
     /// After how long the hub gives a request again that a standby returned.
     pub(crate) fn standby_return(&self) -> std::time::Duration {
@@ -991,6 +1003,7 @@ impl Lane {
             inputs,
             sdk: self.cfg.sdk.clone(),
             rustup_home,
+            apple: self.apple.clone(),
             states: Default::default(),
         };
         Ok(Prepared {

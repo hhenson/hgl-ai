@@ -73,6 +73,8 @@ pub struct Local {
     pub sdk: BTreeMap<String, String>,
     /// The host's rustup home, which each step may read. Never one that a recipe names.
     pub rustup_home: Option<PathBuf>,
+    /// Apple's compiler, which each step of a Mac may read.
+    pub apple: std::sync::Arc<super::apple::Host>,
     pub states: state::States,
 }
 
@@ -217,6 +219,30 @@ fn has_program(tool: &str, path: &std::ffi::OsStr, tar: &Path) -> bool {
     }
 }
 
+/// The variables of a step. The step's own, a recipe's among them, win.
+fn step_env(
+    own: &[(String, String)],
+    path: Option<String>,
+    apple: Option<&super::apple::Tools>,
+) -> std::io::Result<BTreeMap<String, String>> {
+    let text = |value: std::ffi::OsString| {
+        let invalid = |_| std::io::Error::other("the compiler's path is not UTF-8");
+        value.into_string().map_err(invalid)
+    };
+    let mut env = BTreeMap::new();
+    let mut path = path.unwrap_or_default();
+    if let Some(tools) = apple {
+        if !path.is_empty() {
+            let joined = tools.path(path.as_ref()).map_err(std::io::Error::other)?;
+            path = text(joined)?;
+        }
+        env.insert("SDKROOT".to_owned(), text(tools.sdk.clone().into())?);
+    }
+    env.insert("PATH".to_owned(), path);
+    env.extend(own.iter().cloned());
+    Ok(env)
+}
+
 impl Executor for Local {
     fn kind(&self) -> &'static str {
         "local"
@@ -231,12 +257,22 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(Ok(tools)) = self.apple.tools() {
+            path = tools.path(&path).unwrap_or(path);
+        }
         Ok(has_program(
             tool,
             &path,
             Path::new(super::launch::packed::TAR),
         ))
+    }
+    /// `/usr/bin/cc` is there without a compiler, and then only says so.
+    fn tool_blocked(&self, tool: &str, _: &Path, _: &Cancel) -> Option<String> {
+        let why = self.apple.tools()?.err()?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        super::apple::is_apples(tool, &path, Path::new("/usr/bin"))
+            .then(|| format!("{why}. Repair: {}", super::apple::REPAIR))
     }
     fn no_room(&self, log: &[u8]) -> Option<String> {
         self.place.as_ref()?.spoiled(log)
@@ -286,17 +322,16 @@ impl Executor for Local {
         self.run_step_cmd(
             ws,
             step,
-            |_| {
+            |launch| {
                 let root = Path::new(&ws.src).canonicalize()?;
                 let cwd = root.join(&step.cwd).canonicalize()?;
                 if !cwd.starts_with(&root) {
                     return Err(std::io::Error::other("invalid working directory"));
                 }
-                let mut env = BTreeMap::from([(
-                    "PATH".to_owned(),
-                    std::env::var("PATH").unwrap_or_default(),
-                )]);
-                env.extend(step.env.iter().cloned());
+                // Without a compiler a step that needs none still runs.
+                let apple = self.apple.tools().and_then(Result::ok);
+                let env = step_env(&step.env, std::env::var("PATH").ok(), apple.as_ref())?;
+                launch.readable.extend(apple.map(|tools| tools.root));
                 super::launch::packed::command_in(&root, &cwd, &step.script, &env)
             },
             spec,
@@ -796,4 +831,37 @@ fn the_tar_tool_is_the_one_that_a_packed_step_unpacks_with() {
     assert!(!has_program("tar", &path, &packed));
     program(&packed, 0o755);
     assert!(has_program("tar", std::ffi::OsStr::new(""), &packed));
+}
+
+/// hgl-ai#6124: a step finds Apple's real compiler before `/usr/bin/cc`, and a recipe can
+/// still name another SDK.
+#[test]
+fn a_step_has_the_real_compiler_and_its_sdk() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let bin = root.join("usr/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(root.join("SDKs/MacOSX.sdk")).unwrap();
+    for name in ["cc", "clang"] {
+        std::fs::write(bin.join(name), "").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join(name), mode).unwrap();
+    }
+    let tools = super::apple::at(&root).unwrap();
+    let host = || Some("/opt/bin:/usr/bin:/bin".to_owned());
+    let own = |name: &str| vec![(name.to_owned(), "recipe".to_owned())];
+
+    let env = step_env(&own("OTHER"), host(), Some(&tools)).unwrap();
+    let path = format!("/opt/bin:{}:/usr/bin:/bin", bin.display());
+    assert_eq!(env["PATH"], path);
+    assert_eq!(env["SDKROOT"], tools.sdk.display().to_string());
+    assert_eq!(env["OTHER"], "recipe");
+    for name in ["PATH", "SDKROOT"] {
+        let env = step_env(&own(name), host(), Some(&tools)).unwrap();
+        assert_eq!(env[name], "recipe");
+    }
+    // As on Linux, and on a Mac without a compiler.
+    let env = step_env(&[], host(), None).unwrap();
+    assert_eq!(env, BTreeMap::from([("PATH".to_owned(), host().unwrap())]));
 }

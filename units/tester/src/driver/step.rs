@@ -1085,6 +1085,7 @@ fn packed_fixture(
         place: None,
         sdk: Default::default(),
         rustup_home: None,
+        apple: Default::default(),
         states: Default::default(),
     };
     (ws, exec)

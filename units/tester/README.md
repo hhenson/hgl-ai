@@ -588,7 +588,15 @@ change. `HGL_AI_CAP` selects the cap program.
 Each attempt of a step gets a new, empty `HOME` of its own, below the run's directory and
 removed when the step ends (hgl-ai#4342). It is never the home of the tester's account,
 and a recipe cannot set it. Of the tester's environment a step gets `PATH` and what
-`step_env` names, no more. `HOME`, `TMPDIR` and the four `XDG_*_HOME` variables are
+`step_env` names, no more. On macOS its `PATH` has the real compiler of Xcode or the
+Command Line Tools, whichever `xcode-select -p` names, right before `/usr/bin`, and it gets
+`SDKROOT`; a recipe's own value of either wins. The step may read that developer directory.
+Apple's `/usr/bin/cc` looks for the compiler again at each start in a step, for more than
+a second, and so does a recipe that names it by its path (hgl-ai#6124). The tester looks
+once at its start, and again if the compiler is gone: restart it after another choice.
+Without a compiler the check `steps' compiler` of `health` warns, a step whose `needs` has
+`tool:cc`, `c++`, `clang`, `clang++`, `gcc` or `g++` is not run and says why, and the
+others run. `HOME`, `TMPDIR` and the four `XDG_*_HOME` variables are
 refused there, and so is what can hold a sign-in: `CARGO_HOME`, and each name whose value
 would be masked in a log, as `CARGO_REGISTRY_TOKEN` or one that ends in `_PASSWORD`,
 `_SECRET` or `_API_KEY`. If `RUSTUP_HOME`

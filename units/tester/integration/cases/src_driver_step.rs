@@ -1022,3 +1022,64 @@ esac
             .all(|name| !name.ends_with(".run"))
     );
 }
+
+/// hgl-ai#6124: a step reads Apple's compiler and SDK, wherever the host has them, and its
+/// recipe can name another SDK.
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn a_step_runs_the_compiler_of_the_developer_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    // Beside the tester's root, which a step may not read.
+    let tools = tempfile::tempdir().unwrap();
+    let tools = tools.path().canonicalize().unwrap();
+    let (bin, sdk) = (tools.join("usr/bin"), tools.join("SDKs/MacOSX.sdk"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&sdk).unwrap();
+    std::fs::write(sdk.join("version"), "27").unwrap();
+    for name in ["cc", "clang"] {
+        std::fs::write(bin.join(name), "#!/bin/sh\ncat \"$SDKROOT/version\"\n").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join(name), mode).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mark = root.join("mark");
+    std::fs::create_dir(&mark).unwrap();
+    let script = r#"#!/bin/sh
+set -eu
+case "$1" in
+host)
+  case ":$PATH:" in *":$BIN:"*) ;; *) exit 3 ;; esac
+  test "$("$BIN/cc")" = 27 ;;
+own) test "$SDKROOT" = recipe ;;
+esac
+"#;
+    let (ws, mut exec) = packed_fixture(&root, script, &mark);
+    let found = crate::exec::apple::at(&tools).unwrap();
+    exec.apple = std::sync::Arc::new(crate::exec::apple::Host::with(found));
+    let recipe = "repo='fixture'\n[[step]]\nname='host'\nrun='tests/check host'\n\
+                  [[step]]\nname='own'\nrun='tests/check own'\nenv={SDKROOT='recipe'}\n";
+    let opts = Options {
+        release: true,
+        times: 1,
+        keep_going: true,
+        log_dir: root,
+        env: vec![("BIN".into(), bin.display().to_string())],
+        ..Default::default()
+    };
+    let done = super::drive_at_width::<1>(
+        &exec,
+        &ws,
+        &Recipe::parse(recipe).unwrap(),
+        &Default::default(),
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    for step in &done.summary.steps {
+        assert_eq!(step.status, StepStatus::Pass, "{step:?}");
+    }
+    // The real cap marks nothing: there the read itself is the proof.
+    let double = std::env::var_os("HGL_AI_TEST_CAP").is_none();
+    assert_eq!(tools.join("granted").exists(), double);
+}

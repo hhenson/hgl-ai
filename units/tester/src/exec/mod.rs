@@ -1,3 +1,4 @@
+pub mod apple;
 pub mod launch;
 pub mod local;
 pub mod record;
