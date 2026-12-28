@@ -5,7 +5,7 @@ use crate::{
     admit,
     build::{BuildStatus, ReuseKind, Summary},
     exec::Cancel,
-    lane::{Lane, Prepared, field, gates::Outcome, task_issue},
+    lane::{End, Lane, Prepared, field, gates::Outcome, task_issue},
     request::{self, asked_body},
     turn::Turn,
 };
@@ -2615,10 +2615,22 @@ impl Worker {
         }
         Ok((answers, left))
     }
-    async fn remove(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
+    /// After the end, known by `id`, of the lives of the task that began before the place
+    /// `before` in EVT.
+    async fn remove(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        issue: u64,
+        before: u64,
+        id: Option<String>,
+    ) -> Result<()> {
         let rows = records(h).await?;
         let own = |r: &&Value| {
-            r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
+            r["repo"] == repo
+                && task_issue(r) == Some(issue)
+                && r["host"] == self.lane.cfg.host
+                && landing::began_before(r, before)
         };
         for r in rows.iter().filter(own).filter(|v| pending(v)) {
             let id = field(r, "id")?;
@@ -2630,15 +2642,29 @@ impl Worker {
             self.stop(h, id).await?;
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
-        let lane = self.lane.clone();
-        self.on_checkout(move || lane.remove_ended_place(&place))
+        // Tree has the place's life from the builds that took it, so theirs is the one that
+        // ended. A turn on this host can have taken it in a later one: its own end clears it.
+        let life = rows.iter().filter(own).filter_map(landing::life_of).max();
+        let life = life.unwrap_or_default();
+        let (lane, end) = (self.lane.clone(), End { life, id });
+        self.on_checkout(move || lane.remove_ended_place(&place, &end))
             .await?;
-        self.drop_task_outputs(h, repo, issue).await
+        self.drop_task_outputs(h, repo, issue, before).await
     }
-    async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
+    /// Of the builds of each life of the task that began before the place `before` in EVT.
+    async fn drop_task_outputs(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        issue: u64,
+        before: u64,
+    ) -> Result<()> {
         let rows = records(h).await?;
         for r in rows.iter().filter(|r| {
-            r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
+            r["repo"] == repo
+                && task_issue(r) == Some(issue)
+                && r["host"] == self.lane.cfg.host
+                && landing::began_before(r, before)
         }) {
             let id = field(r, "id")?;
             let retained = rows
@@ -2800,19 +2826,18 @@ impl Worker {
                     builds.push(id);
                 }
             }
-            self.record_landing(h.as_ref(), repo, issue, json!({"builds":builds}))
-                .await?;
+            let part = json!({"builds":builds,"landed_seq":m.place.seq});
+            self.record_landing(h.as_ref(), repo, issue, part).await?;
         } else if b["state"] == "applied"
             && matches!(b["action"].as_str(), Some("landed" | "closed"))
         {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let end = if b["action"] == "closed" {
-                json!({"ended":true,"ended_seq":m.place.seq,"builds":[]})
-            } else {
-                json!({"ended":true,"ended_seq":m.place.seq})
-            };
+            let mut end = landing::end_of(h.as_ref(), m).await?;
+            if b["action"] == "closed" {
+                end["builds"] = json!([]);
+            }
             self.record_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())

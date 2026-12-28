@@ -1294,6 +1294,7 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     fixture.lane.exec.take_over(&cancel).unwrap();
     assert!(fixture.lane.exec.unsettled());
     let lane = &fixture.lane;
+    let end = crate::lane::End { life: 0, id: None };
     let refused = |outcome: anyhow::Result<()>| {
         let why = outcome.unwrap_err().to_string();
         assert!(why.starts_with("the checkout is not free"), "{why}");
@@ -1323,11 +1324,11 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     refused(take(&copy));
     refused(lane.refresh_recipe("hgl-ai", "demo"));
     list(json!([at]));
-    refused(lane.remove_ended_place(key));
+    refused(lane.remove_ended_place(key, &end));
     refused(crate::service::Admin::remove_place(lane, key).map(|_| ()));
 
     // It writes in a listed checkout alone, so any other can change.
-    lane.remove_ended_place("host-a=hgl-ai=13").unwrap();
+    lane.remove_ended_place("host-a=hgl-ai=13", &end).unwrap();
     fs::remove_file(root.join("removed")).unwrap();
     fixture.play("make", "host-a=hgl-ai=13", &other);
     let mut thirteen = record.clone();
@@ -1360,7 +1361,7 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
         lane.take(&thirteen, &crate::exec::Cancel::default())
             .map(|_| ()),
     );
-    refused(lane.remove_ended_place("host-a=hgl-ai=13"));
+    refused(lane.remove_ended_place("host-a=hgl-ai=13", &end));
 }
 
 /// hgl-ai#3219: the service root is configured through a link, and `build shell` has the

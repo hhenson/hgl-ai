@@ -1358,8 +1358,24 @@ Both versions of the ways are read, 2 and 3, as `units/deploy` sends 2.
 
 ## At task end
 
-At task end the builder runs `tree remove KEY --json`. If tree reports
-`not-on-forge`, the builder acknowledges the event and saves the pending
+At task end the builder runs `tree remove KEY --life N --id ID --json`. `ID` is the id of
+the coordinator's decision that ended the task. `N` is the life that ended: the greatest
+`life` that a build of the task on this host named, of those before the decision's own
+place in EVT, or 0. A life is the place in EVT at which the issue was opened again, so the
+one that ended is before that place and each later one after it. Tree compares `N` with the
+place's life under its lock and leaves a later checkout (`later-life`). So no journal guards
+the removal: an end that comes again, or whose outcome was not saved, finds a later life, or
+its own id on record, and removes nothing (hgl-ai#6654). The end also stops and clears only
+the builds of a life before its place. An ask that names no life counts as the first.
+
+These numbers compare only in one EVT. The task's record keeps when EVT was made
+(`ended_evt`). Where that is not today's EVT, or not known, as in a record from before this
+rule, `N` is 0: a place of the first life goes, and one of a numbered life stays for the
+`tree-remove` override. A place of a life that no build here named stays too: a turn took
+it, and the bridge of the host clears it. A task that was opened again and ends again has
+its place removed again.
+
+If tree reports `not-on-forge`, the builder acknowledges the event and saves the pending
 cleanup. The task's logs and artifacts remain available across restarts.
 Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping

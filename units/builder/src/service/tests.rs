@@ -1,6 +1,7 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
 mod askers;
+mod ended_places;
 pub(super) mod faulty;
 mod finishing;
 mod full_hub;

@@ -158,6 +158,10 @@ impl Hub for Faulty {
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
+    async fn stream_state(&self, of: &str) -> Result<hgl_ai_kit::StreamState> {
+        self.call("stream", of, &Value::Null, self.hub.stream_state(of))
+            .await
+    }
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         self.call("get", name, &Value::Null, self.hub.doc_get(name))
             .await

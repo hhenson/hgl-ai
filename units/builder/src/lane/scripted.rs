@@ -70,10 +70,44 @@ pub(crate) struct Tree {
     pub makes: Vec<Value>,
     pub busy: usize,
     pub list: Option<Value>,
+    /// The places removed, with `--salvage` where it was asked for.
     pub removed: Vec<String>,
+    /// The life that has the place, for a script that judges `--life` and `--id` as tree
+    /// does. `None`: each removal is carried out.
+    pub place: Option<Place>,
     /// Step exit markers and tree free requests, in order.
     pub events: Vec<Value>,
     pub refuse_free: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Place {
+    /// `None` where no place stands.
+    pub life: Option<u64>,
+    /// The ids of the removals so far.
+    pub ids: Vec<String>,
+}
+
+impl Place {
+    /// Tree's refusal of a removal, or its answer to one that it has on record.
+    fn answer(&mut self, args: &[&str]) -> Option<(Option<i32>, Value)> {
+        let of = |flag| args.iter().skip_while(|arg| **arg != flag).nth(1).copied();
+        let id = of("--id").map(str::to_owned);
+        if id.as_ref().is_some_and(|id| self.ids.contains(id)) {
+            return Some((Some(0), json!({"key":args[0],"repeated":true})));
+        }
+        let ends = of("--life").map(|n| n.parse::<u64>().unwrap());
+        let code = match (self.life, ends) {
+            (None, _) => "gone",
+            (Some(life), Some(ends)) if life > ends => "later-life",
+            _ => {
+                self.life = None;
+                self.ids.extend(id);
+                return None;
+            }
+        };
+        Some((Some(1), json!({"code":code,"error":code})))
+    }
 }
 
 impl Script {
@@ -141,7 +175,12 @@ impl Script {
                 response
             }
             "remove" => {
-                tree.removed.push(args.join(" "));
+                if let Some(answer) = tree.place.as_mut().and_then(|place| place.answer(args)) {
+                    return Ok(answer);
+                }
+                let shown = args.iter().take_while(|arg| **arg != "--life");
+                let shown: Vec<_> = shown.copied().collect();
+                tree.removed.push(shown.join(" "));
                 json!({"key":args[0],"marked":true})
             }
             _ => bail!("unexpected tree {cmd}"),

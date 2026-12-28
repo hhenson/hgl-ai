@@ -71,6 +71,82 @@ fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
     format!("{}{repo}.{issue}", prefix(h))
 }
 
+/// When EVT was made. Places of the EVT of another time do not compare with its own.
+async fn evt_made(h: &dyn Hub) -> Result<hgl_ai_kit::Time> {
+    Ok(h.stream_state("evt.coordinator.decision").await?.created)
+}
+
+/// In `ended_evt`: the end is of an EVT that was there before today's.
+const GONE: &str = "gone";
+
+/// What the row of a task keeps of its end by the event `m`. `ended_evt` says when its EVT was
+/// made, and is absent where nothing tells.
+pub(super) async fn end_of(h: &dyn Hub, m: &Message) -> Result<Value> {
+    let mut end = json!({"ended":true,"ended_seq":m.place.seq,"ended_by":m.env.id});
+    if let Some(taken) = m.accepted_at() {
+        let made = evt_made(h).await?;
+        end["ended_evt"] = if made <= taken {
+            json!(made)
+        } else {
+            GONE.into()
+        };
+    }
+    Ok(end)
+}
+
+/// The life of its task that the build `r` names. One that names none is of the first.
+pub(super) fn life_of(r: &Value) -> Option<u64> {
+    asked_body(&r["asked"])["life"].as_u64()
+}
+
+/// Whether the build `r` is of a life of its task that began before the place `end` in EVT.
+pub(super) fn began_before(r: &Value, end: u64) -> bool {
+    life_of(r).is_none_or(|life| life < end)
+}
+
+/// The place in EVT before which each life began that has ended by `row`. A life is the place
+/// at which the issue was opened again, so the one that ended is before the end's own place,
+/// and each later one after it. That holds in one EVT. Where this end may be of another, only
+/// the first life, which has no number, is surely not a later one.
+async fn ended_before(h: &dyn Hub, row: &Value) -> Result<u64> {
+    let same = row["ended_evt"].is_string() && row["ended_evt"] == json!(evt_made(h).await?);
+    Ok(row["ended_seq"].as_u64().filter(|_| same).unwrap_or(1))
+}
+
+/// `row` with `part`, one half of a landing. `None`: it says nothing new. The end of a later
+/// life opens a row again whose cleanup is over. It may be a second end of the same life,
+/// which finds nothing to remove, so the builds stay those of the last landing.
+fn joined(mut row: Value, part: &Value) -> Result<Option<Value>> {
+    let settled = row["done"] == true || row["waiting_for_salvage"] == true;
+    let had = row["ended_seq"].as_u64();
+    if part["ended"] == true {
+        let at = part["ended_seq"].as_u64();
+        let evts = [&row["ended_evt"], &part["ended_evt"]];
+        let other = evts.iter().all(|evt| evt.is_string()) && evts[0] != evts[1];
+        if other && *evts[1] == GONE {
+            return Ok(None);
+        }
+        if row["ended"] == true && (other || at > had) {
+            let row = row.as_object_mut().context("bad landing record")?;
+            for key in ["done", "waiting_for_salvage", "salvaged", "ended_evt"] {
+                row.remove(key);
+            }
+        } else if settled || at < had {
+            return Ok(None);
+        }
+    } else {
+        let at = part["landed_seq"].as_u64();
+        let last = row["landed_seq"].as_u64().max(had.filter(|_| settled));
+        if at < last || settled && at == last {
+            return Ok(None);
+        }
+    }
+    row.as_object_mut()
+        .context("bad landing record")?
+        .extend(part.as_object().context("bad landing")?.clone());
+    Ok(Some(row))
+}
+
 /// The build that is to replace an input of a release.
 pub(super) struct Replacement {
     pub(super) id: String,
@@ -862,32 +938,13 @@ impl Worker {
         let name = landing(h, repo, issue);
         loop {
             let old = h.doc_get(&name).await?;
-            let mut row = old
+            let row = old
                 .as_ref()
                 .map(|r| r.value.clone())
                 .unwrap_or_else(|| json!({"repo":repo,"issue":issue}));
-            // A task that was opened again ends again, also after the cleanup of its first life.
-            let ended = row["ended_seq"].as_u64().max(part["ended_seq"].as_u64());
-            if row["done"] == true || row["waiting_for_salvage"] == true {
-                if row["ended_seq"].as_u64() == ended {
-                    return Ok(());
-                }
-                row["ended_seq"] = ended.into();
-                match h
-                    .doc_update(&name, row, old.context("lost landing")?.revision)
-                    .await
-                {
-                    Ok(_) => return Ok(()),
-                    Err(HubError::Conflict { .. }) => continue,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            row.as_object_mut()
-                .context("bad landing record")?
-                .extend(part.as_object().unwrap().clone());
-            if ended.is_some() {
-                row["ended_seq"] = ended.into();
-            }
+            let Some(row) = joined(row, &part)? else {
+                return Ok(());
+            };
             let wrote = match old {
                 Some(d) => h.doc_update(&name, row, d.revision).await,
                 None => h.doc_create(&name, row).await,
@@ -915,12 +972,8 @@ impl Worker {
         let Some(row) = row.filter(|d| d.value["ended"] == true) else {
             return Ok(false);
         };
-        let life = &asked_body(&r["asked"])["life"];
-        Ok(life.is_null()
-            || row.value["ended_seq"]
-                .as_u64()
-                .zip(life.as_u64())
-                .is_some_and(|(ended, life)| ended > life))
+        let ended = row.value["ended_seq"].as_u64().unwrap_or_default();
+        Ok(began_before(r, ended))
     }
 
     /// Resume the saved landings. A listing that fails is tried again, also at the start.
@@ -1038,9 +1091,15 @@ impl Worker {
                 return Ok(());
             }
         }
-        if row.value["salvaged"] == true {
-            self.drop_task_outputs(h, repo, issue).await?;
-        } else if let Err(e) = self.remove(h, repo, issue).await {
+        let removed = if row.value["salvaged"] == true {
+            // The operator had the place removed, whichever life had it.
+            self.drop_task_outputs(h, repo, issue, u64::MAX).await
+        } else {
+            let before = ended_before(h, &row.value).await?;
+            let id = row.value["ended_by"].as_str().map(str::to_owned);
+            self.remove(h, repo, issue, before, id).await
+        };
+        if let Err(e) = removed {
             if !e.is::<crate::lane::NotOnForge>() {
                 return Err(e);
             }

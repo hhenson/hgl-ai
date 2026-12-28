@@ -130,6 +130,16 @@ impl Drop for Lane {
         }
     }
 }
+
+/// The end of a task, as `tree remove` is told of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct End {
+    /// The life that ended, 0 for the first.
+    pub life: u64,
+    /// The event of the end: tree carries it out once.
+    pub id: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct NotOnForge(String);
@@ -566,17 +576,27 @@ impl Lane {
         ensure!(exit == Some(0), "tree {cmd}: {}", field(&result, "error")?);
         Ok(result)
     }
-    // At task end another service can have removed the place already.
-    pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
+    /// Remove the place that a task had at `end`. Another service can have removed it
+    /// already, and a later life of the task can have opened it again: tree judges that
+    /// under its lock, so this can run again at any time.
+    pub(crate) fn remove_ended_place(&self, place: &str, end: &End) -> Result<()> {
         self.settle_place(place)?;
-        let (exit, result) = self.tree_command("remove", &[place], None)?;
-        if exit == Some(1) && result["code"] == "not-on-forge" {
-            return Err(NotOnForge(field(&result, "error")?.into()).into());
+        let life = end.life.to_string();
+        let mut args = vec![place, "--life", life.as_str()];
+        if let Some(id) = &end.id {
+            args.extend(["--id", id.as_str()]);
         }
-        if exit != Some(0) && !(exit == Some(1) && result["code"] == "gone") {
-            bail!("{}", field(&result, "error")?);
+        let (exit, result) = self.tree_command("remove", &args, None)?;
+        let code = result["code"].as_str().filter(|_| exit == Some(1));
+        match (exit, code) {
+            (Some(0), _) | (_, Some("gone")) => Ok(()),
+            (_, Some("later-life")) => {
+                tracing::info!(%place, %life, "a later life than the ended one has the place");
+                Ok(())
+            }
+            (_, Some("not-on-forge")) => Err(NotOnForge(field(&result, "error")?.into()).into()),
+            _ => bail!("{}", field(&result, "error")?),
         }
-        Ok(())
     }
     pub(crate) fn git(&self, src: &str, args: &[&str]) -> Result<String> {
         let out = self

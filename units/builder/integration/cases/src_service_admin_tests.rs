@@ -38,13 +38,20 @@ async fn removal_records_the_whole_tree_result_or_refuses_with_its_error() {
     }
     for example in [
         include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed.json"),
+        include_str!(
+            "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/later-life-has-the-place.json"
+        ),
         include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/already-gone.json"),
         include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/in-use.json"),
     ] {
         let ex: Value = serde_json::from_str(example).unwrap();
         fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
         fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
-        let outcome = worker.lane.remove_ended_place("host-a=demo=12");
+        let end = crate::lane::End {
+            life: 0,
+            id: Some("end".into()),
+        };
+        let outcome = worker.lane.remove_ended_place("host-a=demo=12", &end);
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
             "host-a=demo=12\n"
