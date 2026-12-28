@@ -135,6 +135,16 @@ impl Policy {
         Ok(())
     }
 
+    /// Whether a guard of this login limits the model. A guard counts for its own
+    /// model, and for every model of the login where one of its limits has the scope `all`.
+    pub fn covers(&self, login: &str, runtime: &str, model: &str) -> bool {
+        self.guards.values().any(|guard| {
+            guard.profile == login
+                && guard.runtime == runtime
+                && (guard.model == model || guard.limits.iter().any(|l| l.scope == "all"))
+        })
+    }
+
     pub fn required_seat(&self, task: &TaskKey) -> Option<(&Seat, &Waiver)> {
         self.guards.iter().find_map(|(seat, guard)| {
             guard
