@@ -952,12 +952,14 @@ a missing, replaced or conflicting record.
 For a unit train request full path coverage, including for `repository`.
 Compare every build step, test plan and test result with the platform's
 recipes. Require packing to pass. A selected `pack` command also needs
-its scheduled step index on the producer. Read build steps from published
+its scheduled step index on the producer. Synthetic packing must have no
+index, even when no recipe command applies. Read build steps from published
 main and test steps from the final tip. Bind one build revision per unit
 across platforms. Check the test recipe revision against its exact bytes.
 For kit and contracts both files come from the reviewed plan on main.
 A new unit in the judged repository must match the reviewed manifest,
-platforms and plan files there, including the files its commands name. No path skip counts. Check the release trigger of each branch
+platforms and plan files there, including the files its commands name.
+No path skip counts. Check the release trigger of each branch
 and merge even if a later member reverses it. Split before dispatch when
 members need different triggers or a root recipe changes in a stack.
 Target and package omissions still need a separate proof.
