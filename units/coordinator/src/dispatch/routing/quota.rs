@@ -12,8 +12,7 @@ use super::*;
 use crate::{
     allowance::Offered,
     dispatch::step::{bound_by, noted},
-    events::Resent,
-    redact::quoted,
+    events::{FAILURE_LOG_OFFSET, Resent, lead_with},
 };
 use hgl_ai_kit::{Place, hub::NOTES};
 
@@ -113,9 +112,6 @@ fn no_note(turn: &Value) -> bool {
     turn["notes"].as_array().is_none_or(Vec::is_empty)
 }
 
-// Byte offset of the attachment in the retry note's text.
-const FAILURE_LOG_OFFSET: &str = "retry_failure_log_offset";
-
 /// The build or test result that this note of a turn brought, if its service sent it to
 /// this worker about this task.
 async fn result_note(
@@ -188,21 +184,6 @@ pub(super) async fn ready_pass(
     Ok(None)
 }
 
-/// What the implementor is told with its repeated request, where the turn that
-/// was to send its Ready failed: the request alone reads as the older review.
-fn unsent_ready(head: &str, turn: &Value, max_bytes: usize) -> String {
-    let mut text = format!(
-        "\n\nThe release tests passed at {head}, but the turn that was to send its Ready \
-         failed, so no Ready of that head went out. If the request above is done, put right \
-         what stopped the Ready and ask for the Ready build again.\n"
-    );
-    for (k, v) in report::failure(turn) {
-        let said = quoted(&single_line(&v, max_bytes), usize::MAX);
-        text.push_str(&format!("\n{k}:\n\n{said}"));
-    }
-    text
-}
-
 /// Prefer the newest failed result with an excerpt. If none has text, keep
 /// the command for the newest failed result. Read only admitted result notes.
 async fn result_excerpt(hub: &dyn Hub, batch: &[Value], worker: &Worker) -> Result<Option<String>> {
@@ -271,6 +252,17 @@ fn retry_preserves_only_the_attachment_of_the_request_it_repeats() {
     set_failure_log(&mut body, Some("\nsecond failure"), false);
     assert_eq!(body["text"], format!("{original}\nsecond failure"));
     set_failure_log(&mut body, None, false);
+    assert_eq!(body, json!({"text":original,"class":"standard"}));
+
+    // What is said before the request is replaced, and moves the attachment.
+    for lead in ["first \u{e9}rror\n", "second\n"] {
+        set_failure_log(&mut body, Some("\nlog"), false);
+        lead_with(&mut body, Some(lead));
+        assert_eq!(body["text"], format!("{lead}{original}\nlog"));
+    }
+    set_failure_log(&mut body, None, false);
+    assert_eq!(body["text"], format!("second\n{original}"));
+    lead_with(&mut body, None);
     assert_eq!(body, json!({"text":original,"class":"standard"}));
 }
 
@@ -461,15 +453,11 @@ impl Handling<'_> {
         if kept == Some(request.at) || hub.fetch(&request.id(&row.task)).await?.is_some() {
             return Ok(true);
         }
-        let mut excerpt = result_excerpt(hub, batch, &worker).await?;
-        if excerpt.is_none()
-            && again.is_some()
-            && let Some(head) = self.without_ready(hub, row, b, &worker).await?
-        {
-            let max_bytes = self.tuning.get().lander_text_bytes;
-            excerpt = Some(unsent_ready(&head, b, max_bytes));
-        }
+        let excerpt = result_excerpt(hub, batch, &worker).await?;
         set_failure_log(&mut request.body, excerpt.as_deref(), repeat);
+        if !failed::not_run(b) && !failed::held_up(b) {
+            lead_with(&mut request.body, row.failed_lead().as_deref());
+        }
         row.spent = Some(Box::new(Spent {
             request,
             notes,

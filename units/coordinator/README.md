@@ -765,9 +765,20 @@ Receipts must match the sent request and its historical binding. Compare
 the fixed envelope without the event ID and the complete body for
 checkout conflicts before applying local binding checks. Bound the
 evidence shown in round notes (`round_evidence_bytes`). Only
-the original receipt supplies its effort. Effort-constrained selection
-requires a bound seat event corroborated by bridge history. A fresh binding
-cannot satisfy an effort constraint until #2948. Runtime selectors wait
+the original receipt supplies its effort. A pick for an effort-constrained
+stage goes by the effort of the mix offer, which the bind request carries.
+The bridge's document alone gives a binding its effort: a seat event can
+contradict it, and never stands in for it. A contradiction stays with that
+binding. Before a review note of such a stage goes out, the document must show
+the binding in force and not released, at that effort. If another has followed
+it, pick again. A document that names another task is waited for, as one that
+cannot be read. An order from before the need for an effort was saved is judged
+by the stages that its reviewer's role could take under the rules revision that
+picked it. If that revision cannot be read, the need stands. A receipt's effort
+is known only where it is that of the binding its request was sent to, and
+nothing contradicted that. A stage that needs no effort works without one. A reviewer bound at an effort that the
+stage does not take gets a new binding if an offer has one that it takes.
+Runtime selectors wait
 for runtime evidence that receipt readers can authenticate.
 
 A landing closes its task only when its body holds against
@@ -1207,11 +1218,20 @@ for a note or an operator's `ready`, takes the place of a request that is not ou
 yet. A round end that the bridge runs alone does not: the request goes out once
 that has ended (#5096).
 
+The next request to the implementor begins with what its failed turn said (#6593):
+`error`, `ending.why`, `ending.reason` and `ending.limit`, each once, masked and
+whole. A Ready can be refused after the turn, so nothing else tells the worker, and
+it would send the same one again. This holds for the repeat, for an operator's
+`assign` and for one more turn at the controller's word, until a clean turn that took
+in a note. A failure without a reason leaves what was said before. Two say nothing:
+a turn that did not run, and one whose commit another Git held up, which is known by
+the setting `[roles] checkout_git` in its error. Roles sends the Ready that it kept of
+the latter only if the request comes again unchanged (#4258).
+
 The turn that takes in the release pass of a Ready build runs no model: it sends
 the Ready, or fails (#6593). If it fails and no Ready of that head is in hand, the
-implementor's last request goes out again as above. Its text then ends with the head
-that passed and the turn's error, masked and cut, since the request alone is the
-older review. The first one already gives the `turn-failed` escalation at once, with
+implementor's last request goes out again as above. What it says first then has the
+head that passed, since the request alone is the older review. The first one already gives the `turn-failed` escalation at once, with
 the head and the error, and says that the request goes out again. The second in a row
 gives it too, and no note. A clean turn does not set the count of these back, as the
 worker can end clean each time and still give no Ready. Only a Ready does.
@@ -1234,11 +1254,12 @@ spent allowance (`quota`) goes its own way and counts as no failure.
 A turn that the provider refused (`ending.kind` `refused`, `evt.bridge.turn.v3`)
 is a failed turn like any other. The escalation gives the provider's message.
 
-A review turn that fails twice for the same stated reason (`error`,
-`ending.why`, `ending.reason`, or `ending.limit`) since its reviewer's last
-clean turn stops at the second failure and gives the `turn-failed` escalation
-instead of asking again (#5302). The escalation names the `review` override
-step if the review is still owed. A bare crash or bridge restart with no stated
+A turn that fails twice for the same stated reason (`error`, `ending.why`,
+`ending.reason`, or `ending.limit`) since its worker's last clean turn stops at the
+second failure and gives the `turn-failed` escalation, with the reason, instead of
+asking again (#5302). For an implementor both have to end at the same head (#6593),
+and a turn that was not prepared goes by the rule below. The escalation names the
+`review` or the `assign` override step if the work is still owed. A bare crash or bridge restart with no stated
 reason is not matched as a repeated reason, and a clean turn that took in a
 note resets the per-reason counts.
 

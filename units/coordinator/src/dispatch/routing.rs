@@ -52,6 +52,9 @@ enum Delivery {
     /// No bind was made: why the bridge refused it, or nothing if its number
     /// was made void.
     Refused(String),
+    /// The reviewer is no longer bound at the effort that its stage needs.
+    /// Nothing was sent, and another pick is due.
+    Superseded,
 }
 
 /// The kit refuses a request with this reason if it came after its time. Then
@@ -143,6 +146,15 @@ impl Pass {
     }
 }
 
+/// What the effort of a review's binding is judged by.
+#[derive(Clone, Copy, PartialEq)]
+enum Basis {
+    /// A pick: the offer's own effort, unless this binding is in force already.
+    Offer,
+    /// A request that is out: only what the bridge acknowledged.
+    Bound,
+}
+
 /// Routed in this order. A send-back goes before the reviews it retires.
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
@@ -152,6 +164,7 @@ enum Slot {
 }
 
 impl Row {
+    #[allow(clippy::too_many_arguments)]
     fn review_offer(
         &self,
         key: &str,
@@ -159,30 +172,48 @@ impl Row {
         binding: &Binding,
         rules: &Rules,
         snapshot: &Snapshot,
+        basis: Basis,
         refuses: &mut dyn FnMut(&Receipt) -> Option<String>,
     ) -> Result<(), String> {
         let model = binding.model.as_deref().ok_or("no reviewer model")?;
         let family = rules.family(model)?;
         binding.account.as_ref().ok_or("no reviewer account")?;
-        let receipt = self.prospective_receipt(key, worker, binding, model, family, snapshot);
+        let effort = self.review_effort(worker, binding, family, snapshot, basis);
+        let receipt = Self::prospective_receipt(key, model, family, effort);
         refuses(&receipt).map_or(Ok(()), Err)
     }
 
-    fn prospective_receipt(
+    fn review_effort(
         &self,
-        key: &str,
         worker: &Worker,
         binding: &Binding,
-        model: &str,
         family: &str,
         snapshot: &Snapshot,
+        basis: Basis,
+    ) -> KnownFact<String> {
+        let history = snapshot.workers.get(worker).filter(|h| !h.cleared);
+        let in_force = history.and_then(|h| h.current.as_ref()) == Some(binding);
+        if basis == Basis::Bound || in_force {
+            return self.proofs.effort(worker, binding, family, snapshot);
+        }
+        binding.effort.clone().map_or_else(
+            || KnownFact::Unknown("the offer names no effort".into()),
+            KnownFact::Known,
+        )
+    }
+
+    fn prospective_receipt(
+        key: &str,
+        model: &str,
+        family: &str,
+        effort: KnownFact<String>,
     ) -> Receipt {
         Receipt {
             seq: u64::MAX,
             seat: key.into(),
             family: family.into(),
             model: model.into(),
-            effort: self.proofs.effort(worker, binding, family, snapshot),
+            effort,
             runtime: KnownFact::Unknown("not recorded by receipt".into()),
             proof: ProofFact::Proven {
                 kind: Proof::Bridge,
@@ -330,6 +361,10 @@ struct Intent {
     // The worker this step binds or reuses: a reviewer, or the implementor
     // that takes over a pin update.
     reviewer: Option<(Worker, Binding)>,
+    // Whether the stage takes a reviewer by its effort. None in a review that
+    // an earlier version saved: it is not known there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs_effort: Option<bool>,
     // The rule behind a send-back, and the note's whole text. Later evidence
     // for the same head must not change a note that may already be out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +482,7 @@ impl Intent {
             missing: None,
             waits: None,
             reviewer: None,
+            needs_effort: None,
             rule: None,
             text: None,
             conflict: None,
@@ -576,6 +612,7 @@ impl Order {
                 let mut old = old.planned();
                 // An earlier version saved less of what the note is for.
                 old.objected = old.objected.or_else(|| want.objected.clone());
+                old.needs_effort = want.needs_effort;
                 // The text says which findings those are.
                 old.told_findings.clone_from(&want.told_findings);
                 if let (Some(clash), Some(new)) = (&mut old.clash, &want.clash) {
@@ -806,6 +843,7 @@ fn plan_item(
                 let seat = w.seat();
                 let key = seat.key()?;
                 let is_last = index + 1 == path.stage.len();
+                let needs_effort = doc.rows().is_ok_and(|p| p.needs_effort(row_stage));
                 if let Some(order) = kept {
                     if let Some((worker, binding)) = &order.intent.reviewer
                         && *worker == w
@@ -814,11 +852,21 @@ fn plan_item(
                                 .and_then(|r| r.through())
                                 .is_some_and(|through| row.asked_by(through)))
                         && row
-                            .review_offer(&key, &w, binding, pool.rules, pool.snapshot, refuses)
+                            .review_offer(
+                                &key,
+                                &w,
+                                binding,
+                                pool.rules,
+                                pool.snapshot,
+                                Basis::Bound,
+                                refuses,
+                            )
                             .is_ok()
                     {
                         *last = is_last;
-                        return Ok(Some(order.intent.planned()));
+                        let mut ask = order.intent.planned();
+                        ask.needs_effort = Some(needs_effort);
+                        return Ok(Some(ask));
                     }
                     return Err("the outstanding review does not fit this stage".into());
                 }
@@ -827,7 +875,10 @@ fn plan_item(
                     c.class.complexity,
                     &mut stage_waits,
                     &mut allowance_wait,
-                    |b| row.review_offer(&key, &w, b, pool.rules, pool.snapshot, refuses),
+                    |b| {
+                        let (rules, snapshot) = (pool.rules, pool.snapshot);
+                        row.review_offer(&key, &w, b, rules, snapshot, Basis::Offer, refuses)
+                    },
                 )?;
                 let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
                 let family = b.model.as_deref().map(|m| pool.rules.family(m));
@@ -845,6 +896,7 @@ fn plan_item(
                     ask.answered = ask.answered.filter(|request| *request > through);
                 }
                 ask.reviewer = Some((w, b));
+                ask.needs_effort = Some(needs_effort);
                 ask.stamp = Some(checked.stamp(&seat, c, &row.task));
                 Ok(Some(ask))
             },
@@ -1026,7 +1078,15 @@ pub(super) fn review_claim_offers(
                             effort: offer.effort.clone(),
                         };
                         if row
-                            .review_offer(&key, &worker, &binding, rules, snapshot, refuses)
+                            .review_offer(
+                                &key,
+                                &worker,
+                                &binding,
+                                rules,
+                                snapshot,
+                                Basis::Offer,
+                                refuses,
+                            )
                             .is_ok()
                         {
                             eligible.insert(crate::allowance::Offered {
@@ -1910,6 +1970,15 @@ impl Handling<'_> {
                     j.row.routing.blocked = None;
                     rev = j.save(hub, Some(rev)).await?;
                 }
+                // A repeat of a request that an earlier version sent needs it.
+                if reviewing
+                    && let Some(needs) = want.as_ref().and_then(|i| i.needs_effort)
+                    && let Some(order) = j.row.routing.review.as_mut()
+                    && order.intent.needs_effort != Some(needs)
+                {
+                    order.intent.needs_effort = Some(needs);
+                    rev = j.save(hub, Some(rev)).await?;
+                }
                 continue;
             }
             if reviewing
@@ -1937,6 +2006,7 @@ impl Handling<'_> {
             }
             let order = if same {
                 let mut order = old.unwrap();
+                order.intent.needs_effort = want.as_ref().and_then(|i| i.needs_effort);
                 // An unpublished pick can be authorized again under the new
                 // revision. Preserve its id for any in-flight bridge bind.
                 if (order.revision != rules_doc.revision || by.is_some())
@@ -2070,6 +2140,8 @@ impl Handling<'_> {
                     }
                 }
                 Delivery::Pending => continue,
+                // The order stays, so that the next pick supersedes it.
+                Delivery::Superseded => return Ok(ControlFlow::Continue(())),
                 Delivery::Refused(why) => {
                     *j.row.routing.slot(slot) = None;
                     // The bridge judged no bind, so the operator's step stands.
@@ -2152,6 +2224,52 @@ impl Handling<'_> {
                 .retain(|(w, held)| w != step.worker || held != b);
         }
         Ok(evidence)
+    }
+
+    /// Whether a review that needs an effort still has its reviewer at it. A
+    /// bind that was written once can have been followed by another.
+    async fn holds_effort(&self, hub: &dyn Hub, proofs: &Proofs, order: &Order) -> Result<bool> {
+        let intent = &order.intent;
+        let Some((w, b)) = intent
+            .reviewer
+            .as_ref()
+            .filter(|_| intent.action == "review")
+        else {
+            return Ok(true);
+        };
+        let needs = match intent.needs_effort {
+            Some(needs) => needs,
+            // Its stage is not on record. Any that its reviewer could have by the
+            // rules that it was picked by counts, and so do rules that are gone.
+            None => {
+                let doc = PolicyDoc::read_at(hub, order.revision).await;
+                let rows = doc.as_ref().and_then(|d| d.rows().ok());
+                rows.is_none_or(|p| p.role_needs_effort(&w.role))
+            }
+        };
+        if !needs {
+            return Ok(true);
+        }
+        let mut now = Snapshot::default();
+        if let Some(unread) = unread_worker(hub, w).await? {
+            return Err(unread.into());
+        }
+        if let Some(doc) = hub.doc_get(&closing::doc_key(&w.seat())?).await? {
+            if !closing::is_of(&doc.value, w) {
+                // A pick goes by its bindings all the same, and would choose this
+                // one again. The task waits until the document is put right.
+                let seat = w.seat().written();
+                let why = format!("the document of {seat} names another task");
+                return Err(Unreadable(why).into());
+            }
+            now.seat(doc.value)?;
+        }
+        let holds = proofs.holds(w, b, &now);
+        if !holds {
+            // The next pick has to see what is bound now.
+            self.reading.end();
+        }
+        Ok(holds)
     }
 
     async fn deliver(
@@ -2244,12 +2362,25 @@ impl Handling<'_> {
                                     .retain(|(w, held)| w != step.worker || held != b);
                                 return Ok(Delivery::Refused(why.to_owned()));
                             }
+                        } else if b.effort.is_some() {
+                            // The reply does not say what was bound. Send no
+                            // request before the document has this very effort.
+                            let evidence =
+                                reconcile((hub, &self.reading), &step, "", &mut None).await?;
+                            match evidence {
+                                Evidence::Written => (),
+                                Evidence::Voided => return Ok(Delivery::Refused(String::new())),
+                                Evidence::Unknown => bail!("the bind's effort is not acknowledged"),
+                            }
                         }
                     }
                 }
             }
             if order.bind {
                 j.row.routing.waiting = None;
+            }
+            if !self.holds_effort(hub, &j.row.proofs, order).await? {
+                return Ok(Delivery::Superseded);
             }
             check(*rev).await?;
             hub.publish(decision).await?;
@@ -2262,6 +2393,10 @@ impl Handling<'_> {
             let seq = if let Some(seq) = published(hub, &note, Some(to)).await? {
                 seq
             } else {
+                // The binding can have changed since the decision went out.
+                if !self.holds_effort(hub, &j.row.proofs, order).await? {
+                    return Ok(Delivery::Superseded);
+                }
                 self.notes.send(hub, to, note).await?
             };
             if order.intent.action == "signoff" {

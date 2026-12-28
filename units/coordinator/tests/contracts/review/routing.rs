@@ -286,8 +286,16 @@ async fn final_history(p: &Player, bindings: Value) {
         .unwrap();
 }
 
+/// The binding of this event as the bridge's document has it. The event has the
+/// effort beside it.
+fn stored(event: &Message) -> Value {
+    let mut binding = event.body["binding"].clone();
+    binding["effort"] = event.body["effort"].clone();
+    binding
+}
+
 async fn bound_astra(p: &Player) {
-    final_history(p, json!([effort(42, "high").body["binding"]])).await
+    final_history(p, json!([stored(&effort(42, "high"))])).await
 }
 
 // Independently assemble the #2410 inputs at the receipt boundary. Compare
@@ -487,7 +495,7 @@ async fn constrained_final_requires_consistent_effort_on_the_current_binding() {
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
         let mut event = effort(40, "high");
-        let mut b = event.body["binding"].clone();
+        let mut b = stored(&event);
         match case {
             "cold" | "proposed" => (),
             "stale" => {
@@ -539,9 +547,12 @@ async fn constrained_final_requires_consistent_effort_on_the_current_binding() {
             bound_astra(&p).await;
         }
         play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
-        assert_eq!(asks(&p).len(), 1, "{case}");
+        // The bridge's document alone serves, whatever is said of another binding.
+        let served = matches!(case, "proposed" | "stale" | "host" | "rebound");
+        assert_eq!(asks(&p).len(), 1 + usize::from(served), "{case}");
         assert_eq!(all(&p, "req.bridge.bind").len(), 1, "{case}");
-        assert_eq!(decisions(&p, "escalate").len(), 1, "{case}");
+        let escalated = decisions(&p, "escalate").len();
+        assert_eq!(escalated, usize::from(!served), "{case}");
         assert!(answering.findings().is_empty());
     }
 }
@@ -552,7 +563,7 @@ async fn seat_effort_cannot_fill_in_a_missing_or_low_receipt_effort() {
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
-        bound_astra(&p).await;
+        final_history(&p, json!([stored(&effort(40, "xhigh"))])).await;
         play(&ctx, &effort(40, "xhigh")).await;
         play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
         let mut final_reply = receipt(&asks(&p)[1], 42, ASTRA, "clean");
@@ -637,7 +648,8 @@ async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
-        bound_astra(&p).await;
+        // A binding from before the bridge kept the effort.
+        final_history(&p, json!([effort(42, "high").body["binding"]])).await;
         let sol = receipt(&asks(&p)[0], 41, SOL, "clean");
         for event in [sol, effort(42, "low"), effort(43, "high")] {
             for _ in 0..2 {
@@ -677,10 +689,7 @@ async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes
             "bridge.host-b",
             &format!("doc.bridge.seat.{}", worker.key().unwrap()),
             |d| {
-                d["bindings"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(high.body["binding"].clone());
+                d["bindings"].as_array_mut().unwrap().push(stored(&high));
             },
         )
         .await;
@@ -954,7 +963,7 @@ async fn a_revision_retires_a_pending_final_and_uses_the_new_policy() {
     let mut carbon = next.body["binding"].clone();
     carbon["number"] = json!(1);
     carbon["model"] = json!(CARBON);
-    final_history(&p, json!([carbon, next.body["binding"]])).await;
+    final_history(&p, json!([carbon, stored(&next)])).await;
     revise(&p, "rules", "doc.rules.rules", |r| r["review"] = policy(14)).await;
     play(&ctx, &next).await;
     play(&ctx, &changed(43)).await;
@@ -1442,3 +1451,6 @@ mod text_edits;
 
 #[path = "routing/contract_read.rs"]
 mod contract_read;
+
+#[path = "routing/effort.rs"]
+mod effort_offers;

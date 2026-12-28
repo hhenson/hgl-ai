@@ -76,7 +76,7 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
-    /// A reviewer's turn failed for the same reason again, and does not go out
+    /// Its turn failed for the same reason again, and does not go out
     /// again (#5302).
     Repeated {
         /// How many failed turns had this reason since the last clean turn.
@@ -645,7 +645,7 @@ impl Handling<'_> {
                 return Ok(());
             }
             *tries = last.map_or(0, |f| f.tries);
-            let repeated = last.and_then(|f| failed::repeated(f, &m.body));
+            let repeated = row.repeated(&worker, &m.body);
             let prep_again = failed::prep_failed(&m.body)
                 && last.is_some_and(|f| f.unprepared >= failed::UNPREPARED);
             if let Some((head, times)) = unready {
