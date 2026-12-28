@@ -115,9 +115,6 @@ pub async fn start(
     let running = Service::new("builder", env!("CARGO_PKG_VERSION"), hub.clone())
         .boot(boot, Some(host))
         .read_only(&["log", "artifact"])
-        // It runs one configured artifact target. Shared work is for the other builders,
-        // in standby and drain too (hgl-ai#6346).
-        .addressed_only()
         .start(intake)
         .await?;
     Ok((
@@ -506,12 +503,6 @@ impl Worker {
         progress();
         service.stop().await?;
         result
-    }
-
-    /// Open admission, as [`Self::run`] does after its recovery.
-    #[cfg(all(test, unix))]
-    pub(crate) fn activate(&self) {
-        self.site.activate();
     }
 
     pub fn handover(&self) -> impl FnOnce() + use<> {
