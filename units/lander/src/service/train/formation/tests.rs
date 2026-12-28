@@ -66,26 +66,32 @@ fn member(pr: u64, unit: &str) -> (LandAsk, Judged) {
     )
 }
 
-#[tokio::test(start_paused = true)]
-async fn one_gate_uses_the_published_base_and_tip_while_the_next_train_grows() -> Result<()> {
+/// A train of one member for each of these units, its last tip and its gate.
+fn gated(units: &[impl AsRef<str>]) -> Result<(Train, Tip, TrainGate)> {
     let mut train = Train {
         gate: true,
         ..Train::default()
     };
-    let mut ready = Vec::new();
-    let mut last = None;
-    for (pr, unit) in (1..).zip(["bravo", "kit", "contracts", "alpha", "bravo"]) {
-        let (ask, mut judged) = member(pr, unit);
+    let (mut last, mut members) = (None, Vec::new());
+    for (pr, unit) in (1..).zip(units) {
+        let (ask, mut judged) = member(pr, unit.as_ref());
         last = Some(Tip::new(&judged, &ask)?);
-        ready.push(train.admit(&ask, format!("visit-{pr}"), &mut judged)?);
+        members.push(train.admit(&ask, format!("visit-{pr}"), &mut judged)?);
     }
-    let tip = last.unwrap();
+    let tip = last.context("no member")?;
     let gate = TrainGate {
-        members: ready.clone(),
+        members,
         platforms: tip.platforms.clone(),
         search: None,
         restart: None,
     };
+    Ok((train, tip, gate))
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_gate_uses_the_published_base_and_tip_while_the_next_train_grows() -> Result<()> {
+    let (mut train, tip, gate) = gated(&["bravo", "kit", "contracts", "alpha", "bravo"])?;
+    let mut ready = gate.members.clone();
     assert_eq!(gate.members[4].overlaps, [1]);
     assert_eq!(gate.after(), 99);
     let request = gate.request()?;
@@ -159,25 +165,8 @@ async fn one_gate_uses_the_published_base_and_tip_while_the_next_train_grows() -
 /// Nine files that each fit, and that one batch refuses together.
 #[tokio::test(start_paused = true)]
 async fn the_plans_of_many_units_are_read_in_groups_that_fit() -> Result<()> {
-    let mut train = Train {
-        gate: true,
-        ..Train::default()
-    };
     let units: Vec<_> = (1..=9).map(|n| format!("u{n}")).collect();
-    let mut members = Vec::new();
-    let mut last = None;
-    for (pr, unit) in (1..).zip(&units) {
-        let (ask, mut judged) = member(pr, unit);
-        last = Some(Tip::new(&judged, &ask)?);
-        members.push(train.admit(&ask, format!("visit-{pr}"), &mut judged)?);
-    }
-    let tip = last.unwrap();
-    let gate = TrainGate {
-        members,
-        platforms: Vec::new(),
-        search: None,
-        restart: None,
-    };
+    let (_, tip, gate) = gated(&units)?;
     let asked = std::cell::RefCell::new(Vec::new());
     let read = async |files: &[String]| {
         ensure!(
