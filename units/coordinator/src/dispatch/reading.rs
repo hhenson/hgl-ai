@@ -517,6 +517,7 @@ impl Reading {
             .iter()
             .map(|(task, &pr)| ((task.repo.as_str(), pr), task))
             .collect();
+        let mut today = None;
         for pr in self.pulls(hub).await?.open() {
             // State can be behind the end that made this room. Its link can
             // be on the task document alone while the PR still looks open.
@@ -528,7 +529,11 @@ impl Reading {
                 if !ends.contains_key(task) {
                     ends.insert(task.clone(), self.row(hub, task).await?);
                 }
-                if ends[task].closing.released(pr.number, folded) {
+                let evt = match today {
+                    Some(evt) => evt,
+                    None => *today.insert(Origin::today(hub).await?),
+                };
+                if ends[task].closing.released(pr.number, folded, &evt) {
                     continue;
                 }
             }

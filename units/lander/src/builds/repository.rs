@@ -73,6 +73,33 @@ fn changes_recipe(paths: &BTreeSet<String>) -> bool {
 }
 
 impl Change {
+    /// A unit train asks for full path coverage, even if changes cancel
+    /// out at the tip. The builder still chooses just one trigger there.
+    pub(crate) fn unit_train(
+        tests: &str,
+        earlier: &[crate::tier::MemberPaths],
+        next: &crate::tier::MemberPaths,
+        compared: &BTreeSet<String>,
+    ) -> Result<Self> {
+        let tests = Tests::parse(tests)?;
+        let cut = |paths| tests.release.as_ref().is_some_and(|r| r.cut(paths));
+        let nightly = cut(compared);
+        for member in earlier.iter().chain([next]) {
+            for paths in [&member.branch, &member.merged] {
+                if !earlier.is_empty() && changes_recipe(paths) {
+                    return Err(crate::standing::on(5, "a recipe change needs its own gate"));
+                }
+                if cut(paths) != nightly {
+                    return Err(crate::standing::on(
+                        5,
+                        "release and pull-request triggers need separate gates",
+                    ));
+                }
+            }
+        }
+        Self::from_tests(tests, compared)
+    }
+
     /// A single comparison can cover a union only while all its paths
     /// remain visible. Park the member that would hide one from the builder.
     pub(crate) fn union(

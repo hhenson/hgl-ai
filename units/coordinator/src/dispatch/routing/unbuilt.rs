@@ -103,7 +103,7 @@ impl Unbuilt {
                 && a["ref"].as_str().is_some_and(|id| id > self.build.as_str())
         });
         let passed = row.review.newest_ready();
-        asked || passed.is_some_and(|(at, _)| at > self.trigger)
+        asked || passed.is_some_and(|(at, _)| at.seq > self.trigger)
     }
 }
 
@@ -147,7 +147,7 @@ impl Handling<'_> {
         if history.is_none_or(|h| h.cleared || h.current.is_none()) {
             return Ok(Back::Unbound);
         }
-        let passed = row.review.newest_ready().map(|(at, _)| at);
+        let passed = row.review.newest_ready().map(|(at, _)| at.seq);
         let last = row.refused_builds.get_or_insert_default();
         if passed.is_some_and(|at| at > last.at) {
             last.times = 0;

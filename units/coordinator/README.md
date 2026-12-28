@@ -206,7 +206,9 @@ list while the bind of its earlier lifetime has no answer to its void.
 
 Each bind of a task whose issue was opened again after its end has `life`, the
 EVT place of that opening, also for a worker first bound after it (#4450). The
-tree unit refuses the task's place to an earlier life. A void has none.
+tree unit refuses the task's place to an earlier life. A void has none. A land ask
+has the `life` that its step was saved with, on each try (#5250). A step from before
+that names none.
 
 A host in that list takes no new task, so a silent bridge does not fill N. If no
 other account can take the task, its `park` says so with the word `hold`. Only
@@ -1459,7 +1461,16 @@ that a request, a send-back or a landing step rests on, the first place of each
 land ask, an operator's drop and an answer that ended an ask (#6119). A refusal
 or a review of an earlier EVT says nothing of a visit that began in a later one.
 The judge of a review knows no EVT. It gets the places as they are while all are
-of one EVT, and else numbers in the same order. What the forge said of a pull
+of one EVT, and else numbers in the same order. The start and the end of a lifetime,
+the openings of its issue and pull requests, and a landing that is kept for one of
+them are ordered so too (#6238). A landing from before its pull request opened
+again in this lifetime is of the one before, however late it comes. An event can
+still show an earlier opening, so such a landing is kept and judged again. The
+record of an end and a decision on the review inputs have a part of their own in
+their ID, since a place comes again in a later EVT. State's documents name no EVT.
+An end takes a pull request off the count that state still shows open only where
+the end is of today's EVT, and the document is older or folded less far. What the
+forge said of a pull
 request is folded in that order too, and an event keeps its own entry where one of
 a later EVT has the same place.
 

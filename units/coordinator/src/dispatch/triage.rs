@@ -272,7 +272,18 @@ impl Passes {
     }
 }
 
+/// Whether the last pass is the automatic one that this place starts.
+pub(super) async fn began(hub: &dyn Hub, repo: &str, place: u64) -> Result<bool> {
+    let last = Passes::read(hub, repo).await?.0.pass;
+    Ok(last.is_some_and(|p| p.cause == DAILY && p.first() == place))
+}
+
 impl Pass {
+    /// The place of the event that started it first, also after a retry.
+    fn first(&self) -> u64 {
+        self.retry_of.unwrap_or(self.place)
+    }
+
     fn due(&self) -> Option<hgl_ai_kit::clock::Time> {
         self.retry_at.as_deref().and_then(parse_stamp)
     }
@@ -524,14 +535,7 @@ impl Handling<'_> {
                 && let Some(count) = pass.opened
             {
                 let times = (pass.at.as_str(), end.at.as_str());
-                expected::ended(
-                    hub,
-                    &before.repo,
-                    pass.retry_of.unwrap_or(pass.place),
-                    times,
-                    count,
-                )
-                .await?;
+                expected::ended(hub, &before.repo, pass.first(), times, count).await?;
             }
             let (rules, _) = rules_now(hub).await?;
             self.settle_passes(hub, &rules, (before, passes), Some(revision), m)
@@ -621,6 +625,9 @@ impl Handling<'_> {
         let Ok(to) = seat(rules) else {
             return Ok(false);
         };
+        if let Some(last) = passes.pass.as_ref().filter(|p| p.cause == DAILY) {
+            expected::started(hub, &passes.repo, last.first()).await?;
+        }
         let opened = std::mem::take(&mut passes.opened).len();
         let pass = Pass {
             note: note_id(&m.env.id, &passes.repo),

@@ -281,13 +281,46 @@ fn covers<'a>(row: &GateUnit, needed: impl IntoIterator<Item = &'a str>) -> Resu
     }
 }
 
+fn member_scope(
+    repo: &str,
+    rows: &Value,
+    primary: &str,
+    paths: &crate::tier::MemberPaths,
+) -> Result<()> {
+    for side in [&paths.branch, &paths.merged] {
+        if side.is_empty() || plan::unit_of(repo, rows, side)? != primary {
+            return Err(blocked("train member changes target on merge"));
+        }
+    }
+    Ok(())
+}
+
 impl Source<'_> {
+    /// The combined review scope can hide a different primary on one
+    /// side of the merge, in particular a lock file in a kit refresh.
+    pub(crate) async fn member_targets(
+        &self,
+        primary: &str,
+        paths: &crate::tier::MemberPaths,
+    ) -> Result<Vec<GateUnit>> {
+        member_scope(self.repo, plan::rows(self.file, self.repo), primary, paths)?;
+        if let Some(program) = self.checks {
+            self.confirm(program, primary, &paths.fork, &self.staged.head)
+                .await?;
+        }
+        // Check the first-parent change and its own before/after inventory.
+        self.targets(primary).await
+    }
+
     /// Every target of a change of `primary`, which is the first.
     pub(crate) async fn targets(&self, primary: &str) -> Result<Vec<GateUnit>> {
         let rows = plan::rows(self.file, self.repo);
         match self.checks {
             _ if plan::whole(rows) => {}
-            Some(program) => self.confirm(program, primary).await?,
+            Some(program) => {
+                self.confirm(program, primary, &self.staged.main, &self.staged.merge)
+                    .await?
+            }
             None if plan::is_area(primary) => {
                 let why = format!(
                     "a change of {primary}/ needs the installed checks: set lander.checks \
@@ -351,7 +384,7 @@ impl Source<'_> {
 
     /// The installed `checks` has to see the areas that the lander sees in the
     /// exact merge. It is asked as the builder asks it (units/builder/src/lane).
-    async fn confirm(&self, program: &Path, primary: &str) -> Result<()> {
+    async fn confirm(&self, program: &Path, primary: &str, from: &str, to: &str) -> Result<()> {
         let list = self
             .ws
             .run_checked_limited(
@@ -362,8 +395,8 @@ impl Source<'_> {
                     "--no-renames",
                     "--ignore-submodules=none",
                     "--no-ext-diff",
-                    &self.staged.main,
-                    &self.staged.merge,
+                    from,
+                    to,
                     "--",
                 ],
                 "the change's path list",
@@ -454,6 +487,27 @@ impl Source<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kit_refresh_cannot_hide_a_lock_only_branch_or_merge() {
+        let rows = json!({"kit":{}, "alpha":{}});
+        let mut paths = crate::tier::MemberPaths {
+            fork: "f".repeat(40),
+            branch: BTreeSet::from(["kit/Cargo.toml".into()]),
+            merged: BTreeSet::from(["units/alpha/Cargo.lock".into()]),
+        };
+        assert_eq!(
+            plan::unit_of("demo", &rows, &paths.combined()).unwrap(),
+            KIT
+        );
+        assert!(member_scope("demo", &rows, KIT, &paths).is_err());
+        std::mem::swap(&mut paths.branch, &mut paths.merged);
+        assert!(member_scope("demo", &rows, KIT, &paths).is_err());
+        paths.branch.insert("kit/Cargo.lock".into());
+        member_scope("demo", &rows, KIT, &paths).unwrap();
+        paths.merged.clear();
+        assert!(member_scope("demo", &rows, KIT, &paths).is_err());
+    }
 
     fn ends_ask(e: &anyhow::Error) -> bool {
         e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end)

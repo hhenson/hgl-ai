@@ -265,6 +265,7 @@ struct Judged {
     /// planned does neither.
     on_top: bool,
     change: Option<Changes>,
+    member_paths: Option<crate::tier::MemberPaths>,
     /// The staged merge that its gate is to stand on, with the requests under it.
     base: Option<(String, Vec<String>)>,
     /// A later ask can stand on this one, as far as its gate goes.
@@ -2924,7 +2925,7 @@ impl Lander {
             head: &ask.head,
             main,
         };
-        let paths = match remotes.landing_paths(target, &staged.merge, stage).await {
+        let changes = match remotes.landing_changes(target, &staged.merge, stage).await {
             Ok(paths) => paths,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(1, Err(e));
@@ -2932,6 +2933,7 @@ impl Lander {
             }
             Err(e) => return Err(e),
         };
+        let paths = changes.combined();
         let chosen = match landing_file(s) {
             Ok(file) => choose(ws, &ask.repo, &file, &paths, [main, &staged.merge])
                 .await?
@@ -2954,7 +2956,14 @@ impl Lander {
             staged: &staged,
             checks: s.checks.as_deref(),
         };
-        let gate = match Box::pin(source.targets(&unit)).await {
+        let targets = if lane.train.is_some() && !plan::whole(&j.rows) {
+            let result = source.member_targets(&unit, &changes).await;
+            j.member_paths = Some(changes);
+            result
+        } else {
+            Box::pin(source.targets(&unit)).await
+        };
+        let gate = match targets {
             Ok(targets) => {
                 j.targets = targets;
                 let own = lane.gates.iter().filter(|row| row.request == ask.request);
@@ -3938,6 +3947,7 @@ async fn changed(remotes: &Remotes, s: &Settings, ask: &LandAsk, main: &str) -> 
         .await?;
     ensure!(head.as_ref() == Some(&ask.head), "the head moved");
     let (tree, paths) = remotes.merged_paths(main, &ask.head, Stage::Single).await?;
+    let paths = paths.combined();
     let file = landing_file(s)?;
     let unit = choose(ws, &ask.repo, &file, &paths, [main, &tree]).await??;
     Ok(Changes { unit, paths })
