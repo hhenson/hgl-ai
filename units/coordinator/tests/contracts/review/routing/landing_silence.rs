@@ -18,14 +18,14 @@ async fn health(ctx: &Ctx) -> (Level, String) {
     (check.level, check.detail)
 }
 /// Every try of an ask, with those that the hub takes for a repeat.
-fn tries(p: &Player) -> Vec<String> {
+pub(crate) fn tries(p: &Player) -> Vec<String> {
     let mut calls = p.hub.sent_calls();
     calls.retain(|(subject, _)| subject.starts_with("req.lander.land"));
     calls.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Handle this while the lander is silent: one wait for its reply at most.
-async fn unheard(p: &Player, ctx: &Ctx, m: &Message) {
+pub(crate) async fn unheard(p: &Player, ctx: &Ctx, m: &Message) {
     let sent = tries(p).len();
     let d = lands();
     let mut turn = std::pin::pin!(d.handle(ctx, m));

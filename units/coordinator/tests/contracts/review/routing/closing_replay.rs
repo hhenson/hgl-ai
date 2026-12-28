@@ -612,3 +612,278 @@ async fn an_old_pr_that_landed_does_not_come_back() {
     assert!(row.choice.is_err());
     assert!(answering.findings().is_empty());
 }
+
+/// A step keeps the life that it was made in, and one that an earlier version saved
+/// names none, whatever the row says by the next try (#5250).
+#[tokio::test]
+async fn a_land_ask_goes_out_again_with_the_life_that_its_step_saved() {
+    use super::super::landing::{
+        asked as landings, give,
+        silence::{tries, unheard},
+    };
+    for marked in [true, false] {
+        let (mut p, unit, ctx, _) = setup_route(14, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let events = same_pr(&p, closure(), true);
+        fold(&p, &events[6]).await;
+        for m in &events {
+            give(&ctx, m).await;
+        }
+        let life = events[2].place.seq;
+        drop(answering);
+        // The lander is not running.
+        let clean = receipt(&asks(&p)[0], 200, NEON, "clean");
+        unheard(&p, &ctx, &clean).await;
+        assert_eq!(landings(&p)[0].body, json!({"life":life}));
+        revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+            d["row"]["closing"]["started"] = json!(life - 1);
+            if !marked {
+                let land = &mut d["row"]["routing"]["land"];
+                land["request"] = json!("older-ask");
+                land.as_object_mut().unwrap().remove("life");
+            }
+        })
+        .await;
+        for seq in [201, 202] {
+            p.clock.advance(chrono::Duration::seconds(300));
+            unheard(&p, &ctx, &changed(seq)).await;
+        }
+        let ids = tries(&p);
+        assert_eq!(ids.len(), 3, "{marked}");
+        assert_eq!(ids[1], ids[2], "{marked}");
+        assert_eq!(ids[0] == ids[1], marked);
+        let last = landings(&p).pop().unwrap();
+        assert_eq!(last.env.id, ids[2], "{marked}");
+        let body = if marked {
+            json!({"life":life})
+        } else {
+            json!({})
+        };
+        assert_eq!(last.body, body, "{marked}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// EVT is made again between the end and the opening, whose places are then below
+/// those of the end or the same (#6238).
+#[tokio::test]
+async fn an_opening_in_a_later_evt_starts_a_lifetime_whatever_its_place() {
+    use super::super::landing::restored::{remake, unmark};
+    for (at, marked) in [(20, true), (60, true), (20, false), (60, false)] {
+        let why = format!("{at} {marked}");
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        // The PR closes at the place where it opens again.
+        play(&ctx, &pull(at + 2, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(60, "issue-closed")).await;
+        assert!(ended(&ctx).await, "{why}");
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        play(&ctx, &issue(at, "issue-opened")).await;
+        assert!(!ended(&ctx).await, "{why}");
+        labels(&p, &ctx, at + 1, "demo", 12, "sensitive").await;
+        play(&ctx, &pr(at + 2, "opened-with-files", HEAD, Some(12))).await;
+        assert_eq!(one(&ctx).await.pr, Some(40), "{why}");
+        // In one EVT the place alone still tells: an older closure ends nothing.
+        play(&ctx, &pull(at + 4, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(at - 1, "issue-closed")).await;
+        assert!(!ended(&ctx).await, "{why}");
+        // The two ends are at one place, or not.
+        play(&ctx, &issue(at.max(55) + 5, "issue-closed")).await;
+        assert!(ended(&ctx).await, "{why}");
+        assert_eq!(decisions(&p, "closed").len(), 1, "{why}");
+        let mut notes = all(&p, "note.closed");
+        assert_eq!(notes.len(), 2, "{why}");
+        let last = notes.pop().unwrap();
+        assert_ne!(last.env.id, notes[0].env.id, "{why}");
+        assert_eq!(last.env.to, notes[0].env.to, "{why}");
+    }
+}
+
+/// The landing is of an earlier EVT than the PR's new opening, at a higher place or
+/// at the same one.
+#[tokio::test]
+async fn a_kept_landing_of_an_earlier_evt_does_not_land_a_pr_that_opened_since() {
+    use super::super::landing::restored::{remake, unmark};
+    for (at, marked) in [(80, true), (32, true), (80, false), (32, false)] {
+        let why = format!("{at} {marked}");
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        play(&ctx, &landed(at, Some(12), Some(40))).await;
+        assert!(!ended(&ctx).await, "{why}");
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        play(&ctx, &pr(32, "opened-with-files", HEAD, Some(12))).await;
+        assert!(!ended(&ctx).await, "{why}");
+        play(&ctx, &landed(33, Some(12), Some(40))).await;
+        assert!(ended(&ctx).await, "{why}");
+        assert_eq!(decisions(&p, "landed")[0].body["trigger"], 33, "{why}");
+    }
+}
+
+/// The old landing comes only when its PR has opened again, by an `unskip`.
+#[tokio::test]
+async fn a_landing_of_an_earlier_evt_that_comes_late_ends_and_corrects_nothing() {
+    use super::super::landing::restored::{kept, remake};
+    for (at, names_pr) in [(80, true), (32, true), (80, false)] {
+        let why = format!("{at} {names_pr}");
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        let old = kept(&p, landed(at, Some(12), names_pr.then_some(40)));
+        remake(&p);
+        play(&ctx, &pr(32, "opened-with-files", HEAD, Some(12))).await;
+        play(&ctx, &old).await;
+        assert!(!ended(&ctx).await, "{why}");
+        play(&ctx, &pull(34, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(35, "issue-closed")).await;
+        assert!(ended(&ctx).await, "{why}");
+        play(&ctx, &old).await;
+        assert!(decisions(&p, "landed").is_empty(), "{why}");
+        // One of this lifetime still corrects the end.
+        play(&ctx, &landed(36, Some(12), Some(40))).await;
+        assert_eq!(decisions(&p, "landed")[0].body["trigger"], 36, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_landing_kept_with_a_pr_before_its_task_was_known_is_of_its_own_lifetime() {
+    use super::super::landing::restored::remake;
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &at(second(landed(80, None, None)), NEXT)).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    assert!(ended(&ctx).await);
+    remake(&p);
+    play(&ctx, &issue(20, "issue-opened")).await;
+    play(&ctx, &second(pr(32, "opened-with-files", NEXT, Some(12)))).await;
+    assert!(!ended(&ctx).await);
+    play(&ctx, &at(landed(33, None, Some(41)), NEXT)).await;
+    assert!(ended(&ctx).await);
+    assert_eq!(decisions(&p, "landed")[0].body["trigger"], 33);
+}
+
+/// The stop comes while a lifetime reads its events, and EVT is made again.
+#[tokio::test]
+async fn a_lifetime_reads_a_later_evt_from_its_start() {
+    use super::super::landing::restored::remake;
+    for marked in [true, false] {
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+            let closing = &mut d["row"]["closing"];
+            closing["replay"] = json!(60);
+            if marked {
+                closing["replay_in"] = closing["started_in"].clone();
+            }
+        })
+        .await;
+        remake(&p);
+        let mut events = [
+            pr(0, "opened-with-files", HEAD, Some(12)),
+            pr(0, "read", HEAD, Some(12)),
+        ];
+        for (n, m) in events.iter_mut().enumerate() {
+            m.env.id = format!("fresh-{n}");
+            inject(&p, m);
+        }
+        if !marked {
+            // Its place is no sign: today's EVT has come as far.
+            upgrade(&p, 60);
+        }
+        // The first is not delivered before the second.
+        play(&ctx, &events[1]).await;
+        assert_eq!(one(&ctx).await.pr, Some(40), "{marked}");
+    }
+}
+
+/// The forge states a Ready's supplement as an opening, too, and that can come first.
+#[tokio::test]
+async fn a_landing_counts_from_the_earliest_opening_that_is_known() {
+    for landing_first in [true, false] {
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        play(&ctx, &pr(50, "opened-with-files", HEAD, Some(12))).await;
+        let landing = landed(40, Some(12), Some(40));
+        let opening = pr(32, "opened", HEAD, Some(12));
+        let order = if landing_first {
+            [&landing, &opening]
+        } else {
+            [&opening, &landing]
+        };
+        play(&ctx, order[0]).await;
+        assert!(!ended(&ctx).await, "{landing_first}");
+        play(&ctx, order[1]).await;
+        assert!(ended(&ctx).await, "{landing_first}");
+        assert_eq!(decisions(&p, "landed")[0].body["trigger"], 40);
+    }
+}
+
+#[tokio::test]
+async fn a_landing_that_names_no_pr_is_judged_by_the_pr_that_it_comes_to_match() {
+    use super::super::landing::restored::remake;
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    play(&ctx, &issue(30, "issue-opened")).await;
+    play(&ctx, &second(pr(31, "opened-with-files", NEXT, Some(12)))).await;
+    // At the head of the PR that is not followed.
+    play(&ctx, &landed(80, Some(12), None)).await;
+    remake(&p);
+    play(&ctx, &pull(29, 41, "pull-request-closed")).await;
+    play(&ctx, &pr(32, "opened-with-files", HEAD, Some(12))).await;
+    assert!(!ended(&ctx).await);
+    play(&ctx, &landed(34, Some(12), Some(40))).await;
+    assert!(ended(&ctx).await);
+    assert_eq!(decisions(&p, "landed")[0].body["trigger"], 34);
+}
+
+/// The landing was set apart from the PR of an earlier lifetime at the same head.
+#[tokio::test]
+async fn a_landing_that_names_no_pr_can_come_to_match_a_new_one() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    play(&ctx, &issue(30, "issue-opened")).await;
+    play(&ctx, &pr(50, "opened-with-files", HEAD, Some(12))).await;
+    play(&ctx, &landed(40, Some(12), None)).await;
+    assert!(!ended(&ctx).await);
+    // What came before it is delivered late. Both PRs are open until the merge.
+    let opened = second(pr(32, "opened-with-files", HEAD, Some(12)));
+    let refused = service().handle(&ctx, &opened).await;
+    assert!(matches!(refused, Handled::Refused(_)), "{refused:?}");
+    assert!(!ended(&ctx).await);
+    let merged = service()
+        .handle(&ctx, &pull(39, 41, "pull-request-merged"))
+        .await;
+    assert_eq!(merged, Handled::Done);
+    assert!(ended(&ctx).await);
+    assert_eq!(decisions(&p, "landed")[0].body["trigger"], 40);
+}
+
+#[tokio::test]
+async fn a_landing_that_only_counts_again_hides_no_second_open_pr() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    play(&ctx, &issue(30, "issue-opened")).await;
+    play(&ctx, &second(pr(31, "opened-with-files", HEAD, Some(12)))).await;
+    // Of PR 40, at a head that it does not have.
+    play(&ctx, &at(landed(40, Some(12), Some(40)), NEXT)).await;
+    let opened = service()
+        .handle(&ctx, &pr(32, "opened-with-files", HEAD, Some(12)))
+        .await;
+    assert_eq!(opened, Handled::Refused("conflicting PR for task".into()));
+    assert!(!ended(&ctx).await);
+    assert!(decisions(&p, "landed").is_empty());
+}

@@ -36,8 +36,20 @@ async fn state(p: &Player, ctx: &Ctx) -> (Value, u64, usize) {
     (doc.value, doc.revision.0, p.hub.sent_calls().len())
 }
 
+/// The step without the part of each decision's ID that is new each time.
+fn decided(step: &ReviewDecision) -> Value {
+    let mut step = json!(step);
+    assert!(step["mark"].is_string(), "{step}");
+    step["mark"].take();
+    if let Some(old) = step["supersedes"].as_str() {
+        let parts = old.split('-').filter(|part| part.len() != 16);
+        step["supersedes"] = json!(parts.collect::<Vec<_>>());
+    }
+    step
+}
+
 /// A second push of a task under way, from its comparison to its Ready.
-async fn second_push(beside: bool) -> (Vec<ReviewDecision>, Vec<(String, Value, Value)>) {
+async fn second_push(beside: bool) -> (Vec<Value>, Vec<(String, Value, Value)>) {
     let (p, ctx, _a) = joined().await;
     let mut push = pr(7, "synchronized-with-files", NEXT, None);
     push.body["whole"] = json!(true);
@@ -57,7 +69,7 @@ async fn second_push(beside: bool) -> (Vec<ReviewDecision>, Vec<(String, Value, 
             }
         }
         play(&ctx, &m).await;
-        steps.push(one(&ctx).await);
+        steps.push(decided(&one(&ctx).await));
     }
     // A request's own ID is new each time, so compare what was decided.
     let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
@@ -68,7 +80,7 @@ async fn second_push(beside: bool) -> (Vec<ReviewDecision>, Vec<(String, Value, 
 #[tokio::test]
 async fn a_task_is_decided_beside_the_deputy_as_without_it() {
     let alone = second_push(false).await;
-    assert_eq!(alone.0.last().unwrap().choice.as_ref().unwrap().head, NEXT);
+    assert_eq!(alone.0.last().unwrap()["choice"]["Ok"]["head"], NEXT);
     assert_eq!(second_push(true).await, alone);
 }
 

@@ -1505,3 +1505,37 @@ async fn repeated_bind_refusals_are_no_progress() {
     assert_eq!(alerts[0].body["cause"], "progress");
     assert!(answering.findings().is_empty());
 }
+
+#[tokio::test]
+async fn a_wait_first_seen_with_an_offer_under_way_counts_from_then() {
+    let (mut p, unit, ctx, m) = setup().await;
+    // One account alone, so that the bind has no other to go to.
+    revise(&p, "rules", "doc.rules.rules", |rules| {
+        let models = &mut rules["mix"][0]["models"];
+        models.as_array_mut().unwrap().truncate(1);
+        models[0]["accounts"] = json!(["claude-a"]);
+    })
+    .await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let _answering = p.answer_requests(&unit).await;
+    let first = dispatch().handle(&ctx, &m).await;
+    assert_eq!(first, Handled::Refused("tree in use".into()));
+    let mut monitor = Monitor::default();
+    let pool = "doc.coordinator.pool";
+    revise(&p, "coordinator", pool, |d| d["row"]["awaits"] = json!(1)).await;
+    check_queue(&mut monitor, &ctx).await;
+    p.clock.advance(chrono::Duration::seconds(200));
+    // The offer is refused, which writes the task document again.
+    revise(&p, "coordinator", pool, |d| {
+        d["row"].as_object_mut().unwrap().remove("awaits");
+    })
+    .await;
+    revise(&p, "state", "doc.state.task.ready", |_| ()).await;
+    p.clock.advance(chrono::Duration::seconds(120));
+    check_queue(&mut monitor, &ctx).await;
+    let alerts = work_events(&p, "evt.coordinator.alert");
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].body["cause"], "progress");
+}

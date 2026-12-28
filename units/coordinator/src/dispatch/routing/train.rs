@@ -48,7 +48,7 @@ impl Member {
             || !now.holds(after)
             || now.after.newer(&after)
             || now.ready_after.newer(&after)
-            || row.closing.started > suffix.after
+            || row.closing.began().newer(&after)
         {
             return None;
         }

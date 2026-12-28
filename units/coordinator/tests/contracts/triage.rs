@@ -1412,6 +1412,112 @@ async fn expected_work_finds_a_pass_behind_many_later_ticks() {
     assert_eq!(r.standing(), ["overdue"]);
 }
 
+/// The ticks kept no longer reach back to it.
+#[tokio::test]
+async fn expected_work_that_began_before_the_kept_ticks_is_overdue() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let tick = r.counts_tick("0").await;
+    r.save_count("demo", &tick, "failed", 1).await;
+    for n in 1..10 {
+        r.p.clock.advance(chrono::Duration::hours(1));
+        r.counts_tick(&n.to_string()).await;
+    }
+    assert_eq!(r.check_job().await["state"], "overdue");
+    assert_eq!(r.standing(), ["overdue"]);
+}
+
+/// The stop comes after the tick is noted for its pass, and before that is saved.
+#[tokio::test]
+async fn expected_work_whose_pass_was_not_saved_never_started() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    let mut tick = r.tick("first");
+    tick.env.time = r.ctx.hub.clock().now();
+    inject(&r.p, &mut tick);
+    cut(&r, DOC, &tick).await;
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    assert_eq!(r.check_job().await["state"], "never_started");
+    r.again(&tick).await;
+    assert_eq!(r.check_job().await["state"], "overdue");
+}
+
+/// The first check comes after both.
+#[tokio::test]
+async fn expected_work_whose_first_pass_failed_is_overdue_after_a_stop() {
+    for retried in [false, true] {
+        let r = Rig::new().await;
+        r.expect_daily().await;
+        r.play(&mut r.tick("first")).await;
+        if retried {
+            r.end(&r.notes()[0], "failed").await;
+            let mut watch = Box::pin(hgl_ai_coordinator::watch_retries(r.ctx.hub.clone()));
+            assert!(futures::poll!(&mut watch).is_pending());
+            r.p.clock.advance(chrono::Duration::minutes(10));
+            assert!(futures::poll!(&mut watch).is_pending());
+            r.again(&r.retry_wakes().remove(0)).await;
+            // The pass has the place of the retry now.
+            r.end(&r.notes()[1], "failed").await;
+        } else {
+            r.end(&r.notes()[0], "quota").await;
+        }
+        r.p.clock.advance(chrono::Duration::hours(1));
+        let mut tick = r.tick("second");
+        tick.env.time = r.ctx.hub.clock().now();
+        inject(&r.p, &mut tick);
+        cut(&r, DOC, &tick).await;
+        r.p.clock.advance(chrono::Duration::seconds(180));
+        assert_eq!(r.check_job().await["state"], "overdue", "{retried}");
+    }
+}
+
+#[tokio::test]
+async fn expected_work_counts_no_pass_that_new_issues_started() {
+    let r = Rig::new().await;
+    r.expect_daily().await;
+    let mut tick = r.tick("first");
+    tick.env.time = r.ctx.hub.clock().now();
+    inject(&r.p, &mut tick);
+    cut(&r, DOC, &tick).await;
+    for number in 1..=3 {
+        r.open(number).await;
+    }
+    assert_eq!(r.notes().len(), 1);
+    r.p.clock.advance(chrono::Duration::seconds(180));
+    assert_eq!(r.check_job().await["state"], "never_started");
+}
+
+#[tokio::test]
+async fn expected_work_takes_no_pass_of_a_tick_that_it_never_saw() {
+    let r = Rig::new().await;
+    r.counts().await;
+    r.counts_tick("first").await;
+    let pass = json!({"repo":"demo","tick":"unseen","started_at":"20991231T000000Z"});
+    let key = "doc.coordinator.pass.counts.demo.unseen";
+    r.ctx.hub.doc_create(key, pass).await.unwrap();
+    r.later(180).await;
+    assert_eq!(r.check_job().await["state"], "never_started");
+}
+
+#[tokio::test]
+async fn expected_work_keeps_the_tick_of_a_pass_that_cannot_be_read() {
+    let r = Rig::new().await;
+    r.counts().await;
+    let tick = r.counts_tick("0").await;
+    // It ends before it starts.
+    r.save_count("demo", &tick, "failed", -1).await;
+    for n in 1..10 {
+        r.p.clock.advance(chrono::Duration::hours(1));
+        r.counts_tick(&n.to_string()).await;
+    }
+    let row = r.check_job().await;
+    assert_eq!(row["problem"], "evidence", "{row}");
+    let key = "doc.coordinator.pass.counts.demo.0";
+    let at = utc_stamp(tick.env.time);
+    revise(&r.p, "coordinator", key, |v| v["ended"]["at"] = json!(at)).await;
+    assert_eq!(r.check_job().await["state"], "overdue");
+}
+
 #[tokio::test]
 async fn expected_work_failed_read_keeps_the_last_decision() {
     let r = Rig::new().await;
