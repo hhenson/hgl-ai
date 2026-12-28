@@ -544,7 +544,7 @@ impl Worker {
                     rows.retain(|row| rank(row) == best);
                 }
             }
-            for r in saved {
+            for r in saved.into_iter().filter(|r| !accepted::is_unplaced(r)) {
                 let Some(row) = rows.iter_mut().find(|row| r["host"] == row.label) else {
                     continue;
                 };
@@ -710,7 +710,9 @@ impl Worker {
         crate::build::check_build_id(id)?;
         if m.env.kind == "req.builder.run" {
             if let Some(existing) = h.doc_get(&key(id)).await? {
-                return Ok(Some(field(&existing.value, "host")?.into()));
+                // Every builder can answer for one without a place.
+                let host = field(&existing.value, "host")?;
+                return Ok((!accepted::is_unplaced(&existing.value)).then(|| host.into()));
             }
             // Accepted here and placed later ([`Worker::accept_ready`]).
             if self.place_ready(h, m, &m.to_json()).await? {
@@ -734,9 +736,11 @@ impl Worker {
                 .map(Placement::host);
         }
         if m.env.kind == "req.builder.again" {
-            let retry = next_id(m, "again");
+            let first = first_asked(h, m).await?;
+            let retry = next_id(first.as_ref().unwrap_or(m), "again");
             if let Some(existing) = h.doc_get(&key(&retry)).await? {
-                return Ok(Some(field(&existing.value, "host")?.into()));
+                let host = field(&existing.value, "host")?;
+                return Ok((!accepted::is_unplaced(&existing.value)).then(|| host.into()));
             }
             let old = get(h, id).await?.value;
             if old["replaced"]["ready_run"].is_string() {

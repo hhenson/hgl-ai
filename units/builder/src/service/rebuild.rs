@@ -26,13 +26,25 @@ pub(super) fn overridden(r: &Value) -> bool {
     r["replaced"].is_object() && r["replaced"]["ready_run"].is_null()
 }
 
-/// Whether `next` is the rebuild that the linked pass `old` names, on a pair that its ask
-/// allows.
+/// Why a build does not start that names a fenced pass without the proof for it.
+pub(super) const UNPROVEN: &str = "invalid Ready successor";
+
+/// Whether `next` is the rebuild that the linked pass `old` names: of the target that its ask
+/// has, for the asker, and on a pair that the ask allows.
 fn is_successor(next: &Value, old: &Value) -> bool {
     let on = |k: &str| next[k].as_str().unwrap_or_default();
+    let request = &old["asked"]["request"];
+    let (env, b) = (&request["env"], &request["body"]);
     next["id"] == old["replaced"]["by"]
         && next["replaces"] == old["id"]
         && next["asked"] == old["asked"]
+        && ["repo", "head", "unit", "purpose", "for"]
+            .iter()
+            .all(|k| next[k] == b[k])
+        && (next["issue"].is_null() || next["issue"] == b["issue"])
+        && next["notify"] == env["seat"]
+        && next["notify_parts"] == env["seat_parts"]
+        && next["without"].is_null()
         && next["ready_placement"].is_string()
         && ready::allows(asked_body(&old["asked"]), on("platform"), on("arch"), true)
 }
@@ -109,7 +121,8 @@ fn matches_pass(run: &Value, old: &Value) -> Result<bool> {
         && (old["reused"]["host"].is_null() || old["reused"]["host"] == old["host"])
         && (run["about"].is_null()
             || ["repo", "issue"].iter().all(|k| run["about"][k] == env["about"][k])
-                && [&Value::Null, &old["head"]].contains(&&run["about"]["head"]))
+                && [&Value::Null, &old["head"]].contains(&&run["about"]["head"])
+                && [&Value::Null, &env["id"]].contains(&&run["about"]["ask"]))
         && full(&run["worktree_trigger"])
         && run["asked"]["request"].is_null()
         && old["purpose"] == "ready"
@@ -211,24 +224,47 @@ impl Worker {
             .doc_get(&key(by))
             .await?
             .with_context(|| format!("the rebuild {by} of {id} waits for a builder and tester"))?;
-        let fence = field(&old["replaced"], "ready_run")?;
-        let run = h.doc_get(&format!("{RUNS}{fence}")).await?;
-        let run = run.context("lost fence of a Ready")?.value;
-        ensure!(
-            is_successor(&next.value, old)
-                && run["id"] == *fence
-                && matches_pass(&run, old)?
-                && self.first_start(h, &run).await?,
-            "invalid Ready successor"
-        );
+        ensure!(self.proves(h, old, &next.value).await?, UNPROVEN);
         Ok(by.to_owned())
+    }
+
+    /// Whether `next` is the rebuild of the linked pass `old`, by the link and by the fence.
+    async fn proves(&self, h: &dyn Hub, old: &Value, next: &Value) -> Result<bool> {
+        let fence = field(&old["replaced"], "ready_run")?;
+        let Some(run) = h.doc_get(&format!("{RUNS}{fence}")).await? else {
+            return Ok(false);
+        };
+        let run = run.value;
+        Ok(is_successor(next, old)
+            && run["id"] == *fence
+            && matches_pass(&run, old)?
+            && self.first_start(h, &run).await?)
+    }
+
+    /// Whether the build `r` may start. One that a linked pass names needs the whole proof.
+    pub(super) async fn may_replace(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        let Some(old) = r["replaces"].as_str() else {
+            return Ok(true);
+        };
+        let Some(old) = h.doc_get(&key(old)).await? else {
+            return Ok(true);
+        };
+        let old = old.value;
+        // A retry of that rebuild keeps what it replaces, under an ID of its own.
+        if !old["replaced"]["ready_run"].is_string() || old["replaced"]["by"] != r["id"] {
+            return Ok(true);
+        }
+        self.proves(h, &old, r).await
     }
 
     /// Whether each attempt before the fenced `run` was at the same start and gave no result.
     async fn first_start(&self, h: &dyn Hub, run: &Value) -> Result<bool> {
         let mut run = run.clone();
         let mut seen = BTreeSet::new();
-        while let Some(id) = run["retry_of"].as_str().map(str::to_owned) {
+        while !run["retry_of"].is_null() {
+            let Some(id) = run["retry_of"].as_str().map(str::to_owned) else {
+                return Ok(false);
+            };
             let Some(d) = h.doc_get(&format!("{RUNS}{id}")).await? else {
                 return Ok(false);
             };
@@ -296,25 +332,38 @@ impl Worker {
         })
     }
 
-    /// Whether the ask of `old` has another answer, or may get one: a test run of this build,
-    /// or another build for it.
+    /// Whether the ask of `old` has another answer, or may get one: a run for this start of the
+    /// tests, or another build for it. A run that somebody asked for on its own answers that
+    /// request alone.
     async fn answered(&self, h: &dyn Hub, run: &Value, old: &Value) -> Result<Other> {
         let runs = self.runs.get_or_try_init(|| h.doc_hold(RUNS)).await?;
         let runs = runs.newest().await?;
         let others = runs.values().map(|d| &d.value).filter(|r| {
-            r["build"] == old["id"] && r["id"] != run["id"] && r["kind"] == "release"
+            r["build"] == old["id"]
+                && r["id"] != run["id"]
+                && r["kind"] == "release"
+                && r["asked"]["request"].is_null()
+                && r["asked"]["event"]["build"] == old["id"]
+                && r["asked"]["event"]["ask"] == run["asked"]["event"]["ask"]
         });
-        Ok(best(others).max(self.built_since(h, old).await?))
+        Ok(best(others).max(self.built_since(h, old, None).await?))
     }
 
     /// Whether another build has the ask of `old` now, but for the one that is to replace it.
-    pub(super) async fn built_since(&self, h: &dyn Hub, old: &Value) -> Result<Other> {
+    /// `retry`: the accepted retry of `old` that asks, itself no other build.
+    pub(super) async fn built_since(
+        &self,
+        h: &dyn Hub,
+        old: &Value,
+        retry: Option<&Value>,
+    ) -> Result<Other> {
         let ask = |r: &Value| r["asked"]["request"]["env"]["id"].clone();
         let builds = self.history(h).await?;
         Ok(best(builds.values().map(|d| &d.value).filter(|r| {
             let of = builds.get(&key(work(r)));
             r["id"] != old["id"]
                 && r["id"] != old["replaced"]["by"]
+                && retry.is_none_or(|retry| accepted::is_other(r, retry))
                 && r["without"].is_null()
                 && ask(r) == ask(old)
                 && request::same_ask(&r["asked"], &old["asked"])
@@ -398,18 +447,15 @@ impl Worker {
         Ok(true)
     }
 
-    /// Follow the fences of the testers and the accepted requests for a Ready.
+    /// Follow the fences of the testers and the accepted builds for a Ready.
     pub(super) async fn follow_fences(&self, h: &Bus) {
         if h.host().is_none() {
             return std::future::pending().await;
         }
-        tokio::join!(
-            self.follow_docs(h, RUNS),
-            self.follow_docs(h, ASKS)
-        );
+        tokio::join!(self.follow_docs(h, RUNS), self.follow_docs(h, PREFIX));
     }
 
-    /// Work off the fences or the accepted requests under `prefix`, from the start and at each
+    /// Work off the fences or the accepted builds under `prefix`, from the start and at each
     /// change, and each one again until nothing is left to do for it.
     async fn follow_docs(&self, h: &Bus, prefix: &str) {
         let fences = prefix == RUNS;
@@ -423,7 +469,13 @@ impl Worker {
                     let names = tokio::select! {
                         item=stream.next()=>{
                             let Some(Ok(doc))=item else {break};
-                            if fences && doc.value["ready_rebuild"]!=true {continue}
+                            let r=&doc.value;
+                            let due=match fences {
+                                true=>r["ready_rebuild"]==true,
+                                false=>r["placing"].is_object()
+                                    || r["ready_placement"].is_string() && r["status"]=="queued",
+                            };
+                            if !due {continue}
                             BTreeSet::from([doc.name])
                         }
                         ()=&mut timer=>{

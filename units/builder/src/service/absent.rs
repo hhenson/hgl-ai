@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// What to keep of a build that starts anew elsewhere, besides what was asked. The rest is
 /// of the former attempt.
-const KEPT: [&str; 8] = [
+pub(super) const KEPT: [&str; 8] = [
     "started_at",
     "landing",
     "landing_seq",
@@ -96,8 +96,7 @@ impl Worker {
 
     /// Whether this builder takes on builds that nobody sent here.
     pub(super) async fn takes_over(&self, h: &dyn Hub) -> Result<bool> {
-        Ok(self.can_start(h).await?
-            && routing::control(h, &self.lane.cfg.host).await? == "active")
+        Ok(self.can_start(h).await? && routing::control(h, &self.lane.cfg.host).await? == "active")
     }
 
     /// One look at the builders that are away, and at what each of them left.
@@ -188,7 +187,8 @@ impl Worker {
                 None => return Ok(()),
             },
         };
-        if row["host"] != host || judged(&row) {
+        // One without a place waits for a choice, which every builder follows.
+        if row["host"] != host || judged(&row) || accepted::is_unplaced(&row) {
             return Ok(());
         }
         if saved.is_some() && !pending(&row) {

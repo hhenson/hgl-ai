@@ -1,5 +1,6 @@
 //! Command front end. A run returns its accepted id. Results arrive on
 //! the hub, including the note that starts the next turn.
+use crate::service::is_unplaced;
 use crate::{
     build::{BuildStatus, Platform, Summary, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
@@ -646,18 +647,6 @@ fn untaken(id: &str, claim: &Value) -> Value {
     }
     row
 }
-/// The accepted Ready `id` that no builder has yet, as `status` shows it.
-fn unplaced(id: &str, place: &Value) -> Value {
-    let mut row = json!({"id":id,"purpose":"ready","status":"queued","host":place["by"],
-        "reason":"it waits for a builder and tester pair"});
-    for k in ["repo", "unit", "head", "platform", "arch"] {
-        let v = &place["request"]["body"][k];
-        if !v.is_null() {
-            row[k] = v.clone();
-        }
-    }
-    row
-}
 const LIST: &str = "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] \
     [--host HOST] [--purpose PURPOSE] [--limit N]";
 /// The builds that `list` is to show.
@@ -1014,12 +1003,15 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
             .to_owned(),
         Some(way @ ("end" | "fresh" | "without")) => {
             let build = format!("doc.builder.build.{id}");
-            let unmade = way == "end" && h.doc_get(&build).await?.is_none();
-            // Any builder can end an accepted Ready that none has yet.
-            let accepted = format!("{}{id}", crate::service::ASKS);
-            if unmade && h.doc_get(&accepted).await?.is_some() {
+            let row = match way {
+                "end" => h.doc_get(&build).await?,
+                _ => None,
+            };
+            // Any builder can end an accepted Ready that has no place yet.
+            if row.as_ref().is_some_and(|d| is_unplaced(&d.value)) {
                 return Ok(None);
             }
+            let unmade = way == "end" && row.is_none();
             let host = if unmade && let Some(claim) = h.doc_get(&claim_doc(id)).await? {
                 // Any builder can settle a claim that none has taken.
                 if claim.value["submission"].is_null() {
@@ -1169,6 +1161,7 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     // Only a queued build's way out depends on it, and a turn's relay
                     // refuses it: the row's reason names a drain there.
                     if d.value["status"] == "queued"
+                        && !is_unplaced(&d.value)
                         && !in_turn(h)
                         && let Some(host) = d.value["host"].as_str()
                     {
@@ -1178,12 +1171,12 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 }
                 None => match h.doc_get(&claim_doc(id)).await? {
                     Some(claim) => untaken(id, &claim.value),
-                    None => {
-                        let name = format!("{}{id}", crate::service::ASKS);
-                        unplaced(id, &h.doc_get(&name).await?.context("unknown build")?.value)
-                    }
+                    None => bail!("unknown build"),
                 },
             };
+            if is_unplaced(&row) {
+                row["reason"] = "it waits for a builder and tester pair".into();
+            }
             let state = control.as_ref().and_then(|d| d.value["state"].as_str());
             if let Some((way, if_gone)) = way_out(h, &row, state).await? {
                 row["way_out"] = way.into();
@@ -2302,14 +2295,18 @@ mod tests {
         assert_eq!(list.value[0]["id"], json!(id(9)));
         assert!(client(&op, "status", &[id(8)], None).await.is_err());
         // A Ready that was accepted, and that no pair has yet.
-        let ask = json!({"by":"host-a","request":{"env":{},"body":{"repo":"demo","unit":"demo"}}});
-        let name = format!("{}{}", crate::service::ASKS, id(8));
-        builder.doc_create(&name, ask).await.unwrap();
+        let row = json!({"id":id(8),"host":"host-a","status":"queued","placing":{}});
+        let name = format!("doc.builder.build.{}", id(8));
+        builder.doc_create(&name, row).await.unwrap();
         let shown = client(&op, "status", &[id(8)], None).await.unwrap().value;
-        assert_eq!(
-            (&shown["status"], &shown["unit"]),
-            (&json!("queued"), &json!("demo"))
-        );
+        assert_eq!(shown["reason"], "it waits for a builder and tester pair");
+        // A turn reads the builds alone.
+        let relay =
+            crate::service::Faulty::in_turn(&(Arc::new(op.clone()) as Arc<dyn Hub>), |name| {
+                name.starts_with("doc.builder.build.")
+            });
+        let turn = client(relay.as_ref(), "status", &[id(8)], None).await;
+        assert_eq!(turn.unwrap().value["reason"], shown["reason"]);
         assert!(shown["way_out"].as_str().unwrap().contains("override end"));
         let end = json!({"way":"end","item":{"id":id(8)}});
         assert_eq!(override_host(&op, &end).await.unwrap(), None);

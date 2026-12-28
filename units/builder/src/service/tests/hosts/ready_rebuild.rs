@@ -236,17 +236,31 @@ async fn a_landing_takes_no_id_that_is_held() {
         let mut builds = Vec::new();
         for _ in 0..2 {
             worker.handle(h.clone(), &landed).await.unwrap();
-            assert!(!f.has(&first).await);
-            assert!(h.doc_get(&landing::claim_doc(&first)).await.unwrap().is_none());
-            let row = h.doc_get(&format!("doc.builder.retire.{LINUX}.demo.72")).await;
+            assert!(
+                h.doc_get(&landing::claim_doc(&first))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let row = h
+                .doc_get(&format!("doc.builder.retire.{LINUX}.demo.72"))
+                .await;
             builds.push(row.unwrap().unwrap().value["builds"].clone());
+            // The holder has its build by the time that the landing is delivered again.
+            assert_eq!(f.has(&first).await, builds.len() == 2);
+            let mut held = f.old.clone();
+            held["id"] = first.clone().into();
+            held["asked"]["request"]["env"]["id"] = "held".into();
+            f.save(&held).await;
         }
         assert_eq!(builds[0], builds[1]);
         let made = f.now(builds[0][0].as_str().unwrap()).await;
         assert_eq!(made["status"], if runs { "queued" } else { "not-run" });
         // One that is there before stays, also as a claim alone.
         assert!(!ids::hold(h.as_ref(), id(&made), &other).await.unwrap());
-        h.doc_create(&landing::claim_doc(THIRD), json!({})).await.unwrap();
+        h.doc_create(&landing::claim_doc(THIRD), json!({}))
+            .await
+            .unwrap();
         assert!(!ids::hold(h.as_ref(), THIRD, &other).await.unwrap());
         assert!(!ids::is_kept(h.as_ref(), THIRD).await.unwrap());
     }
@@ -442,7 +456,11 @@ async fn a_fresh_build_of_the_work_and_the_link_of_a_borrower_meet_at_its_record
             assert!(f.rebuild(&run).await.is_err());
             f.now(id(&old)).await["replaced"]["by"].clone()
         };
-        let linked = if paused == "none" { link().await } else { Value::Null };
+        let linked = if paused == "none" {
+            link().await
+        } else {
+            Value::Null
+        };
         offer(&f.memory, LINUX, json!(["demo"]), 0).await;
         let gate = f.memory.gate(&format!("put:{}", key(id(&old))));
         let made = match paused {
@@ -526,7 +544,15 @@ async fn a_linked_build_counts_only_as_the_proved_rebuild() {
     again.body = json!({"id":f.old["id"]});
     let named = async || f.site.worker.request(f.site.h.clone(), &again).await;
     f.site.worker.admit();
-    let cases: [(&str, Value, bool); 4] = [
+    let cases: [(&str, Value, bool); 8] = [
+        ("head", json!("c".repeat(40)), false),
+        ("unit", json!("other"), false),
+        ("issue", json!(73), false),
+        (
+            "notify_parts",
+            json!({"kind":"worker","role":"impl","repo":"demo","issue":73}),
+            false,
+        ),
         ("platform", json!("windows"), false),
         ("arch", json!("riscv64"), false),
         ("ready_placement", Value::Null, false),
@@ -704,7 +730,10 @@ async fn a_rebuild_looks_again_for_a_stop_after_the_wait_for_its_turn() {
             let place = format!("doc.builder.retire.{LINUX}.demo.72");
             let row = json!({"repo":"demo","issue":72,"ended":true,"ended_seq":50,"done":true});
             owner::replace(h.as_ref(), &place, row).await.unwrap();
-            worker.handle(h.clone(), &decision("closed", 150)).await.unwrap();
+            worker
+                .handle(h.clone(), &decision("closed", 150))
+                .await
+                .unwrap();
         }
         gate.open();
         let mut rows = h.doc_watch(&key(&by)).await.unwrap();
@@ -717,7 +746,11 @@ async fn a_rebuild_looks_again_for_a_stop_after_the_wait_for_its_turn() {
         };
         assert_eq!(row["status"], "not-run", "{how}: {row}");
         let why = row["reason"].as_str().unwrap();
-        let wanted = if how == "cancel" { "replaced by" } else { crate::service::absent::TASK_OVER };
+        let wanted = if how == "cancel" {
+            "replaced by"
+        } else {
+            crate::service::absent::TASK_OVER
+        };
         assert!(why.contains(wanted), "{how}: {why}");
     }
 }
@@ -748,7 +781,11 @@ async fn the_fence_of_an_automatic_retry_counts_by_its_whole_chain() {
         ("none", "id", Value::Null),
         ("a result", "status", json!("fail")),
         ("another build", "build", json!(FIRST)),
-        ("another start", "asked", json!({"event":{"kind":"evt.builder.built","build":FIRST}})),
+        (
+            "another start",
+            "asked",
+            json!({"event":{"kind":"evt.builder.built","build":FIRST}}),
+        ),
         ("replaced", "replaced", json!({"by":FIRST})),
         ("a circle", "retry_of", json!(THIRD)),
     ];
@@ -872,8 +909,19 @@ async fn a_fence_outlasts_other_work_that_ends_without_a_result() {
 type Change = fn(&mut Value, &mut Value);
 
 /// What the asker and the tester hold against the ask, beyond one record.
-const OTHER_SCOPE: [(&str, Change); 7] = [
-    ("times of the build", |old, _| old["test"]["times"] = 2.into()),
+const OTHER_SCOPE: [(&str, Change); 10] = [
+    ("ask of the run", |_, run| {
+        run["about"] = json!({"repo":"demo","issue":72,"ask":"different"})
+    }),
+    ("number for a former run", |_, run| {
+        run["retry_of"] = 7.into()
+    }),
+    ("object for a former run", |_, run| {
+        run["retry_of"] = json!({"id":THIRD})
+    }),
+    ("times of the build", |old, _| {
+        old["test"]["times"] = 2.into()
+    }),
     ("times of the ask", |old, _| {
         old["asked"]["request"]["body"]["test"]["times"] = 2.into()
     }),
@@ -966,5 +1014,105 @@ async fn a_fence_counts_for_an_ask_that_the_kit_passed() {
         let (got, _) = tokio::join!(f.rebuild(&f.run), answer(&f.memory, LINUX));
         assert!(got.unwrap());
         assert_eq!(f.now(&by).await["asked"], f.old["asked"]);
+    }
+}
+
+/// An operator can run any tests on the pass. They answer that request, not the Ready.
+#[tokio::test(start_paused = true)]
+async fn a_direct_run_on_the_pass_does_not_end_its_fence() {
+    for status in ["running", "pass", "fail"] {
+        let f = Fenced::new(|_, _| {}).await;
+        let mut nightly = f.other_run(status);
+        nightly["worktree_trigger"] = "nightly".into();
+        nightly["asked"] = json!({"request":{"env":{"id":"nightly","kind":"req.tester.run","v":1,
+            "sender":"operator","time":"20261228T051400Z"},"body":{"id":THIRD,"kind":"release",
+            "build":f.old["id"],"worktree_trigger":"nightly"}}});
+        f.fence(&nightly).await;
+        f.link().await;
+    }
+}
+
+/// The record can come into the queue past the watch, as from an earlier start.
+#[tokio::test(start_paused = true)]
+async fn no_start_runs_a_linked_build_without_its_proof() {
+    for how in ["restart", "adoption", "run"] {
+        let mut f = Fenced::new(here).await;
+        let by = f.link().await;
+        let mut next = f.old.clone();
+        next["id"] = by.clone().into();
+        next["replaces"] = f.old["id"].clone();
+        next["status"] = "queued".into();
+        next["steps"] = json!([]);
+        let (h, worker) = (f.site.h.clone(), f.site.worker.clone());
+        // The whole proof lets it start, but for its turn.
+        f.save(&next).await;
+        assert!(
+            worker
+                .stopped(h.as_ref(), &mut next)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        if how == "run" {
+            let mut other = f.run.clone();
+            other["ready_rebuild"] = false.into();
+            f.fence(&other).await;
+        } else {
+            next.as_object_mut().unwrap().remove("ready_placement");
+        }
+        f.save(&next).await;
+        drop(f.busy.take());
+        match how {
+            "adoption" => worker.adopt(&h).await.unwrap(),
+            _ => worker.reconcile_runs(h.clone()).await.unwrap(),
+        }
+        worker.drained().await;
+        let row = f.now(&by).await;
+        assert_eq!(row["status"], "not-run", "{how}: {row}");
+        assert_eq!(row["reason"], rebuild::UNPROVEN, "{how}");
+    }
+}
+
+/// The mark on the borrower comes first. A refusal or a start takes it back where the work was
+/// never replaced, and the fence goes on. Where only the answer was lost, `fresh` stands.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_build_that_is_refused_halfway_leaves_no_mark() {
+    for how in ["refused", "restart", "lost"] {
+        let (mut f, mut old, run) = borrowed_here().await;
+        offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+        let (plain, source) = (f.site.h.clone(), key(id(&f.old)));
+        match how {
+            "restart" => {
+                old["replaced"] = json!({"by":SECOND,"override":"stopped"});
+                f.save(&old).await;
+                let next = Site::new(&f.memory, LINUX).await;
+                next.worker.reconcile_runs(next.h.clone()).await.unwrap();
+                offer(&f.memory, LINUX, json!(["demo"]), 0).await;
+            }
+            _ => {
+                let fault = if how == "lost" {
+                    Fault::Lost
+                } else {
+                    Fault::Away
+                };
+                f.site.h = Faulty::at(&plain, "put", &source, fault, 1);
+                let made = fresh(&f, id(&old)).await;
+                f.site.h = plain;
+                if how == "lost" {
+                    let made = made.unwrap()["id"].clone();
+                    for r in [&old, &f.old] {
+                        assert_eq!(f.now(id(r)).await["replaced"]["by"], made);
+                    }
+                    continue;
+                }
+                made.unwrap_err();
+            }
+        }
+        for r in [&old, &f.old] {
+            assert!(f.now(id(r)).await["replaced"].is_null(), "{how}");
+        }
+        let (got, _) = tokio::join!(f.rebuild(&run), answer(&f.memory, LINUX));
+        assert!(got.unwrap(), "{how}");
+        assert_eq!(f.now(id(&old)).await["replaced"]["ready_run"], run["id"]);
     }
 }

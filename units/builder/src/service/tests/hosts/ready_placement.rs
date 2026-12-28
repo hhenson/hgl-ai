@@ -1,6 +1,6 @@
 //! Ready routing through the kit with a scripted coordinator reply.
 use super::*;
-use crate::service::ready::For;
+use crate::service::{accepted::is_unplaced, ready::For};
 use crate::waits::Waits;
 use hgl_ai_kit::Clock as _;
 
@@ -110,10 +110,6 @@ pub(super) fn either() -> Message {
     ask
 }
 
-fn place(id: &str) -> String {
-    format!("doc.builder.ready-ask.{id}")
-}
-
 /// The hosts of the pairs that `site` sees for `ask`.
 async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String> {
     let (h, b) = (site.h.as_ref(), &ask.body);
@@ -127,7 +123,7 @@ async fn pairs(site: &Site, ask: &Message, wanted: For) -> Vec<String> {
 
 /// One look of `site` at the accepted request for the build `id`.
 async fn look(site: &Site, id: &str) -> Result<bool> {
-    site.worker.place_accepted(&site.h, &place(id)).await
+    site.worker.place_accepted(&site.h, &key(id)).await
 }
 
 async fn accept(site: &Site, ask: &Message) -> Result<String> {
@@ -158,7 +154,7 @@ async fn ready_placement_keeps_the_original_scope_and_rechecks_the_chosen_mac() 
     // It is eligible no more, and the one that accepted the ask chooses.
     offer(&memory, MAC, json!([]), 0).await;
     assert!(!look(&b, FIRST).await.unwrap());
-    assert!(b.h.doc_get(&key(FIRST)).await.unwrap().is_none());
+    assert!(is_unplaced(&get(b.h.as_ref(), FIRST).await.unwrap().value));
     offer(&memory, MAC, json!(["demo"]), 0).await;
     assert!(look(&b, FIRST).await.unwrap());
     assert!(look(&a, FIRST).await.unwrap());
@@ -174,7 +170,7 @@ async fn ready_placement_keeps_the_original_scope_and_rechecks_the_chosen_mac() 
         let reply = site.worker.request(site.h.clone(), &ask).await.unwrap();
         assert!(reply.repeated);
     }
-    assert!(b.h.doc_get(&place(FIRST)).await.unwrap().is_none());
+    assert_eq!(b.h.doc_keys(PREFIX).await.unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -191,13 +187,45 @@ async fn ready_placement_rejects_an_unlisted_answer_and_preserves_pins() {
     assert_eq!(snapshot.body["platform"], "linux");
     assert_eq!(snapshot.body["candidates"].as_array().unwrap().len(), 1);
     let h = a.h.as_ref();
-    for (pin, value) in [("host", LINUX.to_owned()), ("tree", format!("{LINUX}=demo=72"))] {
-        ask = placement::role_request(SECOND);
-        ask.body[pin] = value.into();
-        assert!(a.worker.accept_ready(h, &ask, None).await.unwrap().is_none());
-        let host = a.worker.route(h, &ask).await.unwrap();
-        assert_eq!(host.as_deref(), Some(LINUX), "{pin}");
+    ask = placement::role_request(SECOND);
+    ask.body["host"] = LINUX.into();
+    assert!(
+        a.worker
+            .accept_ready(h, &ask, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let host = a.worker.route(h, &ask).await.unwrap();
+    assert_eq!(host.as_deref(), Some(LINUX));
+}
+
+/// The contract gives a Ready no checkout, so the service refuses one before it is routed.
+#[tokio::test(start_paused = true)]
+async fn the_service_refuses_a_ready_that_names_a_checkout() {
+    let (memory, clock) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    enable(&a);
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    let service = a.serve().await;
+    let bridge = memory.connect("bridge.host-a");
+    for (id, tree, state) in [
+        (SECOND, json!(format!("{LINUX}=demo=72")), "refused"),
+        (THIRD, Value::Null, "accepted"),
+    ] {
+        let mut ask = ready(id);
+        ask.id = Some(format!("ask-{id}"));
+        ask.body["test"] = json!({"release":true});
+        if tree.is_string() {
+            ask.body["tree"] = tree;
+        }
+        let until = clock.now() + seconds(60);
+        let said = reply(bridge.request(ask, until).await);
+        assert_eq!(said.body["state"], state, "{}", said.body);
+        let made = a.h.doc_get(&key(id)).await.unwrap();
+        assert_eq!(made.is_some(), state == "accepted");
     }
+    service.stop().await.unwrap();
 }
 
 fn seconds(n: i64) -> chrono::Duration {
@@ -301,7 +329,7 @@ async fn a_draining_pair_is_only_the_fallback_and_is_looked_at_again_on_delivery
             continue;
         }
         // The other one is back right after the choice.
-        let gate = memory.gate(&format!("put:{}", place(FIRST)));
+        let gate = memory.gate(&format!("put:{}", key(FIRST)));
         let back = async {
             answer(&memory, LINUX).await;
             gate.reached().await;
@@ -310,7 +338,7 @@ async fn a_draining_pair_is_only_the_fallback_and_is_looked_at_again_on_delivery
         };
         let (got, ()) = tokio::join!(look(&a, FIRST), back);
         assert!(got.is_err());
-        assert!(a.h.doc_get(&key(FIRST)).await.unwrap().is_none());
+        assert!(is_unplaced(&get(a.h.as_ref(), FIRST).await.unwrap().value));
         let (got, _) = tokio::join!(look(&a, FIRST), answer(&memory, MAC));
         assert!(!got.unwrap());
     }
@@ -323,7 +351,8 @@ async fn no_ready_is_placed_on_windows() {
     let mut a = Site::new(&memory, LINUX).await;
     let mut cfg = a.worker.lane.cfg.clone();
     let peer = json!({"platform":"windows","arch":"x86_64"});
-    cfg.peers.insert(MAC.into(), serde_json::from_value(peer).unwrap());
+    cfg.peers
+        .insert(MAC.into(), serde_json::from_value(peer).unwrap());
     let mut lane = Lane::for_shell(cfg).await.unwrap();
     lane.arch = a.worker.lane.arch.clone();
     a.worker = Worker::new(lane);
@@ -338,7 +367,13 @@ async fn no_ready_is_placed_on_windows() {
     // One for Windows alone keeps its former way.
     ask.body["platform"] = "windows".into();
     let h = a.h.as_ref();
-    assert!(a.worker.accept_ready(h, &ask, None).await.unwrap().is_none());
+    assert!(
+        a.worker
+            .accept_ready(h, &ask, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// The sign names a repository for any of its units.
@@ -439,7 +474,7 @@ async fn one_saved_choice_places_a_ready_and_another_replaces_it_only_as_a_whole
         a.worker.slots.acquire().await.unwrap(),
         b.worker.slots.acquire().await.unwrap(),
     );
-    let gate = memory.gate(&format!("put:{}", place(FIRST)));
+    let gate = memory.gate(&format!("put:{}", key(FIRST)));
     let first = async {
         answer(&memory, MAC).await;
         gate.reached().await;
@@ -478,7 +513,7 @@ async fn a_choice_that_is_replaced_during_its_delivery_makes_one_build() {
     );
     let (got, _) = tokio::join!(look(&a, FIRST), answer(&memory, MAC));
     assert!(!got.unwrap());
-    let gate = memory.gate(&format!("create:{}", key(FIRST)));
+    let gate = memory.gate(&format!("put:{}", key(FIRST)));
     let other = async {
         gate.reached().await;
         offer(&memory, MAC, json!([]), 0).await;
@@ -488,7 +523,7 @@ async fn a_choice_that_is_replaced_during_its_delivery_makes_one_build() {
         gate.open();
     };
     let (got, ()) = tokio::join!(look(&b, FIRST), other);
-    assert!(got.is_err());
+    assert!(!got.unwrap());
     assert!(look(&b, FIRST).await.unwrap());
     assert_eq!(get(a.h.as_ref(), FIRST).await.unwrap().value["host"], LINUX);
     assert!(b.worker.active.lock().unwrap().is_empty());
@@ -596,7 +631,8 @@ impl hgl_ai_kit::Unit for Coordinator {
 /// Both services by the kit's own loops. Nobody moves the time, so a circle would never end.
 /// A new Ready comes at the same time as the retry that the coordinator asks for.
 #[tokio::test(start_paused = true)]
-async fn an_automatic_retry_and_a_new_ready_are_placed_while_the_coordinator_waits_for_its_answer() {
+async fn an_automatic_retry_and_a_new_ready_are_placed_while_the_coordinator_waits_for_its_answer()
+{
     let (memory, clock) = setup();
     let a = Site::new(&memory, LINUX).await;
     enable(&a);
@@ -625,18 +661,29 @@ async fn an_automatic_retry_and_a_new_ready_are_placed_while_the_coordinator_wai
     ask.body["test"] = json!({"release":true});
     let work = async {
         let until = clock.now() + seconds(60);
-        let (done, new) = tokio::join!(controller.request(tick, until), controller.request(ask, until));
+        let (done, new) = tokio::join!(
+            controller.request(tick, until),
+            controller.request(ask, until)
+        );
         reply(done);
         let new = reply(new);
         assert_eq!(new.body["state"], "accepted", "{}", new.body);
         let mut rows = a.h.doc_watch(&key(SECOND)).await.unwrap();
-        let row = rows.next().await.unwrap().unwrap().value;
+        let mut row = Value::Null;
+        while !row["ready_placement"].is_string() {
+            row = rows.next().await.unwrap().unwrap().value;
+        }
         assert_eq!(row["ready_placement"], "the only pair");
         let answer = answers.recv().await.unwrap();
         assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
         let id = answer.body["value"]["id"].as_str().unwrap().to_owned();
         let mut rows = a.h.doc_watch(&key(&id)).await.unwrap();
-        rows.next().await.unwrap().unwrap().value
+        loop {
+            let row = rows.next().await.unwrap().unwrap().value;
+            if !is_unplaced(&row) {
+                break row;
+            }
+        }
     };
     let next = tokio::select! {
         next = work => next,
@@ -671,27 +718,30 @@ async fn an_accepted_retry_is_kept_until_its_build_starts() {
     }
     assert_eq!(ids.len(), 1);
     let id = ids.pop_first().unwrap();
-    let name = place(&id);
-    let kept = async || a.h.doc_get(&name).await.unwrap().is_some();
-    let mut row = a.worker.initial(
-        a.h.as_ref(),
-        &id,
-        json!({"request":either().to_json()}),
-    );
-    row["again_of"] = FIRST.into();
-    owner::replace(a.h.as_ref(), &key(&id), row).await.unwrap();
-    b.worker.admit();
+    let read = async || get(a.h.as_ref(), &id).await.unwrap().value;
+    assert!(is_unplaced(&read().await));
+    // Nothing but its placement starts it, also at a start or a handover.
+    for site in [&a, &b] {
+        site.worker.admit();
+        site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+        site.worker.adopt(&site.h).await.unwrap();
+        site.worker.start_queued(site.h.clone(), &id).await.unwrap();
+        site.worker.drained().await;
+        assert!(is_unplaced(&read().await));
+    }
     assert!(!look(&b, &id).await.unwrap());
-    assert!(kept().await);
-    a.worker.admit();
+    let mut row = read().await;
+    row.as_object_mut().unwrap().remove("placing");
+    row["ready_placement"] = "room".into();
+    owner::replace(a.h.as_ref(), &key(&id), row).await.unwrap();
+    assert!(look(&b, &id).await.unwrap());
     let _busy = a.worker.slots.acquire().await.unwrap();
     assert!(look(&a, &id).await.unwrap());
-    assert!(!kept().await);
     assert!(a.worker.active.lock().unwrap().contains_key(&id));
     // The same request again finds that build.
     let reply = a.worker.request(a.h.clone(), &again).await.unwrap();
     assert_eq!(reply.value.unwrap()["id"], id);
-    assert!(!kept().await);
+    assert!(!is_unplaced(&read().await));
 }
 
 /// The ID of an accepted request is its own before there is a build. One that got a record at
@@ -710,30 +760,45 @@ async fn no_other_build_gets_the_id_of_an_accepted_request() {
             true => retry(FIRST, "coordinator"),
             false => placement::role_request(SECOND),
         };
-        let id = accept(&a, &ask).await.unwrap();
+        let id = match retried {
+            true => next_id(&ask, "again"),
+            false => SECOND.to_owned(),
+        };
         let mut other = either();
         other.env.id = "other".into();
         other.body["id"] = id.clone().into();
         let h = a.h.as_ref();
         let row = a.worker.initial(h, &id, json!({"request":other.to_json()}));
+        // One that is submitted between the note and the record.
+        let gate = memory.gate(&format!("create:{}", key(&id)));
+        let submission = async {
+            gate.reached().await;
+            owner::replace(h, &key(&id), row.clone()).await.unwrap();
+            gate.open();
+        };
+        let (got, ()) = tokio::join!(accept(&a, &ask), submission);
+        assert_eq!(got.unwrap(), id);
         for status in ["queued", "not-run"] {
             let mut row = row.clone();
             row["status"] = status.into();
-            assert!(a.worker.submit(a.h.clone(), row.clone()).await.is_err());
-            assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
-            // A submission that stopped right after its record.
-            owner::replace(h, &key(&id), row).await.unwrap();
+            assert!(a.worker.submit(a.h.clone(), row).await.is_err());
+            assert!(is_unplaced(&get(h, &id).await.unwrap().value));
         }
-        assert!(absent::events(&memory, "evt.builder.ended").is_empty());
+        assert!(absent::events(&memory, "evt.builder.not_run").is_empty());
         // Nor is another request answered by this one.
         assert!(accept(&a, &other).await.is_err());
-        ask.body["more"] = 1.into();
-        assert!(accept(&a, &ask).await.is_err());
+        if !retried {
+            ask.body["issue"] = 73.into();
+            assert!(accept(&a, &ask).await.is_err());
+        }
         let (got, _) = tokio::join!(look(&a, &id), answer(&memory, LINUX));
         assert!(got.unwrap());
         let made = get(h, &id).await.unwrap().value;
         assert_eq!(made["status"], "queued");
-        assert_eq!(made["again_of"], if retried { json!(FIRST) } else { Value::Null });
+        assert_eq!(
+            made["again_of"],
+            if retried { json!(FIRST) } else { Value::Null }
+        );
         if retried {
             assert_eq!(made["asked"], old["asked"]);
         }
@@ -759,8 +824,12 @@ async fn an_accepted_ready_that_is_stopped_ends_with_a_record() {
         match how {
             "cancel" => {
                 let lander = memory.connect("lander");
-                let mark = json!({"id":FIRST,"reason":format!("ended: replaced by {}", "a".repeat(40))});
-                lander.doc_create(&format!("doc.lander.cancel.{FIRST}"), mark).await.unwrap();
+                let mark =
+                    json!({"id":FIRST,"reason":format!("ended: replaced by {}", "a".repeat(40))});
+                lander
+                    .doc_create(&format!("doc.lander.cancel.{FIRST}"), mark)
+                    .await
+                    .unwrap();
             }
             "closed" => {
                 let closed = ready_rebuild::decision("closed", 50);
@@ -778,6 +847,187 @@ async fn an_accepted_ready_that_is_stopped_ends_with_a_record() {
         let row = get(a.h.as_ref(), FIRST).await.unwrap().value;
         assert_eq!(row["status"], "not-run", "{how}");
         assert_eq!(row["published"], true, "{how}");
-        assert!(a.h.doc_get(&place(FIRST)).await.unwrap().is_none());
+        assert_eq!(
+            absent::events(&memory, "evt.builder.not_run").len(),
+            1,
+            "{how}"
+        );
     }
+}
+
+async fn mark(memory: &MemoryHub, id: &str) -> Value {
+    let mark = json!({"id":id,"reason":format!("ended: replaced by {}", "a".repeat(40))});
+    let lander = memory.connect("lander");
+    lander
+        .doc_create(&format!("doc.lander.cancel.{id}"), mark.clone())
+        .await
+        .unwrap();
+    mark
+}
+
+/// The lander's scan reads the builds alone, and marks what it finds there. So an accepted
+/// Ready is one before its asker has the answer, and a stop holds once a pair is back.
+#[tokio::test(start_paused = true)]
+async fn a_newer_push_stops_a_ready_that_waits_for_a_pair() {
+    for retried in [false, true] {
+        let (memory, _) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        enable(&a);
+        a.worker.admit();
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        let ask = match retried {
+            true => {
+                unrun(&a, FIRST, &either()).await;
+                retry(FIRST, "coordinator")
+            }
+            false => either(),
+        };
+        let id = accept(&a, &ask).await.unwrap();
+        let row = get(a.h.as_ref(), &id).await.unwrap().value;
+        let mut contracts = Contracts::built().unwrap();
+        let errors = contracts.check_value("doc.builder.build.v2", &row);
+        assert!(errors.is_empty(), "{errors:?}");
+        // What `automatic` and `replaced` of the lander go by.
+        let body = &row["asked"]["request"]["body"];
+        assert_eq!((&row["id"], &row["status"]), (&json!(id), &json!("queued")));
+        assert!(
+            ["repo", "head", "purpose"]
+                .iter()
+                .all(|k| row[k] == body[k])
+        );
+        assert!(row["retry_of"].is_null() && row["replaces"].is_null());
+        assert_eq!(row["automatic_retry"] == true, retried);
+        // The only pair is gone, and the next push comes.
+        offer(&memory, LINUX, json!([]), 0).await;
+        assert!(look(&a, &id).await.is_err());
+        let mark = mark(&memory, &id).await;
+        let mut stop = either();
+        stop.env.kind = "req.builder.cancel".into();
+        stop.env.v = 1;
+        stop.env.sender = "lander".into();
+        stop.env.seat = None;
+        stop.env.seat_parts = None;
+        stop.body = mark.clone();
+        a.worker.request(a.h.clone(), &stop).await.unwrap();
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        assert!(look(&a, &id).await.unwrap());
+        let row = get(a.h.as_ref(), &id).await.unwrap().value;
+        assert_eq!(
+            (&row["status"], &row["reason"]),
+            (&json!("not-run"), &mark["reason"])
+        );
+        assert!(a.worker.active.lock().unwrap().is_empty());
+    }
+}
+
+/// A stop of the former build ends the coordinator's retry, and none that an operator wants.
+#[tokio::test(start_paused = true)]
+async fn an_operators_retry_of_a_stopped_ready_is_placed() {
+    let (memory, _) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    enable(&a);
+    a.worker.admit();
+    let _busy = a.worker.slots.acquire().await.unwrap();
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    let mut ask = either();
+    ask.body["issue"] = 72.into();
+    ask.env.about.as_mut().unwrap().issue = Some(72);
+    unrun(&a, FIRST, &ask).await;
+    let why = mark(&memory, FIRST).await["reason"].clone();
+    let refused = accept(&a, &retry(FIRST, "coordinator")).await.unwrap_err();
+    assert_eq!(refused.to_string(), why.as_str().unwrap());
+    let id = accept(&a, &retry(FIRST, "operator")).await.unwrap();
+    let (got, _) = tokio::join!(look(&a, &id), answer(&memory, LINUX));
+    assert!(got.unwrap());
+    let row = get(a.h.as_ref(), &id).await.unwrap().value;
+    assert_eq!(row["status"], "queued");
+    assert!(
+        a.worker
+            .stopped(a.h.as_ref(), &mut row.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The end of its task still counts.
+    a.worker
+        .handle(a.h.clone(), &ready_rebuild::decision("closed", 50))
+        .await
+        .unwrap();
+    assert!(a.worker.over(a.h.as_ref(), &row).await.unwrap().is_some());
+}
+
+/// The kit gives a request again with a later time if its answer was lost.
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_is_delivered_again_later_keeps_its_id() {
+    for sender in ["coordinator", "operator"] {
+        let (memory, _) = setup();
+        let a = Site::new(&memory, LINUX).await;
+        enable(&a);
+        offer(&memory, LINUX, json!(["demo"]), 0).await;
+        unrun(&a, FIRST, &either()).await;
+        let mut again = retry(FIRST, sender);
+        let id = accept(&a, &again).await.unwrap();
+        again.env.time += seconds(3600);
+        assert_eq!(a.worker.route(a.h.as_ref(), &again).await.unwrap(), None);
+        assert_eq!(accept(&a, &again).await.unwrap(), id, "{sender}");
+        assert_eq!(a.h.doc_keys(PREFIX).await.unwrap().len(), 2, "{sender}");
+    }
+}
+
+/// Neither of two retries of the coordinator waits for the other. The one that is not needed
+/// any more keeps its record, and nobody is told that the ask was not run.
+#[tokio::test(start_paused = true)]
+async fn of_two_accepted_retries_of_the_coordinator_the_first_is_placed() {
+    let (memory, _) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    enable(&a);
+    a.worker.admit();
+    let _busy = a.worker.slots.acquire().await.unwrap();
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    unrun(&a, FIRST, &either()).await;
+    let mut ids = BTreeSet::new();
+    for n in 0..2 {
+        let mut again = retry(FIRST, "coordinator");
+        again.env.id = format!("again-{n}");
+        ids.insert(accept(&a, &again).await.unwrap());
+    }
+    let (first, second) = (ids.pop_first().unwrap(), ids.pop_first().unwrap());
+    assert!(!look(&a, &second).await.unwrap());
+    let (got, _) = tokio::join!(look(&a, &first), answer(&memory, LINUX));
+    assert!(got.unwrap());
+    assert!(!look(&a, &second).await.unwrap());
+    let mut made = get(a.h.as_ref(), &first).await.unwrap().value;
+    made["status"] = "pass".into();
+    owner::replace(a.h.as_ref(), &key(&first), made)
+        .await
+        .unwrap();
+    assert!(look(&a, &second).await.unwrap());
+    let row = get(a.h.as_ref(), &second).await.unwrap().value;
+    assert_eq!(
+        (&row["status"], &row["published"]),
+        (&json!("not-run"), &json!(true))
+    );
+    assert!(absent::events(&memory, "evt.builder.not_run").is_empty());
+}
+
+/// The record of the end is written, and its event fails. Its own builder lives, so no peer
+/// takes care of it.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_an_unplaced_ready_is_told_after_a_failure() {
+    let (memory, _) = setup();
+    let a = Site::new(&memory, LINUX).await;
+    enable(&a);
+    a.worker.admit();
+    offer(&memory, LINUX, json!(["demo"]), 0).await;
+    accept(&a, &either()).await.unwrap();
+    mark(&memory, FIRST).await;
+    memory.cut("evt.builder.not_run", 0);
+    assert!(look(&a, FIRST).await.is_err());
+    let row = async || get(a.h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(row().await["status"], "not-run");
+    assert_ne!(row().await["published"], true);
+    assert!(absent::events(&memory, "evt.builder.not_run").is_empty());
+    assert!(look(&a, FIRST).await.unwrap());
+    assert_eq!(row().await["published"], true);
+    assert_eq!(absent::events(&memory, "evt.builder.not_run").len(), 1);
 }

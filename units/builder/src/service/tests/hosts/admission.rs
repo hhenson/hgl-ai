@@ -440,11 +440,18 @@ async fn a_slow_share_of_the_recipes_allows_beats_newer_scans_and_withdrawal() {
     let (memory, clock) = fleet();
     let site = Site::new(&memory, LINUX).await;
     let (h, worker) = (site.h.as_ref(), &site.worker);
-    let text = format!("doc.builder.recipe-text.{}", hex::encode(sha2::Sha256::digest(RECIPE)));
+    let text = format!(
+        "doc.builder.recipe-text.{}",
+        hex::encode(sha2::Sha256::digest(RECIPE))
+    );
     let listed = format!("doc.builder.recipes.{LINUX}");
     let key = format!("doc.builder.sign.{LINUX}");
     let read = async || h.doc_get(&key).await.unwrap().unwrap();
-    for point in [format!("get:{text}"), format!("create:{text}"), format!("create:{listed}")] {
+    for point in [
+        format!("get:{text}"),
+        format!("create:{text}"),
+        format!("create:{listed}"),
+    ] {
         for name in [&text, &listed] {
             if let Some(d) = h.doc_get(name).await.unwrap() {
                 h.doc_delete(name, d.revision).await.unwrap();
@@ -473,7 +480,11 @@ async fn a_slow_share_of_the_recipes_allows_beats_newer_scans_and_withdrawal() {
         };
         let (got, ()) = tokio::join!(activation, during);
         got.unwrap();
-        assert_eq!(read().await.value["buildable_repositories"], json!([]), "{point}");
+        assert_eq!(
+            read().await.value["buildable_repositories"],
+            json!([]),
+            "{point}"
+        );
         let recipes = h.doc_get(&listed).await.unwrap().unwrap().value;
         assert_eq!(recipes["repositories"], json!({}), "{point}");
     }
@@ -635,4 +646,60 @@ async fn operator_iteration_requires_named_build_steps_and_never_hands_off_a_gat
     assert!(crate::render::status(&r).contains("TEST"));
     assert!(crate::render::list(&[r]).contains("TEST"));
     service.stop().await.unwrap();
+}
+
+/// Each read of the hub takes longer than half the time between two signs. The signs go on,
+/// and the one share still comes to its end.
+#[tokio::test(start_paused = true)]
+async fn a_share_that_outlasts_the_time_between_signs_is_finished() {
+    use sha2::Digest as _;
+    let (memory, clock) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let (worker, h) = (&site.worker, site.h.as_ref());
+    let every = std::time::Duration::from_secs(1);
+    worker.lane.cfg.waits.set(crate::waits::Waits {
+        alive_every: every,
+        ..Default::default()
+    });
+    let dir = worker.lane.cfg.installed_recipes("demo");
+    let mut texts = Vec::new();
+    for unit in ["demo", "one", "two", "three"] {
+        let text = RECIPE.replace("unit='demo'", &format!("unit='{unit}'"));
+        fs::write(dir.join(unit), &text).unwrap();
+        let digest = hex::encode(sha2::Sha256::digest(&text));
+        texts.push(format!("get:doc.builder.recipe-text.{digest}"));
+    }
+    worker.share_placements(h, None).await.unwrap();
+    worker.admit();
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let slow = futures::future::join_all(texts.iter().map(async |text| {
+        loop {
+            let gate = memory.gate(text);
+            gate.reached().await;
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(n < 4 * texts.len(), "the share begins again and again");
+            clock.advance(chrono::Duration::milliseconds(600));
+            gate.open();
+        }
+    }));
+    let name = format!("doc.builder.sign.{LINUX}");
+    let mut signs = h.doc_watch(&name).await.unwrap();
+    let mut without = BTreeSet::new();
+    let named = async {
+        loop {
+            let sign = signs.next().await.unwrap().unwrap();
+            if sign.value["buildable_repositories"] == json!(["demo"]) {
+                break;
+            }
+            without.insert(sign.created);
+        }
+    };
+    tokio::select! {
+        // The gates first.
+        biased;
+        _ = slow => unreachable!(),
+        () = named => {}
+        () = worker.beats(h) => unreachable!(),
+    }
+    assert!(without.len() > 1, "{without:?}");
 }

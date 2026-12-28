@@ -105,7 +105,7 @@ impl Worker {
             .await
     }
 
-    async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+    pub(super) async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         publish(h, &get(h, id).await?.value, &self.lane).await?;
         self.artifact_ended(h, id).await?;
         get(h, id).await

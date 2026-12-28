@@ -300,8 +300,11 @@ impl Worker {
         if !self.leads(h).await? {
             return Ok(None);
         }
-        let queued =
-            |d: &Doc| d.value["host"] == self.lane.cfg.host && d.value["status"] == "queued";
+        let queued = |d: &Doc| {
+            d.value["host"] == self.lane.cfg.host
+                && d.value["status"] == "queued"
+                && !accepted::is_unplaced(&d.value)
+        };
         let d = get(h, id).await?;
         if !queued(&d) {
             return Ok(None);
@@ -326,7 +329,10 @@ impl Worker {
             let id = field(&r, "id")?;
             // The same request may come here meanwhile. The job that starts first takes
             // the record.
-            if r["host"] == self.lane.cfg.host && r["status"] == "queued" {
+            if r["host"] == self.lane.cfg.host
+                && r["status"] == "queued"
+                && !accepted::is_unplaced(&r)
+            {
                 self.dispatch(h.clone(), id.into());
             }
         }

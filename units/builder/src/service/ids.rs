@@ -57,6 +57,12 @@ pub(super) async fn hold(h: &dyn Hub, id: &str, holder: &Value) -> Result<bool> 
     }
 }
 
+/// Whether `id` is taken for the build `holder`.
+pub(super) async fn is_held_for(h: &dyn Hub, id: &str, holder: &Value) -> Result<bool> {
+    let kept = h.doc_get(&note(id)).await?;
+    Ok(kept.is_some_and(|d| d.value["for"] == *holder && d.value["held"] == true))
+}
+
 /// Whether the build `r`, whose record or claim is there, keeps its ID.
 pub(super) async fn keeps(h: &dyn Hub, r: &Value) -> Result<bool> {
     let (name, own) = (note(field(r, "id")?), identity(r));

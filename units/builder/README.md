@@ -708,14 +708,22 @@ placed: its tester cannot read the files of such a build yet. A Ready for
 Windows alone keeps its former way.
 
 Builder and coordinator each serve one request at a time. So neither waits for
-the other in one: the builder accepts a Ready, or an `again` of one, in
-`doc.builder.ready-ask.<id>`, and refuses it at once without a pair. The
-builder that accepted it then asks the coordinator, or any other while that one
-is away, and saves the choice and its reason there. The chosen host checks
-eligibility again and makes the build. Another choice is made only once that
-host is not eligible. All of this survives a restart and a switch change.
-Until a build is there, `status` shows the request as queued. A stop, the end
-of its task or `end` gives it a record that was not run.
+the other in one: the builder accepts a Ready, or an `again` of one, and
+refuses it at once without a pair. Before it answers, `doc.builder.build.<id>`
+is there, queued at that builder and with `placing`, which no builder starts.
+So the lander's stops, `status` in a turn and every other reader of the builds
+find it. The builder that accepted it then asks the coordinator, or any other
+while that one is away, and saves the choice in `placing.choice`. The chosen host
+checks eligibility again and writes its own start in place of that record.
+Another choice is made only once that host is not eligible. All of this survives
+a restart and a switch change. A stop, the end of its task or `end`, which any
+builder can do, ends it as not run. The event of that end is tried until it is
+sent. A retry of the coordinator that another build has answered meanwhile ends
+without an event.
+
+An `again` that is delivered again keeps the time of its first delivery in
+`doc.builder.first-asked.<id>`, and so its build ID. A stop of the former build
+ends a retry of the coordinator, but none that a seat or an operator asks for.
 
 An `again` keeps a host that the first asker named, but not one that the kit
 passed the ask to. After `absent_for`, a takeover chooses again. A takeover, a
@@ -725,15 +733,20 @@ A build ID that is promised before its record is held in
 `doc.builder.reserved.<id>`. It is first wanted, and held once there is neither
 a record nor a landed artifact's claim. Every other build looks for that note
 after its own record or claim: a wanted note goes, and before a held one the
-build goes. A landing then takes its next ID.
+build goes. A landing then takes its next ID, also once the holder has its
+record.
 
 When the tester fences an automatic release after its grace period, the
 original pass keeps its files. Its replacement link commits one rebuild ID, held
 before that. The fence ends that ask alone: work that it shares stands for the
 others. Only a fence of an automatic release run by the whole agreed plan
 counts, also of a retry of one, and with no other answer to the ask. Other work
-that may still answer is waited for. `fresh` of a build that has such a link is
-refused. `fresh` of the work that it shares keeps the link as the answer.
+that may still answer is waited for. A run that somebody asked the tester for is
+no such work. `fresh` of a build that has such a link is refused. `fresh` of the
+work that it shares keeps the link as the answer. `fresh` of a build that shares
+work marks that build first. If the work is then not replaced, the refusal or the
+next start takes the mark back. A linked rebuild starts only with the proof of its
+target, its asker, its pair and the fence, however it came into the queue.
 Builders follow tester records from startup and retry missing successors
 at `look_retry` until a live pair can rebuild under the original request. A
 stop or the end of the task ends it. An ask that names a life of its task ends
@@ -749,7 +762,8 @@ At startup and after each successful `recipe activate`, the builder lists
 recipe with a step for the executor's platform and architecture. Snapshots
 do not count. An empty list means none. An absent list means unknown, as
 with an older builder, a scan in progress or a failed directory read.
-Scans allow beats and withdrawal. A failed sign write leaves snapshot
+Scans allow beats and withdrawal, and a share of the recipes goes on across
+beats. A failed sign write leaves snapshot
 sharing intact and the next beat retries with the latest list. Placement
 still checks the requested unit, steps and SDKs.
 

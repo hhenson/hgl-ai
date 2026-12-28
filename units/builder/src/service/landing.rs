@@ -420,10 +420,9 @@ impl Worker {
         let name = claim_doc(id);
         if h.doc_get(&name).await?.is_none() {
             let selected = if let Some(old) = h.doc_get(&key(id)).await? {
-                ensure!(
-                    old.value["asked"] == asked && old.value["landing"] == issue,
-                    "artifact id already taken"
-                );
+                // The caller goes on to the next ID, at each delivery the same one.
+                ensure!(old.value["asked"] == asked, IdTaken);
+                ensure!(old.value["landing"] == issue, "artifact of another landing");
                 Some(field(&old.value, "host")?.to_owned())
             } else {
                 self.select(h.as_ref(), asked_body(&asked), None, None)
@@ -461,7 +460,9 @@ impl Worker {
             // The ID may have been kept for another build before this claim was there. Nobody
             // has begun this one then: each looks here first.
             let row = json!({"id":id,"asked":asked});
-            if !ids::keeps(h.as_ref(), &row).await? {
+            let record = h.doc_get(&key(id)).await?;
+            let other = record.is_some_and(|d| d.value["asked"] != *asked);
+            if other || !ids::keeps(h.as_ref(), &row).await? {
                 ids::withdraw(h.as_ref(), &row).await?;
                 match h.doc_delete(name, claim.revision).await {
                     Ok(()) => return Err(IdTaken.into()),
@@ -491,10 +492,10 @@ impl Worker {
                 );
             }
             if let Some(d) = h.doc_get(&key(id)).await? {
-                ensure!(
-                    d.value["asked"] == *asked && d.value["landing"] == issue,
-                    "artifact id already taken"
-                );
+                if d.value["asked"] != *asked {
+                    continue;
+                }
+                ensure!(d.value["landing"] == issue, "artifact of another landing");
                 if d.value["host"] != claim.value["host"]
                     && h.doc_get(name)
                         .await?

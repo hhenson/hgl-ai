@@ -499,9 +499,7 @@ impl Worker {
         let (installed, owner, scan) = {
             let signs = self.signs.lock().await;
             match &signs.installed {
-                Some(installed)
-                    if !signs.shared && h.host().is_some() && *self.admits.borrow() =>
-                {
+                Some(installed) if !signs.shared && h.host().is_some() && *self.admits.borrow() => {
                     (installed.clone(), signs.owner, signs.scan)
                 }
                 _ => return false,
@@ -518,7 +516,29 @@ impl Worker {
         signs.shared
     }
 
+    /// Neither of the two waits for the other: a beat that is due ends no share.
     pub(super) async fn beats(&self, h: &dyn Hub) {
+        let shared = tokio::sync::Notify::new();
+        tokio::join!(self.signs(h, &shared), self.shares(h, &shared));
+    }
+
+    /// Share the recipes here for as long as the next sign cannot name them, and tell `shared`
+    /// once it can.
+    async fn shares(&self, h: &dyn Hub, shared: &tokio::sync::Notify) {
+        let clock = h.clock();
+        let waits = &self.lane.cfg.waits;
+        let mut open = self.admits.subscribe();
+        loop {
+            let _ = open.wait_for(|open| *open).await;
+            if self.share(h, self.sharing.lock().await).await {
+                shared.notify_one();
+            }
+            // Again if it failed, or for what was found since.
+            waits.pause(clock.as_ref(), |w| w.alive_every).await;
+        }
+    }
+
+    async fn signs(&self, h: &dyn Hub, shared: &tokio::sync::Notify) {
         let clock = h.clock();
         let waits = &self.lane.cfg.waits;
         let mut changes = waits.changes();
@@ -539,11 +559,6 @@ impl Worker {
             if let Err(error) = self.sign(h).await {
                 tracing::warn!(%error, "cannot give a sign of life");
             }
-            let shared = async {
-                if !self.share(h, self.sharing.lock().await).await {
-                    std::future::pending::<()>().await;
-                }
-            };
             let due = clock.now() + waits.get().alive_every;
             let connection = async {
                 let changed = match &mut executor {
@@ -558,7 +573,7 @@ impl Worker {
             // or says what is no longer so.
             tokio::select! {
                 () = clock.until(due) => {}
-                () = shared => {}
+                () = shared.notified() => {}
                 _ = changes.changed() => {}
                 _ = open.changed() => {}
                 _ = refuses.changed() => {}

@@ -1,73 +1,22 @@
 //! A Ready that the coordinator places, or a retry of one. This service serves one request
 //! at a time, and so does the coordinator, which may be waiting for an answer from here. So
-//! the request is accepted first, as a document that holds its ID. The builders place it
-//! outside of the requests, also after a restart.
+//! the request is accepted first: its build gets its record at once, queued at the builder
+//! that accepted it and marked `placing`. That record is what a stop, a status or another
+//! ask finds. No builder starts it. The chosen one writes the record of the start in its
+//! place, outside of the requests and also after a restart.
 use super::routing::ready::For;
 use super::*;
 
-pub(crate) const ASKS: &str = "doc.builder.ready-ask.";
-
-/// What the document of an accepted request asks for.
-struct Accepted {
-    id: String,
-    m: Message,
-    /// The build to retry.
-    old: Option<Value>,
-    asked: Value,
+/// Whether `r` is accepted and has no builder yet.
+pub(crate) fn is_unplaced(r: &Value) -> bool {
+    r["placing"].is_object() && pending(r)
 }
 
-impl Accepted {
-    fn of(m: Message, old: Option<Value>) -> Result<Self> {
-        Ok(Self {
-            id: match old {
-                Some(_) => next_id(&m, "again"),
-                None => field(&m.body, "id")?.to_owned(),
-            },
-            asked: match &old {
-                Some(old) => old["asked"].clone(),
-                None => json!({"request":m.to_json()}),
-            },
-            m,
-            old,
-        })
-    }
-
-    async fn read(h: &dyn Hub, id: &str, place: &Value) -> Result<Self> {
-        let request = serde_json::to_vec(&place["request"])?;
-        let m = Message::decode(&request, hgl_ai_kit::Place::new("REQ", 1))
-            .map_err(anyhow::Error::msg)?;
-        let old = match place["build"].as_str() {
-            Some(old) => Some(get(h, old).await?.value),
-            None => None,
-        };
-        let accepted = Self::of(m, old)?;
-        ensure!(accepted.id == id, "an accepted request of another ID");
-        Ok(accepted)
-    }
-
-    /// The coordinator's own retry goes to active pairs only.
-    fn wanted(&self) -> For {
-        match self.m.env.sender == "coordinator" {
-            true => For::Recovery,
-            false => For::Ask,
-        }
-    }
-
-    /// Its build, before a host is chosen.
-    fn row(&self, worker: &Worker, h: &dyn Hub) -> Value {
-        let mut r = worker.initial(h, &self.id, self.asked.clone());
-        if let Some(old) = &self.old {
-            repeats(&mut r, &self.m, old);
-        }
-        r
-    }
-
-    fn reply(&self, repeated: bool) -> Reply {
-        Reply {
-            value: Some(json!({"id":self.id})),
-            repeated,
-            ..Reply::accepted()
-        }
+/// The coordinator's own retry goes to active pairs only.
+fn wanted(r: &Value) -> For {
+    match r["automatic_retry"] == true {
+        true => For::Recovery,
+        false => For::Ask,
     }
 }
 
@@ -83,54 +32,71 @@ impl Worker {
         if h.host().is_none() || old.unwrap_or(&m.body)["purpose"] != "ready" {
             return Ok(None);
         }
-        let ask = Accepted::of(m.clone(), old.cloned())?;
-        let (name, row) = (format!("{ASKS}{}", ask.id), ask.row(self, h));
-        loop {
-            // Accepted by an earlier delivery, whatever the switch says by now.
-            if let Some(d) = h.doc_get(&name).await? {
-                let first = &d.value["request"];
-                ensure!(
-                    d.value["build"].as_str() == old.and_then(|old| old["id"].as_str())
-                        && first["env"]["id"] == m.env.id
-                        && first["body"] == m.body,
-                    IdTaken
-                );
-                return Ok(Some(ask.reply(true)));
+        let (id, asked) = match old {
+            Some(old) => (next_id(m, "again"), old["asked"].clone()),
+            None => (
+                field(&m.body, "id")?.to_owned(),
+                json!({"request":m.to_json()}),
+            ),
+        };
+        crate::build::check_build_id(&id)?;
+        let mut r = self.initial(h, &id, asked);
+        if let Some(old) = old {
+            repeats(&mut r, m, old);
+        }
+        r["placing"] = json!({});
+        // Those of this builder say nothing yet.
+        for k in ["platform", "arch"] {
+            if let Some(asked) = asked_body(&r["asked"]).get(k).cloned() {
+                r[k] = asked;
             }
-            if let Some(d) = h.doc_get(&key(&ask.id)).await? {
-                let own = ids::identity(&d.value) == ids::identity(&row)
-                    && request::same_ask(&d.value["asked"], &ask.asked)
-                    && (d.value["host"] != self.lane.cfg.host
-                        || d.value["ready_placement"].is_string());
-                return Ok(own.then(|| ask.reply(true)));
+        }
+        let own = ids::identity(&r);
+        let accepted = |repeated| {
+            Some(Reply {
+                value: Some(json!({"id":id})),
+                repeated,
+                ..Reply::accepted()
+            })
+        };
+        // Accepted by an earlier delivery, whatever the switch says by now.
+        if let Some(d) = h.doc_get(&key(&id)).await? {
+            if ids::identity(&d.value) == own {
+                ensure!(request::same_ask(&d.value["asked"], &r["asked"]), IdTaken);
+                let placed = d.value["placing"].is_object()
+                    || d.value["ready_placement"].is_string()
+                    || d.value["host"] != self.lane.cfg.host;
+                return Ok(accepted(true).filter(|_| placed));
             }
-            if !self.place_ready(h, m, &ask.asked["request"]).await? {
+            if !ids::is_held_for(h, &id, &own).await? {
                 return Ok(None);
             }
-            if let Some(old) = old {
-                if !self.placed_anew(h, old).await? {
-                    return Ok(None);
-                }
-                if let Some((reason, _)) = self.over(h, old).await? {
-                    bail!(reason);
-                }
+        }
+        if !self.place_ready(h, m, &r["asked"]["request"]).await? {
+            return Ok(None);
+        }
+        if let Some(old) = old {
+            if !self.placed_anew(h, old).await? {
+                return Ok(None);
             }
-            // Known at once, so that the asker can tell of it.
-            ensure!(
-                self.has_pair(h, asked_body(&ask.asked), ask.wanted())
-                    .await?,
-                routing::NO_PAIR
-            );
-            ensure!(
-                ids::hold(h, &ask.id, &ids::identity(&row)).await?,
-                IdTaken
-            );
-            let mut place = json!({"request":m.to_json(),"by":self.lane.cfg.host});
-            if let Some(old) = old {
-                place["build"] = old["id"].clone();
+            // A stop of the former build is none of a retry that somebody asks for.
+            if let Some((reason, _)) = self.over(h, &r).await? {
+                bail!(reason);
             }
-            match h.doc_create(&name, place).await {
-                Ok(_) => return Ok(Some(ask.reply(false))),
+        }
+        // Known at once, so that the asker can tell of it.
+        ensure!(
+            self.has_pair(h, asked_body(&r["asked"]), wanted(&r))
+                .await?,
+            routing::NO_PAIR
+        );
+        ensure!(ids::hold(h, &id, &own).await?, IdTaken);
+        loop {
+            if ids::held_build(h, &id, &own).await?.is_some() {
+                return Ok(accepted(true));
+            }
+            match h.doc_create(&key(&id), r.clone()).await {
+                Ok(_) => return Ok(accepted(false)),
                 Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -144,62 +110,89 @@ impl Worker {
         r: &Value,
     ) -> Result<Option<(String, Option<&'static str>)>> {
         if let Some(reason) = cancel::reason(h, r).await? {
-            return Ok(Some((reason, None)));
+            return Ok(Some((reason, Some("ended"))));
         }
         let over = self.task_over(h, r).await?;
         Ok(over.then(|| (absent::TASK_OVER.into(), Some("ended"))))
     }
 
-    /// Place the accepted request of the document `name`. The builder that accepted it asks
-    /// for a choice, or any other while that one is away. The chosen one makes the build.
-    /// True once nothing is left to do.
+    /// Place the accepted build of the record `name`. The builder that accepted it asks for a
+    /// choice, or any other while that one is away. The chosen one makes the build. True once
+    /// nothing is left to do here.
     pub(super) async fn place_accepted(&self, h: &Bus, name: &str) -> Result<bool> {
         let (hub, here) = (h.as_ref(), self.lane.cfg.host.as_str());
-        let Some(mut place) = hub.doc_get(name).await? else {
+        let Some(mut d) = hub.doc_get(name).await? else {
             return Ok(true);
         };
-        let id = name.strip_prefix(ASKS).context("no accepted request")?;
-        let ask = Accepted::read(hub, id, &place.value).await?;
-        let mut row = ask.row(self, hub);
-        if let Some(made) = ids::held_build(hub, id, &ids::identity(&row)).await? {
-            // Only its own builder can start it. Until then this note stays for that.
-            if made["status"] == "queued" {
-                if made["host"] != here || !self.can_start(hub).await? {
-                    return Ok(false);
-                }
-                self.start_queued(h.clone(), id).await?;
+        let id = field(&d.value, "id")?.to_owned();
+        if !d.value["placing"].is_object() {
+            // Placed. This builder can have stopped or failed between the record and its start.
+            if d.value["host"] != here
+                || d.value["status"] != "queued"
+                || !d.value["ready_placement"].is_string()
+            {
+                return Ok(true);
             }
-            return self.settled(hub, name).await;
-        }
-        let of = ask.old.as_ref().unwrap_or(&row);
-        if let Some((reason, cause)) = self.over(hub, of).await? {
-            if !self.acts_for(hub, &place.value).await? {
+            if !self.can_start(hub).await? {
                 return Ok(false);
             }
-            not_run(hub, &mut row, &reason, cause);
-            self.submit(h.clone(), row).await?;
-            return self.settled(hub, name).await;
+            self.start_queued(h.clone(), &id).await?;
+            return Ok(true);
         }
-        match self.retried(hub, &ask).await? {
+        if !pending(&d.value) {
+            // It ended before it was placed, and maybe nobody was told.
+            if d.value["published"] == true {
+                return Ok(true);
+            }
+            if !self.acts_for(hub, &d.value).await? {
+                return Ok(false);
+            }
+            self.try_publish_ended(hub, &id).await?;
+            return Ok(true);
+        }
+        if let Some((reason, cause)) = self.over(hub, &d.value).await? {
+            if !self.acts_for(hub, &d.value).await? {
+                return Ok(false);
+            }
+            not_run(hub, &mut d.value, &reason, cause);
+            hub.doc_update(name, d.value, d.revision).await?;
+            self.try_publish_ended(hub, &id).await?;
+            return Ok(true);
+        }
+        match self.retried(hub, &d.value).await? {
             Other::None => {}
             Other::Pending => return Ok(false),
-            Other::Given => return self.settled(hub, name).await,
+            Other::Given => {
+                if !self.acts_for(hub, &d.value).await? {
+                    return Ok(false);
+                }
+                // The asker has the other answer, so nobody is told of this end.
+                not_run(
+                    hub,
+                    &mut d.value,
+                    "ended: another build answers the ask",
+                    Some("ended"),
+                );
+                d.value["published"] = true.into();
+                hub.doc_update(name, d.value, d.revision).await?;
+                return Ok(true);
+            }
         }
-        let request = &ask.asked["request"];
-        let (body, wanted) = (&request["body"], ask.wanted());
+        let asked = d.value["asked"].clone();
+        let (request, body, wanted) = (&asked["request"], asked_body(&asked), wanted(&d.value));
         let pairs = self.candidates(hub, body, &Value::Null, wanted).await?;
-        let mut choice = place.value["choice"].clone();
+        let mut choice = d.value["placing"]["choice"].clone();
         // Everyone goes by the one saved choice, for as long as its host is eligible.
         if !pairs.iter().any(|pair| pair["host"] == choice["host"]) {
-            if !self.acts_for(hub, &place.value).await? {
+            if !self.acts_for(hub, &d.value).await? {
                 return Ok(false);
             }
             choice = self
                 .choose_ready(hub, request, &Value::Null, wanted)
                 .await?;
-            place.value["choice"] = choice.clone();
-            match hub.doc_update(name, place.value, place.revision).await {
-                Ok(_) => {}
+            d.value["placing"]["choice"] = choice.clone();
+            match hub.doc_update(name, d.value.clone(), d.revision).await {
+                Ok(revision) => d.revision = revision,
                 Err(HubError::Conflict { .. }) => return Ok(false),
                 Err(e) => return Err(e.into()),
             }
@@ -207,84 +200,96 @@ impl Worker {
         if choice["host"] != here || !self.can_start(hub).await? {
             return Ok(false);
         }
-        // The one record under the held ID decides, also if another choice came meanwhile.
-        match &ask.old {
-            Some(old) => {
-                // The choice took its time.
-                if self.retried(hub, &ask).await? != Other::None {
-                    return Ok(false);
+        self.verify_ready(hub, body, &Value::Null, wanted).await?;
+        // The choice took its time.
+        if self.retried(hub, &d.value).await? != Other::None {
+            return Ok(false);
+        }
+        let mut next = self.initial(hub, &id, asked);
+        for k in absent::KEPT {
+            if !d.value[k].is_null() {
+                next[k] = d.value[k].clone();
+            }
+        }
+        next["ready_placement"] = choice["reason"].clone();
+        // The revision decides, also against a stop or if another choice came meanwhile.
+        match hub.doc_update(name, next, d.revision).await {
+            Ok(_) => {}
+            Err(HubError::Conflict { .. }) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        self.start_queued(h.clone(), &id).await?;
+        Ok(true)
+    }
+
+    /// End the build `id` if it was accepted and has no builder. Any builder can. An end that
+    /// is written is never answered as refused, so this waits for the hub. `None`: it is no
+    /// such build, or not any more.
+    pub(super) async fn end_accepted(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+        self.insist(h, id, || Box::pin(self.try_end_accepted(h, id)))
+            .await
+    }
+
+    async fn try_end_accepted(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+        loop {
+            let Some(mut d) = h.doc_get(&key(id)).await? else {
+                return Ok(None);
+            };
+            if !d.value["placing"].is_object() {
+                return Ok(None);
+            }
+            if d.value["published"] == true {
+                return Ok(Some(d));
+            }
+            if pending(&d.value) {
+                let (reason, cause) = match self.over(h, &d.value).await? {
+                    Some(over) => over,
+                    None => ("ended before a builder took it".into(), Some("ended")),
+                };
+                not_run(h, &mut d.value, &reason, cause);
+                match h.doc_update(&d.name, d.value, d.revision).await {
+                    Ok(_) => {}
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
                 }
-                let id = id.to_owned();
-                self.again_as(h.clone(), &ask.m, old, "again", id, Some(&choice))
-                    .await?;
             }
-            None => {
-                self.verify_ready(hub, body, &Value::Null, wanted).await?;
-                row["ready_placement"] = choice["reason"].clone();
-                self.submit(h.clone(), row).await?;
-            }
+            return self.try_publish_ended(h, id).await.map(Some);
         }
-        self.settled(hub, name).await
     }
 
-    /// `end` of an accepted request that no builder has yet.
-    pub(super) async fn end_accepted(&self, h: &Bus, id: &str) -> Result<Option<Doc>> {
-        let (hub, name) = (h.as_ref(), format!("{ASKS}{id}"));
-        let Some(place) = hub.doc_get(&name).await? else {
-            return Ok(None);
-        };
-        let ask = Accepted::read(hub, id, &place.value).await?;
-        let mut row = ask.row(self, hub);
-        not_run(
-            hub,
-            &mut row,
-            "ended before a builder took it",
-            Some("ended"),
-        );
-        match self.submit(h.clone(), row).await {
-            Ok(_) => _ = self.settled(hub, &name).await?,
-            // A builder has just made it, and it ends as every build.
-            Err(error) if error.is::<IdTaken>() => {}
-            Err(error) => return Err(error),
-        }
-        get(hub, id).await.map(Some)
-    }
-
-    /// Whether this builder is the one to see to the accepted request `place`.
-    async fn acts_for(&self, h: &dyn Hub, place: &Value) -> Result<bool> {
+    /// Whether this builder is the one to see to the accepted build `r`.
+    async fn acts_for(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
         let here = &self.lane.cfg.host;
-        let by = field(place, "by")?;
+        let by = field(r, "host")?;
         Ok(by == here
             || !alive::seen(h, by, alive::hub_now(h, here).await?)
                 .await?
                 .answers)
     }
 
-    /// The record of the build says the rest.
-    async fn settled(&self, h: &dyn Hub, name: &str) -> Result<bool> {
-        while let Some(d) = h.doc_get(name).await? {
-            match h.doc_delete(name, d.revision).await {
-                Ok(()) => break,
-                Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(true)
-    }
-
-    /// Whether another build has taken up the ask since, for which the coordinator wants a
-    /// retry. A retry that a seat or an operator asks for is made all the same.
-    async fn retried(&self, h: &dyn Hub, ask: &Accepted) -> Result<Other> {
-        let Some(old) = ask.old.as_ref().filter(|_| ask.wanted() == For::Recovery) else {
+    /// Whether another build has taken up the ask since, for which the coordinator wants the
+    /// retry `r`. A retry that a seat or an operator asks for is made all the same.
+    async fn retried(&self, h: &dyn Hub, r: &Value) -> Result<Other> {
+        let Some(old) = r["again_of"]
+            .as_str()
+            .filter(|_| wanted(r) == For::Recovery)
+        else {
             return Ok(Other::None);
         };
-        let since = self.built_since(h, old).await?;
-        let again = |d: &Arc<Doc>| d.value["again_of"] == old["id"];
+        let old = get(h, old).await?.value;
+        let since = self.built_since(h, &old, Some(r)).await?;
+        let again = |d: &Arc<Doc>| d.value["again_of"] == old["id"] && is_other(&d.value, r);
         if since == Other::None && self.history(h).await?.values().any(again) {
             return Ok(Other::Given);
         }
         Ok(since)
     }
+}
+
+/// Whether the build `other` comes before the accepted retry `r`. Of two retries that wait for
+/// a place the first one goes on, or each would wait for the other.
+pub(super) fn is_other(other: &Value, r: &Value) -> bool {
+    other["id"] != r["id"] && !(is_unplaced(other) && other["id"].as_str() > r["id"].as_str())
 }
 
 /// What else can answer an ask.

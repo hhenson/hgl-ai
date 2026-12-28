@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) async fn reason(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
-    if r["ready_placement"].is_string() {
+    if r["ready_placement"].is_string() || r["placing"].is_object() {
         return of_chain(h, r).await;
     }
     if !matches!(r["purpose"].as_str(), Some("gate" | "ready"))
