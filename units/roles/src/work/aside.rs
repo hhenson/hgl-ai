@@ -4,7 +4,7 @@
 //!
 //! Anybody can change the checkout meanwhile. Each step opens the directories of a path one
 //! by one from the checkout's own and follows no symbolic link, so that none leaves it.
-use super::{Archived, MAX_LABEL, Prints, os_path, path_key};
+use super::{Archived, MAX_LABEL, Prints, os_path, path_key, validate_archived};
 use crate::{Result, TreeError, redact::single_line};
 use rustix::{
     fd::{AsFd, OwnedFd},
@@ -173,31 +173,28 @@ pub(super) fn try_exclusive_lease(file: &std::fs::File, path: &Path) -> Result<E
     }
 }
 
-/// Whether `name` is a single valid generated archive basename (`orig.<64-hex>` or
-/// `orig.<64-hex>.<positive-decimal>`), preventing any path traversal outside the archive directory.
-pub(super) fn is_valid_archive_name(name: &str) -> bool {
-    archive_base_hash(name).is_some()
-}
-
 /// The 64-hex hash component of a valid generated archive basename, or `None` if invalid.
 pub(super) fn archive_base_hash(name: &str) -> Option<&str> {
+    let base = archive_base(name)?;
+    (base.len() == 64 && base.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then_some(base)
+}
+
+/// The basename before the optional positive decimal collision suffix.
+pub(super) fn archive_base(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("orig.")?;
-    let (hash, suffix) = match rest.split_once('.') {
-        Some((h, s)) => (h, Some(s)),
-        None => (rest, None),
-    };
-    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
+    if let Some((base, suffix)) = rest.split_once('.') {
+        if suffix.is_empty()
+            || suffix.starts_with('0')
+            || !suffix.bytes().all(|b| b.is_ascii_digit())
+            || suffix.parse::<usize>().is_err()
+        {
+            return None;
+        }
+        Some(base)
+    } else {
+        Some(rest)
     }
-    if let Some(s) = suffix
-        && (s.is_empty()
-            || s.starts_with('0')
-            || !s.bytes().all(|b| b.is_ascii_digit())
-            || s.parse::<usize>().is_err())
-    {
-        return None;
-    }
-    Some(hash)
 }
 
 /// Unlink `name` in `dir_fd` only if `name` still refers to the exact `(st_dev, st_ino)` of
@@ -255,12 +252,13 @@ pub(super) fn archive_original(
     on_record: &mut dyn FnMut(&str, Option<Archived>) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
     let archive_fd = open_archive_dir(archive_dir)?;
+    let base = name_of(path);
     let mut attempt = 0usize;
     let (archive_name, archive_path) = loop {
         let candidate = if attempt == 0 {
-            format!("orig.{held_name}")
+            format!("orig.{base}")
         } else {
-            format!("orig.{held_name}.{attempt}")
+            format!("orig.{base}.{attempt}")
         };
         if is_taken(&candidate) {
             attempt += 1;
@@ -472,14 +470,7 @@ impl<'a> Aside<'a> {
         begun: Option<Prints>,
         archived: &BTreeMap<String, Archived>,
     ) -> Result<Aside<'a>> {
-        for name in archived.keys() {
-            if !is_valid_archive_name(name) {
-                return Err(TreeError::Invalid(format!(
-                    "invalid archived filename in work record: {}",
-                    single_line(name, MAX_LABEL)
-                )));
-            }
-        }
+        validate_archived(archived)?;
         let opened = |path: &Path| {
             open(path, dir_flags(), Mode::empty()).map_err(|e| TreeError::io(path, e.into()))
         };
