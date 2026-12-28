@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "ready_placement": {
-      "description": "Added (hgl-ai#6509). Why the builder placed this Ready on the recorded host. Write it with the claim and update it with the host on takeover. The tester runs this Ready on that host using local artifacts. Reuse requires the same artifact host. Absent on other purposes and on Ready builds using the original placement policy.",
+      "description": "Added (hgl-ai#6509). Why the builder placed this Ready on the recorded host. Write it with the claim and update it with the host on takeover. The tester runs this Ready on that host using local artifacts. Reuse requires the same artifact host and pair. The actual platform and arch satisfy the immutable asked.request, including ready_alternatives. A completed build never moves. For an absent tester see replaced.ready_run. Absent on other purposes and on Ready builds using the original placement policy.",
       "type": "string",
       "minLength": 1,
       "maxLength": 512
@@ -163,10 +163,15 @@
       "required": ["through", "job", "to"]
     },
     "replaced": {
-      "description": "Added (card, `fresh`): the work of this record is replaced, by `by`, from the override on. Written first by the override, or by the builder itself at its start for an artifact without `stamp`; never cleared. Every result that states this work counts for nothing.",
+      "description": "Added (card, `fresh`): the work of this record is replaced, by `by`, from the override on. Written first by the override, or by the builder itself at its start for an artifact without `stamp` or on a fenced Ready run (ready_run); never cleared. Every result that states this work counts for nothing.",
       "type": "object",
       "properties": {
         "by": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+        "ready_run": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "Only on a placed Ready pass, without override. The id of its automatic release run fenced by doc.tester.run.v2 ready_rebuild. Builders reconcile these fences at startup and on change. Validate the run, source build, original ask, task life, head, recipient and absence of a result, replacement or cancellation. At the current build revision set replaced.by and ready_run together once. The winning by is the only successor id, also after restart. Preserve the old host, result and files. This replaces only this ask, never the source of borrowed work. No again of an unreplaced pass. Reconcile a missing successor by creating that id once with replaces pointing back, identical asked.request, its own live pair and ready_placement. Rebuild locally without the old pack. With no eligible pair keep the obligation and retry. Check for cancellation or task closure again before starting. Never publish a second terminal reply for the predecessor."
+        },
         "override": {
           "description": "The envelope id of the `fresh` override. Absent where the builder replaced the work itself.",
           "type": "string",
@@ -176,7 +181,7 @@
       "required": ["by"]
     },
     "replaces": {
-      "description": "Added (card, `fresh`): the build whose work this one replaces.",
+      "description": "Added (card, `fresh`): the build whose work this one replaces. Also required on the successor of a fenced Ready, matching replaced.by.",
       "type": "string",
       "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
     }
