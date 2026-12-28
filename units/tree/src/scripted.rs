@@ -261,7 +261,7 @@ fn stopped_removal_restores_the_record_and_checks_cleanliness_again() {
 }
 
 /// A v3 task tree with its record, as a listing finds it.
-fn place(trees: &Trees, issue: u64) -> PathBuf {
+pub(crate) fn place(trees: &Trees, issue: u64) -> PathBuf {
     let file: TaskFile = serde_json::from_value(serde_json::json!({"repo":"demo","issue":issue,
         "base":"main","start":"a".repeat(40),"created_at":"start"}))
     .unwrap();
