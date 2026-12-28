@@ -771,7 +771,9 @@ The bridge's document alone gives a binding its effort: a seat event can
 contradict it, and never stands in for it. A contradiction stays with that
 binding. Before a review note of such a stage goes out, the document must show
 the binding in force and not released, at that effort. If another has followed
-it, pick again. A receipt's effort is known only where it is that of the
+it, pick again. A document that names another task is waited for, as one that
+cannot be read. An order from before the need for an effort was saved is judged
+by the stages that its reviewer's role can take. A receipt's effort is known only where it is that of the
 binding its request was sent to, and nothing contradicted that. A stage that
 needs no effort works without one. A reviewer bound at an effort that the
 stage does not take gets a new binding if an offer has one that it takes.

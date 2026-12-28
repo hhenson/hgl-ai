@@ -563,6 +563,13 @@ impl Policy {
     pub fn needs_effort(&self, stage: &Stage) -> bool {
         self.reviewer(stage).is_some_and(|r| r.effort.is_some())
     }
+
+    /// Whether some stage that a worker of this role reviews does.
+    pub fn role_needs_effort(&self, role: &str) -> bool {
+        let paths = self.rule.iter().flat_map(|r| &r.path);
+        let mut stages = paths.flat_map(|p| p.stage.iter().enumerate());
+        stages.any(|(n, stage)| stage.role(n) == role && self.needs_effort(stage))
+    }
 }
 
 /// Every place the schema has a table holds a table: `reviewers` and each group, each

@@ -830,7 +830,7 @@ impl Handling<'_> {
                 );
                 let mut ask = Intent::new(&change, "review", Some(seat), reason);
                 ask.reviewer = Some((w, b));
-                ask.needs_effort = doc.rows().is_ok_and(|p| p.needs_effort(stage));
+                ask.needs_effort = Some(doc.rows().is_ok_and(|p| p.needs_effort(stage)));
                 ask.stamp = Some(json!({"round":1}));
                 ask.base = Some(landed.base.clone());
                 ask.words = Some(landed.words.clone());

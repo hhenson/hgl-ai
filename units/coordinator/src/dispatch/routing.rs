@@ -350,9 +350,10 @@ struct Intent {
     // The worker this step binds or reuses: a reviewer, or the implementor
     // that takes over a pin update.
     reviewer: Option<(Worker, Binding)>,
-    // The stage takes a reviewer by its effort.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    needs_effort: bool,
+    // Whether the stage takes a reviewer by its effort. None in a review that
+    // an earlier version saved: it is not known there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs_effort: Option<bool>,
     // The rule behind a send-back, and the note's whole text. Later evidence
     // for the same head must not change a note that may already be out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -470,7 +471,7 @@ impl Intent {
             missing: None,
             waits: None,
             reviewer: None,
-            needs_effort: false,
+            needs_effort: None,
             rule: None,
             text: None,
             conflict: None,
@@ -825,6 +826,7 @@ fn plan_item(
                 let seat = w.seat();
                 let key = seat.key()?;
                 let is_last = index + 1 == path.stage.len();
+                let needs_effort = doc.rows().is_ok_and(|p| p.needs_effort(row_stage));
                 if let Some(order) = kept {
                     if let Some((worker, binding)) = &order.intent.reviewer
                         && *worker == w
@@ -845,7 +847,9 @@ fn plan_item(
                             .is_ok()
                     {
                         *last = is_last;
-                        return Ok(Some(order.intent.planned()));
+                        let mut ask = order.intent.planned();
+                        ask.needs_effort = Some(needs_effort);
+                        return Ok(Some(ask));
                     }
                     return Err("the outstanding review does not fit this stage".into());
                 }
@@ -875,7 +879,7 @@ fn plan_item(
                     ask.answered = ask.answered.filter(|request| *request > through);
                 }
                 ask.reviewer = Some((w, b));
-                ask.needs_effort = doc.rows().is_ok_and(|p| p.needs_effort(row_stage));
+                ask.needs_effort = Some(needs_effort);
                 ask.stamp = Some(checked.stamp(&seat, c, &row.task));
                 Ok(Some(ask))
             },
@@ -1940,6 +1944,15 @@ impl Handling<'_> {
                     j.row.routing.blocked = None;
                     rev = j.save(hub, Some(rev)).await?;
                 }
+                // A repeat of a request that an earlier version sent needs it.
+                if reviewing
+                    && let Some(needs) = want.as_ref().and_then(|i| i.needs_effort)
+                    && let Some(order) = j.row.routing.review.as_mut()
+                    && order.intent.needs_effort != Some(needs)
+                {
+                    order.intent.needs_effort = Some(needs);
+                    rev = j.save(hub, Some(rev)).await?;
+                }
                 continue;
             }
             if reviewing
@@ -1967,7 +1980,7 @@ impl Handling<'_> {
             }
             let order = if same {
                 let mut order = old.unwrap();
-                order.intent.needs_effort = want.as_ref().is_some_and(|i| i.needs_effort);
+                order.intent.needs_effort = want.as_ref().and_then(|i| i.needs_effort);
                 // An unpublished pick can be authorized again under the new
                 // revision. Preserve its id for any in-flight bridge bind.
                 if (order.revision != rules_doc.revision || by.is_some())
@@ -2191,12 +2204,37 @@ impl Handling<'_> {
     /// bind that was written once can have been followed by another.
     async fn holds_effort(&self, hub: &dyn Hub, proofs: &Proofs, order: &Order) -> Result<bool> {
         let intent = &order.intent;
-        let Some((w, b)) = intent.reviewer.as_ref().filter(|_| intent.needs_effort) else {
+        let Some((w, b)) = intent
+            .reviewer
+            .as_ref()
+            .filter(|_| intent.action == "review")
+        else {
             return Ok(true);
         };
+        let needs = match intent.needs_effort {
+            Some(needs) => needs,
+            // Its stage is not on record. Any that its reviewer can have counts.
+            None => {
+                let doc = PolicyDoc::read(hub).await.map_err(anyhow::Error::msg)?;
+                doc.rows().is_ok_and(|p| p.role_needs_effort(&w.role))
+            }
+        };
+        if !needs {
+            return Ok(true);
+        }
         let mut now = Snapshot::default();
-        if let Some(doc) = closing::worker_doc(hub, w).await? {
-            now.seat(doc)?;
+        if let Some(unread) = unread_worker(hub, w).await? {
+            return Err(unread.into());
+        }
+        if let Some(doc) = hub.doc_get(&closing::doc_key(&w.seat())?).await? {
+            if !closing::is_of(&doc.value, w) {
+                // A pick goes by its bindings all the same, and would choose this
+                // one again. The task waits until the document is put right.
+                let seat = w.seat().written();
+                let why = format!("the document of {seat} names another task");
+                return Err(Unreadable(why).into());
+            }
+            now.seat(doc.value)?;
         }
         let holds = proofs.holds(w, b, &now);
         if !holds {

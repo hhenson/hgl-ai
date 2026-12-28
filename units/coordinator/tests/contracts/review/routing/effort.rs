@@ -337,3 +337,162 @@ async fn a_superseded_binding_gets_no_note_and_the_next_pick_does() {
         assert_eq!(step, Some(&reviews[1].env.id), "{cut}");
     }
 }
+
+/// Do this while the bridge takes and writes every bind that it asks for.
+async fn served<T>(p: &Player, work: impl Future<Output = T>) -> T {
+    // Counted before the work begins, which can ask at once.
+    let mut n = all(p, "req.bridge.bind").len();
+    let bridge = async {
+        loop {
+            p.hub.until(|_| all(p, "req.bridge.bind").len() > n).await;
+            let request = all(p, "req.bridge.bind").remove(n);
+            let seat: Seat = serde_json::from_value(request.body["worker"].clone()).unwrap();
+            let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
+            let bridge = p.connect("bridge.host-b");
+            if bridge.doc_get(&key).await.unwrap().is_some() {
+                let mut binding = request.body.clone();
+                binding.as_object_mut().unwrap().remove("worker");
+                rebind(p, &key, binding).await;
+            } else {
+                bridge_wrote(p, &request).await;
+            }
+            let reply = Reply::done().body(&request.env.id);
+            bridge.answer(&request, reply).await.unwrap();
+            n += 1;
+        }
+    };
+    tokio::select! {
+        done = work => done,
+        () = bridge => unreachable!(),
+    }
+}
+
+async fn rebind(p: &Player, key: &str, binding: Value) {
+    revise(p, "bridge.host-b", key, |d| {
+        d["bindings"].as_array_mut().unwrap().push(binding);
+    })
+    .await;
+}
+
+/// The second binding of a reviewer, at another effort.
+fn medium() -> Value {
+    let mut event = seat_says(39, Some("medium"));
+    event.body["binding"]["number"] = json!(2);
+    stored(&event)
+}
+
+/// Make the coordinator's record what a version before `needs_effort` saved.
+async fn as_saved_before(p: &Player, key: &str) {
+    fn strip(value: &mut Value) -> usize {
+        match value {
+            Value::Object(o) => {
+                let own = usize::from(o.remove("needs_effort").is_some());
+                own + o.values_mut().map(strip).sum::<usize>()
+            }
+            Value::Array(a) => a.iter_mut().map(strip).sum(),
+            _ => 0,
+        }
+    }
+    let mut found = 0;
+    revise(p, "coordinator", key, |d| found = strip(d)).await;
+    assert!(found > 0, "{key}");
+}
+
+/// The review of a landed change is cut between its decision and its note, and
+/// its reviewer is bound at another effort before it is taken up.
+#[tokio::test]
+async fn a_cut_review_of_a_landed_change_is_picked_again_once_superseded() {
+    for before in [false, true] {
+        let (p, unit, ctx) = report::landed::setup_landed().await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["review"] = high_only();
+            r["mix"][0]["models"] = json!([{"model":ASTRA,"accounts":["codex-b"],"effort":"high"}]);
+        })
+        .await;
+        drop(p.answer_requests(&unit).await);
+        let cut = Dispatch {
+            notes: Arc::new(crate::step::CutNote(false)),
+            ..service()
+        };
+        let ask = report::landed::wanted("rel-1", |_| ());
+        let _ = served(&p, cut.request(&ctx, &ask)).await;
+        assert_eq!(decisions(&p, "review").len(), 1, "{before}");
+        assert!(asks(&p).is_empty(), "{before}");
+        if before {
+            as_saved_before(&p, "doc.coordinator.pool").await;
+        }
+        let key = format!("doc.bridge.seat.worker.review.demo.{}", report::landed::U);
+        rebind(&p, &key, medium()).await;
+
+        let mut last = String::new();
+        for id in ["rel-1", "rel-2"] {
+            let ask = report::landed::wanted(id, |_| ());
+            let reply = served(&p, service().request(&ctx, &ask)).await;
+            if reply.state == hgl_ai_kit::State::Accepted {
+                last = reply.value.unwrap()["id"].as_str().unwrap().into();
+            }
+        }
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 1, "{before}");
+        let step = notes[0].env.about.as_ref().unwrap().step.as_ref();
+        assert_eq!(step, Some(&last), "{before}");
+        let binding = &decisions(&p, "review").pop().unwrap().body["binding"];
+        assert_eq!(binding["number"], 3, "{before}");
+        assert_eq!(binding["effort"], "high", "{before}");
+    }
+}
+
+/// The operator's repeat is cut before its note, and its reviewer is bound at
+/// another effort before it is taken up.
+#[tokio::test]
+async fn a_cut_repeat_sends_nothing_to_a_superseded_binding() {
+    let once = HostFile::new("effort-again");
+    once.set("step_tries = 1");
+    for before in [false, true] {
+        let (p, unit, ctx, _) = due(&[(ASTRA, Some("high"))]).await;
+        upgrade(&p, 20);
+        let mut m = ready(0, HEAD, Some(40));
+        m.env.id = "ready-1".into();
+        inject(&p, &mut m);
+        served(&p, landing::give(&ctx, &m)).await;
+        let first = asks(&p).remove(0);
+        crate::step::over(&p, &first).await;
+        let _answering = p.answer_requests(&unit).await;
+        let cut = Dispatch {
+            notes: Arc::new(crate::step::CutNote(false)),
+            ..once.start(landing::lands())
+        };
+        let ask = ask_again::step("ov-1", |_| ());
+        let why = crate::step::refusal(ask_again::take(&cut, &ctx, &ask).await);
+        assert!(why.contains("no outcome after 1 tries"), "{why}");
+        if before {
+            as_saved_before(&p, "doc.coordinator.pool").await;
+        }
+        rebind(&p, SEAT, medium()).await;
+        let why = crate::step::refusal(ask_again::take(&landing::lands(), &ctx, &ask).await);
+        assert!(why.contains("no longer bound at the effort"), "{why}");
+        assert_eq!(asks(&p).len(), 1, "{before}");
+    }
+}
+
+/// The key and the seat name this task, and the document's own issue another.
+#[tokio::test]
+async fn a_document_that_names_another_task_is_waited_for() {
+    let (p, unit, ctx, m) = due(&[(ASTRA, Some("high"))]).await;
+    let bound = seat_says(6, Some("high"));
+    let doc = json!({"seat":bound.body["seat"],"repo":"demo","issue":13,
+        "bindings":[stored(&bound)]});
+    let bridge = p.connect("bridge.host-b");
+    bridge.doc_create(SEAT, doc).await.unwrap();
+    let _answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    assert!(asks(&p).is_empty());
+    assert!(decisions(&p, "review").is_empty());
+    revise(&p, "bridge.host-b", SEAT, |d| d["issue"] = json!(12)).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = crate::binds_due(&p, &ctx, 1).await.remove(0);
+    play(&ctx, &due).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(decisions(&p, "review").len(), 1);
+    assert!(all(&p, "req.bridge.bind").is_empty());
+}
