@@ -656,8 +656,8 @@ async fn a_landing_that_names_only_its_pr_is_joined_to_the_end_of_its_task() {
                 site.artifact(40).await;
                 builds = json!([THIRD]);
                 let claim = json!({"host":"host-a","asked":null,"landing":40});
-                let claimed = site.h.doc_create(&landing::claim_doc(THIRD), claim);
-                claimed.await.unwrap();
+                let id = landing::claim_doc(THIRD);
+                site.h.doc_create(&id, claim).await.unwrap();
             }
             if landing_first {
                 site.land(40, 20, builds).await;
