@@ -91,6 +91,15 @@ enum Halt {
         /// What the task waits for now, if this turn left anything open.
         next: Option<String>,
     },
+    /// Its turn had the release pass of a Ready build and sent no Ready (#6593).
+    Unready {
+        /// The head that passed.
+        head: String,
+        /// How many such turns since its last Ready.
+        times: usize,
+        /// What the task waits for now.
+        next: Option<String>,
+    },
     /// A person or the controller ended its turn.
     Settled {
         /// What the task waits for now, if this turn left anything open.
@@ -316,6 +325,26 @@ impl Halted {
                 if let Some(next) = next {
                     what += &format!(", and {next}");
                 }
+                ("turn-failed", what, failure(b))
+            }
+            Halt::Unready {
+                head: passed,
+                times,
+                next,
+            } => {
+                let outcome = b["outcome"].as_str().unwrap_or_default();
+                let mut what = format!(
+                    "the release tests passed at {passed}, but turn {turn} of {name}, which was \
+                     to send the Ready, failed, outcome {outcome}: no Ready of that head went out"
+                );
+                if times > 1 {
+                    what += &format!(", {times} times since its last Ready");
+                }
+                what += ", and it is not run again";
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                head = Some(passed);
                 ("turn-failed", what, failure(b))
             }
             Halt::Unprepared { times, next } => {
@@ -622,6 +651,11 @@ impl Handling<'_> {
             } else if let Some(times) = repeated {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Repeated { times, next };
+            } else if let Some(times) = last.and_then(|f| f.unready_at(at))
+                && let Some(head) = self.without_ready(hub, row, &m.body, &worker).await?
+            {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Unready { head, times, next };
             }
         }
         if let Halt::Idle { owed, .. } = &mut halt

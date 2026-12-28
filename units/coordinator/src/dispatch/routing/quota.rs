@@ -13,6 +13,7 @@ use crate::{
     allowance::Offered,
     dispatch::step::{bound_by, noted},
     events::Resent,
+    redact::quoted,
 };
 use hgl_ai_kit::{Place, hub::NOTES};
 
@@ -115,30 +116,75 @@ fn no_note(turn: &Value) -> bool {
 // Byte offset of the attachment in the retry note's text.
 const FAILURE_LOG_OFFSET: &str = "retry_failure_log_offset";
 
+/// The build or test result that this note of a turn brought, if its service sent it to
+/// this worker about this task.
+async fn result_note(
+    hub: &dyn Hub,
+    item: &Value,
+    worker: &Worker,
+) -> Result<Option<(&'static str, Message)>> {
+    let (kind, note_kind, producer) = match item["kind"].as_str() {
+        Some("build") => ("build", "note.build", "builder."),
+        Some("test") => ("test", "note.test", "tester."),
+        _ => return Ok(None),
+    };
+    let (Some(id), Some(seq)) = (item["id"].as_str(), item["seq"].as_u64()) else {
+        return Ok(None);
+    };
+    let note = hub.read_at(&Place::new(NOTES, seq)).await?.filter(|note| {
+        note.env.id == id
+            && note.env.kind == note_kind
+            && note.env.sender.starts_with(producer)
+            && note.env.recipient() == Some(worker.seat())
+            && note.env.about.as_ref().is_some_and(|about| {
+                about.repo.as_deref() == Some(worker.task.repo.as_str())
+                    && about.issue == Some(worker.task.issue)
+            })
+    });
+    Ok(note.map(|note| (kind, note)))
+}
+
+/// The head of the release pass of a Ready build that this turn took in. Such a
+/// turn runs no model: it sends the Ready of that head, or nothing.
+pub(super) async fn ready_pass(
+    hub: &dyn Hub,
+    turn: &Value,
+    worker: &Worker,
+) -> Result<Option<String>> {
+    for item in turn["notes"].as_array().into_iter().flatten().rev() {
+        let Some(("test", note)) = result_note(hub, item, worker).await? else {
+            continue;
+        };
+        let b = &note.body;
+        if b["kind"] == "release" && b["purpose"] == "ready" && b["status"] == "pass" {
+            return Ok(b["head"].as_str().map(str::to_owned));
+        }
+    }
+    Ok(None)
+}
+
+/// What the implementor is told with its repeated request, where the turn that
+/// was to send its Ready failed: the request alone reads as the older review.
+fn unsent_ready(head: &str, turn: &Value, max_bytes: usize) -> String {
+    let mut text = format!(
+        "\n\nThe release tests passed at {head}, but the turn that was to send its Ready \
+         failed, so no Ready of that head went out. If the request above is done, put right \
+         what stopped the Ready and ask for the Ready build again.\n"
+    );
+    for (k, v) in report::failure(turn) {
+        let said = quoted(&single_line(&v, max_bytes), usize::MAX);
+        text.push_str(&format!("\n{k}:\n\n{said}"));
+    }
+    text
+}
+
 /// Prefer the newest failed result with an excerpt. If none has text, keep
 /// the command for the newest failed result. Read only admitted result notes.
 async fn result_excerpt(hub: &dyn Hub, batch: &[Value], worker: &Worker) -> Result<Option<String>> {
     let mut fallback = None;
     for item in batch.iter().rev() {
-        let (kind, note_kind, producer) = match item["kind"].as_str() {
-            Some("build") => ("build", "note.build", "builder."),
-            Some("test") => ("test", "note.test", "tester."),
-            _ => continue,
-        };
-        let (Some(id), Some(seq)) = (item["id"].as_str(), item["seq"].as_u64()) else {
-            continue;
-        };
-        let Some(note) = hub.read_at(&Place::new(NOTES, seq)).await?.filter(|note| {
-            note.env.id == id
-                && note.env.kind == note_kind
-                && note.env.sender.starts_with(producer)
-                && note.env.recipient() == Some(worker.seat())
-                && note.env.about.as_ref().is_some_and(|about| {
-                    about.repo.as_deref() == Some(worker.task.repo.as_str())
-                        && about.issue == Some(worker.task.issue)
-                })
-                && note.body["status"] == "fail"
-        }) else {
+        let found = result_note(hub, item, worker).await?;
+        let Some((kind, note)) = found.filter(|(_, n)| n.body["status"] == "fail") else {
             continue;
         };
         let Some(run) = note.body["id"].as_str() else {
@@ -380,7 +426,14 @@ impl Handling<'_> {
         if kept == Some(request.at) || hub.fetch(&request.id(&row.task)).await?.is_some() {
             return Ok(true);
         }
-        let excerpt = result_excerpt(hub, batch, &worker).await?;
+        let mut excerpt = result_excerpt(hub, batch, &worker).await?;
+        if excerpt.is_none()
+            && again.is_some()
+            && let Some(head) = self.without_ready(hub, row, b, &worker).await?
+        {
+            let max_bytes = self.tuning.get().lander_text_bytes;
+            excerpt = Some(unsent_ready(&head, b, max_bytes));
+        }
         set_failure_log(&mut request.body, excerpt.as_deref(), repeat);
         row.spent = Some(Box::new(Spent {
             request,

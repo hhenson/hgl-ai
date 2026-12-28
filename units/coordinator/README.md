@@ -1207,6 +1207,14 @@ for a note or an operator's `ready`, takes the place of a request that is not ou
 yet. A round end that the bridge runs alone does not: the request goes out once
 that has ended (#5096).
 
+The turn that takes in the release pass of a Ready build runs no model: it sends
+the Ready, or fails (#6593). If it fails and no Ready of that head is in hand, the
+implementor's last request goes out again as above. Its text then ends with the head
+that passed and the turn's error, masked and cut, since the request alone is the
+older review. A clean turn does not set the count of these back, as the worker can
+end clean each time and still give no Ready. Only a Ready does. The second in a row
+gives the `turn-failed` escalation at once, with the head and the error.
+
 A failed turn is not run again, and is told at once, if it took in no note, if
 its binding is no longer in force, if the implementor's Ready is in hand or
 another turn than a round end alone has followed, if the reviewer owes no

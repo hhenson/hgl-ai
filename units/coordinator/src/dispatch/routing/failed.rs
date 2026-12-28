@@ -18,6 +18,11 @@
 //! An implementor's request is kept in the row and sent as one that ran out of
 //! allowance is (quota.rs). A reviewer's is planned again by the route.
 //!
+//! The turn that takes in the release pass of a Ready build sends the Ready, and
+//! runs no model (#6593). If it fails, the implementor is told so with its
+//! request. The turn after that can end clean and still give no Ready, so these
+//! are counted from Ready to Ready, and the controller is told of the second.
+//!
 //! A turn that a person or the controller ended is settled (#4254), as one that
 //! a bind displaced is: it is told at once and never run again.
 use super::report::{self, Halted, failure};
@@ -42,6 +47,25 @@ pub(in crate::dispatch) struct Failures {
     /// last clean turn (#5302).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     reasons: BTreeMap<String, usize>,
+    /// The implementor's failed turns that were to send a Ready. A clean turn
+    /// does not set them back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unready: Option<Unready>,
+}
+
+/// The turns that had a release pass and sent no Ready, since the last Ready.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Unready {
+    /// The place of the last one's end.
+    at: At,
+    times: usize,
+}
+
+impl Failures {
+    /// How many turns sent no Ready, if the one that ended here is the last.
+    pub(super) fn unready_at(&self, at: At) -> Option<usize> {
+        self.unready.filter(|u| u.at.is(&at)).map(|u| u.times)
+    }
 }
 
 /// A request that goes out again at a time, since its turn ended `busy`.
@@ -64,6 +88,9 @@ pub(in crate::dispatch) struct Pause {
 
 /// How many turns in a row that end `prep-failed` are reported.
 pub(super) const UNPREPARED: usize = 2;
+
+/// How many turns that sent no Ready are reported.
+const UNREADY: usize = 2;
 
 /// How many failed turns of a reviewer with the same reason are reported.
 const SAME_REASON: usize = 2;
@@ -173,6 +200,7 @@ impl Row {
             if last.at < m.place.seq {
                 *last = Failures {
                     at: m.place.seq,
+                    unready: last.unready,
                     ..Failures::default()
                 };
             }
@@ -193,12 +221,25 @@ impl Handling<'_> {
     ) -> Result<bool> {
         let at = m.place.seq;
         let place = At::read(hub, m).await?;
-        let last = row.failures.entry(worker.role.clone()).or_default();
-        if last.at >= at {
+        let last = row.failures.get(&worker.role);
+        if last.is_some_and(|last| last.at >= at) {
             // Judged before, or the worker has ended a later turn.
             return Ok(true);
         }
+        let no_ready = self.without_ready(hub, row, &m.body, worker).await?;
+        let sent = row.review.newest_ready().map(|(at, _)| at);
+        let last = row.failures.entry(worker.role.clone()).or_default();
         last.at = at;
+        let mut unready = 0;
+        if no_ready.is_some() {
+            let before = last.unready.unwrap_or_default();
+            let since = sent.is_none_or(|sent| !sent.newer(&before.at));
+            unready = if since { before.times + 1 } else { 1 };
+            last.unready = Some(Unready {
+                at: place,
+                times: unready,
+            });
+        }
         let busy = busy(&m.body);
         let alone = m.body["notes"].as_array().is_none_or(Vec::is_empty);
         last.busy += usize::from(busy && !alone);
@@ -268,7 +309,7 @@ impl Handling<'_> {
             None
         };
         let spent = !busy && tries > tuning.failed_turn_tries;
-        if settled || spent || unprepared >= UNPREPARED || same {
+        if settled || spent || unprepared >= UNPREPARED || same || unready >= UNREADY {
             return Ok(false);
         }
         // A row that was made anew does not know that the controller was told.
@@ -295,6 +336,22 @@ impl Handling<'_> {
             last.tries = tries;
         }
         Ok(again)
+    }
+
+    /// The head whose release pass this failed turn of the implementor had, if no
+    /// Ready of it is in hand.
+    pub(super) async fn without_ready(
+        &self,
+        hub: &dyn Hub,
+        row: &Row,
+        b: &Value,
+        worker: &Worker,
+    ) -> Result<Option<String>> {
+        if worker.role != "impl" || not_run(b) || settled(b) {
+            return Ok(None);
+        }
+        let head = quota::ready_pass(hub, b, worker).await?;
+        Ok(head.filter(|head| !row.in_hand(Some(head))))
     }
 
     /// Whether the figures in force still allow the try of this pause. They can
