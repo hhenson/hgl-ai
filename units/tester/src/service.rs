@@ -1285,10 +1285,13 @@ impl Worker {
             ensure!(!closing::is_closed(h.as_ref(), &t).await?, "ended")
         }
         let b = self.build_of(h.as_ref(), r).await?;
-        if plan::placed_ready(r, &b)
-            && let Some(why) = self.claim_ready(h.as_ref(), r).await?
-        {
-            bail!(why);
+        if plan::placed_ready(r, &b) {
+            // The closer may not have marked it, and it must not take the place of a run
+            // that is made since.
+            ensure!(!closing::ended(h.as_ref(), r).await?, "ended");
+            if let Some(why) = self.claim_ready(h.as_ref(), r).await? {
+                bail!(why);
+            }
         }
         // Here, so that it does not wait, and again after each wait.
         replaced::check(h.as_ref(), r, &b).await?;
@@ -1601,6 +1604,12 @@ impl Worker {
         id: &str,
         turn: Option<&mut line::Turn>,
     ) -> Result<Option<Doc>> {
+        // The start is written at a revision that a closure from now on changes first.
+        let row = get(h, id).await?.value;
+        if row["status"] == "queued" && self.current(&row) && self.placement(h, &row).await?.is_some()
+        {
+            ensure!(closing::stays_open(h, &row).await?, "ended");
+        }
         let mut started = false;
         let mut result = amend(h, id, |r| {
             let waits = self.current(r) && r["status"] == "queued";
@@ -1994,6 +2003,7 @@ impl Worker {
             );
             let mut r = plan::repeat(h.as_ref(), &self.lane.cfg.host, &id, old);
             r["replaces"] = leader.value["id"].clone();
+            self.date_ready(h.as_ref(), &mut r).await?;
             Self::check_submission(&r)?;
             leader.value["replaced"] = json!({"by":id,"override":m.env.id});
             leader.value["replacement"] = r;
@@ -2157,6 +2167,7 @@ impl Worker {
                 };
                 if placed {
                     r["host"] = r["builder"].clone();
+                    closing::date(h, &mut r).await?;
                 } else if !claims {
                     return Ok(());
                 }

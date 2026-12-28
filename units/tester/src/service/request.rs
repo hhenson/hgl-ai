@@ -168,6 +168,7 @@ impl Worker {
                 }
                 r["retry_of"] = old["id"].clone();
                 r["retry_request"] = m.env.id.clone().into();
+                self.date_ready(h, &mut r).await?;
                 r
             }
             _ => bail!("unknown request"),
