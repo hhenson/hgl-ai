@@ -35,21 +35,6 @@ pub(super) fn check_data(list: &str) -> Result<()> {
     Ok(())
 }
 
-/// The path in the pack that `word` of a step's command leads to from `cwd`.
-fn in_pack(cwd: &str, word: &str) -> String {
-    let mut parts = Vec::new();
-    for part in cwd.split('/').chain(word.split('/')) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    parts.join("/")
-}
-
 /// Hold the packed programs to the reviewed `tests.toml`: it runs each one, and each one
 /// that it runs is there. So no suite is left out unsaid.
 pub(super) fn check_suites(
@@ -65,7 +50,7 @@ pub(super) fn check_suites(
         .flat_map(|s| {
             let run = s.run_for(platform).unwrap_or_default();
             run.split(|c: char| !(c.is_ascii_alphanumeric() || "_-./".contains(c)))
-                .map(|word| in_pack(&s.cwd, word))
+                .map(|word| hgl_ai_kit::command_path::resolve(&s.cwd, word))
         })
         .filter(|path| path.starts_with("tests/"))
         .collect();
@@ -150,6 +135,7 @@ mod tests {
         }
         let inside = [("tests/a", ""), ("./b", "cwd='tests'")];
         check(&inside, &["tests/a", "tests/b"]).unwrap();
+        check(&[("../tests/a", "cwd='sub'")], &["tests/a"]).unwrap();
         assert!(check(&[("tests/a", "cwd='kit'")], &["tests/a"]).is_err());
         // A step of another platform runs nothing here.
         let other = [("tests/a", ""), ("tests/b", "platforms=['macos']")];

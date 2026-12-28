@@ -71,20 +71,7 @@ pub(super) fn check(
                 .flat_map(|m| m.values().filter_map(Value::as_str)),
         );
         for command in commands {
-            for word in
-                command.split(|c: char| !(c.is_ascii_alphanumeric() || "_-./+@%".contains(c)))
-            {
-                let mut parts = Vec::new();
-                for part in step.cwd.split('/').chain(word.split('/')) {
-                    match part {
-                        "" | "." => {}
-                        ".." => {
-                            parts.pop();
-                        }
-                        part => parts.push(part),
-                    }
-                }
-                let path = parts.join("/");
+            for path in hgl_ai_kit::command_path::candidates(&step.cwd, command) {
                 ensure!(
                     !own.contains_key(&path) || plan.contains_key(&path),
                     "gate command names an unreviewed file"
