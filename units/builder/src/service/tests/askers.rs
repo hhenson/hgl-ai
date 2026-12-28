@@ -136,18 +136,11 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
     let file = checkout.join("src/some file.rs");
     let header = format!("Diff in {}:10:", file.display());
     let outside = ["/", "home", "/other/private.txt"].concat();
-    let second = checkout.join("src/second.rs");
     let log = format!(
-        "{header}\n-fn f(){{}}\n+fn f() {{}}\nartifact {outside}\npassword=&quot;SAMPLE_CREDENTIAL&quot;\nDiff in {}:22:\n-old\n+new\n{}",
-        second.display(),
-        "+formatting output\n".repeat(crate::log::MAX as usize / 12),
-    );
-    let diagnostic = format!(
-        "compiler failure at {}:12\ntoken=SAMPLE_CREDENTIAL\n",
-        checkout.join("src/lib.rs").display()
+        "{header}\n-fn f(){{}}\n+fn f() {{}}\nartifact {outside}\npassword=&quot;SAMPLE_CREDENTIAL&quot;\n"
     );
     let compiler_log = format!(
-        "{diagnostic}{}finished compiler output\n",
+        "earlier output\n{}finished compiler output\n",
         "trailing compiler output\n".repeat(crate::log::MAX as usize / 12),
     );
     let steps = json!([
@@ -162,10 +155,7 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
         json!({
             "status":"fail",
             "test":{"release":true},
-            "steps":steps,
-            "errors":[{
-                "step":"compile", "message":"compiler failure", "count":1, "start":0, "end":diagnostic.len() - 1
-            }]
+            "steps":steps
         }),
     )
     .await;
@@ -213,13 +203,9 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
         )),
         "{format}"
     );
-    assert!(format.contains("Diff in src/second.rs:22:\n-old\n+new\n"));
     assert_eq!(compile["step"], "compile");
     let compile = compile["text"].as_str().unwrap();
-    assert!(
-        compile.starts_with("compiler failure at src/lib.rs:12\n[redacted]\n"),
-        "{compile}"
-    );
+    assert!(!compile.contains("earlier output"));
     assert!(compile.ends_with("finished compiler output\n"), "{compile}");
     assert!(format.len() + compile.len() <= 24 << 10);
     assert!(

@@ -3,8 +3,7 @@ use crate::lane::LogLocation;
 use crate::parse::xml;
 use crate::pieces::{byte_range, masked};
 use hgl_ai_kit::failure_log::{self, CheckoutPaths};
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Component, Path};
@@ -75,120 +74,16 @@ pub(crate) fn attach_failure(location: &LogLocation, id: &str, host: &str, body:
     };
     let checkout = location.checkout.as_deref();
     let paths = checkout.and_then(CheckoutPaths::new);
-    let mut tails = BTreeMap::new();
-    let mut priority = Vec::new();
-    for step in &summary.steps {
-        if step.status != StepStatus::Fail
-            || step.log.is_none()
-            || !single_component(&step.name)
-            || !body["steps"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|row| row["name"] == step.name && row["status"] == "fail")
-        {
-            continue;
-        }
-        let Ok(file) = open_file(&dir, Path::new(&format!("{}.log", step.name))) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let mut failure = FailureLines::new(&summary, &step.name);
-        let len = meta.len();
-        let Ok(tail) = redacted_reader(
-            file.take(len),
-            len.saturating_sub(MAX)..len,
-            paths.as_ref(),
-            Some(&mut failure),
-        ) else {
-            continue;
-        };
-        for text in [failure.diagnostics, failure.diff] {
-            if !text.is_empty() {
-                priority.push(json!({"step": step.name, "message": text.trim_end_matches('\n')}));
-            }
-        }
-        tails.insert(step.name.as_str(), tail);
-    }
-
-    // Give kit the original log lines before the summary messages. Keep the
-    // enriched diagnostic list only for excerpt selection.
-    let errors = body.get("errors").cloned();
-    priority.extend(
-        errors
-            .as_ref()
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .cloned(),
-    );
-    body["errors"] = priority.into();
-    failure_log::attach(body, checkout, |step| tails.remove(step));
-    if let Some(errors) = errors {
-        body["errors"] = errors;
-    } else {
-        body.as_object_mut().unwrap().remove("errors");
-    }
-}
-
-struct FailureLines {
-    ranges: Vec<Range<u64>>,
-    diagnostics: String,
-    diff: String,
-}
-
-impl FailureLines {
-    fn new(summary: &Summary, step: &str) -> Self {
-        let mut ranges: Vec<_> = summary
-            .errors
+    failure_log::attach(body, checkout, |step| {
+        if !summary
+            .steps
             .iter()
-            .filter(|row| row.step == step && row.source.is_none())
-            .map(|row| row.start..row.end)
-            .chain(
-                summary
-                    .tests
-                    .failures
-                    .iter()
-                    .filter(|row| row.step == step && row.source.is_none())
-                    .map(|row| row.start..row.end),
-            )
-            .filter(|range| !range.is_empty())
-            .collect();
-        ranges.sort_unstable_by_key(|range| std::cmp::Reverse(range.start));
-        Self {
-            ranges,
-            diagnostics: String::new(),
-            diff: String::new(),
+            .any(|row| row.name == step && row.status == StepStatus::Fail && row.log.is_some())
+        {
+            return None;
         }
-    }
-
-    fn select(&mut self, offset: u64, end: u64, text: &str) -> (bool, bool) {
-        while self.ranges.last().is_some_and(|range| range.end <= offset) {
-            self.ranges.pop();
-        }
-        let diagnostic = self.ranges.last().is_some_and(|range| range.start < end);
-        let header = text
-            .strip_prefix("Diff in ")
-            .and_then(|line| line.trim_end().strip_suffix(':')?.rsplit_once(':'))
-            .is_some_and(|(_, line)| {
-                !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit())
-            });
-        (diagnostic, header || !self.diff.is_empty())
-    }
-}
-
-fn append_line(output: &mut String, rendered: &[u8]) {
-    let line = String::from_utf8_lossy(rendered);
-    let mut end = line.len().min((MAX as usize).saturating_sub(output.len()));
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    output.push_str(&line[..end]);
+        read_in(&dir, &summary, Some(step), None, true, paths.as_ref()).ok()
+    });
 }
 
 fn read_saved(
@@ -305,7 +200,7 @@ fn read_in(
     let len = metadata.len();
     let range = byte_range(bytes, len, MAX)?;
     if redact {
-        return redacted_reader(f.take(len), range, checkout, None).map_err(|e| e.to_string());
+        return redacted_reader(f.take(len), range, checkout).map_err(|e| e.to_string());
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -323,7 +218,6 @@ fn redacted_reader(
     input: impl Read,
     range: Range<u64>,
     checkout: Option<&CheckoutPaths<'_>>,
-    mut failure: Option<&mut FailureLines>,
 ) -> io::Result<Vec<u8>> {
     let mut reader = BufReader::new(input);
     let mut offset = 0u64;
@@ -331,7 +225,7 @@ fn redacted_reader(
     let mut line = Vec::new();
     let mut private = false;
     let mut long = false;
-    while offset < range.end && (failure.is_some() || output.len() < MAX as usize) {
+    while offset < range.end && output.len() < MAX as usize {
         line.clear();
         let n = (&mut reader)
             .take(MAX_REDACTION_LINE)
@@ -369,7 +263,7 @@ fn redacted_reader(
                 private = false;
             }
         }
-        let render = |start: usize, stop: usize, output: &mut Vec<u8>| {
+        if start < stop {
             if long || continued || was_private {
                 if !output.ends_with(b"[redacted]") {
                     output.extend_from_slice(b"[redacted]");
@@ -386,24 +280,6 @@ fn redacted_reader(
             } else {
                 output.extend(masked(text).excerpt(start..stop));
             }
-        };
-        if let Some(failure) = failure.as_deref_mut() {
-            let (diagnostic, diff) = failure.select(offset, end, text);
-            let diagnostic = diagnostic && failure.diagnostics.len() < MAX as usize;
-            let diff = diff && failure.diff.len() < MAX as usize;
-            if diagnostic || diff {
-                let mut rendered = Vec::new();
-                render(0, n, &mut rendered);
-                if diagnostic {
-                    append_line(&mut failure.diagnostics, &rendered);
-                }
-                if diff {
-                    append_line(&mut failure.diff, &rendered);
-                }
-            }
-        }
-        if start < stop && output.len() < MAX as usize {
-            render(start, stop, &mut output);
         }
         long = continued;
         offset = end;
