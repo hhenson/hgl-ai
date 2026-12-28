@@ -1136,7 +1136,6 @@ impl Bind<'_> {
         let body = request.body.as_object_mut().expect("binding object");
         body.remove("account");
         body.remove("model");
-        body.remove("effort");
         body.remove("again");
         body.remove("life");
         body.remove("over");

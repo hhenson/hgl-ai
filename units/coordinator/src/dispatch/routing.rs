@@ -1006,7 +1006,6 @@ pub(super) fn review_claim_offers(
                             host: account.host.clone(),
                             account: Some(login.clone()),
                             model: Some(offer.model.clone()),
-                            effort: offer.effort.clone(),
                         };
                         if row
                             .review_offer(&key, &worker, &binding, rules, snapshot, refuses)
@@ -2225,8 +2224,6 @@ impl Handling<'_> {
                                     .retain(|(w, held)| w != step.worker || held != b);
                                 return Ok(Delivery::Refused(why.to_owned()));
                             }
-                        } else {
-                            shown((hub, &self.reading), &step).await?;
                         }
                     }
                 }

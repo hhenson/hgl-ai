@@ -56,17 +56,6 @@ pub struct Binding {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// That of the offer it was picked by. Nothing is inferred for one without it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-}
-
-impl Binding {
-    /// Whether both are of one login and model, whatever their numbers and
-    /// efforts.
-    fn same_place(&self, other: &Self) -> bool {
-        self.host == other.host && self.account == other.account && self.model == other.model
-    }
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -178,7 +167,6 @@ pub struct Row {
 pub struct Offer {
     pub model: String,
     pub accounts: Vec<String>,
-    pub effort: Option<String>,
 }
 
 #[derive(Default, Debug, Deserialize)]
@@ -295,7 +283,7 @@ struct Candidate {
 /// An account that the pick passes over.
 struct Passed {
     // What it would have been, if all that stands against it can end.
-    binding: Option<Box<Binding>>,
+    binding: Option<Binding>,
     why: Refusal,
 }
 
@@ -624,7 +612,6 @@ impl Pool<'_> {
                     host: host.clone(),
                     account: None,
                     model: None,
-                    effort: None,
                 },
                 aside: Vec::new(),
                 continuity: 0,
@@ -707,11 +694,6 @@ impl Pool<'_> {
                         } else {
                             number
                         },
-                        // A binding in force keeps its own, whatever is offered now.
-                        effort: match last {
-                            Some(old) if request == Request::Bind => old.effort.clone(),
-                            _ => offer.effort.clone(),
-                        },
                     };
                     let mut aside = Vec::new();
                     // No turn starts there until a person signs in, so an
@@ -737,7 +719,7 @@ impl Pool<'_> {
                         if !holders.is_empty() {
                             why = why.told(|why| format!("{why} (held for {holders})"));
                         }
-                        let binding = Some(Box::new(binding));
+                        let binding = Some(binding);
                         return Err(Passed { binding, why });
                     }
                     Ok(Candidate {
@@ -879,17 +861,11 @@ impl Pool<'_> {
         } else {
             Request::Bind
         };
-        // The worker's binding goes before a new one of the same place, which
-        // counts only if it is offered at another effort.
-        let mut fit = |b: Binding| -> Result<Binding, String> {
-            if let Some(old) = current.filter(|old| old.same_place(&b)) {
-                match eligible(old) {
-                    Ok(()) => return Ok(old.clone()),
-                    Err(why) if old.effort == b.effort => return Err(why),
-                    Err(_) => (),
-                }
+        let kept = |b: Binding| match current {
+            Some(old) if old.model == b.model && old.account == b.account && old.host == b.host => {
+                old.clone()
             }
-            eligible(&b).map(|()| b)
+            _ => b,
         };
         let mut local_allowance = false;
         let mut stage_eligible = BTreeSet::new();
@@ -897,9 +873,9 @@ impl Pool<'_> {
             .recommend_filtered(w, class, request, None, |options, passed| {
                 let mut skipped = BTreeSet::new();
                 let mut fits = Vec::new();
-                for b in options {
-                    match fit(b) {
-                        Ok(b) => {
+                for b in options.into_iter().map(kept) {
+                    match eligible(&b) {
+                        Ok(()) => {
                             if let (Some(account), Some(model)) = (&b.account, &b.model) {
                                 stage_eligible.insert(Offered {
                                     account: account.clone(),
@@ -915,11 +891,12 @@ impl Pool<'_> {
                 }
                 // What ends on an account that the stage does not take is no help.
                 for p in passed.iter_mut() {
-                    let Some(b) = p.binding.as_deref().cloned() else {
+                    let Some(b) = p.binding.clone() else {
                         continue;
                     };
-                    match fit(b) {
-                        Ok(b) => {
+                    let b = kept(b);
+                    match eligible(&b) {
+                        Ok(()) => {
                             if p.why.word() == Some(crate::For::Allowance) {
                                 local_allowance = true;
                             }
@@ -1098,7 +1075,7 @@ impl Pool<'_> {
                 let why = crate::standing::no_answer(&b.host);
                 Passed {
                     why: why.told(|why| format!("{login}: {why}")),
-                    binding: Some(Box::new(b)),
+                    binding: Some(b),
                 }
             }));
         } else {
@@ -1655,7 +1632,6 @@ impl Pool<'_> {
                             host: account.host.clone(),
                             account: Some(login.clone()),
                             model: Some(offer.model.clone()),
-                            effort: offer.effort.clone(),
                         });
                     }
                 }

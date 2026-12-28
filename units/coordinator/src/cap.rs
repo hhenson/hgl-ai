@@ -410,7 +410,6 @@ fn shown(doc: &serde_json::Value) -> History {
         host: text("host").unwrap_or_default(),
         account: text("account"),
         model: text("model"),
-        effort: text("effort"),
     });
     let numbers = list("bindings").map(|entry| number(entry).unwrap_or(u64::MAX));
     let numbers = numbers.chain(list("voided").filter_map(serde_json::Value::as_u64));

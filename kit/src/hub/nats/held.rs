@@ -14,7 +14,8 @@
 //! The copy goes on from the last message that it was given only where all of this holds,
 //! and is else filled anew:
 //! - the bucket is in the life of which the copy was read, before the read and after it;
-//! - that message is still at its place, with its time, so nothing after it was missed;
+//! - that message is still at its place, with its time, or a later message of its key came;
+//!   retention only drops a revision after a later one of the same key;
 //! - the hub counts as many keys under the prefix as the copy knows, so none was taken out
 //!   with no marker.
 //!
@@ -88,6 +89,10 @@ struct Following<B> {
     seen: Option<State>,
     /// The last message given: all under the prefix before it was given too, or replaced.
     given: Option<At>,
+    /// The key of the last message given.
+    last_key: String,
+    /// Keys whose missing anchor still needs a later message, across interrupted reads.
+    owed: HashSet<String>,
     /// Each key that was given and has a message still, a deletion's marker too.
     keys: HashSet<String>,
 }
@@ -112,6 +117,8 @@ impl<B: Bucket> Following<B> {
             life: None,
             seen: None,
             given: None,
+            last_key: String::new(),
+            owed: HashSet::new(),
             keys: HashSet::new(),
         }
     }
@@ -120,6 +127,8 @@ impl<B: Bucket> Following<B> {
     fn forget(&mut self, copy: &mut HeldCopy) {
         *copy = HeldCopy::default();
         self.given = None;
+        self.last_key.clear();
+        self.owed.clear();
         self.keys.clear();
     }
 
@@ -128,6 +137,8 @@ impl<B: Bucket> Following<B> {
         for g in given {
             copy.set(&g.name, g.doc);
             self.given = Some(g.at);
+            self.owed.remove(&g.name);
+            self.last_key.clone_from(&g.name);
             self.keys.insert(g.name);
         }
     }
@@ -167,6 +178,11 @@ impl<B: Bucket> Following<B> {
         if !still && !(self.tail(copy).await? && self.still(state, copy).await?.is_some()) {
             return Ok(None);
         }
+        // Only a complete read can show that no later message replaced a missing anchor.
+        if !self.owed.is_empty() {
+            self.forget(copy);
+            return Ok(None);
+        }
         let known = self.keys.len() as u64;
         // Fewer than it knew: one was taken out. One that is new may have come since the count.
         if counted < knew {
@@ -204,7 +220,12 @@ impl<B: Bucket> Following<B> {
                 match given.next() {
                     Some(first) if first.at == anchor => read = 1,
                     None if due > 0 => return Ok(None),
-                    // It was replaced, or taken out.
+                    Some(first) if first.at.0 > anchor.0 => {
+                        self.owed.insert(self.last_key.clone());
+                        self.take([first], copy);
+                        read = 1;
+                    }
+                    // No later message came, or the sequence was reused.
                     _ => {
                         self.forget(copy);
                         return Ok(None);
@@ -421,6 +442,7 @@ mod tests {
         lost: Option<u64>,
         missed: bool,
         calls: usize,
+        deliveries: usize,
     }
 
     type Older = (BTreeMap<u64, (i64, String, Option<Value>)>, (u64, i64));
@@ -504,7 +526,10 @@ mod tests {
 
         /// The calls of one `newest()`, and what it gives.
         async fn newest(&self, held: &Held) -> (usize, HeldDocs) {
-            self.on(|s| s.calls = 0);
+            self.on(|s| {
+                s.calls = 0;
+                s.deliveries = 0;
+            });
             let docs = held.newest().await.unwrap();
             (self.on(|s| s.calls), docs)
         }
@@ -592,6 +617,7 @@ mod tests {
                         got.push(g);
                     }
                 }
+                s.deliveries += got.len();
                 Ok((got, end))
             })
         }
@@ -643,9 +669,73 @@ mod tests {
         let (calls, is) = fake.newest(&held).await;
         assert_eq!((calls, is["a"].value.as_u64()), (5, Some(8)));
         assert!(Arc::ptr_eq(&was["b"], &is["b"]));
-        // The last message given was replaced: the bucket cannot be shown to be the same.
+        // A deletion marker can replace the last message too.
         fake.on(|s| s.put("a", None));
-        assert_eq!(values(&fake.newest(&held).await.1), &values(&was)[1..]);
+        let (calls, is) = fake.newest(&held).await;
+        assert_eq!(calls, 5);
+        assert_eq!(fake.on(|s| s.deliveries), 1);
+        assert_eq!(values(&is), &values(&was)[1..]);
+        assert!(Arc::ptr_eq(&was["b"], &is["b"]));
+    }
+
+    #[tokio::test]
+    async fn a_last_message_that_rolled_off_is_gone_on_from() {
+        for cut in [false, true] {
+            let fake = Fake::default();
+            let held = fake.held();
+            for key in ["a", "b", "z"] {
+                fake.put(key, 1);
+            }
+            let was = held.newest().await.unwrap();
+            if cut {
+                // The first batch advances past the anchor without a replacement.
+                for n in 0..BATCH {
+                    fake.put(&format!("next{n}"), 1);
+                }
+            }
+            for n in 2..=8 {
+                fake.put("z", n);
+            }
+            let last = fake.put("z", 9);
+            if cut {
+                fake.on(|s| s.lost = Some(last - 1));
+                assert!(held.newest().await.is_err());
+                fake.on(|s| s.lost = None);
+            }
+            let (calls, is) = fake.newest(&held).await;
+            assert_eq!(values(&is), [("a", 1), ("b", 1), ("z", 9)], "{cut}");
+            assert!(Arc::ptr_eq(&was["a"], &is["a"]), "{cut}");
+            if !cut {
+                assert_eq!(calls, 5);
+                assert_eq!(fake.on(|s| s.deliveries), KEPT);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_last_message_that_nothing_replaced_is_no_ground() {
+        for cut in [false, true] {
+            let fake = Fake::default();
+            let held = fake.held();
+            fake.put("z", 1);
+            fake.put("b", 1);
+            fake.put("a", 1);
+            let taken = fake.put("z", 2);
+            let was = held.newest().await.unwrap();
+            assert_eq!(values(&was), [("a", 1), ("b", 1), ("z", 2)]);
+            fake.on(|s| s.messages.remove(&taken));
+            fake.put("a", 2);
+            if cut {
+                fake.on(|s| s.flood = true);
+                assert!(held.newest().await.is_err());
+                fake.on(|s| s.flood = false);
+            }
+            let (calls, is) = fake.newest(&held).await;
+            assert_eq!(values(&is), [("a", 2), ("b", 1), ("z", 1)], "{cut}");
+            assert!(!Arc::ptr_eq(&was["b"], &is["b"]), "{cut}");
+            assert!(calls > 5, "{cut}");
+            assert!(fake.on(|s| s.deliveries) >= is.len(), "{cut}");
+        }
     }
 
     /// A key purged with no marker goes, first or last of them, with nothing written since

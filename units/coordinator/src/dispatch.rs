@@ -889,19 +889,6 @@ async fn reconcile(
     Ok(Evidence::Unknown)
 }
 
-/// A bind that names an effort is done once the worker's document shows that
-/// binding. By another one, or by none yet, no turn may start.
-async fn shown(at: (&dyn Hub, &Reading), step: &Bind<'_>) -> Result<()> {
-    if step.binding.effort.is_some() {
-        let evidence = reconcile(at, step, "", &mut None).await?;
-        ensure!(
-            evidence == Evidence::Written,
-            "waiting for the bridge to show the binding and its effort"
-        );
-    }
-    Ok(())
-}
-
 /// The places taken now, as a decision counts them. This only reads: the
 /// records are written and tidied by the steps that run beside it.
 pub(crate) async fn places(hub: &dyn Hub, reading: Reading) -> Result<Snapshot> {
@@ -1582,7 +1569,7 @@ impl Handling<'_> {
             let (reply_id, reply) = Reply::of(&answer.body).context("invalid bridge reply")?;
             ensure!(id == reply_id, "bind reply id mismatch");
             match reply.state {
-                State::Done => shown((hub, &self.reading), &bind).await?,
+                State::Done => (),
                 State::Accepted => bail!("bind not complete"),
                 State::Refused => {
                     let reason = reply.reason.unwrap_or_else(|| "bind refused".into());
