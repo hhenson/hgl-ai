@@ -1118,7 +1118,8 @@ fn bad_or_zero_usage_and_login_timeouts_keep_last_good_and_never_stop_commands()
 }
 
 /// hgl-ai#5426: the CLI can neither read nor write a user's keychain, and still reaches the
-/// login's directory. A sandbox around the test takes the place of the adaptor's own.
+/// login's directory. hgl-ai#6561: nor does `security` start, which would ask the person at
+/// the screen for a keychain and wait, as `HOME` has none here. A sandbox around the test takes the place of the adaptor's own.
 #[cfg(target_os = "macos")]
 #[test]
 fn no_start_of_the_cli_reaches_a_keychain() {
@@ -1137,7 +1138,8 @@ k=$HOME/Library/Keychains
 read=no wrote=no
 cat "$k/login.keychain-db" >/dev/null 2>&1 && read=yes
 (echo ours >"$k/new") 2>/dev/null && wrote=yes
-echo "$read $wrote" >"$HOME/reached"
+/usr/bin/security add-generic-password -a test -s hgl-ai-test -w test </dev/null >/dev/null 2>&1
+echo "$read $wrote $?" >"$HOME/reached"
 echo "2.1.0 (Claude Code)"
 "#;
     std::fs::write(&cli, script).unwrap();
@@ -1146,7 +1148,8 @@ echo "2.1.0 (Claude Code)"
     let out = h.call(&["describe", "--json"], b"");
     assert_eq!(out.result()["version"], "2.1.0", "{}", out.stdout);
     let reached = std::fs::read_to_string(h.root.join("reached")).unwrap();
-    assert_eq!(reached, "no no\n");
+    // 126: the shell found the program and could not start it.
+    assert_eq!(reached, "no no 126\n");
     assert!(!keychains.join("new").exists());
 }
 
@@ -1195,6 +1198,11 @@ fn login_signs_a_login_in_by_its_pasted_code() {
     assert_eq!(bad.code, 1, "{}{}", bad.stdout, bad.stderr);
     assert_eq!(bad.lines[0]["line"], "code");
     assert_eq!(bad.result()["code"], "refused");
+    // hgl-ai#6561: with the CLI's reason, and without the code that it repeats.
+    let why = "the CLI did not sign the login in; \
+               the CLI said: claude: OAuth error: invalid code […]";
+    assert_eq!(bad.result()["error"], why);
+    assert!(!bad.stderr.contains("wrong-code"), "{}", bad.stderr);
 
     // An overlong line must be rejected before trimming it to a valid code.
     let long = format!("good-code{}\n", " ".repeat(4096));

@@ -9,6 +9,10 @@
 //! How the real CLI behaves without a terminal is #2450's to probe; the stand-in of
 //! the integration tier prints an address, reads a code and saves a login.
 
+use std::cell::RefCell;
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -38,6 +42,55 @@ const MAX_OUTPUT: u64 = 1 << 20;
 
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https://[^\s<>\x22'\p{Cc}]+").expect("the address pattern"));
+
+/// What the CLI says on stderr, in the directory of the sign-in, which goes with it.
+const SAID: &str = "said";
+/// The most of its last line that is passed on, in characters.
+const MAX_SAID: usize = 200;
+/// What stands for a word that is not passed on.
+const HIDDEN: &str = "[…]";
+
+/// Terminal sequences, and any other control character.
+static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\p{Cc}")
+        .expect("the control pattern")
+});
+/// An address of the web or of a person, and a word as long as a token.
+static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\S*(?:://|@|\?\S*=)\S*|[A-Za-z0-9_+/=.~%#-]{24,}").expect("the private pattern")
+});
+
+/// The last line of what the CLI said, for a person to read: without an address, one of
+/// `codes`, or what could be a token (hgl-ai#6561).
+fn last_line(said: &str, codes: &[String]) -> Option<String> {
+    let line = said
+        .rsplit(['\n', '\r'])
+        .map(|line| CONTROL.replace_all(line, "").trim().to_owned())
+        .find(|line| !line.is_empty())?;
+    // A pasted code is `code#state`, and the CLI may name either part.
+    let mut parts: Vec<&str> = codes
+        .iter()
+        .flat_map(|code| std::iter::once(code.as_str()).chain(code.split('#')))
+        .filter(|part| part.len() >= 4)
+        .collect();
+    parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
+    let line = parts
+        .iter()
+        .fold(line, |line, part| line.replace(*part, HIDDEN));
+    let line = PRIVATE.replace_all(&line, HIDDEN);
+    Some(line.chars().take(MAX_SAID).collect())
+}
+
+/// `failed`, with the CLI's own reason where it gave one.
+fn with_reason(mut failed: Failed, said: &Path, codes: &[String]) -> Failed {
+    let said = auth::read_with(said, libc::O_NOFOLLOW).unwrap_or_default();
+    if failed.code.is_some()
+        && let Some(line) = last_line(&String::from_utf8_lossy(&said), codes)
+    {
+        failed.error = format!("{}; the CLI said: {line}", failed.error);
+    }
+    failed
+}
 
 /// A refused login, with the contract's code where one says it; a failure of this
 /// host's settings or files has none.
@@ -173,6 +226,15 @@ pub async fn login(
         .map_err(|e| local(e.to_string()))?;
     let staged =
         Staged::new(&dir).map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
+    let said = staged.dir().join(SAID);
+    let stderr = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&said)
+        .map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
+    // The codes of this sign-in, which no error may repeat.
+    let codes = RefCell::new(Vec::<String>::new());
     let cleanup = cfg.cleanup();
     let mut cmd = keychain::command(&cfg.program, &cfg.env, None)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
@@ -180,7 +242,7 @@ pub async fn login(
         .args(["auth", "login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(stderr);
     let mut cli = Cli::spawn(cmd, cleanup).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             failed("not-available", "the CLI is not installed")
@@ -210,6 +272,7 @@ pub async fn login(
         let exited = exited_status.is_some();
         let shown = show_prompt(by, address, device_code, exited, &mut out)?;
         if by == "device" {
+            codes.borrow_mut().push(shown.clone());
             drop(stdin.take());
         }
         if let Some(status) = exited_status {
@@ -225,6 +288,7 @@ pub async fn login(
                 .map(|c| c.trim().to_string())
                 .filter(|c| !c.is_empty())
                 .ok_or_else(|| failed("refused", "no code was pasted"))?;
+            codes.borrow_mut().push(code.clone());
             if let Some(mut w) = stdin.take() {
                 w.write_all(format!("{code}\n").as_bytes())
                     .await
@@ -260,14 +324,16 @@ pub async fn login(
         // A sign-in that failed or was given up takes its CLI with it.
         failure => {
             cli.kill().await;
-            return Err(match failure {
+            let failure = match failure {
                 Some(Err(e)) => e,
                 _ => failed("timed-out", "the sign-in was not done in time"),
-            });
+            };
+            return Err(with_reason(failure, &said, &codes.borrow()));
         }
     };
     if !ok || !auth::present(staged.dir()) {
-        return Err(failed("refused", "the CLI did not sign the login in"));
+        let failure = failed("refused", "the CLI did not sign the login in");
+        return Err(with_reason(failure, &said, &codes.borrow()));
     }
     // The running workers of the account go on under the new sign-in.
     signed_in(&dir, &staged)
@@ -313,6 +379,31 @@ mod tests {
             assert_eq!(ADDRESS.find(&line).unwrap().as_str(), url, "{line:?}");
         }
         assert!(ADDRESS.find("https://\x1b[0m").is_none());
+    }
+
+    /// hgl-ai#6561: the person sees why the CLI failed, and no address, code or token.
+    #[test]
+    fn the_last_line_is_passed_on_without_an_address_or_a_code() {
+        let codes = ["abcd1234#state567".to_owned()];
+        let line = |said: &str| last_line(said, &codes);
+        assert_eq!(
+            line("a warning\n\x1b[31mCouldn't save your login\x1b[0m\r\n\n").unwrap(),
+            "Couldn't save your login"
+        );
+        for (said, want) in [
+            ("code abcd1234#state567 is bad", "code […] is bad"),
+            ("code 'abcd1234' is bad", "code '[…]' is bad"),
+            ("state state567 is bad", "state […] is bad"),
+            ("open https://claude.ai/x?code=true now", "open […] now"),
+            ("open claude.ai/x?code=1 now", "open […] now"),
+            ("someone@example.com has no plan", "[…] has no plan"),
+        ] {
+            assert_eq!(line(said).unwrap(), want);
+        }
+        let token = "x1-".repeat(12);
+        assert_eq!(line(&format!("token {token}")).unwrap(), "token […]");
+        assert_eq!(line(&"no ".repeat(400)).unwrap().chars().count(), MAX_SAID);
+        assert_eq!(line(" \n\x1b[0m\n"), None);
     }
 
     #[tokio::test]

@@ -157,6 +157,11 @@ There the CLI prefers the user's keychain, which on a single-user Mac is the per
 - Each start of the CLI is under a Seatbelt profile that denies the users' keychains. The
   CLI then keeps the sign-in in `.credentials.json`, as the vendor documents for a keychain
   that rejects the write. If it does not, `login` fails and nobody is signed in.
+- The profile also denies the start of `/usr/bin/security`. For an account without a login
+  keychain that program opens a dialog and waits, so the CLI did not fall back
+  (hgl-ai#6561).
+- `login` that fails adds the CLI's last line on stderr to its error, on Linux too, without
+  addresses, codes and what could be a token.
 - In a sandbox already the CLI starts as it is, since profiles do not nest. `cap`'s denies
   the keychains. In one that allows them no CLI starts, and the command says so.
 - `cap` hides the login's `.credentials.json` from a run there, so the run goes by its
