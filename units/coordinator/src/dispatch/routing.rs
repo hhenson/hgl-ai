@@ -724,6 +724,7 @@ fn plan_item(
     main: Option<&str>,
     tuning: Tuning,
     read: Option<&contract_read::Gate>,
+    kept: Option<&Order>,
     // Set to whether the review asked for is the last of its path.
     last: &mut bool,
     waiting: &mut BTreeMap<String, BTreeSet<crate::allowance::Offered>>,
@@ -786,6 +787,22 @@ fn plan_item(
             let w = row.task.worker(&row_stage.role(index));
             let seat = w.seat();
             let key = seat.key()?;
+            let is_last = index + 1 == path.stage.len();
+            // Reuse the outstanding request if its binding still fits this stage.
+            if let Some(order) = kept
+                && let Some((worker, binding)) = &order.intent.reviewer
+                && *worker == w
+                && !(is_last
+                    && read
+                        .and_then(|r| r.through())
+                        .is_some_and(|through| row.asked_by(through)))
+                && row
+                    .review_offer(&key, &w, binding, pool.rules, pool.snapshot, refuses)
+                    .is_ok()
+            {
+                *last = is_last;
+                return Ok(Some(order.intent.planned()));
+            }
             let b = pool.pick_reviewer_waiting(
                 &w,
                 c.class.complexity,
@@ -804,7 +821,7 @@ fn plan_item(
             ask.answered = checked.latest(&seat, &c.head, &b);
             // An answer to a last review from before the designer's read can
             // come after the new request. It asks for no third one.
-            *last = index + 1 == path.stage.len();
+            *last = is_last;
             if *last && let Some(through) = read.and_then(|r| r.through()) {
                 ask.answered = ask.answered.filter(|request| *request > through);
             }
@@ -1650,6 +1667,7 @@ impl Handling<'_> {
                 });
             let holds = reviewed.is_some();
             let mut last = false;
+            let mut kept = None;
             evidence = reviewed
                 .filter(|_| signed && read.is_none_or(|r| r.open()))
                 .map(|facts| facts.newest);
@@ -1671,8 +1689,10 @@ impl Handling<'_> {
                     }
                     None => !j.row.routing.left(Some(order)) && j.row.routing.kept_review(order),
                 }
+                && !j.row.answered(hub, order).await?
             {
-                keep_review = !j.row.answered(hub, order).await?;
+                keep_review = sendback.is_some();
+                kept = sendback.is_none().then_some(order);
             }
             if sendback.is_none()
                 && let Some(why) = j.row.routing.broken(visit.as_ref())
@@ -1700,6 +1720,7 @@ impl Handling<'_> {
                             base,
                             tuning,
                             read,
+                            kept,
                             &mut last,
                             &mut waiting_offers,
                         )?,

@@ -99,6 +99,35 @@ async fn disputing_an_objection_keeps_the_review_that_is_out() {
 }
 
 #[tokio::test]
+async fn a_dispute_replaces_a_review_the_new_policy_cannot_use() {
+    let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    assert_eq!(asks(&p).len(), 1);
+    give(&ctx, &objects(&p, "objection-1")).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["rule"][0]["path"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+    })
+    .await;
+    let mut rules = changed(0);
+    rules.env.id = "rules-require-sol".into();
+    inject(&p, &mut rules);
+    give(&ctx, &rules).await;
+    assert_eq!(asks(&p).len(), 1);
+
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], SOL);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn a_new_head_replaces_the_review_kept_during_an_objection() {
     let (mut p, unit, ctx, _) = setup_route(14, true, true).await;
     upgrade(&p, 20);
