@@ -2438,7 +2438,11 @@ mod tests {
         let cfg = serde_json::from_value(json!({"host":"test-a","root":dir.path()})).unwrap();
         let worker = Worker::new(Lane::new(cfg).unwrap());
         let logs = worker.lane.take(&run).unwrap();
-        let checkout = "/srv/worker&scratch/work/artifacts/pack";
+        let checkout = if cfg!(windows) {
+            "C:/srv/worker&scratch/work/artifacts/pack"
+        } else {
+            "/srv/worker&scratch/work/artifacts/pack"
+        };
         std::fs::write(logs.join(crate::log::CHECKOUT_FILE), checkout).unwrap();
         let encoded = checkout.replace('&', "&amp;");
         // The source tail fits 64 KiB, but its masks expand beyond that limit.
