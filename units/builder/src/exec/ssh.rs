@@ -3431,7 +3431,7 @@ impl Executor for Ssh {
             } else {
                 r.unreachable = true;
             }
-        } else if let Some(why) = remote_owner::parse_fenced(status, &tail) {
+        } else if let Some(why) = remote_owner::parse_fenced(status, tail) {
             r.error = Some(format!("remote ownership lost: {why}"));
         } else if let Some(code) = status {
             r.cap = Some(step.mem_bytes);
