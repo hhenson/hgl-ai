@@ -39,9 +39,6 @@ struct Plan {
     // Older plans carry no authenticated evidence of who changed review.
     #[serde(default)]
     review_checked: bool,
-    // For the asker alone: the answer and its receipt carry them, the history does not.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    warnings: Vec<String>,
 }
 
 pub async fn cas(
@@ -171,8 +168,11 @@ pub(crate) fn receipt(id: &str) -> String {
     format!("doc.rules.request.{:x}", Sha256::digest(id.as_bytes()))
 }
 
-fn changed(rev: Revision, warnings: &[String]) -> Value {
-    let mut result = json!({"state":"changed","revision":rev});
+// The warnings are for the asker alone. The journal has no copy, so they cost an edit
+// none of its room, and whoever finishes a plan works out the same ones.
+fn answer(state: &str, rev: Revision, document: &Value, keys: &Value) -> Value {
+    let mut result = json!({"state":state,"revision":rev});
+    let warnings = validate::warnings(document, keys);
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
     }
@@ -238,7 +238,7 @@ async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Value
         h.publish(Draft::new("evt.rules.changed", event.clone()).id(id))
             .await?;
     }
-    let result = changed(revision, &plan.warnings);
+    let result = answer("changed", revision, &plan.document, &event["keys"]);
     if let Some(id) = event["request"].as_str() {
         once(
             h,
@@ -496,17 +496,12 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 validate::document(h, &document, &old, &event).await?;
             }
             event["stamp"] = json!(stamp);
-            let warnings = match input {
-                Input::Request(_) => validate::warnings(&document, &old),
-                _ => vec![],
-            };
             Ok::<_, anyhow::Error>(Plan {
                 base,
                 document,
                 event,
                 fingerprint: fingerprint.clone(),
                 review_checked: true,
-                warnings,
             })
         }
         .await;
@@ -540,7 +535,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             && !legacy
             && plan.document == old
         {
-            let result = json!({"state":"unchanged","revision":base});
+            let result = answer("unchanged", base, &plan.document, &plan.event["keys"]);
             if let Some(reply) = remember(
                 h,
                 journal.as_ref(),

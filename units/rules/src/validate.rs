@@ -257,21 +257,36 @@ fn unguarded(doc: &Value) -> BTreeSet<(&str, &str)> {
     found
 }
 
-/// What the asker of a valid change is told (hgl-ai#6627). A change of the mix or of the
-/// usage policy names every offer without a guard, any other only those that it adds.
-pub fn warnings(doc: &Value, old: &Value) -> Vec<String> {
+/// The most offers that one answer names.
+const MAX_WARNINGS: usize = 20;
+
+/// What the asker of a valid edit is told, by the keys that it names (hgl-ai#6627). An
+/// edit of the mix or of the usage policy is told of every offer without a guard, one of
+/// an account of that account's. No other key can take a guard from an offer.
+pub fn warnings(doc: &Value, keys: &Value) -> Vec<String> {
+    let keys: Vec<_> = rows(keys).map(text).collect();
+    let whole = keys.iter().any(|key| {
+        *key == "accounts" || matches!(key.split('.').next(), Some("mix" | "usage_dispatch"))
+    });
     let mut found = unguarded(doc);
-    let same = |key: &str| doc.get(key) == old.get(key);
-    if same("mix") && same("usage_dispatch") {
-        let before = unguarded(old);
-        found.retain(|offer| !before.contains(offer));
-    }
-    found
-        .into_iter()
+    found.retain(|(account, _)| {
+        whole
+            || keys
+                .iter()
+                .any(|key| key.strip_prefix("accounts.") == Some(*account))
+    });
+    let mut lines: Vec<_> = found
+        .iter()
+        .take(MAX_WARNINGS)
         .map(|(account, model)| {
             format!("the mix offers account {account} with model {model}: no usage guard")
         })
-        .collect()
+        .collect();
+    if found.len() > MAX_WARNINGS {
+        let more = found.len() - MAX_WARNINGS;
+        lines.push(format!("{more} more offers of the mix have no usage guard"));
+    }
+    lines
 }
 
 /// A builder reads its figures by its host's name, so no builder uses another key.

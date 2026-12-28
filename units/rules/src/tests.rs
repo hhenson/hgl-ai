@@ -1673,6 +1673,12 @@ async fn a_mix_that_adds_an_unguarded_model_is_stored_with_a_warning() {
     let again = Rules.request(&ctx, &add).await;
     assert!(again.repeated);
     assert_eq!(again.value, Some(done));
+    // A new request for what is stored already changes nothing and still warns.
+    let same = set("same", "mix", offers(&["m", "n"]));
+    let done = ok(&ctx, &same).await;
+    assert_eq!(done["state"], "unchanged");
+    assert_eq!(done["warnings"], json!([N_UNGUARDED]));
+    assert_eq!(Rules.request(&ctx, &same).await.value, Some(done));
     let done = ok(&ctx, &set("other", "tasks_in_hand", json!(3))).await;
     assert_eq!(done.get("warnings"), None);
 }
@@ -1690,6 +1696,17 @@ async fn a_usage_policy_that_uncovers_a_model_is_stored_with_a_warning() {
     assert_eq!(done["state"], "changed");
     assert_eq!(done["warnings"], json!([N_UNGUARDED]));
     assert_eq!(current(&ctx).await["usage_dispatch"], left);
+    // So does an edit of one guard or of the account that changes nothing.
+    let account = current(&ctx).await["accounts"]["a"].clone();
+    for (key, value) in [
+        ("usage_dispatch", left),
+        ("usage_dispatch.guards.g0", m.clone()),
+        ("accounts.a", account),
+    ] {
+        let done = ok(&ctx, &set(&format!("same-{key}"), key, value)).await;
+        assert_eq!(done["state"], "unchanged", "{key}");
+        assert_eq!(done["warnings"], json!([N_UNGUARDED]), "{key}");
+    }
 
     // A guard of another account does not cover this one, whatever its scope.
     let peer = usage(&[&m, &usage_guard("b", "n", "all")]);
@@ -1699,6 +1716,40 @@ async fn a_usage_policy_that_uncovers_a_model_is_stored_with_a_warning() {
     let all = usage(&[&usage_guard("a", "m", "all")]);
     let done = ok(&ctx, &set("all", "usage_dispatch", all)).await;
     assert_eq!(done.get("warnings"), None);
+}
+/// Without its warnings the plan just fits the journal, so they may take no room there.
+#[tokio::test]
+async fn many_warnings_are_cut_and_refuse_no_edit_for_its_size() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let names: Vec<_> = (0..100).map(|i| format!("m{i:03}")).collect();
+    let models: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut doc = json!({
+        "accounts":{"a":{"host":"host-a","runtime":"claude","user":"hgl-v3"}},
+        "models":{},
+        "mix":offers(&models),
+        "usage_dispatch":usage(&[&usage_guard("a", "m000", "all")]),
+        "pins":{"other":fleet()["pins"]["bridge"]},
+    });
+    for name in &names {
+        doc["models"][name] = json!({"family":"gpt"});
+    }
+    let used = serde_json::to_vec(&doc).unwrap().len();
+    let room = hub::nats::MAX_MESSAGE_BYTES - used - 1024;
+    doc["pins"]["other"]["reason"] = json!("x".repeat(room));
+    h.doc_create(RULES, doc).await.unwrap();
+
+    let drop = set("drop", "usage_dispatch", Value::Null);
+    let done = ok(&ctx, &drop).await;
+    assert_eq!(done["state"], "changed");
+    let lines = done["warnings"].as_array().unwrap();
+    assert_eq!(lines.len(), 21);
+    assert_eq!(
+        lines[0],
+        "the mix offers account a with model m000: no usage guard"
+    );
+    assert_eq!(lines[20], "80 more offers of the mix have no usage guard");
+    assert_eq!(Rules.request(&ctx, &drop).await.value, Some(done));
 }
 #[tokio::test]
 async fn the_set_command_shows_the_operator_the_warning() {
