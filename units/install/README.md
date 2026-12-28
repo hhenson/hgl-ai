@@ -1858,8 +1858,8 @@ drop-in, since it could change anything there. Only a CPU weight passes, see bel
 ## The CPU weight of a service
 
 `install prepare` and `apply` take one kind of drop-in on the hub and on the single services:
-one that sets nothing but `CPUWeight` in `[Service]` (#6636). As the service login, such as in
-`~/.config/systemd/user/hgl-v3-bridge.service.d/weight.conf`:
+one that sets nothing but `CPUWeight` in `[Service]` (#6636). As the service login,
+such as in `weight.conf` of the directory `hgl-v3-bridge.service.d` beside the service file:
 
 ```ini
 [Service]
