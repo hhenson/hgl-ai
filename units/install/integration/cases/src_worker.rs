@@ -165,7 +165,8 @@ mod fixtures {
         assert!(git(&["config", "--global", "--add", other_key, unrelated]).ok());
 
         for _ in 0..2 {
-            keep_staged_redirects(&RealSystem, &home, &redirects).unwrap();
+            keep_staged_redirects(&RealSystem, &super::git(&home).unwrap(), &home, &redirects)
+                .unwrap();
             let all = git(&[
                 "config",
                 "--includes",
@@ -188,7 +189,12 @@ mod fixtures {
         keep_secret(&home, &path, &header.replace("fixture", "rotated"), true).unwrap();
         assert!(
             redirects
-                .check(&RealSystem, &home, "worker", "stage again")
+                .check(
+                    &RealSystem,
+                    &super::git(&home).unwrap(),
+                    "worker",
+                    "stage again"
+                )
                 .iter()
                 .all(|row| row.level == Level::Ok)
         );

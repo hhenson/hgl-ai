@@ -2,7 +2,7 @@
 //! the v3 user reads, and what doctor says of that user's rights.
 use crate::{
     access::{self, Api},
-    client::{Host, Settings, keep_secret},
+    client::{Host, Settings, build_home, keep_secret},
     limits::Limits,
     managed::Managed,
     sys::{Cmd, System},
@@ -12,7 +12,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use hgl_ai_kit::Check;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -117,38 +117,20 @@ impl Redirects {
         Ok(out)
     }
 
-    /// Remove exact pin rules from older account configuration. Git's own
-    /// writer leaves other values of a multivalued key and all other keys alone.
-    fn reconcile(&self, sys: &dyn System, home: &Path, managed: &Path) -> Result<()> {
-        let cmd = git(home)?;
-        let out = sys.run(
-            &cmd.clone()
-                .args([
-                    "config",
-                    "--includes",
-                    "--show-origin",
-                    "-z",
-                    "--get-regexp",
-                    r"^url\..*\.insteadof$",
-                ])
-                .bounded_output(1 << 16),
-        )?;
-        ensure!(
-            matches!(out.code, Some(0 | 1)) && !out.stdout_invalid,
-            "Git does not show its URL rewrites"
-        );
-        let mut fields = out.stdout.split_terminator('\0');
-        let mut remove = std::collections::BTreeSet::new();
-        while let Some(origin) = fields.next() {
-            let entry = fields.next().context("Git did not show a URL rewrite")?;
-            let Some((key, value)) = entry.split_once('\n') else {
-                continue;
-            };
-            if !self.entries().any(|(source, _)| source == value) {
+    /// Find exact pin rules in older account configuration before writing anything.
+    fn obsolete(
+        &self,
+        sys: &dyn System,
+        cmd: &Cmd,
+        home: &Path,
+        managed: &Path,
+    ) -> Result<Obsolete> {
+        let mut remove = BTreeSet::new();
+        for entry in git_settings(sys, cmd, r"^url\..*\.insteadof$")? {
+            if !self.entries().any(|(source, _)| source == entry.value) {
                 continue;
             }
-            let file = origin.strip_prefix("file:").context("unknown Git origin")?;
-            let path = Path::new(file).canonicalize()?;
+            let path = entry.file()?.canonicalize()?;
             if path == managed {
                 continue;
             }
@@ -157,37 +139,20 @@ impl Redirects {
                 "remove the existing submodule URL rewrite from {} and try again",
                 path.display()
             );
-            remove.insert((path, key, value));
+            remove.insert((path, entry.key, entry.value));
         }
-        for (path, key, value) in remove {
-            let file = path.to_str().context("a path is not UTF-8")?;
-            ensure!(
-                sys.run(&cmd.clone().args([
-                    "config",
-                    "--file",
-                    file,
-                    "--fixed-value",
-                    "--unset-all",
-                    key,
-                    value,
-                ]))?
-                .ok(),
-                "could not replace the existing submodule URL rewrite in {file}"
-            );
-        }
-        Ok(())
+        Ok(Obsolete(remove))
     }
 
-    fn check(&self, sys: &dyn System, home: &Path, host: &str, fix: &str) -> Vec<Check> {
+    fn check(&self, sys: &dyn System, cmd: &Cmd, host: &str, fix: &str) -> Vec<Check> {
         self.entries()
             .map(|(source, target)| {
                 let name = format!("{host} submodule {source}");
-                let result = git(home).and_then(|cmd| {
-                    Ok(sys.run(
-                        &cmd.args(["ls-remote", "--get-url", "--", source])
-                            .bounded_output(1 << 16),
-                    )?)
-                });
+                let result = sys.run(
+                    &cmd.clone()
+                        .args(["ls-remote", "--get-url", "--", source])
+                        .bounded_output(1 << 16),
+                );
                 if result.is_ok_and(|out| {
                     out.ok() && !out.stdout_invalid && out.stdout.trim_end() == target
                 }) {
@@ -201,6 +166,32 @@ impl Redirects {
                 }
             })
             .collect()
+    }
+}
+
+#[derive(Default)]
+struct Obsolete(BTreeSet<(PathBuf, String, String)>);
+
+impl Obsolete {
+    /// Remove only the old values. Git preserves other values and settings.
+    fn remove(self, sys: &dyn System, cmd: &Cmd) -> Result<()> {
+        for (path, key, value) in self.0 {
+            let file = path.to_str().context("a path is not UTF-8")?;
+            ensure!(
+                sys.run(&cmd.clone().args([
+                    "config",
+                    "--file",
+                    file,
+                    "--fixed-value",
+                    "--unset-all",
+                    &key,
+                    &value,
+                ]))?
+                .ok(),
+                "could not replace the existing submodule URL rewrite in {file}"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -229,22 +220,25 @@ pub(crate) fn stage_redirects(sys: &dyn System, host: &Host) -> Result<()> {
     let Some(redirects) = staged(host) else {
         return Ok(());
     };
-    keep_staged_redirects(sys, &host.home, &redirects)
+    keep_staged_redirects(sys, &remote_git(host), &host.home, &redirects)
 }
 
-fn keep_staged_redirects(sys: &dyn System, home: &Path, redirects: &Redirects) -> Result<()> {
+fn keep_staged_redirects(
+    sys: &dyn System,
+    git: &Cmd,
+    home: &Path,
+    redirects: &Redirects,
+) -> Result<()> {
     let path = home.join(".config/hgl-v3/submodule-redirects.gitconfig");
+    let obsolete = redirects.obsolete(sys, git, home, &path)?;
     let old = if path.try_exists()? {
         crate::client::secret(home, &path)?
     } else {
         String::new()
     };
     let text = redirects.render(&old)?;
-    if text != old {
-        keep_secret(home, &path, &text, true)?;
-    }
     let name = path.to_str().context("a path is not UTF-8")?;
-    let cmd = git(home)?.args(["config", "--global"]);
+    let cmd = git.clone().args(["config", "--global"]);
     let includes = sys.run(
         &cmd.clone()
             .args(["--includes", "--path", "--get-all", "include.path"])
@@ -254,19 +248,22 @@ fn keep_staged_redirects(sys: &dyn System, home: &Path, redirects: &Redirects) -
         matches!(includes.code, Some(0 | 1)) && !includes.stdout_invalid,
         "Git does not show its global includes"
     );
+    if text != old {
+        keep_secret(home, &path, &text, true)?;
+    }
     if !includes.stdout.lines().any(|line| line == name) {
         ensure!(
             sys.run(&cmd.args(["--add", "include.path", name]))?.ok(),
             "Git could not include {name}"
         );
     }
-    redirects.reconcile(sys, home, &path)
+    obsolete.remove(sys, git)
 }
 
 pub(crate) fn staged_checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     let fix = "stage this account again with a forge clone template";
     if let Some(redirects) = staged(host) {
-        return redirects.check(sys, &host.home, &s.host, fix);
+        return redirects.check(sys, &remote_git(host), &s.host, fix);
     }
     if ["roles", "builder", "tester"]
         .iter()
@@ -315,13 +312,37 @@ fn git(home: &Path) -> Result<Cmd> {
     Ok(Cmd::new("git").env("HOME", home).cwd("/"))
 }
 
-/// The files from which Git takes a login for the forge, each as often as it
-/// gives one. With two, Git sends both and the forge refuses them.
-fn sources(sys: &dyn System, home: &Path, api: &str) -> Result<Vec<PathBuf>> {
+fn remote_git(host: &Host) -> Cmd {
+    build_home::launched(host, "git", &host.home).cwd("/")
+}
+
+struct GitSetting {
+    origin: String,
+    key: String,
+    value: String,
+}
+
+impl GitSetting {
+    fn file(&self) -> Result<&Path> {
+        let file = self
+            .origin
+            .strip_prefix("file:")
+            .context("unknown Git origin")?;
+        Ok(Path::new(file))
+    }
+}
+
+fn git_settings(sys: &dyn System, cmd: &Cmd, pattern: &str) -> Result<Vec<GitSetting>> {
     let out = sys.run(
-        &git(home)?
-            .args(["config", "--includes", "--show-origin", "-z"])
-            .args(["--get-regexp", r"^http\.(.*\.)?extraheader$"])
+        &cmd.clone()
+            .args([
+                "config",
+                "--includes",
+                "--show-origin",
+                "-z",
+                "--get-regexp",
+                pattern,
+            ])
             .bounded_output(1 << 16),
     )?;
     // 1: it has none.
@@ -329,17 +350,33 @@ fn sources(sys: &dyn System, home: &Path, api: &str) -> Result<Vec<PathBuf>> {
         matches!(out.code, Some(0 | 1)) && !out.stdout_invalid,
         "Git does not show its own settings"
     );
-    let site = format!("{}/", access::site(api)?);
-    let mut parts = out.stdout.split_terminator('\0');
-    let mut found = Vec::new();
-    while let (Some(origin), Some(entry)) = (parts.next(), parts.next()) {
+    let mut fields = out.stdout.split_terminator('\0');
+    let mut list = Vec::new();
+    while let Some(origin) = fields.next() {
+        let entry = fields
+            .next()
+            .context("Git did not show a configuration entry")?;
         let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-        let name = &key["http.".len()..];
+        list.push(GitSetting {
+            origin: origin.into(),
+            key: key.into(),
+            value: value.into(),
+        });
+    }
+    Ok(list)
+}
+
+/// The files from which Git takes a login for the forge, each as often as it
+/// gives one. With two, Git sends both and the forge refuses them.
+fn sources(sys: &dyn System, home: &Path, api: &str) -> Result<Vec<PathBuf>> {
+    let site = format!("{}/", access::site(api)?);
+    let mut found = Vec::new();
+    for entry in git_settings(sys, &git(home)?, r"^http\.(.*\.)?extraheader$")? {
+        let name = &entry.key["http.".len()..];
         let url = name.strip_suffix(".extraheader").unwrap_or_default();
-        let login = value.trim_start().to_ascii_lowercase();
+        let login = entry.value.trim_start().to_ascii_lowercase();
         if login.starts_with("authorization:") && site.starts_with(url) {
-            let file = origin.strip_prefix("file:").context("unknown Git origin")?;
-            found.push(file.into());
+            found.push(entry.file()?.to_owned());
         }
     }
     Ok(found)
@@ -399,6 +436,12 @@ pub fn keep(sys: &dyn System, home: &Path, path: &Path, login: &Login) -> Result
         Some(redirects) => redirects.render(current)?,
         None => current.to_owned(),
     };
+    let git = git(home)?;
+    let obsolete = redirects
+        .as_ref()
+        .map(|redirects| redirects.obsolete(sys, &git, home, path))
+        .transpose()?
+        .unwrap_or_default();
     if previous.as_deref() != Some(text.as_str()) {
         keep_secret(home, path, &text, true)?;
     }
@@ -412,15 +455,12 @@ pub fn keep(sys: &dyn System, home: &Path, path: &Path, login: &Login) -> Result
         let name = path.to_str().context("a path is not UTF-8")?;
         let add = ["config", "--global", "--add", "include.path", name];
         ensure!(
-            sys.run(&git(home)?.args(add))?.ok() && alone(sys, home, path, &login.api)?,
+            sys.run(&git.clone().args(add))?.ok() && alone(sys, home, path, &login.api)?,
             "Git of the v3 user does not read {name}"
         );
         report!("Git of the v3 user reads it");
     }
-    if let Some(redirects) = redirects {
-        redirects.reconcile(sys, home, path)?;
-    }
-    Ok(())
+    obsolete.remove(sys, &git)
 }
 
 pub fn checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
@@ -450,10 +490,10 @@ pub fn checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
             .and_then(|v| v.as_str())
             .filter(|owner| !owner.is_empty())
             .context("staged forge settings have no owner")?;
-        Redirects::landing(&worker.api, owner)
+        Ok((Redirects::landing(&worker.api, owner)?, git(&host.home)?))
     });
     match redirects {
-        Ok(redirects) => rows.extend(redirects.check(sys, &host.home, &s.host, again)),
+        Ok((redirects, git)) => rows.extend(redirects.check(sys, &git, &s.host, again)),
         Err(e) => rows.push(routing_failure(&s.host, &format!("{e:#}"), again)),
     }
     rows
@@ -553,6 +593,7 @@ mod tests {
     struct Git {
         logins: RefCell<Vec<(PathBuf, &'static str)>>,
         deaf: Cell<bool>,
+        external: Option<PathBuf>,
     }
     impl System for Git {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
@@ -561,7 +602,13 @@ mod tests {
             assert!(line.starts_with("git config "));
             assert!(cmd.env.iter().any(|(key, _)| key == "HOME"));
             if line.ends_with(r"^url\..*\.insteadof$") {
-                return Ok(Output::failure(1, ""));
+                return Ok(match &self.external {
+                    Some(path) => Output::success(format!(
+                        "file:{}\0url.https://old.invalid/pin.git.insteadof\nhttps://github.com/hhenson/hgl_core.git\0",
+                        path.display()
+                    )),
+                    None => Output::failure(1, ""),
+                });
             }
             if let Some(path) = line.split(" --add include.path ").nth(1) {
                 if !self.deaf.get() {
@@ -588,6 +635,34 @@ mod tests {
             user: user.into(),
             token: token.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn external_redirect_conflict_leaves_both_account_files_alone() -> Result<()> {
+        let dir = OwnedDir::new("worker-conflict")?;
+        let root = dir.path().canonicalize()?;
+        let external = root.join("system.gitconfig");
+        std::fs::write(&external, "")?;
+        let home = root.join("account");
+        std::fs::create_dir(&home)?;
+        let path = home.join("worker.git");
+        let old = render(API, "v3-worker", "tok1")?;
+        keep_secret(&home, &path, &old, false)?;
+        let system = Git {
+            external: Some(external),
+            ..Git::default()
+        };
+
+        let err = keep(&system, &home, &path, &login("v3-worker", Some("tok2"))).unwrap_err();
+        assert!(err.to_string().contains("system.gitconfig"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&path)?, old);
+
+        let redirects = Redirects::landing(API, "mirror")?;
+        let err = keep_staged_redirects(&system, &git(&home)?, &home, &redirects).unwrap_err();
+        assert!(err.to_string().contains("system.gitconfig"), "{err:#}");
+        assert!(!home.join(".config").exists());
+        assert!(system.logins.borrow().is_empty());
+        Ok(())
     }
 
     #[test]
