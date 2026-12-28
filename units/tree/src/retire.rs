@@ -655,7 +655,9 @@ impl Trees {
             .unwrap_or_default();
         let receipt = &record["result"];
         // A removal of another opening is not the one that is asked for.
-        let asked = ask.opening.is_none_or(|opening| receipt["opening"] == opening);
+        let asked = ask
+            .opening
+            .is_none_or(|opening| receipt["opening"] == opening);
         if asked && receipt["key"] == *key && record["superseded"] != true {
             // From the work root: a home path is masked in an error.
             let kept = &receipt["kept"]["dir"];
@@ -1123,7 +1125,10 @@ mod tests {
         for words in ["K --opening a --id b", "K --id=b --opening=a"] {
             let words: Vec<_> = words.split(' ').collect();
             let ask = RemoveAsk::read(&words).unwrap();
-            assert_eq!((ask.opening, ask.id, ask.life), (Some("a"), Some("b"), None));
+            assert_eq!(
+                (ask.opening, ask.id, ask.life),
+                (Some("a"), Some("b"), None)
+            );
         }
         for bad in [
             "--salvage K",
