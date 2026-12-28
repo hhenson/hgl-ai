@@ -365,6 +365,7 @@ async fn matching_but_wrong_checkout_is_not_the_gated_tip() {
 async fn no_unit_test_skip_or_unexplained_build_skip_counts_even_if_repeated() {
     for (event, record) in [(101, 11), (102, 12)] {
         let mut e = Example::gate();
+        let index = e.at(record)["steps"].as_array().unwrap().len();
         let skipped = json!({"name":"omitted","status":"skipped"});
         e.at(event)["body"]["steps"]
             .as_array_mut()
@@ -378,11 +379,14 @@ async fn no_unit_test_skip_or_unexplained_build_skip_counts_even_if_repeated() {
                 .to_string()
                 .contains("incomplete gate steps")
         );
-        e.at(event)["body"]["steps"][1]["trigger_skip"] = json!("trigger-mismatch");
-        e.at(record)["steps"][1]["trigger_skip"] = json!("trigger-mismatch");
+        e.at(event)["body"]["steps"][index]["trigger_skip"] = json!("trigger-mismatch");
+        e.at(record)["steps"][index]["trigger_skip"] = json!("trigger-mismatch");
         // A trigger can account for a skipped build, but the plan must still name the step.
         let kind = if record == 11 { Build } else { Run };
-        assert_eq!(step(kind, false, &e.at(record)["steps"][1]), record == 11);
+        assert_eq!(
+            step(kind, false, &e.at(record)["steps"][index]),
+            record == 11
+        );
         assert!(e.verify().await.is_err());
     }
 }
