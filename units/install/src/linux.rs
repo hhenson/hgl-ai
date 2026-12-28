@@ -359,6 +359,7 @@ pub(crate) fn manager(
     );
     let loaded = get("DropInPaths")?;
     if !loaded.is_empty() {
+        // Their names have no space.
         let own = crate::weight::drop_ins(expected)?;
         ensure!(
             loaded

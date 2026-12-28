@@ -1,8 +1,10 @@
 //! The one thing that an operator may add to a v3 service: its CPU weight.
+use crate::files;
 use anyhow::{Context, Result, ensure};
+use rustix::fs::Dir;
 use std::{
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Read},
+    fs::{File, Metadata},
+    io::ErrorKind,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -13,59 +15,78 @@ const LIMIT: u64 = 16 * 1024;
 /// The drop-ins in the directory beside the service file `unit`. An error if one of them is
 /// not a plain file that sets only a CPU weight, or if another user could change it.
 pub fn drop_ins(unit: &Path) -> Result<Vec<PathBuf>> {
-    let dir = unit.with_extension("service.d");
-    let m = match dir.symlink_metadata() {
-        Ok(m) => m,
+    let path = unit.with_extension("service.d");
+    let opened = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&path);
+    let dir = match opened {
+        Ok(dir) => dir,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e).with_context(|| format!("cannot open {}", path.display())),
     };
     ensure!(
-        m.is_dir() && private(&m),
+        private(&dir.metadata()?),
         "unsafe directory {}",
-        dir.display()
+        path.display()
     );
     let mut found = vec![];
-    for entry in fs::read_dir(&dir)? {
-        let path = entry?.path();
-        let text = read(&path).with_context(|| format!("cannot take {}", path.display()))?;
-        ensure!(
-            path.extension().is_some_and(|e| e == "conf") && only_weight(&text),
-            "{} must be a .conf file that sets only CPUWeight in [Service]",
-            path.display()
-        );
-        found.push(path);
+    for entry in Dir::read_from(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_str().context("unreadable name")?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        let file = path.join(name);
+        check(&dir, name).with_context(|| format!("cannot take {}", file.display()))?;
+        found.push(file);
     }
     Ok(found)
 }
 
+fn check(dir: &File, name: &str) -> Result<()> {
+    ensure!(
+        plain_name(name),
+        "its name must end in .conf and have only letters, digits, '.', '_' and '-'"
+    );
+    let file = files::open_at(dir, name.as_ref())?;
+    let m = file.metadata()?;
+    ensure!(
+        m.is_file() && private(&m),
+        "it must be a plain file of this login that nobody else can write"
+    );
+    let bytes = files::read_bounded(file, LIMIT)?.context("it is too large")?;
+    ensure!(
+        only_weight(std::str::from_utf8(&bytes)?),
+        "it must set CPUWeight in [Service] and nothing else"
+    );
+    Ok(())
+}
+
+/// The user manager lists its drop-ins in one line with a space between them, so a name
+/// that needs quotes there is refused.
+fn plain_name(name: &str) -> bool {
+    name.ends_with(".conf")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 /// This user's, and nobody else can write to it.
-fn private(m: &fs::Metadata) -> bool {
+fn private(m: &Metadata) -> bool {
     m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0
 }
 
-fn read(path: &Path) -> Result<String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let m = file.metadata()?;
-    ensure!(m.is_file() && private(&m), "unsafe drop-in");
-    let mut text = String::new();
-    file.take(LIMIT + 1).read_to_string(&mut text)?;
-    ensure!(text.len() as u64 <= LIMIT, "oversized drop-in");
-    Ok(text)
-}
-
-/// Whether systemd finds nothing in `text` but CPU weights of a service. What it could read
-/// in another way than this does is refused: a continued line, and a control character, since
-/// a carriage return or a NUL also ends a line for it.
+/// Whether systemd finds a CPU weight of a service in `text`, and nothing else. What it
+/// could read in another way than this does is refused: a continued line, and a control
+/// character, since a carriage return or a NUL also ends a line for it.
 fn only_weight(text: &str) -> bool {
     if text.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) {
         return false;
     }
     let blank = [' ', '\t'];
-    let mut service = false;
-    text.split('\n').all(|line| {
+    let (mut service, mut set) = (false, false);
+    let only = text.split('\n').all(|line| {
         let line = line.trim_matches(blank);
         if line.ends_with('\\') {
             return false;
@@ -77,12 +98,14 @@ fn only_weight(text: &str) -> bool {
             service = true;
             return true;
         }
+        set = true;
         service
             && line.split_once('=').is_some_and(|(key, value)| {
                 key.trim_end_matches(blank) == "CPUWeight"
                     && weight(value.trim_start_matches(blank))
             })
-    })
+    });
+    only && set
 }
 
 /// systemd.resource-control: 1 to 10000, `idle`, or nothing for the default.
@@ -100,7 +123,10 @@ fn weight(value: &str) -> bool {
 pub mod tests {
     use super::*;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     pub const WEIGHT: &str = "[Service]\nCPUWeight=200\n";
 
@@ -132,10 +158,14 @@ pub mod tests {
             WEIGHT,
             "# why\n\n[Service]\n; more\n\tCPUWeight = 1 \nCPUWeight=10000",
             "[Service]\nCPUWeight=\nCPUWeight=idle\n",
+            "[Service]\nCPUWeight=\n",
         ] {
             assert!(only_weight(text), "{text:?}");
         }
         for text in [
+            "",
+            "# CPUWeight=200\n",
+            "[Service]\n",
             "CPUWeight=200\n",
             "[Unit]\nCPUWeight=200\n",
             "[Service]\nCPUWeight=200\nExecStart=/bin/true\n",
@@ -188,7 +218,21 @@ pub mod tests {
         assert!(drop_ins(&unit).is_err());
         fs::remove_file(&second).unwrap();
 
-        put(&own.join("weight.txt"), WEIGHT);
+        for name in ["weight.txt", "cpu weight.conf", "a\\b.conf"] {
+            let odd = own.join(name);
+            put(&odd, WEIGHT);
+            assert!(drop_ins(&unit).is_err(), "{name}");
+            fs::remove_file(odd).unwrap();
+        }
+        put(&file, &format!("{WEIGHT}{}", "#\n".repeat(LIMIT as usize)));
+        assert!(drop_ins(&unit).is_err());
+        put(&file, WEIGHT);
+        assert_eq!(drop_ins(&unit).unwrap().len(), 1);
+
+        // Nor is the directory followed through a link.
+        let moved = dir.path().join("moved");
+        fs::rename(own, &moved).unwrap();
+        symlink(&moved, own).unwrap();
         assert!(drop_ins(&unit).is_err());
     }
 }
