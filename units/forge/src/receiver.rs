@@ -56,6 +56,9 @@ pub struct Config {
     source_wait: String,
     #[serde(default = "two_seconds")]
     hub_wait: String,
+    /// Number of unit/platform pairs whose evidence is read together.
+    #[serde(default = "gate_parallelism")]
+    gate_parallelism: std::num::NonZeroUsize,
     /// How long the whole check may take, with the locks that it takes. Once it
     /// has passed only Git's own commit is left, and nothing interrupts that.
     /// A question waits no longer than this for a branch that moves.
@@ -92,6 +95,9 @@ fn main_branch() -> String {
 }
 fn schema() -> Vec<i64> {
     vec![305]
+}
+fn gate_parallelism() -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(8).unwrap()
 }
 fn one_mib() -> usize {
     1 << 20

@@ -1073,6 +1073,7 @@ schema = [305]                      # table versions this program can read
 database_wait = "2s"
 source_wait = "2s"
 hub_wait = "2s"
+gate_parallelism = 8                # positive, unit/platform pairs read together
 check_limit = "10s"                 # for the whole `prepared` hook, from its start,
                                     # and for a question about a branch that moves
 answer_wait = "2s"                  # once per source repository, once for

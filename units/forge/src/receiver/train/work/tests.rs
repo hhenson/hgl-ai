@@ -1,4 +1,5 @@
 use super::*;
+use crate::receiver::gate_parallelism;
 use crate::receiver::train::{Bounds, Member};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -122,6 +123,7 @@ impl Example {
             let mut maker = example.at(seq).clone();
             maker["id"] = json!(from);
             if kind == Build {
+                maker["asked"]["request"]["env"]["id"] = json!("original-request");
                 maker["asked"]["request"]["body"]["id"] = json!(from);
             } else {
                 maker["build"] = json!(producer);
@@ -137,7 +139,14 @@ impl Example {
     }
 
     async fn verify(&self) -> Result<()> {
-        verify_all(self, "demo", &self.train, std::slice::from_ref(&self.pass)).await
+        verify_all(
+            self,
+            "demo",
+            &self.train,
+            std::slice::from_ref(&self.pass),
+            gate_parallelism(),
+        )
+        .await
     }
 
     async fn reject(&mut self, changes: &[(u64, &str, Value)]) {
@@ -161,7 +170,6 @@ async fn require_both_original_events_for_the_last_pr_and_exact_tree() {
         (102, "/env/about/head", json!("c".repeat(40))),
         (101, "/env/about/repo", json!("other")),
         (102, "/env/about/ask", json!("other")),
-        (101, "/body/checkout_sha", json!("a".repeat(40))),
         (101, "/body/head", json!("b".repeat(40))),
         (101, "/body/base_sha", json!("b".repeat(40))),
         (102, "/body/tree", json!("e".repeat(40))),
@@ -211,6 +219,7 @@ async fn a_restatement_needs_the_producing_build_and_the_run_on_that_artifact() 
         (21, "/head", json!("b".repeat(40))),
         (21, "/steps/0/name", json!("other")),
         (22, "/fingerprint", json!("different")),
+        (22, "/asked/event/id", json!("built-gate")),
         (22, "/recipe_rev", json!(999)),
         (22, "/tests/passed", json!(2)),
     ])
@@ -221,6 +230,7 @@ async fn a_restatement_needs_the_producing_build_and_the_run_on_that_artifact() 
     let mut other = e.at(21).clone();
     let id = json!("20261219-120000-ab9999");
     other["id"] = id.clone();
+    other["asked"]["request"]["env"]["id"] = json!("another-request");
     other["asked"]["request"]["body"]["id"] = id.clone();
     e.save(31, Build, other);
     e.at(22)["build"] = id.clone();
@@ -298,9 +308,100 @@ async fn both_platforms_must_prove_the_last_pr_even_if_the_first_passes() {
             verdict: 104,
         },
     ];
-    verify_all(&e, "demo", &e.train, &gate).await.unwrap();
+    verify_all(&e, "demo", &e.train, &gate, gate_parallelism())
+        .await
+        .unwrap();
+    for issue in [5, 7] {
+        for seq in [103, 104] {
+            e.at(seq)["env"]["about"]["issue"] = json!(issue);
+        }
+        e.at(13)["asked"]["request"]["env"]["about"]["issue"] = json!(issue);
+        assert_eq!(
+            verify_all(&e, "demo", &e.train, &gate, gate_parallelism())
+                .await
+                .is_ok(),
+            issue == 7
+        );
+    }
     e.at(104)["env"]["about"]["pr"] = json!(9);
-    assert!(verify_all(&e, "demo", &e.train, &gate).await.is_err());
+    assert!(
+        verify_all(&e, "demo", &e.train, &gate, gate_parallelism())
+            .await
+            .is_err()
+    );
     e.data.remove(&104);
-    assert!(verify_all(&e, "demo", &e.train, &gate).await.is_err());
+    assert!(
+        verify_all(&e, "demo", &e.train, &gate, gate_parallelism())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn matching_but_wrong_checkout_is_not_the_gated_tip() {
+    let mut e = Example::gate();
+    e.verify().await.unwrap();
+    e.at(101)["body"]["checkout_sha"] = json!("a".repeat(40));
+    e.at(11)["checkout_sha"] = json!("a".repeat(40));
+    assert!(e.verify().await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_unit_test_skip_or_unexplained_build_skip_counts_even_if_repeated() {
+    for (event, record) in [(101, 11), (102, 12)] {
+        let mut e = Example::gate();
+        let skipped = json!({"name":"omitted","status":"skipped"});
+        e.at(event)["body"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(skipped.clone());
+        e.at(record)["steps"].as_array_mut().unwrap().push(skipped);
+        assert!(
+            e.verify()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete gate steps")
+        );
+        e.at(event)["body"]["steps"][1]["trigger_skip"] = json!("trigger-mismatch");
+        e.at(record)["steps"][1]["trigger_skip"] = json!("trigger-mismatch");
+        assert_eq!(e.verify().await.is_ok(), record == 11);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explicit_host_binds_the_build_and_its_producer() {
+    let mut e = Example::reused();
+    for seq in [11, 21] {
+        e.at(seq)["asked"]["request"]["body"]["host"] = json!("build-b");
+        assert!(
+            e.verify()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("wrong gate request")
+        );
+        e.at(seq)["asked"]["request"]["body"]["host"] = json!("build-a");
+        e.verify().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pr_is_the_default_task_and_the_kit_checks_integer_fields() {
+    let mut e = Example::gate();
+    for seq in [101, 102] {
+        e.at(seq)["env"]["about"]
+            .as_object_mut()
+            .unwrap()
+            .remove("issue");
+    }
+    e.at(11)["asked"]["request"]["env"]["about"]
+        .as_object_mut()
+        .unwrap()
+        .remove("issue");
+    for value in [1.0, 1.5] {
+        e.at(101)["body"]["steps"][0]["wall_ms"] = json!(value);
+        e.at(11)["steps"][0]["wall_ms"] = json!(value);
+        assert_eq!(e.verify().await.is_ok(), value == 1.0);
+    }
 }

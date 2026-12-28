@@ -2,14 +2,19 @@
 //! check of the same bounds under lock rejects a change or a new stream.
 use super::{Pass, Train};
 use crate::receiver::{Config, hub, wait};
-use crate::schema::accepts;
 use anyhow::{Context, Result, ensure};
 use futures::{TryStreamExt, stream};
+use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{
     Message, Place,
     hub::{EVENTS, is_host},
 };
 use serde_json::Value;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    num::NonZeroUsize,
+};
 
 #[cfg(test)]
 mod tests;
@@ -17,7 +22,7 @@ mod tests;
 pub(super) fn verify(cfg: &Config, repo: &str, train: &Train, gate: &[Pass]) -> Result<()> {
     hub::within(&hub::runtime()?, wait(&cfg.hub_wait)?, async {
         let source = hub::Reader::open(cfg).await?;
-        verify_all(&source, repo, train, gate).await
+        verify_all(&source, repo, train, gate, cfg.gate_parallelism).await
     })
 }
 
@@ -31,15 +36,24 @@ impl Source for hub::Reader {
     }
 }
 
-async fn verify_all(source: &impl Source, repo: &str, train: &Train, gate: &[Pass]) -> Result<()> {
+async fn verify_all(
+    source: &impl Source,
+    repo: &str,
+    train: &Train,
+    gate: &[Pass],
+    parallelism: NonZeroUsize,
+) -> Result<()> {
     let proof = Proof {
         source,
+        schemas: RefCell::new(Contracts::built().ok().context("missing gate contracts")?),
+        task: Cell::new(None),
+        triggers: RefCell::default(),
         repo,
         train,
         pr: train.members.last().context("no routing PR")?.pr,
     };
     stream::iter(gate.iter().map(Ok))
-        .try_for_each_concurrent(8, |pass| proof.pair(pass))
+        .try_for_each_concurrent(parallelism.get(), |pass| proof.pair(pass))
         .await
 }
 
@@ -48,6 +62,9 @@ struct Proof<'a, S> {
     repo: &'a str,
     train: &'a Train,
     pr: u64,
+    schemas: RefCell<Contracts>,
+    task: Cell<Option<u64>>,
+    triggers: RefCell<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,14 +106,43 @@ fn no_seat(value: &Value) -> bool {
     absent(value, &["notify", "notify_parts", "ask"])
 }
 
-fn id(value: &Value) -> Result<&str> {
-    value
-        .as_str()
-        .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
-        .context("invalid work ID")
+// Only a repository plan can leave tests out. A skipped build step
+// must name the trigger or the decision that left it out.
+fn step(kind: Kind, repository: bool, row: &Value) -> bool {
+    if row.get("changed_paths").is_some() {
+        return false;
+    }
+    let selection = row.get("selection");
+    let trigger = row.get("trigger_skip");
+    match row["status"].as_str() {
+        Some("pass") => {
+            trigger.is_none()
+                && selection
+                    .is_none_or(|s| s == "full" || repository && kind == Build && s != "unrelated")
+        }
+        Some("skipped") if kind == Build || repository => {
+            if row.get("reason").is_some() {
+                return kind == Build
+                    && selection.is_none()
+                    && trigger.is_none()
+                    && row["reason"] == "left out by the landed recipe";
+            }
+            (trigger.is_some() && selection.is_none())
+                || (repository && trigger.is_none() && row["selection"] == "unrelated")
+        }
+        _ => false,
+    }
 }
 
 impl<S: Source> Proof<'_, S> {
+    fn schema(&self, name: &str, body: &Value) -> Result<()> {
+        ensure!(
+            self.schemas.borrow_mut().check_value(name, body).is_empty(),
+            "invalid {name}"
+        );
+        Ok(())
+    }
+
     fn summary(&self, pass: &Pass, kind: Kind, row: &Value) -> Result<()> {
         let arch = match row["arch"].as_str().context("missing architecture")? {
             "aarch64" => "arm64",
@@ -130,11 +176,12 @@ impl<S: Source> Proof<'_, S> {
             "incomplete or different gate work"
         );
         let steps = row["steps"].as_array().context("missing gate steps")?;
+        let repository = pass.unit == "repository";
         ensure!(
             !steps.is_empty()
+                && (repository || steps.iter().any(|s| s["status"] == "pass"))
                 && row.get("total_steps").is_none_or(|n| *n == steps.len())
-                && steps.iter().all(|step| step.get("changed_paths").is_none()
-                    && (step["status"] == "pass" || step["status"] == "skipped")),
+                && steps.iter().all(|s| step(kind, repository, s)),
             "incomplete gate steps"
         );
         match kind {
@@ -182,7 +229,7 @@ impl<S: Source> Proof<'_, S> {
             (Run, 1) => "evt.tester.verdict.v1",
             _ => anyhow::bail!("unknown gate event version"),
         };
-        ensure!(accepts(schema, &m.body), "invalid {schema}");
+        self.schema(schema, &m.body)?;
         self.summary(pass, kind, &m.body)?;
         Ok(m)
     }
@@ -190,7 +237,8 @@ impl<S: Source> Proof<'_, S> {
     /// A wildcard or the bucket tail cannot identify the revision of a key.
     async fn record(&self, pass: &Pass, kind: Kind, key: &Value) -> Result<Value> {
         let (stream, prefix, schema) = kind.record();
-        let subject = format!("{prefix}{}", id(key)?);
+        // The event or producing record has already validated this ID.
+        let subject = format!("{prefix}{}", key.as_str().context("missing work ID")?);
         let mut bounds = self
             .train
             .evidence
@@ -206,7 +254,7 @@ impl<S: Source> Proof<'_, S> {
         let doc: Value = serde_json::from_slice(&data)
             .ok()
             .context("invalid gate record")?;
-        ensure!(accepts(schema, &doc), "invalid {schema}");
+        self.schema(schema, &doc)?;
         self.summary(pass, kind, &doc)?;
         ensure!(doc["id"] == *key, "different gate record");
         match kind {
@@ -231,6 +279,7 @@ impl<S: Source> Proof<'_, S> {
                         && job["issue"] == self.pr
                         && job["base"] == self.train.base
                         && job["requester"] == "lander"
+                        && job.get("host").is_none_or(|host| *host == doc["host"])
                         && no_seat(job)
                         && same(
                             job,
@@ -240,6 +289,13 @@ impl<S: Source> Proof<'_, S> {
                         && job.get("steps").is_none()
                         && (job["full"] == true || pass.unit == "repository"),
                     "wrong gate request"
+                );
+                let task = about["issue"].as_u64().unwrap_or(self.pr);
+                ensure!(
+                    self.task
+                        .replace(Some(task))
+                        .is_none_or(|prior| prior == task),
+                    "different tasks in one train gate"
                 );
             }
             Run => {
@@ -251,6 +307,18 @@ impl<S: Source> Proof<'_, S> {
                         && absent(event, &["steps", "times", "for", "set"])
                         && same(event, &doc, &["build", "unit", "purpose"]),
                     "wrong release trigger"
+                );
+                // Each run, also the original behind reuse, must point at
+                // the same build as every other use of this event ID.
+                let event_id = event["id"].as_str().context("missing event ID")?;
+                let build = event["build"].as_str().context("missing build ID")?;
+                let prior = self
+                    .triggers
+                    .borrow_mut()
+                    .insert(event_id.into(), build.into());
+                ensure!(
+                    prior.is_none_or(|prior| prior == build),
+                    "one event names different builds"
                 );
             }
         }

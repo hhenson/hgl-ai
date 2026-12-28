@@ -320,29 +320,3 @@ fn the_three_gate_files_follow_the_published_contracts() {
         }
     }
 }
-
-#[test]
-fn the_gate_records_and_event_bodies_follow_the_published_contracts() {
-    for id in [
-        "doc.builder.build.v2",
-        "evt.builder.built.v1",
-        "evt.builder.built.v2",
-        "doc.tester.run.v2",
-        "evt.tester.verdict.v1",
-    ] {
-        for kind in ["ok", "bad"] {
-            for (name, row) in examples(id, kind) {
-                let body = if id.starts_with("evt.") {
-                    &row["body"]
-                } else {
-                    &row
-                };
-                assert_eq!(
-                    crate::schema::accepts(id, body),
-                    kind == "ok",
-                    "{id}/{name}"
-                );
-            }
-        }
-    }
-}
