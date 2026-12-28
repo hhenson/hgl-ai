@@ -163,7 +163,6 @@ impl Worker {
         lane::check_ready_build(r, &build)?;
         crate::asker::check_build(r, &build)?;
         ensure!(host == r["builder"], "different placed Ready tester");
-        let task = task(r).context("Ready without a task")?;
         let Some(now) = self.expired(h, d, host).await? else {
             return Ok(true);
         };
@@ -173,7 +172,7 @@ impl Worker {
             || cancel::reason(h, r).await?.is_some()
             || in_force::why(h, r, &Value::Null).await?.is_some()
             || self.claim_ready(h, r).await?.is_some()
-            || !closing::stays_open(h, &task).await?;
+            || !closing::stays_open(h, r).await?;
         let mut next = r.clone();
         line::clear(&mut next);
         next.as_object_mut().unwrap().remove("fetching");
