@@ -171,8 +171,9 @@ impl Worker {
             || r["replaced"].is_object()
             || cancel::reason(h, r).await?.is_some()
             || in_force::why(h, r, &Value::Null).await?.is_some()
-            || self.claim_ready(h, r).await?.is_some()
-            || !closing::stays_open(h, r).await?;
+            // First, so that a claim that is over does not take the place of a later one.
+            || !closing::stays_open(h, r).await?
+            || self.claim_ready(h, r).await?.is_some();
         let mut next = r.clone();
         line::clear(&mut next);
         next.as_object_mut().unwrap().remove("fetching");
