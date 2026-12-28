@@ -1017,6 +1017,10 @@ fn single_user_home(root: &std::path::Path) -> PathBuf {
 
 /// Run `script` under each profile, with `work` writable and as its directory. It gets
 /// `work` as `$WORK` and `params` as its parameters, and has to reach its end.
+///
+/// The script runs under `-e`. There the shell of macOS gives 1 for a start that is refused,
+/// as for a program that ran and failed. Without `-e` it gives 126, so a script starts what
+/// has to be refused in a `/bin/sh -c` of its own.
 #[cfg(target_os = "macos")]
 fn in_every_profile(
     home: &std::path::Path,
@@ -1062,7 +1066,7 @@ fn a_single_user_stack_hides_its_credential_the_person_and_launchctl() {
     if (cat "$file") >/dev/null 2>&1; then exit 11; fi
 done
 code=0
-/bin/launchctl version >/dev/null 2>&1 || code=$?
+/bin/sh -c '/bin/launchctl version >/dev/null 2>&1 || exit $?' || code=$?
 test "$code" = 126 || exit 12"#;
     let hidden = [
         home.join("single-user/credential"),
@@ -1101,7 +1105,7 @@ fn no_profile_starts_the_keychain_tool() {
     std::fs::copy(std::env::current_exe().unwrap(), work.join("probe")).unwrap();
     let script = r#"test -f /usr/bin/security || exit 11
 code=0
-/usr/bin/security help >/dev/null 2>&1 || code=$?
+/bin/sh -c '/usr/bin/security help >/dev/null 2>&1 || exit $?' || code=$?
 test "$code" = 126 || exit 12
 seen=$(CAP_KEYCHAIN_HELPER=1 "$WORK/probe" --exact keychain_probe_helper 2>&1) || {
     echo "$seen" >&2
