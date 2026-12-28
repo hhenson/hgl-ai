@@ -109,7 +109,7 @@ impl command::Command for Coordinator {
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 };
                 let hub = connect(&reader(&path)?).await?;
-                let (done, beside) = why::why(&hub, &task, figures(ctx).history_reads).await?;
+                let (done, beside) = why::why(&hub, &task, &figures(ctx)).await?;
                 for line in beside {
                     eprintln!("coordinator: {line}");
                 }

@@ -606,10 +606,11 @@ It prefers hosts with room in both queues, then ranks by the higher of the
 two projected loads relative to capacity and OS weight. It still chooses
 an eligible host when all are busy. A named OS limits the choice.
 
-The coordinator handler needs a hub contract and a builder caller before
-it can place live Ready requests. The request needs the optional OS and,
-for each eligible host, its label, OS, and `slots`, `used` and `waiting` for
-both build and test. The reply returns the host label.
+Only a builder may ask `req.coordinator.ready-placement`. Its `env.about`
+must name the repository, issue and head. At equal pressure
+prefer fewer waiting jobs, then the author's host, then host name. The
+reply gives the host and reason. It reserves no places. The builder checks
+eligibility again before applying a choice.
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -1313,6 +1314,8 @@ can show that an assignment ended a wait before state folds its turn start.
 The coordinator follows the test retry chain in producer records, so a delayed
 stop from an earlier attempt cannot replace the current retry. Exhaustion
 waits until the coordinator can establish that the wait still stands.
+For a release run fenced by the tester with `ready_rebuild`, the builder
+rebuilds on a live host. The coordinator leaves that run alone.
 The request's ID comes from the build or run, so a restart or the same event
 again starts nothing twice. Tries count by the worker's first ask,
 also one that starts after the wait for its reply is over.
@@ -1834,6 +1837,11 @@ one `park` decision says so.
 published (`cmd.coordinator.why.v1`): trigger, rule, reason and candidates.
 The command reads no rules and no task row, so nothing is decided again, and
 it writes nothing. A task is its issue: the PR is shown apart from it.
+
+For each Ready build with a recorded placement, `why` also shows its ID,
+current host and reason. It reads these together from the builder's record
+so that a takeover supersedes the original choice. The command limits
+concurrent build reads by `document_reads` and EVT reads by `history_reads`.
 
 Two kinds of decision record the rules' revision, as `rules rN:` before the
 reason: the orders of review routing (review, signoff, send-back, escalation
