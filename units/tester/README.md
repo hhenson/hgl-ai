@@ -436,6 +436,9 @@ does not name is unknown there: that host would end its artifacts as not run.
   Unix. Keep Windows out of placement until it supports local transfer.
   The claim watch starts work saved by a peer even before the built event
   reaches the owner. A fence covers every retry of that ask and build.
+  `doc.tester.ready.*` names the one live run of each ask and build. Only
+  that run can start, state a result or be fenced. Another retry takes its
+  place once it has ended with no fence and no result in force.
 - Every tester receives each build event and tick. For other automatic
   runs, among compatible testers,
   placement prefers a live host with a free slot, then lower one-minute load,
@@ -483,7 +486,10 @@ For a placed Ready the same grace applies. A peer on any platform can
 end the pending run at its current revision with `ready_rebuild`. A later
 result or `again` cannot revive it. Builder follows that record to rebuild
 elsewhere under the original ask. A closed, cancelled or replaced run
-does not call for a rebuild.
+does not call for a rebuild. A closure marks the claims of all testers
+before its tombstone, so a fence that is being written loses. A marked
+claim ends without a start, also once the task is given out again. A claim
+made since then is left alone.
 
 On ordinary takeover the run keeps its ID, original ask, retry links and start notification. Its
 `claims` list records previous owners, revisions, states and transfer times.
@@ -562,6 +568,33 @@ existing work finish before filling a smaller limit. A free slot takes work
 regardless of processor use. Among eligible hosts with free slots, prefer
 the lowest one-minute load. Missing readings do not block work.
 
+When every ordinary slot is taken, a short run need not wait behind long ones
+(hgl-ai#6528). A host has `short_slots` extra slots (default 1) for waiting runs
+that usually take at most `short_minutes` there (default 6). A gate run goes first,
+then the oldest. An ordinary slot still goes to the first run in the line.
+
+- The usual time is the median of this host's passes of the same tests, as for
+  `usual_ms`: by the same `tests.toml`, which is read from the builder for this. It is
+  looked up once, when the run begins to wait.
+- A run without such a pass counts as long, so the first run after a change of its
+  `tests.toml` does. So does one whose `tests.toml` the builder does not give.
+- Until a run's time is looked up, no run behind it takes an extra slot. The whole
+  lookup, in the hub's records and at the builder, has `artifact_wait_seconds` (default
+  300). After that the run counts as long and those behind it go on.
+- Steps in an extra slot reserve memory like all others. Processors are not counted.
+- `short_slots` 0 turns this off. A run that is in an extra slot by then finishes there.
+
+For the operator: when short tests wait behind long ones, look at
+`hgl-ai test resources HOST`, then raise `short_slots` or `short_minutes`, not `slots`.
+`EXTRA SLOTS` shows the extra slots taken and set, `EXTRA MIN` the limit in minutes, and
+the last column the runs in them. In JSON those are `running_short`. `USED` and `used`
+count the ordinary slots alone, and `running` has the runs of both. Until
+`doc.rules.v2` has the two figures, `rules set` refuses them. Set them in
+`[tester.resources]` of the host file, which is also read without a restart. After that:
+
+    hgl-ai rules set tester.short_slots.HOST 2 --reason TEXT
+    hgl-ai rules set tester.short_minutes.HOST 10 --reason TEXT
+
 `jobs_by_step` overrides the recipe's `jobs` (or legacy `min_jobs`).
 Otherwise `step_jobs` defaults to 8, limited by the step's memory budget.
 Each is a ceiling clamped to the execution host when its size is known.
@@ -616,6 +649,8 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_reserve_gib` | 24 on Linux (at most a quarter of memory), an eighth of memory on macOS | 0 to 65536 | Memory that the host keeps outside the pool. |
 | `step_backfill_seconds` | 120 | 0 to 4294967295 | Backfill window for legacy requests. |
 | `slots` | `concurrency` (at least 1) | 1 to 4294967295 | Runs at a time. |
+| `short_slots` | 1 | 0 to 1024 | Extra runs at a time, for short runs alone, when every one of `slots` is taken. 0: none. |
+| `short_minutes` | 6 | 0 to 1440 | Longest usual time, in minutes, of a run that may take an extra slot. |
 | `step_jobs` | 8 | 1 to 1024 | Default CPUs per step. |
 | `step_count_percent` | 100 | 1 to 100 | Percentage of the measured reservation. Estimates for extra jobs stay whole. |
 | `step_small_mib` | 1024 | 0 to 1048576 | A measured peak at or below this many MiB before margin and scaling skips the memory wait. The grant still counts. Zero disables this. |

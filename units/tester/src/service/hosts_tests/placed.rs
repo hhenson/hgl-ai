@@ -1,4 +1,5 @@
 use super::*;
+use hgl_ai_kit::hub::memory::Gate;
 
 async fn placed(two: &Two) -> (Message, String) {
     let build = two.example("doc.builder.build.v2", "ready-placed.json");
@@ -134,7 +135,7 @@ async fn a_closed_ready_never_asks_for_a_rebuild() {
     let (m, id) = placed(&two).await;
     peer.jobs.handle(a.as_ref(), &m).await.unwrap();
     let t = task(&get(a.as_ref(), &id).await.unwrap().value).unwrap();
-    closing::close(a.as_ref(), &t, 42).await.unwrap();
+    peer.jobs.close_task(a.as_ref(), &t, 42).await.unwrap();
     two.p.clock.advance(chrono::Duration::seconds(300));
     peer.jobs.rescue_one(a.as_ref(), &key(&id)).await.unwrap();
     let row = get(a.as_ref(), &id).await.unwrap();
@@ -256,4 +257,248 @@ async fn a_placed_ready_fence_excludes_another_retry_of_the_original() {
         get(b.as_ref(), OLD).await.unwrap().value["status"],
         "not-run"
     );
+}
+
+const RETRY: &str = "20261218-172241-4b5c6d";
+
+/// Two requests for the same not-run test left two live retries.
+async fn two_retries(two: &Two, owner: &Tester, h: &Bus) -> Value {
+    let (m, id) = placed(two).await;
+    owner.jobs.handle(h.as_ref(), &m).await.unwrap();
+    let first = amend(h.as_ref(), &id, |r| {
+        r["status"] = "not-run".into();
+        r["published"] = true.into();
+        Ok(true)
+    })
+    .await
+    .unwrap()
+    .value;
+    for next in [OLD, RETRY] {
+        let mut run = plan::repeat(h.as_ref(), "host-b", next, &first);
+        run["retry_of"] = first["id"].clone();
+        h.doc_create(&key(next), run).await.unwrap();
+    }
+    first
+}
+
+async fn passes(owner: &Tester, h: &Bus, id: &str) {
+    let row = get(h.as_ref(), id).await.unwrap().value;
+    let mut pass: Summary = serde_json::from_value(row).unwrap();
+    pass.status = BuildStatus::Pass;
+    owner.jobs.finish(h.as_ref(), id, &Ok(pass)).await.unwrap();
+}
+
+fn verdicts(two: &Two) -> usize {
+    let kinds = ["evt.tester.verdict", "note.test"];
+    let sent = two.p.hub.stored().into_iter();
+    sent.filter(|m| kinds.contains(&m.decode().unwrap().env.kind.as_str()))
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placed_ready_retry_that_settles_excludes_the_fence_of_another() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    two_retries(&two, &owner, &b).await;
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    // The result is checked against the fence and not written yet.
+    let settles = two.p.hub.gate(&format!("put:{}", key(RETRY)));
+    let ((), ()) = tokio::join!(passes(&owner, &b, RETRY), async {
+        settles.reached().await;
+        peer.jobs.rescue_one(a.as_ref(), &key(OLD)).await.unwrap();
+        settles.open();
+    });
+    let rows = [OLD, RETRY].map(|id| get(b.as_ref(), id));
+    let [other, settled] = futures::future::join_all(rows).await.try_into().unwrap();
+    assert_eq!(settled.unwrap().value["status"], "pass");
+    let other = other.unwrap().value;
+    assert_eq!(other["status"], "not-run");
+    assert!(other["ready_rebuild"].is_null());
+    assert_eq!(verdicts(&two), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placed_ready_fence_under_way_excludes_the_result_of_another_retry() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    two_retries(&two, &owner, &b).await;
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let fences = two.p.hub.gate(&format!("put:{}", key(OLD)));
+    let name = key(OLD);
+    let (fenced, ()) = tokio::join!(peer.jobs.rescue_one(a.as_ref(), &name), async {
+        fences.reached().await;
+        passes(&owner, &b, RETRY).await;
+        fences.open();
+    });
+    fenced.unwrap();
+    let old = get(b.as_ref(), OLD).await.unwrap().value;
+    assert_eq!(old["ready_rebuild"], true);
+    let retry = get(b.as_ref(), RETRY).await.unwrap().value;
+    assert_eq!(retry["status"], "not-run");
+    assert_eq!(verdicts(&two), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_withholds_a_saved_result_of_a_fenced_placed_ready() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    two_retries(&two, &owner, &b).await;
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    peer.jobs.rescue_one(a.as_ref(), &key(OLD)).await.unwrap();
+    // As an older tester could leave it.
+    amend(b.as_ref(), RETRY, |r| {
+        r["status"] = "pass".into();
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    owner.jobs.recover(b.as_ref(), RETRY).await.unwrap();
+    let retry = get(b.as_ref(), RETRY).await.unwrap().value;
+    assert_eq!(retry["published"], true);
+    assert!(field(&retry, "reason").unwrap().starts_with("withheld: "));
+    assert_eq!(verdicts(&two), 0);
+}
+
+fn closes(two: &Two, t: &Value) -> Message {
+    let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = t.clone();
+    close["body"]["action"] = "closed".into();
+    message(&close)
+}
+
+/// A worker that goes on beside the test.
+fn rescues(peer: &Tester, h: &Bus, name: &str) -> tokio::task::JoinHandle<Result<()>> {
+    let (w, h, name) = (peer.jobs.clone(), h.clone(), name.to_owned());
+    tokio::spawn(async move { w.rescue_one(h.as_ref(), &name).await })
+}
+fn handles(peer: &Tester, h: &Bus, m: &Message) -> tokio::task::JoinHandle<Result<()>> {
+    let (w, h, m) = (peer.jobs.clone(), h.clone(), m.clone());
+    tokio::spawn(async move { w.handle(h.as_ref(), &m).await })
+}
+
+/// Hold the closer at its first look for claims with, or without, the tombstone.
+async fn closing_at(two: &Two, h: &Bus, t: &Value, gate: Gate, over: bool) -> Gate {
+    let mut gate = gate;
+    loop {
+        gate.reached().await;
+        let doc = h.doc_get(&closing::closed(t)).await.unwrap();
+        if doc.is_some_and(|d| d.value["at"].is_u64()) == over {
+            return gate;
+        }
+        let next = two.p.hub.gate(&format!("newest:{PREFIX}"));
+        gate.open();
+        gate = next;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closure_of_one_tester_beats_the_fence_that_another_is_writing() {
+    let mut two = Two::new();
+    let (a, rescuer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
+    let (m, id) = placed(&two).await;
+    rescuer.jobs.handle(a.as_ref(), &m).await.unwrap();
+    let t = task(&get(a.as_ref(), &id).await.unwrap().value).unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let fences = two.p.hub.gate(&format!("put:{}", key(&id)));
+    let rescue = rescues(&rescuer, &a, &key(&id));
+    fences.reached().await;
+    let looks = two.p.hub.gate(&format!("newest:{PREFIX}"));
+    let close = handles(&closer, &c, &closes(&two, &t));
+    let looks = closing_at(&two, &a, &t, looks, true).await;
+    fences.open();
+    rescue.await.unwrap().unwrap();
+    looks.open();
+    close.await.unwrap().unwrap();
+    let row = get(a.as_ref(), &id).await.unwrap().value;
+    assert_eq!(row["closed"], true);
+    assert!(row["ready_rebuild"].is_null(), "{row}");
+}
+
+/// The closer has looked for claims, and one is made and expires before the tombstone.
+#[tokio::test(start_paused = true)]
+async fn a_closure_looks_again_when_a_fence_came_before_its_tombstone() {
+    let mut two = Two::new();
+    let (a, rescuer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
+    let (m, id) = placed(&two).await;
+    let t = closing::decided(&m).unwrap();
+    let tombstone = two.p.hub.gate(&format!("create:{}", closing::closed(&t)));
+    let close = handles(&closer, &c, &closes(&two, &t));
+    tombstone.reached().await;
+    rescuer.jobs.handle(a.as_ref(), &m).await.unwrap();
+    two.p.clock.advance(chrono::Duration::seconds(300));
+    let fences = two.p.hub.gate(&format!("put:{}", key(&id)));
+    let rescue = rescues(&rescuer, &a, &key(&id));
+    fences.reached().await;
+    tombstone.open();
+    close.await.unwrap().unwrap();
+    fences.open();
+    rescue.await.unwrap().unwrap();
+    let row = get(a.as_ref(), &id).await.unwrap().value;
+    assert_eq!(row["closed"], true);
+    assert!(row["ready_rebuild"].is_null(), "{row}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closure_leaves_a_claim_made_after_the_task_was_given_out_again() {
+    // The task is given out again after the tombstone, or before it.
+    for over in [true, false] {
+        let mut two = Two::new();
+        let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+        let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+        let (c, closer) = two.tester("host-c", linux(), &[("host-b", mac())]);
+        let (m, id) = placed(&two).await;
+        let t = closing::decided(&m).unwrap();
+        let looks = two.p.hub.gate(&format!("newest:{PREFIX}"));
+        let close = handles(&closer, &c, &closes(&two, &t));
+        let looks = closing_at(&two, &a, &t, looks, over).await;
+        closing::open_again(a.as_ref(), &t, 2).await.unwrap();
+        peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+        looks.open();
+        close.await.unwrap().unwrap();
+        assert!(!closing::is_closed(a.as_ref(), &t).await.unwrap());
+        assert!(get(a.as_ref(), &id).await.unwrap().value["closed"].is_null());
+        passes(&owner, &b, &id).await;
+        assert_eq!(get(a.as_ref(), &id).await.unwrap().value["status"], "pass");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_placed_ready_closed_while_its_owner_was_away_never_starts() {
+    let mut two = Two::new();
+    let (a, peer) = two.tester("host-a", linux(), &[("host-b", mac())]);
+    let (b, owner) = two.tester("host-b", mac(), &[("host-a", linux())]);
+    let (m, id) = placed(&two).await;
+    peer.jobs.handle(a.as_ref(), &m).await.unwrap();
+    let t = closing::decided(&m).unwrap();
+    // The closer stops between the claim and the tombstone, and is given the event again.
+    let close = closes(&two, &t);
+    two.p.hub.cut(&closing::closed(&t), 0);
+    assert!(peer.jobs.handle(a.as_ref(), &close).await.is_err());
+    assert!(!closing::is_closed(a.as_ref(), &t).await.unwrap());
+    peer.jobs.handle(a.as_ref(), &close).await.unwrap();
+    assert!(closing::is_closed(a.as_ref(), &t).await.unwrap());
+    closing::open_again(a.as_ref(), &t, 2).await.unwrap();
+    assert_eq!(get(a.as_ref(), &id).await.unwrap().value["closed"], true);
+    let begun = owner.jobs.begin(b.as_ref(), &id, None).await;
+    assert_eq!(begun.unwrap_err().to_string(), "ended");
+
+    owner.jobs.start(b.clone()).await.unwrap();
+    let mut rows = b.doc_watch(&key(&id)).await.unwrap();
+    let row = loop {
+        let row = rows.next().await.unwrap().unwrap().value;
+        if row["published"] == true {
+            break row;
+        }
+    };
+    assert_eq!(row["status"], "not-run");
+    assert_eq!(row["not_run_cause"], "ended");
+    let sent = two.p.hub.stored();
+    let kinds: Vec<_> = sent.iter().map(|s| s.decode().unwrap().env.kind).collect();
+    assert!(!kinds.contains(&"evt.tester.run".to_owned()), "{kinds:?}");
+    owner.jobs.shutdown().await;
 }

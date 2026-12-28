@@ -4,6 +4,7 @@
 //! done, so that a repeat does the same.
 use super::*;
 use crate::{
+    evidence::carry,
     follow,
     history::{self, History, Remade},
     queue::Readable,
@@ -158,7 +159,7 @@ struct Settled {
 }
 
 struct Landed {
-    prefix: Vec<Settled>,
+    prefix: Option<Vec<Settled>>,
     settled: Settled,
     nonce: String,
     /// Of an override: its request, and what the kit is to hear.
@@ -167,7 +168,7 @@ struct Landed {
 
 impl Landed {
     fn members(&self) -> impl Iterator<Item = &Settled> {
-        self.prefix.iter().chain([&self.settled])
+        self.prefix.iter().flatten().chain([&self.settled])
     }
 }
 
@@ -176,9 +177,10 @@ impl Landed {
 struct Plan {
     /// The name of the document that has the new queue.
     queue: String,
-    /// Earlier train members in landing order. Old plans have just `landed`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prefix: Vec<Settled>,
+    /// Earlier members in landing order. Empty for a train of one.
+    /// Absent for a single landing and for plans predating trains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<Vec<Settled>>,
     landed: Option<Settled>,
     /// The pages of the asks to refuse, each a [LandAsk].
     lost: Vec<String>,
@@ -189,6 +191,29 @@ struct Plan {
     ended: Vec<Fence>,
     /// The pages of all that was set aside, of which the answer has as much as it can.
     listed: Vec<String>,
+}
+
+impl Plan {
+    fn members(&self) -> impl Iterator<Item = &Settled> {
+        self.prefix.iter().flatten().chain(&self.landed)
+    }
+
+    async fn publish(&self, hub: &dyn Hub, repo: &str) -> Result<()> {
+        for landed in self.members() {
+            let Some(body) = &landed.event else { continue };
+            let id = landed_id(repo, landed.ask.pr, &landed.merge);
+            let event = Draft::new("evt.lander.landed", body.clone());
+            state_once(hub, event.id(id).about(landed.ask.about())).await?;
+        }
+        if self.prefix.is_some() {
+            let tip = &self.landed.as_ref().context("missing train tip")?.merge;
+            let rows = self
+                .members()
+                .map(|m| (m.ask.pr, m.ask.head.as_str(), m.merge.as_str()));
+            train::published(hub, repo, tip, rows).await?;
+        }
+        Ok(())
+    }
 }
 
 struct Sorted {
@@ -906,7 +931,7 @@ impl Sorter<'_> {
         .await?;
         let (prefix, landed) = match landed {
             Some(landed) => (landed.prefix, Some(landed.settled)),
-            None => (Vec::new(), None),
+            None => (None, None),
         };
         Ok(Plan {
             queue,
@@ -925,18 +950,7 @@ impl Sorter<'_> {
     async fn carry_out(&self, plan: &Plan, raw: &Value) -> Result<()> {
         let hub = self.hub.as_ref();
         self.keep_drops(raw).await?;
-        let members = || plan.prefix.iter().chain(&plan.landed);
-        for landed in members() {
-            let Some(body) = &landed.event else { continue };
-            let id = landed_id(self.repo, landed.ask.pr, &landed.merge);
-            let event = Draft::new("evt.lander.landed", body.clone());
-            state_once(hub, event.id(id).about(landed.ask.about())).await?;
-        }
-        if !plan.prefix.is_empty() {
-            let tip = &plan.landed.as_ref().context("missing train tip")?.merge;
-            let rows = members().map(|m| (m.ask.pr, m.ask.head.as_str(), m.merge.as_str()));
-            train::published(hub, self.repo, tip, rows).await?;
-        }
+        plan.publish(hub, self.repo).await?;
         for fence in &plan.ended {
             self.end_fence(fence).await?;
         }
@@ -963,7 +977,7 @@ impl Sorter<'_> {
                 done => done?,
             }
         }
-        for Settled { ask, .. } in members() {
+        for Settled { ask, .. } in plan.members() {
             // No ask for this head is among the lost ones.
             let (landed, request) = ((ask.pr, ask.head.as_str()), [ask.request.clone()]);
             let read = Readable::of(self.repo, raw);
@@ -1139,7 +1153,10 @@ impl Sorter<'_> {
         };
 
         let attempt = &raw["attempt"];
-        let shared = kept.train_gate.as_ref().filter(|g| g.members.len() > 1);
+        let shared = kept
+            .train_gate
+            .as_ref()
+            .filter(|g| g.unit_train() || g.members.len() > 1);
         let pending = shared.is_some_and(|g| {
             g.members.iter().any(|m| {
                 known
@@ -1202,7 +1219,7 @@ impl Sorter<'_> {
             && record.is_none()
             && landed
                 .as_ref()
-                .is_none_or(|l| l.settled.merge != gate.tip().merge || l.prefix.is_empty())
+                .is_none_or(|l| l.settled.merge != gate.tip().merge || l.prefix.is_none())
         {
             self.check_unstated(gate, pending, &drops).await?;
         }
@@ -1858,10 +1875,11 @@ impl Sorter<'_> {
             .iter()
             .enumerate()
             .find_map(|(i, m)| m.as_ref()?.body.get("train_remaining").map(|v| (i, v)));
-        let legacy = prior
-            .first()
-            .and_then(Option::as_ref)
-            .is_some_and(|m| m.body.get("train_remaining").is_none());
+        let legacy = train.v == 2
+            && prior
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|m| m.body.get("train_remaining").is_none());
         let remaining = saved
             .as_ref()
             .and_then(|r| r.train.as_ref())
@@ -1895,7 +1913,7 @@ impl Sorter<'_> {
             } else {
                 // Never take the current queue's task or request. Even the
                 // same head may have returned in another task lifetime.
-                let bound = landed::visit_bound(train)?;
+                let bound = train.visit_bound()?;
                 r.history.lock().await.configure(r.figures);
                 let facts =
                     history::train_pulls(self.hub.as_ref(), r.history, repo, pr, bound).await?;
@@ -1918,23 +1936,48 @@ impl Sorter<'_> {
         }
 
         let mut prefix = Vec::new();
+        let mut paths: Vec<(u64, BTreeSet<String>)> = Vec::new();
+        let mut pairs = Vec::new();
         for (i, (base, member)) in train.steps().enumerate() {
             let (pr, merge) = (member.pr, &member.merge);
             let id = landed_id(repo, pr, merge);
             let ask = &entries[i].0;
+            // Both callers verified every clean merge. Deployment follows just
+            // the first-parent change. Overlap also includes the branch paths.
+            let ws = &r.remotes.ws;
+            let changed = carry::files(ws, base, merge, false).await?;
+            let deployed = landed::changed(train, &changed)?;
+            let (_, mut files) = carry::comparison(ws, base, &member.head).await?;
+            files.extend(changed);
+            pairs.extend(
+                paths
+                    .iter()
+                    .filter(|(_, earlier)| !earlier.is_disjoint(&files))
+                    .map(|(earlier, _)| [*earlier, pr]),
+            );
+            paths.push((pr, files));
+
             let moved = json!({"previous_main":base,"merge_commit":merge,"resulting_main":tip});
             let mut body = if let Some(events) = &events {
                 events[i].body.clone()
             } else if let Some(m) = &prior[i] {
                 m.body.clone()
             } else {
-                let units = if merge == tip {
-                    follow::touched(&r.remotes.ws, r.file, repo, (&train.land.base, tip)).await?
-                } else {
-                    Vec::new()
+                let units = match &deployed {
+                    Some(units) => json!(units),
+                    None if merge == tip => {
+                        json!(follow::touched(ws, r.file, repo, (&train.land.base, tip)).await?)
+                    }
+                    None => json!([]),
                 };
                 json!({"merge":moved,"units":units,"mark":"rules"})
             };
+            if let Some(units) = deployed {
+                ensure!(
+                    body["units"] == json!(units),
+                    "conflicting train units {id}"
+                );
+            }
             body.as_object_mut()
                 .context("invalid train event")?
                 .remove("train_remaining");
@@ -1978,24 +2021,6 @@ impl Sorter<'_> {
             gate.is_none() || pin.is_some(),
             "another gate owns the train work"
         );
-        // The mark proves the exact ordered Git comparisons. Recompute the
-        // pairs even when both copies of the decision have been lost.
-        let mut paths: Vec<(u64, BTreeSet<String>)> = Vec::new();
-        let mut pairs = Vec::new();
-        for (base, m) in train.steps() {
-            let stage = crate::landing::Stage::Member {
-                base: &train.land.base,
-                merge: &m.merge,
-            };
-            let (_, files) = r.remotes.merged_paths(base, &m.head, stage).await?;
-            pairs.extend(
-                paths
-                    .iter()
-                    .filter(|(_, earlier)| !earlier.is_disjoint(&files))
-                    .map(|(pr, _)| [*pr, m.pr]),
-            );
-            paths.push((m.pr, files));
-        }
         if let Some(pin) = pin {
             ensure!(
                 pin.overlaps() == pairs,
@@ -2005,7 +2030,7 @@ impl Sorter<'_> {
         train::archive_overlaps(self.hub.as_ref(), repo, train, &pairs).await?;
         let settled = prefix.pop().context("empty train")?;
         Ok(Some(Landed {
-            prefix,
+            prefix: Some(prefix),
             settled,
             nonce: train.nonce.clone(),
             ended: None,
@@ -2222,7 +2247,7 @@ impl Sorter<'_> {
         };
         let settled = Settled { ask, merge, event };
         Ok(Some(Landed {
-            prefix: Vec::new(),
+            prefix: None,
             settled,
             nonce: made.nonce,
             ended,
@@ -2233,6 +2258,44 @@ impl Sorter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_keeps_a_train_of_one_through_publication_and_retry() -> Result<()> {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("lander");
+        let train = attempt::Train::read(serde_json::from_str(include_str!(
+            "../../../../contracts/lander/landing-attempt.v4.examples/ok/one-member.json"
+        ))?)?;
+        let member = &train.land.members[0];
+        let ask = LandAsk::named("demo", "ask-12", &json!(member)).unwrap();
+        let units = landed::changed(&train, &["units/alpha/lib.rs".into()].into())?;
+        let merge = &member.merge;
+        let event = json!({"units":units, "mark":"rules", "merge":{
+            "previous_main":train.land.base, "merge_commit":merge, "resulting_main":merge
+        }});
+        let mut raw = json!({"queue":"q", "lost":[], "fences":{}, "listed":[],
+            "landed":{"ask":ask,"merge":merge,"event":event}});
+        let old: Plan = serde_json::from_value(raw.clone())?;
+        assert!(old.prefix.is_none());
+        assert_eq!(json!(old), raw);
+        raw["prefix"] = json!([]);
+        let plan: Plan = serde_json::from_value(raw.clone())?;
+        assert_eq!(json!(plan), raw);
+        let key = train::publication_key("demo", merge)?;
+        for _ in 0..2 {
+            plan.publish(&hub, "demo").await?;
+            let doc = hub.doc_get(&key).await?.unwrap();
+            assert_eq!(
+                doc.value["members"],
+                json!([{"pr":12,"head":member.head,"merge":merge}])
+            );
+        }
+        assert_eq!(memory.stored().len(), 1);
+        raw["landed"]["event"]["units"] = json!([]);
+        let conflict: Plan = serde_json::from_value(raw)?;
+        assert!(conflict.publish(&hub, "demo").await.is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_drop_cannot_replace_a_confirmed_decision_with_less_or_another() {

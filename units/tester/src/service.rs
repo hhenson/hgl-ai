@@ -425,6 +425,7 @@ mod line;
 mod nightly;
 mod progress;
 mod publish;
+mod ready;
 crate::integration_items! {
     #[cfg(all(test, feature = "integration"))]
     #[path = "../integration/recovery_tests.rs"]
@@ -678,11 +679,7 @@ async fn announce(worker: &Worker, h: &dyn Hub, mut r: Value) -> Result<()> {
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
-        let slots = lane
-            .cfg
-            .resources
-            .slots
-            .unwrap_or(lane.cfg.resources.concurrency.max(1));
+        let limits = line::Limits::of_file(&lane.cfg.resources);
         Self {
             generation: 0,
             return_generations: Default::default(),
@@ -691,7 +688,7 @@ impl Worker {
             active: Default::default(),
             queues: Default::default(),
             ending: Default::default(),
-            line: Arc::new(tokio::sync::watch::Sender::new(line::Line::new(slots))),
+            line: Arc::new(tokio::sync::watch::Sender::new(line::Line::with(limits))),
             intake: Default::default(),
             history: Default::default(),
             root_cleanup: Default::default(),
@@ -1250,9 +1247,6 @@ impl Worker {
         );
         lane::check_version(r, &b)?;
         self.lane.check_placement(r, &b)?;
-        if plan::placed_ready(r, &b) {
-            ensure!(!self.fenced(h, r).await?, "Ready fenced for rebuild");
-        }
         crate::asker::check_build(r, &b)?;
         self.lane.in_force(h, &b).await?;
         Ok(b)
@@ -1281,6 +1275,8 @@ impl Worker {
         if let Some(reason) = cancel::reason(h.as_ref(), &d.value).await? {
             bail!(reason);
         }
+        // A peer closed it. The task can be open again, and this run stays over.
+        ensure!(d.value["closed"] != true, "ended");
         let _live = self.lane.live.register(id, d.revision.0)?;
         let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
@@ -1289,6 +1285,11 @@ impl Worker {
             ensure!(!closing::is_closed(h.as_ref(), &t).await?, "ended")
         }
         let b = self.build_of(h.as_ref(), r).await?;
+        if plan::placed_ready(r, &b)
+            && let Some(why) = self.claim_ready(h.as_ref(), r).await?
+        {
+            bail!(why);
+        }
         // Here, so that it does not wait, and again after each wait.
         replaced::check(h.as_ref(), r, &b).await?;
         // Before admission, so that no reused verdict answers for a bad plan.
@@ -1325,7 +1326,8 @@ impl Worker {
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
-                self.wait_for_place(h.as_ref(), &turn, cancel).await?;
+                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel)
+                    .await?;
                 // The newer build can be known before its event has ended this run.
                 replaced::check(h.as_ref(), r, &b).await?;
                 ensure!(!cancel.is_cancelled(), "ended");
@@ -1601,7 +1603,9 @@ impl Worker {
     ) -> Result<Option<Doc>> {
         let mut started = false;
         let mut result = amend(h, id, |r| {
-            started = self.current(r) && r["status"] == "queued" && !*self.quiet.borrow();
+            let waits = self.current(r) && r["status"] == "queued";
+            ensure!(!waits || r["closed"] != true, "ended");
+            started = waits && !*self.quiet.borrow();
             if started {
                 line::clear(r);
                 r["status"] = "running".into();
@@ -1688,10 +1692,13 @@ impl Worker {
         let replaced = match result {
             Ok(s) if matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) => {
                 let from = json!(s.reused.as_ref().map(|reused| &reused.from));
-                if self.fenced(h, &r).await? {
-                    Some("Ready fenced for rebuild".to_owned())
-                } else {
-                    in_force::why(h, &r, &from).await?
+                let other = match self.placement(h, &r).await? {
+                    Some(_) => self.claim_ready(h, &r).await?,
+                    None => None,
+                };
+                match other {
+                    None => in_force::why(h, &r, &from).await?,
+                    why => why,
                 }
             }
             _ => None,
@@ -2090,7 +2097,9 @@ impl Worker {
                 change.after = Some(ended.value)
             }
             "fresh" => {
-                self.check_repeat(h.as_ref(), &d.value).await?;
+                if !done {
+                    self.check_repeat(h.as_ref(), &d.value).await?;
+                }
                 ensure!(
                     !gone || self.lane.here.runs(&d.value),
                     "tester {} does not run these artifacts: name one that does with --host",
@@ -2200,11 +2209,7 @@ impl Worker {
                         .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
                         .collect()
                 };
-                let tombstone = async {
-                    closing::close(h, &t, m.place.seq).await?;
-                    self.close_foreign_ready(h, &t).await
-                }
-                .await;
+                let tombstone = self.close_task(h, &t, m.place.seq).await;
                 if tombstone.is_ok() {
                     lock.creating.remove(&name);
                 }
