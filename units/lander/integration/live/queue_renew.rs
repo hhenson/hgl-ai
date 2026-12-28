@@ -972,6 +972,110 @@ async fn an_override_that_landed_is_not_refused_while_the_queue_cannot_be_read()
     Ok(())
 }
 
+/// The override landed, and then nothing of its attempt can be read (hgl-ai#5283). The claim
+/// that the kit saved names it, or the event where the landing was stated. A claim for another
+/// head and one that was refused do not count. With a second open one for the head it is not
+/// known whose landing it is.
+#[tokio::test]
+async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads() -> Result<()> {
+    for case in [
+        "alone",
+        "beside others",
+        "stated",
+        "stated beside two",
+        "two",
+    ] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let (lander, mut running) = fleet.start(fleet.site()).await?;
+        hub.cut(LANDED, 0);
+        let act = async {
+            let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+            tokio::pin!(ask);
+            put_off(ask.as_mut(), &mut running, 1).await;
+            let own = fleet.hub("lander");
+            let claims = "doc.lander.override-claim.";
+            let claim = own.doc_get(&format!("{claims}merge-1")).await?.unwrap();
+            let beside = async |id: &str, change: &dyn Fn(&mut Value)| {
+                let mut other = claim.value.clone();
+                other["request"] = json!(id);
+                change(&mut other);
+                own.doc_create(&format!("{claims}{id}"), other).await
+            };
+            if case == "beside others" {
+                let head = "d".repeat(40);
+                beside("other-head", &|c| c["body"]["item"]["head"] = json!(head)).await?;
+                beside("spent", &|c| c["refusal"] = json!("late")).await?;
+            } else if case.ends_with("two") {
+                beside("merge-2", &|_| ()).await?;
+            }
+            let mut attempt = Value::Null;
+            let (at, _) = edit(&fleet, |value| {
+                assert_eq!(value["attempt"]["state"], "Landed");
+                attempt = std::mem::replace(&mut value["attempt"], json!(7));
+            })
+            .await?;
+            if case.starts_with("stated") {
+                state_override(&fleet, &attempt).await?;
+            }
+            fleet.clock.advance(seconds(RETRY));
+            put_off(ask.as_mut(), &mut running, 2).await;
+            done(renewal(&fleet, at).await?);
+            fleet.clock.advance(seconds(RETRY));
+            ask.await
+        };
+        let reply = serving(&lander, act).await?;
+        let main = fleet.on(MAIN).await?;
+        let kept = record(&hub, "merge-1");
+        if case == "two" {
+            refusal(reply);
+            assert_eq!(kept["outcome"], "refused", "{case}");
+        } else {
+            done(reply);
+            assert_eq!(kept["outcome"], "done", "{case}");
+            assert_eq!(kept["after"]["merge_commit"], main, "{case}");
+        }
+        let landed = stated(&hub, LANDED);
+        assert_eq!(landed.len(), 1, "{case}");
+        assert_eq!(landed[0].body["merge"]["merge_commit"], main, "{case}");
+        // What it set aside is lost with the attempt, unless it was stated before.
+        let mark = match case.starts_with("stated") {
+            true => "override",
+            false => "owner",
+        };
+        assert_eq!(landed[0].body["mark"], mark, "{case}");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// State the landing of this attempt, as a lander that stopped before it saved that.
+async fn state_override(fleet: &Fleet, attempt: &Value) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let (ask, staged, over) = (&attempt["ask"], &attempt["staged"], &attempt["over"]);
+    let merge = staged["merge"].as_str().unwrap();
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(format!("demo\0{}\0{merge}", ask["pr"]))
+    );
+    let body = json!({
+        "merge":{"merge_commit":merge,"resulting_main":merge,"previous_main":staged["main"]},
+        "units":over["units"],
+        "mark":"override",
+        "override":{"request":ask["request"],"by":over["by"],"reason":over["reason"],
+            "unmet":over["unmet"]}
+    });
+    let about = About {
+        repo: Some("demo".into()),
+        pr: ask["pr"].as_u64(),
+        issue: ask["issue"].as_u64(),
+        head: ask["head"].as_str().map(str::to_owned),
+        ..About::default()
+    };
+    let event = Draft::new(LANDED, body).id(format!("merged-{}", &digest[..24]));
+    fleet.hub("lander").publish(event.about(about)).await?;
+    Ok(())
+}
+
 /// The drop is saved and not answered, and then the saved queue cannot be read. So too where
 /// the settings no longer allow the drop, in the same run or in the next one.
 #[tokio::test]

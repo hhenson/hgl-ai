@@ -63,12 +63,35 @@ impl AskedOn {
     }
 }
 
-/// The other units whose files the build or the tests of this one read.
+/// The other units whose files the build or the tests of this one read. These are the rows of
+/// `units/checks/unit-reads.tsv`, also those that only a test in a checkout reads
+/// (hgl-ai#5517). `checks units` refuses a read that has no row there.
 fn reads(unit: &str) -> &'static [&'static str] {
     match unit {
-        "install" => &["rules", "release", "deploy", "seat-agy"],
-        // Its engine tests have the recipes of the areas and of the builder compiled in.
-        "tester" => &["builder"],
+        "builder" => &["cap", "checks", "usage"],
+        "install" => &[
+            "builder",
+            "cap",
+            "checks",
+            "cli",
+            "console",
+            "coordinator",
+            "deploy",
+            "forge",
+            "lander",
+            "notifier",
+            "release",
+            "roles",
+            "rules",
+            "seat-agy",
+            "seat-claude",
+            "seat-codex",
+            "state",
+            "tester",
+            "tree",
+            "usage",
+        ],
+        "tester" => &["builder", "cap"],
         _ => &[],
     }
 }
@@ -244,7 +267,9 @@ mod tests {
             ("install", "units/release/unit.toml", false),
             ("install", "units/deploy/unit.toml", false),
             ("install", "units/seat-agy/unit.toml", false),
-            ("install", "units/tree/unit.toml", true),
+            ("install", "units/tree/unit.toml", false),
+            ("install", "units/lander/src/lib.rs", false),
+            ("install", "units/watcher/unit.toml", true),
             ("tester", "units/builder/tests.toml", false),
             ("tester", "units/builder/plans/hgl-ai/kit/tests.toml", false),
             (
@@ -252,7 +277,10 @@ mod tests {
                 "units/builder/plans/hgl-ai/contracts/tests.toml",
                 false,
             ),
+            ("tester", "units/cap/src/lib.rs", false),
             ("tester", "units/tree/unit.toml", true),
+            ("builder", "units/cap/src/lib.rs", false),
+            ("builder", "units/usage/src/main.rs", false),
             ("builder", "units/tester/tests.toml", true),
             ("tree", "units/README.md", false),
             ("tree", "units", false),

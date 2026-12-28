@@ -28,6 +28,8 @@ const ENTRY: usize = 256;
 const SHORTENED: &str = " (cut: the old document has the part)";
 const TOO_LARGE: &str = "the old document is too large for this record: the lander's private \
                          copy under this request has it whole";
+/// The kit's first write for each override (`way::Claim`).
+const CLAIM: &str = "doc.lander.override-claim.";
 const LOST: &str = "the lander's saved queue was lost: ask again";
 const LEASE: &str = "part `_lease`: it could not be read";
 const CHANGED: &str = "the saved document has changed since this override began: send a new one";
@@ -1720,22 +1722,65 @@ impl Sorter<'_> {
     }
 
     /// The request of the override that made this landing, by what is left of its attempt and
-    /// by the claim that the kit saved of the request.
-    async fn override_of(&self, attempt: &Value, land: &Land) -> Result<Option<String>> {
+    /// by the claim that the kit saved of the request. Where the attempt names none, it is the
+    /// one override of this head that still has no answer (hgl-ai#5283).
+    async fn override_of(
+        &self,
+        attempt: &Value,
+        land: &Land,
+        ends: &BTreeMap<String, Ended>,
+    ) -> Result<Option<String>> {
+        if land.by != By::Override {
+            return Ok(None);
+        }
         let request = attempt["ask"]["request"].as_str();
-        let Some(id) = request.filter(|id| land.by == By::Override && hub::is_id(id)) else {
-            return Ok(None);
-        };
-        let key = format!("doc.lander.override-claim.{id}");
-        let Some(claim) = self.hub.doc_get(&key).await? else {
-            return Ok(None);
-        };
-        let (body, item) = (&claim.value["body"], &claim.value["body"]["item"]);
-        let named = body["way"] == "merge"
+        if let Some(id) = request.filter(|id| hub::is_id(id)) {
+            let claim = self.hub.doc_get(&format!("{CLAIM}{id}")).await?;
+            let named = claim.is_some_and(|claim| self.claims(&claim.value, land));
+            return Ok(named.then(|| id.to_owned()));
+        }
+        let mut only = None;
+        for key in self.hub.doc_keys(CLAIM).await? {
+            let id = key.strip_prefix(CLAIM).unwrap_or_default();
+            if ends.contains_key(id) || !self.is_unanswered(id, land).await? {
+                continue;
+            }
+            // Of two, nothing says which one landed.
+            if only.replace(id.to_owned()).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(only)
+    }
+
+    /// Whether this claim is of a `merge` of the head that landed.
+    fn claims(&self, claim: &Value, land: &Land) -> bool {
+        let (body, item) = (&claim["body"], &claim["body"]["item"]);
+        body["way"] == "merge"
             && item["repo"] == self.repo
             && item["pr"] == land.pr
-            && item["head"] == land.head;
-        Ok(named.then(|| id.to_owned()))
+            && item["head"] == land.head
+    }
+
+    /// Whether this override is of the head that landed, and the kit has neither refused nor
+    /// recorded it. The kit goes on with no claim or record that does not read.
+    async fn is_unanswered(&self, id: &str, land: &Land) -> Result<bool> {
+        if !hub::is_id(id) {
+            return Ok(false);
+        }
+        let claim = match self.hub.doc_get(&format!("{CLAIM}{id}")).await {
+            Err(HubError::Invalid(_)) => return Ok(false),
+            claim => claim?,
+        };
+        let open = |claim: &Value| claim["refusal"].is_null() && claim["published"] != true;
+        let of_land = |claim: &Value| open(claim) && self.claims(claim, land);
+        if claim.filter(|claim| of_land(&claim.value)).is_none() {
+            return Ok(false);
+        }
+        match self.hub.doc_get(&format!("doc.lander.override.{id}")).await {
+            Err(HubError::Invalid(_)) => Ok(false),
+            record => Ok(record?.is_none()),
+        }
     }
 
     /// Reconstruct one decision from the verified mark or set-aside. The entire plan is
@@ -2029,8 +2074,9 @@ impl Sorter<'_> {
         }
         let repo = self.repo;
         let id = landed_id(repo, land.pr, &merge);
-        let stated = self.hub.fetch(&id).await?;
-        let stated = stated.is_some_and(|m| m.place.stream == hub::EVENTS);
+        let event = self.hub.fetch(&id).await?;
+        let event = event.filter(|m| m.place.stream == hub::EVENTS);
+        let stated = event.is_some();
         let attempt = &raw["attempt"];
         let named = attempt["ask"]["pr"] == land.pr && attempt["ask"]["head"] == land.head;
         let of_land = |a: &&LandAsk| a.pr == land.pr && a.head == land.head;
@@ -2064,7 +2110,16 @@ impl Sorter<'_> {
         // So does an ask that only the attempt itself names as its own.
         let mut of_own = owned().filter(|k| k.ask.as_ref().is_some_and(|a| of_land(&a)));
         let own = of_own.any(|k| !k.by_attempt || !other);
-        if !same && !own && (stated || other) {
+        // It can be stated and its override still have no answer. The event names that one.
+        let forced = event.as_ref().map(|m| &m.body["override"]);
+        let owed = match forced.and_then(|forced| forced["request"].as_str()) {
+            Some(id) if !same && !other && !kept.ends.contains_key(id) => {
+                let owed = land.by == By::Override && self.is_unanswered(id, &land).await?;
+                owed.then(|| id.to_owned())
+            }
+            _ => None,
+        };
+        if !same && !own && owed.is_none() && (stated || other) {
             return Ok(None);
         }
         // The attempt's own ask says best what landed: another can name the same head with
@@ -2098,15 +2153,20 @@ impl Sorter<'_> {
                 }
             }
         }
-        // What an override saved, where the attempt that it is in is this one.
-        let request = match same {
-            true => self.override_of(attempt, &land).await?,
-            false => None,
+        // What an override saved, where the attempt that it is in is this one. An attempt of
+        // which nothing reads names no other.
+        let request = match owed {
+            Some(id) => Some(id),
+            None if same || !stated && !other => {
+                self.override_of(attempt, &land, &kept.ends).await?
+            }
+            None => None,
         };
         let over = request.as_ref();
         let over = over.and_then(|_| Over::deserialize(&attempt["over"]).ok());
         let ended = request.clone().map(|request| {
             let unmet = over.as_ref().map(|over| over.unmet.clone());
+            let unmet = unmet.or_else(|| forced?["unmet"].as_array().cloned());
             let merged = Merged {
                 merge: merge.clone(),
                 previous_main: land.base.clone(),
@@ -2132,7 +2192,7 @@ impl Sorter<'_> {
                     "units": units,
                     "mark": mark
                 });
-                let forced = request.zip(over).map(|(request, over)| {
+                let by_override = request.zip(over).map(|(request, over)| {
                     let mut body = body.clone();
                     body["mark"] = json!("override");
                     body["override"] = json!({
@@ -2144,7 +2204,7 @@ impl Sorter<'_> {
                     body
                 });
                 let valid = |body: &Value| schema::accepts("evt.lander.landed.v1", body);
-                let body = forced.filter(valid).unwrap_or(body);
+                let body = by_override.filter(valid).unwrap_or(body);
                 ensure!(valid(&body), "invalid landed event");
                 Some(body)
             }
