@@ -228,6 +228,33 @@ async fn a_ready_after_one_that_an_earlier_evt_refused_is_in_hand() {
     }
 }
 
+/// The worker takes up a note in a later EVT, below the place where it stood.
+#[tokio::test]
+async fn a_turn_of_a_later_evt_ends_what_an_earlier_one_says_of_its_worker() {
+    use super::landing::restored::{remake, unmark};
+    for marked in [true, false] {
+        let (p, _, ctx) = coding().await;
+        upgrade(&p, 60);
+        play(&ctx, &idle(&p, "idle-1", |_| ())).await;
+        assert_eq!(told(&p).len(), 1);
+        let stalls = async || {
+            let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+            let one_more = pool.unwrap().value["row"]["one_more"].clone();
+            one_more["stalls"].as_array().unwrap().len()
+        };
+        assert_eq!(stalls().await, 1);
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        upgrade(&p, 20);
+        let started = turn(&p, "started", "next", |_| ());
+        assert!(!started.body["notes"].as_array().unwrap().is_empty());
+        play(&ctx, &started).await;
+        assert_eq!(stalls().await, 0, "{marked}");
+    }
+}
+
 /// The bridge's document of the reviewer that this request went to.
 pub(super) async fn seated(p: &Player, ask: &Message) {
     let seat = ask.env.recipient().unwrap();

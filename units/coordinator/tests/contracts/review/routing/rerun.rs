@@ -945,7 +945,8 @@ async fn the_third_refused_ready_in_a_row_goes_to_the_controller() {
 async fn a_ready_of_a_later_evt_starts_the_count_of_refused_ones_anew() {
     use super::super::landing::restored::{remake, unmark};
     let work = Work { test: false };
-    for (lower, marked) in [(true, true), (true, false), (false, true)] {
+    for case in 0..4 {
+        let (lower, marked) = (case < 2, case % 2 == 0);
         let (p, _, ctx) = coding().await;
         upgrade(&p, 60);
         let mut last = 0;
@@ -976,6 +977,74 @@ async fn a_ready_of_a_later_evt_starts_the_count_of_refused_ones_anew() {
         assert_eq!(ids.len(), 3);
         assert_eq!(decisions(&p, "assign").len(), 1, "{lower} {marked}");
         assert!(told(&p).is_empty(), "{lower} {marked}");
+    }
+}
+
+/// The refusal of another ask is late: a newer one has gone to the worker.
+#[tokio::test]
+async fn a_late_refusal_of_another_ask_neither_counts_nor_replaces_a_newer_one() {
+    let work = Work { test: false };
+    let (p, _, ctx) = coding().await;
+    let mut refused = Vec::new();
+    for n in 0..3 {
+        refused.push(work.ends(&p, n, unfit_of(n)).await);
+    }
+    for (n, times, newest) in [(0, 1, 0), (2, 2, 2), (1, 2, 2), (1, 2, 2)] {
+        play(&ctx, &refused[n]).await;
+        back(&p, times);
+        let last = all(&p, "note.assign").pop().unwrap();
+        let text = last.body["text"].as_str().unwrap();
+        assert!(text.contains(&work.id(newest)), "{n}: {text}");
+        if n != 1 {
+            over(&p, &last).await;
+        }
+    }
+    assert!(told(&p).is_empty());
+}
+
+/// NOTES keeps the first of two notes to the controller, each of the third
+/// refusal in a row and at one place.
+#[tokio::test]
+async fn the_controller_is_told_of_the_same_place_in_each_evt() {
+    use super::super::landing::restored::remake;
+    let work = Work { test: false };
+    let (p, _, ctx) = coding().await;
+    let mut place = 0;
+    for round in 0..2 {
+        upgrade(&p, 20);
+        if round == 1 {
+            let mut passed = ready(0, HEAD, None);
+            passed.env.id = "ready-passed".into();
+            inject(&p, &mut passed);
+            play(&ctx, &passed).await;
+        }
+        for n in 0..3 {
+            if n == 2 {
+                upgrade(&p, if round == 0 { 80 } else { place - 2 });
+            }
+            let edit = |m: &mut Message| {
+                unfit(m);
+                m.body["id"] = json!(format!("2026122{round}-10010{n}-ab0007"));
+                m.env.about.as_mut().unwrap().ask = Some(format!("ask-{round}-{n}"));
+            };
+            let m = work.ends(&p, n, edit).await;
+            for _ in 0..2 {
+                play(&ctx, &m).await;
+            }
+            if n < 2 {
+                over(&p, all(&p, "note.assign").last().unwrap()).await;
+            } else if round == 0 {
+                place = m.place.seq;
+            } else {
+                assert_eq!(m.place.seq, place);
+            }
+        }
+        assert_eq!(told(&p).len(), 1, "{round}");
+        let notes = all(&p, "note.escalate");
+        assert_eq!(notes.len(), round + 1);
+        let ids: BTreeSet<_> = notes.iter().map(|m| &m.env.id).collect();
+        assert_eq!(ids.len(), round + 1);
+        remake(&p);
     }
 }
 

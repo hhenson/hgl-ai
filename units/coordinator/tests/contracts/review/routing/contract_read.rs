@@ -281,6 +281,41 @@ async fn what_the_designer_says_is_put_in_order_across_a_remade_evt() {
     }
 }
 
+/// The designer was done at 60 of an EVT that has gone since, and objects now.
+#[tokio::test]
+async fn an_objection_of_a_later_evt_stands_against_an_older_done() {
+    use super::landing::restored::{remake, unmark};
+    for (place, marked) in [(20, true), (20, false), (60, true), (60, false)] {
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        let note = requests(&p).remove(0);
+        let mut done = word(&note, 60, false);
+        done.env.id = "word-1".into();
+        give(&ctx, &done).await;
+        if !marked {
+            unmark(&ctx).await;
+        }
+        remake(&p);
+        let mut objection = word(&note, place, true);
+        objection.env.id = "word-2".into();
+        give(&ctx, &objection).await;
+        // One of the same EVT that comes late does not lift it.
+        let mut late = word(&note, place - 1, false);
+        late.env.id = "word-3".into();
+        give(&ctx, &late).await;
+        let mut end = ended(&note, place + 1);
+        end.env.id = "designer-ended".into();
+        for _ in 0..2 {
+            give(&ctx, &end).await;
+            assert_eq!(asks(&p).len(), 1, "{place} {marked}");
+            assert_eq!(all(&p, "note.sendback").len(), 1, "{place} {marked}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_single_stage_waits_for_the_read() {
     let (mut p, unit, ctx, m) = contract(14).await;

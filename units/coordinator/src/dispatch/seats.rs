@@ -45,9 +45,14 @@ fn key(w: &Worker) -> Result<String> {
     Ok(format!("{SEEN}{seat}"))
 }
 
-async fn seen(hub: &dyn Hub, w: &Worker) -> Result<Option<(Seen, Revision)>> {
+/// The record, with the time when it was saved.
+async fn seen(hub: &dyn Hub, w: &Worker) -> Result<Option<(Seen, Revision, Time)>> {
     Ok(match hub.doc_get(&key(w)?).await? {
-        Some(doc) => Some((serde_json::from_value(doc.value)?, doc.revision)),
+        Some(doc) => Some((
+            serde_json::from_value(doc.value)?,
+            doc.revision,
+            doc.created,
+        )),
         None => None,
     })
 }
@@ -66,7 +71,7 @@ pub(super) async fn repeated(hub: &dyn Hub, m: &Message, seconds: usize) -> Resu
         // It is refused as any event is.
         Err(_) => return Ok(false),
     };
-    Ok(seen(hub, &w).await?.is_some_and(|(seen, _)| {
+    Ok(seen(hub, &w).await?.is_some_and(|(seen, ..)| {
         // One from before the record's shows a clock that was put right.
         let age = (m.env.time - seen.time).num_seconds();
         (0..seconds as i64).contains(&age) && seen.says == says(m)
@@ -85,10 +90,10 @@ pub(super) async fn taken_up(hub: &dyn Hub, m: &Message) -> Result<()> {
     };
     let old = seen(hub, &w).await?;
     let at = At::read(hub, m).await?;
-    if let Some((old, _)) = &old {
+    if let Some((old, _, saved)) = &old {
         let origin = match old.origin {
             Some(origin) => Some(origin),
-            None => Origin::past_end(hub, old.at).await?,
+            None => Origin::left(hub, old.at, Some(*saved)).await?,
         };
         let seq = old.at;
         // One that comes late says nothing of now.
@@ -104,9 +109,9 @@ pub(super) async fn taken_up(hub: &dyn Hub, m: &Message) -> Result<()> {
     };
     let (key, now) = (key(&w)?, serde_json::to_value(now)?);
     match old {
-        Some((_, r)) if cleared => hub.doc_delete(&key, r).await?,
+        Some((_, r, _)) if cleared => hub.doc_delete(&key, r).await?,
         None if cleared => (),
-        Some((_, r)) => {
+        Some((_, r, _)) => {
             hub.doc_update(&key, now, r).await?;
         }
         None => {

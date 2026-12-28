@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
-    About, Draft, Message, Seat,
+    About, Draft, Hub, Message, Seat, Time,
     clock::parse_stamp,
     hub::{is_head, is_host, is_id, is_repo, is_seat, new_id},
 };
@@ -1050,16 +1050,16 @@ impl Step {
     }
 
     /// Find the EVT of each place that an earlier version saved without it, as
-    /// far as the place alone tells. An operator's step has no place.
-    pub async fn date(&mut self, hub: &dyn hgl_ai_kit::Hub) -> Result<()> {
+    /// far as can be told. An operator's step has no place.
+    pub async fn date(&mut self, hub: &dyn Hub, saved: Option<Time>) -> Result<()> {
         if self.trigger > 0 && self.trigger_in.is_none() {
-            self.trigger_in = Origin::past_end(hub, self.trigger).await?;
+            self.trigger_in = Origin::left(hub, self.trigger, saved).await?;
         }
         if let Some(at) = self.replay.filter(|_| self.delivered_in.is_none()) {
-            self.delivered_in = Origin::past_end(hub, at).await?;
+            self.delivered_in = Origin::left(hub, at, saved).await?;
         }
         if let Some(at) = self.completed.filter(|_| self.completed_in.is_none()) {
-            self.completed_in = Origin::past_end(hub, at).await?;
+            self.completed_in = Origin::left(hub, at, saved).await?;
         }
         Ok(())
     }
@@ -1068,7 +1068,7 @@ impl Step {
     /// looked up by its ID when its event comes again, so its mark is the EVT's.
     pub fn new_mark(at: At, offer: bool) -> Option<String> {
         if offer {
-            at.origin.and_then(|origin| origin.mark())
+            at.mark()
         } else {
             Some(unique())
         }
@@ -1256,5 +1256,46 @@ impl Bind<'_> {
         let mut request = self.void();
         request.body["host"] = json!(host);
         request.host(host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assigned(at: At, mark: Option<String>) -> Step {
+        let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let binding = json!({"number":1,"host":"host-a"});
+        let step = json!({"trigger":at.seq,"trigger_in":at.origin,"mark":mark,"completed":null,
+            "replay":null,"worker":worker,"class":"complex",
+            "choice":{"Ok":{"binding":binding,"reason":"first"}}});
+        serde_json::from_value(step).unwrap()
+    }
+
+    /// What a restart has of it.
+    fn saved(step: &Step) -> Step {
+        serde_json::from_value(json!(step)).unwrap()
+    }
+
+    #[test]
+    fn two_assignments_of_one_task_at_one_place_keep_ids_of_their_own() {
+        let evt = |s: i64| Origin::of(Time::UNIX_EPOCH + chrono::Duration::seconds(s));
+        let steps = [0, 100].map(|s| {
+            let at = At::of(20, Some(evt(s)));
+            assigned(at, Step::new_mark(at, false))
+        });
+        let [first, second] = steps.each_ref().map(Step::note);
+        assert_eq!(first.body, second.body);
+        assert_ne!(first.id, second.id);
+        assert_ne!(steps[0].id(), steps[1].id());
+        // Each replay of either finds what it sent.
+        for (step, note) in steps.iter().zip([first, second]) {
+            let again = saved(step);
+            assert_eq!((again.id(), again.note().id), (step.id(), note.id));
+            assert_eq!(again.note().body, note.body);
+        }
+        let old = assigned(At::of(20, None), None);
+        assert_eq!(saved(&old).id(), "route-20");
+        assert_eq!(saved(&old).note().id.as_deref(), Some("assign-20"));
     }
 }

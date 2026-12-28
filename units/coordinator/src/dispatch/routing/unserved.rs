@@ -8,7 +8,7 @@
 use super::sendback::{Item, fit};
 use super::*;
 use crate::{dispatch::step::noted, events::Unserved, redact::quoted};
-use hgl_ai_kit::{Place, hub::NOTES};
+use hgl_ai_kit::{Place, Time, hub::NOTES};
 
 const RULE: &str = "ready-refused";
 /// What `note.escalate.v1` allows for its text.
@@ -97,7 +97,7 @@ impl HandBack {
         Self {
             trigger,
             trigger_in: place.origin,
-            mark: place.origin.and_then(|origin| origin.mark()),
+            mark: place.mark(),
             ready: ready.seq,
             ready_in: ready.origin,
             head: r.head.clone(),
@@ -124,17 +124,18 @@ impl HandBack {
     }
 
     /// Find the EVT of its Ready if an earlier version saved it without, and
-    /// that of the refusal as far as the place alone tells.
+    /// that of the refusal as far as can be told.
     pub(in crate::dispatch) async fn date(
         &mut self,
         hub: &dyn Hub,
         history: &History,
+        saved: Option<Time>,
     ) -> Result<()> {
         if self.ready_in.is_none() {
             self.ready_in = history.ready_origin(hub, &self.head, self.ready).await?;
         }
         if self.trigger_in.is_none() {
-            self.trigger_in = Origin::past_end(hub, self.trigger).await?;
+            self.trigger_in = Origin::left(hub, self.trigger, saved).await?;
         }
         Ok(())
     }
@@ -316,9 +317,10 @@ impl Handling<'_> {
                 }
                 At::read(hub, &ready).await?
             }
-            // EVT has dropped it. The row still knows the head of the newest.
+            // EVT has dropped it. The row still knows the head of the newest, which
+            // is another Ready if it came after this refusal.
             None => match newest {
-                Some((at, head)) if head == r.head => at,
+                Some((at, head)) if head == r.head && place.newer(&at) => at,
                 _ => return Ok(None),
             },
         };
@@ -328,7 +330,7 @@ impl Handling<'_> {
         {
             return Ok(None);
         }
-        let mark = place.origin.and_then(|origin| origin.mark());
+        let mark = place.mark();
         for mark in [mark.as_deref(), None] {
             if hub.fetch(&id(&task, place.seq, mark)).await?.is_some() {
                 return Ok(None);

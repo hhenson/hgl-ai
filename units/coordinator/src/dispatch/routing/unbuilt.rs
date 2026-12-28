@@ -7,10 +7,11 @@
 //! be repeated (quota.rs), so neither takes the other's. It goes out once no
 //! turn runs and no other note is about to start one: each note then has its
 //! own turn, and a turn that fails has one request to repeat.
+use super::rerun::{Rerun, not_run_in};
 use super::sendback::{Item, fit};
 use super::*;
 use crate::{dispatch::step::noted, redact::quoted};
-use hgl_ai_kit::{Place, hub::NOTES};
+use hgl_ai_kit::{Place, Time, hub::NOTES};
 
 /// How many refused Readies in a row go back to the implementor.
 const BACK: usize = 2;
@@ -27,24 +28,28 @@ pub(in crate::dispatch) struct RefusedBuilds {
 }
 
 impl RefusedBuilds {
-    fn at(&self) -> At {
-        At {
-            seq: self.at,
-            origin: self.origin,
-        }
+    pub(super) fn at(&self) -> At {
+        At::of(self.at, self.origin)
     }
 
     /// Find the EVT of the last refusal if an earlier version saved it without.
-    pub(in crate::dispatch) async fn date(&mut self, hub: &dyn Hub, task: &Task) -> Result<()> {
-        if self.at > 0 && self.origin.is_none() {
-            let worker = task.worker("impl");
-            let same = |m: &Message| match fact(m) {
-                Ok(Fact::NotRun(work)) => work.refused_change() && work.worker == worker,
-                _ => false,
-            };
-            let found = Origin::of_place(hub, &["evt.builder.not_run"], self.at, same).await?;
-            self.origin = Some(found);
+    /// Another refusal can have its place now, so the row has to tell which build
+    /// it was of. Those of `reruns` and `unbuilt` have to be dated first.
+    pub(in crate::dispatch) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        (reruns, unbuilt): (&[Rerun], Option<&Unbuilt>),
+        saved: Option<Time>,
+    ) -> Result<()> {
+        if self.at == 0 || self.origin.is_some() {
+            return Ok(());
         }
+        let left = Origin::left(hub, self.at, saved).await?;
+        let mut last = reruns.iter().rev();
+        let built = last.find(|r| r.built_at(self.at)).map(Rerun::at);
+        let kept = unbuilt.map(Unbuilt::at).filter(|at| at.seq == self.at);
+        let known = built.or(kept).and_then(|at| at.origin);
+        self.origin = left.or(known).or(Some(Origin::GONE));
         Ok(())
     }
 }
@@ -88,19 +93,13 @@ pub(super) enum Back {
 
 impl Unbuilt {
     fn at(&self) -> At {
-        At {
-            seq: self.trigger,
-            origin: self.trigger_in,
-        }
+        At::of(self.trigger, self.trigger_in)
     }
 
     /// Find the EVT of its refusal if an earlier version saved it without.
     pub(in crate::dispatch) async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
         if self.trigger_in.is_none() {
-            let build = self.build.as_str();
-            let same = |m: &Message| m.body["id"] == build;
-            let kinds = ["evt.builder.not_run"];
-            let found = Origin::of_place(hub, &kinds, self.trigger, same).await?;
+            let found = not_run_in(hub, false, &self.build, self.trigger).await?;
             self.trigger_in = Some(found);
         }
         Ok(())
@@ -238,17 +237,19 @@ impl Handling<'_> {
         let unbuilt = Unbuilt {
             trigger,
             trigger_in: r.at.origin,
-            mark: r.at.origin.and_then(|origin| origin.mark()),
+            mark: r.at.mark(),
             build: r.build.into(),
             text: fit(title, &[item], self.tuning.get().sendback_note_bytes),
         };
         // A row that was made anew does not know that it is out.
-        let told = report::id(&row.task, trigger);
         let before = format!("route-{}", Unbuilt::key_of(trigger, None, &row.task));
-        for id in [unbuilt.id(&row.task), before, told] {
+        for id in [unbuilt.id(&row.task), before] {
             if hub.fetch(&id).await?.is_some() {
                 return Ok(Back::Kept);
             }
+        }
+        if report::told(hub, &row.task, r.at).await? {
+            return Ok(Back::Kept);
         }
         row.unbuilt = Some(Box::new(unbuilt));
         Ok(Back::Kept)

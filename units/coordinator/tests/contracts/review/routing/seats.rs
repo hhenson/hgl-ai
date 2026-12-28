@@ -59,7 +59,7 @@ async fn a_statement_that_a_bridge_repeats_costs_one_read() {
 #[tokio::test]
 async fn what_a_seat_says_after_evt_is_remade_counts_from_any_place() {
     use super::landing::restored::{remake, unmark};
-    for (place, marked) in [(20, true), (20, false), (60, true), (80, true)] {
+    for (place, marked) in [(20, true), (20, false), (60, true), (60, false)] {
         let (p, unit, ctx, m) = setup_route(14, false, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
@@ -79,6 +79,12 @@ async fn what_a_seat_says_after_evt_is_remade_counts_from_any_place() {
         remake(&p);
         let mut now = effort(place, "high");
         now.env.id = "bound-again".into();
+        if place == 60 {
+            // EVT holds it before the row is read again.
+            upgrade(&p, 58);
+            inject(&p, &mut now);
+            assert_eq!(now.place.seq, 60);
+        }
         for _ in 0..2 {
             play(&ctx, &now).await;
             assert_eq!(asks(&p).len(), 2, "{place} {marked}");

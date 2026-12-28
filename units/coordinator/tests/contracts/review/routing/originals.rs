@@ -301,6 +301,40 @@ async fn a_post_cutoff_answer_needs_the_history_between_its_request_and_the_cuto
     }
 }
 
+/// The request went out in an EVT that has gone since, at this place. An answer
+/// of today's needs the history of each that the cutoff at 30 reaches into.
+#[tokio::test]
+async fn an_answer_of_a_later_evt_needs_the_history_of_its_own() {
+    use super::landing::restored::remake;
+    for (through, copied, credit) in [(60, false, true), (60, true, false), (20, false, false)] {
+        let (p, unit, ctx, mut m) = setup_route(19, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        upgrade(&p, through);
+        inject(&p, &mut m);
+        play(&ctx, &m).await;
+        assert_eq!(m.place.seq > 30, through == 60);
+        remake(&p);
+        upgrade(&p, 18);
+        let mut answer = receipt(&asks(&p)[0], 41, SOL, "clean");
+        if copied {
+            let mut original = answer.clone();
+            original.env.id = "stored-and-never-given".into();
+            inject(&p, &mut original);
+            assert!(original.place.seq < 30);
+        }
+        upgrade(&p, 38);
+        inject(&p, &mut answer);
+        let d = || revoke("bridge.host-b", 30);
+        for event in [&answer, &changed(70)] {
+            assert_eq!(d().handle(&ctx, event).await, Handled::Done);
+            assert_eq!(asks(&p).len(), 1 + usize::from(credit), "{through} {copied}");
+        }
+        // What cannot be read any more is said once.
+        assert_eq!(unproved(&p).len(), usize::from(through == 20));
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_raised_cutoff_needs_the_history_up_to_it() {
     let (p, unit, ctx, m) = requested(19).await;

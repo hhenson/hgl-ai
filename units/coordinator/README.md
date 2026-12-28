@@ -1473,6 +1473,11 @@ same event finds them again. What an earlier version saved keeps its ID.
 The issue's labels, what a bridge says of a seat, the implementor's last turn, the
 designer's word on a read and each refusal of a Ready are ordered so too (#6564). A
 label of a later EVT waits for a document of state from after that EVT was made.
+Room is offered, and an earlier refusal of an offer counts, in that order too. An
+answer that needs the history of its sender's cutoff needs that of its own EVT, and of
+the EVT of its request where the cutoff is past the request's place. History that has
+gone with an EVT gives no credit. A row that was saved before today's EVT was made has
+no place of today's.
 State's documents name no EVT.
 An end takes a pull request off the count that state still shows open only where
 the end is of today's EVT, and the document is older or folded less far. What the

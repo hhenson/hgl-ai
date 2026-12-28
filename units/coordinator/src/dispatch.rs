@@ -7,7 +7,7 @@ use crate::{
     again::{self, BIND},
     allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
-    evt::{At, Origin},
+    evt::{At, Origin, ranks},
     wake::On,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use hgl_ai_kit::{
     Answer, Check, Ctx, Handled, Hub, HubError, Message, Place, Reply, Revision, Running, Service,
-    State, Unit,
+    State, Time, Unit,
     hub::EVENTS,
     settings::HubSettings,
     way::{Override, WayOutcome},
@@ -241,6 +241,9 @@ struct Row {
     // the scoped deliveries it consumed, which have no decision of their own.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     replaced_offers: BTreeSet<u64>,
+    // The same with the EVT of each. The places above are of an earlier version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replaced: Vec<At>,
     deferred: Option<Waiting>,
     // Refused for want of room, held by `start_labels`, or of a repository
     // that is only followed. None has an event of its own that offers the task
@@ -350,6 +353,9 @@ struct Row {
 struct Unassigned {
     /// The event whose delivery asked for the bind.
     at: u64,
+    /// The EVT that this place is of. Only an offer's is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at_in: Option<Origin>,
     why: String,
     /// The bind was for an offer of room. It is not made again for the same
     /// event: only a later one tries the task again.
@@ -391,12 +397,16 @@ struct Waiting {
 }
 
 impl Waiting {
+    /// Find the EVT of its place if an earlier version saved it without.
+    async fn date(&mut self, hub: &dyn Hub, saved: Option<Time>) -> Result<()> {
+        if self.after_in.is_none() {
+            self.after_in = Origin::left(hub, self.after, saved).await?;
+        }
+        Ok(())
+    }
+
     fn completed(&self, m: &Message, at: At) -> bool {
-        let after = At {
-            seq: self.after,
-            origin: self.after_in,
-        };
-        at.newer(&after)
+        at.newer(&At::of(self.after, self.after_in))
             && matches!(m.body["phase"].as_str(), Some("ended" | "failed"))
             && self.turn.as_ref().is_none_or(|id| m.body["id"] == *id)
             && m.body["seat"]["kind"] == "worker"
@@ -426,6 +436,7 @@ impl Row {
             labels_in: None,
             pending: None,
             replaced_offers: BTreeSet::new(),
+            replaced: Vec::new(),
             deferred: None,
             wants_room: false,
             awaits: None,
@@ -461,18 +472,20 @@ impl Row {
     }
 
     /// Find the EVT of each place that an earlier version saved without it,
-    /// where a step compares it with one that came later.
-    fn date<'b>(&'b mut self, hub: &'b dyn Hub) -> BoxFuture<'b, Result<()>> {
+    /// where a step compares it with one that came later. The row was `saved` then.
+    fn date<'b>(&'b mut self, hub: &'b dyn Hub, saved: Option<Time>) -> BoxFuture<'b, Result<()>> {
         Box::pin(async move {
             self.review.date(hub, &self.task).await?;
-            self.date_labels(hub).await?;
+            self.labels_in = self.label_place(hub).await?.origin;
             for back in &mut self.unserved {
-                back.date(hub, &self.review).await?;
+                back.date(hub, &self.review, saved).await?;
             }
             let own = self.routing.own_ask(hub, &self.review).await?;
             let born = |pr: Option<u64>| self.review.born(pr?);
             self.refusals.date(hub, own, born).await?;
-            self.proofs.date(hub, &self.task, &self.review).await?;
+            self.proofs
+                .date(hub, &self.task, &self.review, saved)
+                .await?;
             let (said, history, proofs) = (&self.refusals, &self.review, &self.proofs);
             self.closing
                 .date(hub, &self.task, &self.review.issue_state)
@@ -480,22 +493,33 @@ impl Row {
             if let Some(refused) = &mut self.refused_ready {
                 refused.date(hub, &self.review).await?;
             }
-            if let Some(refused) = &mut self.refused_builds {
-                refused.date(hub, &self.task).await?;
-            }
             if let Some(unbuilt) = &mut self.unbuilt {
                 unbuilt.date(hub).await?;
             }
             for rerun in &mut self.reruns {
                 rerun.date(hub).await?;
             }
-            self.one_more.date(hub).await?;
+            if let Some(refused) = &mut self.refused_builds {
+                let known = (&self.reruns[..], self.unbuilt.as_deref());
+                refused.date(hub, known, saved).await?;
+            }
+            for report in &mut self.reports {
+                report.date(hub, saved).await?;
+            }
+            self.one_more.date(hub, saved).await?;
             if let Some(step) = &mut self.pending {
-                step.date(hub).await?;
+                step.date(hub, saved).await?;
             }
-            if let Some(wait) = self.deferred.as_mut().filter(|w| w.after_in.is_none()) {
-                wait.after_in = Origin::past_end(hub, wait.after).await?;
+            if let Some(wait) = &mut self.deferred {
+                wait.date(hub, saved).await?;
             }
+            for seq in std::mem::take(&mut self.replaced_offers) {
+                self.replaced.push(At::of(seq, None));
+            }
+            for at in self.replaced.iter_mut().filter(|at| at.origin.is_none()) {
+                at.origin = Origin::left(hub, at.seq, saved).await?;
+            }
+            self.routing.date_wait(hub, saved).await?;
             let routing = &mut self.routing;
             routing.date(hub, &self.task, said, history, proofs).await
         })
@@ -515,18 +539,18 @@ impl Row {
         self.label_id = Some(id);
     }
 
-    /// Find the EVT of the label if an earlier version saved it without.
-    async fn date_labels(&mut self, hub: &dyn Hub) -> Result<()> {
-        if self.work.labels_at > 0
-            && self.labels_in.is_none()
+    /// The same, with the EVT also where an earlier version saved it without.
+    async fn label_place(&self, hub: &dyn Hub) -> Result<At> {
+        let mut at = self.labelled();
+        if at.seq > 0
+            && at.origin.is_none()
             && let Some(id) = &self.label_id
         {
             let task = &self.task;
             let same = |m: &Message| matches!(fact(m), Ok(Fact::Labelled(t, _)) if t == *task);
-            let found = Origin::of_event(hub, self.work.labels_at, id, same).await?;
-            self.labels_in = Some(found);
+            at.origin = Some(Origin::of_event(hub, at.seq, id, same).await?);
         }
-        Ok(())
+        Ok(at)
     }
 
     /// State reads the same events and can be behind. That ends by itself, so
@@ -644,11 +668,14 @@ impl Row {
         format!("doc.coordinator.task.{}", task.key())
     }
 
-    async fn read(hub: &dyn Hub, task: &Task) -> Result<Self> {
-        match crate::evidence::recover::<Archive>(hub, &Self::key(task)).await? {
-            Some((saved, _)) => Ok(saved.row),
-            None => Ok(Self::new(task)),
-        }
+    /// The task's row outside the pool, and when that was saved.
+    async fn read(hub: &dyn Hub, task: &Task) -> Result<(Self, Option<Time>)> {
+        let key = Self::key(task);
+        let found = crate::evidence::recover_dated::<Archive>(hub, &key).await?;
+        Ok(match found {
+            Some((archive, _, saved)) => (archive.row, Some(saved)),
+            None => (Self::new(task), None),
+        })
     }
 
     /// The task's row outside the pool. This only reads: the parts that a cut
@@ -699,18 +726,24 @@ impl Journal {
     ) -> BoxFuture<'b, Result<(Self, Option<Revision>)>> {
         Box::pin(async move {
             let loaded;
-            let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
-                Some((mut journal, revision)) => {
+            let mut saved;
+            let found = crate::evidence::recover_dated::<Self>(hub, KEY).await?;
+            let (mut journal, revision) = match found {
+                Some((mut journal, revision, at)) => {
+                    saved = Some(at);
                     loaded = reading.loaded(hub, Some((revision, &journal.row))).await?;
                     if journal.row.task != *task {
+                        // Its copy is saved now, which tells less than the pool's time.
+                        journal.row.date(hub, saved).await?;
                         journal.row.archive(hub, revision).await?;
-                        journal.row = Row::read(hub, task).await?;
+                        (journal.row, saved) = Row::read(hub, task).await?;
                     }
                     (journal, Some(revision))
                 }
                 None => {
                     loaded = reading.loaded(hub, None).await?;
-                    let row = Row::read(hub, task).await?;
+                    let (row, at) = Row::read(hub, task).await?;
+                    saved = at;
                     (
                         Self {
                             reservations: Vec::new(),
@@ -727,7 +760,7 @@ impl Journal {
             };
             journal.reading = reading.clone();
             journal.loaded = loaded;
-            journal.row.date(hub).await?;
+            journal.row.date(hub, saved).await?;
             // A stop after saving a refusal leaves its timer or the next request
             // to publish the wake before anything can replace the wait.
             journal.row.renew_wait(hub).await?;
@@ -1311,7 +1344,7 @@ impl Handling<'_> {
             // The void is proven. Replace the old reservation and consume
             // the trigger together, before asking for a fresh bind.
             if scope.is_some() && admission.is_some() {
-                journal.row.replaced_offers.insert(replay.seq);
+                journal.row.replaced.push(replay);
             }
             Box::pin(self.admit(hub, journal, (trigger, false), held_class)).await?;
             outcome = if let Some(next) = &mut journal.row.pending {
@@ -1336,6 +1369,7 @@ impl Handling<'_> {
         {
             journal.row.unassigned = Some(Unassigned {
                 admission,
+                at_in: self.place_of(hub, at).await?.origin,
                 ..self.unassigned(at, why, offer.is_some())
             });
         }
@@ -1615,6 +1649,7 @@ impl Handling<'_> {
     fn unassigned(&self, at: u64, why: &str, offered: bool) -> Unassigned {
         Unassigned {
             at,
+            at_in: None,
             why: crate::redact::single_line(why, self.tuning.get().escalation_bytes),
             offered,
             admission: None,
@@ -2170,7 +2205,17 @@ impl Handling<'_> {
         let untold = |r: &&std::sync::Arc<Row>| r.unassigned.as_ref().is_some_and(|u| !u.told);
         let owed = rows.iter().filter(untold);
         let owed: Vec<_> = owed.map(|r| r.task.clone()).collect();
-        let mut waiting: Vec<_> = rows
+        let mut refused_at = BTreeMap::new();
+        for r in &rows {
+            if let Some(u) = r.unassigned.as_ref().filter(|u| u.offered) {
+                let known = match u.at_in {
+                    Some(origin) => Some(origin),
+                    None => Origin::past_end(hub, u.at).await?,
+                };
+                refused_at.insert(r.task.clone(), At::of(u.at, known));
+            }
+        }
+        let due = rows
             .into_iter()
             .filter(|r| !held.contains(&r.task))
             .filter(|r| {
@@ -2185,21 +2230,28 @@ impl Handling<'_> {
                 // A cut delivery of this same event left it.
                 Some(step) => step.delivery().is(&at),
                 None => {
-                    let refused = r.unassigned.as_ref();
-                    !refused.is_some_and(|u| u.offered && u.at >= trigger)
-                        && r.eligible(&rules, !served(r))
+                    let last = refused_at.get(&r.task);
+                    last.is_none_or(|last| at.newer(last)) && r.eligible(&rules, !served(r))
                 }
-            })
-            // An open step holds its place already. Finish it before the full
-            // room ends the search below.
-            .map(|r| {
+            });
+        let mut due: Vec<_> = due.map(|r| (r, At::default())).collect();
+        for (r, label) in &mut due {
+            *label = r.label_place(hub).await?;
+        }
+        let order = ranks(due.iter().map(|(_, label)| *label));
+        // An open step holds its place already. Finish it before the full
+        // room ends the search below.
+        let mut waiting: Vec<_> = due
+            .into_iter()
+            .map(|(r, label)| {
+                let rank = order.iter().find(|(at, _)| at.is(&label));
                 let lacks = |name: &str| !crate::tier::has_label(r.review.labels(), name);
                 (
                     r.pending.is_none(),
                     lacks("priority"),
                     rules.priority(&r.task.repo),
                     lacks("bundle"),
-                    r.work.labels_at,
+                    rank.map(|(_, rank)| *rank),
                     r.task.clone(),
                 )
             })
@@ -2396,7 +2448,7 @@ impl Handling<'_> {
         // Room offers, state wakes and cleared workers all use a scoped ID.
         // Pending steps go straight to finish.
         if freed
-            && (journal.row.replaced_offers.contains(&trigger)
+            && (journal.row.replaced.iter().any(|old| old.is(&at))
                 || Self::offer_decided(hub, &journal.row.task, at).await?)
         {
             return Ok(None);

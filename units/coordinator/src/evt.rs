@@ -57,8 +57,15 @@ impl Origin {
     /// The origin of a saved place with nothing that tells what was there. Past
     /// the end of today's EVT it is of one that has gone. Else it is not known.
     pub async fn past_end(hub: &dyn Hub, seq: u64) -> Result<Option<Self>> {
-        let last = hub.stream_state("evt.forge.pr").await?.last;
-        Ok((seq > last).then_some(Self::GONE))
+        Self::left(hub, seq, None).await
+    }
+
+    /// The same of a place in a record that was `saved` then. All places in one
+    /// from before today's EVT was made are of one that has gone.
+    pub async fn left(hub: &dyn Hub, seq: u64, saved: Option<Time>) -> Result<Option<Self>> {
+        let state = hub.stream_state("evt.forge.pr").await?;
+        let gone = seq > state.last || saved.is_some_and(|at| at < state.created);
+        Ok(gone.then_some(Self::GONE))
     }
 
     /// The origin of a place that an earlier version saved without one. It is
@@ -168,6 +175,16 @@ pub(crate) struct At {
 }
 
 impl At {
+    /// A place as it is saved, beside its origin.
+    pub fn of(seq: u64, origin: Option<Origin>) -> Self {
+        Self { seq, origin }
+    }
+
+    /// What tells the IDs that are made from this place from those of another EVT.
+    pub fn mark(&self) -> Option<String> {
+        self.origin.and_then(|origin| origin.mark())
+    }
+
     /// The place of this event.
     pub async fn read(hub: &dyn Hub, m: &Message) -> Result<Self> {
         Ok(Self {

@@ -7,13 +7,13 @@
 //! from the request. It is saved as given before anything goes out.
 use super::failed::not_run;
 use super::quota::took_notes_after;
-use super::report::{Decides, WORKER_RULES, id};
+use super::report::{Decides, WORKER_RULES};
 use super::*;
 use crate::{
     dispatch::step::{Stepped, at_rest, held},
     events::AskedBy,
 };
-use hgl_ai_kit::hub::is_host;
+use hgl_ai_kit::{Time, hub::is_host};
 
 /// Why an escalation can be answered no more.
 pub(in crate::dispatch) const GONE: &str = "the escalation does not stand: a later turn of its \
@@ -26,6 +26,9 @@ struct Stall {
     id: String,
     /// The EVT place of the event that it tells of.
     trigger: u64,
+    /// The EVT that this place is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_in: Option<Origin>,
     worker: Worker,
     /// The number of the binding that the worker had.
     binding: u64,
@@ -95,16 +98,23 @@ impl OneMore {
     }
 
     /// Find the EVT of each place that an earlier version saved without it, as
-    /// far as the place alone tells.
-    pub(in crate::dispatch) async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
+    /// far as can be told.
+    pub(in crate::dispatch) async fn date(
+        &mut self,
+        hub: &dyn Hub,
+        saved: Option<Time>,
+    ) -> Result<()> {
         let turn = self.turn_place().seq;
-        for (at, origin) in [
+        let own = [
             (self.head_at, &mut self.head_in),
             (turn, &mut self.turn_in),
             (self.started_at, &mut self.started_in),
-        ] {
+        ];
+        let stalls = self.stalls.iter_mut();
+        let stalls = stalls.map(|s| (s.trigger, &mut s.trigger_in));
+        for (at, origin) in own.into_iter().chain(stalls) {
             if at > 0 && origin.is_none() {
-                *origin = Origin::past_end(hub, at).await?;
+                *origin = Origin::left(hub, at, saved).await?;
             }
         }
         Ok(())
@@ -149,8 +159,10 @@ impl OneMore {
             // still stands.
             Some("started") => {
                 if b["notes"].as_array().is_some_and(|n| !n.is_empty()) {
-                    self.stalls
-                        .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
+                    self.stalls.retain(|s| {
+                        let later = At::of(s.trigger, s.trigger_in).newer(&at);
+                        later || json!(s.worker.seat()) != b["seat"]
+                    });
                 }
                 if implementor && at.newer(&self.started_place()) {
                     (self.started_at, self.started_in) = (at.seq, at.origin);
@@ -251,10 +263,11 @@ impl Row {
     }
 
     /// Keep that this worker stands still, and say who decides what is next.
-    /// The controller gives no turn while the repository is not `served`.
+    /// The controller gives no turn while the repository is not `served`. `told`
+    /// is the ID of what is told of it, and the place of its event.
     pub(super) fn stalled(
         &mut self,
-        trigger: u64,
+        told: (String, At),
         worker: &Worker,
         (binding, turn): (u64, Option<String>),
         to: Option<Seat>,
@@ -272,8 +285,9 @@ impl Row {
             return Decides::Control(Some(to));
         }
         self.one_more.stalls.push(Stall {
-            id: id(&self.task, trigger),
-            trigger,
+            id: told.0,
+            trigger: told.1.seq,
+            trigger_in: told.1.origin,
             worker: worker.clone(),
             binding,
             turn,

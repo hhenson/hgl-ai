@@ -2,7 +2,7 @@
 //! of the EVT before tells nothing against a label or an assignment of today's
 //! (#6487, #6520).
 use super::late_state::{unwritten, written};
-use super::room::{assigned, label, roomy};
+use super::room::{assigned, end, label, roomy};
 use super::*;
 
 fn remake(p: &Player) {
@@ -108,6 +108,59 @@ async fn a_label_of_a_later_evt_waits_for_a_document_from_after_that_was_made() 
         assert_eq!(assigned(&p), [2385]);
     }
     assert!(answering.findings().is_empty());
+}
+
+/// N is 1, and 77 waits since 60 of an EVT that has gone.
+#[tokio::test]
+async fn room_goes_to_the_oldest_label_across_evts() {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 1).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    give(&ctx, &label(&p, &m, 60, ("hgl-ai", 77)).await).await;
+    remake(&p);
+    give(&ctx, &label(&p, &m, 20, ("hgl-ai", 66)).await).await;
+    assert_eq!(assigned(&p), [2385]);
+    let end = end(&m, 30, false);
+    for _ in 0..2 {
+        give(&ctx, &end).await;
+        assert_eq!(assigned(&p), [2385, 77]);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// An offer at 60 was refused, and one at 20 was replaced, in an EVT that has
+/// gone. Neither says anything of the offer at 20 of today's.
+#[tokio::test]
+async fn an_offer_of_an_earlier_evt_holds_back_none_of_todays() {
+    for marked in [true, false] {
+        let (p, unit, ctx, m) = setup().await;
+        roomy(&p, 1).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        give(&ctx, &label(&p, &m, 60, ("hgl-ai", 77)).await).await;
+        assert_eq!(assigned(&p), [2385]);
+        older(&p, |row| {
+            assert_eq!(row["task"]["issue"], 77);
+            let of = row["labels_in"].clone();
+            assert!(of["created"].is_string());
+            row["unassigned"] = json!({"at":60,"why":"no","offered":true,"told":true});
+            if marked {
+                row["unassigned"]["at_in"] = of.clone();
+                row["replaced"] = json!([{"seq":20,"origin":of}]);
+            } else {
+                row["replaced_offers"] = json!([20]);
+            }
+        })
+        .await;
+        remake(&p);
+        let end = end(&m, 20, false);
+        for _ in 0..2 {
+            give(&ctx, &end).await;
+            assert_eq!(assigned(&p), [2385, 77], "{marked}");
+        }
+        assert!(answering.findings().is_empty());
+    }
 }
 
 /// NOTES keeps the note of the first assignment, whose text can be the same.

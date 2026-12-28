@@ -56,24 +56,20 @@ enum Next {
 }
 
 impl Rerun {
-    fn at(&self) -> At {
-        At {
-            seq: self.trigger,
-            origin: self.trigger_in,
-        }
+    pub(super) fn at(&self) -> At {
+        At::of(self.trigger, self.trigger_in)
+    }
+
+    /// Whether it is the implementor's build that was not run by the event at
+    /// this place.
+    pub(super) fn built_at(&self, seq: u64) -> bool {
+        !self.test && self.trigger == seq && self.worker.role == "impl"
     }
 
     /// Find the EVT of its event if an earlier version saved it without.
     pub(in crate::dispatch) async fn date(&mut self, hub: &dyn Hub) -> Result<()> {
         if self.trigger_in.is_none() {
-            let kind = if self.test {
-                "evt.tester.not_run"
-            } else {
-                "evt.builder.not_run"
-            };
-            let id = self.id.as_str();
-            let same = |m: &Message| m.body["id"] == id;
-            let found = Origin::of_place(hub, &[kind], self.trigger, same).await?;
+            let found = not_run_in(hub, self.test, &self.id, self.trigger).await?;
             self.trigger_in = Some(found);
         }
         Ok(())
@@ -136,7 +132,7 @@ impl Rerun {
         let name = self.worker.seat().written();
         let command = if self.test { "test" } else { "build" };
         let halted = Halted {
-            trigger: self.trigger,
+            at: self.at(),
             rule: "not-run",
             worker: self.worker.clone(),
             head: self.head.clone(),
@@ -179,6 +175,14 @@ impl Handling<'_> {
             && run.value["purpose"] == "ready"
             && run.value["kind"] == "release"
             && run.value["asked"]["event"]["ask"].as_str() == work.ask.as_deref()
+        {
+            return Ok(());
+        }
+        // A later one of any ask stands for it: the row keeps both as they are.
+        let last = row.refused_builds.as_ref();
+        if work.refused_change()
+            && work.worker == row.task.worker("impl")
+            && last.is_some_and(|last| !at.newer(&last.at()))
         {
             return Ok(());
         }
@@ -260,7 +264,7 @@ impl Handling<'_> {
                     Wait::Hidden => rerun.next = Next::Due(hub.clock().now()),
                     Wait::Stands => {
                         let report = rerun.give_up(&why, control(&rules, "controller"), &tuning);
-                        if hub.fetch(&report.id()).await?.is_none() {
+                        if !report.told(hub).await? {
                             row.reports.push(report);
                         }
                     }
@@ -425,7 +429,7 @@ async fn tell(
 ) -> Result<()> {
     let to = control(&rules(hub).await?, "controller");
     let report = j.row.reruns[i].give_up(why, to, tuning);
-    if hub.fetch(&report.id()).await?.is_none() {
+    if !report.told(hub).await? {
         j.row.reports.push(report);
     }
     *rev = j.save(hub, Some(*rev)).await?;
@@ -433,6 +437,18 @@ async fn tell(
 }
 
 const RUNS: &str = "doc.tester.run.";
+
+/// The EVT of the event that says of this build or test run that it was not run,
+/// where an earlier version saved its place alone.
+pub(super) async fn not_run_in(hub: &dyn Hub, test: bool, id: &str, seq: u64) -> Result<Origin> {
+    let kind = if test {
+        "evt.tester.not_run"
+    } else {
+        "evt.builder.not_run"
+    };
+    let same = |m: &Message| m.body["id"] == id;
+    Origin::of_place(hub, &[kind], seq, same).await
+}
 
 impl Rerun {
     /// Follow the test retry chain. Saved rows can predate the retry link
