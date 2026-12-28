@@ -1073,9 +1073,7 @@ fn in_every_profile(
     script: &str,
     params: &[&std::path::Path],
 ) {
-    let script = format!("WORK=$1; shift\n{script}\necho ok > \"$WORK/out\"");
-    let work_arg = work.to_str().unwrap();
-    for profile in [
+    let profiles = [
         "seat",
         "implementor",
         "reviewer",
@@ -1083,9 +1081,28 @@ fn in_every_profile(
         "test",
         "fetch",
         "source",
-    ] {
-        let mut args = vec!["1G", "--profile", profile, "--writable", work_arg, "--"];
-        args.extend(["/bin/sh", "-ceu", &script, "sh", work_arg]);
+    ];
+    in_profiles(&profiles, home, work, &[], script, params);
+}
+
+/// As [`in_every_profile`], under `profiles` alone and with the directories `readable`.
+#[cfg(target_os = "macos")]
+fn in_profiles(
+    profiles: &[&str],
+    home: &std::path::Path,
+    work: &std::path::Path,
+    readable: &[&std::path::Path],
+    script: &str,
+    params: &[&std::path::Path],
+) {
+    let script = format!("WORK=$1; shift\n{script}\necho ok > \"$WORK/out\"");
+    let work_arg = work.to_str().unwrap();
+    for profile in profiles {
+        let mut args = vec!["1G", "--profile", profile, "--writable", work_arg];
+        for dir in readable {
+            args.extend(["--readable", dir.to_str().unwrap()]);
+        }
+        args.extend(["--", "/bin/sh", "-ceu", &script, "sh", work_arg]);
         args.extend(params.iter().map(|p| p.to_str().unwrap()));
         let out = cap(&args)
             .env("HOME", home)
@@ -1159,6 +1176,60 @@ seen=$(CAP_KEYCHAIN_HELPER=1 "$WORK/probe" --exact keychain_probe_helper 2>&1) |
 case $seen in *"1 passed"*) ;; *) exit 14 ;; esac"#;
     for home in [&multi, &single] {
         in_every_profile(home, &work, script, &[]);
+    }
+}
+
+// Apple's compiler makes an object between source and program. It belongs in the run's
+// `TMPDIR`, never in the account's Darwin temporary directory (hgl-ai#6440). Under an outer
+// profile, as in a Mac builder step, this checks nothing: it needs an unconfined Mac.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_real_clang_keeps_its_temporary_objects_in_the_runs_directory() {
+    if hgl_ai_cap::seatbelt::probe::is_confined().unwrap() {
+        return;
+    }
+    let ask = |program: &str, args: &[&str]| {
+        let out = Command::new(program).args(args).output().unwrap();
+        assert!(out.status.success(), "{program} {args:?}: {out:?}");
+        let path = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+        path.canonicalize().unwrap()
+    };
+    let developer = ask("/usr/bin/xcode-select", &["-p"]);
+    let clang = ask("/usr/bin/xcrun", &["--find", "clang"]);
+    let sdk = ask("/usr/bin/xcrun", &["--sdk", "macosx", "--show-sdk-path"]);
+    let account = ask("/usr/bin/getconf", &["DARWIN_USER_TEMP_DIR"]);
+    // A name of the form that clang gives. Outside a profile the account can make it.
+    let object = tempfile::Builder::new()
+        .prefix("unit-")
+        .suffix(".o")
+        .tempfile_in(&account)
+        .unwrap()
+        .into_temp_path();
+    let object_path = object.to_path_buf();
+    object.close().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let single = single_user_home(&root);
+    let (multi, work) = (root.join("multi"), root.join("work"));
+    for dir in [&multi, &work, &work.join("tmp")] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::fs::write(work.join("unit.c"), "int main(void) { return 0; }\n").unwrap();
+    // First cap's own directory, then one that a step sets, as the builder does.
+    let script = r#"if (: > "$3") 2>/dev/null; then rm -f "$3"; exit 11; fi
+for tmp in "$TMPDIR" "$PWD/tmp"; do
+    TMPDIR=$tmp "$1" -isysroot "$2" -v unit.c -o program 2>log || { cat log >&2; exit 12; }
+    grep -qF -- "-o $tmp/unit-" log || { cat log >&2; exit 13; }
+    ./program || exit 14
+    for left in "$tmp"/unit-*; do test ! -e "$left" || exit 15; done
+    rm program
+done"#;
+    for home in [&multi, &single] {
+        let profiles = ["build", "test", "implementor"];
+        let params = [&*clang, &*sdk, &*object_path];
+        in_profiles(&profiles, home, &work, &[&developer], script, &params);
+        assert!(!object_path.exists());
     }
 }
 
