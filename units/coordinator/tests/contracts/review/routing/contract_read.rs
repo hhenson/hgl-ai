@@ -239,6 +239,77 @@ async fn one_request_goes_out_and_the_last_review_follows_the_read() {
     }
 }
 
+/// The designer's word is at 60 of an EVT that has gone since.
+/// The first review is clean, and the designer was done or objected at 60 of an EVT
+/// that has gone since. Gives the request that the designer has.
+async fn spoke_before(objects: bool, marked: bool) -> (Player, Ctx, Answering, Message) {
+    use super::landing::restored::{remake, unmark};
+    let (p, unit, ctx, m) = contract(19).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    let note = requests(&p).remove(0);
+    let mut old = word(&note, 60, objects);
+    old.env.id = "word-1".into();
+    give(&ctx, &old).await;
+    if !marked {
+        unmark(&ctx).await;
+    }
+    remake(&p);
+    (p, ctx, answering, note)
+}
+
+#[tokio::test]
+async fn what_the_designer_says_is_put_in_order_across_a_remade_evt() {
+    for (objects, place, marked) in [
+        (false, 20, true),
+        (false, 20, false),
+        (false, 60, true),
+        (true, 20, true),
+        (true, 60, true),
+        (true, 60, false),
+    ] {
+        let (p, ctx, answering, note) = spoke_before(objects, marked).await;
+        if objects {
+            // A later done of the same turn lifts what it said.
+            let mut done = word(&note, place, false);
+            done.env.id = "word-2".into();
+            give(&ctx, &done).await;
+        }
+        assert_eq!(asks(&p).len(), 1, "{objects} {place} {marked}");
+        let mut end = ended(&note, place + 1);
+        end.env.id = "designer-ended".into();
+        for _ in 0..2 {
+            give(&ctx, &end).await;
+            assert_eq!(asks(&p).len(), 2, "{objects} {place} {marked}");
+        }
+        assert!(all(&p, "note.sendback").is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_objection_of_a_later_evt_stands_against_an_older_done() {
+    for (place, marked) in [(20, true), (20, false), (60, true), (60, false)] {
+        let (p, ctx, answering, note) = spoke_before(false, marked).await;
+        let mut objection = word(&note, place, true);
+        objection.env.id = "word-2".into();
+        give(&ctx, &objection).await;
+        // One of the same EVT that comes late does not lift it.
+        let mut late = word(&note, place - 1, false);
+        late.env.id = "word-3".into();
+        give(&ctx, &late).await;
+        let mut end = ended(&note, place + 1);
+        end.env.id = "designer-ended".into();
+        for _ in 0..2 {
+            give(&ctx, &end).await;
+            assert_eq!(asks(&p).len(), 1, "{place} {marked}");
+            assert_eq!(all(&p, "note.sendback").len(), 1, "{place} {marked}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_single_stage_waits_for_the_read() {
     let (mut p, unit, ctx, m) = contract(14).await;

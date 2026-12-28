@@ -277,11 +277,11 @@ impl History {
         last.map(|(ready, head)| (ready.place(), head.as_str()))
     }
 
-    /// The EVT place of the newest Ready at this head, if it can still be
+    /// The place of the newest Ready at this head, if it can still be
     /// reviewed. One whose push the forge has yet to state can.
-    pub fn waiting_ready(&self, head: &str) -> Option<u64> {
+    pub fn waiting_ready(&self, head: &str) -> Option<At> {
         let ready = newest(self.ready.get(head)?)?;
-        let at = ready.at;
+        let at = ready.place();
         let waits = self.pull.as_ref().is_none_or(|p| {
             let now = p.current();
             if p.closed {
