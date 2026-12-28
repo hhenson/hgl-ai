@@ -2169,7 +2169,10 @@ esac
         for path in &formatted {
             let name = format!("orig.{:x}", Sha256::digest(path.as_bytes()));
             assert_eq!(entries[&name]["path"].as_str(), Some(path.as_str()));
-            assert_eq!(fs::read_to_string(archive_dir.join(name)).unwrap(), unformatted);
+            assert_eq!(
+                fs::read_to_string(archive_dir.join(name)).unwrap(),
+                unformatted
+            );
         }
         // An affected worker could stop with both the saved name and its holding link.
         for (path, suffix) in [("changed-1.rs", ""), ("changed-0.rs", ".1")] {
@@ -2195,7 +2198,10 @@ esac
     assert!(read(&work).get("formatting").is_none());
     assert!(!held.exists());
     #[cfg(target_os = "macos")]
-    for name in ["orig.HGL_AI_RUSTFMT_ORIGINAL", "orig.HGL_AI_RUSTFMT_ORIGINAL.1"] {
+    for name in [
+        "orig.HGL_AI_RUSTFMT_ORIGINAL",
+        "orig.HGL_AI_RUSTFMT_ORIGINAL.1",
+    ] {
         assert_eq!(
             fs::read_to_string(work.with_file_name("tmp").join(name)).unwrap(),
             unformatted
