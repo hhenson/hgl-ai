@@ -819,8 +819,8 @@ impl Handling<'_> {
                         if landed.writers.contains(family) {
                             return Err(format!("{family} wrote the change"));
                         }
-                        let prospective =
-                            row.prospective_receipt(&key, &w, b, model, family, pool.snapshot);
+                        let effort = row.review_effort(&w, b, family, pool.snapshot, Basis::Offer);
+                        let prospective = Row::prospective_receipt(&key, model, family, effort);
                         refuses(&prospective).map_or(Ok(()), Err)
                     },
                 )?;

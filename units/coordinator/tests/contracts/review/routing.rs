@@ -1442,3 +1442,6 @@ mod text_edits;
 
 #[path = "routing/contract_read.rs"]
 mod contract_read;
+
+#[path = "routing/effort.rs"]
+mod effort_offers;

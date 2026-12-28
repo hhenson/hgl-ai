@@ -143,6 +143,15 @@ impl Pass {
     }
 }
 
+/// What the effort of a review's binding is judged by.
+#[derive(Clone, Copy, PartialEq)]
+enum Basis {
+    /// A pick: the offer's own effort, unless this binding is in force already.
+    Offer,
+    /// A request that is out: only what the bridge acknowledged.
+    Bound,
+}
+
 /// Routed in this order. A send-back goes before the reviews it retires.
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
@@ -152,6 +161,7 @@ enum Slot {
 }
 
 impl Row {
+    #[allow(clippy::too_many_arguments)]
     fn review_offer(
         &self,
         key: &str,
@@ -159,30 +169,48 @@ impl Row {
         binding: &Binding,
         rules: &Rules,
         snapshot: &Snapshot,
+        basis: Basis,
         refuses: &mut dyn FnMut(&Receipt) -> Option<String>,
     ) -> Result<(), String> {
         let model = binding.model.as_deref().ok_or("no reviewer model")?;
         let family = rules.family(model)?;
         binding.account.as_ref().ok_or("no reviewer account")?;
-        let receipt = self.prospective_receipt(key, worker, binding, model, family, snapshot);
+        let effort = self.review_effort(worker, binding, family, snapshot, basis);
+        let receipt = Self::prospective_receipt(key, model, family, effort);
         refuses(&receipt).map_or(Ok(()), Err)
     }
 
-    fn prospective_receipt(
+    fn review_effort(
         &self,
-        key: &str,
         worker: &Worker,
         binding: &Binding,
-        model: &str,
         family: &str,
         snapshot: &Snapshot,
+        basis: Basis,
+    ) -> KnownFact<String> {
+        let history = snapshot.workers.get(worker).filter(|h| !h.cleared);
+        let in_force = history.and_then(|h| h.current.as_ref()) == Some(binding);
+        if basis == Basis::Bound || in_force {
+            return self.proofs.effort(worker, binding, family, snapshot);
+        }
+        binding.effort.clone().map_or_else(
+            || KnownFact::Unknown("the offer names no effort".into()),
+            KnownFact::Known,
+        )
+    }
+
+    fn prospective_receipt(
+        key: &str,
+        model: &str,
+        family: &str,
+        effort: KnownFact<String>,
     ) -> Receipt {
         Receipt {
             seq: u64::MAX,
             seat: key.into(),
             family: family.into(),
             model: model.into(),
-            effort: self.proofs.effort(worker, binding, family, snapshot),
+            effort,
             runtime: KnownFact::Unknown("not recorded by receipt".into()),
             proof: ProofFact::Proven {
                 kind: Proof::Bridge,
@@ -797,7 +825,15 @@ fn plan_item(
                                 .and_then(|r| r.through())
                                 .is_some_and(|through| row.asked_by(through)))
                         && row
-                            .review_offer(&key, &w, binding, pool.rules, pool.snapshot, refuses)
+                            .review_offer(
+                                &key,
+                                &w,
+                                binding,
+                                pool.rules,
+                                pool.snapshot,
+                                Basis::Bound,
+                                refuses,
+                            )
                             .is_ok()
                     {
                         *last = is_last;
@@ -810,7 +846,10 @@ fn plan_item(
                     c.class.complexity,
                     &mut stage_waits,
                     &mut allowance_wait,
-                    |b| row.review_offer(&key, &w, b, pool.rules, pool.snapshot, refuses),
+                    |b| {
+                        let (rules, snapshot) = (pool.rules, pool.snapshot);
+                        row.review_offer(&key, &w, b, rules, snapshot, Basis::Offer, refuses)
+                    },
                 )?;
                 let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
                 let family = b.model.as_deref().map(|m| pool.rules.family(m));
@@ -1009,7 +1048,15 @@ pub(super) fn review_claim_offers(
                             effort: offer.effort.clone(),
                         };
                         if row
-                            .review_offer(&key, &worker, &binding, rules, snapshot, refuses)
+                            .review_offer(
+                                &key,
+                                &worker,
+                                &binding,
+                                rules,
+                                snapshot,
+                                Basis::Offer,
+                                refuses,
+                            )
                             .is_ok()
                         {
                             eligible.insert(crate::allowance::Offered {
@@ -2217,6 +2264,16 @@ impl Handling<'_> {
                                 j.reservations
                                     .retain(|(w, held)| w != step.worker || held != b);
                                 return Ok(Delivery::Refused(why.to_owned()));
+                            }
+                        } else if b.effort.is_some() {
+                            // The reply does not say what was bound. Send no
+                            // request before the document has this very effort.
+                            let evidence =
+                                reconcile((hub, &self.reading), &step, "", &mut None).await?;
+                            match evidence {
+                                Evidence::Written => (),
+                                Evidence::Voided => return Ok(Delivery::Refused(String::new())),
+                                Evidence::Unknown => bail!("the bind's effort is not acknowledged"),
                             }
                         }
                     }

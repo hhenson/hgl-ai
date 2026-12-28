@@ -196,6 +196,10 @@ pub(crate) struct Unproved {
 #[derive(Default, Debug, Serialize, Deserialize)]
 struct EffortHistory {
     at: u64,
+    /// The number of the binding that the event at `at` is of. None for one
+    /// that ends a life, and in a row from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    number: Option<u64>,
     available: bool,
     evidence: Option<SeatEffort>,
 }
@@ -877,6 +881,9 @@ impl Proofs {
         }
         let observation = history.and_then(|history| {
             let b = history.current.as_ref()?;
+            // The event states the effort beside its binding, not in it.
+            let mut stated = serde_json::from_value::<Binding>(v["binding"].clone()).ok()?;
+            stated.effort = stated.effort.or_else(|| b.effort.clone());
             if history.cleared
                 || history.observed != Some(b.number)
                 || v["state"] != "bound"
@@ -886,10 +893,7 @@ impl Proofs {
                 || v["host"] != b.host
                 || v["account"] != json!(b.account)
                 || v["model"] != json!(b.model)
-                || serde_json::from_value::<Binding>(v["binding"].clone())
-                    .ok()
-                    .as_ref()
-                    != Some(b)
+                || stated != *b
             {
                 return None;
             }
@@ -899,7 +903,7 @@ impl Proofs {
                 binding: b.clone(),
                 family: family.into(),
                 effort: effort.into(),
-                conflict: false,
+                conflict: b.effort.as_deref().is_some_and(|bound| bound != effort),
             })
         });
         let record = self.observed.entry(worker.role.clone()).or_default();
@@ -909,10 +913,13 @@ impl Proofs {
             && let Some(new) = &observation
             && old.binding == new.binding
         {
-            old.conflict |= old.effort != new.effort || old.family != new.family;
+            old.conflict |= new.conflict || old.effort != new.effort || old.family != new.family;
         }
         if record.at < m.place.seq {
             record.at = m.place.seq;
+            record.number = v["binding"]["number"]
+                .as_u64()
+                .filter(|_| v["state"] != "cleared");
             record.available = observation.is_some();
             if let Some(new) = observation
                 && record
@@ -925,6 +932,9 @@ impl Proofs {
         }
     }
 
+    /// The effort that the bridge acknowledged for the binding in force: what
+    /// its seat event states, or its document until that event is here. An
+    /// event that contradicts the document leaves the effort unknown.
     pub fn effort(
         &self,
         w: &Worker,
@@ -932,20 +942,26 @@ impl Proofs {
         family: &str,
         snapshot: &crate::Snapshot,
     ) -> Fact<String> {
-        if let Some(record) = self.observed.get(&w.role)
-            && record.available
-            && let Some(e) = &record.evidence
-            && !e.conflict
-            && &e.binding == b
-            && e.family == family
-            && snapshot.workers.get(w).is_some_and(|h| {
-                !h.cleared && h.observed == Some(b.number) && h.current.as_ref() == Some(b)
-            })
-        {
-            Fact::Known(e.effort.clone())
-        } else {
-            Fact::Unknown("no matching current bridge seat effort".into())
-        }
+        let in_force = snapshot.workers.get(w).is_some_and(|h| {
+            !h.cleared && h.observed == Some(b.number) && h.current.as_ref() == Some(b)
+        });
+        let stated = self.observed.get(&w.role).filter(|r| {
+            r.number == Some(b.number) || r.evidence.as_ref().is_some_and(|e| e.binding == *b)
+        });
+        let effort = match stated {
+            Some(record) => record
+                .evidence
+                .as_ref()
+                .filter(|e| {
+                    record.available && !e.conflict && e.binding == *b && e.family == family
+                })
+                .map(|e| &e.effort),
+            None => b.effort.as_ref(),
+        };
+        effort.filter(|_| in_force).map_or_else(
+            || Fact::Unknown("no matching current bridge seat effort".into()),
+            |effort| Fact::Known(effort.clone()),
+        )
     }
 
     /// With `carry`, also judge what the lander may count (#2409): receipts

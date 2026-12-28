@@ -765,9 +765,14 @@ Receipts must match the sent request and its historical binding. Compare
 the fixed envelope without the event ID and the complete body for
 checkout conflicts before applying local binding checks. Bound the
 evidence shown in round notes (`round_evidence_bytes`). Only
-the original receipt supplies its effort. Effort-constrained selection
-requires a bound seat event corroborated by bridge history. A fresh binding
-cannot satisfy an effort constraint until #2948. Runtime selectors wait
+the original receipt supplies its effort. A pick for an effort-constrained
+stage goes by the effort of the mix offer, which the bind request carries.
+The review note waits until the bridge's document has that binding with the
+same effort. From then on only the bridge's word counts: its seat event, or
+its document until that event is here. An event that names no effort or
+another one leaves it unknown, and the stage is not served. A reviewer bound
+at an effort that the stage does not take gets a new binding if an offer has
+one that it takes. Runtime selectors wait
 for runtime evidence that receipt readers can authenticate.
 
 A landing closes its task only when its body holds against
