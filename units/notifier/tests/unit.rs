@@ -156,13 +156,18 @@ impl Fleet {
     }
 
     async fn decision(&self, id: &str, action: &str, reason: &str) {
+        self.decision_with_rule(id, action, "review-first", reason)
+            .await;
+    }
+
+    async fn decision_with_rule(&self, id: &str, action: &str, rule: &str, reason: &str) {
         let about = About {
             repo: Some("demo".into()),
             issue: Some(12),
             ..About::default()
         };
         let body = json!({ "trigger": 1, "candidates": [], "state": "applied", "to": null,
-            "rule": "review-first", "action": action, "reason": reason });
+            "rule": rule, "action": action, "reason": reason });
         self.publish("coordinator", "evt.coordinator.decision", id, about, body)
             .await;
     }
@@ -276,6 +281,19 @@ async fn an_escalation_is_sent_at_once() {
         })
     );
     assert_eq!(fleet.check("delivery").await.0, Level::Ok);
+}
+
+#[tokio::test]
+async fn a_seat_recovery_is_sent_as_an_urgent_notice() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    fleet
+        .decision_with_rule("recovery", "escalate", "seat-recovered", "worker is back")
+        .await;
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent.title, "demo#12 seat recovered: worker is back");
+    assert_eq!(sent.priority, Priority::Urgent);
+    fleet.settled("recovery", "sent", "").await;
 }
 
 /// v2's `notification_policy`: what no row makes urgent sends nothing.

@@ -554,9 +554,12 @@ that usually take at most `short_minutes` there (default 6). A gate run goes fir
 then the oldest. An ordinary slot still goes to the first run in the line.
 
 - The usual time is the median of this host's passes of the same tests, as for
-  `usual_ms`. A waiting run's `tests.toml` is not read yet, so the one of the newest
-  such pass counts. The time is looked up once, when the run begins to wait.
-- A run without such a pass counts as long, and so does one whose record cannot be read.
+  `usual_ms`: by the same `tests.toml`, which is read from the builder for this. It is
+  looked up once, when the run begins to wait.
+- A run without such a pass counts as long, so the first run after a change of its
+  `tests.toml` does. So does one whose `tests.toml` the builder does not give.
+- Until a run's time is looked up, no run behind it takes an extra slot. That lasts at
+  most `artifact_wait_seconds` where the builder is silent.
 - Steps in an extra slot reserve memory like all others. Processors are not counted.
 - `short_slots` 0 turns this off. A run that is in an extra slot by then finishes there.
 

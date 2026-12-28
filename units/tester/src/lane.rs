@@ -844,6 +844,13 @@ impl Lane {
 
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
+        Ok(self.read_recipe(h, b).await?.0)
+    }
+    /// The `recipe_rev` that a run of the build `b` will have.
+    pub(crate) async fn recipe_rev(&self, h: &dyn Hub, b: &Value) -> Result<u64> {
+        Ok(self.read_recipe(h, b).await?.1)
+    }
+    async fn read_recipe(&self, h: &dyn Hub, b: &Value) -> Result<(Recipe, u64)> {
         let mut text = Vec::new();
         let mut expected = None;
         let mut pieces = Pieces {
@@ -882,7 +889,7 @@ impl Lane {
                 let recipe = Recipe::parse(std::str::from_utf8(&text)?)?;
                 check_owner(&recipe, b)?;
                 // Nightly selection reads metadata. Prepare validates the execution host.
-                return Ok(recipe);
+                return Ok((recipe, digest(&text)));
             }
         }
     }

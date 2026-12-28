@@ -1316,7 +1316,8 @@ impl Worker {
         let follow = admission::follow_gate(self, h.as_ref(), id, r);
         line::beside(
             async {
-                self.wait_for_place(h.as_ref(), r, &turn, cancel).await?;
+                self.wait_for_place(h.as_ref(), r, &b, &turn, cancel)
+                    .await?;
                 // The newer build can be known before its event has ended this run.
                 replaced::check(h.as_ref(), r, &b).await?;
                 ensure!(!cancel.is_cancelled(), "ended");

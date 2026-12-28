@@ -1096,9 +1096,23 @@ async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
     worker.shutdown_remote().await;
 }
 
+/// End each wait at the FIFO `reply`, as the runtime of a failed test waits for its threads.
+/// `open` may not have begun: both ends stay open until it has returned, and whoever comes
+/// later finds a plain file.
+async fn let_go(reply: &Path, open: Option<tokio::task::JoinHandle<fs::File>>) {
+    let both = fs::File::options().read(true).write(true).open(reply);
+    let _ = fs::remove_file(reply);
+    let _ = fs::write(reply, "{}");
+    if let Some(open) = open {
+        let _ = open.await;
+    }
+    drop(both);
+}
+
 /// hgl-ai#3028, item 2: the new owner has the same remote root, and so the same tree.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() {
+    use futures::StreamExt as _;
     // Write directly to stderr so the release log names the handoff wait
     // the test reached if it is cut off before libtest reports a result.
     let checkpoint = |event: &str| {
@@ -1111,8 +1125,7 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
     let exec = lane.exec.clone();
     let reply = remote.root.join("response.json");
     fs::remove_file(&reply).unwrap();
-    let made = Command::new("mkfifo").arg(&reply).status();
-    assert!(made.unwrap().success());
+    mkfifo(&reply);
     let examples = examples::Examples::new();
     let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
     let hub = player.connect("builder");
@@ -1122,12 +1135,51 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
     let name = format!("doc.builder.build.{ID}");
     hub.doc_create(&name, record).await.unwrap();
     let worker = Worker::new(lane);
+    // Without a TEST slot the build would stay queued and never ask tree (hgl-ai#6137).
+    let rules = player.connect("rules");
+    let slots = json!({"builder":{"test_slots":{"host-a":{"demo":1}}}});
+    rules.doc_create("doc.rules.rules", slots).await.unwrap();
+    worker.follow_resources(hub.clone()).await.abort();
+    let mut rows = hub.doc_watch(&name).await.unwrap();
     checkpoint("starting the worker");
-    let ownership = worker.start(hub.clone()).await.unwrap();
+    let mut ownership = match worker.start(hub.clone()).await {
+        Ok(ownership) => ownership,
+        Err(error) => {
+            let_go(&reply, None).await;
+            panic!("the worker did not start: {error:#}");
+        }
+    };
     // It opens once tree has the request for the checkout.
     checkpoint("waiting for tree to open the checkout response FIFO");
-    let open = move || fs::File::options().write(true).open(reply).unwrap();
-    let asked = tokio::task::spawn_blocking(open).await.unwrap();
+    let fifo = reply.clone();
+    let open = move || fs::File::options().write(true).open(fifo).unwrap();
+    let mut open = tokio::task::spawn_blocking(open);
+    // Nothing else runs here, so a build that waits or has ended never gets to tree.
+    let stuck = async {
+        while let Some(row) = rows.next().await {
+            let row = match row {
+                Ok(d) => d.value,
+                Err(error) => return error.to_string(),
+            };
+            let goes_on = matches!(row["status"].as_str(), Some("queued" | "running"));
+            if !goes_on || row["reason"].is_string() {
+                return row.to_string();
+            }
+        }
+        "the watch of its record ended".to_owned()
+    };
+    let asked = tokio::select! {
+        asked = &mut open => asked.map_err(|error| format!("no FIFO to open: {error}")),
+        ended = &mut ownership => Err(format!("the worker ended: {ended:?}")),
+        row = stuck => Err(format!("the build does not ask tree: {row}")),
+    };
+    let asked = match asked {
+        Ok(asked) => asked,
+        Err(why) => {
+            let_go(&reply, (!open.is_finished()).then_some(open)).await;
+            panic!("{why}");
+        }
+    };
     checkpoint("checkout response FIFO opened");
     assert!(!exec.superseded());
 

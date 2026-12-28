@@ -175,7 +175,7 @@ async fn keep_rows(
 }
 
 /// The passes that this host has of the tests of `r`, by whichever recipe.
-fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
+pub(super) fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
     // What runs. A record that cannot tell is like no other.
     let scope = |v: &Value| {
         let named = plan::selectors(v).ok()?.map(BTreeSet::from_iter);
@@ -203,7 +203,7 @@ fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Vec<&'a Value
 }
 
 /// The median time of those of `passes` that followed `recipe`.
-fn median_ms(passes: &[&Value], recipe: Option<u64>) -> Option<u64> {
+pub(super) fn median_ms(passes: &[&Value], recipe: Option<u64>) -> Option<u64> {
     let mut times: Vec<_> = passes
         .iter()
         .filter(|v| v["recipe_rev"].as_u64() == recipe)
@@ -217,14 +217,6 @@ fn median_ms(passes: &[&Value], recipe: Option<u64>) -> Option<u64> {
 /// host has of the same tests, by the recipe that `r` is about to follow.
 fn usual_ms(r: &Value, recipe: Option<u64>, runs: &[Value]) -> Option<u64> {
     median_ms(&passes(r, runs.iter()), recipe)
-}
-
-/// The same for a run that waits. Its recipe is not read yet, so the one of the
-/// newest such pass counts. `runs` are in the order of their IDs.
-pub(super) fn usual_so_far<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Option<u64> {
-    let passes = passes(r, runs);
-    let newest = passes.last()?;
-    median_ms(&passes, newest["recipe_rev"].as_u64())
 }
 
 /// State the usual length once. It is for readers alone, so nothing waits for
@@ -456,12 +448,6 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
         runs.push(other);
     }
     assert_eq!(of(&run, &runs), Some(300));
-    // Before the recipe is read, the one of the newest such pass counts.
-    assert_eq!(usual_so_far(&run, [].iter()), None);
-    let later = pass(40, &|v| v["recipe_rev"] = 8.into());
-    let mixed = [pass(300, &|_| {}), pass(500, &|_| {}), later];
-    assert_eq!(usual_so_far(&run, mixed[..2].iter()), Some(500));
-    assert_eq!(usual_so_far(&run, mixed.iter()), Some(40));
     // The names of a role's own tests say nothing beyond their build.
     let custom = |v: &mut Value| {
         v["kind"] = "custom".into();

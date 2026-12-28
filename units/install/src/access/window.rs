@@ -64,7 +64,7 @@ pub struct Mark {
     pub at: String,
     /// The repository's receiver that it was made for.
     pub receiver: String,
-    /// It came with a landing (`landing-attempt.v1`, or v2 for a train). Else it moved alone, as a fence.
+    /// It came with a landing (v1, or v2 or v4 for a train). Else it moved alone, as a fence.
     pub lands: bool,
 }
 
@@ -170,7 +170,11 @@ impl Request {
         let stated = stated.and_then(|t| serde_json::from_str::<Value>(t.trim()).ok());
         let stated = stated
             .filter(|s| {
-                let known = ["landing-attempt.v1", "landing-attempt.v2"];
+                let known = [
+                    "landing-attempt.v1",
+                    "landing-attempt.v2",
+                    "landing-attempt.v4",
+                ];
                 known.iter().any(|id| crate::reader::accepts(id, s))
             })
             .context("v3's mark states no attempt that this version knows")?;
@@ -500,6 +504,29 @@ mod tests {
         }
         forge.mark.replace(Value::Null);
         assert_eq!(step(&forge, &r).unwrap().mark, None);
+    }
+
+    #[test]
+    fn a_unit_train_is_a_landing_and_needs_its_gate() {
+        let (_dir, forge, r) = setup();
+        for text in [
+            include_str!(
+                "../../../../contracts/lander/landing-attempt.v4.examples/ok/one-member.json"
+            ),
+            include_str!("../../../../contracts/lander/landing-attempt.v4.examples/ok/units.json"),
+        ] {
+            let train: Value = serde_json::from_str(text).unwrap();
+            forge.mark.replace(train.clone());
+            let mark = step(&forge, &r).unwrap().mark.unwrap();
+            assert!(mark.lands);
+            assert_eq!(mark.receiver, train["receiver"].as_str().unwrap());
+
+            // JSON constants compare numbers by value, as in the kit.
+            forge.mark.borrow_mut()["v"] = json!(4.0);
+            assert!(step(&forge, &r).unwrap().mark.unwrap().lands);
+            forge.mark.borrow_mut()["land"]["gate"][0]["verdict"] = Value::Null;
+            assert!(step(&forge, &r).unwrap_err().contains("states no attempt"));
+        }
     }
 
     #[test]

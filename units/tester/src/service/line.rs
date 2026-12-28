@@ -47,12 +47,21 @@ impl Limits {
     }
 }
 
+/// How long such a run usually takes here.
+#[derive(Clone, Copy, PartialEq)]
+enum Usual {
+    /// It is being looked up.
+    Pending,
+    /// Nothing tells. The run counts as long.
+    Unknown,
+    Known(u64),
+}
+
 struct Entry {
     id: String,
     gate: bool,
     at: At,
-    /// How long such a run usually takes here, once that is known.
-    usual_ms: Option<u64>,
+    usual: Usual,
 }
 
 /// Those that wait for a place are in the order in which they get one.
@@ -105,14 +114,19 @@ impl Line {
         self.ids(|at| at == At::Short)
     }
 
-    /// A run without a known time counts as long.
-    fn is_short(&self, entry: &Entry) -> bool {
+    /// Whether an extra place may be for this run. While its time is looked up it may
+    /// be, so that those behind it do not pass it by a faster answer.
+    fn may_be_short(&self, entry: &Entry) -> bool {
         let most = u64::from(self.limits.short_minutes) * 60_000;
-        entry.usual_ms.is_some_and(|ms| ms <= most)
+        match entry.usual {
+            Usual::Pending => true,
+            Usual::Unknown => false,
+            Usual::Known(ms) => ms <= most,
+        }
     }
 
     /// An ordinary place goes to the first that waits. With none free, an extra one
-    /// goes to the first of the short ones.
+    /// goes to the first of the short ones, once its time is known.
     fn take(&mut self, id: &str) -> bool {
         if self.draining {
             return false;
@@ -124,23 +138,24 @@ impl Line {
         } else {
             return false;
         };
-        let may = |e: &Entry| e.at == At::Place && (at == At::Runs || self.is_short(e));
+        let may = |e: &Entry| e.at == At::Place && (at == At::Runs || self.may_be_short(e));
         let Some(next) = self.entries.iter().position(may) else {
             return false;
         };
-        if self.entries[next].id != id {
+        let next = &mut self.entries[next];
+        if next.id != id || (at == At::Short && next.usual == Usual::Pending) {
             return false;
         }
-        self.entries[next].at = at;
+        next.at = at;
         true
     }
 
-    /// The usual time of a run in the line. Whether it is new.
-    fn learn(&mut self, id: &str, usual_ms: u64) -> bool {
+    /// The lookup for a run in the line has ended. Whether that changes anything.
+    fn learn(&mut self, id: &str, usual: Usual) -> bool {
         let Some(own) = self.entries.iter_mut().find(|e| e.id == id) else {
             return false;
         };
-        own.usual_ms.replace(usual_ms) != Some(usual_ms)
+        std::mem::replace(&mut own.usual, usual) != usual
     }
 
     fn insert(&mut self, entry: Entry) {
@@ -292,7 +307,7 @@ impl Worker {
             id: id.clone(),
             gate,
             at: At::Place,
-            usual_ms: None,
+            usual: Usual::Pending,
         };
         self.line.send_modify(|line| line.insert(entry));
         Turn {
@@ -310,29 +325,39 @@ impl Worker {
         &self,
         h: &dyn Hub,
         r: &Value,
+        b: &Value,
         turn: &Turn,
         cancel: &Cancel,
     ) -> Result<()> {
         let aside = async {
-            tokio::join!(self.keep_stated(h, &turn.id), self.learn_usual(h, r));
+            tokio::join!(self.keep_stated(h, &turn.id), self.learn_usual(h, r, b));
         };
         beside(turn.acquire(cancel), aside).await
     }
 
-    /// Tell the line how long a run like `r` usually takes here, by the saved runs.
-    pub(super) async fn learn_usual(&self, h: &dyn Hub, r: &Value) {
+    /// Tell the line how long the run `r` of the build `b` usually takes here.
+    pub(super) async fn learn_usual(&self, h: &dyn Hub, r: &Value, b: &Value) {
         let id = r["id"].as_str().unwrap_or_default();
-        let read = || async {
-            let runs = self.history(h).await?;
-            Ok(progress::usual_so_far(r, runs.values().map(|d| &d.value)))
-        };
-        match retry_unreachable(h, id, read).await {
-            Ok(Some(ms)) => {
-                self.line.send_if_modified(|line| line.learn(id, ms));
+        let usual = match self.usual(h, id, r, b).await {
+            Ok(ms) => ms.map_or(Usual::Unknown, Usual::Known),
+            Err(e) => {
+                tracing::warn!(%id, %e, "usual length not known, the run counts as long");
+                Usual::Unknown
             }
-            Ok(None) => {}
-            Err(e) => tracing::warn!(%id, %e, "usual length not known, the run counts as long"),
+        };
+        self.line.send_if_modified(|line| line.learn(id, usual));
+    }
+
+    /// By the passes of the same tests with the recipe that the build has. Without
+    /// any such pass, the builder is not asked for that recipe.
+    async fn usual(&self, h: &dyn Hub, id: &str, r: &Value, b: &Value) -> Result<Option<u64>> {
+        let runs = retry_unreachable(h, id, || self.history(h)).await?;
+        let passes = progress::passes(r, runs.values().map(|d| &d.value));
+        if passes.is_empty() {
+            return Ok(None);
         }
+        let recipe = self.lane.recipe_rev(h, b).await?;
+        Ok(progress::median_ms(&passes, Some(recipe)))
     }
 
     async fn keep_stated(&self, h: &dyn Hub, id: &str) {
@@ -389,7 +414,7 @@ fn queue_times_with_and_without_the_task_lock() {
                 id: id.clone(),
                 gate: false,
                 at: At::Place,
-                usual_ms: None,
+                usual: Usual::Unknown,
             });
             loop {
                 ends.retain(|_, end| *end > start);
@@ -439,7 +464,7 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
             id: id.into(),
             gate: false,
             at: At::Place,
-            usual_ms: None,
+            usual: Usual::Unknown,
         });
     }
     assert!(line.take("a"));
@@ -464,7 +489,7 @@ fn a_promoted_gate_cannot_take_a_place_released_during_drain() {
             id: id.into(),
             gate: false,
             at: At::Place,
-            usual_ms: None,
+            usual: Usual::Unknown,
         });
         if id == "active" {
             assert!(line.take(id));
@@ -485,7 +510,7 @@ fn gates_and_promoted_leaders_take_free_places_in_order() {
             id: id.into(),
             gate: matches!(id, "gate" | "second"),
             at: At::Place,
-            usual_ms: None,
+            usual: Usual::Unknown,
         });
         if id == "used" {
             assert!(line.take(id));
@@ -514,7 +539,7 @@ fn promoting_a_running_leader_keeps_its_place() {
             id: id.into(),
             gate: id == "gate",
             at: At::Place,
-            usual_ms: None,
+            usual: Usual::Unknown,
         });
         if id == "leader" {
             assert!(line.take(id));
@@ -541,7 +566,7 @@ fn short_line(short_slots: u32, runs: &[(&str, bool, Option<u64>)]) -> Line {
             id: id.into(),
             gate,
             at: At::Place,
-            usual_ms,
+            usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
         });
     }
     line
@@ -562,7 +587,7 @@ fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
             id: id.into(),
             gate,
             at: At::Place,
-            usual_ms,
+            usual: usual_ms.map_or(Usual::Unknown, Usual::Known),
         });
     }
     for id in ["long-gate", "older", "newer"] {
@@ -597,7 +622,7 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
         id: "c".into(),
         gate: false,
         at: At::Place,
-        usual_ms: None,
+        usual: Usual::Unknown,
     });
     assert!(line.take("c"));
     line.draining = true;
@@ -606,7 +631,41 @@ fn a_free_ordinary_place_is_used_before_an_extra_one() {
         id: "d".into(),
         gate: false,
         at: At::Place,
-        usual_ms: minute,
+        usual: Usual::Known(60_000),
     });
     assert!(!line.take("d"));
+}
+
+#[test]
+fn no_run_passes_one_whose_usual_time_is_looked_up() {
+    let mut line = short_line(1, &[("long", false, None), ("newer", false, Some(60_000))]);
+    assert!(line.take("long"));
+    for (id, gate) in [("gate", true), ("other-gate", true)] {
+        line.insert(Entry {
+            id: id.into(),
+            gate,
+            at: At::Place,
+            usual: Usual::Pending,
+        });
+    }
+    // The answer for the second comes first.
+    assert!(line.learn("other-gate", Usual::Known(60_000)));
+    for id in ["gate", "other-gate", "newer"] {
+        assert!(!line.take(id), "{id}");
+    }
+    assert!(line.learn("gate", Usual::Unknown));
+    assert!(!line.learn("gate", Usual::Unknown));
+    assert!(!line.take("gate"));
+    assert!(!line.take("newer"));
+    assert!(line.take("other-gate"));
+    // An ordinary place needs no such answer.
+    line.insert(Entry {
+        id: "last".into(),
+        gate: true,
+        at: At::Place,
+        usual: Usual::Pending,
+    });
+    line.leave("gate");
+    line.leave("long");
+    assert!(line.take("last"));
 }
