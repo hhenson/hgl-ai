@@ -174,9 +174,8 @@ async fn keep_rows(
     }
 }
 
-/// How long a run like `r` usually takes: the median of the passes that this
-/// host has of the same tests, by the recipe that `r` is about to follow.
-fn usual_ms(r: &Value, recipe: Option<u64>, runs: &[Value]) -> Option<u64> {
+/// The passes that this host has of the tests of `r`, by whichever recipe.
+fn passes<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Vec<&'a Value> {
     // What runs. A record that cannot tell is like no other.
     let scope = |v: &Value| {
         let named = plan::selectors(v).ok()?.map(BTreeSet::from_iter);
@@ -187,25 +186,45 @@ fn usual_ms(r: &Value, recipe: Option<u64>, runs: &[Value]) -> Option<u64> {
         let left_out = v["test_plan"].clone();
         Some((named, plan::times(&v["times"]).ok()?, trigger, left_out))
     };
-    let own = scope(r)?;
+    let Some(own) = scope(r) else {
+        return Vec::new();
+    };
     let like = |v: &&Value| {
         let same = ["host", "repo", "unit", "platform", "arch", "kind"];
         v["status"] == "pass"
             && v["reused"].is_null()
             && v["replaced"].is_null()
-            && v["recipe_rev"].as_u64() == recipe
             && same.iter().all(|k| v[k] == r[k])
             // A role's own tests can have one name and differ in each build.
             && (r["purpose"] != "custom" || v["build"] == r["build"])
             && scope(v).as_ref() == Some(&own)
     };
-    let mut times: Vec<_> = runs
+    runs.filter(like).collect()
+}
+
+/// The median time of those of `passes` that followed `recipe`.
+fn median_ms(passes: &[&Value], recipe: Option<u64>) -> Option<u64> {
+    let mut times: Vec<_> = passes
         .iter()
-        .filter(like)
+        .filter(|v| v["recipe_rev"].as_u64() == recipe)
         .filter_map(|v| v["wall_ms"].as_u64())
         .collect();
     times.sort_unstable();
     times.get(times.len() / 2).copied()
+}
+
+/// How long a run like `r` usually takes: the median of the passes that this
+/// host has of the same tests, by the recipe that `r` is about to follow.
+fn usual_ms(r: &Value, recipe: Option<u64>, runs: &[Value]) -> Option<u64> {
+    median_ms(&passes(r, runs.iter()), recipe)
+}
+
+/// The same for a run that waits. Its recipe is not read yet, so the one of the
+/// newest such pass counts. `runs` are in the order of their IDs.
+pub(super) fn usual_so_far<'a>(r: &Value, runs: impl Iterator<Item = &'a Value>) -> Option<u64> {
+    let passes = passes(r, runs);
+    let newest = passes.last()?;
+    median_ms(&passes, newest["recipe_rev"].as_u64())
 }
 
 /// State the usual length once. It is for readers alone, so nothing waits for
@@ -437,6 +456,12 @@ fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
         runs.push(other);
     }
     assert_eq!(of(&run, &runs), Some(300));
+    // Before the recipe is read, the one of the newest such pass counts.
+    assert_eq!(usual_so_far(&run, [].iter()), None);
+    let later = pass(40, &|v| v["recipe_rev"] = 8.into());
+    let mixed = [pass(300, &|_| {}), pass(500, &|_| {}), later];
+    assert_eq!(usual_so_far(&run, mixed[..2].iter()), Some(500));
+    assert_eq!(usual_so_far(&run, mixed.iter()), Some(40));
     // The names of a role's own tests say nothing beyond their build.
     let custom = |v: &mut Value| {
         v["kind"] = "custom".into();

@@ -3,6 +3,7 @@
 //! place there. A run that waits for the result of another is not in the
 //! line: it needs no place.
 use super::*;
+use crate::{config::Builder, driver::figures};
 
 /// How the reason starts where the run waits for another one, whose id follows.
 pub(super) const WAITS_FOR_RUN: &str = "waits for test run ";
@@ -12,66 +13,134 @@ pub(super) enum At {
     /// Every place of this host is taken.
     Place,
     Runs,
+    /// It runs in an extra place, which only short runs get.
+    Short,
+}
+
+/// How many runs may run at a time.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Limits {
+    slots: u32,
+    /// Places beside those for runs whose usual time is at most `short_minutes`.
+    short_slots: u32,
+    short_minutes: u32,
+}
+
+impl Limits {
+    /// By the host file alone, until the figures are followed.
+    pub(super) fn of_file(cfg: &Builder) -> Self {
+        Self {
+            slots: cfg.slots.unwrap_or(cfg.concurrency.max(1)),
+            short_slots: cfg.short_slots.unwrap_or(figures::SHORT_SLOTS),
+            short_minutes: cfg.short_minutes.unwrap_or(figures::SHORT_MINUTES),
+        }
+    }
+
+    /// By the figures in force, as `Lane::step_figures` reports them.
+    pub(super) fn of_figures(figures: &Value) -> Option<Self> {
+        let of = |name: &str| figures[name].as_u64().map(|n| n as u32);
+        Some(Self {
+            slots: of("slots")?,
+            short_slots: of("short_slots")?,
+            short_minutes: of("short_minutes")?,
+        })
+    }
 }
 
 struct Entry {
     id: String,
     gate: bool,
     at: At,
+    /// How long such a run usually takes here, once that is known.
+    usual_ms: Option<u64>,
 }
 
 /// Those that wait for a place are in the order in which they get one.
 #[derive(Default)]
 pub(super) struct Line {
     entries: Vec<Entry>,
-    slots: u32,
+    limits: Limits,
     pub(super) draining: bool,
     pub(super) returned: BTreeSet<String>,
     pub(super) starts: u64,
 }
 
 impl Line {
-    pub(super) fn new(slots: u32) -> Self {
+    pub(super) fn with(limits: Limits) -> Self {
         Self {
-            entries: Vec::new(),
-            slots,
+            limits,
             ..Self::default()
         }
     }
 
+    /// Ordinary places. The extra ones are never part of this.
     pub(super) fn limit(&self) -> u64 {
-        self.slots.into()
+        self.limits.slots.into()
     }
 
-    pub(super) fn resize(&mut self, slots: u32) -> bool {
-        std::mem::replace(&mut self.slots, slots) != slots
+    pub(super) fn resize(&mut self, limits: Limits) -> bool {
+        std::mem::replace(&mut self.limits, limits) != limits
     }
 
+    fn count(&self, at: At) -> usize {
+        self.entries.iter().filter(|e| e.at == at).count()
+    }
+
+    /// The runs in ordinary places, and those that wait.
     pub(super) fn counts(&self) -> (usize, usize) {
-        let used = self.entries.iter().filter(|e| e.at == At::Runs).count();
-        (used, self.entries.len() - used)
+        (self.count(At::Runs), self.count(At::Place))
     }
 
+    fn ids(&self, which: impl Fn(At) -> bool) -> Vec<&str> {
+        let those = self.entries.iter().filter(|e| which(e.at));
+        those.map(|e| e.id.as_str()).collect()
+    }
+
+    /// Every run that runs, in whichever place.
     pub(super) fn running(&self) -> Vec<&str> {
-        self.entries
-            .iter()
-            .filter(|e| e.at == At::Runs)
-            .map(|e| e.id.as_str())
-            .collect()
+        self.ids(|at| at != At::Place)
     }
 
+    pub(super) fn running_short(&self) -> Vec<&str> {
+        self.ids(|at| at == At::Short)
+    }
+
+    /// A run without a known time counts as long.
+    fn is_short(&self, entry: &Entry) -> bool {
+        let most = u64::from(self.limits.short_minutes) * 60_000;
+        entry.usual_ms.is_some_and(|ms| ms <= most)
+    }
+
+    /// An ordinary place goes to the first that waits. With none free, an extra one
+    /// goes to the first of the short ones.
     fn take(&mut self, id: &str) -> bool {
-        if self.draining || self.counts().0 >= self.slots as usize {
+        if self.draining {
             return false;
         }
-        let Some(next) = self.entries.iter_mut().find(|e| e.at == At::Place) else {
+        let at = if self.count(At::Runs) < self.limits.slots as usize {
+            At::Runs
+        } else if self.count(At::Short) < self.limits.short_slots as usize {
+            At::Short
+        } else {
             return false;
         };
-        if next.id != id {
+        let may = |e: &Entry| e.at == At::Place && (at == At::Runs || self.is_short(e));
+        let Some(next) = self.entries.iter().position(may) else {
+            return false;
+        };
+        if self.entries[next].id != id {
             return false;
         }
-        next.at = At::Runs;
+        self.entries[next].at = at;
         true
+    }
+
+    /// The usual time of a run in the line. Whether it is new.
+    fn learn(&mut self, id: &str, usual_ms: u64) -> bool {
+        let Some(own) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return false;
+        };
+        own.usual_ms.replace(usual_ms) != Some(usual_ms)
     }
 
     fn insert(&mut self, entry: Entry) {
@@ -102,7 +171,7 @@ impl Line {
             same.take_while(|e| e.id != id).count()
         };
         match own.at {
-            At::Runs => None,
+            At::Runs | At::Short => None,
             At::Place => {
                 let runs = if places == 1 { "run" } else { "runs" };
                 let why =
@@ -223,6 +292,7 @@ impl Worker {
             id: id.clone(),
             gate,
             at: At::Place,
+            usual_ms: None,
         };
         self.line.send_modify(|line| line.insert(entry));
         Turn {
@@ -233,15 +303,36 @@ impl Worker {
         }
     }
 
-    /// `acquire`, and until then the record states what the run waits for. A
-    /// hub that does not take that holds up no run.
+    /// `acquire`, and until then the record states what the run waits for, and
+    /// its usual time is looked up. A hub that is away holds up neither the
+    /// run nor those behind it.
     pub(super) async fn wait_for_place(
         &self,
         h: &dyn Hub,
+        r: &Value,
         turn: &Turn,
         cancel: &Cancel,
     ) -> Result<()> {
-        beside(turn.acquire(cancel), self.keep_stated(h, &turn.id)).await
+        let aside = async {
+            tokio::join!(self.keep_stated(h, &turn.id), self.learn_usual(h, r));
+        };
+        beside(turn.acquire(cancel), aside).await
+    }
+
+    /// Tell the line how long a run like `r` usually takes here, by the saved runs.
+    pub(super) async fn learn_usual(&self, h: &dyn Hub, r: &Value) {
+        let id = r["id"].as_str().unwrap_or_default();
+        let read = || async {
+            let runs = self.history(h).await?;
+            Ok(progress::usual_so_far(r, runs.values().map(|d| &d.value)))
+        };
+        match retry_unreachable(h, id, read).await {
+            Ok(Some(ms)) => {
+                self.line.send_if_modified(|line| line.learn(id, ms));
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(%id, %e, "usual length not known, the run counts as long"),
+        }
     }
 
     async fn keep_stated(&self, h: &dyn Hub, id: &str) {
@@ -249,7 +340,7 @@ impl Worker {
         let mut stated = None;
         let now = |line: &tokio::sync::watch::Receiver<Line>| {
             let current = line.borrow();
-            current.of(id, &self.lane.cfg.host, current.slots as usize)
+            current.of(id, &self.lane.cfg.host, current.limits.slots as usize)
         };
         loop {
             line.mark_unchanged();
@@ -274,12 +365,20 @@ impl Worker {
     }
 }
 
+#[cfg(test)]
+fn line(slots: u32) -> Line {
+    Line::with(Limits {
+        slots,
+        ..Limits::default()
+    })
+}
+
 #[test]
 fn queue_times_with_and_without_the_task_lock() {
     // One task on one host, in arrival order. The old task permit had to
     // be acquired before joining the host line and lasted until completion.
     fn waits(slots: u32, trace: &[(u64, u64)], task_lock: bool) -> Vec<u64> {
-        let mut line = Line::new(slots);
+        let mut line = self::line(slots);
         let mut ends = HashMap::<String, u64>::new();
         let mut next_start = 0;
         let mut waits = Vec::new();
@@ -290,6 +389,7 @@ fn queue_times_with_and_without_the_task_lock() {
                 id: id.clone(),
                 gate: false,
                 at: At::Place,
+                usual_ms: None,
             });
             loop {
                 ends.retain(|_, end| *end > start);
@@ -333,12 +433,13 @@ fn queue_times_with_and_without_the_task_lock() {
 
 #[test]
 fn each_run_that_waits_has_its_own_position_and_reason() {
-    let mut line = Line::new(1);
+    let mut line = self::line(1);
     for id in ["a", "b", "c"] {
         line.insert(Entry {
             id: id.into(),
             gate: false,
             at: At::Place,
+            usual_ms: None,
         });
     }
     assert!(line.take("a"));
@@ -357,12 +458,13 @@ fn each_run_that_waits_has_its_own_position_and_reason() {
 
 #[test]
 fn a_promoted_gate_cannot_take_a_place_released_during_drain() {
-    let mut line = Line::new(1);
+    let mut line = self::line(1);
     for id in ["active", "waiting"] {
         line.insert(Entry {
             id: id.into(),
             gate: false,
             at: At::Place,
+            usual_ms: None,
         });
         if id == "active" {
             assert!(line.take(id));
@@ -377,12 +479,13 @@ fn a_promoted_gate_cannot_take_a_place_released_during_drain() {
 
 #[test]
 fn gates_and_promoted_leaders_take_free_places_in_order() {
-    let mut line = Line::new(1);
+    let mut line = self::line(1);
     for id in ["used", "ordinary", "gate", "leader", "other", "second"] {
         line.insert(Entry {
             id: id.into(),
             gate: matches!(id, "gate" | "second"),
             at: At::Place,
+            usual_ms: None,
         });
         if id == "used" {
             assert!(line.take(id));
@@ -405,12 +508,13 @@ fn gates_and_promoted_leaders_take_free_places_in_order() {
 
 #[test]
 fn promoting_a_running_leader_keeps_its_place() {
-    let mut line = Line::new(2);
+    let mut line = self::line(2);
     for id in ["leader", "ordinary", "gate"] {
         line.insert(Entry {
             id: id.into(),
             gate: id == "gate",
             at: At::Place,
+            usual_ms: None,
         });
         if id == "leader" {
             assert!(line.take(id));
@@ -423,4 +527,86 @@ fn promoting_a_running_leader_keeps_its_place() {
     assert!(!line.take("ordinary"));
     line.leave("leader");
     assert!(line.take("ordinary"));
+}
+
+#[cfg(test)]
+fn short_line(short_slots: u32, runs: &[(&str, bool, Option<u64>)]) -> Line {
+    let mut line = Line::with(Limits {
+        slots: 1,
+        short_slots,
+        short_minutes: 6,
+    });
+    for &(id, gate, usual_ms) in runs {
+        line.insert(Entry {
+            id: id.into(),
+            gate,
+            at: At::Place,
+            usual_ms,
+        });
+    }
+    line
+}
+
+#[test]
+fn a_landing_check_takes_the_extra_place_before_an_older_short_run() {
+    let minute = Some(60_000);
+    let mut line = short_line(1, &[("long", false, None)]);
+    assert!(line.take("long"));
+    for (id, gate, usual_ms) in [
+        ("older", false, minute),
+        ("newer", false, minute),
+        ("long-gate", true, Some(6 * 60_000 + 1)),
+        ("gate", true, Some(6 * 60_000)),
+    ] {
+        line.insert(Entry {
+            id: id.into(),
+            gate,
+            at: At::Place,
+            usual_ms,
+        });
+    }
+    for id in ["long-gate", "older", "newer"] {
+        assert!(!line.take(id), "{id}");
+    }
+    assert!(line.take("gate"));
+    assert!(!line.take("older"));
+    assert_eq!(line.running(), ["gate", "long"]);
+    assert_eq!(line.running_short(), ["gate"]);
+    assert_eq!(line.counts(), (1, 3));
+    line.leave("gate");
+    assert!(!line.take("newer"));
+    assert!(line.take("older"));
+    // The ordinary place still goes to the first in the line, short or not.
+    line.leave("long");
+    assert!(!line.take("newer"));
+    assert!(line.take("long-gate"));
+}
+
+#[test]
+fn a_free_ordinary_place_is_used_before_an_extra_one() {
+    let minute = Some(60_000);
+    let mut line = short_line(1, &[("a", false, minute), ("b", false, minute)]);
+    assert!(!line.take("b"));
+    assert!(line.take("a"));
+    assert!(line.running_short().is_empty());
+    assert!(line.take("b"));
+    assert_eq!(line.running_short(), ["b"]);
+    // The extra place holds up nothing in the ordinary one.
+    line.leave("a");
+    line.insert(Entry {
+        id: "c".into(),
+        gate: false,
+        at: At::Place,
+        usual_ms: None,
+    });
+    assert!(line.take("c"));
+    line.draining = true;
+    line.leave("b");
+    line.insert(Entry {
+        id: "d".into(),
+        gate: false,
+        at: At::Place,
+        usual_ms: minute,
+    });
+    assert!(!line.take("d"));
 }

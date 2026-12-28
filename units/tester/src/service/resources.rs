@@ -357,8 +357,8 @@ impl Following {
     /// Another change of the document leaves it as it was.
     fn adopt(&mut self, h: &dyn Hub, set: Value, revision: Value) {
         let (figures, pool_bytes) = self.lane.step_figures();
-        if let Some(slots) = figures["slots"].as_u64() {
-            self.line.send_if_modified(|line| line.resize(slots as u32));
+        if let Some(limits) = line::Limits::of_figures(&figures) {
+            self.line.send_if_modified(|line| line.resize(limits));
         }
         let before = &self.good;
         if before["figures"] == figures && before["set"] == set {
@@ -394,6 +394,7 @@ impl Following {
             "used":used, "waiting":waiting, "host":self.lane.cfg.host,
             "in_force":self.good, "refused":self.refused, "unknown":self.unknown,
             "slot_pid":std::process::id(), "running":line.running(),
+            "running_short":line.running_short(),
             "draining":line.draining, "step_starts":line.starts,
             "queue_stall_seconds":self.lane.cfg.queue_stall_seconds,
         });
@@ -661,6 +662,143 @@ mod tests {
         drop(second);
         third.acquire(&cancel).await.unwrap();
         assert_eq!(w.line.borrow().counts(), (1, 0));
+    }
+
+    /// Runs that wait while a long one has the only ordinary place, and saved passes of
+    /// their units, which took `minutes`.
+    struct Queue {
+        site: Site,
+        w: Worker,
+        following: Following,
+        cancel: Cancel,
+        long: line::Turn,
+    }
+
+    impl Queue {
+        async fn new(passes: &[(&str, u64)]) -> Self {
+            let site = Site::new();
+            let w = site.start();
+            for (n, (unit, minutes)) in passes.iter().enumerate() {
+                let mut pass = Self::record(&format!("20261217-181500-{n:06}"), unit);
+                pass["status"] = "pass".into();
+                pass["wall_ms"] = (minutes * 60_000).into();
+                let name = key(field(&pass, "id").unwrap());
+                site.h.doc_create(&name, pass).await.unwrap();
+            }
+            let cancel = Cancel::default();
+            let long = w.enter("long");
+            long.acquire(&cancel).await.unwrap();
+            let following = Following::new(&w);
+            let mut queue = Self {
+                site,
+                w,
+                following,
+                cancel,
+                long,
+            };
+            queue.rules(json!({})).await;
+            queue
+        }
+
+        fn record(id: &str, unit: &str) -> Value {
+            json!({"id":id,"host":"test-a","repo":"demo","unit":unit,"platform":"linux",
+                "arch":"x86_64","kind":"release","purpose":"ready","recipe_rev":7,
+                "asked":{"event":{}}})
+        }
+
+        async fn rules(&mut self, tester: Value) {
+            self.site.set(tester).await;
+            let doc = self.site.h.doc_get(RULES).await.unwrap();
+            let h = self.site.h.as_ref();
+            self.following.take(h, doc.as_ref()).await.unwrap();
+        }
+
+        /// A queued run of `unit` in the line, with its usual time looked up.
+        async fn waits(&self, n: u32, unit: &str) -> line::Turn {
+            let mut r = Self::record(&format!("20261218-181500-{n:06}"), unit);
+            r["status"] = "queued".into();
+            let turn = self.w.enter_run(field(&r, "id").unwrap(), false);
+            self.w.learn_usual(self.site.h.as_ref(), &r).await;
+            turn
+        }
+
+        fn starts(&self, turn: &line::Turn) -> bool {
+            let now = futures::FutureExt::now_or_never(turn.acquire(&self.cancel));
+            now.is_some_and(|taken| taken.is_ok())
+        }
+
+        async fn shown(&mut self) -> Value {
+            self.following.show(self.site.h.as_ref()).await;
+            self.site.row().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_run_starts_beside_the_long_ones_and_is_shown() {
+        let mut q = Queue::new(&[("quick", 2)]).await;
+        let id = "20261218-181500-000001";
+        let mut r = Queue::record(id, "quick");
+        r["status"] = "queued".into();
+        q.site.h.doc_create(&key(id), r.clone()).await.unwrap();
+        let turn = q.w.enter_run(id, false);
+        // The way that a run goes: it learns its usual time while it waits.
+        q.w.wait_for_place(q.site.h.as_ref(), &r, &turn, &q.cancel)
+            .await
+            .unwrap();
+        let row = q.shown().await;
+        assert_eq!(row["used"], 1);
+        assert_eq!(row["waiting"], 0);
+        assert_eq!(row["running"], json!(["long", id]));
+        assert_eq!(row["running_short"], json!([id]));
+        assert_eq!(row["in_force"]["figures"]["short_slots"], 1);
+        assert_eq!(row["in_force"]["figures"]["short_minutes"], 6);
+        drop(turn);
+        assert_eq!(q.shown().await["running_short"], json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_short_runs_share_one_extra_place_in_turn() {
+        let q = Queue::new(&[("quick", 2)]).await;
+        let first = q.waits(1, "quick").await;
+        let second = q.waits(2, "quick").await;
+        assert!(!q.starts(&second));
+        assert!(q.starts(&first));
+        assert!(!q.starts(&second));
+        drop(first);
+        assert!(q.starts(&second));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_without_a_known_time_or_with_a_long_one_waits_for_an_ordinary_place() {
+        let mut q = Queue::new(&[("slow", 7), ("quick", 2)]).await;
+        let unknown = q.waits(1, "new").await;
+        let slow = q.waits(2, "slow").await;
+        assert!(!q.starts(&unknown));
+        assert!(!q.starts(&slow));
+        // A longer limit counts at once, also for a run that waits already.
+        q.rules(json!({"short_minutes":{"test-a":7}})).await;
+        assert!(!q.starts(&unknown));
+        assert!(q.starts(&slow));
+        drop(std::mem::replace(&mut q.long, unknown));
+        assert!(q.starts(&q.long));
+        assert_eq!(q.w.line.borrow().counts(), (1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_extra_places_let_the_short_run_in_one_finish() {
+        let mut q = Queue::new(&[("quick", 2)]).await;
+        let first = q.waits(1, "quick").await;
+        assert!(q.starts(&first));
+        q.rules(json!({"short_slots":{"test-a":0}})).await;
+        let row = q.shown().await;
+        assert_eq!(row["running_short"], json!(["20261218-181500-000001"]));
+        assert_eq!(row["in_force"]["figures"]["short_slots"], 0);
+        let second = q.waits(2, "quick").await;
+        assert!(!q.starts(&second));
+        drop(first);
+        assert!(!q.starts(&second));
+        q.rules(json!({})).await;
+        assert!(q.starts(&second));
     }
 
     #[tokio::test(start_paused = true)]
