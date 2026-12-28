@@ -1934,8 +1934,8 @@ async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     }
     h.publish(draft).await?;
     if judged(r)
-        && (r["test"].is_null() || r["status"] == "fail")
         && let Some(seat) = seat
+        && (r["test"].is_null() || (r["status"] == "fail" && matches!(seat, Seat::Worker { .. })))
     {
         if body["status"] == "fail"
             && body["host"] == lane.cfg.host

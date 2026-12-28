@@ -137,10 +137,20 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
     let header = format!("Diff in {}:10:", file.display());
     let outside = ["/", "home", "/other/private.txt"].concat();
     let log = format!(
-        "{header}\n-fn f(){{}}\n+fn f() {{}}\nartifact {outside}\npassword=&quot;SAMPLE_CREDENTIAL&quot;\n"
+        "{header}\n-fn f(){{}}\n+fn f() {{}}\nartifact {outside}\npassword=&quot;SAMPLE_CREDENTIAL&quot;\n{}",
+        "+formatting output\n".repeat(crate::log::MAX as usize / 12),
+    );
+    let diagnostic = format!(
+        "compiler failure at {}:12\ntoken=SAMPLE_CREDENTIAL\n",
+        checkout.join("src/lib.rs").display()
+    );
+    let compiler_log = format!(
+        "{diagnostic}{}finished compiler output\n",
+        "trailing compiler output\n".repeat(crate::log::MAX as usize / 12),
     );
     let steps = json!([
         {"name":"fmt","status":"fail","exit":1},
+        {"name":"compile","status":"fail","exit":1},
         {"name":"missing","status":"fail","exit":1},
         {"name":"prior","status":"pass","exit":0},
     ]);
@@ -152,7 +162,7 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
             "test":{"release":true},
             "steps":steps,
             "errors":[{
-                "step":"fmt", "message":"formatting differs", "count":1, "start":0, "end":header.len()
+                "step":"compile", "message":"compiler failure", "count":1, "start":0, "end":diagnostic.len() - 1
             }]
         }),
     )
@@ -165,6 +175,7 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
     }
     crate::store::write_final(&dir, &summary).unwrap();
     std::fs::write(dir.join("fmt.log"), log).unwrap();
+    std::fs::write(dir.join("compile.log"), compiler_log).unwrap();
     std::fs::write(dir.join("prior.log"), "output from a passing step").unwrap();
     producer
         .lane
@@ -187,18 +198,55 @@ async fn a_recovered_ready_failure_sends_the_format_diff_to_its_worker() {
     assert!(event.body.get("failure_logs").is_none());
     let record = get(h.as_ref(), id).await.unwrap();
     assert!(record.value.get("failure_logs").is_none());
-    assert_eq!(
-        note.body["failure_logs"],
-        json!([{
-            "step":"fmt",
-            "text": concat!(
-                "formatting differs\n",
-                "Diff in src/some file.rs:10:\n",
-                "-fn f(){}\n+fn f() {}\n",
-                "artifact [redacted]\n[redacted]\n"
-            )
-        }])
+    let [format, compile] = &note.body["failure_logs"].as_array().unwrap()[..] else {
+        panic!("{}", note.body["failure_logs"]);
+    };
+    assert_eq!(format["step"], "fmt");
+    let format = format["text"].as_str().unwrap();
+    assert!(
+        format.starts_with(concat!(
+            "Diff in src/some file.rs:10:\n",
+            "-fn f(){}\n+fn f() {}\n",
+            "artifact [redacted]\n[redacted]\n",
+        )),
+        "{format}"
     );
+    assert_eq!(compile["step"], "compile");
+    let compile = compile["text"].as_str().unwrap();
+    assert!(
+        compile.starts_with("compiler failure at src/lib.rs:12\n[redacted]\n"),
+        "{compile}"
+    );
+    assert!(compile.ends_with("finished compiler output\n"), "{compile}");
+    assert!(format.len() + compile.len() <= 24 << 10);
+    assert!(
+        !note.body["failure_logs"]
+            .to_string()
+            .contains("SAMPLE_CREDENTIAL")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_build_with_a_test_plan_gives_only_the_event_to_other_seats() {
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    for recipient in [
+        json!({"notify":"desk"}),
+        json!({"notify_parts":{"kind":"topic","name":"desk","repo":"demo","issue":7}}),
+    ] {
+        let (memory, h) = hub();
+        let mut row = record(FIRST, "fail");
+        row["test"] = json!({"release":true});
+        row.as_object_mut()
+            .unwrap()
+            .extend(recipient.as_object().unwrap().clone());
+        h.doc_create(&key(FIRST), row.clone()).await.unwrap();
+        publish(h.as_ref(), &row, &worker.lane).await.unwrap();
+        let [event] = &memory.stored()[..] else {
+            panic!("{:?}", memory.sent_calls());
+        };
+        assert_eq!(event.decode().unwrap().env.kind, "evt.builder.built");
+    }
 }
 
 /// The tester sends the note of a build that passed, by the event alone.
