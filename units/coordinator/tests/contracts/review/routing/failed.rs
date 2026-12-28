@@ -208,30 +208,41 @@ async fn recovering_a_sent_retry_clears_only_the_superseded_order() {
     }
 }
 
-#[tokio::test]
-async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_review() {
-    let (p, unit, ctx, first) = quota::reviewing(false).await;
-    let answering = p.answer_requests(&unit).await;
-    let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
-    push.body["files"] = pr(0, "opened-with-files", HEAD, Some(12)).body["files"].clone();
-    push.body["whole"] = json!(true);
+/// The turn that moved the head from HEAD to NEXT.
+fn next_writer() -> Message {
     let mut w = writer(0);
     w.body["id"] = json!("20261220T090000Z-next");
     w.body["start_head"] = json!(HEAD);
     w.body["end_head"] = json!(NEXT);
     w.body["family"] = json!("gpt");
-    let events = [
+    w
+}
+
+/// The forge states NEXT, then its `writer` ends if it has not yet, then its
+/// Ready comes.
+async fn next_head(p: &Player, ctx: &Ctx, writer: Option<Message>) {
+    let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
+    push.body["files"] = pr(0, "opened-with-files", HEAD, Some(12)).body["files"].clone();
+    push.body["whole"] = json!(true);
+    let mut events = vec![
         push,
         pr(0, "read", NEXT, Some(12)),
         pr(0, "unlabelled", NEXT, None),
-        w,
-        ready(0, NEXT, Some(40)),
     ];
+    events.extend(writer);
+    events.push(ready(0, NEXT, Some(40)));
     for (i, mut m) in events.into_iter().enumerate() {
         m.env.id = format!("next-head-{i}");
-        inject(&p, &mut m);
-        play(&ctx, &m).await;
+        inject(p, &mut m);
+        play(ctx, &m).await;
     }
+}
+
+#[tokio::test]
+async fn a_superseded_checkout_failure_does_not_offer_again_for_the_queued_review() {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    next_head(&p, &ctx, Some(next_writer())).await;
     let notes = asks(&p);
     assert_eq!(notes.len(), 2, "{:?}", one(&ctx).await.choice);
     let replacement = &notes[1];
@@ -1248,37 +1259,69 @@ async fn a_completed_ready_override_supersedes_an_old_quota_end() {
 const MENDED: &str = "1111111111111111111111111111111111111111";
 const UNSENT: &str = "the merge lost lines of main in src/a.rs";
 
-/// The turn that took in the release pass at this head, and sent no Ready.
-async fn unsent_ready(p: &Player, id: &str, head: &str) -> Message {
+/// The release pass at this head is with the author, in this turn. The bridge's
+/// notice of it names the ask that it answers, unless it was `matched` to none.
+async fn passed(p: &Player, id: &str, head: &str, matched: bool) -> Value {
     let seat = serde_json::from_value::<Seat>(worker().unwrap()).unwrap();
     let pass = event("roles/note.test.v1.examples/ok/ready-pass", 0);
     let (mut about, mut body) = (pass.env.about.unwrap(), pass.body);
     about.head = Some(head.into());
     body["head"] = json!(head);
+    let ask = about.ask.clone().filter(|_| matched);
     let note = format!("pass-{id}");
     let draft = Draft::new("note.test", body).id(note.clone()).about(about);
     let tester = p.connect("tester.tester-a");
     let sent = tester.send_note_to(&seat, draft).await.unwrap();
+
+    let example = "bridge/evt.bridge.note.v1.examples/ok/ended-turn-custom-test-with-ask";
+    let mut notice = event(example, 0);
+    let turn = format!("20261220T100000Z-host-a-{id}");
+    notice.env.id = format!("note-{turn}");
+    let about = notice.env.about.as_mut().unwrap();
+    (about.repo, about.issue, about.ask) = (Some("demo".into()), Some(12), ask);
+    notice.body["note"] = json!(note);
+    notice.body["seat"] = worker().unwrap();
+    notice.body["task"] = json!({"repo":"demo","issue":12});
+    notice.body["turn"] = json!(turn);
+    inject(p, &mut notice);
+    if matched {
+        revise(p, "bridge.host-a", IMPL, |d| d["asks"] = json!([])).await;
+    }
+    json!({"id":note,"seq":sent.place.seq,"kind":"test","from":"tester"})
+}
+
+/// A turn with this release pass, which can write nothing.
+fn with_pass(m: &mut Message, row: Value, head: &str) {
+    m.body["note"] = json!({"seq":row["seq"],"kind":"test","from":"tester"});
+    m.body["notes"] = json!([row]);
+    m.body["start_head"] = json!(head);
+    m.body["end_head"] = json!(head);
+    m.body["can_write"] = json!(false);
+}
+
+/// The turn that took in the release pass at this head, and sent no Ready.
+async fn unsent_ready(p: &Player, id: &str, head: &str, matched: bool) -> Message {
+    let row = passed(p, id, head, matched).await;
     failed(p, id, |m| {
-        let row = json!({"id":note,"seq":sent.place.seq,"kind":"test","from":"tester"});
-        m.body["note"] = json!({"seq":row["seq"],"kind":"test","from":"tester"});
-        m.body["notes"] = json!([row]);
-        m.body["start_head"] = json!(head);
-        m.body["end_head"] = json!(head);
-        m.body["can_write"] = json!(false);
+        with_pass(m, row, head);
         m.body["error"] = json!(UNSENT);
     })
 }
 
-/// The author's clean turn on this send-back moved the head.
+/// The author's turn on this send-back moved the head and asked for a Ready
+/// build, whose ask the bridge has. The note of the send-back is not over yet.
 async fn moved(p: &Player, ctx: &Ctx, id: &str, back: &Message, heads: [&str; 2]) {
+    revise(p, "bridge.host-a", IMPL, |d| {
+        d["asks"] = json!([{"id":"req-0104-7c1e","kind":"build","purpose":"ready",
+            "ref":"20261219-085000-4c2a19"}]);
+    })
+    .await;
     let end = turn(p, "ended", id, |m| {
         m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
         m.body["start_head"] = json!(heads[0]);
         m.body["end_head"] = json!(heads[1]);
     });
     play(ctx, &end).await;
-    crate::step::over(p, back).await;
 }
 
 /// The author has mended the findings, and asked for a Ready build.
@@ -1291,86 +1334,140 @@ async fn mended() -> (Player, UnitToml, Ctx, Message, Answering) {
     play(&ctx, &finding).await;
     let back = all(&p, "note.sendback").pop().unwrap();
     moved(&p, &ctx, "mend", &back, [HEAD, MENDED]).await;
+    crate::step::over(&p, &back).await;
     (p, unit, ctx, back, answering)
 }
 
+/// The one report of a turn that sent no Ready.
+fn no_ready_told(p: &Player, end: &Message, head: &str, parts: &[&str]) {
+    let said = told(p).pop().unwrap();
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    assert_eq!(said.body["trigger"], end.place.seq);
+    let about = said.env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(head));
+    for part in [head, UNSENT].iter().chain(parts) {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+}
+
 /// #6593: findings, mend, passing build, failed turn, repeated request, new
-/// head, Ready. The repeat says why no Ready went out, and the Ready of the new
-/// head starts its review.
+/// head, Ready. The first turn that sends no Ready is told at once, and its
+/// request goes out again. The Ready that the worker's next pass makes starts
+/// the review of the new head, also while the repeat is not over.
 #[tokio::test]
 async fn a_ready_after_a_failed_ready_turn_starts_the_review_of_its_head() {
-    let (mut p, unit, ctx, back, answering) = mended().await;
-    let end = unsent_ready(&p, "unsent-1", MENDED).await;
-    for _ in 0..2 {
-        play(&ctx, &end).await;
-        assert_eq!(all(&p, "note.sendback").len(), 2);
-        assert!(told(&p).is_empty(), "{:?}", told(&p));
-    }
-    let again = all(&p, "note.sendback").pop().unwrap();
-    // It keeps the send-back that it repeats.
-    let about = again.env.about.as_ref().unwrap();
-    assert_eq!(about.head.as_deref(), Some(HEAD));
-    let shown = again.body["text"].as_str().unwrap();
-    assert!(shown.starts_with(back.body["text"].as_str().unwrap()));
-    for part in [MENDED, UNSENT, "no Ready of that head went out"] {
-        assert!(shown.contains(part), "{part}: {shown}");
-    }
-    let step = decisions(&p, "assign").pop().unwrap();
-    assert_eq!(step.body["rule"], "failed-turn-again");
+    for in_force in [true, false] {
+        let (mut p, unit, ctx, back, answering) = mended().await;
+        let end = unsent_ready(&p, "unsent-1", MENDED, true).await;
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            let out = (all(&p, "note.sendback").len(), told(&p).len());
+            assert_eq!(out, (2, 1));
+        }
+        no_ready_told(&p, &end, MENDED, &["gets its last request again"]);
+        let again = all(&p, "note.sendback").pop().unwrap();
+        // It keeps the send-back that it repeats.
+        let about = again.env.about.as_ref().unwrap();
+        assert_eq!(about.head.as_deref(), Some(HEAD));
+        let shown = again.body["text"].as_str().unwrap();
+        assert!(shown.starts_with(back.body["text"].as_str().unwrap()));
+        for part in [MENDED, UNSENT, "no Ready of that head went out"] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        let step = decisions(&p, "assign").pop().unwrap();
+        assert_eq!(step.body["rule"], "failed-turn-again");
 
-    moved(&p, &ctx, "next", &again, [MENDED, NEXT]).await;
-    let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
-    push.body["whole"] = json!(true);
-    let events = [
-        push,
-        pr(0, "read", NEXT, Some(12)),
-        pr(0, "unlabelled", NEXT, None),
-        ready(0, NEXT, Some(40)),
-    ];
-    for (i, mut m) in events.into_iter().enumerate() {
-        m.env.id = format!("next-head-{i}");
-        inject(&p, &mut m);
-        play(&ctx, &m).await;
+        moved(&p, &ctx, "next", &again, [MENDED, NEXT]).await;
+        if !in_force {
+            crate::step::over(&p, &again).await;
+        }
+        assert_eq!(asks(&p).len(), 1);
+        // The pass of that request starts the turn that makes the Ready.
+        let row = passed(&p, "sent", NEXT, true).await;
+        next_head(&p, &ctx, None).await;
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 2, "{:?}", one(&ctx).await.choice);
+        let about = notes[1].env.about.as_ref().unwrap();
+        assert_eq!(about.head.as_deref(), Some(NEXT));
+        let sent = turn(&p, "ended", "sent", |m| with_pass(m, row, NEXT));
+        play(&ctx, &sent).await;
+        let out = (all(&p, "note.sendback").len(), told(&p).len());
+        assert_eq!((asks(&p).len(), out), (2, (2, 1)), "{in_force}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
-    let notes = asks(&p);
-    assert_eq!(notes.len(), 2, "{:?}", one(&ctx).await.choice);
-    let about = notes[1].env.about.as_ref().unwrap();
-    assert_eq!(about.head.as_deref(), Some(NEXT));
-    assert!(told(&p).is_empty(), "{:?}", told(&p));
-    assert!(answering.findings().is_empty());
-    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 /// #6593: the clean turn between them asked for the Ready, and does not set the
 /// count back.
 #[tokio::test]
-async fn a_second_ready_that_does_not_go_out_is_told_with_its_head_and_reason() {
+async fn a_second_ready_that_does_not_go_out_is_told_and_not_run_again() {
     let (mut p, unit, ctx, _, answering) = mended().await;
-    play(&ctx, &unsent_ready(&p, "unsent-1", MENDED).await).await;
+    play(&ctx, &unsent_ready(&p, "unsent-1", MENDED, true).await).await;
+    assert_eq!(told(&p).len(), 1);
     let again = all(&p, "note.sendback").pop().unwrap();
     moved(&p, &ctx, "next", &again, [MENDED, NEXT]).await;
-    assert!(told(&p).is_empty(), "{:?}", told(&p));
+    crate::step::over(&p, &again).await;
 
-    let end = unsent_ready(&p, "unsent-2", NEXT).await;
+    let end = unsent_ready(&p, "unsent-2", NEXT, true).await;
     for _ in 0..2 {
         play(&ctx, &end).await;
-        assert_eq!(all(&p, "note.sendback").len(), 2);
-        assert_eq!(told(&p).len(), 1);
+        let out = (all(&p, "note.sendback").len(), told(&p).len());
+        assert_eq!(out, (2, 2));
     }
-    let said = told(&p).remove(0);
-    assert_eq!(said.body["rule"], "turn-failed");
-    assert_eq!(said.body["to"], "controller");
-    assert_eq!(said.body["trigger"], end.place.seq);
-    let about = said.env.about.as_ref().unwrap();
-    assert_eq!(about.head.as_deref(), Some(NEXT));
-    for part in [
-        NEXT,
-        UNSENT,
-        "2 times since its last Ready",
-        "override step demo#12 assign",
-    ] {
-        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
-    }
+    let parts = ["2 times since its last Ready", "override step demo#12 assign"];
+    no_ready_told(&p, &end, NEXT, &parts);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// #6593: a pass that the bridge matched to no ask is news. Its turn owed no
+/// Ready, so it is repeated as any failed turn and nothing is counted or told.
+#[tokio::test]
+async fn a_failed_turn_with_an_unmatched_pass_owed_no_ready() {
+    let (p, _, ctx, back, answering) = mended().await;
+    for n in 1..=2 {
+        let end = unsent_ready(&p, &format!("news-{n}"), MENDED, false).await;
+        play(&ctx, &end).await;
+        let sent = all(&p, "note.sendback");
+        assert_eq!((sent.len(), told(&p).len()), (n + 1, 0));
+        assert_eq!(sent[n].body, back.body);
+        crate::step::over(&p, &sent[n]).await;
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// #6593: a repeat that waits is not sent once a newer head is Ready.
+#[tokio::test]
+async fn a_ready_of_a_new_head_takes_the_place_of_a_waiting_repeat() {
+    let (p, unit, ctx, first) = quota::reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut finding = receipt(&first, 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    play(&ctx, &finding).await;
+    let back = all(&p, "note.sendback").pop().unwrap();
+    let end = turn(&p, "ended", "busy-back", |m| {
+        in_use(m);
+        m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+    });
+    play(&ctx, &end).await;
+    let mut wake = decisions(&p, "park")
+        .into_iter()
+        .find(|m| m.body["rule"] == "not-run")
+        .unwrap();
+    next_head(&p, &ctx, Some(next_writer())).await;
+    assert_eq!(asks(&p).len(), 2, "{:?}", one(&ctx).await.choice);
+
+    p.clock.advance(chrono::Duration::seconds(60));
+    wake.env.id = "busy-back-due".into();
+    wake.body["rule"] = json!("run-again");
+    wake.body["action"] = json!("again");
+    inject(&p, &mut wake);
+    for _ in 0..2 {
+        play(&ctx, &wake).await;
+    }
+    assert_eq!((all(&p, "note.sendback").len(), asks(&p).len()), (1, 2));
+    assert!(answering.findings().is_empty());
 }

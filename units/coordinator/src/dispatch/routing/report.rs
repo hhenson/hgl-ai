@@ -97,7 +97,9 @@ enum Halt {
         head: String,
         /// How many such turns since its last Ready.
         times: usize,
-        /// What the task waits for now.
+        /// The request of its worker goes out again.
+        again: bool,
+        /// What the task waits for, if it does not.
         next: Option<String>,
     },
     /// A person or the controller ended its turn.
@@ -330,6 +332,7 @@ impl Halted {
             Halt::Unready {
                 head: passed,
                 times,
+                again,
                 next,
             } => {
                 let outcome = b["outcome"].as_str().unwrap_or_default();
@@ -340,7 +343,11 @@ impl Halted {
                 if times > 1 {
                     what += &format!(", {times} times since its last Ready");
                 }
-                what += ", and it is not run again";
+                what += if again {
+                    ". The worker gets its last request again, with this reason"
+                } else {
+                    ", and it is not run again"
+                };
                 if let Some(next) = next {
                     what += &format!(". Repair the cause first, then {next}");
                 }
@@ -625,15 +632,31 @@ impl Handling<'_> {
             }
         }
         if let Halt::Failed { tries } = &mut halt {
-            if Box::pin(self.turn_again(hub, row, m, &worker)).await? {
+            let again = Box::pin(self.turn_again(hub, row, m, &worker)).await?;
+            let last = row.failures.get(&worker.role);
+            let unready = match last.and_then(|f| f.unready_at(at)) {
+                Some(times) => {
+                    let head = self.without_ready(hub, row, &m.body, &worker).await?;
+                    head.map(|head| (head, times))
+                }
+                None => None,
+            };
+            if again && unready.is_none() {
                 return Ok(());
             }
-            let last = row.failures.get(&worker.role);
             *tries = last.map_or(0, |f| f.tries);
             let repeated = last.and_then(|f| failed::repeated(f, &m.body));
             let prep_again = failed::prep_failed(&m.body)
                 && last.is_some_and(|f| f.unprepared >= failed::UNPREPARED);
-            if failed::not_run(&m.body)
+            if let Some((head, times)) = unready {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Unready {
+                    head,
+                    times,
+                    again,
+                    next: next.filter(|_| !again),
+                };
+            } else if failed::not_run(&m.body)
                 && (failed::busy(&m.body) || prep_again || repeated.is_none())
             {
                 let times = last.map_or(0, |f| {
@@ -651,11 +674,6 @@ impl Handling<'_> {
             } else if let Some(times) = repeated {
                 let next = row.next_step(hub, &worker, &m.body).await?;
                 halt = Halt::Repeated { times, next };
-            } else if let Some(times) = last.and_then(|f| f.unready_at(at))
-                && let Some(head) = self.without_ready(hub, row, &m.body, &worker).await?
-            {
-                let next = row.next_step(hub, &worker, &m.body).await?;
-                halt = Halt::Unready { head, times, next };
             }
         }
         if let Halt::Idle { owed, .. } = &mut halt
@@ -709,8 +727,10 @@ impl Handling<'_> {
                     .owed_review(hub, &worker, &m.body["notes"])
                     .await?
                     .is_none();
+            // It goes on by itself, so there is no turn for the controller to give.
+            let goes_on = matches!(halt, Halt::Unready { again: true, .. });
             match to {
-                to if replaced_checkout => Decides::Control(to),
+                to if replaced_checkout || goes_on => Decides::Control(to),
                 Some(to) if held.is_some() && served => Decides::Again(to),
                 to if held.is_some() => Decides::Control(to),
                 to => {

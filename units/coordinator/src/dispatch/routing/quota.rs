@@ -144,8 +144,32 @@ async fn result_note(
     Ok(note.map(|note| (kind, note)))
 }
 
-/// The head of the release pass of a Ready build that this turn took in. Such a
-/// turn runs no model: it sends the Ready of that head, or nothing.
+/// Whether the bridge found this note to answer an ask of the turn's worker. Its
+/// notice of the turn names the ask only where the reply was matched and proven.
+async fn answers_ask(hub: &dyn Hub, turn: &Value, note: &Message) -> Result<bool> {
+    let Some(id) = turn["id"].as_str() else {
+        return Ok(false);
+    };
+    // As the bridge makes it (units/bridge/src/completion.rs, `notice_id`).
+    let mut notice = format!("note-{id}");
+    if !hgl_ai_kit::hub::is_id(&notice) {
+        notice = format!("note-{:x}", Sha256::digest(id));
+    }
+    let ask = |m: &Message| m.env.about.as_ref().and_then(|a| a.ask.clone());
+    Ok(hub.fetch(&notice).await?.is_some_and(|m| {
+        m.env.kind == "evt.bridge.note"
+            && m.env.sender.starts_with("bridge.")
+            && m.body["turn"] == *id
+            && m.body["seat"] == turn["seat"]
+            && m.body["note"] == note.env.id
+            && ask(&m).is_some()
+            && ask(&m) == ask(note)
+    }))
+}
+
+/// The head of the Ready that this turn owed: it took in the release pass of the
+/// Ready build that its worker waited for. Such a turn runs no model. A pass that
+/// answers no ask is news, and its turn owes nothing.
 pub(super) async fn ready_pass(
     hub: &dyn Hub,
     turn: &Value,
@@ -156,7 +180,8 @@ pub(super) async fn ready_pass(
             continue;
         };
         let b = &note.body;
-        if b["kind"] == "release" && b["purpose"] == "ready" && b["status"] == "pass" {
+        let passed = b["kind"] == "release" && b["purpose"] == "ready" && b["status"] == "pass";
+        if passed && answers_ask(hub, turn, &note).await? {
             return Ok(b["head"].as_str().map(str::to_owned));
         }
     }
@@ -282,6 +307,18 @@ pub(super) fn took_notes_after(doc: &Value, turn: &Value) -> bool {
         .take_while(|t| t["id"] != *turn);
     // A round end alone names no note.
     later.any(|t| t["notes"].as_array().is_some_and(|n| !n.is_empty()))
+}
+
+impl Row {
+    /// Whether a Ready of another head than this send-back's came after the turn
+    /// that left it, and is in hand. Its review is next, and not the older one.
+    fn ready_since(&self, request: &Resent) -> bool {
+        self.review.newest_ready().is_some_and(|(at, head)| {
+            at.seq > request.at
+                && request.head.as_deref() != Some(head)
+                && self.in_hand(Some(head))
+        })
+    }
 }
 
 impl Handling<'_> {
@@ -476,7 +513,9 @@ impl Handling<'_> {
         let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
             return Ok(());
         };
-        if spent.request.kind == "note.sendback" && j.row.review.awaits_record() {
+        if spent.request.kind == "note.sendback"
+            && (j.row.review.awaits_record() || j.row.ready_since(&spent.request))
+        {
             j.row.spent = None;
             *rev = j.save(hub, Some(*rev)).await?;
             return Ok(());

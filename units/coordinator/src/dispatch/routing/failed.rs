@@ -20,8 +20,9 @@
 //!
 //! The turn that takes in the release pass of a Ready build sends the Ready, and
 //! runs no model (#6593). If it fails, the implementor is told so with its
-//! request. The turn after that can end clean and still give no Ready, so these
-//! are counted from Ready to Ready, and the controller is told of the second.
+//! request, and the controller is told at once. The turn after that can end clean
+//! and still give no Ready, so these are counted from Ready to Ready, and the
+//! second is not run again.
 //!
 //! A turn that a person or the controller ended is settled (#4254), as one that
 //! a bind displaced is: it is told at once and never run again.
@@ -89,7 +90,7 @@ pub(in crate::dispatch) struct Pause {
 /// How many turns in a row that end `prep-failed` are reported.
 pub(super) const UNPREPARED: usize = 2;
 
-/// How many turns that sent no Ready are reported.
+/// After how many turns that sent no Ready the request does not go out again.
 const UNREADY: usize = 2;
 
 /// How many failed turns of a reviewer with the same reason are reported.

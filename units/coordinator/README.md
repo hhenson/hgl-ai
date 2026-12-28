@@ -1211,9 +1211,19 @@ The turn that takes in the release pass of a Ready build runs no model: it sends
 the Ready, or fails (#6593). If it fails and no Ready of that head is in hand, the
 implementor's last request goes out again as above. Its text then ends with the head
 that passed and the turn's error, masked and cut, since the request alone is the
-older review. A clean turn does not set the count of these back, as the worker can
-end clean each time and still give no Ready. Only a Ready does. The second in a row
-gives the `turn-failed` escalation at once, with the head and the error.
+older review. The first one already gives the `turn-failed` escalation at once, with
+the head and the error, and says that the request goes out again. The second in a row
+gives it too, and no note. A clean turn does not set the count of these back, as the
+worker can end clean each time and still give no Ready. Only a Ready does.
+
+That a turn owed a Ready is taken from the bridge's notice of its note
+(`evt.bridge.note`), which names the ask only where the reply was matched. A release
+pass that answers no ask is news, and its turn fails as any other. A release pass
+that comes while a question to the owner is open makes no Ready either, but its turn
+ends clean and the question is what the task waits for: that is no failure.
+
+A send-back that is to be repeated and is not out yet is dropped when a Ready of
+another head is in hand: the review of that head is next.
 
 A failed turn is not run again, and is told at once, if it took in no note, if
 its binding is no longer in force, if the implementor's Ready is in hand or
