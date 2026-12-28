@@ -834,7 +834,9 @@ impl Proofs {
             Some(at) if one_evt(at.origin, s.origin) => [None, Some((at.seq, s.origin))],
             // Its place says nothing of an EVT that it is not known to be of.
             Some(at) if at.origin.is_none() => [None, Some(own)],
-            Some(at) => [Some((at.seq, at.origin)), Some(own)],
+            // Its own can still be read, and hold more than this proof needs. What
+            // is missing of the other must not keep that from being read.
+            Some(at) => [Some(own), Some((at.seq, at.origin))],
         };
         parts.into_iter().flatten().find_map(|(from, evt)| {
             let mut all = self.reads.iter();
