@@ -1707,10 +1707,7 @@ impl Lander {
                     self.drain_train(journal, &lane.repo).await?;
                 }
             }
-            ensure!(
-                plan::whole(plan::rows(&file?, &lane.repo)),
-                "shared trains require a repository-only gate"
-            );
+            file?;
             if lane.train_tip.is_none() && !asks.is_empty() {
                 self.flush_pending_gates(lane, &r, &s).await?;
                 if self
