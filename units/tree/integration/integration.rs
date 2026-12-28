@@ -52,6 +52,13 @@ fn binary() -> PathBuf {
     }
     env!("CARGO_BIN_EXE_tree").into()
 }
+/// A Git lock past the age guard: stale also where the host hides other users' processes.
+/// While the returned file is open, the lock has a holder.
+fn old_lock(path: &Path) -> fs::File {
+    let file = fs::File::create(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    file
+}
 fn dir(v: &Value) -> PathBuf {
     PathBuf::from(v["dir"].as_str().unwrap())
 }
@@ -421,11 +428,38 @@ fn simultaneous_retries_share_a_claim() {
     assert_eq!(f.free(&format!("{KEY}=debug"), turn("debug")), true);
 }
 
+/// The builder starts cold without a record, so a missing one stops no copy. A record
+/// without its output is not copied.
+#[test]
+fn a_copy_takes_no_roots_record_that_it_cannot_use() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    let record = worker.join("tmp/build-generation");
+    fs::write(worker.join("build/out"), "original").unwrap();
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    assert!(test.join("build/out").is_file());
+    assert!(!test.join("tmp/build-generation").exists());
+    // Not a regular file.
+    fs::create_dir(&record).unwrap();
+    let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+    assert!(debug.join("build/out").is_file());
+    assert!(!debug.join("tmp/build-generation").exists());
+    // No output.
+    fs::remove_dir(&record).unwrap();
+    fs::write(&record, "roots").unwrap();
+    fs::remove_dir_all(worker.join("build")).unwrap();
+    let gate = dir(&f.ok(&["copy"], f.gate()));
+    assert!(gate.join("build").is_dir());
+    assert!(!gate.join("tmp/build-generation").exists());
+}
+
 #[test]
 fn copies_are_isolated_and_retired_together() {
     let f = Fixture::new();
     let worker = dir(&f.ok(&["make"], make()));
     fs::write(worker.join("build/out"), "original").unwrap();
+    let roots = "tmp/build-generation";
+    fs::write(worker.join(roots), "roots").unwrap();
     let mut dirs = vec![];
     for name in ["test", "debug"] {
         let c = f.ok(&["copy"], copy(name, &f.head));
@@ -438,13 +472,16 @@ fn copies_are_isolated_and_retired_together() {
             fs::read_to_string(path.join("build/out")).unwrap(),
             "original"
         );
+        assert_eq!(fs::read_to_string(path.join(roots)).unwrap(), "roots");
         fs::write(path.join("build/out"), "own").unwrap();
+        fs::write(path.join(roots), "own roots").unwrap();
         f.free(&key, turn(name));
         let again = f.ok(&["copy"], copy(name, &f.base));
         assert_eq!(again["reused"], true);
         assert_eq!(dir(&again), path);
         assert_eq!(f.head(&path), f.base);
         assert_eq!(fs::read_to_string(path.join("build/out")).unwrap(), "own");
+        assert_eq!(fs::read_to_string(path.join(roots)).unwrap(), "own roots");
         f.free(&key, turn(name));
         dirs.push(path);
     }
