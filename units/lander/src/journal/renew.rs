@@ -13,7 +13,7 @@ use crate::{
     standing::{End, refused, refused_id},
 };
 use hgl_ai_kit::{
-    Changed, EventStep, Override, Place, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES, way,
+    Changed, Claim, EventStep, Override, Place, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES, way,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -384,6 +384,27 @@ fn ask_of(repo: &str, id: &str, raw: &Value, public: &Value, read: &Readable) ->
 /// The attempt is of an override, whose request is in no queue.
 fn by_override(raw: &Value) -> bool {
     !raw["attempt"]["over"].is_null()
+}
+
+/// The request that this attempt names, if that reads.
+fn request_of(attempt: &Value) -> Option<&str> {
+    attempt["ask"]["request"]
+        .as_str()
+        .filter(|id| hub::is_id(id))
+}
+
+/// Whether the kit still has to answer the override of this claim, as far as that says.
+fn is_open(claim: &Claim) -> bool {
+    claim.refusal.is_none() && !claim.published
+}
+
+/// What the kit recorded of an override.
+enum Answered {
+    No,
+    /// It landed as this merge.
+    Landed(String),
+    /// Refused, or it does not read.
+    Else,
 }
 
 fn is_over(raw: &Value) -> bool {
@@ -1728,59 +1749,78 @@ impl Sorter<'_> {
         &self,
         attempt: &Value,
         land: &Land,
+        merge: &str,
         ends: &BTreeMap<String, Ended>,
     ) -> Result<Option<String>> {
         if land.by != By::Override {
             return Ok(None);
         }
-        let request = attempt["ask"]["request"].as_str();
-        if let Some(id) = request.filter(|id| hub::is_id(id)) {
-            let claim = self.hub.doc_get(&format!("{CLAIM}{id}")).await?;
-            let named = claim.is_some_and(|claim| self.claims(&claim.value, land));
-            return Ok(named.then(|| id.to_owned()));
+        if let Some(id) = request_of(attempt) {
+            let claim = self.claim_of(id, land).await?;
+            return Ok(claim.map(|_| id.to_owned()));
         }
-        let mut only = None;
+        let answered = |end: &Ended| matches!(end, Ended::Landed(landed) if landed.merge == merge);
+        if ends.values().any(answered) {
+            return Ok(None);
+        }
+        let mut open = Vec::new();
         for key in self.hub.doc_keys(CLAIM).await? {
             let id = key.strip_prefix(CLAIM).unwrap_or_default();
-            if ends.contains_key(id) || !self.is_unanswered(id, land).await? {
+            let Some((claim, revision)) = self.claim_of(id, land).await? else {
                 continue;
-            }
-            // Of two, nothing says which one landed.
-            if only.replace(id.to_owned()).is_some() {
-                return Ok(None);
+            };
+            match self.answer_of(id).await? {
+                // It has the landing already, and a later request made none.
+                Answered::Landed(landed) if landed == merge => return Ok(None),
+                Answered::Landed(_) | Answered::Else => {}
+                // The attempt was saved after its claim, and the document was then at `at` or
+                // before it. Both are in one bucket. The merge's date says nothing: it can
+                // have been staged before the override.
+                Answered::No => {
+                    let before = revision.0 < self.r.at;
+                    if before && is_open(&claim) && !ends.contains_key(id) {
+                        open.push(id.to_owned());
+                    }
+                }
             }
         }
-        Ok(only)
+        // Of two, nothing says which one landed.
+        Ok(open.pop().filter(|_| open.is_empty()))
     }
 
-    /// Whether this claim is of a `merge` of the head that landed.
-    fn claims(&self, claim: &Value, land: &Land) -> bool {
-        let (body, item) = (&claim["body"], &claim["body"]["item"]);
-        body["way"] == "merge"
-            && item["repo"] == self.repo
-            && item["pr"] == land.pr
-            && item["head"] == land.head
-    }
-
-    /// Whether this override is of the head that landed, and the kit has neither refused nor
-    /// recorded it. The kit goes on with no claim or record that does not read.
-    async fn is_unanswered(&self, id: &str, land: &Land) -> Result<bool> {
+    /// The claim of this request, if it is of a `merge` of the head that landed. The kit goes
+    /// on with none that does not read or that names another request.
+    async fn claim_of(&self, id: &str, land: &Land) -> Result<Option<(Claim, Revision)>> {
         if !hub::is_id(id) {
-            return Ok(false);
+            return Ok(None);
         }
-        let claim = match self.hub.doc_get(&format!("{CLAIM}{id}")).await {
-            Err(HubError::Invalid(_)) => return Ok(false),
-            claim => claim?,
+        let doc = match self.hub.doc_get(&format!("{CLAIM}{id}")).await {
+            Err(HubError::Invalid(_)) => None,
+            doc => doc?,
         };
-        let open = |claim: &Value| claim["refusal"].is_null() && claim["published"] != true;
-        let of_land = |claim: &Value| open(claim) && self.claims(claim, land);
-        if claim.filter(|claim| of_land(&claim.value)).is_none() {
-            return Ok(false);
-        }
-        match self.hub.doc_get(&format!("doc.lander.override.{id}")).await {
-            Err(HubError::Invalid(_)) => Ok(false),
-            record => Ok(record?.is_none()),
-        }
+        let read = doc.and_then(|doc| Some((Claim::deserialize(&doc.value).ok()?, doc.revision)));
+        Ok(read.filter(|(claim, _)| {
+            let item = &claim.body["item"];
+            claim.request == id
+                && claim.env["id"] == id
+                && claim.body["way"] == "merge"
+                && item["repo"] == self.repo
+                && item["pr"] == land.pr
+                && item["head"] == land.head
+        }))
+    }
+
+    async fn answer_of(&self, id: &str) -> Result<Answered> {
+        let doc = match self.hub.doc_get(&format!("doc.lander.override.{id}")).await {
+            Err(HubError::Invalid(_)) => return Ok(Answered::Else),
+            doc => doc?,
+        };
+        let Some(doc) = doc else {
+            return Ok(Answered::No);
+        };
+        let merge = doc.value["after"]["merge_commit"].as_str();
+        let merge = merge.filter(|_| doc.value["outcome"] == "done");
+        Ok(merge.map_or(Answered::Else, |merge| Answered::Landed(merge.into())))
     }
 
     /// Reconstruct one decision from the verified mark or set-aside. The entire plan is
@@ -2110,11 +2150,16 @@ impl Sorter<'_> {
         // So does an ask that only the attempt itself names as its own.
         let mut of_own = owned().filter(|k| k.ask.as_ref().is_some_and(|a| of_land(&a)));
         let own = of_own.any(|k| !k.by_attempt || !other);
-        // It can be stated and its override still have no answer. The event names that one.
+        // It can be stated and its override still have no answer. Where the attempt names no
+        // request, the event does, and then no other claim is looked at.
         let forced = event.as_ref().map(|m| &m.body["override"]);
-        let owed = match forced.and_then(|forced| forced["request"].as_str()) {
-            Some(id) if !same && !other && !kept.ends.contains_key(id) => {
-                let owed = land.by == By::Override && self.is_unanswered(id, &land).await?;
+        let by_event = forced.and_then(|forced| forced["request"].as_str());
+        let by_event = by_event.filter(|_| request_of(attempt).is_none());
+        let owed = match by_event.filter(|id| !kept.ends.contains_key(*id)) {
+            Some(id) if land.by == By::Override && (same || !other) => {
+                let claim = self.claim_of(id, &land).await?;
+                let open = claim.is_some_and(|(claim, _)| is_open(&claim));
+                let owed = open && matches!(self.answer_of(id).await?, Answered::No);
                 owed.then(|| id.to_owned())
             }
             _ => None,
@@ -2157,8 +2202,8 @@ impl Sorter<'_> {
         // which nothing reads names no other.
         let request = match owed {
             Some(id) => Some(id),
-            None if same || !stated && !other => {
-                self.override_of(attempt, &land, &kept.ends).await?
+            None if by_event.is_none() && (same || !stated && !other) => {
+                self.override_of(attempt, &land, &merge, &kept.ends).await?
             }
             None => None,
         };

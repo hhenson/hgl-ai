@@ -79,7 +79,8 @@ impl Record {
         landed_id(&self.ask.repo, self.ask.pr, &self.staged.merge)
     }
 
-    pub(super) fn landed(&self) -> Result<Draft> {
+    /// The event of this landing: the same for the same saved attempt.
+    pub fn landed(&self) -> Result<Draft> {
         if let Some(over) = &self.over {
             return self.stated(json!({
                 "units":over.units,

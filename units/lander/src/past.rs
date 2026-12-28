@@ -70,7 +70,8 @@ impl AskedOn {
 /// with all of them a waiting `install` would hold up nearly every unit (`stack.rs`).
 fn reads(unit: &str) -> &'static [&'static str] {
     match unit {
-        // From when the tests that read these were in the gate.
+        // Both rows are kept to be on the safe side, from when the tests that read these were in
+        // the gate. Those of `tester` are now in `units/tester/integration/repeat/packs.rs`.
         "install" => &["rules", "release", "deploy", "seat-agy"],
         "tester" => &["builder"],
         _ => &[],

@@ -8,7 +8,8 @@ use super::unread::{rebuilt, spoil};
 use super::*;
 use futures::StreamExt;
 use hgl_ai_kit::LockRecord;
-use hgl_ai_lander::journal::UnreadDrop;
+use hgl_ai_lander::journal::{Record, UnreadDrop};
+use serde::Deserialize;
 use std::pin::Pin;
 
 mod owed;
@@ -972,10 +973,12 @@ async fn an_override_that_landed_is_not_refused_while_the_queue_cannot_be_read()
     Ok(())
 }
 
-/// The override landed, and then nothing of its attempt can be read (hgl-ai#5283). The claim
-/// that the kit saved names it, or the event where the landing was stated. A claim for another
-/// head and one that was refused do not count. With a second open one for the head it is not
-/// known whose landing it is.
+/// The override landed, and then its attempt cannot be read (hgl-ai#5283), as a whole or only
+/// the request in it ("part"). The claim that the kit saved names it, or the event where the
+/// landing was stated. These claims do not count: for another head, refused, one that the kit
+/// cannot read or that is of another request, and one from after the damage. With a second open
+/// one for the head it is not known whose landing it is. Where an override has this very merge
+/// as its answer, no other one gets it.
 #[tokio::test]
 async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads() -> Result<()> {
     for case in [
@@ -983,7 +986,11 @@ async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads(
         "beside others",
         "stated",
         "stated beside two",
+        "part",
+        "part stated beside two",
+        "late",
         "two",
+        "answered",
     ] {
         let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
         let (lander, mut running) = fleet.start(fleet.site()).await?;
@@ -998,6 +1005,7 @@ async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads(
             let beside = async |id: &str, change: &dyn Fn(&mut Value)| {
                 let mut other = claim.value.clone();
                 other["request"] = json!(id);
+                other["env"]["id"] = json!(id);
                 change(&mut other);
                 own.doc_create(&format!("{claims}{id}"), other).await
             };
@@ -1005,17 +1013,36 @@ async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads(
                 let head = "d".repeat(40);
                 beside("other-head", &|c| c["body"]["item"]["head"] = json!(head)).await?;
                 beside("spent", &|c| c["refusal"] = json!("late")).await?;
+                beside("unread", &|c| c["event"] = Value::Null).await?;
+                beside("unread-too", &|c| c["published"] = json!("no")).await?;
+                beside("unbound", &|c| c["env"]["id"] = json!("merge-1")).await?;
             } else if case.ends_with("two") {
                 beside("merge-2", &|_| ()).await?;
             }
+            if case == "answered" {
+                beside("merge-0", &|c| c["published"] = json!(true)).await?;
+                let answer = json!({"request":"merge-0","outcome":"done",
+                    "after":{"merge_commit":fleet.on(MAIN).await?}});
+                own.doc_create("doc.lander.override.merge-0", answer)
+                    .await?;
+            }
             let mut attempt = Value::Null;
             let (at, _) = edit(&fleet, |value| {
-                assert_eq!(value["attempt"]["state"], "Landed");
-                attempt = std::mem::replace(&mut value["attempt"], json!(7));
+                attempt = value["attempt"].clone();
+                assert_eq!(attempt["state"], "Landed");
+                match case.starts_with("part") {
+                    true => value["attempt"]["ask"]["request"] = json!(7),
+                    false => value["attempt"] = json!(7),
+                }
             })
             .await?;
-            if case.starts_with("stated") {
-                state_override(&fleet, &attempt).await?;
+            if case == "late" {
+                beside("merge-2", &|_| ()).await?;
+            }
+            // As a lander that stopped before it saved that it had stated it.
+            if case.contains("stated") {
+                let saved = Record::deserialize(&attempt)?;
+                own.publish(saved.landed()?).await?;
             }
             fleet.clock.advance(seconds(RETRY));
             put_off(ask.as_mut(), &mut running, 2).await;
@@ -1026,7 +1053,7 @@ async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads(
         let reply = serving(&lander, act).await?;
         let main = fleet.on(MAIN).await?;
         let kept = record(&hub, "merge-1");
-        if case == "two" {
+        if case == "two" || case == "answered" {
             refusal(reply);
             assert_eq!(kept["outcome"], "refused", "{case}");
         } else {
@@ -1037,42 +1064,14 @@ async fn an_override_that_landed_is_answered_where_nothing_of_its_attempt_reads(
         let landed = stated(&hub, LANDED);
         assert_eq!(landed.len(), 1, "{case}");
         assert_eq!(landed[0].body["merge"]["merge_commit"], main, "{case}");
-        // What it set aside is lost with the attempt, unless it was stated before.
-        let mark = match case.starts_with("stated") {
+        // What it set aside is lost with the attempt, unless that reads or it was stated before.
+        let mark = match case.contains("stated") || case == "part" {
             true => "override",
             false => "owner",
         };
         assert_eq!(landed[0].body["mark"], mark, "{case}");
         running.stop().await?;
     }
-    Ok(())
-}
-
-/// State the landing of this attempt, as a lander that stopped before it saved that.
-async fn state_override(fleet: &Fleet, attempt: &Value) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let (ask, staged, over) = (&attempt["ask"], &attempt["staged"], &attempt["over"]);
-    let merge = staged["merge"].as_str().unwrap();
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(format!("demo\0{}\0{merge}", ask["pr"]))
-    );
-    let body = json!({
-        "merge":{"merge_commit":merge,"resulting_main":merge,"previous_main":staged["main"]},
-        "units":over["units"],
-        "mark":"override",
-        "override":{"request":ask["request"],"by":over["by"],"reason":over["reason"],
-            "unmet":over["unmet"]}
-    });
-    let about = About {
-        repo: Some("demo".into()),
-        pr: ask["pr"].as_u64(),
-        issue: ask["issue"].as_u64(),
-        head: ask["head"].as_str().map(str::to_owned),
-        ..About::default()
-    };
-    let event = Draft::new(LANDED, body).id(format!("merged-{}", &digest[..24]));
-    fleet.hub("lander").publish(event.about(about)).await?;
     Ok(())
 }
 
