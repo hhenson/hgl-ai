@@ -225,6 +225,47 @@ async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
     }
 }
 
+/// A tester whose first gate build has passed.
+struct Passed {
+    e: Examples,
+    manifest: UnitToml,
+    p: Player,
+    dir: tempfile::TempDir,
+    h: Arc<dyn Hub>,
+    built: Value,
+    server: tokio::task::JoinHandle<()>,
+    w: Worker,
+    service: Running,
+    /// The run with the verdict.
+    first: Value,
+}
+
+async fn passed_build() -> Passed {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    w.drained().await;
+    let first = events(&p, "evt.tester.verdict")[0].body["id"].clone();
+    Passed {
+        e,
+        manifest,
+        p,
+        dir,
+        h,
+        built,
+        server,
+        w,
+        service,
+        first,
+    }
+}
+
 /// Hold the run of the gate build `built`, which is yet to be delivered, where it reads
 /// the builder's record. The handler of the event reads that first, and goes on.
 fn hold_run(p: &Player, built: &Value) -> hgl_ai_kit::hub::memory::Gate {

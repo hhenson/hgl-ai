@@ -139,7 +139,7 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
     }
     // From here on only the step has it open to write.
     drop(held_here);
-    let id = "20261219-090500-3cb902";
+    let id = "20261219-101502-3cb902";
     let mut end = fixture(&p, "override.tester.v2", "end.json");
     end["body"]["item"]["id"] = id.into();
     let reply = ask(&mut p, &mut service, "override.tester.v2", &end).await;

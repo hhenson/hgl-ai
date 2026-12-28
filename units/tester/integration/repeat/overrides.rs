@@ -29,7 +29,7 @@ async fn replay_end(loss: Option<LostRead>) {
     let gate = hold_run(&p, &built);
     deliver_build(&mut p, &mut service, &built).await;
     gate.reached().await;
-    let id = "20261219-090500-3cb902";
+    let id = "20261219-101502-3cb902";
     let run = format!("doc.tester.run.{id}");
     let before = h.doc_get(&run).await.unwrap().unwrap().value;
     assert_eq!(before["status"], "queued");

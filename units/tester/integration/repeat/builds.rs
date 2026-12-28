@@ -279,7 +279,7 @@ async fn a_night_that_waits_for_a_recipe_holds_up_no_request_and_keeps_its_build
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         // The gate's program waits for a line that never comes.
-        let first = "20261219-090500-3cb902";
+        let first = "20261219-101502-3cb902";
         let check = "artifacts/pack/tests/check";
         let wait = b"#!/bin/sh\nmkfifo never && read line <never\n".to_vec();
         let (built, server) = pack(&p).await;

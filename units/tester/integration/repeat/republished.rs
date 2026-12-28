@@ -5,19 +5,19 @@ use hgl_ai_kit::testing::layout::DUPLICATE_WINDOW;
 
 #[tokio::test]
 async fn an_event_published_again_a_day_later_gives_no_second_run_and_fresh_still_does() {
-    let e = Examples::new();
-    let manifest = UnitToml::load(&e.manifest()).unwrap();
-    let mut p = Player::new(&e.roots()).unwrap();
-    p.limit_reads(&manifest);
-    let dir = tempfile::tempdir().unwrap();
-    let h = p.connect("tester");
-    let (mut built, server) = pack(&p).await;
-    let (w, mut service) = start(&p, &e, dir.path()).await;
-    deliver_build(&mut p, &mut service, &built).await;
-    w.drained().await;
-    let verdicts = events(&p, "evt.tester.verdict");
-    assert_eq!(verdicts.len(), 1);
-    let first = verdicts[0].body["id"].clone();
+    let Passed {
+        manifest,
+        mut p,
+        h,
+        mut built,
+        server,
+        w,
+        mut service,
+        first,
+        // The contracts and the worker's files are there until the test ends.
+        e: _e,
+        dir: _dir,
+    } = passed_build().await;
 
     p.clock
         .advance(chrono::Duration::from_std(DUPLICATE_WINDOW).unwrap());

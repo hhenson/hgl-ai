@@ -2083,7 +2083,7 @@ impl Worker {
                     return Ok(());
                 }
                 let build = field(b, "id")?;
-                let mut id = automatic::id(m, build).map_err(refusal)?;
+                let mut id = next_id(m, build);
                 let mut r = plan::event(h, &self.lane.cfg.host, &id, m, b).map_err(refusal)?;
                 // No later try would make room for a result.
                 let (_, asker) = Self::check_submission(&r).map_err(refusal)?;
@@ -2092,20 +2092,13 @@ impl Worker {
                 }
                 // `unskip` gives the event once, so a lost answer is no refusal.
                 retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
-                let mut saved = match h.host() {
-                    Some(_) => self.existing_or_peer_claim(h, &key(&id), b).await?,
-                    None => None,
-                };
-                // After the wait: a peer of an older version can have claimed meanwhile.
-                if saved.is_none() {
-                    let look = || automatic::earlier(h, m, build);
-                    saved = retry_unreachable(h, &id, look).await?;
-                    if let Some(earlier) = &saved {
-                        id = field(&earlier.value, "id")?.to_owned();
-                        r["id"] = id.clone().into();
-                    }
-                }
-                if let Some(saved) = saved.filter(|d| !self.owns(&d.value)) {
+                // An event that is published again has a later time. Its run keeps the first.
+                id = retry_unreachable(h, &id, || automatic::bind(h, m, build)).await?;
+                r["id"] = id.clone().into();
+                if h.host().is_some()
+                    && let Some(saved) = self.existing_or_peer_claim(h, &key(&id), b).await?
+                    && !self.owns(&saved.value)
+                {
                     Self::check_replay(&saved.value, &r)?;
                 } else {
                     self.queue_checked(h, &r, &id, true).await?;

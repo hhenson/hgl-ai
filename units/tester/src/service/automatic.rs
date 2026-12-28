@@ -1,34 +1,49 @@
 //! The one run that a built event starts by itself. The builder publishes the event before
 //! it saves that it did. If it stops in between, it publishes the event again, and once the
-//! hub no longer knows the id, that is a new message with a later time (hgl-ai#6295). So the
-//! run's id comes from what every publication repeats: the event's id and the build.
+//! hub no longer knows the id, that is a new message with a later time (hgl-ai#6295). The
+//! run's id has the time of publication in it, so the first id is kept in a document under
+//! what every publication repeats: the event's id and the build. The id itself stays as
+//! older testers make it, so in a roll both versions claim the same run.
 //! `again` and `fresh` are requests, and each has an id of its own.
 use super::*;
+use sha2::{Digest, Sha256};
 
-/// A publication this long after the build's end can be a repeated one. It is well inside
-/// the day in which the hub drops a repeated id, so two hosts' clocks need not agree.
-const FIRST_BY: chrono::Duration = chrono::Duration::hours(12);
-
-/// The build's time and the event's hash.
-pub(super) fn id(m: &Message, build: &str) -> Result<String> {
-    crate::build::check_build_id(build)?;
-    Ok(format!("{}-{:06x}", &build[..15], hash(m, build)))
+fn name(m: &Message, build: &str) -> String {
+    let of = json!([m.env.id, build]).to_string();
+    format!("doc.tester.built.{}", hex::encode(Sha256::digest(of)))
 }
 
-/// The run that a tester saved for this event when the id still had the publication's time
-/// in it. The hash was the same, so a run of an earlier publication is found by that.
-pub(super) async fn earlier(h: &dyn Hub, m: &Message, build: &str) -> Result<Option<Doc>> {
-    let ended = m.body["ended_at"].as_str();
-    let ended = ended.and_then(hgl_ai_kit::clock::parse_stamp);
-    let names = if ended.is_some_and(|at| m.env.time < at + FIRST_BY) {
-        vec![key(&next_id(m, build))]
-    } else {
-        let end = format!("-{:06x}", hash(m, build));
-        let mut names = h.doc_keys(PREFIX).await?;
-        names.retain(|name| name.ends_with(&end));
-        names
+/// The id of the event's run, whichever publication `m` is. The create decides between
+/// testers that read two publications at once. Made again, it changes nothing.
+pub(super) async fn bind(h: &dyn Hub, m: &Message, build: &str) -> Result<String> {
+    let name = name(m, build);
+    if let Some(d) = h.doc_get(&name).await? {
+        return Ok(field(&d.value, "id")?.to_owned());
+    }
+    let id = match earlier(h, m, build).await? {
+        Some(id) => id,
+        None => next_id(m, build),
     };
-    for name in names {
+    let bound = json!({"id":id,"event":m.env.id,"build":build});
+    match h.doc_create(&name, bound).await {
+        Ok(_) => Ok(id),
+        Err(e @ HubError::Conflict { .. }) => {
+            let d = h.doc_get(&name).await?.ok_or(e)?;
+            Ok(field(&d.value, "id")?.to_owned())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The run that a tester saved for this event with no such document. No time tells whether
+/// there is one: the hub's clock and the builders' can differ. The hash in the id is the
+/// same for each publication.
+async fn earlier(h: &dyn Hub, m: &Message, build: &str) -> Result<Option<String>> {
+    let end = format!("-{:06x}", hash(m, build));
+    for name in h.doc_keys(PREFIX).await? {
+        if !name.ends_with(&end) {
+            continue;
+        }
         let Some(d) = h.doc_get(&name).await? else {
             continue;
         };
@@ -39,7 +54,7 @@ pub(super) async fn earlier(h: &dyn Hub, m: &Message, build: &str) -> Result<Opt
                 .iter()
                 .all(|k| r[*k].is_null())
         {
-            return Ok(Some(d));
+            return Ok(Some(field(r, "id")?.to_owned()));
         }
     }
     Ok(None)
@@ -131,13 +146,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_run_that_an_older_tester_named_by_the_time_is_found() {
-        for republished in [false, true] {
+    async fn an_older_tester_looks_for_the_run_of_a_first_delivery_under_the_same_id() {
+        let s = site();
+        let (first, _) = s.publish().await;
+        s.w.handle(s.h.as_ref(), &first).await.unwrap();
+        let id = next_id(&first, field(&first.body, "id").unwrap());
+        assert_eq!(s.runs().await[0]["id"], id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_an_older_tester_saved_is_found_whatever_the_clocks_say() {
+        // The builder that publishes again can have a clock behind that of the first.
+        for hours in [-13, 0, 11, 24] {
             let s = site();
             let (first, _) = s.publish().await;
-            let build = field(&first.body, "id").unwrap();
-            let old = next_id(&first, build);
-            assert_ne!(old, id(&first, build).unwrap());
+            let old = next_id(&first, field(&first.body, "id").unwrap());
             let r = plan::event(s.h.as_ref(), "test-a", &old, &first, &first.body).unwrap();
             // A retry of it holds the same event, and is not the event's own run.
             let hash = old.rsplit_once('-').unwrap().1;
@@ -148,15 +171,31 @@ mod tests {
                 let name = key(field(r, "id").unwrap());
                 s.h.doc_create(&name, r.clone()).await.unwrap();
             }
-            let m = if republished {
-                s.forget();
-                s.publish().await.0
-            } else {
-                first
-            };
-            s.w.handle(s.h.as_ref(), &m).await.unwrap();
-            assert_eq!(s.runs().await, [retry, r], "{republished}");
+            s.forget();
+            let (mut again, duplicate) = s.publish().await;
+            assert!(!duplicate);
+            again.env.time = first.env.time + chrono::Duration::hours(hours);
+            s.w.handle(s.h.as_ref(), &again).await.unwrap();
+            assert_eq!(s.runs().await, [retry, r], "{hours}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_publications_read_at_once_bind_one_run() {
+        let s = site();
+        let (first, _) = s.publish().await;
+        s.forget();
+        let (again, _) = s.publish().await;
+        let build = field(&first.body, "id").unwrap();
+        // Both find no run and no document. The create of the first is held back.
+        let gate = s.p.hub.gate(&format!("create:{}", name(&first, build)));
+        let one = bind(s.h.as_ref(), &first, build);
+        let two = bind(s.h.as_ref(), &again, build);
+        let (one, two, ()) = tokio::join!(one, two, async {
+            gate.reached().await;
+            gate.open();
+        });
+        assert_eq!(one.unwrap(), two.unwrap());
     }
 
     #[tokio::test(start_paused = true)]
@@ -166,12 +205,10 @@ mod tests {
         let build = field(&m.body, "id").unwrap();
         let mut other = m.clone();
         other.env.id = "another-event".into();
-        let ids = [
-            id(&m, build).unwrap(),
-            id(&other, build).unwrap(),
-            id(&m, "20261219-090500-ab12ce").unwrap(),
-        ];
-        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 3, "{ids:?}");
-        assert!(id(&m, "no-build").is_err());
+        let mut ids = BTreeSet::new();
+        for (m, build) in [(&m, build), (&other, build), (&m, "20261219-090500-ab12ce")] {
+            ids.insert(bind(s.h.as_ref(), m, build).await.unwrap());
+        }
+        assert_eq!(ids.len(), 3, "{ids:?}");
     }
 }

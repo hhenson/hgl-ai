@@ -1214,7 +1214,7 @@ async fn a_stopped_preferred_peer_cannot_own_an_unclaimed_event() {
     let held = tester.jobs.enter("held");
     held.acquire(&Cancel::default()).await.unwrap();
     let m = message(&two.example("evt.builder.built.v2", "gate-test-plan.json"));
-    let id = automatic::id(&m, m.body["id"].as_str().unwrap()).unwrap();
+    let id = next_id(&m, m.body["id"].as_str().unwrap());
     let first = tester.jobs.handle(h.as_ref(), &m);
     tokio::pin!(first);
     if let std::task::Poll::Ready(result) = futures::poll!(&mut first) {
@@ -1310,7 +1310,7 @@ async fn a_silent_leader_leaves_the_free_peer_next_in_line() {
     // Even the lower load of the full survivor cannot give it the first fallback.
     bridge_loads(&two, &at, &[("test-b", 1), ("test-c", 3), ("test-a", 2)]).await;
     let m = message(&two.example("evt.builder.built.v2", "gate-test-plan.json"));
-    let id = automatic::id(&m, m.body["id"].as_str().unwrap()).unwrap();
+    let id = next_id(&m, m.body["id"].as_str().unwrap());
     let first = full.jobs.handle(a.as_ref(), &m);
     let second = free.jobs.handle(c.as_ref(), &m);
     tokio::pin!(first, second);
