@@ -178,6 +178,11 @@ impl<B: Bucket> Following<B> {
         if !still && !(self.tail(copy).await? && self.still(state, copy).await?.is_some()) {
             return Ok(None);
         }
+        // Only a complete read can show that no later message replaced a missing anchor.
+        if !self.owed.is_empty() {
+            self.forget(copy);
+            return Ok(None);
+        }
         let known = self.keys.len() as u64;
         // Fewer than it knew: one was taken out. One that is new may have come since the count.
         if counted < knew {
@@ -230,10 +235,6 @@ impl<B: Bucket> Following<B> {
             read += given.len() as u64;
             self.take(given, copy);
             match end {
-                End::Reached if !self.owed.is_empty() => {
-                    self.forget(copy);
-                    return Ok(None);
-                }
                 End::Reached => return Ok(Some(read >= due)),
                 End::Unknown => return Ok(None),
                 End::Full if read < due => {}
@@ -686,13 +687,20 @@ mod tests {
                 fake.put(key, 1);
             }
             let was = held.newest().await.unwrap();
-            for n in 2..=9 {
+            if cut {
+                // The first batch advances past the anchor without a replacement.
+                for n in 0..BATCH {
+                    fake.put(&format!("next{n}"), 1);
+                }
+            }
+            for n in 2..=8 {
                 fake.put("z", n);
             }
+            let last = fake.put("z", 9);
             if cut {
-                fake.on(|s| s.flood = true);
+                fake.on(|s| s.lost = Some(last - 1));
                 assert!(held.newest().await.is_err());
-                fake.on(|s| s.flood = false);
+                fake.on(|s| s.lost = None);
             }
             let (calls, is) = fake.newest(&held).await;
             assert_eq!(values(&is), [("a", 1), ("b", 1), ("z", 9)], "{cut}");

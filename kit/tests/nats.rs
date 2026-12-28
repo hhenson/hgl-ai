@@ -355,8 +355,8 @@ async fn a_later_fetch_reads_only_what_is_new() {
     assert_eq!(place("c").await, None);
 }
 
-/// A line to the hub at `url` that loses the first delivery with the header line `mark`, and
-/// whether it has. `goes`: delete the message before forwarding the frame with this text.
+/// A line to the hub at `url` that loses the first delivery containing `mark` followed by
+/// CRLF, and whether it has. `goes`: delete the message before forwarding the matching frame.
 async fn lossy(
     url: &str,
     mark: &str,
@@ -506,25 +506,24 @@ async fn a_fetch_whose_body_expires_after_its_header_keeps_the_index() {
 async fn a_held_set_misses_no_lost_deletion() {
     let f = Nats::start().await;
     let direct = f.connect("shelf").await;
-    let first = direct.doc_create("doc.shelf.lost.a", json!(1)).await;
-    direct
-        .doc_create("doc.shelf.lost.b", json!(1))
-        .await
-        .unwrap();
+    let (removed, still, changed) = ("doc.shelf.lost.a", "doc.shelf.lost.b", "doc.shelf.lost.c");
+    direct.doc_create(still, json!(1)).await.unwrap();
+    let old = direct.doc_create(changed, json!(1)).await.unwrap();
+    let first = direct.doc_create(removed, json!(1)).await.unwrap();
     let mark = "KV-Operation: PURGE";
     let (url, lost) = lossy(f.hub.url(), mark, None).await;
     let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
     let key = f.hub.credential("shelf");
     let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
     let held = hub.doc_hold("doc.shelf.lost.").await.unwrap();
-    assert_eq!(held.newest().await.unwrap().len(), 2);
-    direct
-        .doc_delete("doc.shelf.lost.a", first.unwrap())
-        .await
-        .unwrap();
+    let was = held.newest().await.unwrap();
+    direct.doc_update(changed, json!(2), old).await.unwrap();
+    direct.doc_delete(removed, first).await.unwrap();
     let docs = held.newest().await.unwrap();
     assert!(lost.load(Ordering::SeqCst));
-    assert_eq!(docs.keys().collect::<Vec<_>>(), ["doc.shelf.lost.b"]);
+    assert_eq!(docs.keys().collect::<Vec<_>>(), [still, changed]);
+    assert_eq!(docs[changed].value, json!(2));
+    assert!(Arc::ptr_eq(&was[still], &docs[still]));
 }
 
 /// A held set keeps untouched documents when the last revision rolls off.
@@ -532,18 +531,26 @@ async fn a_held_set_misses_no_lost_deletion() {
 async fn a_held_set_goes_on_after_its_last_revision_rolled_off() {
     let f = Nats::start().await;
     let hub = f.connect("shelf").await;
-    let held = hub.doc_hold("doc.shelf.roll.").await.unwrap();
+    let value = json!("last retained value");
+    let (url, lost) = lossy(f.hub.url(), &value.to_string(), None).await;
+    let key = f.hub.credential("shelf");
+    let reader = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let held = reader.doc_hold("doc.shelf.roll.").await.unwrap();
     let (still, busy) = ("doc.shelf.roll.a", "doc.shelf.roll.b");
     hub.doc_create(still, json!(0)).await.unwrap();
     let first = hub.doc_create(busy, json!(0)).await.unwrap();
     let was = held.newest().await.unwrap();
     let mut last = first;
-    for n in 1..=8 {
+    for n in 1..=7 {
         last = hub.doc_update(busy, json!(n), last).await.unwrap();
     }
+    hub.doc_update(busy, value.clone(), last).await.unwrap();
     assert_eq!(hub.doc_get_at(busy, first).await.unwrap(), None);
     let is = held.newest().await.unwrap();
-    assert_eq!((is.len(), &is[busy].value), (2, &json!(8)));
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!((is.len(), &is[busy].value), (2, &value));
     assert!(Arc::ptr_eq(&was[still], &is[still]));
 }
 
@@ -561,7 +568,13 @@ async fn a_held_set_reloads_after_its_last_revision_is_removed() {
     let stream = admin.create_stream(config).await.unwrap();
 
     let hub = f.connect("shelf").await;
-    let held = hub.doc_hold("doc.shelf.removed.").await.unwrap();
+    let value = json!("last unrelated value");
+    let (url, lost) = lossy(f.hub.url(), &value.to_string(), None).await;
+    let key = f.hub.credential("shelf");
+    let reader = NatsHub::connect_with(&url, key, Arc::new(f.clock.clone()))
+        .await
+        .unwrap();
+    let held = reader.doc_hold("doc.shelf.removed.").await.unwrap();
     let (still, other, removed) = (
         "doc.shelf.removed.a",
         "doc.shelf.removed.b",
@@ -574,11 +587,15 @@ async fn a_held_set_reloads_after_its_last_revision_is_removed() {
     let was = held.newest().await.unwrap();
 
     assert!(stream.delete_message(last.0).await.unwrap());
-    hub.doc_update(other, json!(2), other_rev).await.unwrap();
+    let other_rev = hub.doc_update(other, json!(2), other_rev).await.unwrap();
+    hub.doc_update(other, value.clone(), other_rev)
+        .await
+        .unwrap();
 
     let is = held.newest().await.unwrap();
+    assert!(lost.load(Ordering::SeqCst));
     assert_eq!(is[removed].value, json!(0));
-    assert_eq!(is[other].value, json!(2));
+    assert_eq!(is[other].value, value);
     assert!(!Arc::ptr_eq(&was[still], &is[still]));
 }
 
