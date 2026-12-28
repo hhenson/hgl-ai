@@ -58,7 +58,7 @@ acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos`, `record_bytes` and `ask_words`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos`, `record_bytes`, `ask_words` and `merge_lost_lines`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -86,6 +86,7 @@ the message of what a wait ended names the value. All are durations but
 | `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
 | `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 | `ask_words` | `150` | 10 to 2000 | the words that a question to the owner (`hgl-ai ask`) has at most |
+| `merge_lost_lines` | `20` | 0 to 9223372036854775807 | unexpected main lines a merge can remove from one file at Ready |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -319,6 +320,20 @@ says what is wanted. Each Ready states it anew. The journal keeps it with
 the author's text, by the head. `evt.roles.ready` has it in `headline` and
 below the first line of its text. A journal from before it gives a Ready
 without one.
+
+For merges from main on the task branch's first-parent history after its
+starting commit, Ready checks files changed by both sides or involved in a
+conflict. It counts extra main lines missing from a resolution only when the
+file is shorter than both parents. Ready refuses a count above `[roles] merge_lost_lines` and reports
+the path, count and first lost main line. To confirm the deletion, copy the
+declaration from the refusal into the Ready body and give the reason. Use one
+`Intentional merge deletion MERGE "PATH": REASON` line per file and merge.
+
+Ready records a remark when the check cannot determine loss, for example when
+there are multiple merge bases, a file may have been renamed without a
+match, or a Git comparison exceeds 8 MiB of output. A skipped comparison
+leaves independent files and merges eligible for checking. A pin turn that finds definite excess loss reports the pushed head to
+the controller so an implementor can inspect it and submit Ready.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is
