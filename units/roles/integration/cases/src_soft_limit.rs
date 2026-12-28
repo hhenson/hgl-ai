@@ -8,7 +8,8 @@ fn a_line_that_is_read_on_the_hosts_clock_keeps_its_distance() {
         "hard_at_ms":hard_ms});
     let passed = Passed::read(&line).unwrap();
     let after = monotonic().unwrap();
-    let left = passed.hard_at.unwrap() - passed.timed.unwrap();
+    let read = passed.timed.unwrap();
+    let left = read.runtime(passed.hard.unwrap()).unwrap() - read.at;
     let hard = Duration::from_millis(hard_ms);
     assert!(left <= hard - before, "{left:?}");
     assert!(left >= hard.saturating_sub(after), "{left:?}");
