@@ -3,6 +3,10 @@
 //! Use the kit's file validator as the reference in tests/contracts.rs.
 use regex::Regex;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+const TRAIN: &str = include_str!("../../../contracts/lander/landing-attempt.v2.schema.json");
+const LANDED: &str = include_str!("../../../contracts/lander/evt.lander.landed.v1.schema.json");
 
 pub fn accepts(id: &str, value: &Value) -> bool {
     let schema = match id {
@@ -20,14 +24,13 @@ pub fn accepts(id: &str, value: &Value) -> bool {
         "receiver-answer.v1" => {
             include_str!("../../../contracts/forge/receiver-answer.v1.schema.json")
         }
-        "evt.lander.landed.v1" => {
-            include_str!("../../../contracts/lander/evt.lander.landed.v1.schema.json")
-        }
+        "evt.lander.landed.v1" => LANDED,
         "landing-attempt.v1" => {
             include_str!("../../../contracts/lander/landing-attempt.v1.schema.json")
         }
-        "landing-attempt.v2" => {
-            include_str!("../../../contracts/lander/landing-attempt.v2.schema.json")
+        "landing-attempt.v2" => TRAIN,
+        "landing-attempt.v4" => {
+            include_str!("../../../contracts/lander/landing-attempt.v4.schema.json")
         }
         "alive.v1" => include_str!("../../../contracts/common/alive.v1.schema.json"),
         "health.v1" => include_str!("../../../contracts/common/health.v1.schema.json"),
@@ -52,23 +55,39 @@ pub fn success(id: &str, value: &Value) -> bool {
     accepts(id, &json!({"args":[],"exit":0,"result":value}))
 }
 
+/// Resolve only references in the embedded schemas. The unit train mark
+/// shares its merge chain with v2 and its target names with landed events.
+fn referenced(name: &str) -> Option<&'static Value> {
+    static PARTS: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../../../contracts/bridge/seat-parts.v1.schema.json"
+        ))
+        .expect("embedded seat parts")
+    });
+    static ATTEMPT: LazyLock<Value> =
+        LazyLock::new(|| serde_json::from_str(TRAIN).expect("embedded train"));
+    static EVENT: LazyLock<Value> =
+        LazyLock::new(|| serde_json::from_str(LANDED).expect("embedded event"));
+    let (file, pointer) = name.split_once('#').unwrap_or((name, ""));
+    let schema = match file {
+        "../bridge/seat-parts.v1.schema.json" => &PARTS,
+        "landing-attempt.v2.schema.json" => &ATTEMPT,
+        "evt.lander.landed.v1.schema.json" => &EVENT,
+        _ => return None,
+    };
+    schema.pointer(pointer)
+}
+
 fn matches(s: &Value, v: &Value) -> bool {
     let Some(words) = s.as_object() else {
         return false;
     };
     words.iter().all(|(key, rule)| match key.as_str() {
         "$schema" | "description" => true,
-        // The one schema that another of these refers to.
-        "$ref" => {
-            rule == "../bridge/seat-parts.v1.schema.json"
-                && matches(
-                    &serde_json::from_str(include_str!(
-                        "../../../contracts/bridge/seat-parts.v1.schema.json"
-                    ))
-                    .expect("embedded schema"),
-                    v,
-                )
-        }
+        "$ref" => rule
+            .as_str()
+            .and_then(referenced)
+            .is_some_and(|sub| matches(sub, v)),
         "type" => match rule.as_str() {
             Some("object") => v.is_object(),
             Some("array") => v.is_array(),
