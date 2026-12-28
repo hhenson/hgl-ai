@@ -13,6 +13,10 @@ struct Play {
     run: Run,
     base: String,
     work: Work,
+    /// How the played builder and tester pass.
+    pass: Work,
+    /// The version of the mark: 4 for units, 2 for a repository without them.
+    mark: u64,
     red: Rule,
     /// The requests that have an answer.
     done: BTreeSet<String>,
@@ -40,6 +44,8 @@ async fn stack_of(files: &[&str], work: Work, builds: u32, red: Rule) -> Result<
         run,
         base,
         work,
+        pass: Work::Pass,
+        mark: 4,
         red,
         done: BTreeSet::new(),
     })
@@ -69,7 +75,7 @@ impl Play {
             let members = self.members(&job).await?;
             let work = match (self.red)(&members, job.body["unit"].as_str().unwrap()) {
                 true => self.work,
-                false => Work::Pass,
+                false => self.pass,
             };
             let [base, head] = ["base", "head"].map(|key| job.body[key].as_str().unwrap());
             let ws = &self.run.fleet.rig.primary;
@@ -118,7 +124,7 @@ impl Play {
             self = self.restarted().await?;
         }
         in_order(&self.run, &self.base, prs).await?;
-        assert_eq!(pushes(&self.run), [(4, prs.to_vec())]);
+        assert_eq!(pushes(&self.run), [(self.mark, prs.to_vec())]);
         let main = self.run.fleet.on(MAIN).await?;
         // The newest request of each unit there: an earlier one was not run.
         let mut last = BTreeMap::new();
@@ -282,14 +288,77 @@ async fn several_members_of_a_red_unit_are_halved_by_builds_of_that_unit_alone()
             panic!("{back:?}");
         };
         assert_eq!(*pr, culprit);
-        assert_eq!(
-            line.contains("(it passes with only the"),
-            culprit != 34,
-            "{line}"
-        );
+        // The earlier ones of `demo` alone.
+        let before = match culprit {
+            34 => None,
+            36 => Some("(it passes with only the changes before this one, #34: "),
+            37 => Some("(it passes with only the changes before this one, #34, #36: "),
+            _ => Some("(it passes with only the changes before this one, #34, #36, #37: "),
+        };
+        assert_eq!(line.contains("(it passes with only"), before.is_some());
+        assert!(line.contains(before.unwrap_or_default()), "{line}");
         play.stop().await?;
     }
     Ok(())
+}
+
+/// As hgl-compiler: no units, so everybody is a suspect. From there is also the case of
+/// 2026-12-28 (#4013 and #4032): each of two passes without the other, and a test that neither
+/// has changed fails with both. The later one goes back.
+async fn later_of_two(red: Rule, culprit: u64, probes: &[&[u64]]) -> Result<()> {
+    let files = ["src/a", "src/b", "src/c", "src/d", "src/e", "src/f"];
+    let (run, _) = repository(&files, files.len()).await?;
+    enable(&run, 16, 4)?;
+    idle(&run).await;
+    let play = Play {
+        base: run.fleet.on(MAIN).await?,
+        run,
+        work: Work::TestsFail,
+        pass: PASS,
+        mark: 2,
+        red,
+        done: BTreeSet::new(),
+    };
+    let rest: Vec<_> = (34..40).filter(|pr| *pr != culprit).collect();
+    let play = play.lands(&rest).await?;
+    // The two platforms of each gate and probe.
+    let both = ["repository"; 2];
+    let mut gates = vec![row_of(&both, &[34, 35, 36, 37, 38, 39])];
+    gates.extend(probes.iter().map(|prs| row_of(&both, prs)));
+    gates.push(row_of(&both, &rest));
+    assert_eq!(play.asked().await?, gates);
+    let back = play.back();
+    let [(pr, line)] = &back[..] else {
+        panic!("{back:?}");
+    };
+    assert_eq!(*pr, culprit);
+    let before: Vec<_> = (34..culprit).map(|pr| format!("#{pr}")).collect();
+    let said = format!(
+        "(it passes with only the changes before this one, {}: ",
+        before.join(", ")
+    );
+    assert!(line.contains(&said), "{line}");
+    assert!(line.contains(", step "), "{line}");
+    play.stop().await
+}
+
+#[tokio::test]
+async fn without_units_the_later_of_two_neighbours_in_the_first_half_goes_back() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&34) && prs.contains(&35);
+    later_of_two(red, 35, &[&[34, 35, 36], &[34], &[34, 35]]).await
+}
+
+#[tokio::test]
+async fn without_units_the_later_of_two_goes_back_where_the_halves_part_them() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&36) && prs.contains(&37);
+    later_of_two(red, 37, &[&[34, 35, 36], &[34, 35, 36, 37]]).await
+}
+
+#[tokio::test]
+async fn without_units_the_later_of_two_goes_back_with_others_between_them() -> Result<()> {
+    let red: Rule = |prs, _| prs.contains(&35) && prs.contains(&38);
+    let probes: [&[u64]; 3] = [&[34, 35, 36], &[34, 35, 36, 37], &[34, 35, 36, 37, 38]];
+    later_of_two(red, 38, &probes).await
 }
 
 /// Two faults in two units need one more gate and not two.

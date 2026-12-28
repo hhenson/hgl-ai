@@ -806,7 +806,9 @@ Shared or unknown ownership starts a search. The journal pins the group,
 the passing and failing prefix lengths and the work revisions behind both.
 The gate tests a prefix halfway between those bounds against published
 main. A probe never lands. Once the bounds differ by one, the lander
-returns that member and gates the survivors together. A changed base,
+returns that member and gates the survivors together. So of two changes that
+fail only together, the later one goes back, and its refusal names the earlier
+ones, with which alone the gate passes. A changed base,
 visit, membership or bound invalidates the search.
 
 The integration-only preview can stop with the pass pinned.
@@ -854,7 +856,7 @@ unit. Nobody else can be at fault for it (#6557).
 - **Several** are halved. A probe ends at the last suspect of the first half and builds
   the failed unit on the failed platform alone. The search ends at the first member with
   which the stack is red. If that takes two changes together, it is the later one, and
-  its refusal says that the unit passes with only the changes before it.
+  its refusal names the earlier changes of the unit, with which alone the unit passes.
 - **Nothing lands from a probe.** What is left always gets a whole gate at its own tip.
 - **Once for each visit.** `doc.lander.aside.<repo>.<pr>.<visit digest>` is saved before
   the refusal. A new ask for the same visit is refused again with the same words, on any

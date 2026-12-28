@@ -25,6 +25,43 @@ fn alone<'a>(gate: &TrainGate, search: &'a Search) -> BTreeMap<usize, Vec<&'a pl
     found
 }
 
+/// What a member at fault is told: each failure, and the earlier changes with which alone
+/// the same passes. Nobody built this change without those, so it can be at fault by itself.
+async fn blame(
+    h: &dyn Hub,
+    gate: &TrainGate,
+    search: &Search,
+    index: usize,
+    failed: &[&plan::TrainFailure],
+) -> Result<String> {
+    let mut why = Vec::new();
+    for failure in failed {
+        let told = failure.told(&failure.evidence(h).await?);
+        why.push(format!("{failure}, {told}"));
+    }
+    // Without units each member is a suspect, and none has a target.
+    let suspects = |good, bad| match &search.failure.unit {
+        Some(unit) => gate.suspects(unit, good, bad),
+        None => (good..bad).collect(),
+    };
+    // Only the last one of a search has a pass right before it.
+    let proven = search.good > 0 && suspects(search.good, index).is_empty();
+    let before: Vec<_> = suspects(0, if proven { index } else { 0 })
+        .into_iter()
+        .map(|i| format!("#{}", gate.members[i].staged.pr))
+        .collect();
+    let without = match &before[..] {
+        [] => String::new(),
+        _ => format!(
+            " (it passes with only the changes before this one, {}: this change fails by \
+             itself or together with those)",
+            before.join(", ")
+        ),
+    };
+    let tip = &gate.members[search.bad - 1].staged.merge[..12];
+    Ok(format!("on train tip {tip}{without}: {}", why.join(". ")))
+}
+
 /// The place of what a member was set aside for. Another visit has another.
 fn aside_key(repo: &str, pr: u64, visit: &str) -> Result<String> {
     let visit = crate::attempt::digest(visit.as_bytes());
@@ -293,20 +330,10 @@ impl Lander {
             return Ok(true);
         }
         self.train_tail(candidates, through).await?;
-        let tip = &gate.members[search.bad - 1].staged.merge;
         let decision = if gate.unit_train() {
             let mut first = None;
             for (index, failed) in alone(gate, &search) {
-                let mut why = Vec::new();
-                for failure in failed {
-                    let told = failure.told(&failure.evidence(h).await?);
-                    why.push(format!("{failure}, {told}"));
-                }
-                let without = match search.good {
-                    0 => "",
-                    _ => " (it passes with only the changes before this one)",
-                };
-                let why = format!("on train tip {}{without}: {}", &tip[..12], why.join(". "));
+                let why = blame(h, gate, &search, index, &failed).await?;
                 let Candidate { ask, answered, .. } = &candidates[index];
                 let key = aside_key(repo, ask.pr, &answered.visit)?;
                 let row = json!({
@@ -335,7 +362,10 @@ impl Lander {
             match culprit {
                 Some(index) => {
                     let ask = candidates[index].ask;
-                    let why = format!("{} on train tip {tip}", search.failure);
+                    let failed: Vec<_> = std::iter::once(&search.failure)
+                        .chain(&search.siblings)
+                        .collect();
+                    let why = blame(h, gate, &search, index, &failed).await?;
                     Err((ask, refused(ask, FAILED, &why, Some(main))))
                 }
                 None => Ok(search),
