@@ -5,12 +5,14 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{adaptor::binding::account_ok, redact};
+use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
-use std::os::fd::AsRawFd;
-use std::process::Stdio;
-use std::time::Duration;
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 fn valid_user(s: &str) -> bool {
     !s.is_empty()
@@ -63,15 +65,86 @@ pub(crate) fn ask(
     Ok(out)
 }
 
-fn line(reader: &mut impl BufRead) -> Result<Option<Value>> {
+fn late(limit: Duration) -> anyhow::Error {
+    anyhow::anyhow!(
+        "adaptor did not end its login within {} s (limits.command_seconds)",
+        limit.as_secs()
+    )
+}
+
+/// Whether `fd` has more to read, or its end, before `end`.
+fn readable(fd: RawFd, end: Instant) -> io::Result<bool> {
+    loop {
+        let left = end.saturating_duration_since(Instant::now()).as_millis();
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = libc::c_int::try_from(left).unwrap_or(libc::c_int::MAX);
+        // SAFETY: one initialized pollfd entry with a live descriptor.
+        let ready = unsafe { libc::poll(&mut poll, 1, left) };
+        if ready >= 0 {
+            return Ok(ready > 0);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// The adaptor's next line, `None` at the end of its output. With a `limit` the whole
+/// line has to come within it, so that a part of one holds nobody up.
+fn line<R: Read + AsRawFd>(
+    reader: &mut BufReader<R>,
+    limit: Option<Duration>,
+) -> Result<Option<Value>> {
+    let end = limit.map(|limit| (limit, Instant::now() + limit));
     let mut buf = vec![];
-    if reader.take(65537).read_until(b'\n', &mut buf)? == 0 {
+    loop {
+        if let Some((limit, end)) = end
+            && reader.buffer().is_empty()
+        {
+            ensure!(readable(reader.get_ref().as_raw_fd(), end)?, late(limit));
+        }
+        let more = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            more => more?,
+        };
+        let (used, whole) = match more.iter().position(|b| *b == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (more.len(), more.is_empty()),
+        };
+        buf.extend_from_slice(&more[..used]);
+        reader.consume(used);
+        ensure!(buf.len() <= 65536, "oversized adaptor output");
+        if whole {
+            break;
+        }
+    }
+    if buf.is_empty() {
         return Ok(None);
     }
-    ensure!(buf.len() <= 65536, "oversized adaptor output");
     Ok(Some(
         serde_json::from_slice(&buf).map_err(|_| anyhow::anyhow!("invalid adaptor output"))?,
     ))
+}
+
+/// The exit of an adaptor that has said its last. One that stays is killed.
+fn exit(child: &mut Child, limit: Duration) -> Result<ExitStatus> {
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(late(limit));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 const REFUSED: &str = "login refused";
@@ -87,16 +160,19 @@ fn failed(result: &Value) -> bool {
     )
 }
 
-/// Whether `text` has `secret` or a piece of it, however it is spaced or punctuated.
+/// The letters and digits of `text`, so that no spacing or punctuation hides a match.
+fn plain(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether `text` has `secret` or a piece of it.
 fn echoes(text: &str, secret: &str) -> bool {
     const PIECE: usize = 8;
-    let plain = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect::<Vec<_>>()
-    };
-    let (text, secret) = (plain(text), plain(secret));
+    let letters = |s: &str| plain(s).chars().collect::<Vec<_>>();
+    let (text, secret) = (letters(text), letters(secret));
     let size = secret.len().min(PIECE);
     if size == 0 {
         return true;
@@ -105,17 +181,50 @@ fn echoes(text: &str, secret: &str) -> bool {
     text.windows(size).any(|piece| pieces.contains(piece))
 }
 
-/// What to say of a failed result: its reason, or only that the login was refused
-/// where the reason is not plain text or has an address, a credential or one of `codes`.
-fn refusal(result: &Value, codes: &[String]) -> String {
-    let why = result["error"].as_str().unwrap_or_default().trim();
-    let safe = !why.is_empty()
+/// A URL, also without its scheme, or a mail address. The name of a host alone is none.
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)://|\bhttps?:|\S@\S",
+        r"|(?:\b(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+|\blocalhost|\b\d{1,3}(?:\.\d{1,3}){3}",
+        r"|\[[0-9a-f:]+\])(?::\d|[/?#%])",
+    ))
+    .expect("address pattern")
+});
+
+/// Whether `text` has the address that the person was shown, without its scheme, or a
+/// value of its query.
+fn has_issued(text: &str, address: &str) -> bool {
+    let Ok(url) = url::Url::parse(address) else {
+        return true;
+    };
+    let text = plain(text);
+    let has = |part: &str| {
+        let part = plain(part);
+        !part.is_empty() && text.contains(&part)
+    };
+    // A short value, as in `code=true`, is a word of its own without its name.
+    let long = |value: &str| plain(value).chars().count() >= 8;
+    has(address.strip_prefix("https://").unwrap_or(address))
+        || url.fragment().is_some_and(|f| long(f) && has(f))
+        || url.query_pairs().any(|(name, value)| {
+            !plain(&value).is_empty()
+                && (has(&format!("{name}{value}")) || (long(&value) && has(&value)))
+        })
+}
+
+/// What to say of a failed result: its reason, or only that the login was refused where
+/// the reason is not plain text or has an address, a credential or one of `codes`.
+/// `address` is the one that the person was shown.
+fn refusal(result: &Value, address: Option<&str>, codes: &[String]) -> String {
+    let why = result["error"].as_str().unwrap_or_default();
+    let safe = !why.trim().is_empty()
         && redact::is_plain(why)
-        && !why.contains("://")
+        && !ADDRESS.is_match(why)
+        && !address.is_some_and(|address| has_issued(why, address))
         && redact::credentials(why) == why
         && !codes.iter().any(|code| echoes(why, code));
     if safe {
-        let why = redact::cut(redact::redact(why), MAX_REASON);
+        let why = redact::cut(redact::redact(why.trim()), MAX_REASON);
         format!("{REFUSED}: {why}")
     } else {
         REFUSED.into()
@@ -124,8 +233,9 @@ fn refusal(result: &Value, codes: &[String]) -> String {
 
 // Only the challenge and the checked reason of a failed login reach the terminal.
 // Ignore stderr and never include a raw request, result or pasted input in an error
-// or a durable record.
-fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
+// or a durable record. Each step of a failed login's end has `limit`: the install lock
+// is held until then.
+fn interact(cmd: Cmd, account: &str, pasted: bool, limit: Duration) -> Result<()> {
     let mut child = cmd
         .command()
         .stdin(if pasted {
@@ -138,7 +248,8 @@ fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
     let r = (|| -> Result<Option<String>> {
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let mut codes = vec![];
-        let mut result = line(&mut reader)?.context("no login result")?;
+        let mut issued = None;
+        let mut result = line(&mut reader, None)?.context("no login result")?;
         if result["line"] == "code" {
             let address = result["address"].as_str().context("missing address")?;
             ensure!(
@@ -146,6 +257,7 @@ fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
                 "invalid login address"
             );
             eprintln!("Open {address}");
+            issued = Some(address.to_owned());
             if let Some(code) = result["code"].as_str() {
                 ensure!(!code.chars().any(char::is_control), "invalid device code");
                 eprintln!("Enter {code}");
@@ -156,10 +268,10 @@ fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
                 let output = reader.get_ref().as_raw_fd();
                 let read = if !reader.buffer().is_empty() {
                     Err(crate::tty::cancelled())
-                } else if std::io::stdin().is_terminal() {
+                } else if io::stdin().is_terminal() {
                     crate::tty::read_secret("Paste code: ", output)
                 } else {
-                    crate::tty::paste(std::io::stdin().as_raw_fd(), output)
+                    crate::tty::paste(io::stdin().as_raw_fd(), output)
                         .map(|code| Some(code.trim_end_matches('\r').to_owned()))
                 };
                 cancelled = read.as_ref().is_err_and(crate::tty::is_cancelled);
@@ -176,18 +288,21 @@ fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
                     codes.push(code);
                     // An adaptor that ended before it read the code may have said why.
                     if let Err(e) = sent
-                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                        && e.kind() != io::ErrorKind::BrokenPipe
                     {
                         return Err(e.into());
                     }
                 }
             }
-            result = line(&mut reader)?.context(if cancelled {
-                "adaptor cancelled login"
+            if cancelled {
+                // What woke the paste may be a part of a line, and the adaptor may wait
+                // for its input to end.
+                drop(child.stdin.take());
+                result = line(&mut reader, Some(limit))?.context("adaptor cancelled login")?;
+                ensure!(failed(&result), "adaptor cancelled login");
             } else {
-                "no sign-in result"
-            })?;
-            ensure!(!cancelled || failed(&result), "adaptor cancelled login");
+                result = line(&mut reader, None)?.context("no sign-in result")?;
+            }
         }
         let signed_in = crate::reader::accepts(
             "cmd.seat.login.v1",
@@ -200,18 +315,20 @@ fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
         ensure!(signed_in || failed(&result), REFUSED);
         // No code is wanted any more. The result is the last line.
         drop(child.stdin.take());
-        ensure!(line(&mut reader)?.is_none(), REFUSED);
-        Ok((!signed_in).then(|| refusal(&result, &codes)))
+        let limit = (!signed_in).then_some(limit);
+        ensure!(line(&mut reader, limit)?.is_none(), REFUSED);
+        Ok((!signed_in).then(|| refusal(&result, issued.as_deref(), &codes)))
     })();
     if r.is_err() {
         let _ = child.kill();
     }
-    let status = child.wait()?;
-    if let Some(refusal) = r? {
+    if let Ok(Some(refusal)) = &r {
         // The contract gives a reason with exit 1 alone.
-        ensure!(status.code() == Some(1), REFUSED);
-        bail!(refusal);
+        ensure!(exit(&mut child, limit)?.code() == Some(1), REFUSED);
+        bail!("{refusal}");
     }
+    let status = child.wait()?;
+    r?;
     ensure!(status.success(), "adaptor failed");
     Ok(())
 }
@@ -285,6 +402,7 @@ pub fn install(
         }
     }
     let by = if pasted { "pasted" } else { "device" };
+    let limit = Duration::from_secs(settings.limits.command_seconds.into());
     let dir = host.base.join("logins");
     if user == settings.user {
         let root = files::directory(&dir, false)?;
@@ -301,12 +419,13 @@ pub fn install(
             ]),
             account,
             pasted,
+            limit,
         );
         host.managed.remove_temp(&path)?;
         result?;
         files::child_dir(&root, account, false)?;
     } else {
-        interact(cmd.args(["login", account, by]), account, pasted)?;
+        interact(cmd.args(["login", account, by]), account, pasted, limit)?;
     }
     settings.logins.insert(
         account.to_owned(),
@@ -356,7 +475,7 @@ mod tests {
         assert!(failed(&example["result"]));
         let codes = ["pasted-code-0f3a".to_owned()];
         assert_eq!(
-            refusal(&example["result"], &codes),
+            refusal(&example["result"], None, &codes),
             "login refused: no code entered"
         );
         for result in [
@@ -380,30 +499,78 @@ mod tests {
             "bad state st4te77Yp",
             "cut short: 81mXw2Lk...",
             "bad code AB1",
-            "open https://login.example/authorize",
             "first line\nsecond line",
+            "\tthe account is locked",
+            "the account is locked\n",
             "\u{1b}[31mred",
             "turned \u{202e}round",
             "token=abcdefgh",
             " ",
         ] {
-            assert_eq!(refusal(&json!({"error": why}), &codes), REFUSED, "{why:?}");
+            let said = refusal(&json!({"error": why}), None, &codes);
+            assert_eq!(said, REFUSED, "{why:?}");
         }
         // A code without a letter or digit cannot be looked for.
-        assert_eq!(refusal(&json!({"error": "no"}), &["##".into()]), REFUSED);
+        assert_eq!(
+            refusal(&json!({"error": "no"}), None, &["##".into()]),
+            REFUSED
+        );
+    }
+
+    #[test]
+    fn no_address_is_shown_with_or_without_its_scheme() {
+        let issued = "https://login.example/authorize?code=true&state=opaque&challenge=k3Jd82hQ";
+        let say = |why: &str| refusal(&json!({"error": why}), Some(issued), &[]);
+        for why in [
+            "open https://login.example/authorize",
+            "open login.example/authorize?state=opaque",
+            "open other.example:8443",
+            "open localhost/callback",
+            "open 127.0.0.1:4000",
+            "open login.example%2Fauthorize",
+            "bad state=opaque",
+            "bad state: opaque",
+            "bad challenge k3Jd82hQ",
+            "no seat for person@mail.example",
+        ] {
+            assert_eq!(say(why), REFUSED, "{why:?}");
+        }
+        for why in [
+            "no code was pasted",
+            "cannot reach login.example",
+            "reading auth.json: Permission denied (os error 13)",
+        ] {
+            assert_eq!(say(why), format!("{REFUSED}: {why}"));
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_line_is_not_waited_for_without_end() {
+        let (output, mut adaptor) = io::pipe().unwrap();
+        let mut reader = BufReader::new(output);
+        adaptor.write_all(b"{\"error\":\"no\"}\n{\"err").unwrap();
+        let now = Some(Duration::ZERO);
+        assert_eq!(
+            line(&mut reader, now).unwrap(),
+            Some(json!({"error": "no"}))
+        );
+        let error = line(&mut reader, now).unwrap_err().to_string();
+        assert!(error.contains("limits.command_seconds"), "{error}");
+        drop(adaptor);
+        assert_eq!(line(&mut reader, now).unwrap(), None);
     }
 
     #[test]
     fn a_shown_reason_is_bounded_and_names_no_home() {
-        let long = refusal(&json!({"error": "é ".repeat(1000)}), &[]);
+        let long = refusal(&json!({"error": "é ".repeat(1000)}), None, &[]);
         assert!(long.len() <= REFUSED.len() + 2 + MAX_REASON && long.ends_with('…'));
         // The code is looked for in the whole reason, also past what is shown.
         let hidden = format!("{} pasted-code-0f3a", "no ".repeat(200));
         let codes = ["pasted-code-0f3a".to_owned()];
-        assert_eq!(refusal(&json!({"error": hidden}), &codes), REFUSED);
+        assert_eq!(refusal(&json!({"error": hidden}), None, &codes), REFUSED);
         let home = ["", "home", "person", "logins"].join("/");
         assert_eq!(
-            refusal(&json!({"error": format!("cannot open {home}")}), &[]),
+            refusal(&json!({"error": format!("cannot open {home}")}), None, &[]),
             "login refused: cannot open [redacted]"
         );
     }

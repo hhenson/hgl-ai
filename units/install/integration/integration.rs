@@ -338,7 +338,12 @@ login)
     [ "$2" = --request ] && [ "$4" = --json ]
     grep -q '"account":"claude-b"' "$3" || exit 1
     echo '{}'
-    if [ -e "$HOME/cancel" ]; then cat "$HOME/cancel"; exit 1; fi
+    if [ -e "$HOME/cancel" ]; then
+        cat "$HOME/cancel"
+        # With something said, stay until the input ends.
+        [ ! -s "$HOME/cancel" ] || cat >/dev/null
+        exit 1
+    fi
     if grep -q pasted "$3"; then
         read -r answer
         case "$answer" in
@@ -1396,6 +1401,8 @@ fn cancellation_during_paste_releases_the_install_lock() {
             "{\"error\":\"the sign-in was not done in time\",\"code\":\"timed-out\"}\n",
             "login refused: the sign-in was not done in time",
         ),
+        // A part of a line, and no more of it.
+        ("{\"error\":\"the sign", "invalid adaptor output"),
     ] {
         write(&f.home.join("cancel"), reason);
         let mut child = fixture_command(&f.home)
