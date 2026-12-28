@@ -550,7 +550,7 @@ impl Worker {
         };
         match h.doc_create(&key(id), r.clone()).await {
             Ok(_) if r["status"] == "queued" => self.start_queued(h, id).await?,
-            Ok(_) => publish(h.as_ref(), &r).await?,
+            Ok(_) => publish(h.as_ref(), &r, &self.lane).await?,
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?;
                 if !same_build(&old.value, &r, &self.lane.cfg.host) {
@@ -561,7 +561,7 @@ impl Worker {
                 } else if old.value["status"] == "queued" {
                     self.start_queued(h, id).await?;
                 } else if old.value["status"] == "not-run" {
-                    publish(h.as_ref(), &old.value).await?;
+                    publish(h.as_ref(), &old.value, &self.lane).await?;
                 }
                 reply.repeated = true;
             }
@@ -726,7 +726,7 @@ impl Worker {
                 // The write took effect, and its answer was lost.
                 if !pending(&now.value) {
                     self.keep(h, &now.value).await;
-                    return publish(h, &now.value).await;
+                    return publish(h, &now.value, &self.lane).await;
                 }
             }
             self.finish(h, d.clone(), why).await
@@ -1579,7 +1579,7 @@ impl Worker {
             }
         } else {
             self.keep(h, &d.value).await;
-            publish(h, &d.value).await
+            publish(h, &d.value, &self.lane).await
         }
     }
     async fn finish(&self, h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
@@ -1608,7 +1608,7 @@ impl Worker {
         h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         // The row has ended now, whether or not its result can be published.
         self.keep(h, &d.value).await;
-        publish(h, &d.value).await
+        publish(h, &d.value, &self.lane).await
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let d = get(h, id).await?;
@@ -1867,7 +1867,7 @@ fn change(r: &Value) -> About {
     }
     about
 }
-async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
+async fn publish(h: &dyn Hub, r: &Value, lane: &Arc<Lane>) -> Result<()> {
     if r["published"] == true {
         return Ok(());
     }
@@ -1934,9 +1934,23 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
     }
     h.publish(draft).await?;
     if judged(r)
-        && r["test"].is_null()
         && let Some(seat) = seat
+        && (r["test"].is_null() || (r["status"] == "fail" && matches!(seat, Seat::Worker { .. })))
     {
+        if body["status"] == "fail"
+            && body["host"] == lane.cfg.host
+            && matches!(seat, Seat::Worker { .. })
+        {
+            let lane = Arc::clone(lane);
+            let id = id.to_owned();
+            body = tokio::task::spawn_blocking(move || {
+                if let Ok(location) = lane.log_location(&id) {
+                    crate::log::attach_failure(&location, &id, &lane.cfg.host, &mut body);
+                }
+                body
+            })
+            .await?;
+        }
         let note = Draft::new("note.build", body)
             .id(format!("build-{id}"))
             .about(about);
