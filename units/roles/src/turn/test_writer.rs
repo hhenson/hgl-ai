@@ -302,6 +302,7 @@ async fn held(
         job: j,
         trees: &ck.trees,
         dir: &ck.dir,
+        start: None,
         scope: None,
         kept: &journal,
         tests: Some(&*open),
